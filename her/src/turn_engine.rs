@@ -6497,11 +6497,21 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn transient_authority_unavailable_during_poll_does_not_cancel_turn() {
         use std::io::{Read, Write};
+        let fix = EngineFixture::new("transient-poll", "chat", json!({
+            "consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]},
+            "harness": {"model": "fake-m"}
+        }));
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
+        std::fs::write(fix.root.join("dependencies.json"), json!({"model": format!("http://127.0.0.1:{port}"), "onebot": "http://127.0.0.1:1"}).to_string()).unwrap();
+        std::fs::write(fix.root.join("config/harness-api-key"), "synthetic-api-key-474").unwrap();
+        let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+        let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap();
+
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let corrupt_root = fix.root.clone();
         let srv = std::thread::spawn(move || {
             while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
                 match listener.accept() {
@@ -6510,7 +6520,10 @@ mod tests {
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut buf = [0u8; 8192];
                         let _ = stream.read(&mut buf);
-                        std::thread::sleep(Duration::from_millis(350));
+                        std::fs::write(corrupt_root.join("data/mode.json"), "{corrupt").unwrap();
+                        std::thread::sleep(Duration::from_millis(250));
+                        std::fs::write(corrupt_root.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
+                        std::thread::sleep(Duration::from_millis(50));
                         let c1 = json!({"id":"fake","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]}).to_string();
                         let c2 = json!({"id":"fake","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).to_string();
                         let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
@@ -6520,23 +6533,6 @@ mod tests {
                     Err(_) => break,
                 }
             }
-        });
-
-        let fix = EngineFixture::new("transient-poll", "chat", json!({
-            "consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]},
-            "harness": {"model": "fake-m"}
-        }));
-        std::fs::write(fix.root.join("dependencies.json"), json!({"model": format!("http://127.0.0.1:{port}"), "onebot": "http://127.0.0.1:1"}).to_string()).unwrap();
-        std::fs::write(fix.root.join("config/harness-api-key"), "synthetic-api-key-474").unwrap();
-        let ctx = RuntimeContext::from_root(&fix.root).unwrap();
-        let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap();
-
-        let corrupt_root = fix.root.clone();
-        let tamper = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            std::fs::write(corrupt_root.join("data/mode.json"), "{corrupt").unwrap();
-            tokio::time::sleep(Duration::from_millis(220)).await;
-            std::fs::write(corrupt_root.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
         });
 
         let outcome = engine.run(TurnRequest {
@@ -6555,7 +6551,6 @@ mod tests {
             },
             cli_provider: None,
         }).await;
-        tamper.await.unwrap();
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
         assert!(
