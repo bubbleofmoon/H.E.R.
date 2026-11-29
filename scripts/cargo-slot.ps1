@@ -15,11 +15,12 @@ param(
 # as written, so quote any argument that contains spaces inside it.
 # Receipts: <evidence-dir>\<run-name>.stdout.log, .stderr.log, .exit.txt (numeric cargo exit code); for `test` and
 # `run` also <run-name>.build.log (the compile step's output).
-# Compiling holds one of QQBOT_BUILD_SLOTS (default 2) build slots, pinned to CPUs QQBOT_BUILD_CPUS (hex affinity mask,
-# default 0F) at BelowNormal with `-j <QQBOT_CARGO_JOBS, default 2>` right after the subcommand. `test` and `run` compile
-# first (`--no-run` / `build`), release the build slot, then run in one of QQBOT_TEST_SLOTS (default 2) test slots at
-# Normal: slot 1 on CPUs QQBOT_TEST_CPUS (default F0), alone; slot 2 on QQBOT_TEST2_CPUS (default 0F), shared with the
-# BelowNormal compilers, which yield to it. No two suites share CPUs. <run-name>.slot.txt names the test slot used.
+# Compiling holds one of QQBOT_BUILD_SLOTS (default 0 = uncapped, using a per-process lease) build slots,
+# optionally pinned to CPUs QQBOT_BUILD_CPUS (hex affinity mask, default unpinned) at BelowNormal with
+# `-j <QQBOT_CARGO_JOBS, default ProcessorCount>` right after the subcommand. `test` and `run` compile first
+# (`--no-run` / `build`), release the build slot, then run in one of QQBOT_TEST_SLOTS (default 0 = uncapped, using a
+# per-process lease) test slots at Normal (optionally pinned via QQBOT_TEST_CPUS / QQBOT_TEST2_CPUS, default unpinned).
+# <run-name>.slot.txt names the test slot and CPU policy (`cpus=all` or `cpus=0x<hex>`).
 # Production processes are not pinned. A test run past QQBOT_TEST_TIMEOUT_MIN (default 60) or a compile past
 # QQBOT_BUILD_TIMEOUT_MIN (default 90) has its own process tree stopped, exits 124 and writes <run-name>.timeout.txt.
 # Disk refusal exits 123 with <run-name>.disk.txt; QQBOT_MIN_FREE_GB defaults to 40 (GiB).
@@ -28,25 +29,37 @@ param(
 # Run the integration checkout's copy, C:\her\scripts\cargo-slot.ps1 -WorkTree <worktree>; another copy that differs
 # writes <run-name>.stale-slot-script.txt.
 # Overrides: QQBOT_BUILD_SLOT (first build lock, default C:\her-orch\build-slot.lock; slot N>1 adds "-N" before
-# ".lock"), QQBOT_TEST_SLOT (first test lock, default C:\her-orch\test-slot.lock; slot 2 adds "-2"), HER_TARGET_ROOT
-# (default C:\her-targets).
+# ".lock"; uncapped uses "-pid-<PID>"), QQBOT_TEST_SLOT (first test lock, default C:\her-orch\test-slot.lock; slot N>1
+# adds "-N"; uncapped uses "-pid-<PID>"), HER_TARGET_ROOT (default C:\her-targets).
 # Each lock holds owner.txt "<ticket> <run> <time> pid=<pid>"; a waiter breaks it only when that pid no longer exists,
 # or when owner.txt is missing or has no pid for over 60 s. Release removes the lock only if it is still ours.
 $ErrorActionPreference = 'Stop'
 $firstLock = if ($env:QQBOT_BUILD_SLOT) { $env:QQBOT_BUILD_SLOT } else { 'C:\her-orch\build-slot.lock' }
-$slotCount = if ($env:QQBOT_BUILD_SLOTS) { [int]$env:QQBOT_BUILD_SLOTS } else { 2 }
-$buildLocks = @(1..$slotCount | ForEach-Object { if ($_ -eq 1) { $firstLock } else { $firstLock -replace '\.lock$', "-$_.lock" } })
+$slotCount = if ($env:QQBOT_BUILD_SLOTS) { [int]$env:QQBOT_BUILD_SLOTS } else { 0 }
+if ($slotCount -lt 0) { throw 'QQBOT_BUILD_SLOTS must be 0 (uncapped) or a positive integer' }
+$buildLocks = if ($slotCount -eq 0) {
+  @($firstLock -replace '\.lock$', "-pid-$PID.lock")
+} else {
+  @(1..$slotCount | ForEach-Object { if ($_ -eq 1) { $firstLock } else { $firstLock -replace '\.lock$', "-$_.lock" } })
+}
 $firstTestLock = if ($env:QQBOT_TEST_SLOT) { $env:QQBOT_TEST_SLOT } else { 'C:\her-orch\test-slot.lock' }
-$testSlotCount = if ($env:QQBOT_TEST_SLOTS) { [int]$env:QQBOT_TEST_SLOTS } else { 2 }
-if ($testSlotCount -lt 1 -or $testSlotCount -gt 2) { throw 'QQBOT_TEST_SLOTS must be 1 or 2' }
-$testLocks = @(1..$testSlotCount | ForEach-Object { if ($_ -eq 1) { $firstTestLock } else { $firstTestLock -replace '\.lock$', "-$_.lock" } })
-$buildCpus = [Convert]::ToInt64($(if ($env:QQBOT_BUILD_CPUS) { $env:QQBOT_BUILD_CPUS } else { '0F' }), 16)
-$testCpus = @(
-  [Convert]::ToInt64($(if ($env:QQBOT_TEST_CPUS) { $env:QQBOT_TEST_CPUS } else { 'F0' }), 16),
-  [Convert]::ToInt64($(if ($env:QQBOT_TEST2_CPUS) { $env:QQBOT_TEST2_CPUS } else { '0F' }), 16)
-)[0..($testSlotCount - 1)]
+$testSlotCount = if ($env:QQBOT_TEST_SLOTS) { [int]$env:QQBOT_TEST_SLOTS } else { 0 }
+if ($testSlotCount -lt 0) { throw 'QQBOT_TEST_SLOTS must be 0 (uncapped) or a positive integer' }
+$testLocks = if ($testSlotCount -eq 0) {
+  @($firstTestLock -replace '\.lock$', "-pid-$PID.lock")
+} else {
+  @(1..$testSlotCount | ForEach-Object { if ($_ -eq 1) { $firstTestLock } else { $firstTestLock -replace '\.lock$', "-$_.lock" } })
+}
+$buildCpus = @(if ($env:QQBOT_BUILD_CPUS) { [Convert]::ToInt64($env:QQBOT_BUILD_CPUS, 16) } else { [long]0 })
+$testCpu1 = if ($env:QQBOT_TEST_CPUS) { [Convert]::ToInt64($env:QQBOT_TEST_CPUS, 16) } else { [long]0 }
+$testCpu2 = if ($env:QQBOT_TEST2_CPUS) { [Convert]::ToInt64($env:QQBOT_TEST2_CPUS, 16) } else { [long]0 }
+$testCpus = if ($testSlotCount -le 1) {
+  @($testCpu1)
+} else {
+  @(1..$testSlotCount | ForEach-Object { if ($_ -eq 1) { $testCpu1 } elseif ($_ -eq 2) { $testCpu2 } else { [long]0 } })
+}
 $targetRoot = if ($env:HER_TARGET_ROOT) { $env:HER_TARGET_ROOT } else { 'C:\her-targets' }
-$jobs = if ($env:QQBOT_CARGO_JOBS) { $env:QQBOT_CARGO_JOBS } else { '2' }
+$jobs = if ($env:QQBOT_CARGO_JOBS) { $env:QQBOT_CARGO_JOBS } else { [string]([Environment]::ProcessorCount) }
 $testTimeout = if ($env:QQBOT_TEST_TIMEOUT_MIN) { [int]$env:QQBOT_TEST_TIMEOUT_MIN } else { 60 }
 $buildTimeout = if ($env:QQBOT_BUILD_TIMEOUT_MIN) { [int]$env:QQBOT_BUILD_TIMEOUT_MIN } else { 90 }
 # Every run should use the integration checkout's copy (`C:\her\scripts\cargo-slot.ps1 -WorkTree <wt>`); a stale
@@ -154,12 +167,18 @@ function Get-TargetTree([string]$Path) {
   return [pscustomobject]@{ Path = $Path; LastWrite = $latest; Size = $size; Files = $files; Directories = $directories }
 }
 function Test-TargetLocked([string]$Name) {
-  # Discover higher-numbered build slots too, if another runner configured more than this one.
-  $lockDirectory = Split-Path -Parent $firstLock
-  $lockPattern = '^' + [regex]::Escape([IO.Path]::GetFileNameWithoutExtension($firstLock)) +
-    '(?:-\d+)?' + [regex]::Escape([IO.Path]::GetExtension($firstLock)) + '$'
-  $locks = @($buildLocks) + @($testLocks) + @(Get-ChildItem -LiteralPath $lockDirectory -Directory -Force |
-    Where-Object { $_.Name -match $lockPattern } | ForEach-Object { $_.FullName })
+  # Discover capped and uncapped per-PID build/test leases so active targets are never pruned.
+  $locks = New-Object 'Collections.Generic.List[string]'
+  foreach ($s in (@($buildLocks) + @($testLocks))) { $locks.Add($s) }
+  foreach ($baseLock in @($firstLock, $firstTestLock)) {
+    $lockDirectory = Split-Path -Parent $baseLock
+    if (-not (Test-Path -LiteralPath $lockDirectory)) { continue }
+    $lockPattern = '^' + [regex]::Escape([IO.Path]::GetFileNameWithoutExtension($baseLock)) +
+      '(?:-(?:pid-)?\d+)?' + [regex]::Escape([IO.Path]::GetExtension($baseLock)) + '$'
+    foreach ($entry in (Get-ChildItem -LiteralPath $lockDirectory -Directory -Force | Where-Object { $_.Name -match $lockPattern })) {
+      $locks.Add($entry.FullName)
+    }
+  }
   foreach ($slot in $locks | Select-Object -Unique) {
     if (-not (Test-Path -LiteralPath $slot)) { continue }
     try {
@@ -264,8 +283,12 @@ function Test-TargetDisk {
 # $Cpus holds one affinity mask, or one per slot in $Slots order.
 function Invoke-Cargo([string[]]$Slots, [string]$Line, [long[]]$Cpus, [Diagnostics.ProcessPriorityClass]$Priority, [string]$Out, [string]$Err, [int]$TimeoutMinutes, [string]$SlotReceipt) {
   $lock = Enter-Slot $Slots
-  $mask = if ($Cpus.Count -gt 1) { $Cpus[[array]::IndexOf($Slots, $lock)] } else { $Cpus[0] }
-  if ($SlotReceipt) { Set-Content -LiteralPath $SlotReceipt -Value ('{0} cpus=0x{1:X}' -f $lock, $mask) -Encoding ASCII }
+  $slotIdx = [array]::IndexOf($Slots, $lock)
+  $mask = if ($slotIdx -ge 0 -and $slotIdx -lt $Cpus.Count) { $Cpus[$slotIdx] } else { [long]0 }
+  if ($SlotReceipt) {
+    $cpuLabel = if ($mask -gt 0) { '0x{0:X}' -f $mask } else { 'all' }
+    Set-Content -LiteralPath $SlotReceipt -Value "$lock cpus=$cpuLabel" -Encoding ASCII
+  }
   try {
     if (-not (Test-TargetDisk)) {
       Set-Content -LiteralPath $Out -Value '' -Encoding ASCII
@@ -280,7 +303,7 @@ function Invoke-Cargo([string[]]$Slots, [string]$Line, [long[]]$Cpus, [Diagnosti
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $Out -RedirectStandardError $Err
     $null = $p.Handle
     # vcvars64.bat runs for about a second before cargo starts, so cargo and everything below it inherit these.
-    try { $p.ProcessorAffinity = [IntPtr]$mask } catch { }
+    if ($mask -gt 0) { try { $p.ProcessorAffinity = [IntPtr]$mask } catch { } }
     try { $p.PriorityClass = $Priority } catch { }
     if (-not $p.WaitForExit($TimeoutMinutes * 60000)) {
       & taskkill.exe /PID $p.Id /T /F | Out-Null

@@ -1,6 +1,6 @@
 # Coordinator
 
-Binding for the single Windows Antigravity coordinator (`C:/her`, 32 GB, 4 cores / 8 threads, also hosts production). Core safety rules live in `AGENTS.md` and `docs/agents/production-ops.md`.
+Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 cores / 20 threads, also hosts production). Core safety rules live in `AGENTS.md` and `docs/agents/production-ops.md`.
 
 ## Role and flow
 
