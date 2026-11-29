@@ -2020,10 +2020,10 @@ fn ticket24_chat_revoke_and_undo_drop_the_queued_job_and_the_late_reply() {
         Some(&json!({"id": id, "confirm": true})),
     );
     assert_eq!(status, 200, "{reply}");
-    // After a config change JS shows its reloaded raw config values (numbers here).
+    // `/api/whitelist` reloads and canonicalizes access lists as strings (`whitelist_shape_matches_js`).
     assert_eq!(
         rig.console("GET", "/api/whitelist", None).1["allow"]["groups"],
-        json!([GROUP_ID]),
+        json!([GROUP_ID.to_string()]),
         "undo restored access"
     );
     assert!(
