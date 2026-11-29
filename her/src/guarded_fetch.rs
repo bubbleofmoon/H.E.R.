@@ -182,19 +182,7 @@ fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
     }
 }
 
-/// JS `isPrivateIp`: anything that is not a valid public unicast literal is "private".
-pub fn is_private_ip(ip: &str) -> bool {
-    let stripped = ip.strip_prefix('[').unwrap_or(ip);
-    let h = stripped.strip_suffix(']').unwrap_or(stripped);
-    if h.contains('%') {
-        return true;
-    }
-    if let Ok(v4) = h.parse::<std::net::Ipv4Addr>() {
-        return is_private_ipv4(v4);
-    }
-    let Ok(v6) = h.parse::<std::net::Ipv6Addr>() else {
-        return true;
-    };
+fn is_private_ipv6(v6: std::net::Ipv6Addr) -> bool {
     let s = v6.segments();
     if s == [0; 8]
         || s == [0, 0, 0, 0, 0, 0, 0, 1]
@@ -209,8 +197,29 @@ pub fn is_private_ip(ip: &str) -> bool {
     embedded_ipv4(v6).is_some_and(is_private_ipv4)
 }
 
+fn is_private_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_ipv4(v4),
+        IpAddr::V6(v6) => is_private_ipv6(v6),
+    }
+}
+
+/// JS `isPrivateIp`: anything that is not a valid public unicast literal is "private".
+pub fn is_private_ip(ip: &str) -> bool {
+    if let Some(inner) = ip.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.contains('%')
+            || inner
+                .parse::<std::net::Ipv6Addr>()
+                .map_or(true, is_private_ipv6);
+    }
+    if ip.contains('%') {
+        return true;
+    }
+    ip.parse::<IpAddr>().map_or(true, is_private_addr)
+}
+
 pub fn ip_allowed(ip: IpAddr) -> bool {
-    !is_private_ip(&ip.to_string())
+    !is_private_addr(ip)
 }
 
 /// IPv4 first, the two families interleaved.
@@ -544,6 +553,9 @@ pub(crate) fn build_curl_command(
         if has_header_ctl(name) || has_header_ctl(value) {
             return Err(TransferError::Other("请求头包含非法控制字符".to_string()));
         }
+    }
+    if transfer.body.as_deref().is_some_and(|b| b.contains('\0')) {
+        return Err(TransferError::Other("请求体包含非法控制字符".to_string()));
     }
 
     let max_secs = format!("{:.3}", transfer.budget.as_secs_f64().max(0.001));
@@ -1509,6 +1521,18 @@ mod tests {
     }
 
     #[test]
+    fn is_private_ip_requires_matched_brackets_on_ipv6_only() {
+        for rejected in ["[8.8.8.8", "8.8.8.8]", "[2606:4700::1", "[8.8.8.8]", "[93.184.216.34]"] {
+            assert!(
+                is_private_ip(rejected),
+                "{rejected} must be rejected as non-public"
+            );
+        }
+        assert!(!is_private_ip("[2606:4700::1]"));
+        assert!(!is_private_ip("8.8.8.8"));
+    }
+
+    #[test]
     fn curl_command_uses_data_raw_for_at_prefixed_body() {
         let url = Url::parse("https://api.test/search").unwrap();
         let req = TransferRequest {
@@ -1528,6 +1552,20 @@ mod tests {
         assert!(
             !config.contains("data-binary"),
             "data-binary must never be emitted: {config}"
+        );
+
+        let nul_req = TransferRequest {
+            url: &url,
+            pin: "93.184.216.34".parse().unwrap(),
+            headers: Vec::new(),
+            body: Some("abc\0def".into()),
+            budget: Duration::from_secs(5),
+            connect_timeout: None,
+            max_filesize: Some(1024),
+        };
+        assert!(
+            build_curl_command(&nul_req).is_err(),
+            "NUL byte in body must be rejected before formatting curl stdin config"
         );
     }
 }

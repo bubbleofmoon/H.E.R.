@@ -49,29 +49,48 @@ function Invoke-Cleanup {
   if (-not (Test-Path -LiteralPath $list)) { return }
   $roots = @('C:\her-orch\', 'C:\her-targets\')
   $log = Join-Path $outDir "$Name.cleanup.log"
+  function Write-CleanupLog([string]$Line) {
+    [IO.File]::AppendAllText($log, "$Line`r`n", [Text.UTF8Encoding]::new($false))
+  }
+  function Remove-PlainFile([string]$FilePath) {
+    $fItem = Get-Item -LiteralPath $FilePath -Force -ErrorAction Stop
+    if ($fItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+      throw "reparse point: $FilePath"
+    }
+    if ($fItem.PSIsContainer) {
+      throw "expected plain file, found directory: $FilePath"
+    }
+    if ($fItem.Attributes -band [IO.FileAttributes]::ReadOnly) {
+      $fItem.Attributes = $fItem.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+    }
+    [IO.File]::Delete($FilePath)
+  }
   foreach ($entry in Get-Content -LiteralPath $list -Encoding UTF8) {
     $raw = $entry.Trim()
     if (-not $raw) { continue }
-    try { $full = [IO.Path]::GetFullPath($raw.Replace('/', '\')).TrimEnd('\') } catch { Add-Content -LiteralPath $log -Value "refused (bad path): $raw"; continue }
+    if ($raw -notmatch '^[A-Za-z]:[\\/]') { Write-CleanupLog "refused (not an absolute path): $raw"; continue }
+    try { $full = [IO.Path]::GetFullPath($raw.Replace('/', '\')).TrimEnd('\') } catch { Write-CleanupLog "refused (bad path): $raw"; continue }
     $inside = @($roots | Where-Object { $full.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) -and $full.Length -gt $_.Length })
-    if ($inside.Count -eq 0) { Add-Content -LiteralPath $log -Value "refused (outside C:\her-orch and C:\her-targets): $full"; continue }
-    $reparse = $null
-    $part = $full
-    while ($part) {
-      $partItem = Get-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
-      if ($partItem -and ($partItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        $reparse = $part
-        break
-      }
-      $part = Split-Path -Parent $part
-    }
-    if ($reparse) { Add-Content -LiteralPath $log -Value "refused (reparse point): $reparse"; continue }
-    $rootItem = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
-    if (-not $rootItem) { Add-Content -LiteralPath $log -Value "absent: $full"; continue }
+    if ($inside.Count -eq 0) { Write-CleanupLog "refused (outside C:\her-orch and C:\her-targets): $full"; continue }
     try {
+      $reparse = $null
+      $part = $full
+      while ($part) {
+        if (Test-Path -LiteralPath $part) {
+          $partItem = Get-Item -LiteralPath $part -Force -ErrorAction Stop
+          if ($partItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $reparse = $part
+            break
+          }
+        }
+        $part = Split-Path -Parent $part
+      }
+      if ($reparse) { Write-CleanupLog "refused (reparse point): $reparse"; continue }
+      if (-not (Test-Path -LiteralPath $full)) { Write-CleanupLog "absent: $full"; continue }
+      $rootItem = Get-Item -LiteralPath $full -Force -ErrorAction Stop
       if (-not $rootItem.PSIsContainer) {
-        Remove-Item -LiteralPath $full -Force -ErrorAction Stop
-        Add-Content -LiteralPath $log -Value "deleted: $full"
+        Remove-PlainFile $full
+        Write-CleanupLog "deleted: $full"
         continue
       }
       $pending = New-Object 'Collections.Generic.Stack[string]'
@@ -97,11 +116,11 @@ function Invoke-Cleanup {
         }
       }
       if ($reparseChild) {
-        Add-Content -LiteralPath $log -Value "refused (reparse point): $reparseChild"
+        Write-CleanupLog "refused (reparse point): $reparseChild"
         continue
       }
       foreach ($f in $files) {
-        Remove-Item -LiteralPath $f -Force -ErrorAction Stop
+        Remove-PlainFile $f
       }
       for ($i = $directories.Count - 1; $i -ge 0; $i--) {
         $d = $directories[$i]
@@ -114,8 +133,8 @@ function Invoke-Cleanup {
         }
         [IO.Directory]::Delete($d, $false)
       }
-      Add-Content -LiteralPath $log -Value "deleted: $full"
-    } catch { Add-Content -LiteralPath $log -Value "failed: $full ($($_.Exception.Message))" }
+      Write-CleanupLog "deleted: $full"
+    } catch { Write-CleanupLog "failed: $full ($($_.Exception.Message))" }
   }
 }
 
@@ -146,6 +165,7 @@ while (-not $process.WaitForExit(30000)) {
   $finished = Get-Item -LiteralPath $report -ErrorAction SilentlyContinue
   if ($finished -and $finished.Length -gt 0 -and ((Get-Date) - $finished.LastWriteTime).TotalMinutes -ge 10) {
     & taskkill.exe /PID $process.Id /T /F | Out-Null
+    $null = $process.WaitForExit(5000)
     Set-Content -LiteralPath $exitFile -Value '0' -Encoding ASCII
     # The redirected err log stays locked by this process; record the stop next to the exit file instead.
     Set-Content -LiteralPath (Join-Path $outDir "$Name.stopped.txt") -Value "report written; process stopped after 10 idle minutes" -Encoding ASCII
@@ -154,7 +174,9 @@ while (-not $process.WaitForExit(30000)) {
   }
   if ((Get-Date) -ge $deadline) {
     & taskkill.exe /PID $process.Id /T /F | Out-Null
+    $null = $process.WaitForExit(5000)
     Set-Content -LiteralPath $exitFile -Value 'timeout' -Encoding ASCII
+    Invoke-Cleanup
     exit 124
   }
 }

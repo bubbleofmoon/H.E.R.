@@ -399,6 +399,61 @@ class WinPs1CleanupTests(unittest.TestCase):
         self.assertFalse(plain_dir.exists(), 'plain nested directory should be removed')
         self.assertIn(f'deleted: {plain_dir}', log_path.read_text(encoding='utf-8'))
 
+    def test_workspace_write_cleanup_refuses_non_absolute_entries(self):
+        out = Path(tempfile.mkdtemp(prefix='codex-task-win-test-'))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        orch_root = Path(r'C:\her-orch')
+        had_orch = orch_root.exists()
+        orch_root.mkdir(parents=True, exist_ok=True)
+        if not had_orch:
+            self.addCleanup(lambda: orch_root.rmdir() if orch_root.exists() else None)
+
+        keep_dir = Path(tempfile.mkdtemp(prefix='codex-cleanup-rel-test-', dir=str(orch_root)))
+        self.addCleanup(shutil.rmtree, keep_dir, ignore_errors=True)
+        canary = keep_dir / 'keep.txt'
+        canary.write_text('keep\n', encoding='utf-8')
+
+        entries = ['relative\\path', '.\\local', 'C:drive-relative.txt', '\\slash-only']
+        log_path = self.run_cleanup(out, entries)
+
+        self.assertTrue(canary.is_file())
+        log_text = log_path.read_text(encoding='utf-8')
+        for entry in entries:
+            self.assertIn(f'refused (not an absolute path): {entry}', log_text)
+
+    def test_workspace_write_cleanup_deletes_readonly_non_ascii_tree_and_writes_utf8_no_bom_log(self):
+        out = Path(tempfile.mkdtemp(prefix='codex-task-win-test-'))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        orch_root = Path(r'C:\her-orch')
+        had_orch = orch_root.exists()
+        orch_root.mkdir(parents=True, exist_ok=True)
+        if not had_orch:
+            self.addCleanup(lambda: orch_root.rmdir() if orch_root.exists() else None)
+
+        base_dir = Path(tempfile.mkdtemp(prefix='codex-cleanup-ro-test-', dir=str(orch_root)))
+
+        def force_rmtree(path):
+            if path.exists():
+                subprocess.run(['attrib', '-R', '/S', '/D', str(path)], check=False, capture_output=True)
+                shutil.rmtree(path, ignore_errors=True)
+
+        self.addCleanup(force_rmtree, base_dir)
+        target_dir = base_dir / '中文目录'
+        ro_sub = target_dir / '只读子目录'
+        ro_sub.mkdir(parents=True)
+        ro_file = ro_sub / '只读文件.txt'
+        ro_file.write_text('readonly\n', encoding='utf-8')
+        subprocess.run(['attrib', '+R', str(ro_file)], check=True, capture_output=True)
+        subprocess.run(['attrib', '+R', str(ro_sub)], check=True, capture_output=True)
+
+        log_path = self.run_cleanup(out, [target_dir])
+
+        self.assertFalse(target_dir.exists(), 'read-only non-ASCII tree should be removed')
+        raw = log_path.read_bytes()
+        self.assertFalse(raw.startswith(b'\xef\xbb\xbf'), 'cleanup log must not have a UTF-8 BOM')
+        log_text = raw.decode('utf-8')
+        self.assertIn(f'deleted: {target_dir}', log_text)
+
 
 if __name__ == '__main__':
     unittest.main()
