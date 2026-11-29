@@ -4,8 +4,7 @@
 use super::*;
 use crate::config_tx::{CommitError, CommitOutcome, PageConfigWrite};
 use crate::social_state::{
-    self, js_string, js_string_or, js_trim, js_truthy, owner_of, policy_list, raw_config_object,
-    SocialError,
+    self, js_string, js_string_or, js_trim, owner_of, policy_list, raw_config_object, SocialError,
 };
 
 type StartStamp = (Option<crate::runtime::ConfigStamp>, Option<i64>);
@@ -30,12 +29,14 @@ pub(super) fn note_config_start(context: &RuntimeContext) {
 
 /// `GET /api/whitelist` view.
 pub(super) fn whitelist_get(context: &RuntimeContext, cfg: &Value) -> Value {
-    let list = |root: &str, kind: &str| json!(policy_list(cfg, root, kind).unwrap_or_default());
-    let mut view = json!({
-        "allow": { "private": list("allow", "private"), "groups": list("allow", "group") },
-        "deny": { "private": list("deny", "private"), "groups": list("deny", "group") },
-        "ownerQQ": owner_of(cfg),
-    });
+    let view_from = |source: &Value| {
+        let list = |root: &str, kind: &str| json!(policy_list(source, root, kind).unwrap_or_default());
+        json!({
+            "allow": { "private": list("allow", "private"), "groups": list("allow", "group") },
+            "deny": { "private": list("deny", "private"), "groups": list("deny", "group") },
+            "ownerQQ": owner_of(source),
+        })
+    };
     let start = CONFIG_START_STAMP.get().and_then(|stamps| {
         stamps
             .lock()
@@ -44,16 +45,12 @@ pub(super) fn whitelist_get(context: &RuntimeContext, cfg: &Value) -> Value {
     });
     if let Some(start) = start {
         if start != config_stamp(context) {
-            if let Ok(raw) = context.load_config_document() {
-                for field in ["allow", "deny", "ownerQQ"] {
-                    if let Some(value) = raw.get(field) {
-                        view[field] = value.clone();
-                    }
-                }
+            if let Ok(reloaded) = context.load_config() {
+                return view_from(&reloaded);
             }
         }
     }
-    view
+    view_from(cfg)
 }
 
 /// `POST /api/whitelist` HTTP adapter.
@@ -160,7 +157,63 @@ pub(super) fn security_post_tx(
     body: &str,
 ) -> Result<CommitOutcome<Value>, CommitError> {
     let body = parse_object_body(body)?;
+    let obj = body.as_object().expect("parse_object_body returns an object");
+    for (key, value) in obj {
+        match key.as_str() {
+            "interceptNotify" => {
+                if !value.is_boolean() {
+                    return Err(CommitError::plain(
+                        400,
+                        "security.interceptNotify must be true or false",
+                    ));
+                }
+            }
+            "outboundGuard" => {
+                if !value.is_boolean() {
+                    return Err(CommitError::plain(
+                        400,
+                        "security.outboundGuard must be true or false",
+                    ));
+                }
+            }
+            "requirePasswordLocally" => {
+                if !value.is_boolean() {
+                    return Err(CommitError::plain(
+                        400,
+                        "security.requirePasswordLocally must be true or false",
+                    ));
+                }
+            }
+            "confirm" => {}
+            "rehardenStateDir" => {
+                if !value.is_boolean() {
+                    return Err(CommitError::plain(
+                        400,
+                        "rehardenStateDir must be true or false",
+                    ));
+                }
+            }
+            _ => {
+                return Err(CommitError::plain(
+                    400,
+                    format!("unknown security field: {key}"),
+                ));
+            }
+        }
+    }
+    let confirm = crate::settings::confirm_field(&body)?;
     if body.get("rehardenStateDir") == Some(&json!(true)) {
+        if obj.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "interceptNotify" | "outboundGuard" | "requirePasswordLocally"
+            )
+        }) {
+            return Err(CommitError::plain(
+                400,
+                "rehardenStateDir cannot be combined with security switches",
+            ));
+        }
         let _gate = social_state::acquire_gate(context)?;
         let dir = state_dir(context).map_err(|error| CommitError::plain(503, error))?;
         let (ok, detail) = harden_state_dir(&dir);
@@ -172,12 +225,10 @@ pub(super) fn security_post_tx(
             config_diff: None,
         });
     }
-    let confirm = crate::settings::confirm_field(&body)?;
     crate::config_tx::commit_page_config(context, |ctx| {
         let unchanged = raw_config_object(ctx).map_err(SocialError::into_http)?;
         let mut file = unchanged.clone();
         crate::settings::mirror_into(ctx, &mut file).map_err(|e| (503, e))?;
-        let previous_view = security_view(&file);
         let mut next = file
             .get("security")
             .and_then(Value::as_object)
@@ -185,15 +236,9 @@ pub(super) fn security_post_tx(
             .unwrap_or_default();
         let mut fields = body.as_object().cloned().unwrap_or_default();
         fields.remove("confirm");
+        fields.remove("rehardenStateDir");
         next.extend(fields);
-        if let Some(value) = next.get("interceptNotify").cloned() {
-            if !value.is_boolean() {
-                next.insert("interceptNotify".into(), json!(js_truthy(&value)));
-            }
-        }
-        file["security"] = Value::Object(next.clone());
-        let mut view = previous_view.as_object().cloned().unwrap_or_default();
-        view.extend(next);
+        file["security"] = Value::Object(next);
         Ok(PageConfigWrite {
             carried: file.clone(),
             file,
@@ -213,14 +258,18 @@ pub(super) fn security_post_tx(
             },
             isolated_write_error_503: true,
             wake_error_prefix: "",
-            finish: Box::new(move |_, _| {
+            finish: Box::new(move |ctx, _| {
+                let effective = ctx
+                    .load_config_requiring_settings()
+                    .map_err(|error| (503, error))?;
+                let view = security_view(&effective);
                 crate::safe_println!(
                     "[console] 管理台已将本次调整的安全拦截提示通知策略写入硬盘并生效，当前开关取值（interceptNotify={}）",
                     view.get("interceptNotify")
                         .map(js_string)
                         .unwrap_or_default()
                 );
-                Ok(json!({ "ok": true, "security": Value::Object(view) }))
+                Ok(json!({ "ok": true, "security": view }))
             }),
         })
     })

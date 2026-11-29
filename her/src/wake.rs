@@ -29,6 +29,7 @@ pub fn wake_priority(reason: &str) -> i32 {
         "nameMention" => 70,
         "keyword" => 60,
         "anyMessage" => 50,
+        "reminder" => 45,
         "replyCheck" => 40,
         "timeout" => 30,
         "proactiveCheck" => 20,
@@ -272,9 +273,6 @@ impl WakeScheduler {
             return reason.map(|r| self.schedule_wake(r, now)).unwrap_or(Outcome::Skipped("no trigger"));
         };
         let old_deadline = self.pending_wake_at;
-        if !self.is_busy(now) && self.message_wake_first_at.is_none() {
-            self.message_wake_first_at = Some(now);
-        }
         let out = reason.map(|r| self.schedule_wake(r, now)).unwrap_or(Outcome::Skipped("no trigger"));
         if self.pending_wake_at.is_some() && reason.is_some_and(|r|urgent || !is_timer_reason(r)) {
             self.message_wake_first_at.get_or_insert(now);
@@ -570,10 +568,17 @@ impl WakeScheduler {
 
         for item in &timers {
             match item.reason.as_str() {
-                "timeout" => {
-                    self.setup_sleep_timer(now);
-                    timer_count += 1;
-                }
+                "timeout" => match self.setup_sleep_timer(now) {
+                    Outcome::FireNow(_) => {
+                        self.sleep_at = Some(now);
+                        timer_count += 1;
+                    }
+                    Outcome::Armed => {
+                        timer_count += 1;
+                    }
+                    Outcome::Skipped(_) => {}
+                    _ => {}
+                },
                 "replyCheck" => {
                     self.schedule_reply_check(now, recent_self);
                     timer_count += 1;
@@ -1415,6 +1420,10 @@ mod tests {
         assert_eq!(wake_priority("keyword:小鲸鱼"), 60);
         assert_eq!(wake_priority("atMention"), 90);
         assert!(wake_priority("atMention") > wake_priority("keyword:x"));
+        assert!(wake_priority("reminder:rem-1") > wake_priority("replyCheck"));
+        assert!(wake_priority("replyCheck") > wake_priority("timeout"));
+        assert!(wake_priority("timeout") > wake_priority("proactiveCheck"));
+        assert!(wake_priority("reminder:rem-1") < 60);
     }
 
     #[test]
@@ -1809,5 +1818,45 @@ mod tests {
         let now = 20 * 60 * 1000;
         assert!(s.proactive_should_fire(now, 0.0, 0, 0));
         assert!(!s.proactive_should_fire(now, 0.99, 0, 0), "rand 超过概率不唤醒");
+    }
+
+    #[test]
+    fn replay_pending_fires_expired_timeout_immediately() {
+        let mut s = sched();
+        s.pending.push_back(PendingWake {
+            reason: "timeout".into(),
+            seq: 0,
+        });
+        s.wc.infinite = false;
+        s.wc.sleep_until = Some("2026-10-21T04:00:00.000Z".into());
+        let now = parse_iso_ms("2026-10-21T05:00:00.000Z").unwrap();
+
+        let out = s.replay_pending(now, &[], &[]);
+        assert_eq!(out, ReplayOutcome::Timers { count: 1 });
+        assert_eq!(s.sleep_at, Some(now));
+        assert_eq!(s.fire_due(now), vec!["timeout".to_string()]);
+
+        let mut skipped = sched();
+        skipped.pending.push_back(PendingWake {
+            reason: "timeout".into(),
+            seq: 0,
+        });
+        skipped.wc.infinite = true;
+        assert_eq!(skipped.replay_pending(now, &[], &[]), ReplayOutcome::Timers { count: 0 });
+        assert_eq!(skipped.sleep_at, None);
+    }
+
+    #[test]
+    fn incoming_non_triggering_message_does_not_pin_message_wake_first_at() {
+        let mut s = sched();
+        s.cfg.reply_wake_quiet_ms = Some(3_000);
+        let t0 = 1_000_000;
+        assert_eq!(s.incoming(None, t0, false, false), Outcome::Skipped("no trigger"));
+        assert_eq!(s.message_wake_first_at, None);
+
+        let t1 = t0 + 35_000;
+        assert_eq!(s.incoming(Some("anyMessage"), t1, false, false), Outcome::Armed);
+        assert_eq!(s.message_wake_first_at, Some(t1));
+        assert_eq!(s.pending_wake_at, Some(t1 + 3_000));
     }
 }

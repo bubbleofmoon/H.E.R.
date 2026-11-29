@@ -4095,13 +4095,29 @@ pub(crate) fn voice_config_number(value: &Value) -> f64 {
     agent::js_number(Some(value))
 }
 
+/// Checked numeric coercion for live voice settings and duration warnings: rejects `null`,
+/// booleans, empty/whitespace strings, non-scalar values, and non-finite numbers.
+pub(crate) fn checked_voice_config_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(_) => {
+            let number = voice_config_number(value);
+            number.is_finite().then_some(number)
+        }
+        Value::String(text) if !text.trim_matches(social_policy_js_trim_char).is_empty() => {
+            let number = voice_config_number(value);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn warn_configured_voice_duration(cfg: &Value) {
     static WARNED_SECONDS: std::sync::Mutex<Option<HashSet<u64>>> = std::sync::Mutex::new(None);
 
     let Some(raw) = crate::settings::VOICE_MAX_SECONDS.found_in(cfg) else { return };
-    let seconds = voice_config_number(raw);
+    let Some(seconds) = checked_voice_config_number(raw) else { return };
     let ceiling = crate::voice::QQ_MAX_SECONDS;
-    if seconds > ceiling {
+    if seconds.is_finite() && seconds > ceiling {
         let Ok(mut warned_seconds) = WARNED_SECONDS.try_lock() else { return };
         let first_warning = warned_seconds.get_or_insert_with(HashSet::new).insert(seconds.to_bits());
         drop(warned_seconds);

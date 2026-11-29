@@ -581,3 +581,42 @@ fn rollout_writes_preserve_legacy_gaps_outside_the_changed_allow_kind() {
     assert_eq!(status, 200, "the scope action repairs the inherited gap: {reply}");
     assert_eq!(reply["scope"]["notAllowed"], json!([]));
 }
+
+#[test]
+fn security_post_rejects_unknown_keys_null_and_non_bools_and_strips_reharden() {
+    let (root, context) = security_fixture("security post strict");
+    let before = std::fs::read(root.0.join("config/config.json")).unwrap();
+
+    // Unknown keys rejected with 400.
+    let (status, reply) = post(&context, "/api/security", json!({"extra": true, "confirm": true}));
+    assert_eq!(status, 400, "unknown key must return 400: {reply}");
+
+    // null and non-booleans rejected with 400 (no js_truthy coercion).
+    for bad in [
+        json!({"interceptNotify": null, "confirm": true}),
+        json!({"interceptNotify": "off", "confirm": true}),
+        json!({"outboundGuard": null, "confirm": true}),
+        json!({"requirePasswordLocally": null, "confirm": true}),
+        json!({"requirePasswordLocally": 1, "confirm": true}),
+        json!({"rehardenStateDir": "yes"}),
+    ] {
+        let (status, reply) = post(&context, "/api/security", bad.clone());
+        assert_eq!(status, 400, "{bad} must return 400: {reply}");
+    }
+    assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), before);
+
+    // Store outboundGuard=false first, then update interceptNotify with rehardenStateDir=false:
+    // rehardenStateDir must be stripped and returned view must reflect effective stored config.
+    let (status, reply) = post(&context, "/api/security", json!({"outboundGuard": false, "confirm": true}));
+    assert_eq!(status, 200, "{reply}");
+    let (status, reply) = post(
+        &context,
+        "/api/security",
+        json!({"interceptNotify": false, "rehardenStateDir": false, "confirm": true}),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert!(reply["security"].get("rehardenStateDir").is_none(), "{reply}");
+    assert!(stored_config(&root)["security"].get("rehardenStateDir").is_none());
+    assert_eq!(reply["security"]["interceptNotify"], json!(false), "{reply}");
+    assert_eq!(reply["security"]["outboundGuard"], json!(false), "{reply}");
+}
