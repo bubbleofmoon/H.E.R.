@@ -991,7 +991,247 @@ impl Rig {
     }
 
     fn ledger(&self) -> Vec<Value> {
-        self.data_lines("turn-ledger.jsonl")
+        let db_path = self.root.join("data/conversations.db");
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return self.data_lines("turn-ledger.jsonl");
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(5000));
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if version != 3 {
+            return self.data_lines("turn-ledger.jsonl");
+        }
+        let mut records = Vec::new();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, key, backend, reserved2, reason, wake_claim, budget, epoch, epochs,
+                    session_id, inbound, begun_at, started_at, resumed_from, tools, state,
+                    outcome_reason, pause_reason, pause_detail, paused_at, last_pause_reason,
+                    pause_notified, resolution_notified, notification_intent, resolution,
+                    resolution_by, resolution_applied, ended_at, reattaching
+             FROM turn_ledger_turns ORDER BY begun_order ASC",
+        ) else {
+            return records;
+        };
+        let rows: Vec<_> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, Option<i64>>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, String>(15)?,
+                    r.get::<_, String>(16)?,
+                    r.get::<_, String>(17)?,
+                    r.get::<_, String>(18)?,
+                    r.get::<_, Option<i64>>(19)?,
+                    r.get::<_, String>(20)?,
+                    r.get::<_, i64>(21)? != 0,
+                    r.get::<_, i64>(22)? != 0,
+                    r.get::<_, i64>(23)? != 0,
+                    r.get::<_, Option<String>>(24)?,
+                    r.get::<_, String>(25)?,
+                    r.get::<_, i64>(26)? != 0,
+                    r.get::<_, Option<i64>>(27)?,
+                    r.get::<_, i64>(28)? != 0,
+                ))
+            })
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        for (
+            id, key, backend, reserved2, reason, wake_claim, budget, epoch, epochs_raw,
+            session_id, inbound_raw, begun_at, started_at, resumed_from, tools_raw, state,
+            outcome_reason, _pause_reason, pause_detail, paused_at, last_pause_reason,
+            pause_notified, resolution_notified, notification_intent, resolution,
+            resolution_by, resolution_applied, ended_at, reattaching,
+        ) in rows
+        {
+            let epochs: Vec<String> = serde_json::from_str(&epochs_raw).unwrap_or_default();
+            let inbound: Vec<String> = serde_json::from_str(&inbound_raw).unwrap_or_default();
+            let tools: Vec<Value> = serde_json::from_str(&tools_raw).unwrap_or_default();
+            let mut begun = json!({
+                "k": "begun", "turn": id, "t": begun_at, "key": key,
+                "backend": backend, "reason": reason,
+                "epoch": epochs.first().cloned().unwrap_or(epoch),
+                "sessionId": session_id, "inbound": inbound,
+                "resumedFrom": resumed_from,
+            });
+            if reserved2 {
+                begun["mode"] = json!("reserved2");
+            }
+            records.push(begun);
+            for ep in epochs.iter().skip(1) {
+                records.push(json!({"k":"epoch","turn":id,"t":begun_at,"epoch":ep}));
+            }
+            if let Some(claim) = wake_claim.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                records.push(json!({"k":"wake_claim","turn":id,"t":begun_at,"claim":claim}));
+            }
+            if let Some(b) = budget.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                records.push(b);
+            }
+            if let Some(s_at) = started_at {
+                records.push(json!({"k":"started","turn":id,"t":s_at}));
+            }
+            if let Ok(mut astmt) = conn.prepare(
+                "SELECT rpc_id, session_id, at, accepted, dsh_turn, layers
+                 FROM turn_ledger_attempts WHERE turn_id=?1 ORDER BY id ASC",
+            ) {
+                let attempts: Vec<_> = astmt
+                    .query_map([&id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)? != 0,
+                            r.get::<_, Option<i64>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    })
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect();
+                for (rpc_id, sess, at, accepted, dsh_turn, layers) in attempts {
+                    let mut rec = json!({"k":"attempt","turn":id,"t":at,"rpcId":rpc_id,"sessionId":sess});
+                    if let Some(l) = layers.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                        rec["layers"] = l;
+                    }
+                    records.push(rec);
+                    if accepted {
+                        records.push(json!({"k":"accepted","turn":id,"t":at,"rpcId":rpc_id}));
+                    }
+                    if let Some(dt) = dsh_turn {
+                        records.push(json!({"k":"dsh_turn","turn":id,"t":at,"rpcId":rpc_id,"dshTurn":dt}));
+                    }
+                }
+            }
+            if !tools.is_empty() {
+                records.push(json!({"k":"tools","turn":id,"t":begun_at,"tools":tools}));
+            }
+            if reattaching {
+                records.push(json!({"k":"reattach","turn":id,"t":begun_at}));
+            }
+            if paused_at.is_some() {
+                records.push(json!({
+                    "k":"unknown","turn":id,"t":paused_at.unwrap_or(begun_at),
+                    "reason":last_pause_reason,"detail":pause_detail,"notify":notification_intent
+                }));
+            }
+            if pause_notified {
+                records.push(json!({"k":"pause_notified","turn":id,"t":begun_at}));
+            }
+            if let Ok(mut nstmt) = conn.prepare(
+                "SELECT at, verdict, detail, rpc_id, outcome FROM turn_ledger_notes WHERE turn_id=?1 ORDER BY id ASC",
+            ) {
+                let notes: Vec<_> = nstmt
+                    .query_map([&id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                        ))
+                    })
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect();
+                for (at, verdict, detail, rpc_id, outcome) in notes {
+                    let mut rec = json!({"k":"verified","turn":id,"t":at,"verdict":verdict,"detail":detail});
+                    if let Some(r) = rpc_id {
+                        rec["rpcId"] = json!(r);
+                    }
+                    if let Some(o) = outcome {
+                        rec["outcome"] = json!(o);
+                    }
+                    records.push(rec);
+                }
+            }
+            if state == "resolved" {
+                records.push(json!({"k":"resolved","turn":id,"t":ended_at.unwrap_or(begun_at),"action":resolution,"by":resolution_by}));
+            } else if matches!(state.as_str(), "completed" | "failed" | "cancelled" | "abandoned" | "resumed") {
+                records.push(json!({"k":"ended","turn":id,"t":ended_at.unwrap_or(begun_at),"outcome":state,"reason":outcome_reason}));
+            }
+            if resolution_applied {
+                records.push(json!({"k":"applied","turn":id,"t":ended_at.unwrap_or(begun_at)}));
+            }
+            if resolution_notified {
+                records.push(json!({"k":"resolution_notified","turn":id,"t":ended_at.unwrap_or(begun_at)}));
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT key, old_session, new_session, reason, at FROM turn_ledger_replacements ORDER BY id ASC") {
+            let rows: Vec<_> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect();
+            for (k, old_s, new_s, reason, at) in rows {
+                records.push(json!({"k":"replaced","t":at,"key":k,"oldSession":old_s,"newSession":new_s,"reason":reason}));
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT at, key, why, policy, mode FROM turn_ledger_resets ORDER BY seq ASC") {
+            let rows: Vec<_> = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?)))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect();
+            for (at, k, why, policy, mode) in rows {
+                let mut rec = json!({"k":"reset","t":at,"key":k});
+                if let Some(w) = why { rec["why"] = json!(w); }
+                if let Some(p) = policy.and_then(|s| serde_json::from_str::<Value>(&s).ok()) { rec["policy"] = p; }
+                if let Some(m) = mode { rec["mode"] = json!(m); }
+                records.push(rec);
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT conversation, event_key, at FROM turn_ledger_held ORDER BY id ASC") {
+            let rows: Vec<_> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect();
+            for (conv, evt, at) in rows {
+                records.push(json!({"k":"held","t":at,"key":conv,"inbound":[evt]}));
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT conversation, event_key, at FROM turn_ledger_ended_holds") {
+            let rows: Vec<_> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect();
+            for (conv, evt, at) in rows {
+                records.push(json!({"k":"ended","held":true,"t":at,"key":conv,"inbound":[evt]}));
+            }
+        }
+        records
     }
 }
 

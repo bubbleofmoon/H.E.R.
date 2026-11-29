@@ -89,6 +89,159 @@ fn read_locked_or_default(path: &Path) -> String {
     )
 }
 
+fn open_v3_test_db(root: &Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
+    db.busy_timeout(Duration::from_millis(5000)).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation TEXT NOT NULL, UNIQUE(conversation,generation));
+         CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), conversation TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT NOT NULL DEFAULT '');
+         CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn ON turns(conversation) WHERE state='running';
+         CREATE TABLE IF NOT EXISTS model_attempts (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id), model TEXT NOT NULL, endpoint TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, response TEXT);
+         CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT REFERENCES model_attempts(id), kind TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS tool_runs (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT NOT NULL REFERENCES model_attempts(id), call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT, UNIQUE(attempt_id,call_id));
+         CREATE TABLE IF NOT EXISTS turn_ledger_turns (id TEXT PRIMARY KEY, begun_order INTEGER NOT NULL, key TEXT NOT NULL, backend TEXT NOT NULL, reserved2 INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', wake_claim TEXT, budget TEXT, epoch TEXT NOT NULL DEFAULT '', epochs TEXT NOT NULL DEFAULT '[]', session_id TEXT NOT NULL DEFAULT '', inbound TEXT NOT NULL DEFAULT '[]', begun_at INTEGER NOT NULL, started_at INTEGER, resumed_from TEXT, tools TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL, outcome_reason TEXT NOT NULL DEFAULT '', pause_reason TEXT NOT NULL DEFAULT '', pause_detail TEXT NOT NULL DEFAULT '', paused_at INTEGER, last_pause_reason TEXT NOT NULL DEFAULT '', pause_notified INTEGER NOT NULL DEFAULT 0, resolution_notified INTEGER NOT NULL DEFAULT 0, notification_intent INTEGER NOT NULL DEFAULT 0, resolution TEXT, resolution_by TEXT NOT NULL DEFAULT '', resolution_applied INTEGER NOT NULL DEFAULT 0, ended_at INTEGER, reattaching INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS turn_ledger_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE, rpc_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, accepted INTEGER NOT NULL DEFAULT 0, dsh_turn INTEGER, layers TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE, at INTEGER NOT NULL, verdict TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', rpc_id TEXT, outcome TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_replacements (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, old_session TEXT NOT NULL, new_session TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL, at INTEGER NOT NULL, key TEXT NOT NULL, why TEXT, policy TEXT, mode TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_held (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_ended_holds (conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (conversation, event_key));
+         CREATE TABLE IF NOT EXISTS recovery_reported (event_key TEXT PRIMARY KEY, reported_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT OR IGNORE INTO turn_ledger_meta(key, value) VALUES('legacy_migrated', '1');
+         PRAGMA user_version=3;",
+    )
+    .unwrap();
+    db
+}
+
+fn read_sqlite_ledger(root: &Path) -> Vec<Value> {
+    let db_path = root.join("data/conversations.db");
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Vec::new();
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
+    if conn
+        .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        != 3
+    {
+        return Vec::new();
+    }
+    let mut records = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, key, backend, reserved2, reason, wake_claim, budget, epoch, epochs,
+                session_id, inbound, begun_at, started_at, resumed_from, tools, state,
+                outcome_reason, pause_detail, paused_at, last_pause_reason, ended_at
+         FROM turn_ledger_turns ORDER BY begun_order ASC",
+    ) {
+        let rows: Vec<_> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, Option<i64>>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, String>(15)?,
+                    r.get::<_, String>(16)?,
+                    r.get::<_, String>(17)?,
+                    r.get::<_, Option<i64>>(18)?,
+                    r.get::<_, String>(19)?,
+                    r.get::<_, Option<i64>>(20)?,
+                ))
+            })
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        for (
+            id,
+            key,
+            backend,
+            reserved2,
+            reason,
+            wake_claim,
+            budget,
+            epoch,
+            _epochs,
+            session_id,
+            inbound_raw,
+            begun_at,
+            started_at,
+            resumed_from,
+            _tools,
+            state,
+            outcome_reason,
+            pause_detail,
+            paused_at,
+            last_pause_reason,
+            ended_at,
+        ) in rows
+        {
+            let mut begun = json!({"k":"begun","turn":id,"t":begun_at,"key":key,"backend":backend,"reason":reason,"epoch":epoch,"sessionId":session_id,"inbound":serde_json::from_str::<Value>(&inbound_raw).unwrap_or_else(|_| json!([])),"resumedFrom":resumed_from});
+            if reserved2 {
+                begun["mode"] = json!("reserved2");
+            }
+            records.push(begun);
+            if let Some(c) = wake_claim.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                records.push(json!({"k":"wake_claim","turn":id,"t":begun_at,"claim":c}));
+            }
+            if let Some(b) = budget.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                records.push(b);
+            }
+            if let Some(s) = started_at {
+                records.push(json!({"k":"started","turn":id,"t":s}));
+            }
+            if paused_at.is_some() {
+                records.push(json!({"k":"unknown","turn":id,"t":paused_at.unwrap_or(begun_at),"reason":last_pause_reason,"detail":pause_detail}));
+            }
+            if matches!(
+                state.as_str(),
+                "completed" | "failed" | "cancelled" | "abandoned" | "resumed"
+            ) {
+                records.push(json!({"k":"ended","turn":id,"t":ended_at.unwrap_or(begun_at),"outcome":state,"reason":outcome_reason}));
+            }
+        }
+    }
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT conversation, event_key, at FROM turn_ledger_held ORDER BY id ASC")
+    {
+        let rows: Vec<_> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        for (conv, evt, at) in rows {
+            records.push(json!({"k":"held","t":at,"key":conv,"inbound":[evt]}));
+        }
+    }
+    records
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -972,8 +1125,8 @@ impl Drop for Rig {
                 );
             }
             eprintln!(
-                "---- turn ledger ----\n{}",
-                fs::read_to_string(self.root.join("data/turn-ledger.jsonl")).unwrap_or_default()
+                "---- turn ledger ----\n{:?}",
+                read_sqlite_ledger(&self.root)
             );
         }
         lock(&self.model.inner).shutting_down = true;
@@ -1504,9 +1657,8 @@ fn scheduling_first_typing_budget_subtracts_time_already_spent_in_the_turn() {
     let mut started_at = None;
     assert!(
         wait_for(LONG, || {
-            started_at = read_locked_or_default(&rig.root.join("data/turn-ledger.jsonl"))
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            started_at = read_sqlite_ledger(&rig.root)
+                .into_iter()
                 .filter(|record| record["k"] == "started")
                 .filter_map(|record| record["t"].as_i64())
                 .max();
@@ -1790,9 +1942,15 @@ fn scheduling_signed_quote_with_string_sender_identity_wakes_actual_conversation
 #[test]
 fn scheduling_timer_held_by_recovery_is_released_without_new_ingress() {
     let mut rig = Rig::new("timer-held");
-    fs::write(rig.root.join("data/turn-ledger.jsonl"), format!("{}\n{}\n",
-        json!({"k":"begun","turn":"paused-before-wake","key":GROUP_KEY,"t":now_ms(),"backend":"dsh","epoch":"old","inbound":[]}),
-        json!({"k":"unknown","turn":"paused-before-wake","t":now_ms(),"reason":"test-unproven","detail":"synthetic paused recovery"}))).unwrap();
+    let db = open_v3_test_db(&rig.root);
+    let t = now_ms();
+    db.execute(
+        "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, epoch, epochs, inbound, begun_at, state, paused_at, pause_reason, last_pause_reason, pause_detail)
+         VALUES('paused-before-wake', 1, ?1, 'dsh', 'old', '[\"old\"]', '[]', ?2, 'paused', ?2, 'test-unproven', 'test-unproven', 'synthetic paused recovery')",
+        rusqlite::params![GROUP_KEY, t],
+    )
+    .unwrap();
+    drop(db);
     let path = rig.root.join("data/social-v2.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["conversations"][GROUP_KEY]["wakeConfig"]["infinite"] = json!(false);
@@ -1804,10 +1962,11 @@ fn scheduling_timer_held_by_recovery_is_released_without_new_ingress() {
         hold: false,
     });
     rig.start_candidate(vec![]);
-    assert!(wait_for(Duration::from_secs(6), || read_locked(
-        &rig.root.join("data/turn-ledger.jsonl")
-    )
-    .contains("\"k\":\"held\"")));
+    assert!(wait_for(Duration::from_secs(6), || {
+        fs::read_to_string(rig.root.join("candidate-out.log"))
+            .unwrap_or_default()
+            .contains("turn ended: Held { blocking_turn: \"paused-before-wake\" }")
+    }));
     assert!(rig.model.applied().is_empty());
     let resolved = rig.console(
         "POST",
@@ -2447,9 +2606,8 @@ fn hf136_observation_budget_sleeps_once_and_restart_does_not_reopen() {
             "restart must witness durable ingress settlement"
         );
         let ends = |root: &Path| {
-            read_locked(&root.join("data/turn-ledger.jsonl"))
-                .lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            read_sqlite_ledger(root)
+                .into_iter()
                 .filter(|r| r["k"] == "ended")
                 .collect::<Vec<_>>()
         };
@@ -2588,10 +2746,7 @@ fn engage_window_end_is_a_clean_sleep_with_one_terminal_record() {
         "{results:?}"
     );
     assert_eq!(last["nextAction"], "end_turn");
-    let records: Vec<Value> = read_locked(&rig.root.join("data/turn-ledger.jsonl"))
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect();
+    let records = read_sqlite_ledger(&rig.root);
     let ends: Vec<&Value> = records.iter().filter(|r| r["k"] == "ended").collect();
     assert_eq!(ends.len(), 1, "{ends:?}");
     assert_eq!(ends[0]["reason"], "observationSleep");
@@ -2658,10 +2813,8 @@ fn harness_exhausted_wait_completes_as_observation_sleep_and_rearms_deadline() {
     assert_eq!(waits[1].1["waitLimitReached"], true);
     assert_eq!(waits[1].1["nextAction"], "end_turn");
 
-    let ledger = read_locked(&rig.root.join("data/turn-ledger.jsonl"));
-    let ends: Vec<Value> = ledger
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+    let ends: Vec<Value> = read_sqlite_ledger(&rig.root)
+        .into_iter()
         .filter(|record| record["k"] == "ended")
         .collect();
     assert_eq!(ends.len(), 1, "{ends:?}");
@@ -2749,13 +2902,11 @@ fn paused_turn(rig: &mut Rig, id: i64) -> String {
 }
 
 fn seed_paused(rig: &Rig, key: &str, reason: &str, at: i64) {
-    let records = [
-        json!({"k":"begun","turn":"turn-hf84-synthetic","t":at-600_000,"key":key,"epoch":"synthetic","inbound":[]}),
-        json!({"k":"unknown","turn":"turn-hf84-synthetic","t":at,"reason":reason,"detail":"synthetic pause"}),
-    ];
-    fs::write(
-        rig.root.join("data/turn-ledger.jsonl"),
-        records.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    let db = open_v3_test_db(&rig.root);
+    db.execute(
+        "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, epoch, epochs, inbound, begun_at, state, paused_at, pause_reason, last_pause_reason, pause_detail)
+         VALUES('turn-hf84-synthetic', 1, ?1, 'dsh', 'synthetic', '[\"synthetic\"]', '[]', ?2, 'paused', ?3, ?4, ?4, 'synthetic pause')",
+        rusqlite::params![key, at - 600_000, at, reason],
     )
     .unwrap();
 }
@@ -2984,12 +3135,13 @@ fn hf84_auto_abandon_waits_until_timeout_revokes_unknown_sends_and_notifies_once
     let origin = now_ms();
     rig.patch_config(|c| c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(1));
     seed_paused(&rig, GROUP_KEY, "send-unresolved", origin);
-    let mut ledger = fs::OpenOptions::new()
-        .append(true)
-        .open(rig.root.join("data/turn-ledger.jsonl"))
-        .unwrap();
-    writeln!(ledger, "{}", json!({"k":"unknown","turn":"turn-hf84-synthetic","t":origin+49_000,"reason":"send-unresolved","detail":"probe repeated"})).unwrap();
-    drop(ledger);
+    let db = open_v3_test_db(&rig.root);
+    db.execute(
+        "UPDATE turn_ledger_turns SET pause_detail='probe repeated' WHERE id='turn-hf84-synthetic'",
+        [],
+    )
+    .unwrap();
+    drop(db);
     rig.epoch = Some(origin + 50_000);
     rig.start_candidate(vec![]);
     assert!(
@@ -3385,13 +3537,7 @@ fn an_unreadable_send_ledger_pauses_the_finished_turn_and_rotates_the_token() {
     rig.start_candidate(vec![]);
     // The console's own turn view reads the same ledger and refuses while it is torn, so observe the verdict
     // recovery recorded in the turn ledger.
-    let ledger = rig.root.join("data/turn-ledger.jsonl");
-    let records = || -> Vec<Value> {
-        read_locked(&ledger)
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect()
-    };
+    let records = || -> Vec<Value> { read_sqlite_ledger(&rig.root) };
     assert!(
         wait_for(LONG, || records().iter().any(|r| r["k"]
             == json!("unknown")
@@ -3482,15 +3628,20 @@ fn recall_hits_count_once_per_accepted_delivery_and_not_for_a_refused_attempt() 
 fn historic_open_dsh_turn_pauses_safely_without_rpc() {
     let mut rig = Rig::new("historic-open-dsh");
     let t = now_ms();
-    fs::write(
-        rig.root.join("data/turn-ledger.jsonl"),
-        format!(
-            "{}\n{}\n",
-            json!({"k":"begun","turn":"historic-dsh-turn","key":GROUP_KEY,"t":t,"backend":"dsh","epoch":"old-epoch","inbound":[]}),
-            json!({"k":"attempt","turn":"historic-dsh-turn","t":t+1,"rpcId":"rpc-old","sessionId":"sess-old"})
-        ),
+    let db = open_v3_test_db(&rig.root);
+    db.execute(
+        "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, epoch, epochs, session_id, inbound, begun_at, state)
+         VALUES('historic-dsh-turn', 1, ?1, 'dsh', 'old-epoch', '[\"old-epoch\"]', 'sess-old', '[]', ?2, 'attempted')",
+        rusqlite::params![GROUP_KEY, t],
     )
     .unwrap();
+    db.execute(
+        "INSERT INTO turn_ledger_attempts(turn_id, rpc_id, session_id, at)
+         VALUES('historic-dsh-turn', 'rpc-old', 'sess-old', ?1)",
+        [t + 1],
+    )
+    .unwrap();
+    drop(db);
     rig.start_candidate(vec![]);
     assert!(
         wait_for(LONG, || rig.view()["paused"].as_array().is_some_and(|p| p

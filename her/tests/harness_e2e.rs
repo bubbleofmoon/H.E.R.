@@ -486,25 +486,23 @@ fn interrupted_harness_accepted_send_requires_confirmation_before_retry() {
         .find(|r| r["k"] == "begun")
         .unwrap();
     let id = turn["turn"].as_str().unwrap();
-    for (file, records) in [
-        (
-            "turn-ledger.jsonl",
-            rig.ledger()
-                .into_iter()
-                .filter(|r| !(r["turn"] == id && r["k"] == "ended"))
-                .collect::<Vec<_>>(),
-        ),
-        (
-            "send-outbox.jsonl",
-            rig.data_lines("send-outbox.jsonl")
-                .into_iter()
-                .filter(|r| !matches!(r["k"].as_str(), Some("confirmed")))
-                .collect(),
-        ),
-    ] {
-        let text = records.iter().map(|r| format!("{r}\n")).collect::<String>();
-        fs::write(rig.root.join("data").join(file), text).unwrap();
-    }
+    let db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
+    db.execute(
+        "UPDATE turn_ledger_turns SET state='running', outcome_reason='', ended_at=NULL WHERE id=?1",
+        [id],
+    )
+    .unwrap();
+    drop(db);
+    let outbox_records: Vec<Value> = rig
+        .data_lines("send-outbox.jsonl")
+        .into_iter()
+        .filter(|r| !matches!(r["k"].as_str(), Some("confirmed")))
+        .collect();
+    let outbox_text = outbox_records
+        .iter()
+        .map(|r| format!("{r}\n"))
+        .collect::<String>();
+    fs::write(rig.root.join("data/send-outbox.jsonl"), outbox_text).unwrap();
     rig.start();
     assert!(wait_for(LONG, || rig.console("GET", "/api/turns", None).1
         ["pausedCount"]
@@ -1867,7 +1865,7 @@ fn version_one_plain_chat_history_migrates_without_rewriting_its_append_only_fac
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     let old_payloads: Vec<String> = db
         .prepare("SELECT payload FROM events WHERE turn_id='legacy-turn' ORDER BY seq")

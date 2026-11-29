@@ -636,8 +636,7 @@ impl TurnEngine {
         token: &str,
     ) -> Result<ReservedEpochCancel, String> {
         let epoch = crate::send_outbox::token_epoch(token);
-        let records = crate::turn_ledger::read_records(context)?;
-        let (turns, _) = crate::turn_ledger::fold(&records);
+        let turns = crate::turn_ledger::read_turns(context)?;
         let mut open_harness = false;
         for turn in turns
             .into_iter()
@@ -665,8 +664,7 @@ impl TurnEngine {
         } else {
             Some(crate::social_state::ensure_or_rotate(context, key, true)?)
         };
-        if let Ok(records) = crate::turn_ledger::read_records(context) {
-            let (turns, _) = crate::turn_ledger::fold(&records);
+        if let Ok(turns) = crate::turn_ledger::read_turns(context) {
             for turn in turns
                 .into_iter()
                 .filter(|t| t.key == key && t.state.is_open() && t.backend != "harness")
@@ -684,8 +682,7 @@ impl TurnEngine {
         reason: &str,
     ) -> Result<Option<String>, String> {
         let token = crate::social_state::ensure_or_rotate(context, key, true)?;
-        if let Ok(records) = crate::turn_ledger::read_records(context) {
-            let (turns, _) = crate::turn_ledger::fold(&records);
+        if let Ok(turns) = crate::turn_ledger::read_turns(context) {
             for turn in turns
                 .into_iter()
                 .filter(|t| t.key == key && t.state.is_open() && t.backend != "harness")
@@ -938,17 +935,14 @@ impl TurnEngine {
             Ok(token) => token,
             Err(LedgerAdmissionError::Held {
                 blocking_turn,
-                mut record,
+                inbound: held_inbound,
             }) => {
                 if (harness || matches!(&adapter, Adapter::PinnedCli { .. }))
                     && self.dispatch_expired(active.dispatch_deadline)
                 {
-                    record["k"] = serde_json::json!("ended");
-                    record["t"] = serde_json::json!(crate::turn_ledger::now_ms());
-                    record["held"] = serde_json::json!(true);
-                    record["outcome"] = serde_json::json!("cancelled");
-                    record["reason"] = serde_json::json!("turnTimeout");
-                    if let Err(err) = crate::turn_ledger::append_record(&self.context, &record) {
+                    if let Err(err) =
+                        crate::turn_ledger::record_ended_hold(&self.context, &active.key, &held_inbound)
+                    {
                         return TurnOutcome::bridge_failure(
                             adapter_id,
                             None,
@@ -1029,23 +1023,11 @@ impl TurnEngine {
         });
 
         let prepared = (|| -> Result<(), String> {
-            let turn_id = active
+            let recorder = active
                 .recorder
                 .as_ref()
-                .ok_or("missing turn recorder")?
-                .id
-                .clone();
-            crate::turn_ledger::append_record(
-                &self.context,
-                &serde_json::json!({
-                    "k": "budget",
-                    "turn": turn_id,
-                    "t": active.turn_began,
-                    "deadline": deadline,
-                    "capMs": cap_ms,
-                    "ceiling": ceiling,
-                }),
-            )?;
+                .ok_or("missing turn recorder")?;
+            recorder.set_budget(active.turn_began, deadline, cap_ms, ceiling)?;
             if let Some((at, previous)) = active.dispatch_wake.take() {
                 active.claimed_wake = Some((at, previous.clone()));
                 let claim = serde_json::json!({ "at": at, "previous": previous });
@@ -1370,23 +1352,11 @@ impl TurnEngine {
                     .map(|(_, id)| serde_json::json!({ "messageId": id }))
             })
             .collect();
-        let records = crate::turn_ledger::read_records(&self.context)?;
-        let (turns, _) = crate::turn_ledger::fold(&records);
-        if let Some(blocking) = crate::turn_ledger::blocking_turn(&turns, &active.key) {
-            let record = serde_json::json!({
-                "k": "held",
-                "turn": crate::turn_ledger::mint_id("held-"),
-                "t": crate::turn_ledger::now_ms(),
-                "key": active.key,
-                "backend": backend,
-                "inbound": inbound,
-                "reason": active.reason,
-                "blockedBy": blocking.id,
-            });
-            crate::turn_ledger::append_record(&self.context, &record)?;
+        if let Some(blocking) = crate::turn_ledger::blocking_turn_for(&self.context, &active.key)? {
+            crate::turn_ledger::record_held(&self.context, &active.key, &inbound)?;
             return Err(LedgerAdmissionError::Held {
-                blocking_turn: blocking.id.clone(),
-                record,
+                blocking_turn: blocking.id,
+                inbound,
             });
         }
         let token = crate::social_state::ensure_or_rotate(&self.context, &active.key, false)
@@ -1397,7 +1367,6 @@ impl TurnEngine {
             ));
         }
         let epoch = crate::send_outbox::token_epoch(&token);
-        let ledger_offset = crate::turn_ledger::ledger_len(&self.context).ok();
         let recorder = if reserved2 {
             crate::turn_ledger::Recorder::begin_reserved2(
                 &self.context,
@@ -1419,7 +1388,6 @@ impl TurnEngine {
             )?
         };
         active.recorder = Some(recorder);
-        active.turn_ledger_offset = ledger_offset;
         active.turn_final = false;
         active.turn_began = crate::turn_ledger::now_ms();
         active.set_turn_token(token.clone());
@@ -1458,14 +1426,10 @@ impl TurnEngine {
             } else {
                 reason
             };
-            let writer = if retry {
-                turn.clone()
-            } else {
-                turn.clone().without_retry()
-            };
+            let _ = retry;
             let result = match rpc_id {
-                Some(rpc_id) => writer.end_attempt(rpc_id, outcome, reason),
-                None => writer.end(outcome, reason),
+                Some(rpc_id) => turn.end_attempt(rpc_id, outcome, reason),
+                None => turn.end(outcome, reason),
             };
             if let Err(error) = result {
                 eprintln!("[turn] 回合账本写入失败（{outcome}）：{error}；由恢复流程核对");
@@ -1766,10 +1730,7 @@ impl TurnEngine {
                     return Err("silent mode".into());
                 }
             }
-            let offset = active
-                .turn_ledger_offset
-                .ok_or("missing turn ledger offset")?;
-            let current = crate::turn_ledger::fold_turn_since(&self.context, offset, &turn.id)?
+            let current = crate::turn_ledger::read_turn(&self.context, &turn.id)?
                 .ok_or("missing turn ledger entry")?;
             if !current.state.is_open()
                 || matches!(current.finalization_claim(), Some(("cancel-requested", _)))
@@ -3703,7 +3664,7 @@ enum LedgerAdmissionError {
     Failed(String),
     Held {
         blocking_turn: String,
-        record: Value,
+        inbound: Vec<String>,
     },
     Cancelled(String),
 }
@@ -3721,7 +3682,6 @@ struct ActiveTurn {
     silent: bool,
     preset_chat: String,
     recorder: Option<crate::turn_ledger::Recorder>,
-    turn_ledger_offset: Option<u64>,
     turn_final: bool,
     turn_began: i64,
     turn_token: String,
@@ -3764,7 +3724,6 @@ impl ActiveTurn {
             silent: false,
             preset_chat: crate::chat::chat_preset(cfg),
             recorder: None,
-            turn_ledger_offset: None,
             turn_final: true,
             turn_began: 0,
             turn_token: String::new(),
@@ -4271,8 +4230,8 @@ mod tests {
                 .collect()
         }
 
-        fn ledger(&self) -> Vec<Value> {
-            crate::turn_ledger::read_records(&self.context).unwrap()
+        fn turns(&self) -> Vec<crate::turn_ledger::Turn> {
+            crate::turn_ledger::read_turns(&self.context).unwrap()
         }
     }
 
@@ -4402,11 +4361,8 @@ mod tests {
             .await
             .expect("scripted turn must signal started")
             .unwrap();
-        let ledger = fix.ledger();
-        let turn_id = ledger.iter().find(|r| r["k"] == "begun").unwrap()["turn"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let turns = fix.turns();
+        let turn_id = turns[0].id.clone();
         let current_tok = crate::social_state::token(&fix.context, key).unwrap().unwrap();
         let _lease = crate::social_state::hold_test_observation_wait(&fix.context, key, &current_tok, &turn_id);
         clock.store(3_000, std::sync::atomic::Ordering::Release);
@@ -4421,10 +4377,9 @@ mod tests {
                 chars: 0,
             }
         );
-        let ledger = fix.ledger();
-        let ended = ledger.iter().find(|r| r["k"] == "ended" && r["turn"] == turn_id).unwrap();
-        assert_eq!(ended["outcome"], "completed");
-        assert_eq!(ended["reason"], "observationSleep");
+        let ended = crate::turn_ledger::read_turn(&fix.context, &turn_id).unwrap().unwrap();
+        assert_eq!(ended.state, crate::turn_ledger::State::Completed);
+        assert_eq!(ended.outcome_reason, "observationSleep");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4632,27 +4587,16 @@ mod tests {
         );
         assert_eq!(outcome.adapter, "cli");
         let turn_id = outcome.turn_id.expect("pinned CLI turn must open a ledger turn");
-        let ledger = fix.ledger();
-        let begun = ledger
-            .iter()
-            .find(|r| r["k"] == "begun" && r["turn"] == turn_id)
-            .unwrap();
-        assert_eq!(begun["backend"], "cli");
+        let turn = crate::turn_ledger::read_turn(&fix.context, &turn_id).unwrap().unwrap();
+        assert_eq!(turn.backend, "cli");
         let attempt = format!("cli:{turn_id}");
-        for kind in ["attempt", "accepted"] {
-            assert!(
-                ledger
-                    .iter()
-                    .any(|r| r["turn"] == turn_id && r["k"] == kind && r["rpcId"] == attempt),
-                "missing {kind} for {turn_id}: {ledger:?}"
-            );
-        }
-        assert!(ledger
-            .iter()
-            .any(|r| r["turn"] == turn_id && r["k"] == "started"));
-        assert!(ledger
-            .iter()
-            .any(|r| r["turn"] == turn_id && r["k"] == "ended" && r["outcome"] == "completed"));
+        assert!(
+            turn.attempts.iter().any(|a| a.rpc_id == attempt && a.accepted),
+            "missing accepted attempt for {turn_id}: {:?}",
+            turn.attempts
+        );
+        assert!(turn.started_at.is_some());
+        assert_eq!(turn.state, crate::turn_ledger::State::Completed);
         let timings = fix.timings();
         assert!(
             timings
@@ -4755,10 +4699,8 @@ mod tests {
             "expected Cancelled disposition, got {outcome:?}"
         );
         let turn_id = outcome.turn_id.unwrap();
-        let ledger = fix.ledger();
-        assert!(ledger
-            .iter()
-            .any(|r| r["turn"] == turn_id && r["k"] == "ended" && r["outcome"] == "cancelled"));
+        let turn = crate::turn_ledger::read_turn(&fix.context, &turn_id).unwrap().unwrap();
+        assert_eq!(turn.state, crate::turn_ledger::State::Cancelled);
         let timings = fix.timings();
         assert!(
             timings

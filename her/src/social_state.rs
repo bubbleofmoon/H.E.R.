@@ -2089,10 +2089,10 @@ fn reset_selected_session_record(
                 {
                     return Ok(None);
                 }
-                let (turns, _) = crate::turn_ledger::fold(
-                    &crate::turn_ledger::read_records(context).map_err(|e| (503, e))?,
-                );
-                if crate::turn_ledger::blocking_turn(&turns, key).is_some() {
+                if crate::turn_ledger::blocking_turn_for(context, key)
+                    .map_err(|e| (503, e))?
+                    .is_some()
+                {
                     return Ok(None);
                 }
             }
@@ -2232,8 +2232,7 @@ pub(crate) fn reset_conversation_with(
     let old_session = old.unwrap_or_default();
 
     let mut deferred: Option<SocialError> = None;
-    if let Ok(records) = crate::turn_ledger::read_records(context) {
-        let (turns, _) = crate::turn_ledger::fold(&records);
+    if let Ok(turns) = crate::turn_ledger::read_turns(context) {
         for turn in turns.iter().filter(|t| {
             t.key == key
                 && (t.state.is_open() || t.state == crate::turn_ledger::State::Paused)
@@ -2524,9 +2523,8 @@ fn candidate_keys(
         Ok(known) => keys.extend(known),
         Err(error) => failures.push(format!("读取第一代会话状态失败：{error}")),
     }
-    match crate::turn_ledger::read_records(context) {
-        Ok(records) => {
-            let (turns, _) = crate::turn_ledger::fold(&records);
+    match crate::turn_ledger::read_turns(context) {
+        Ok(turns) => {
             keys.extend(
                 turns
                     .into_iter()
@@ -2574,20 +2572,16 @@ fn admits_unlisted(cfg: &Value, current_mode: &str) -> bool {
 }
 
 fn cancel_ledger_turns(context: &RuntimeContext, key: &str, why: &str) -> Result<(), String> {
-    let records =
-        crate::turn_ledger::read_records(context).map_err(|e| format!("读取回合账本失败：{e}"))?;
-    let (turns, _) = crate::turn_ledger::fold(&records);
+    let turns = crate::turn_ledger::read_turns(context)
+        .map_err(|e| format!("读取回合账本失败：{e}"))?;
     let mut failures = Vec::new();
     for turn in turns.iter().filter(|t| {
         t.key == key && (t.state.is_open() || t.state == crate::turn_ledger::State::Paused)
     }) {
         if let Err(error) = crate::turn_ledger::Recorder::attach(context, &turn.id, key)
-            .without_retry()
             .end("cancelled", why)
         {
-            if error != "runtime file is already locked" {
-                failures.push(format!("取消回合 {} 失败：{error}", turn.id));
-            }
+            failures.push(format!("取消回合 {} 失败：{error}", turn.id));
         }
     }
     if failures.is_empty() {

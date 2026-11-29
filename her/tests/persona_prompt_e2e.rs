@@ -601,29 +601,20 @@ impl Rig {
     }
 
     fn ended_turns(&self) -> usize {
-        let path = self.root.join("data/turn-ledger.jsonl");
-        let mut text = String::new();
-        for attempt in 0..40 {
-            match fs::read_to_string(&path) {
-                Ok(content) => {
-                    text = content;
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
-                Err(e)
-                    if cfg!(windows)
-                        && matches!(e.raw_os_error(), Some(32) | Some(33))
-                        && attempt < 39 =>
-                {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                Err(e) => panic!("read {}: {e}", path.display()),
-            }
-        }
-        text.lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|rec| rec["k"] == "ended")
-            .count()
+        let db_path = self.root.join("data/conversations.db");
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return 0;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(5000));
+        conn.query_row(
+            "SELECT COUNT(*) FROM turn_ledger_turns WHERE state IN ('completed','failed','cancelled','abandoned','resumed','resolved')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as usize
     }
 
     /// Wait until `count` ordinary wake prompts reached the model and every simulated turn finished.

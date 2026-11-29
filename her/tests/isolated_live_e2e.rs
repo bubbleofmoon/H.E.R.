@@ -1048,7 +1048,6 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
         "data/rust-heartbeat-live.json",
         "data/slang-windows.json",
         "data/sessions.json",
-        "data/turn-ledger.jsonl",
         "data/logs/rbridge-live.lock",
     ]
     .into_iter()

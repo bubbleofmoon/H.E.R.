@@ -675,14 +675,7 @@ pub async fn turn_guard(context: &RuntimeContext) -> Result<Option<fs::File>, St
 }
 
 fn ledger_idle(context: &RuntimeContext) -> Result<bool, String> {
-    let records = crate::turn_ledger::read_records(context)?;
-    let (turns, _) = crate::turn_ledger::fold(&records);
-    // Paused/reattaching work may still be executing remotely; uncertainty is never idle.
-    Ok(!turns.iter().any(|turn| {
-        turn.state.is_open()
-            || turn.state == crate::turn_ledger::State::Paused
-            || turn.reattaching && !turn.state.is_final()
-    }))
+    crate::turn_ledger::is_idle(context)
 }
 
 /// Only the supervisor consumes approvals. Auto attempts once per admitted discovery check;

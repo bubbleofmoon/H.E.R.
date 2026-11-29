@@ -101,14 +101,14 @@ fn ticket24_retry_of_an_unresolved_send_turn_requires_confirmation() {
     let (status, message) = refused.unwrap_err();
     assert_eq!(status, 409);
     assert!(message.contains("confirm"), "{message}");
-    let (turns, _) = crate::turn_ledger::fold(&crate::turn_ledger::read_records(&context).unwrap());
+    let turns = crate::turn_ledger::read_turns(&context).unwrap();
     assert_eq!(turns.iter().find(|t| t.id == unresolved.id).unwrap().state, crate::turn_ledger::State::Paused);
     let accepted = handle_turns_resolve(&context, &json!({"turnId": unresolved.id, "action": "retry", "confirm": true}).to_string()).unwrap();
     assert_eq!(accepted["action"], "retry");
     assert_eq!(accepted["confirmed"], true);
     // Other paused turns and abandoning need no confirmation.
     handle_turns_resolve(&context, &json!({"turnId": unreachable.id, "action": "retry"}).to_string()).unwrap();
-    let (turns, _) = crate::turn_ledger::fold(&crate::turn_ledger::read_records(&context).unwrap());
+    let turns = crate::turn_ledger::read_turns(&context).unwrap();
     for id in [&unresolved.id, &unreachable.id] {
         assert_eq!(turns.iter().find(|t| &t.id == id).unwrap().state, crate::turn_ledger::State::Resolved);
     }

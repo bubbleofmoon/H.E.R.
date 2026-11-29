@@ -1985,8 +1985,10 @@ pub(crate) fn prepare_test_wake(
 ) -> Result<TestWake, String> {
     let turn = crate::turn_ledger::Recorder::begin_reserved2(context, key, "harness", reason,
         &crate::send_outbox::token_epoch(epoch), &[])?;
-    let deadline = crate::turn_ledger::now_ms() + crate::wake::turn_budget(cfg).hard_cap_ms;
-    crate::turn_ledger::append_record(context, &serde_json::json!({"k":"budget","turn":turn.id,"deadline":deadline}))?;
+    let now = crate::turn_ledger::now_ms();
+    let budget = crate::wake::turn_budget(cfg);
+    let deadline = now + budget.hard_cap_ms;
+    turn.set_budget(now, deadline, budget.hard_cap_ms, deadline)?;
     let res = (|| -> Result<TestWake, String> {
         let record = crate::session_map::context_record(context, key, sid, epoch)?;
         let delivery = crate::briefing_delivery::plan(&record);

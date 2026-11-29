@@ -497,23 +497,23 @@ mod tests {
         let before = crate::social_state::ensure_or_rotate(&context, key, false).unwrap();
         let epoch = crate::send_outbox::token_epoch(&before);
         let _turn = crate::turn_ledger::Recorder::begin(&context, key, "cli", "test", &epoch, &[], None).unwrap();
-        let failed = std::rc::Rc::new(std::cell::Cell::new(false));
-        let injected = failed.clone();
-        crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move |stage| {
-            if stage == "open" && !injected.replace(true) {
-                return Err(std::io::Error::from_raw_os_error(33));
-            }
-            Ok(())
-        })));
+        // Force turn_ledger access to fail closed (unsupported future schema version) while cancel_with_reason runs.
+        {
+            let db = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
+            db.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
         let result = crate::turn_engine::TurnEngine::cancel_with_reason(&context, key, "turnTimeout");
-        crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
         let after = crate::social_state::token(&context, key).unwrap().unwrap();
-        let records = crate::turn_ledger::read_records(&context).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-        assert!(failed.get(), "must exercise intent append failure");
-        assert_ne!(after, before, "the cap must revoke authority even when intent persistence fails");
+        assert_ne!(after, before, "the cap must revoke authority even when turn ledger access fails");
         assert_eq!(result.unwrap().as_deref(), Some(after.as_str()));
-        assert!(records.iter().any(|r| r["k"] == "ended" && r["reason"] == "turnTimeout"), "retain terminal evidence when that write is available");
+        {
+            let db = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
+            db.execute_batch("PRAGMA user_version = 3;").unwrap();
+        }
+        let _ = crate::turn_engine::TurnEngine::cancel_with_reason(&context, key, "turnTimeout").unwrap();
+        let turns = crate::turn_ledger::read_turns(&context).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(turns.iter().any(|t| t.state == crate::turn_ledger::State::Cancelled && t.outcome_reason == "turnTimeout"), "retain terminal evidence when that write is available");
     }
 
     #[tokio::test]

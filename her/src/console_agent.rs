@@ -109,11 +109,10 @@ fn urgent_delivery_store() -> &'static Mutex<ReceiptMap> {
 }
 
 fn receipt_turn_epoch(context: &RuntimeContext, key: &str, epoch: &str) -> Option<String> {
-    let records = crate::turn_ledger::read_records(context).ok()?;
-    let after_reset = records.iter().rposition(|r| crate::turn_ledger::is_reset_of(r,key)).map_or(0,|i|i+1);
     // A late old-turn read cannot acquire the replacement conversation's reused seqs.
-    let (turns, _) = crate::turn_ledger::fold(&records[after_reset..]);
-    turns.iter().rev().find(|t| t.key == key && t.state.is_open() && t.epochs.iter().any(|e| e == epoch)).map(|t| t.id.clone())
+    crate::turn_ledger::open_turn_for_epoch_since_reset(context, key, epoch)
+        .ok()
+        .flatten()
 }
 
 fn note_urgent_delivery_epoch(context: &RuntimeContext, key: &str, epoch: &str, offered: &[Value]) {
@@ -1693,15 +1692,23 @@ mod tests {
         std::fs::write(root.join("data/social-v2.json"),json!({"conversations":{key:conv}}).to_string()).unwrap();
         std::fs::write(root.join("dependencies.json"),r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
-        let begin = |id, at| crate::turn_ledger::append_record(&context,&json!({"k":"begun","turn":id,"key":key,
-            "epoch":crate::send_outbox::token_epoch("same-token"),"inbound":[],"reason":"atMention","t":at})).unwrap();
-        begin("one",1);
+        let begin = || crate::turn_ledger::Recorder::begin(
+            &context,
+            key,
+            "dsh",
+            "atMention",
+            &crate::send_outbox::token_epoch("same-token"),
+            &[],
+            None,
+        )
+        .unwrap();
+        let one = begin();
         note_receipts(&context,key,&conv,conv["unread"].as_array().unwrap(),conv["unread"].as_array().unwrap());
-        let query = |id| wake_snapshot(&context,&cfg,&json!({"key":key,"token":"same-token","turnId":id,"readOnly":true}).to_string()).unwrap();
-        assert_eq!(query("one")["urgentDeliveredSeqs"],json!([1]));
-        crate::turn_ledger::append_record(&context,&json!({"k":"ended","turn":"one","key":key,"outcome":"completed","t":2})).unwrap();
-        begin("two",3);
-        assert_eq!(query("two")["urgentDeliveredSeqs"],json!([]),"prior tool evidence cannot cover a later turn");
+        let query = |id: &str| wake_snapshot(&context,&cfg,&json!({"key":key,"token":"same-token","turnId":id,"readOnly":true}).to_string()).unwrap();
+        assert_eq!(query(&one.id)["urgentDeliveredSeqs"],json!([1]));
+        one.end("completed", "ok").unwrap();
+        let two = begin();
+        assert_eq!(query(&two.id)["urgentDeliveredSeqs"],json!([]),"prior tool evidence cannot cover a later turn");
         std::fs::remove_dir_all(root).unwrap();
     }
 
