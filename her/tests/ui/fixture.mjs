@@ -10,7 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
-import { startFakeWorld, writeCredentials } from '../fixtures/fake-world.mjs';
+import { startFakeWorld } from '../fixtures/fake-world.mjs';
 import { baseConfig, baseSocial, CONSOLE_TOKEN, convRecord, GROUP2_KEY, GROUP_KEY, onebotResponder } from '../fixtures/rust-world.mjs';
 
 function uiOnebotResponder(action, params) {
@@ -129,7 +129,6 @@ export async function withFixture(cli, action) {
   const workspace = await fs.mkdtemp(path.join(parent, 'her-console-ui-'));
   const root = path.join(workspace, 'runtime');
   const home = path.join(workspace, 'profile');
-  const dshHome = path.join(root, 'user', 'dsh');
   let world, feed, console;
   try {
     developmentRoot(root, cli);
@@ -142,35 +141,29 @@ export async function withFixture(cli, action) {
     for (const dir of ['Roaming', 'Local', 'tmp']) {
       await fs.mkdir(path.join(home, dir), { recursive: true });
     }
-    await fs.mkdir(dshHome, { recursive: true });
     world = await startFakeWorld({
-      dshHome,
       scenario: {
         selfId: 401, inbound: [], onebotResponder: uiOnebotResponder,
-        dsh: { sessionId: 'fixture', workspaceId: 'fixture', presets: [], provider: 'fixture', model: 'fixture' },
       },
     });
-    writeCredentials(dshHome);
-    feed = createServer((request, response) => {
-      const registry = request.url.toLowerCase() === '/@deepseek-ai%2fdsh';
+    feed = createServer((_request, response) => {
       response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(JSON.stringify(registry ? { 'dist-tags': { latest: '0.2.1-rc.5' }, versions: { '0.2.1-rc.5': {} } } : []));
+      response.end(JSON.stringify([]));
     });
     const feedUrl = `http://127.0.0.1:${await listen(feed)}`;
     const write = (file, value) => fs.writeFile(path.join(root, file), JSON.stringify(value));
     const config = baseConfig(world, {
       consoleToken: CONSOLE_TOKEN,
       rollout: { enabled: true, rustGroups: [GROUP_KEY, GROUP2_KEY] },
-      dsh: { baseUrl: world.dsh, provider: 'fixture', model: 'fixture' },
       snowluma: { httpUrl: world.onebot, wsUrl: world.onebotWs },
       socialV2: { ...baseSocial(), sticker: { enabled: true }, voice: { enabled: true, dir: 'audio' } },
       update: { policy: 'notify', feedUrl },
-      dependencies: { dsh: { registry: feedUrl, version: '0.2.1-rc.2' }, snowluma: { feedUrl } },
+      dependencies: { snowluma: { feedUrl } },
       harness: { routes: [{ id: 'first', model: 'fixture' }, { id: 'second', model: 'fixture' }] },
       backup: { dir: path.join(workspace, 'backups') },
       time: { zone: 'UTC' },
     });
-    await write('dependencies.json', { dsh: world.dsh, model: world.model, onebot: world.onebot, onebot_ws: world.onebotWs });
+    await write('dependencies.json', { model: world.model, onebot: world.onebot, onebot_ws: world.onebotWs });
     await write('data/mode.json', { mode: 'reserved2' });
     await write('data/initial-prompts.json', {
       [GROUP_KEY]: { text: 'Seeded fixture prompt', createdAt: 1, updatedAt: 1 },
@@ -262,7 +255,7 @@ export async function withFixture(cli, action) {
     await fs.writeFile(path.join(root, 'resources/audio/fixture.wav'), silentWavBuffer());
     const env = {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR,
-      USERNAME: process.env.USERNAME, HOME: home, USERPROFILE: home, DSH_HOME: dshHome,
+      USERNAME: process.env.USERNAME, HOME: home, USERPROFILE: home,
       APPDATA: path.join(home, 'Roaming'), LOCALAPPDATA: path.join(home, 'Local'),
       TEMP: path.join(home, 'tmp'), TMP: path.join(home, 'tmp'), TZ: 'UTC',
       HER_INSTALL_ROOT: path.join(workspace, 'unused-install-root'),

@@ -1,55 +1,11 @@
 // Fake external world for Rust process integration tests. The Rust bridge talks to these loopback servers over real sockets. Everything
-// is synthetic: fixed credentials, fixed inbound events, scripted DSH turn
-// events, and a log of every request in arrival order.
+// is synthetic: fixed inbound events, scripted model responses, and a log of every request in arrival order.
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 
-export const SECRET = Buffer.alloc(32, 7);
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-
-const b64url = (buf) => Buffer.from(buf).toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
-
-/** Synthetic credentials readable by both the JS bridge (records form) and Rust (top-level secret). */
-export function writeCredentials(dshHome, secretBytes = SECRET) {
-  developmentRoot(dshHome);
-  fs.mkdirSync(dshHome, { recursive: true });
-  const secret = b64url(secretBytes);
-  fs.writeFileSync(path.join(dshHome, '.credentials.yaml'),
-    `secret: "${secret}"\nrecords:\n  client-connection/browser-session:\n    kind: grant\n    payload:\n      version: 1\n      secret: "${secret}"\n`);
-}
-
-/** A cookie the fake DSH accepts (same minting as dsh-client.js): `secretBytes` defaults to the initial secret. */
-export function mintCookie(authority, secretBytes = SECRET, { issuedAt = Date.now() - 1000, expiresAt = Date.now() + 60_000 } = {}) {
-  const body = b64url(Buffer.from(JSON.stringify({ version: 1, authority, issuedAt, expiresAt })));
-  const sig = b64url(crypto.createHmac('sha256', secretBytes).update(body).digest());
-  const name = `dsh-auth-${b64url(crypto.createHash('sha256').update(authority).digest())}`;
-  return `${name}=v1.${body}.${sig}`;
-}
-
-/** `dshNowMs` (optional) applies DSH's time rule too: `issuedAt <= now < expiresAt`, no skew tolerance. */
-export function cookieValid(cookie, authority, secretBytes = SECRET, dshNowMs = null) {
-  if (!cookie) return false;
-  const eq = cookie.indexOf('=');
-  if (eq < 0) return false;
-  const name = cookie.slice(0, eq);
-  const parts = cookie.slice(eq + 1).split('.');
-  // Cookie name is 'dsh-auth-' + base64url(sha256(authority)), as dsh-client.js mints it.
-  if (name !== `dsh-auth-${b64url(crypto.createHash('sha256').update(authority).digest())}`) return false;
-  if (parts.length !== 3 || parts[0] !== 'v1') return false;
-  const [, body, sig] = parts;
-  let payload;
-  try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return false; }
-  if (payload.authority !== authority) return false;
-  // Time windows are checked only on request (`setDshClockOffset`): fixtures may use a synthetic advancing epoch.
-  if (!(payload.expiresAt > payload.issuedAt)) return false;
-  if (dshNowMs !== null && !(payload.issuedAt <= dshNowMs && dshNowMs < payload.expiresAt)) return false;
-  const want = crypto.createHmac('sha256', secretBytes).update(body).digest();
-  const got = Buffer.from(sig, 'base64url');
-  return got.length === want.length && crypto.timingSafeEqual(got, want);
-}
 
 // ---- minimal RFC6455 server side -------------------------------------------
 function wsAccept(req, socket) {
@@ -127,53 +83,77 @@ function wsReader(socket, onText, onClose) {
   socket.on('end', () => { onClose(); socket.end(); });
 }
 
-/** Drops volatile fields from RPC args so the log can be compared across runs. */
-function normalizeArgs(args) {
-  if (!args || typeof args !== 'object') return null;
-  const copy = structuredClone(args);
-  delete copy.requestId;
-  return copy;
+function extractMessagesText(messages) {
+  if (!Array.isArray(messages)) return '';
+  return messages.map((msg) => {
+    const content = msg?.content;
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) return content.map((part) => (typeof part === 'string' ? part : part?.text ?? '')).join('');
+    return '';
+  }).join('\n');
+}
+
+function writeModelSuccess(req, res, model, reply) {
+  const text = reply?.text ?? 'synthetic reply';
+  const stream = reply?.stream !== false;
+  if (stream) {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'close' });
+    const chunk1 = JSON.stringify({
+      id: 'chatcmpl-fixture',
+      object: 'chat.completion.chunk',
+      model,
+      choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }],
+    });
+    const chunk2 = JSON.stringify({
+      id: 'chatcmpl-fixture',
+      object: 'chat.completion.chunk',
+      model,
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+    res.write(`data: ${chunk1}\n\n`);
+    res.write(`data: ${chunk2}\n\n`);
+    res.end('data: [DONE]\n\n');
+    return;
+  }
+  const body = JSON.stringify({
+    id: 'chatcmpl-fixture',
+    object: 'chat.completion',
+    model,
+    choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  });
+  res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
 }
 
 /**
- * Start the fake world. `scenario` is the shared JSON scenario (see scenarios/).
+ * Start the fake world. `scenario` is the shared JSON scenario.
  * Returns base URLs, the ordered request log, and close().
  */
-export async function startFakeWorld({ scenario, dshHome }) {
+export async function startFakeWorld({ scenario }) {
   const log = [];
   const record = (entry) => { log.push({ seq: log.length + 1, ...entry }); };
-  writeCredentials(dshHome);
-  // Opt-in fault controls (ticket 25). None of this changes behaviour or the log unless a fault/control is used.
-  let secret = SECRET;
-  const selects = []; // every session/selectModel the fake saw: { sessionId, provider, model, effort, ok }
-  const selectedBySession = new Map(); // sessionId -> { provider, model, effort } of the last successful selectModel
-  const dshFaults = (scenario.dsh.faults ?? []).map((f) => ({ ...f, seen: 0, applied: 0 }));
+  const modelFaults = (scenario.model?.faults ?? []).map((f) => ({ ...f, seen: 0, applied: 0 }));
   const onebotFaults = (scenario.onebotFaults ?? []).map((f) => ({ ...f, seen: 0, applied: 0 }));
   let onebotUpgradeFault = null;
-  let dshClockOffsetMs = null; // null: cookie time windows unchecked; a number: DSH's clock is host time plus this
-  const dshNow = () => (dshClockOffsetMs === null ? null : Date.now() + dshClockOffsetMs);
-  // Opt-in OneBot credentials (ticket 25 SnowLuma self-heal): { http, ws } bearer tokens; a mismatch is refused like SnowLuma does.
   let onebotTokens = scenario.onebotTokens ? { ...scenario.onebotTokens } : null;
   const bearerOf = (req) => String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
-  let dshFaultsApplied = 0;
-  // The frozen JS client wraps selectModel arguments as { request: {...} }; a flat form is accepted as well.
-  const selectArgs = (args) => args?.request ?? args ?? {};
+  let modelFaultsApplied = 0;
+
   const matches = (match, args, ctx) => {
     if (match === undefined || match === null) return true;
     if (typeof match === 'function') return Boolean(match(args, ctx));
-    const sel = selectArgs(args);
-    const wants = { provider: sel.provider, model: sel.model, effort: sel.reasoningEffort, sessionId: sel.sessionId ?? args?.request?.sessionId };
     for (const [k, v] of Object.entries(match)) {
       if (k === 'textIncludes') { if (!String(ctx.text ?? '').includes(v)) return false; continue; }
-      if (wants[k] !== v) return false;
+      if (args?.[k] !== v) return false;
     }
     return true;
   };
   /** First fault of the list that matches this call and still has budget (`after` skips the first N matches; `times` bounds applications). */
-  const selectEntry = (args, ok) => { const a = selectArgs(args); return { sessionId: a.sessionId ?? null, provider: a.provider ?? null, model: a.model ?? null, effort: a.reasoningEffort ?? null, ok }; };
-  const pickFault = (faults, target, args, ctx, field = 'endpoint') => {
+  const pickFault = (faults, target, args, ctx, field = 'action') => {
     for (const f of faults) {
-      if ((f[field] !== target && f[field] !== '*') || !matches(f.match, args, ctx)) continue; // '*' matches every endpoint/action
+      if ((f[field] !== undefined && f[field] !== target && f[field] !== '*') || !matches(f.match, args, ctx)) continue;
       f.seen += 1;
       if (f.seen <= (f.after ?? 0)) continue;
       if (f.applied >= (f.times ?? Infinity)) continue;
@@ -182,130 +162,6 @@ export async function startFakeWorld({ scenario, dshHome }) {
     }
     return null;
   };
-
-  // ---- DSH: RPC over POST /api/<endpoint>, mux over WS /api/remote.mux -----
-  const followers = new Map(); // sessionId -> { socket, streamId }
-  const eventClients = new Map(); // socket -> remote-event stream (ticket 13)
-  const sessionId = scenario.dsh.sessionId;
-  let activeSession = sessionId;
-  let sessionNumber = 0;
-  const pushEvents = (sid, events) => {
-    const f = followers.get(sid);
-    if (!f) return false;
-    for (const event of events) {
-      wsSend(f.socket, JSON.stringify({ type: 'item', streamId: f.streamId, value: { type: 'event', event } }));
-      record({ side: 'dsh', kind: 'turn-event', eventType: event.type, turn: event.data?.turn ?? null, text: event.data?.message?.content?.[0]?.text ?? null });
-    }
-    return true;
-  };
-  const dshServer = http.createServer((req, res) => {
-    const authority = req.headers.host;
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      let envelope = {};
-      try { envelope = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { envelope = {}; }
-      const endpoint = req.url.replace(/^\/api\//, '').split('?')[0];
-      const valid = cookieValid(req.headers.cookie, authority, secret, dshNow());
-      const args = envelope.payload?.args ?? null;
-      record({ side: 'dsh', kind: 'rpc', endpoint, cookieValid: valid, args: normalizeArgs(args) });
-      if (!valid) {
-        res.writeHead(401, { 'content-type': 'application/json' });
-        res.end('{"error":"unauthenticated"}');
-        return;
-      }
-      const promptText = endpoint === 'session/prompt' ? (args?.request?.content?.[0]?.text ?? '') : undefined;
-      const fault = dshFaults.length ? pickFault(dshFaults, endpoint, args, { endpoint, text: promptText }) : null;
-      if (fault) {
-        dshFaultsApplied += 1;
-        record({ side: 'dsh', kind: 'fault-applied', endpoint, respond: Object.keys(fault.respond ?? {}).join(',') });
-        const r = fault.respond ?? {};
-        if (endpoint === 'session/selectModel' && (r.status || r.rpcError || r.closeSocket)) selects.push(selectEntry(args, false));
-        if (r.closeSocket) { req.socket.destroy(); return; }
-        const injected = r.status || r.rpcError;
-        const answer = () => {
-          if (r.status) {
-            res.writeHead(r.status, { 'content-type': 'application/json' });
-            res.end(r.body ?? '{"error":"fault"}');
-          } else {
-            res.writeHead(200, { 'content-type': 'application/json' });
-            res.end(JSON.stringify({ type: 'server-response', rpcId: envelope.rpcId, result: { ok: false, error: { code: r.rpcError?.code ?? 'fault', message: r.rpcError?.message ?? 'injected fault' } } }));
-          }
-        };
-        if (injected) {
-          if (r.delayMs) setTimeout(answer, r.delayMs); else answer();
-          return;
-        }
-        if (r.delayMs) { setTimeout(() => serve(), r.delayMs); return; }
-      }
-      serve();
-      function serve() {
-      let value = {};
-      if (endpoint === 'workspace/create') {
-        value = { workspace: { workspaceId: scenario.dsh.workspaceId } };
-        if (scenario.dsh.workspaceCreated !== undefined) value.created = scenario.dsh.workspaceCreated;
-      }
-      else if (endpoint === 'session/create') {
-        sessionNumber += 1;
-        activeSession = scenario.dsh.uniqueSessions ? `s${sessionNumber}` : sessionId;
-        value = { sessionId: activeSession };
-      }
-      else if (endpoint === 'session/prompt') {
-        const text = args?.request?.content?.[0]?.text ?? '';
-        // uniqueSessions: prompts target the session named in the request (falling back to the newest one); otherwise the single synthetic session.
-        const target = scenario.dsh.uniqueSessions ? (args?.request?.sessionId ?? args?.sessionId ?? activeSession) : sessionId;
-        record({ side: 'dsh', kind: 'prompt-received', sessionId: scenario.dsh.uniqueSessions ? target : (args?.sessionId ?? null), text });
-        // The scripted turn is delivered on the follow stream after the RPC response is written.
-        setImmediate(() => {
-          const events = scenario.dsh.turnEventsForPrompt ? scenario.dsh.turnEventsForPrompt(text, { sessionId: target, selected: selectedBySession.get(args?.request?.sessionId ?? args?.sessionId ?? target) ?? selectedBySession.get(target) ?? null }) : scenario.dsh.turnEvents;
-          const ok = pushEvents(target, events);
-          record({ side: 'dsh', kind: 'turn-script-pushed', ok });
-        });
-        value = { accepted: true };
-      } else if (endpoint === 'settings/describe') value = scenario.dsh.settings ?? { namespaces: [] };
-      else if (endpoint === 'agentPresets/list') value = { presets: scenario.dsh.presets };
-      else if (endpoint === 'session/selectModel') {
-        const entry = selectEntry(args, true);
-        selects.push(entry);
-        selectedBySession.set(entry.sessionId, { provider: entry.provider, model: entry.model, effort: entry.effort });
-        value = { selected: { provider: scenario.dsh.provider, model: scenario.dsh.model } };
-      }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ type: 'server-response', rpcId: envelope.rpcId, result: { ok: true, value } }));
-      }
-    });
-  });
-  dshServer.on('upgrade', (req, socket) => {
-    if (req.url !== '/api/remote.mux') {
-      socket.destroy();
-      return;
-    }
-    const valid = cookieValid(req.headers.cookie, req.headers.host, secret, dshNow());
-    wsAccept(req, socket);
-    record({ side: 'dsh', kind: 'mux-open', cookieValid: valid });
-    if (!valid) {
-      socket.destroy();
-      return;
-    }
-    wsReader(socket, (text) => {
-      let frame;
-      try { frame = JSON.parse(text); } catch { return; }
-      if (frame.type === 'open' && frame.endpoint === 'session/follow') {
-        const sid = frame.payload?.args?.request?.address?.sessionId ?? null;
-        followers.set(sid, { socket, streamId: frame.streamId });
-        record({ side: 'dsh', kind: 'follow-open', sessionId: sid });
-        wsSend(socket, JSON.stringify({ type: 'item', streamId: frame.streamId, value: { type: 'snapshot', records: [] } }));
-      } else if (frame.type === 'open' && frame.endpoint === '$events') {
-        const clientId = `fixture-client-${eventClients.size + 1}`;
-        eventClients.set(socket, { streamId: frame.streamId, clientId });
-        wsSend(socket, JSON.stringify({ type: 'item', streamId: frame.streamId, value: { type: 'ready', clientId } }));
-        record({ side: 'dsh', kind: 'stream-open', endpoint: frame.endpoint, clientId });
-        socket.on('close', () => eventClients.delete(socket));
-      } else if (frame.type === 'open') {
-        record({ side: 'dsh', kind: 'stream-open', endpoint: frame.endpoint });
-      }
-    }, () => {});
-  });
 
   // `scenario.onebotResponder(action, params)` (optional) may return { data, retcode, wording, status } to override
   // the built-in synthetic answers; returning undefined keeps the default. Every action is still recorded.
@@ -394,81 +250,74 @@ export async function startFakeWorld({ scenario, dshHome }) {
     }, () => onebotSockets.delete(socket));
     // Scripted inbound events are sent after the bridge has connected.
     setTimeout(() => {
-      for (const ev of scenario.inbound) {
+      for (const ev of scenario.inbound ?? []) {
         wsSend(socket, JSON.stringify(ev));
         record({ side: 'onebot', kind: 'inbound-sent', message_id: ev.message_id ?? null, group_id: ev.group_id ?? null, user_id: ev.user_id ?? null });
       }
     }, scenario.inboundDelayMs ?? 300);
   });
 
-  // ---- Model: must never be reached on the DSH-mediated path ---------------
+  // ---- Model (OpenAI-compatible /v1/chat/completions for Harness) -----------
+  const modelSockets = new Set();
   const modelServer = http.createServer((req, res) => {
-    record({ side: 'model', kind: 'hit', method: req.method, url: req.url });
-    res.writeHead(500);
-    res.end('{"error":"model fake: unexpected direct model call"}');
+    modelSockets.add(req.socket);
+    res.on('close', () => modelSockets.delete(req.socket));
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { body = {}; }
+      const model = body?.model ?? null;
+      const text = extractMessagesText(body?.messages);
+      record({ side: 'model', kind: 'request', method: req.method, url: req.url, model, text, stream: body?.stream !== false });
+      const fault = modelFaults.length ? pickFault(modelFaults, model, { model }, { model, text }, 'model') : null;
+      const sendResult = (r) => {
+        if (r.closeSocket) { req.socket.destroy(); return; }
+        if (r.hang) return;
+        if (r.status && r.status !== 200) {
+          const payload = r.body ?? JSON.stringify({ error: { message: 'injected model fault' } });
+          res.writeHead(r.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) });
+          res.end(payload);
+          return;
+        }
+        writeModelSuccess(req, res, model ?? 'fixture', { text: r.text ?? 'synthetic reply', stream: body?.stream !== false });
+      };
+      if (fault) {
+        modelFaultsApplied += 1;
+        const r = fault.respond ?? {};
+        record({ side: 'model', kind: 'fault-applied', model, respond: Object.keys(r).join(',') });
+        if (r.delayMs) setTimeout(() => sendResult(r), r.delayMs); else sendResult(r);
+        return;
+      }
+      const scripted = scenario.model?.replyForPrompt ? scenario.model.replyForPrompt(text, { model, body }) : null;
+      const reply = scripted ?? { text: 'synthetic reply' };
+      if (reply.delayMs) setTimeout(() => sendResult(reply), reply.delayMs); else sendResult(reply);
+    });
   });
 
   const listen = (server) => new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve(`127.0.0.1:${server.address().port}`));
   });
-  let dshPort = 0;
-  const dsh = await listen(dshServer);
-  dshPort = dshServer.address().port;
   const onebot = await listen(onebotServer);
   const model = await listen(modelServer);
   return {
-    dsh: `http://${dsh}`,
     onebot: `http://${onebot}`,
     onebotWs: `ws://${onebot}`,
     model: `http://${model}`,
     log,
-    // ---- fault / lifecycle controls (ticket 25); inert unless called -------------------------------
-    /** Every session/selectModel seen, in order: { sessionId, provider, model, effort, ok }. */
-    recordedSelects: () => selects.map((e) => ({ ...e })),
-    addDshFault: (fault) => { dshFaults.push({ ...fault, seen: 0, applied: 0 }); },
-    clearDshFaults: () => { dshFaults.length = 0; },
-    dshFaultsApplied: () => dshFaultsApplied,
+    addModelFault: (fault) => { modelFaults.push({ ...fault, seen: 0, applied: 0 }); },
+    clearModelFaults: () => { modelFaults.length = 0; },
+    modelFaultsApplied: () => modelFaultsApplied,
     addOnebotFault: (fault) => { onebotFaults.push({ ...fault, seen: 0, applied: 0 }); },
     clearOnebotFaults: () => { onebotFaults.length = 0; },
-    /** The next `times` WebSocket upgrades on the OneBot port are refused with HTTP `status` (default 401). */
-    /** Require these bearer tokens ({ http, ws }) from now on; `null` stops checking. */
     setOnebotTokens: (tokens) => { onebotTokens = tokens ? { ...tokens } : null; },
     setOnebotUpgradeFault: (fault) => { onebotUpgradeFault = fault ? { ...fault, applied: 0 } : null; },
-    /** Drops every connected OneBot WebSocket. `code` 1006 (default) is an abrupt drop; other codes send a close frame. Returns the number dropped. */
     closeOnebotSockets: ({ code = 1006 } = {}) => {
       const n = onebotSockets.size;
       for (const s of onebotSockets) { if (code === 1006) s.destroy(); else wsClose(s, code); }
       record({ side: 'onebot', kind: 'sockets-closed', code, count: n });
       return n;
     },
-    /** Stops the DSH listener (connections reset, followers and event streams dropped); the port is kept for dshUp. */
-    dshDown: () => new Promise((resolve) => {
-      record({ side: 'dsh', kind: 'dsh-down' });
-      for (const f of followers.values()) f.socket.destroy();
-      followers.clear();
-      for (const s of eventClients.keys()) s.destroy();
-      eventClients.clear();
-      dshServer.close(() => resolve());
-      dshServer.closeAllConnections();
-    }),
-    dshUp: () => new Promise((resolve, reject) => {
-      dshServer.once('error', reject);
-      dshServer.listen(dshPort, '127.0.0.1', () => { dshServer.off('error', reject); record({ side: 'dsh', kind: 'dsh-up' }); resolve(); });
-    }),
-    /** Changes the DSH signing secret and rewrites the credentials file, so cookies minted before are 401 and a relogin must read the new secret. */
-    rotateSecret: (next = crypto.randomBytes(32)) => { secret = next; writeCredentials(dshHome, secret); record({ side: 'dsh', kind: 'secret-rotated' }); },
-    currentSecret: () => secret,
-    /** DSH's clock runs `ms` off the host from now on and cookies must satisfy its time rule; `null` stops checking. */
-    setDshClockOffset: (ms) => { dshClockOffsetMs = ms; record({ side: 'dsh', kind: 'clock-offset', ms }); },
-    /** Deliver an explicitly released scripted turn to a synthetic DSH follower (default: the first session). */
-    pushDshEvents: (events, sid = sessionId) => pushEvents(sid, events),
-    setDshSettings: (value) => { scenario.dsh.settings = value; },
-    pushInteraction: (value) => {
-      for (const [socket, client] of eventClients) wsSend(socket, JSON.stringify({ type: 'item', streamId: client.streamId, value }));
-      record({ side: 'dsh', kind: 'interaction-injected', value });
-      return eventClients.size;
-    },
-    /** Sends one OneBot event to every connected gateway client now (the JS bridge ingests it; Rust does not subscribe in console tests). */
     pushInbound: (event) => {
       for (const s of onebotSockets) wsSend(s, JSON.stringify(event));
       record({ side: 'onebot', kind: 'inbound-sent', message_id: event.message_id ?? null, group_id: event.group_id ?? null, user_id: event.user_id ?? null });
@@ -476,11 +325,10 @@ export async function startFakeWorld({ scenario, dshHome }) {
     },
     close: () => new Promise((resolve) => {
       for (const s of onebotSockets) s.destroy();
-      for (const f of followers.values()) f.socket.destroy();
-      for (const s of eventClients.keys()) s.destroy();
-      let pending = 3;
+      for (const s of modelSockets) s.destroy();
+      let pending = 2;
       const done = () => { pending -= 1; if (pending === 0) resolve(); };
-      for (const srv of [dshServer, onebotServer, modelServer]) {
+      for (const srv of [onebotServer, modelServer]) {
         srv.close(done);
         srv.closeAllConnections();
       }
@@ -488,14 +336,14 @@ export async function startFakeWorld({ scenario, dshHome }) {
   };
 }
 
-// ---- redaction / leak scans (ticket 25) ------------------------------------------------------
+// ---- redaction / leak scans ------------------------------------------------------
 // Pure helpers: they read a request log or text and report findings; they never change a world.
 
 /** Fixture credentials the harness uses; none of them may appear in a redacted log or an alert. */
-export const FIXTURE_TOKENS = ['parity-agent-token', 'parity-onebot-token', 'parity-console-token'];
+export const FIXTURE_TOKENS = ['parity-agent-token', 'parity-onebot-token', 'parity-console-token', 'fixture-harness-key'];
 
 const SECRET_PATTERNS = [
-  /dsh-auth-[A-Za-z0-9_-]+(?:=v1\.[A-Za-z0-9_.-]+)?/g, // cookie name and value
+  /dsh-auth-[A-Za-z0-9_-]+(?:=v1\.[A-Za-z0-9_.-]+)?/g, // historic cookie name and value
   /v1\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, // signed cookie body.signature
   /tok-(?:group|private)-\d+-[a-z]{8,}/g, // per-conversation agent tokens of mcp-world
   /(?<![A-Za-z0-9])[A-Za-z]:(?:\\|\/(?!\/))[^\s"',;)]+/g, // Windows absolute path (not a URL scheme such as ws://)
@@ -506,7 +354,7 @@ const SECRET_PATTERNS = [
 export function secretsInText(text, { extra = [] } = {}) {
   const found = [];
   const body = String(text ?? '');
-  for (const literal of [...FIXTURE_TOKENS, b64url(SECRET), ...extra]) if (literal && body.includes(literal)) found.push(literal);
+  for (const literal of [...FIXTURE_TOKENS, ...extra]) if (literal && body.includes(literal)) found.push(literal);
   for (const re of SECRET_PATTERNS) for (const m of body.matchAll(re)) found.push(m[0]);
   return found;
 }

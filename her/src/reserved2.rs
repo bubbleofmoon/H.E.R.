@@ -9,15 +9,6 @@ use std::collections::{HashMap, HashSet};
 
 const MAX_WAKE_RETRIES: u32 = 3;
 
-/// Harness and pinned CLI wakes can run during an outage if admission needs no DSH handover.
-pub(crate) fn wake_needs_dsh(context: &RuntimeContext, cfg: &Value, key: &str) -> bool {
-    match crate::turn_engine::Engine::selected(context, cfg, key, "reserved2") {
-        Ok(engine) => (engine.uses_dsh() && pipeline::pinned_cli_backend(cfg, key).is_none())
-            || crate::engine_switch::handover_needs_dsh(context, key, engine).unwrap_or(true),
-        Err(_) => true,
-    }
-}
-
 /// Re-arm a finite sleep timer when a provisional wake (or non-timeout wake whose remaining
 /// `sleepUntil` was consumed before failure) is dropped without scheduling a retry or hold,
 /// provided the conversation's token still matches the dropped wake's epoch.
@@ -103,12 +94,11 @@ fn sync_persisted_driver_deadline(
 struct DispatchResult {
     result: Result<usize, String>,
     unsubmitted: bool,
-    failure_parks: Option<bool>,
 }
 
 impl DispatchResult {
     fn new(result: Result<usize, String>, unsubmitted: bool) -> Self {
-        Self { result, unsubmitted, failure_parks: None }
+        Self { result, unsubmitted }
     }
 }
 
@@ -120,13 +110,8 @@ struct Active {
     at: i64,
     token: String,
     mode_stamp: String,
-    /// The DSH session the turn uses, once known: a reset or mode change cancels exactly that one.
-    session: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The token the turn itself minted when it abandoned an attempt (collector timeout).
     minted: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    /// The hub cancelled this turn at its cap but could not stop its DSH work: the collector is
-    /// aborted at this time (cap + `wake::COLLECTOR_HEADROOM_MS`) instead of its own backstop.
-    cap_abort_at: Option<i64>,
     /// Admission replaces the queued route with the one the wake actually runs.
     route: pipeline::SharedReserved2Route,
     admitted: pipeline::MintedEpoch,
@@ -143,7 +128,7 @@ impl Active {
     }
 
     fn preserve_harness_cap(&self) -> bool {
-        use pipeline::Reserved2Route::{Cli, Dsh, ExpiredBeforeAdmission, Harness, PendingHarness};
+        use pipeline::Reserved2Route::{Cli, ExpiredBeforeAdmission, Harness, PendingHarness};
         let mut route = self.route.lock().unwrap_or_else(|p| p.into_inner());
         match *route {
             PendingHarness => {
@@ -151,7 +136,7 @@ impl Active {
                 true
             }
             Harness | ExpiredBeforeAdmission => true,
-            Dsh | Cli => false,
+            Cli => false,
         }
     }
 
@@ -159,68 +144,10 @@ impl Active {
         self.admitted.lock().unwrap_or_else(|p| p.into_inner()).clone()
             .unwrap_or_else(|| self.token.clone())
     }
-
-    fn session(&self) -> Option<String> {
-        self.session.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-}
-
-/// Wakes waiting for DSH, per conversation: at most `dsh_health::QUEUE_MAX` each (the oldest of that
-/// conversation dropped beyond it). There is no process-wide cap: one busy conversation never costs another its wake.
-#[derive(Default)]
-struct DshWait {
-    per_key: HashMap<String, std::collections::VecDeque<(i64, String)>>,
-}
-
-impl DshWait {
-    /// Queue a wake; returns the conversation's oldest wake when it was full and had to drop it.
-    fn push(&mut self, key: &str, since: i64, reason: String) -> Option<(i64, String)> {
-        let queue = self.per_key.entry(key.to_string()).or_default();
-        let dropped = if queue.len() >= crate::dsh_health::QUEUE_MAX { queue.pop_front() } else { None };
-        queue.push_back((since, reason));
-        dropped
-    }
-    fn len(&self, key: &str) -> usize {
-        self.per_key.get(key).map_or(0, |q| q.len())
-    }
-    fn remove(&mut self, key: &str) {
-        self.per_key.remove(key);
-    }
-    fn clear(&mut self) {
-        self.per_key.clear();
-    }
-    fn is_empty(&self) -> bool {
-        self.per_key.is_empty()
-    }
-    /// Eligible waiting wakes as `(conversation, reason)`, oldest first.
-    fn drain_ready(&mut self, ready: impl Fn(&str) -> bool) -> Vec<(String, String)> {
-        let keys: Vec<String> = self.per_key.keys().filter(|key| ready(key)).cloned().collect();
-        let mut all: Vec<(i64, String, String)> = keys.into_iter().flat_map(|key| {
-            self.per_key.remove(&key).unwrap().into_iter().map(move |(t, reason)| (t, key.clone(), reason))
-        }).collect();
-        all.sort_by_key(|(t, _, _)| *t);
-        all.into_iter().map(|(_, k, r)| (k, r)).collect()
-    }
-
-    #[cfg(test)]
-    fn drain(&mut self) -> Vec<(String, String)> {
-        self.drain_ready(|_| true)
-    }
 }
 
 /// `claim_reserved2_wake` refusal: the conversation's token changed after the wake was queued.
 const STALE_WAKE: &str = "queued wake token invalidated";
-
-enum MaintenanceResult {
-    Digest(crate::session_rotation::DigestResult),
-    Archived(Result<(),String>),
-}
-struct Maintenance {
-    plan: crate::session_rotation::Plan,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    task: tokio::task::JoinHandle<MaintenanceResult>,
-    digested: bool,
-}
 
 /// None lets idle ingress evaluate its ordinary triggers. Some never rolls probability.
 pub(crate) fn in_turn_decision(in_turn: bool, at_self: bool, is_owner: bool, owner: &str) -> Option<(bool, String)> {
@@ -249,10 +176,8 @@ pub struct Hub {
     /// Message wake provenance until dispatch, independent of the bounded recent buffer.
     queued_messages: HashMap<String, Vec<(i64, String)>>,
     active: HashMap<String, Active>,
-    /// Recovery owns these DSH tasks outside Hub::active: (turn id, token).
+    /// Recovery owns these tasks outside Hub::active: (turn id, token).
     recovered: HashMap<String, (String, String)>,
-    maintenance: HashMap<String, Maintenance>,
-    maintenance_scan_at: i64,
     ready: Vec<(String, String)>,
     /// Batches whose claim detected suspension after the tick read its settings.
     suspended_claims: HashSet<String>,
@@ -261,9 +186,6 @@ pub struct Hub {
     /// `social-v2.json` `resetEpoch`: a console whole reset (`POST /api/socialV2/reset`).
     reset_stamp: Value,
     held: HashMap<String, String>,
-    /// Wakes that fell due while DSH was down, or whose turn could not reach it, per conversation. Replayed through the
-    /// normal dispatch (every validity check) once DSH is back.
-    dsh_wait: DshWait,
     tokens: HashMap<String, String>,
     timeout_deadlines: HashMap<String, String>,
     retries: HashMap<String, (i64, String)>,
@@ -325,8 +247,6 @@ impl Hub {
             queued_messages: HashMap::new(),
             active: HashMap::new(),
             recovered: HashMap::new(),
-            maintenance: HashMap::new(),
-            maintenance_scan_at: 0,
             ready: Vec::new(),
             suspended_claims: HashSet::new(),
             groups,
@@ -336,7 +256,6 @@ impl Hub {
                 .map(|s| s.reset_epoch())
                 .unwrap_or(Value::Null),
             held: HashMap::new(),
-            dsh_wait: DshWait::default(),
             tokens: HashMap::new(),
             timeout_deadlines: HashMap::new(),
             retries: HashMap::new(),
@@ -408,26 +327,6 @@ impl Hub {
         self.state_doc().map(crate::conversation_state::SocialDocument::into_value)
     }
 
-    /// Keep read backoff separate from scan scheduling: a deferred recovery still blocks dispatch.
-    fn rotation_state_doc(&self, cfg: &Value, step: &'static str, now: i64) -> Result<crate::conversation_state::SocialDocument, String> {
-        let keys: std::collections::BTreeSet<_> = self.maintenance.keys().chain(self.drivers.keys()).collect();
-        if keys.iter().any(|key| crate::session_rotation::read_retry_at(&self.context, key, step) > now) {
-            return Err("session rotation read retry deferred".into());
-        }
-        let result = self.state_doc();
-        let status = result.as_ref().map(|_| ()).map_err(Clone::clone);
-        for key in keys {
-            let _ = crate::session_rotation::rotation_read(&self.context, cfg, key, step, now, status.clone());
-        }
-        result
-    }
-
-    /// Keep read backoff separate from scan scheduling: a deferred recovery still blocks dispatch.
-    fn rotation_state(&self, cfg: &Value, step: &'static str, now: i64) -> Result<Value, String> {
-        self.rotation_state_doc(cfg, step, now)
-            .map(crate::conversation_state::SocialDocument::into_value)
-    }
-
     /// Forget every queued, held, retried and awaited job (their ingress is settled).
     async fn drop_everything(&mut self, now: i64) -> Result<(), String> {
         self.ready.clear();
@@ -435,7 +334,6 @@ impl Hub {
         self.recovered.clear();
         self.queued_messages.clear();
         self.held.clear();
-        self.dsh_wait.clear();
         self.drivers.clear();
         self.synced.clear();
         self.tokens.clear();
@@ -446,17 +344,12 @@ impl Hub {
         self.failures.clear();
         self.closing_seen.clear();
         self.closing_misses.clear();
-        for m in self.maintenance.values() {m.cancel.store(true,std::sync::atomic::Ordering::SeqCst);}
         let keys = self.awaiting.drain().flat_map(|(_, keys)| keys).collect();
         self.journal.mark_handled(keys, now).await
     }
 
     /// Forget queued work whose epoch ended, settling its awaited ingress.
     async fn invalidate_key(&mut self, key: &str, now: i64) -> Result<(), String> {
-        if let Some(m)=self.maintenance.remove(key) {
-            m.cancel.store(true,std::sync::atomic::Ordering::SeqCst);
-            m.task.abort();
-        }
         self.queued_messages.remove(key);
         self.recovered.remove(key);
         self.closing_seen.remove(key);
@@ -466,7 +359,6 @@ impl Hub {
         self.tokens.remove(key);
         self.timeout_deadlines.remove(key);
         self.held.remove(key);
-        self.dsh_wait.remove(key);
         self.retries.remove(key);
         self.rollback_pending.remove(key);
         self.rearm_pending.remove(key);
@@ -552,14 +444,6 @@ impl Hub {
                 if let Some(token) = cancelled.token {
                     self.tokens.insert(key.to_string(), token);
                 }
-                if let Some(error) = cancelled.stop_error {
-                    // DSH may never end this turn: the collector is aborted after a fixed headroom.
-                    let abort_at = (crate::now_ms() as i64).saturating_add(crate::wake::COLLECTOR_HEADROOM_MS);
-                    if let Some(active) = self.active.get_mut(key) {
-                        active.cap_abort_at.get_or_insert(abort_at);
-                    }
-                    println!("[reserved2] {key} turn cap: stopping the DSH turn failed: {error}");
-                }
             }
             Err(error) => println!("[reserved2] {key} turn cap cancellation failed: {error}"),
         }
@@ -587,22 +471,6 @@ impl Hub {
         let in_turn = valid && (active.is_some_and(|a| a.token == current || published)
             || self.recovered.get(key).is_some_and(|(_, owned)| owned == &current));
         Ok((doc.into_value(), in_turn))
-    }
-
-    /// Queue a wake that cannot be dispatched while DSH is down. A full conversation drops its oldest wake
-    /// (`dsh_health::QUEUE_MAX` cap); the messages themselves stay in the conversation state and are served by the wakes that remain.
-    fn park_for_dsh(&mut self, key: &str, now: i64, reason: String) {
-        if let Some((_, dropped)) = self.dsh_wait.push(key, now, reason) {
-            println!("[reserved2] {key} 等待 DSH 的唤醒已满（{}），丢弃最早的一条（{dropped}）", crate::dsh_health::QUEUE_MAX);
-            crate::recovery_log::record(
-                &self.context,
-                crate::run_record::Trigger::Turn,
-                crate::run_record::Component::Queue,
-                "dropped-oldest",
-                crate::run_record::Outcome::Failed,
-                &format!("{key}: queue of {} waiting wakes is full", crate::dsh_health::QUEUE_MAX),
-            );
-        }
     }
 
     fn taken(&self, key: &str) -> bool {
@@ -708,7 +576,6 @@ impl Hub {
         if suspended {
             return;
         }
-        let dsh_down = crate::dsh_health::is_down(&self.context);
         let idle: std::collections::HashSet<String> = self
             .drivers
             .iter()
@@ -716,13 +583,10 @@ impl Hub {
                 let key = key.as_str();
                 self.taken(key)
                     && social_state::inbound_admitted(cfg, key)
-                    && (!dsh_down || !wake_needs_dsh(&self.context, cfg, key))
                     && !self.active.contains_key(key)
                     && !self.recovered.contains_key(key)
-                    && !self.maintenance.contains_key(key)
                     && !d.sched.is_busy(now)
                     && !self.ready.iter().any(|(queued, _)| queued.as_str() == key)
-                    && self.dsh_wait.len(key) == 0
                     && !self.held.contains_key(key)
                     && !self.retries.contains_key(key)
             })
@@ -745,35 +609,17 @@ impl Hub {
         crate::append_runtime_json_line(&self.context, name, value).map_err(|e| e.to_string())
     }
 
-    /// Cancel each running turn's own DSH session (captured when the turn learned it). A session
-    /// that replaced it meanwhile (a new turn after a switch) is never touched; a turn that has no
-    /// session yet cannot bind one across the change (`Pipeline::ensure_session`).
-    fn cancel_running(&self, cfg: &Value, when: &str) {
-        for (key, active) in &self.active {
-            let Some(session) = active.session() else { continue };
-            if let Err(error) = pipeline::Pipeline::new_with_runtime(&self.context, cfg, true).and_then(|mut p| p.cancel_session(key, &session)) {
-                println!("[reserved2] {key} {when}取消在途回合失败：{error}");
-            }
-        }
-    }
-
-    async fn adopt_mode(&mut self, cfg: &Value, now: i64) -> Result<(), String> {
+    async fn adopt_mode(&mut self, _cfg: &Value, now: i64) -> Result<(), String> {
         let raw = self
             .context
             .read_optional_text(RuntimeArea::Data, "mode.json")
             .map_err(|e| e.to_string())?;
         social_state::validate_mode_text(raw.as_deref()).map_err(|e| e.to_string())?;
         let stamp = raw.unwrap_or_default();
-        let reset = self.rotation_state(cfg, "guard-read", now)?["resetEpoch"].clone();
+        let reset = self.state()?["resetEpoch"].clone();
         if reset != self.reset_stamp {
-            // The console already stopped DSH work, cancelled the ledger turns and removed every
-            // token; nothing queued or held here survives. A running turn stays attached, as on a
-            // mode change: it is cancelled, ends through the normal path (its token is gone, so
-            // it is not retried and its ingress is settled then), and no second turn of its
-            // conversation starts while it runs.
             self.reset_stamp = reset;
             self.drop_everything(now).await?;
-            self.cancel_running(cfg, "重置后");
 
             self.record(
                 "logs/rbridge-live.jsonl",
@@ -783,7 +629,6 @@ impl Hub {
         if stamp != self.mode_stamp {
             self.mode_stamp = stamp;
             self.drop_everything(now).await?;
-            self.cancel_running(cfg, "模式切换后");
             self.record(
                 "logs/rbridge-live.jsonl",
                 &json!({"ts":now,"reason":"mode-changed","action":"invalidated"}),
@@ -848,7 +693,6 @@ impl Hub {
         } else {
             plain.clone()
         };
-        if let Some(m)=self.maintenance.get(&key) {m.cancel.store(true,std::sync::atomic::Ordering::SeqCst);}
         let now = crate::now_ms() as i64;
         let inbound_key = inbound::event_key(
             &key,
@@ -1014,7 +858,7 @@ impl Hub {
             self.synced.insert(key.clone(), next);
         }
         driver.sched.last_incoming_at = now;
-        driver.sched.prompt_running = self.active.contains_key(&key) || self.recovered.contains_key(&key) || self.maintenance.contains_key(&key);
+        driver.sched.prompt_running = self.active.contains_key(&key) || self.recovered.contains_key(&key);
         self.record(
             "logs/rbridge-live.jsonl",
             &json!({"ts":now,"key":key,"shouldWake":wake,"reason":reason,"shadow":false}),
@@ -1046,15 +890,12 @@ impl Hub {
                 println!("[reserved2] {key} preemption revocation failed: {error}");
             }
         } else if preempted {
-            let cancelled = pipeline::Pipeline::new_with_runtime(&self.context, &cfg, true)
+            let cancelled = pipeline::Pipeline::new(&self.context, &cfg, true)
                 .and_then(|mut control| control.cancel_with_reason(&key, "superseded"));
             match cancelled {
                 Ok(cancelled) => {
                     if let Some(token) = cancelled.token {
                         self.tokens.insert(key.clone(), token);
-                    }
-                    if let Some(error) = cancelled.stop_error {
-                        println!("[reserved2] {key} preemption: stopping the DSH turn failed: {error}");
                     }
                 }
                 Err(error) => println!("[reserved2] {key} preemption cancellation failed: {error}"),
@@ -1068,7 +909,7 @@ impl Hub {
     }
 
     async fn refresh_recovered(&mut self, cfg: &Value, now: i64) -> Result<(), String> {
-        let doc = self.rotation_state_doc(cfg, "guard-read", now)?;
+        let doc = self.state_doc()?;
         // An unreadable ledger cannot prove that an attached turn ended.
         let Ok(records) = crate::turn_ledger::read_records(&self.context) else { return Ok(()) };
         let (turns, _) = crate::turn_ledger::fold(&records);
@@ -1137,136 +978,17 @@ impl Hub {
         Ok(())
     }
 
-    async fn maintain_sessions(&mut self, cfg: &Value, suspended: bool, now: i64) -> Result<(),String> {
-        use std::sync::atomic::Ordering;
-        for (key,m) in &self.maintenance {
-            let current=self.rotation_state(cfg,"guard-read",now)?["conversations"][key].clone();
-            if suspended || !self.taken(key) || !social_state::inbound_admitted(cfg,key)
-                || m.plan.policy != json!({"rotation":cfg.pointer("/dsh/rotation"),"cacheTtlMinutes":cfg.pointer("/dsh/cacheTtlMinutes")})
-                || ["lastIncomingAt","lastUnreadSeq","adminWakes"].iter().any(|field|current[*field]!=m.plan.guard[*field])
-                || self.ready.iter().any(|(k,_)|k==key) {
-                m.cancel.store(true,Ordering::SeqCst);
-            }
-        }
-        let done:Vec<_>=self.maintenance.iter().filter(|(_,m)|m.task.is_finished()).map(|(k,_)|k.clone()).collect();
-        for key in done {
-            // Keep the completed task owned and unconsumed if its retirement guard
-            // cannot be read. The next tick retries it even while scans are throttled.
-            let current=self.rotation_state(cfg,"retirement-read",now)?["conversations"][&key].clone();
-            let mut m=self.maintenance.remove(&key).unwrap();
-            let outcome=match m.task.await {Ok(o)=>o,Err(_)=>MaintenanceResult::Digest(crate::session_rotation::DigestResult::Pending)};
-            match outcome {
-                MaintenanceResult::Archived(result)=>{
-                    crate::session_rotation::recovery_complete(&self.context,&key);
-                    if result.is_err() {crate::session_rotation::failure(&self.context,cfg,&m.plan,"archive");}
-                    else {crate::activity::append(&self.context,&format!("{} session rotation tokens={} digest={}",key,m.plan.input,if m.digested {"yes"} else {"no"}));}
-                }
-                MaintenanceResult::Digest(crate::session_rotation::DigestResult::Pending)=>{
-                    let (context,cfg,plan,cancel)=(self.context.clone(),cfg.clone(),m.plan.clone(),m.cancel.clone());
-                    let retry_ms=crate::session_rotation::read_retry_ms(&context,&key);
-                    m.task=tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(retry_ms)).await;
-                        MaintenanceResult::Digest(crate::session_rotation::digest(context,cfg,plan,cancel).await)
-                    });
-                    self.maintenance.insert(key,m);
-                }
-                MaintenanceResult::Digest(crate::session_rotation::DigestResult::Done{ran,retire_unknown})=>{
-                    let current_typed = crate::conversation_state::Conversation::from_value(&current);
-                    if current_typed.as_ref().and_then(|c| c.token()).is_some_and(|token| token != m.plan.epoch) {
-                        crate::session_rotation::recovery_complete(&self.context,&key);
-                        continue;
-                    }
-                    if !retire_unknown && (m.cancel.load(Ordering::SeqCst) || suspended) {continue;}
-                    // Unverifiable work must lose its old token before queued ingress can
-                    // use a fresh session, even when the old DSH cancel route is broken.
-                    let guard=if retire_unknown {current} else {m.plan.guard.clone()};
-                    let guard_token = crate::conversation_state::Conversation::from_value(&guard)
-                        .and_then(|c| c.token().map(str::to_string));
-                    if retire_unknown && guard_token.as_deref().unwrap_or("") != m.plan.epoch.as_str() {continue;}
-                    let retired=social_state::rotate_idle_session(&self.context,&key,&m.plan.sid,&guard);
-                    if retired.is_err() || (retire_unknown && !retired.as_ref().is_ok_and(|token|token.is_some())) {
-                        if retired.is_err() {crate::session_rotation::failure(&self.context,cfg,&m.plan,"reset");}
-                        // A changed message guard or storage refusal is not permission to
-                        // reuse an unverified session. Re-plan under its retained slot.
-                        let (context,cfg,plan,cancel)=(self.context.clone(),cfg.clone(),m.plan.clone(),m.cancel.clone());
-                        m.task=tokio::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                            MaintenanceResult::Digest(crate::session_rotation::digest(context,cfg,plan,cancel).await)
-                        });
-                        self.maintenance.insert(key,m);
-                        continue;
-                    }
-                    match retired {
-                        Ok(Some(token))=>{
-                            self.tokens.insert(key.clone(),token);
-                            let (context,cfg,key2,sid)=(self.context.clone(),cfg.clone(),key.clone(),m.plan.sid.clone());
-                            m.digested=ran;
-                            m.task=tokio::spawn(async move {
-                                let result=tokio::task::spawn_blocking(move ||social_state::stop_and_archive_session(&context,&cfg,&key2,&sid)).await.unwrap_or_else(|e|Err(e.to_string()));
-                                MaintenanceResult::Archived(result)
-                            });
-                            self.maintenance.insert(key,m);
-                        }
-                        Ok(None)=>{},
-                        Err(_)=>{
-                            let _=crate::session_map::update_context(&self.context,&key,&m.plan.sid,&m.plan.epoch,|r| {
-                                r["rotation"]["phase"]=json!("done");
-                                r["rotation"]["attemptedTurn"]=json!(m.plan.turn_seq);
-                            });
-                            crate::session_rotation::failure(&self.context,cfg,&m.plan,"reset");
-                        }
-                    }
-                }
-            }
-        }
-        if suspended {return Ok(());}
-        let dsh_down=crate::dsh_health::is_down(&self.context);
-        if now < self.maintenance_scan_at {return Ok(());}
-        let state=self.rotation_state(cfg,"scan-state",now)?;
-        let keys:Vec<_>=state["conversations"].as_object().map(|convs|convs.keys().filter(|key|self.taken(key) && social_state::inbound_admitted(cfg,key)).cloned().collect()).unwrap_or_default();
-        for key in keys {
-            if self.active.contains_key(&key) || self.recovered.contains_key(&key) || self.maintenance.contains_key(&key) {continue;}
-            if crate::session_rotation::read_retry_at(&self.context,&key,"recovery-scan") > now {
-                return Err("session rotation read retry deferred".into());
-            }
-            let candidate=crate::session_rotation::candidate(&self.context,cfg,&key,now);
-            let Some(plan)=crate::session_rotation::rotation_read(&self.context,cfg,&key,"recovery-scan",now,candidate)? else {continue;};
-            if !plan.recovering && (dsh_down
-                || crate::turn_engine::Engine::read_choice(&self.context, cfg, &key, "reserved2").is_ok_and(|engine| !engine.uses_dsh())
-                || self.awaiting.get(&key).is_some_and(|v|!v.is_empty())
-                || self.ready.iter().any(|(k,_)|k==&key)
-                || self.retries.contains_key(&key) || self.held.contains_key(&key)
-                || pipeline::pinned_cli_backend(cfg,&key).is_some()) {continue;}
-            let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (context,cfg2,plan2,cancel2)=(self.context.clone(),cfg.clone(),plan.clone(),cancel.clone());
-            let task=tokio::spawn(async move {MaintenanceResult::Digest(crate::session_rotation::digest(context,cfg2,plan2,cancel2).await)});
-            self.maintenance.insert(key,Maintenance{plan,cancel,task,digested:false});
-        }
-        // A failed recovery read must be retried before the next tick can dispatch.
-        self.maintenance_scan_at=now+5000;
-        Ok(())
-    }
-
     pub async fn tick(&mut self, nick: &str, self_id: i64) -> Result<(), String> {
         let now = crate::now_ms() as i64;
         let cfg = self.context.load_config().map_err(|e| e.to_string())?;
-        // No scheduler error spam or dispatch while a failed recovery read is cooling down.
-        if self.maintenance.keys().chain(self.drivers.keys()).any(|key|
-            ["guard-read", "retirement-read", "scan-state", "recovery-scan"].iter()
-                .any(|step| crate::session_rotation::read_retry_at(&self.context,key,step) > now)) {
-            return Ok(());
-        }
         self.adopt_mode(&cfg, now).await?;
         self.refresh_recovered(&cfg, now).await?;
-        let state = self.rotation_state(&cfg,"guard-read",now)?;
+        self.drain_rollback_pending();
+        self.drain_rearm_pending(&cfg);
+        let mut state = self.state()?;
         let suspended = social_state::mode(&self.context) != "reserved2"
             || state["paused"] == true
             || cfg.pointer("/socialV2/enabled") == Some(&json!(false));
-        self.maintain_sessions(&cfg,suspended,now).await?;
-        self.drain_rollback_pending();
-        self.drain_rearm_pending(&cfg);
-        let mut state=self.state()?;
-        let suspended = suspended || state["paused"] == true;
         #[cfg(test)]
         if let Some(hook) = self.tick_snapshot_hook.take() {
             let (done, finished) = tokio::sync::oneshot::channel();
@@ -1332,7 +1054,7 @@ impl Hub {
             // not a tool configuration change, so confirmedAt alone cannot detect it. Local
             // retries/holds already own their deadline and must retain their bounded backoff.
             if !self.active.contains_key(key) && !self.held.contains_key(key)
-                && !self.retries.contains_key(key) && !self.dsh_wait.per_key.contains_key(key)
+                && !self.retries.contains_key(key)
             {
                 sync_persisted_driver_deadline(d, conv, persisted_wake, now);
             }
@@ -1363,16 +1085,10 @@ impl Hub {
                         .unwrap_or_default()
                 });
             d.arm_proactive_now(now);
-            d.sched.prompt_running = self.active.contains_key(key) || self.recovered.contains_key(key) || self.maintenance.contains_key(key);
+            d.sched.prompt_running = self.active.contains_key(key) || self.recovered.contains_key(key);
         }
         #[cfg(test)]
         if let Some(finished) = self.collector_finished_hook.take() { let _ = finished.await; }
-        for (key, active) in self.active.iter().filter(|(_, a)| a.cap_abort_at.is_some_and(|at| now >= at)) {
-            if !active.task.is_finished() {
-                println!("[reserved2] {key} turn cap: DSH did not confirm the stop; aborting the collector");
-                active.task.abort();
-            }
-        }
         let ended: Vec<String> = self
             .active
             .iter()
@@ -1398,11 +1114,8 @@ impl Hub {
             let admitted_token = active.admitted_token();
             let route = active.route();
             let uses_cli = route == pipeline::Reserved2Route::Cli;
-            let DispatchResult { result, unsubmitted, failure_parks } = match active.task.await {
+            let DispatchResult { result, unsubmitted } = match active.task.await {
                 Ok(ended) => ended,
-                // Our own abort after a failed cap stop: the cap cancellation already settled the turn.
-                Err(error) if error.is_cancelled() && active.cap_abort_at.is_some() =>
-                    DispatchResult::new(Err("回合已取消：turnTimeout（DSH 未确认停止，已中止收集）".to_string()), false),
                 Err(error) => return Err(error.to_string()),
             };
             println!("[reserved2] {key} turn ended: {result:?}");
@@ -1450,8 +1163,7 @@ impl Hub {
                     .as_ref()
                     .err()
                     .is_some_and(|e| e.starts_with(pipeline::HELD_ERROR_PREFIX));
-            let access_refused = result.as_ref().is_err_and(|error| pipeline::is_dsh_access_refusal(error));
-            if still_valid && !held && !access_refused {
+            if still_valid && !held {
                 if let (Err(message), None) = (&result, &model_error) {
                     let shown = if crate::pipeline::configured_outbound_violation(&cfg, message, &[]).is_some() {
                         "（涉及敏感内容，已遮蔽）".to_string()
@@ -1461,16 +1173,11 @@ impl Hub {
                     crate::activity::append(&self.context, &format!("{key} agent 处理出错：{}", crate::activity::slice(&shown, 80)));
                 }
             }
-            let retry = still_valid && result.is_err() && unsubmitted && !held && !access_refused
+            let retry = still_valid && result.is_err() && unsubmitted && !held
                 && route != pipeline::Reserved2Route::ExpiredBeforeAdmission;
-            // The prompt never reached DSH and DSH is down: wait for it (bounded) instead of burning the retries.
-            let wait_for_dsh = retry && !uses_cli && failure_parks.unwrap_or_else(|| {
-                crate::dsh_health::is_down(&self.context) && wake_needs_dsh(&self.context, &cfg, &key)
-            });
             let is_reminder = active.reason == "wakeReminder";
             let had_inbound = !active.inbound.is_empty();
             let retry_exhausted = retry
-                && !wait_for_dsh
                 && self.failures.get(&key).copied().unwrap_or(0) + 1 > MAX_WAKE_RETRIES;
             let retire_expired_timeout = active.reason == "timeout"
                 && active.previous["wakeConfig"]["sleepUntil"].is_string()
@@ -1483,8 +1190,7 @@ impl Hub {
                 && social_state::inbound_admitted(&cfg, &key)
                 && result.is_err()
                 && unsubmitted;
-            let needs_provisional_rearm = !access_refused
-                && !is_reminder
+            let needs_provisional_rearm = !is_reminder
                 && !retire_expired_timeout
                 && active.previous["wakeConfig"]["sleepRetired"] != true
                 && active.previous["wakeConfig"]["infinite"] == false
@@ -1534,14 +1240,7 @@ impl Hub {
             self.journal
                 .mark_handled(active.inbound.clone(), now)
                 .await?;
-            if wait_for_dsh {
-                println!("[reserved2] {key} 引擎眼下离线，本轮唤起暂列队等候");
-                let keys = active.inbound;
-                self.awaiting.entry(key.clone()).or_default().extend(keys.clone());
-                self.journal.run(move |j| j.settle_events(&keys, "received", now)).await?;
-                self.remember_timeout_deadline(&key, &active.reason, &active.previous);
-                self.park_for_dsh(&key, now, active.reason);
-            } else if retry {
+            if retry {
                 let attempt = {
                     let failures = self.failures.entry(key.clone()).or_default();
                     *failures += 1;
@@ -1601,10 +1300,7 @@ impl Hub {
                 if let Some(next) = session::WakeSync::changed(self.synced.get(&key), &conv["wakeConfig"]) {
                     d.adopt_wake_config(persisted_wake, now);
                     self.synced.insert(key.clone(), next);
-                } else if !self.held.contains_key(&key)
-                    && !self.retries.contains_key(&key)
-                    && !self.dsh_wait.per_key.contains_key(&key)
-                {
+                } else if !self.held.contains_key(&key) && !self.retries.contains_key(&key) {
                     sync_persisted_driver_deadline(d, conv, persisted_wake, now);
                 }
                 d.refresh_observed_state(conv, now);
@@ -1621,17 +1317,6 @@ impl Hub {
                 for e in events {
                     self.route_driver_event(&cfg, &key, e);
                 }
-            }
-        }
-        if !self.dsh_wait.is_empty() {
-            let dsh_down = crate::dsh_health::is_down(&self.context);
-            // A new explicit CLI choice also releases that conversation while DSH stays down.
-            // Every released wake still passes the normal mode, access, pause and epoch checks.
-            let runnable: std::collections::HashSet<_> = self.dsh_wait.per_key.keys()
-                .filter(|key| !dsh_down || !wake_needs_dsh(&self.context, &cfg, key)).cloned().collect();
-            for (key, reason) in self.dsh_wait.drain_ready(|key| runnable.contains(key)) {
-                println!("[reserved2] {key} 重新投递等待中的唤醒（先核对权限与会话状态）");
-                self.ready.push((key, reason));
             }
         }
         if !self.held.is_empty() {
@@ -1677,7 +1362,7 @@ impl Hub {
                 println!("[reserved2] {key} 手动唤醒未执行：当前不允许唤醒（{reason}）");
                 continue;
             }
-            let running = self.active.contains_key(&key) || self.recovered.contains_key(&key) || self.maintenance.contains_key(&key);
+            let running = self.active.contains_key(&key) || self.recovered.contains_key(&key);
             let d = self.drivers.get_mut(&key).expect("checked above");
             d.sched.pending_wake_at = None;
             d.sched.pending_wake_reason = None;
@@ -1696,11 +1381,6 @@ impl Hub {
             return Ok(());
         }
         for (key, reason) in std::mem::take(&mut self.ready) {
-            if let Some(m)=self.maintenance.get(&key) {
-                m.cancel.store(true,std::sync::atomic::Ordering::SeqCst);
-                self.ready.push((key,reason));
-                continue;
-            }
             if self.active.contains_key(&key) || self.recovered.contains_key(&key) {
                 if reason == "wakeReminder" {
                     self.ready.push((key, reason));
@@ -1722,13 +1402,6 @@ impl Hub {
                 // #46: no wake while muted; its messages stay unread for the first wake after the mute.
                 println!("{key} [reserved2] 该群当前依然处在管理员禁言期间之内，所以这次唤醒调度已自动跳过（触发原因为 {reason}）");
                 self.timeout_deadlines.remove(&key);
-                continue;
-            }
-            if crate::dsh_health::is_down(&self.context) && wake_needs_dsh(&self.context, &cfg, &key) {
-                // DSH-dependent work waits without a call. A pinned CLI is an independent backend
-                // and must not be prevented from handling its conversation by a DSH outage.
-                println!("[reserved2] {key} 引擎眼下离线，本轮唤起暂列队等候");
-                self.park_for_dsh(&key, now, reason);
                 continue;
             }
             let expected_sleep = (reason == "timeout")
@@ -1948,14 +1621,12 @@ impl Hub {
             }
             let token = dispatch_token.clone();
             let wake_claim = json!({"wakeConfig":previous["wakeConfig"],"lastWakeReason":previous["lastWakeReason"]});
-            let session = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let shared = session.clone();
             let minted = std::sync::Arc::new(std::sync::Mutex::new(None));
             let minted_shared = minted.clone();
-            let queued_route = match crate::turn_engine::Engine::selected(&context, &cfg2, &key, "reserved2") {
-                Ok(crate::turn_engine::Engine::Harness) => pipeline::Reserved2Route::PendingHarness,
-                _ if pipeline::pinned_cli_backend(&cfg2, &key).is_some() => pipeline::Reserved2Route::Cli,
-                _ => pipeline::Reserved2Route::Dsh,
+            let queued_route = if pipeline::pinned_cli_backend(&cfg2, &key).is_some() {
+                pipeline::Reserved2Route::Cli
+            } else {
+                pipeline::Reserved2Route::PendingHarness
             };
             let route = std::sync::Arc::new(std::sync::Mutex::new(queued_route));
             let route_shared = route.clone();
@@ -1965,14 +1636,13 @@ impl Hub {
             #[cfg(test)]
             let cap_clock = self.cap_clock.clone();
             let task = tokio::spawn(async move {
-                match pipeline::Pipeline::new_without_dsh(&context, &cfg2, true) {
+                match pipeline::Pipeline::new(&context, &cfg2, true) {
                     Err(error) => DispatchResult::new(Err(error), true),
                     Ok(mut pipe) => {
                         #[cfg(test)]
                         {
                             pipe.cap_clock = cap_clock;
                         }
-                        pipe.share_session(shared);
                         pipe.share_minted_epoch(minted_shared);
                         pipe.share_reserved2_route(route_shared, admitted_shared);
                         pipe.set_reserved2_retry_budget(retries_remaining);
@@ -1984,7 +1654,6 @@ impl Hub {
                         DispatchResult {
                             result,
                             unsubmitted: pipe.dispatch_definitely_unsubmitted(),
-                            failure_parks: pipe.reserved2_failure_parks(),
                         }
                     }
                 }
@@ -1999,9 +1668,7 @@ impl Hub {
                     at: now,
                     token,
                     mode_stamp: self.mode_stamp.clone(),
-                    session,
                     minted,
-                    cap_abort_at: None,
                     route,
                     admitted,
                 },
@@ -2223,306 +1890,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
-    async fn schedule_reminders_wait_while_dsh_is_down_or_a_wake_is_parked_then_run_late_once() {
-        use crate::schedule::{Creator, NewItem, Repeat, ScheduleStore};
-        let (root, mut hub) = queued_hub("schedule-dsh-wait").await;
-        let cfg = hub.context.load_config().unwrap();
-        let store = ScheduleStore::new(&hub.context);
-        let now = crate::now_ms() as i64;
-        let hourly = store
-            .create(NewItem { creator: Creator::Owner, conversation: "group:420042".into(), text: "喝水".into(), at: now + 60_000, repeat: Repeat::Every { minutes: 60 } }, now)
-            .unwrap();
-        let pinned = store
-            .create(NewItem { creator: Creator::Owner, conversation: "group:420043".into(), text: "开会".into(), at: now + 60_000, repeat: Repeat::Once }, now)
-            .unwrap();
-        hub.ready.clear();
-
-        // A parked wake holds the conversation's reminders back.
-        hub.dsh_wait.push("group:420042", now, "atMention".into());
-        hub.dsh_wait.push("group:420043", now, "atMention".into());
-        hub.sync_schedule(&cfg, false, now + 120_000);
-        assert!(hub.ready.is_empty(), "nothing is claimed beside a parked wake: {:?}", hub.ready);
-        hub.dsh_wait.clear();
-
-        // Ten hours of DSH outage: no slot is claimed, except for a conversation with a pinned CLI.
-        crate::dsh_health::observe(&hub.context, &cfg, false, "synthetic outage", true);
-        let mut pinned_cfg = cfg.clone();
-        pinned_cfg["backends"] = json!({"sessions": {"group:420043": "cli-fixture"}});
-        for hour in 1..=10_i64 {
-            hub.sync_schedule(&pinned_cfg, false, now + hour * 3_600_000);
-        }
-        assert_eq!(hub.ready, vec![("group:420043".to_string(), format!("reminder:{}", pinned.id))], "only the pinned CLI conversation is claimed");
-        hub.ready.clear();
-        let waiting = store.item(&hourly.id).unwrap().unwrap();
-        assert!(waiting.last_result.is_none(), "no slot was marked run during the outage");
-        assert_eq!(waiting.next_at, now + 60_000);
-
-        // Recovery: one late run, then nothing more (no catch-up burst).
-        crate::dsh_health::observe(&hub.context, &cfg, true, "", true);
-        let later = now + 10 * 3_600_000 + 1_000;
-        hub.sync_schedule(&cfg, false, later);
-        assert_eq!(hub.ready, vec![("group:420042".to_string(), format!("reminder:{}", hourly.id))]);
-        let ran = store.item(&hourly.id).unwrap().unwrap();
-        assert!(ran.last_result.unwrap().late);
-        assert!(ran.next_at > later);
-        hub.ready.clear();
-        hub.sync_schedule(&cfg, false, later + 1_000);
-        assert!(hub.ready.is_empty(), "missed repeats are not caught up");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn hf135_partial_reset_keeps_maintenance_and_queued_ingress_until_revoked() {
-        use std::sync::{Arc, atomic::AtomicBool};
-        let (root,mut hub) = queued_hub("hf135-partial-reset").await;
-        let key="group:420042";
-        let (stop,server)=fake_dsh(&root,&mut hub,key,false);
-        let cfg=hub.context.load_config().unwrap();
-        crate::session_map::update_context(&hub.context,key,"cap-session","test-token",|r| {
-            r["lastTurnSeq"]=json!(5);
-            r["rotation"]=json!({"phase":"rotate","turnSeq":5,"retireUnknown":true});
-        }).unwrap();
-        let plan=crate::session_rotation::candidate(&hub.context,&cfg,key,crate::now_ms() as i64).unwrap().unwrap();
-        let task=tokio::spawn(async {MaintenanceResult::Digest(crate::session_rotation::DigestResult::Done{ran:true,retire_unknown:true})});
-        while !task.is_finished() {tokio::task::yield_now().await;}
-        hub.maintenance.insert(key.into(),Maintenance{plan:plan.clone(),cancel:Arc::new(AtomicBool::new(false)),task,digested:false});
-        hub.maintenance_scan_at=crate::now_ms() as i64+60_000;
-        let path=root.join("data/social-v2.json");
-        let backup=root.join("data/social-before-reset.json");
-        let blocked=path.clone(); let saved=backup.clone();
-        crate::runtime::AUTHORITY_WRITE_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(Box::new(move || {
-            std::fs::rename(&blocked,&saved).unwrap();std::fs::create_dir(&blocked).unwrap();
-        })));
-        let result=hub.maintain_sessions(&cfg,false,crate::now_ms() as i64).await;
-        crate::runtime::AUTHORITY_WRITE_TEST_HOOK.with(|slot| *slot.borrow_mut()=None);
-        std::fs::remove_dir(&path).unwrap();std::fs::rename(&backup,&path).unwrap();
-        result.unwrap();
-        assert!(hub.maintenance.contains_key(key));
-        assert!(hub.active.is_empty());
-        assert_eq!(social_state::token(&hub.context,key).unwrap().as_deref(),Some("test-token"));
-        // Run the next verifier immediately, keeping the normal maintained result handling.
-        hub.maintenance.remove(key).unwrap().task.abort();
-        let result=crate::session_rotation::digest(hub.context.clone(),cfg.clone(),plan.clone(),Arc::new(AtomicBool::new(false))).await;
-        if !matches!(result,crate::session_rotation::DigestResult::Done{ran:true,retire_unknown:true}) {
-            let _=stop.send(());server.join().unwrap();drop(hub);std::fs::remove_dir_all(root).unwrap();
-            panic!("mapping removal released old authority");
-        }
-        let task=tokio::spawn(async move {MaintenanceResult::Digest(result)});
-        while !task.is_finished() {tokio::task::yield_now().await;}
-        hub.maintenance.insert(key.into(),Maintenance{plan,cancel:Arc::new(AtomicBool::new(true)),task,digested:false});
-        hub.maintain_sessions(&cfg,false,crate::now_ms() as i64).await.unwrap();
-        assert_ne!(social_state::token(&hub.context,key).unwrap().as_deref(),Some("test-token"));
-        assert_eq!(hub.tokens[key],social_state::token(&hub.context,key).unwrap().unwrap());
-        assert_eq!(hub.awaiting[key],vec![format!("{key}|message:1")]);
-        let event=format!("{key}|message:1");
-        assert_eq!(hub.journal.run(move |j|j.stage_of(&event)).await.unwrap().as_deref(),Some("received"));
-        assert!(hub.active.is_empty());
-        for m in hub.maintenance.values() {m.cancel.store(true,std::sync::atomic::Ordering::SeqCst);m.task.abort();}
-        let _=stop.send(());let methods=server.join().unwrap();
-        assert!(!methods.iter().any(|m|m=="session/prompt" || m=="session/create"));
-        drop(hub);std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn hf135_retirement_read_failure_holds_ingress_and_retries_next_tick() {
-        use std::sync::{Arc, atomic::AtomicBool};
-        let (root, mut hub) = queued_hub("hf135-retirement-read").await;
-        let key = "group:420042";
-        hub.ready.retain(|(k, _)| k == key);
-        let (stop, server) = fake_dsh(&root, &mut hub, key, false);
-        let cfg = hub.context.load_config().unwrap();
-        crate::session_map::update_context(&hub.context, key, "cap-session", "test-token", |r| {
-            r["lastTurnSeq"] = json!(5);
-            r["rotation"] = json!({"phase":"rotate","turnSeq":5,"retireUnknown":true});
-        }).unwrap();
-        crate::session_map::retire_if(&hub.context, key, "cap-session").unwrap();
-        let plan = crate::session_rotation::candidate(&hub.context, &cfg, key, crate::now_ms() as i64).unwrap().unwrap();
-        let task = tokio::spawn(async {
-            MaintenanceResult::Digest(crate::session_rotation::DigestResult::Done { ran: true, retire_unknown: true })
-        });
-        while !task.is_finished() { tokio::task::yield_now().await; }
-        hub.maintenance.insert(key.into(), Maintenance {
-            plan, cancel: Arc::new(AtomicBool::new(false)), task, digested: false,
-        });
-        hub.maintenance_scan_at = crate::now_ms() as i64 + 60_000;
-        // The cancellation check reads successfully; the following retirement guard read fails once.
-        hub.state_read_failure_after.set(Some(1));
-        let failed = hub.maintain_sessions(&cfg, false, crate::now_ms() as i64).await;
-        assert_eq!(failed.unwrap_err(), "synthetic social-state read failure");
-        let retained = hub.maintenance.contains_key(key);
-        if !retained {
-            let _ = stop.send(()); server.join().unwrap();
-            drop(hub); std::fs::remove_dir_all(root).unwrap();
-            panic!("retirement guard read failure released maintenance before token revocation");
-        }
-        assert!(hub.active.is_empty());
-        assert!(crate::session_map::lookup(&hub.context, key).unwrap().is_none());
-        assert_eq!(social_state::token(&hub.context, key).unwrap().as_deref(), Some("test-token"));
-        // Retry through the real tick, while the periodic scan is still throttled.
-        hub.tick("bot", 9001).await.unwrap();
-        assert!(hub.active.is_empty(), "queued ingress dispatched before retirement completed");
-        assert_ne!(social_state::token(&hub.context, key).unwrap().as_deref(), Some("test-token"));
-        assert_eq!(hub.awaiting[key], vec![format!("{key}|message:1")]);
-        let event = format!("{key}|message:1");
-        assert_eq!(hub.journal.run(move |j| j.stage_of(&event)).await.unwrap().as_deref(), Some("received"));
-        let memory = console::memory_tool_action(&hub.context, "write", &json!({
-            "key":key,"token":"test-token","content":"late digest memory","subject":"test"
-        }));
-        assert!(memory.unwrap_err().contains("token"));
-        let (status, _) = console::admin_request(&hub.context, "POST", "/api/send/group", Some(&json!({
-            "groupId":"420042","token":"test-token","message":"late digest send"
-        })));
-        assert_eq!(status, 403);
-        for m in hub.maintenance.values() { m.task.abort(); }
-        let _ = stop.send(()); let methods = server.join().unwrap();
-        assert!(!methods.iter().any(|m| m == "session/prompt" || m == "session/create"));
-        drop(hub); std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn hf135_recovery_scan_read_failure_retries_before_dispatch() {
-        let (root, mut hub) = queued_hub("hf135-recovery-scan-read").await;
-        let key = "group:420042";
-        hub.ready.retain(|(k, _)| k == key);
-        let (stop, server) = fake_dsh(&root, &mut hub, key, false);
-        let cfg = hub.context.load_config().unwrap();
-        crate::session_map::update_context(&hub.context, key, "cap-session", "test-token", |r| {
-            r["lastTurnSeq"] = json!(5);
-            r["rotation"] = json!({"phase":"rotate","turnSeq":5,"retireUnknown":true});
-        }).unwrap();
-        crate::session_map::retire_if(&hub.context, key, "cap-session").unwrap();
-        hub.maintenance_scan_at = 0;
-        hub.state_read_failure_after.set(Some(0));
-        let failed = hub.maintain_sessions(&cfg, false, crate::now_ms() as i64).await;
-        assert_eq!(failed.unwrap_err(), "synthetic social-state read failure");
-        // A failed scan must remain due: the next tick reserves recovery before dispatch.
-        hub.tick("bot", 9001).await.unwrap();
-        let dispatched = !hub.active.is_empty();
-        let recovering = hub.maintenance.contains_key(key);
-        let event = format!("{key}|message:1");
-        let stage = hub.journal.run(move |j| j.stage_of(&event)).await.unwrap();
-        for a in hub.active.values() { a.task.abort(); }
-        for m in hub.maintenance.values() { m.task.abort(); }
-        let _ = stop.send(()); server.join().unwrap();
-        drop(hub); std::fs::remove_dir_all(root).unwrap();
-        assert!(!dispatched, "recovery scan read failure allowed queued ingress to dispatch");
-        assert!(recovering, "failed recovery scan was throttled on the next tick");
-        assert_eq!(stage.as_deref(), Some("received"));
-    }
-
-    async fn persistent_rotation_read_failure(scan: bool) {
-        use std::sync::{Arc, atomic::AtomicBool};
-        let (root, mut hub) = queued_hub("hf135-persistent-read").await;
-        let key = "group:420042";
-        hub.ready.retain(|(k, _)| k == key);
-        let (stop, server) = fake_dsh(&root, &mut hub, key, false);
-        let cfg = hub.context.load_config().unwrap();
-        crate::session_map::update_context(&hub.context, key, "cap-session", "test-token", |r| {
-            r["lastTurnSeq"] = json!(5);
-            r["rotation"] = json!({"phase":"rotate","turnSeq":5,"retireUnknown":true});
-        }).unwrap();
-        crate::session_map::retire_if(&hub.context, key, "cap-session").unwrap();
-        let now = crate::now_ms() as i64;
-        if !scan {
-            let plan = crate::session_rotation::candidate(&hub.context, &cfg, key, now).unwrap().unwrap();
-            let task = tokio::spawn(async {
-                MaintenanceResult::Digest(crate::session_rotation::DigestResult::Done { ran: true, retire_unknown: true })
-            });
-            while !task.is_finished() { tokio::task::yield_now().await; }
-            hub.maintenance.insert(key.into(), Maintenance {
-                plan, cancel: Arc::new(AtomicBool::new(false)), task, digested: false,
-            });
-        }
-        hub.maintenance_scan_at = if scan { 0 } else { now + 1_000_000 };
-        for attempt in 0..24 {
-            hub.state_read_failure_after.set(Some(if scan { 0 } else { 1 }));
-            assert!(hub.maintain_sessions(&cfg, false, now + attempt * 5_000).await.is_err());
-            assert!(hub.active.is_empty());
-            assert_eq!(social_state::token(&hub.context, key).unwrap().as_deref(), Some("test-token"));
-            assert_eq!(hub.awaiting[key], vec![format!("{key}|message:1")]);
-        }
-        hub.state_read_failure_after.set(Some(0));
-        let deferred = hub.tick("bot", 9001).await;
-        let skipped_read = hub.state_read_failure_after.get() == Some(0);
-        let log = crate::activity::tail(&hub.context, 100);
-        let claimed = Value::Object(crate::session_map::read(&hub.context).unwrap())["rotationAlerts"][key].is_object();
-        // A healthy read after the slow interval still completes the guarded retirement.
-        hub.state_read_failure_after.set(None);
-        let recovered_at = now + 180_000;
-        hub.maintain_sessions(&cfg, false, recovered_at).await.unwrap();
-        if scan {
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while !hub.maintenance[key].task.is_finished() { tokio::task::yield_now().await; }
-            }).await.unwrap();
-            hub.maintain_sessions(&cfg, false, recovered_at).await.unwrap();
-        }
-        let revoked = social_state::token(&hub.context, key).unwrap().as_deref() != Some("test-token");
-        assert_eq!(crate::session_rotation::read_retry_ms(&hub.context, key), 60_000,
-            "healthy reads and token revocation alone must retain the failure count");
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !hub.maintenance[key].task.is_finished() { tokio::task::yield_now().await; }
-        }).await.unwrap();
-        hub.maintain_sessions(&cfg, false, recovered_at).await.unwrap();
-        assert!(!hub.maintenance.contains_key(key));
-        assert_eq!(crate::session_rotation::read_retry_ms(&hub.context, key), 5_000,
-            "completed recovery must reset the failure count");
-        // A later recovery begins with a fresh bound, rather than inheriting escalation.
-        hub.state_read_failure_after.set(Some(0));
-        assert!(hub.rotation_state(&cfg, "guard-read", recovered_at + 5_000).is_err());
-        assert_eq!(crate::session_rotation::read_retry_ms(&hub.context, key), 5_000);
-        hub.state_read_failure_after.set(None);
-        let event = format!("{key}|message:1");
-        let stage = hub.journal.run(move |j| j.stage_of(&event)).await.unwrap();
-        for m in hub.maintenance.values() { m.task.abort(); }
-        let _ = stop.send(()); let methods = server.join().unwrap();
-        drop(hub); std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(log.lines().filter(|line| line.contains(key) && line.contains("kind=storage")).count(), 1, "persistent guard/scan failure needs one content-free diagnostic");
-        assert!(!log.contains("synthetic social-state read failure"));
-        assert!(claimed, "persistent guard/scan failure needs a daily owner notice claim");
-        assert!(deferred.is_ok() && skipped_read, "slow retry must hold dispatch without reading or error spam");
-        assert!(revoked);
-        assert_eq!(stage.as_deref(), Some("received"));
-        assert!(!methods.iter().any(|m| m == "session/prompt" || m == "session/create"));
-    }
-
-    #[tokio::test]
-    async fn hf135_persistent_guard_read_failure_alerts_once_and_recovers() {
-        persistent_rotation_read_failure(false).await;
-    }
-
-    #[tokio::test]
-    async fn hf135_persistent_scan_read_failure_alerts_once_and_recovers() {
-        persistent_rotation_read_failure(true).await;
-    }
-
-    #[tokio::test]
-    async fn hf135_restart_reserves_partial_retirement_during_dsh_outage() {
-        let (root,mut hub)=queued_hub("hf135-restart-retirement").await;
-        let key="group:420042";
-        crate::session_map::bind(&hub.context,key,"old-session",None).unwrap();
-        crate::session_map::update_context(&hub.context,key,"old-session","test-token",|r| {
-            r["lastTurnSeq"]=json!(5);
-            r["rotation"]=json!({"phase":"rotate","turnSeq":5,"retireUnknown":true});
-        }).unwrap();
-        crate::session_map::retire_if(&hub.context,key,"old-session").unwrap();
-        let journal=hub.journal.clone();drop(hub);
-        let context=RuntimeContext::from_root(&root).unwrap();
-        let cfg=context.load_config().unwrap();
-        crate::dsh_health::observe(&context,&cfg,false,"synthetic outage",true);
-        hub=Hub::new(&context,journal,vec![key.into()]);
-        hub.awaiting.insert(key.into(),vec![format!("{key}|message:1")]);
-        hub.ready.push((key.into(),"atMention".into()));
-        hub.maintain_sessions(&cfg,false,crate::now_ms() as i64).await.unwrap();
-        let reserved=hub.maintenance.contains_key(key);
-        assert!(hub.active.is_empty());
-        let event=format!("{key}|message:1");
-        assert_eq!(hub.journal.run(move |j|j.stage_of(&event)).await.unwrap().as_deref(),Some("received"));
-        for m in hub.maintenance.values() {m.task.abort();}
-        drop(hub);std::fs::remove_dir_all(root).unwrap();
-        assert!(reserved,"restart dispatched without recovering unrevoked retirement");
-    }
-
     async fn assert_predispatch_retry(hub: &mut Hub) {
         let result = hub.tick("bot", 9001).await;
         assert!(result.is_ok(), "a failed job escaped the dispatch loop: {result:?}");
@@ -2619,11 +1986,10 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_during_ingress_cancels_once_and_preserves_buffered_work() {
-        use std::io::{Read, Write};
-        use std::time::{Duration, Instant};
         for ingress in [true, false] {
             let (root, mut hub) = queued_hub("cap-control").await;
             let key = "group:420042";
+            let cfg = hub.context.load_config().unwrap();
             // The pre-existing buffered seq must actually exist in persisted unread state.
             let mut buffered = hub.state().unwrap();
             buffered["conversations"][key]["lastUnreadSeq"] = json!(2);
@@ -2635,48 +2001,6 @@ mod tests {
             state["conversations"][key]["unread"] = json!([{"seq":1},{"seq":2}]);
             state["conversations"][key]["wakeConfig"]["triggers"]["nameMention"] = json!(true);
             hub.context.write_atomic(RuntimeArea::Data,"social-v2.json",state.to_string().as_bytes()).unwrap();
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            std::fs::write(root.join("dependencies.json"), json!({
-                "dsh":format!("http://127.0.0.1:{port}"),"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"
-            }).to_string()).unwrap();
-            // Reopen the context so dependency selection uses this fixture's listener.
-            hub.context = RuntimeContext::from_root(&root).unwrap();
-            std::fs::write(root.join("user/dsh/.credentials.yaml"), "secret: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n").unwrap();
-            crate::session_map::bind(&hub.context, key, "cap-session", None).unwrap();
-            let (stop_server, stopped) = std::sync::mpsc::channel();
-            let server = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(30);
-                let mut methods = Vec::new();
-                while Instant::now() < deadline && stopped.try_recv().is_err() {
-                    let Ok((mut stream, _)) = listener.accept() else {
-                        std::thread::sleep(Duration::from_millis(5)); continue;
-                    };
-                    stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                    let mut raw = Vec::new();
-                    let mut chunk = [0;4096];
-                    let rpc_id = loop {
-                        let count = stream.read(&mut chunk).unwrap();
-                        assert!(count > 0);
-                        raw.extend_from_slice(&chunk[..count]);
-                        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { continue; };
-                        let head = String::from_utf8_lossy(&raw[..split]);
-                        let length = head.lines().find_map(|line| {
-                            let (name,value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
-                        }).unwrap_or(0);
-                        if raw.len() < split + 4 + length { continue; }
-                        let request: Value = serde_json::from_slice(&raw[split+4..split+4+length]).unwrap();
-                        methods.push(request["method"].as_str().unwrap().to_string());
-                        break request["rpcId"].clone();
-                    };
-                    let body = json!({"type":"server-response","rpcId":rpc_id,"result":{"ok":true,"value":null}}).to_string();
-                    write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
-                }
-                methods
-            });
             let now = crate::now_ms() as i64;
             let cap = hub.drivers[key].sched.cfg.turn_hard_cap_ms;
             let driver = hub.drivers.get_mut(key).unwrap();
@@ -2689,7 +2013,7 @@ mod tests {
             hub.active.insert(key.into(), Active {
                 task:tokio::spawn(async move { let _ = finished.await; DispatchResult::new(Err("回合已取消".into()), false) }),inbound:vec![],reason:"atMention".into(),
                 previous:state["conversations"][key].clone(),at:now-cap-14,token:"test-token".into(),
-                mode_stamp:hub.mode_stamp.clone(),session:Default::default(),minted:Default::default(),cap_abort_at:None,route: Default::default(), admitted: Default::default(),
+                mode_stamp:hub.mode_stamp.clone(),minted:Default::default(),route: std::sync::Arc::new(std::sync::Mutex::new(pipeline::Reserved2Route::Cli)), admitted: Default::default(),
             });
             let result = if ingress {
                 let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
@@ -2697,8 +2021,6 @@ mod tests {
                 let ev = serde_json::from_value(frame.clone()).unwrap();
                 hub.handle(&ev,&frame.to_string(),false,9001,"bot",&HashMap::new()).await
             } else { hub.tick("bot",9001).await };
-            let _ = stop_server.send(());
-            let methods = server.join().unwrap();
             result.unwrap();
             let timeouts = hub.ready.iter().filter(|(_,r)| r == "turnTimeout").count();
             let pending = hub.drivers[key].sched.pending.len();
@@ -2716,98 +2038,13 @@ mod tests {
             for active in hub.active.values() { active.task.abort(); }
             drop(hub);
             std::fs::remove_dir_all(root).unwrap();
-            assert_eq!(methods.iter().filter(|m| *m == "session/cancel").count(),1,"route ingress={ingress}: {methods:?}");
+            let _ = cfg;
             assert_eq!(timeouts,0,"control event must never enter the wake queue");
             assert_ne!(token,"test-token");
             assert_eq!(adopted_token,token,"internal rotation must be adopted before settings invalidation");
             assert!(pending > 0 && retained,"valid buffered scheduling intent was discarded");
             assert!(replayed,"buffered unread work must replay when the cancelled turn finishes");
         }
-    }
-
-    /// A loopback DSH for cap-cancel tests: records each method; `refuse_cancel` makes
-    /// `session/cancel` fail. The hub's context is reopened on it and `key` bound to a session.
-    fn fake_dsh(root: &std::path::Path, hub: &mut Hub, key: &str, refuse_cancel: bool)
-        -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<Vec<String>>) {
-        use std::io::{Read, Write};
-        use std::time::{Duration, Instant};
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::fs::write(root.join("dependencies.json"), json!({
-            "dsh":format!("http://127.0.0.1:{port}"),"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"
-        }).to_string()).unwrap();
-        hub.context = RuntimeContext::from_root(root).unwrap();
-        std::fs::write(root.join("user/dsh/.credentials.yaml"), "secret: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n").unwrap();
-        crate::session_map::bind(&hub.context, key, "cap-session", None).unwrap();
-        let (stop_server, stopped) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let mut methods = Vec::new();
-            while Instant::now() < deadline && matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(5)); continue;
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                let mut raw = Vec::new();
-                let mut chunk = [0;4096];
-                let (method, rpc_id) = loop {
-                    let count = stream.read(&mut chunk).unwrap();
-                    assert!(count > 0);
-                    raw.extend_from_slice(&chunk[..count]);
-                    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { continue; };
-                    let head = String::from_utf8_lossy(&raw[..split]);
-                    let length = head.lines().find_map(|line| {
-                        let (name,value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
-                    }).unwrap_or(0);
-                    if raw.len() < split + 4 + length { continue; }
-                    let request: Value = serde_json::from_slice(&raw[split+4..split+4+length]).unwrap();
-                    break (request["method"].as_str().unwrap().to_string(), request["rpcId"].clone());
-                };
-                let result = if refuse_cancel && method == "session/cancel" {
-                    json!({"ok":false,"error":{"code":"internal","message":"fixture refuses cancel"}})
-                } else { json!({"ok":true,"value":null}) };
-                methods.push(method);
-                let body = json!({"type":"server-response","rpcId":rpc_id,"result":result}).to_string();
-                write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
-            }
-            methods
-        });
-        (stop_server, server)
-    }
-
-    #[tokio::test]
-    async fn ticket159_reserved2_dsh_cap_refuses_late_admission() {
-        let fixture = queued_hub("dsh-cap-before-admission").await;
-        let _root = CleanupRoot(fixture.0.clone());
-        let (root, mut hub) = fixture;
-        let key = "group:420042";
-        let cfg = hub.context.load_config().unwrap();
-        let now = crate::now_ms() as i64;
-        let cap = hub.drivers[key].sched.cfg.turn_hard_cap_ms;
-        let token = social_state::token(&hub.context, key).unwrap().unwrap();
-        let previous = hub.state().unwrap()["conversations"][key].clone();
-        let (stop_server, server) = fake_dsh(&root, &mut hub, key, false);
-        hub.active.insert(key.into(), Active {
-            task: tokio::spawn(std::future::pending::<DispatchResult>()),
-            inbound: vec![], reason: "atMention".into(), previous,
-            at: now - cap, token: token.clone(), mode_stamp: hub.mode_stamp.clone(),
-            session: Default::default(), minted: Default::default(), cap_abort_at: None,
-            route: Default::default(),
-            admitted: Default::default(),
-        });
-        hub.route_driver_event(&cfg, key, session::WakeEvent { reason: "turnTimeout".into(), at_ms: now });
-        let admission = crate::engine_switch::prepare_turn(&hub.context, key, "reserved2", Some(&token), None);
-        let active = hub.active.remove(key).unwrap();
-        active.task.abort();
-        let _ = active.task.await;
-        let _ = stop_server.send(());
-        let methods = server.join();
-        assert_eq!(admission.err().as_deref(), Some(crate::turn_engine::ADMISSION_CHANGED),
-            "the DSH cap must refuse late admission with the original token");
-        assert!(methods.unwrap().iter().any(|method| method == "session/cancel"));
     }
 
     struct CleanupRoot(std::path::PathBuf);
@@ -2879,7 +2116,7 @@ mod tests {
         let route = pipeline::SharedReserved2Route::default();
         *route.lock().unwrap() = pipeline::Reserved2Route::PendingHarness;
         let (minted, admitted) = (pipeline::MintedEpoch::default(), pipeline::MintedEpoch::default());
-        let mut pipe = pipeline::Pipeline::new_without_dsh(&hub.context, &cfg, true).unwrap();
+        let mut pipe = pipeline::Pipeline::new(&hub.context, &cfg, true).unwrap();
         pipe.share_reserved2_route(route.clone(), admitted.clone());
         pipe.share_minted_epoch(minted.clone());
         pipe.expect_dispatch_token(token.clone());
@@ -2895,8 +2132,8 @@ mod tests {
         let abort = task.abort_handle();
         hub.active.insert(key.into(), Active {
             task, inbound, reason: "atMention".into(), previous, at: now, token,
-            mode_stamp: hub.mode_stamp.clone(), session: Default::default(), minted,
-            cap_abort_at: None, route, admitted,
+            mode_stamp: hub.mode_stamp.clone(), minted,
+            route, admitted,
         });
         CancelHarnessCapFixture(abort)
     }
@@ -3150,7 +2387,7 @@ mod tests {
                 Ok(())
             }).unwrap();
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "timeout");
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
@@ -3181,7 +2418,7 @@ mod tests {
                 Ok(())
             }).unwrap();
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
             hub.ready.push((key.into(), "atMention".into()));
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "atMention");
@@ -3247,7 +2484,7 @@ mod tests {
             .unwrap();
 
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
             hub.ready.push((key.into(), "atMention".into()));
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "atMention");
@@ -3289,7 +2526,7 @@ mod tests {
             .unwrap();
 
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
             hub.ready.push((key.into(), "atMention".into()));
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "atMention");
@@ -3348,7 +2585,7 @@ mod tests {
             .unwrap();
 
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
             hub.ready.push((key.into(), "atMention".into()));
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "atMention");
@@ -3542,7 +2779,7 @@ mod tests {
             .unwrap();
 
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
             hub.ready.push((key.into(), "atMention".into()));
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "atMention");
@@ -3588,7 +2825,7 @@ mod tests {
             .unwrap();
 
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
             hub.ready.push((key.into(), "atMention".into()));
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "atMention");
@@ -3632,7 +2869,7 @@ mod tests {
             .unwrap();
 
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
             hub.ready.push((key.into(), "atMention".into()));
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "atMention");
@@ -3720,7 +2957,6 @@ mod tests {
             }
 
             assert!(hub.retries.is_empty(), "retries must be empty after exhaustion");
-            assert_eq!(hub.dsh_wait.len(key), 0);
             assert_eq!(
                 hub.state().unwrap()["conversations"][key]["wakeConfig"]["sleepUntil"],
                 json!(future_iso)
@@ -3881,7 +3117,6 @@ mod tests {
             }
 
             assert!(hub.retries.is_empty(), "retries must be empty after exhaustion");
-            assert_eq!(hub.dsh_wait.len(key), 0);
             for tick in 0..3 {
                 hub.tick("bot", 9001).await.unwrap();
                 assert!(
@@ -4016,7 +3251,7 @@ mod tests {
             .unwrap();
 
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "timeout");
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
@@ -4242,7 +3477,7 @@ mod tests {
             .unwrap();
 
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+            let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "timeout");
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
@@ -4730,62 +3965,9 @@ mod tests {
             assert_eq!(wc["wakeCount"], json!(1));
             assert_eq!(restarted.drivers[key].sched.wc.sleep_until, None);
             assert_eq!(restarted.drivers[key].sched.sleep_at, None);
-
-            // Part B: queued timeout parked in dsh_wait must revalidate after operator /schedule change.
-            let (root2, mut hub2) = queued_hub("r23-queued-timeout-rescheduled").await;
-            hub2.ready.clear();
-            hub2.awaiting.clear();
-            let key2 = "group:420042";
-            let due2_iso = crate::sticker::iso_at(crate::turn_ledger::now_ms() - 1_000);
-            let future2_ms = crate::turn_ledger::now_ms() + 120_000;
-            let future2_iso = crate::sticker::iso_at(future2_ms);
-            conversation_state::update_raw(&hub2.context, |state| {
-                let conv = &mut state["conversations"][key2];
-                conv["wakeTimes"] = json!([10]);
-                conv["wakeConfig"]["confirmedAt"] = json!(2);
-                conv["wakeConfig"]["infinite"] = json!(false);
-                conv["wakeConfig"]["sleepUntil"] = json!(due2_iso);
-                conv["wakeConfig"]["lastWakeAt"] = json!(10);
-                conv["wakeConfig"]["wakeCount"] = json!(1);
-                Ok(())
-            })
-            .unwrap();
-            let cfg2 = hub2.context.load_config().unwrap();
-            crate::dsh_health::observe(&hub2.context, &cfg2, false, "synthetic outage", true);
-            hub2.tick("bot", 9001).await.unwrap();
-            assert_eq!(hub2.dsh_wait.len(key2), 1, "timeout must park in dsh_wait");
-            assert!(!hub2.active.contains_key(key2));
-
-            conversation_state::update_raw(&hub2.context, |state| {
-                state["conversations"][key2]["wakeConfig"]["sleepUntil"] = json!(future2_iso);
-                Ok(())
-            })
-            .unwrap();
-            crate::dsh_health::observe(&hub2.context, &cfg2, true, "", true);
-            hub2.tick("bot", 9001).await.unwrap();
-            let _abort2 = hub2
-                .active
-                .get(key2)
-                .map(|a| CancelHarnessCapFixture(a.task.abort_handle()));
-            assert!(
-                !hub2.active.contains_key(key2),
-                "stale queued timeout must not claim over newer operator schedule"
-            );
-            let state2 = hub2.state().unwrap();
-            let wc2 = &state2["conversations"][key2]["wakeConfig"];
-            assert_eq!(wc2["sleepUntil"], json!(future2_iso));
-            assert_eq!(wc2["lastWakeAt"], json!(10));
-            assert_eq!(wc2["wakeCount"], json!(1));
-            assert_eq!(
-                hub2.drivers[key2].sched.wc.sleep_until.as_deref(),
-                Some(future2_iso.as_str()),
-                "live driver must adopt newer operator schedule"
-            );
-            drop(hub2);
-            std::fs::remove_dir_all(root2).unwrap();
         })
         .await
-        .expect("the queued timeout revalidation fixture must settle");
+        .expect("the stale queued timeout revalidation fixture must settle");
     }
 
     #[tokio::test]
@@ -4891,7 +4073,7 @@ mod tests {
             .unwrap();
 
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key)
+            let gate = crate::turn_engine::turn_gate(&hub.context, key)
                 .await
                 .unwrap();
             hub.tick("bot", 9001).await.unwrap();
@@ -4968,7 +4150,7 @@ mod tests {
             )
             .unwrap();
             let mut pipe_no_route =
-                pipeline::Pipeline::new_without_dsh(&hub2.context, &cfg2, true).unwrap();
+                pipeline::Pipeline::new(&hub2.context, &cfg2, true).unwrap();
             pipe_no_route.expect_dispatch_token(tok2.clone());
             pipe_no_route.expect_dispatch_deadline(now2 - 1);
             pipe_no_route.expect_dispatch_wake(now2, prev2);
@@ -5016,7 +4198,7 @@ mod tests {
             rec_paused.unknown("send-unresolved", "held fixture").unwrap();
 
             let mut pipe_held =
-                pipeline::Pipeline::new_without_dsh(&hub2.context, &cfg2, true).unwrap();
+                pipeline::Pipeline::new(&hub2.context, &cfg2, true).unwrap();
             pipe_held.expect_dispatch_token(tok_held);
             pipe_held.expect_dispatch_deadline(now_held - 1);
             pipe_held.expect_dispatch_wake(now_held, prev_held);
@@ -5142,7 +4324,7 @@ mod tests {
             .unwrap();
 
             let cfg = hub.context.load_config().unwrap();
-            let gate = crate::engine_switch::turn_gate(&hub.context, key)
+            let gate = crate::turn_engine::turn_gate(&hub.context, key)
                 .await
                 .unwrap();
             hub.tick("bot", 9001).await.unwrap();
@@ -5563,8 +4745,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ticket159_reserved2_dsh_cap_revokes_an_unmapped_waiting_wake() {
-        let fixture = queued_hub("dsh-cap-unmapped").await;
+    async fn ticket159_reserved2_cap_revokes_an_unmapped_waiting_wake() {
+        let fixture = queued_hub("harness-cap-unmapped").await;
         let _root = CleanupRoot(fixture.0.clone());
         let (_, mut hub) = fixture;
         let key = "group:420042";
@@ -5572,10 +4754,9 @@ mod tests {
         let now = crate::now_ms() as i64;
         let cap = hub.drivers[key].sched.cfg.turn_hard_cap_ms;
         let token = social_state::token(&hub.context, key).unwrap().unwrap();
-        assert!(crate::session_map::lookup(&hub.context, key).unwrap().is_none());
-        let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
-        let mut pipe = pipeline::Pipeline::new_without_dsh(&hub.context, &cfg, true).unwrap();
-        let route = pipeline::SharedReserved2Route::default();
+        let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
+        let mut pipe = pipeline::Pipeline::new(&hub.context, &cfg, true).unwrap();
+        let route = std::sync::Arc::new(std::sync::Mutex::new(pipeline::Reserved2Route::Cli));
         let minted = pipeline::MintedEpoch::default();
         let admitted = pipeline::MintedEpoch::default();
         pipe.share_reserved2_route(route.clone(), admitted.clone());
@@ -5586,10 +4767,10 @@ mod tests {
             task: tokio::spawn(std::future::pending::<DispatchResult>()),
             inbound: vec![], reason: "atMention".into(), previous,
             at: now - cap, token: token.clone(), mode_stamp: hub.mode_stamp.clone(),
-            session: Default::default(), minted, cap_abort_at: None, route, admitted,
+            minted, route, admitted,
         });
         let target = crate::onebot::Target::Group(420042);
-        let wake = pipe.run_turn(&target, "first DSH wake", "unused CLI wake", &cfg);
+        let wake = pipe.run_turn(&target, "first harness wake", "unused CLI wake", &cfg);
         tokio::pin!(wake);
         tokio::select! { biased;
             result = &mut wake => {
@@ -5605,7 +4786,7 @@ mod tests {
         drop(gate);
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), &mut wake).await.unwrap();
 
-        assert_eq!(result.err().as_deref(), Some(crate::turn_engine::ADMISSION_CHANGED),
+        assert_eq!(result.err().as_deref(), Some(STALE_WAKE),
             "the cap must invalidate an unmapped wake before the gate opens");
         let current = social_state::token(&hub.context, key).unwrap().unwrap();
         assert_ne!(current, token);
@@ -5623,7 +4804,7 @@ mod tests {
         cfg["engineDefault"] = json!("harness");
         hub.context.write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
         hub.ready.retain(|(ready, _)| ready == key);
-        let gate = crate::engine_switch::turn_gate(&hub.context, key).await.unwrap();
+        let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
         hub.tick("bot", 9001).await.unwrap();
         assert!(hub.active[key].route() == pipeline::Reserved2Route::PendingHarness);
         tokio::task::yield_now().await;
@@ -5661,44 +4842,14 @@ mod tests {
         assert!(!hub.retries.contains_key(key));
     }
 
-    #[tokio::test]
-    async fn ticket159_reserved2_parks_a_pending_archive_without_a_live_mapping() {
-        let fixture = queued_hub("pending-dsh-archive-outage").await;
-        let _root = CleanupRoot(fixture.0.clone());
-        let (_, hub) = fixture;
-        let key = "group:420042";
-        let cfg = hub.context.load_config().unwrap();
-        crate::settings::apply_conversation(
-            &hub.context, key, "conversation.engine", &json!("harness"), "administrator", "console",
-        ).unwrap();
-        let token = social_state::token(&hub.context, key).unwrap().unwrap();
-        let stamp = crate::reserved::mode_stamp(&hub.context).unwrap();
-        let mut state = hub.state().unwrap();
-        state["conversations"][key]["engineHandover"]["pending"] = json!({
-            "from":"dsh", "to":"harness", "epoch":crate::send_outbox::token_epoch(&token),
-            "mode_stamp":stamp, "session":"saved-dsh-session", "summary":"staged transfer", "archive_started":true,
-        });
-        hub.context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
-        assert!(crate::session_map::lookup(&hub.context, key).unwrap().is_none());
-        crate::dsh_health::observe(&hub.context, &cfg, false, "fixture outage", true);
-
-        assert!(wake_needs_dsh(&hub.context, &cfg, key), "the hub must park a wake with a pending DSH archive");
-        let admission = crate::engine_switch::prepare_turn(&hub.context, key, "reserved2", Some(&token), None);
-        assert_eq!(admission.err().as_deref(), Some("DSH is unavailable for the handover"));
-        assert_eq!(hub.state().unwrap()["conversations"][key]["engineHandover"], state["conversations"][key]["engineHandover"]);
-        state["conversations"][key]["engineHandover"] = Value::Null;
-        hub.context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
-        assert!(!wake_needs_dsh(&hub.context, &cfg, key), "a wake with neither mapping nor archive can use the harness during the outage");
-    }
-
     /// Engagement window: while she is engaged the hard cap runs from her last successful send in
     /// the turn; a send from before the turn never extends it; the per-turn ceiling always holds.
     #[tokio::test]
     async fn engage_hub_cap_runs_from_her_last_send_until_the_ceiling() {
-        for (label, started_ago, engaged_ago, cancels) in [
-            ("engaged", 515_014, 1000, 0usize),
-            ("ceiling", 1_800_014, 1000, 1),
-            ("stale send", 515_014, 515_015, 1),
+        for (label, started_ago, engaged_ago, rotated) in [
+            ("engaged", 515_014, 1000, false),
+            ("ceiling", 1_800_014, 1000, true),
+            ("stale send", 515_014, 515_015, true),
         ] {
             let (root, mut hub) = queued_hub("engage-cap").await;
             let key = "group:420042";
@@ -5709,7 +4860,6 @@ mod tests {
             state["conversations"][key]["engagedAt"] = json!(now - engaged_ago);
             state["conversations"][key]["lastAiReplyAt"] = json!(now - engaged_ago);
             hub.context.write_atomic(RuntimeArea::Data,"social-v2.json",state.to_string().as_bytes()).unwrap();
-            let (stop_server, server) = fake_dsh(&root, &mut hub, key, false);
             assert_eq!(hub.drivers[key].sched.cfg.turn_hard_cap_ms, 515000);
             let driver = hub.drivers.get_mut(key).unwrap();
             driver.sched.turn_started_at = Some(now - started_ago);
@@ -5717,16 +4867,15 @@ mod tests {
             hub.active.insert(key.into(), Active {
                 task:tokio::spawn(async { std::future::pending::<()>().await; DispatchResult::new(Err("cancelled".into()), false) }),
                 inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
-                at:now-started_ago,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),session:Default::default(),minted:Default::default(),cap_abort_at:None,route: Default::default(), admitted: Default::default(),
+                at:now-started_ago,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),minted:Default::default(),route: std::sync::Arc::new(std::sync::Mutex::new(pipeline::Reserved2Route::Cli)), admitted: Default::default(),
             });
             let result = hub.tick("bot",9001).await;
-            let _ = stop_server.send(());
-            let methods = server.join().unwrap();
+            let token = social_state::token(&hub.context, key).unwrap().unwrap();
             for active in hub.active.values() { active.task.abort(); }
             drop(hub);
             std::fs::remove_dir_all(root).unwrap();
             result.unwrap();
-            assert_eq!(methods.iter().filter(|m| *m == "session/cancel").count(), cancels, "{label}: {methods:?}");
+            assert_eq!(token != "test-token", rotated, "{label}: token={token}");
         }
     }
 
@@ -5775,160 +4924,6 @@ mod tests {
         }
     }
 
-    /// Review 4: a cap cancellation whose DSH stop fails still rotated the token. The hub adopts
-    /// that minted epoch, keeps the driver and buffered work, and finishes ingress or tick.
-    #[tokio::test]
-    async fn a_failed_cap_stop_still_adopts_the_minted_token() {
-        for ingress in [true, false] {
-            let (root, mut hub) = queued_hub("cap-stop-fails").await;
-            let key = "group:420042";
-            hub.ready.clear();
-            let mut state = hub.state().unwrap();
-            state["conversations"][key]["lastUnreadSeq"] = json!(2);
-            state["conversations"][key]["unread"] = json!([{"seq":1},{"seq":2}]);
-            state["conversations"][key]["wakeConfig"]["triggers"]["nameMention"] = json!(true);
-            hub.context.write_atomic(RuntimeArea::Data,"social-v2.json",state.to_string().as_bytes()).unwrap();
-            let (stop_server, server) = fake_dsh(&root, &mut hub, key, true);
-            let now = crate::now_ms() as i64;
-            let cap = hub.drivers[key].sched.cfg.turn_hard_cap_ms;
-            let driver = hub.drivers.get_mut(key).unwrap();
-            driver.sched.turn_started_at = Some(now - cap - 14);
-            driver.sched.prompt_running = true;
-            driver.apply(session::Input::Message {reason:"nameMention".into(),seq:2,at_ms:now-1000});
-            let state = hub.state().unwrap();
-            hub.active.insert(key.into(), Active {
-                task:tokio::spawn(async { std::future::pending::<()>().await; DispatchResult::new(Err("cancelled".into()), false) }),
-                inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
-                at:now-cap-14,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),session:Default::default(),minted:Default::default(),cap_abort_at:None,route: Default::default(), admitted: Default::default(),
-            });
-            let result = if ingress {
-                let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
-                    "message_id":29011,"message":[{"type":"text","data":{"text":"bot after a failed stop"}}]});
-                let ev = serde_json::from_value(frame.clone()).unwrap();
-                hub.handle(&ev,&frame.to_string(),false,9001,"bot",&HashMap::new()).await
-            } else { hub.tick("bot",9001).await };
-            let token = social_state::token(&hub.context,key).unwrap().unwrap();
-            let adopted = hub.tokens.get(key).cloned();
-            let finished_ingress = crate::activity::tail(&hub.context, 50).contains("bot after a failed stop");
-            let next_tick = hub.tick("bot",9001).await;
-            let retained = hub.drivers.contains_key(key) && hub.awaiting.contains_key(key)
-                && !hub.drivers[key].sched.pending.is_empty();
-            let _ = stop_server.send(());
-            let methods = server.join().unwrap();
-            for active in hub.active.values() { active.task.abort(); }
-            drop(hub);
-            std::fs::remove_dir_all(root).unwrap();
-            assert!(result.is_ok(), "ingress={ingress}: a failed stop aborted the route: {result:?}");
-            assert_eq!(methods.iter().filter(|m| *m == "session/cancel").count(), 1, "ingress={ingress}: {methods:?}");
-            assert_ne!(token, "test-token", "the cancellation must still revoke the capped turn's token");
-            assert_eq!(adopted.as_deref(), Some(token.as_str()), "ingress={ingress}: the minted token was not adopted");
-            if ingress { assert!(finished_ingress, "ingress stopped before recording the message"); }
-            next_tick.unwrap();
-            assert!(retained, "ingress={ingress}: driver or buffered work was invalidated after our own rotation");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_failed_preempt_stop_finishes_ingress_and_keeps_the_replacement_wake() {
-        let (root, mut hub) = queued_hub("preempt-stop-fails").await;
-        let key = "group:420042";
-        hub.ready.clear();
-        let mut cfg = hub.context.load_config().unwrap();
-        cfg["socialV2"]["wake"]["preemptAfterMs"] = json!(1);
-        hub.context.write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
-        let mut state = hub.state().unwrap();
-        state["conversations"][key]["lastUnreadSeq"] = json!(1);
-        hub.context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
-        let (stop_server, server) = fake_dsh(&root, &mut hub, key, true);
-        let now = crate::now_ms() as i64;
-        let driver = hub.drivers.get_mut(key).unwrap();
-        driver.sched.cfg.preempt_after_ms = 1;
-        driver.sched.turn_started_at = Some(now - 3000);
-        driver.sched.prompt_running = true;
-        hub.active.insert(key.into(), Active {
-            task: tokio::spawn(async { std::future::pending::<()>().await; DispatchResult::new(Ok(0), false) }),
-            inbound: vec![], reason: "atMention".into(), previous: state["conversations"][key].clone(),
-            at: now - 3000, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(),
-            session: Default::default(), minted: Default::default(), cap_abort_at: None, route: Default::default(), admitted: Default::default(),
-        });
-        // Only an actual mention/owner arrival may preempt a running turn.
-        let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
-            "message_id":29021,"message":[{"type":"at","data":{"qq":"9001"}},{"type":"text","data":{"text":"bot after a failed preempt stop"}}]});
-        let ev = serde_json::from_value(frame.clone()).unwrap();
-        let result = hub.handle(&ev, &frame.to_string(), false, 9001, "bot", &HashMap::new()).await;
-        let token = social_state::token(&hub.context, key).unwrap().unwrap();
-        let adopted = hub.tokens.get(key).cloned();
-        let finished_ingress = crate::activity::tail(&hub.context, 50).contains("bot after a failed preempt stop");
-        let replacement_queued = hub.ready.iter().any(|(k, reason)| k == key && reason == "atMention");
-        let next_tick = hub.tick("bot", 9001).await;
-        let retained = hub.awaiting.get(key).is_some_and(|events| events.len() == 2)
-            && hub.drivers.get(key).is_some_and(|d| d.sched.pending.iter().any(|e| e.reason == "atMention"));
-        for active in hub.active.values() { active.task.abort(); }
-        let _ = stop_server.send(());
-        let methods = server.join().unwrap();
-        drop(hub);
-        std::fs::remove_dir_all(root).unwrap();
-        assert!(result.is_ok(), "a failed preempt stop aborted ingress: {result:?}");
-        assert_eq!(methods.iter().filter(|m| *m == "session/cancel").count(), 1, "{methods:?}");
-        assert_ne!(token, "test-token");
-        assert_eq!(adopted.as_deref(), Some(token.as_str()));
-        assert!(finished_ingress, "ingress stopped before its activity record");
-        assert!(replacement_queued, "preemption did not queue its replacement wake");
-        next_tick.unwrap();
-        assert!(retained, "our preemption token invalidated buffered ingress or its replacement wake");
-    }
-
-    /// Review fix 5: when the cap cancellation could not stop DSH, the collector is aborted a fixed
-    /// headroom after the cap instead of holding the conversation until its 30-minute backstop.
-    #[tokio::test]
-    async fn engage_failed_cap_stop_aborts_the_collector_after_headroom() {
-        let (root, mut hub) = queued_hub("cap-stop-abort").await;
-        let key = "group:420042";
-        hub.ready.clear();
-        let (stop_server, server) = fake_dsh(&root, &mut hub, key, true);
-        let now = crate::now_ms() as i64;
-        let cap = hub.drivers[key].sched.cfg.turn_hard_cap_ms;
-        let driver = hub.drivers.get_mut(key).unwrap();
-        driver.sched.turn_started_at = Some(now - cap - 14);
-        driver.sched.prompt_running = true;
-        let state = hub.state().unwrap();
-        hub.active.insert(key.into(), Active {
-            task:tokio::spawn(async { std::future::pending::<()>().await; DispatchResult::new(Err("collector still waiting".into()), false) }),
-            inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
-            at:now-cap-14,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),session:Default::default(),minted:Default::default(),cap_abort_at:None,route: Default::default(), admitted: Default::default(),
-        });
-        let capped = hub.tick("bot",9001).await;
-        let after_cap = crate::now_ms() as i64;
-        let abort_at = hub.active.get(key).and_then(|a| a.cap_abort_at);
-        let waiting = hub.active.get(key).is_some_and(|a| !a.task.is_finished());
-        let early = hub.tick("bot",9001).await;
-        let kept_before_headroom = hub.active.get(key).is_some_and(|a| !a.task.is_finished());
-        // The headroom elapsed: the next tick aborts the collector and completion releases the slot.
-        if let Some(active) = hub.active.get_mut(key) { active.cap_abort_at = Some(crate::now_ms() as i64 - 1); }
-        let aborting = hub.tick("bot",9001).await;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while hub.active.get(key).is_some_and(|a| !a.task.is_finished()) && std::time::Instant::now() < deadline {
-            tokio::task::yield_now().await;
-        }
-        let collected = hub.tick("bot",9001).await;
-        let released = !hub.active.contains_key(key);
-        let _ = stop_server.send(());
-        let methods = server.join().unwrap();
-        for active in hub.active.values() { active.task.abort(); }
-        drop(hub);
-        std::fs::remove_dir_all(root).unwrap();
-        capped.unwrap();
-        assert_eq!(methods.iter().filter(|m| *m == "session/cancel").count(), 1, "{methods:?}");
-        let abort_at = abort_at.expect("a failed cap stop schedules the collector abort");
-        assert!((now + 30_000..=after_cap + 30_000).contains(&abort_at), "abort {abort_at} is not 30 s after the cap ({now}..{after_cap})");
-        assert!(waiting, "the collector is not aborted at the cap itself");
-        early.unwrap();
-        assert!(kept_before_headroom, "the collector is kept until the headroom elapses");
-        aborting.unwrap();
-        collected.unwrap();
-        assert!(released, "the aborted collector's turn must be collected so the conversation can run again");
-    }
-
     /// Review 5: a turn that completes after its cap but before a tick pumped the cap is not
     /// cancelled on the way out; turn end drops the stale control event.
     #[tokio::test]
@@ -5941,7 +4936,6 @@ mod tests {
         state["conversations"][key]["wakeConfig"]["confirmedAt"] = json!(2);
         state["conversations"][key]["wakeConfig"]["confirmedBy"] = json!("mark_read");
         hub.context.write_atomic(RuntimeArea::Data,"social-v2.json",state.to_string().as_bytes()).unwrap();
-        let (stop_server, server) = fake_dsh(&root, &mut hub, key, false);
         let now = crate::now_ms() as i64;
         let cap = hub.drivers[key].sched.cfg.turn_hard_cap_ms;
         let driver = hub.drivers.get_mut(key).unwrap();
@@ -5950,83 +4944,18 @@ mod tests {
         hub.active.insert(key.into(), Active {
             task:tokio::spawn(async { DispatchResult::new(Ok(0), false) }),
             inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
-            at:now-cap-14,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),session:Default::default(),minted:Default::default(),cap_abort_at:None,route: Default::default(), admitted: Default::default(),
+            at:now-cap-14,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),minted:Default::default(),route: Default::default(), admitted: Default::default(),
         });
         while !hub.active[key].task.is_finished() { tokio::task::yield_now().await; }
         let result = hub.tick("bot",9001).await;
         let token = social_state::token(&hub.context,key).unwrap().unwrap();
-        let _ = stop_server.send(());
-        let methods = server.join().unwrap();
         for active in hub.active.values() { active.task.abort(); }
         let turn_started = hub.drivers[key].sched.turn_started_at;
         drop(hub);
         std::fs::remove_dir_all(root).unwrap();
         result.unwrap();
-        assert!(!methods.iter().any(|m| m == "session/cancel"), "a finished turn was cancelled: {methods:?}");
         assert_eq!(token, "test-token", "a finished turn's epoch must not be rotated");
         assert_eq!(turn_started, None);
-    }
-
-    /// A tick sees the abandoned attempt's persisted token while publication is paused.
-    #[tokio::test]
-    async fn a_tick_between_abandon_persistence_and_publication_keeps_buffered_work() {
-        use std::time::Duration;
-        let (root, mut hub) = queued_hub("abandon-publication").await;
-        let key = "group:420042";
-        hub.ready.clear();
-        let (stop_server, server) = fake_dsh(&root, &mut hub, key, false);
-        let now = crate::now_ms() as i64;
-        let minted: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
-        hub.active.insert(key.into(), Active {
-            task: tokio::spawn(async { std::future::pending::<()>().await; DispatchResult::new(Ok(0), false) }),
-            inbound: vec![], reason: "atMention".into(), previous: hub.state().unwrap()["conversations"][key].clone(),
-            at: now, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(),
-            session: Default::default(), minted: minted.clone(), cap_abort_at: None, route: Default::default(), admitted: Default::default(),
-        });
-        let driver = hub.drivers.get_mut(key).unwrap();
-        driver.sched.turn_started_at = Some(now);
-        driver.sched.prompt_running = true;
-        driver.apply(session::Input::Message { reason: "atMention".into(), seq: 2, at_ms: now });
-        let mut pipe = pipeline::Pipeline::new_with_runtime(&hub.context, &hub.context.load_config().unwrap(), true).unwrap();
-        pipe.share_minted_epoch(minted.clone());
-        let (persisted, persisted_rx) = std::sync::mpsc::channel();
-        let (publish, publish_rx) = std::sync::mpsc::channel();
-        let rotation = std::thread::spawn(move || pipe.abandon_attempt_for_test(key, "cap-session", move || {
-            persisted.send(()).unwrap();
-            publish_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        }));
-        persisted_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let next = social_state::token(&hub.context, key).unwrap().unwrap();
-        assert_ne!(next, "test-token", "the tick must see the persisted rotation");
-        let (ticked, ticked_rx) = std::sync::mpsc::channel();
-        let tick = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let result = runtime.block_on(hub.tick("bot", 9001));
-            ticked.send(()).unwrap();
-            (hub, result)
-        });
-        // A tick that sees the new state must wait for publication. If it completes early,
-        // observe its resulting driver/journal state below, before any later repair can hide loss.
-        let waited_for_publication = ticked_rx.recv_timeout(Duration::from_millis(200)).is_err();
-        let slot_held = minted.try_lock().is_err();
-        publish.send(()).unwrap();
-        rotation.join().unwrap().unwrap();
-        let (hub, result) = tick.join().unwrap();
-        let retained = hub.drivers.contains_key(key) && hub.awaiting.contains_key(key)
-            && !hub.drivers[key].sched.pending.is_empty();
-        let event = format!("{key}|message:1");
-        let stage = hub.journal.run(move |j| j.stage_of(&event)).await.unwrap();
-        let adopted = hub.tokens.get(key).cloned();
-        for active in hub.active.values() { active.task.abort(); }
-        let _ = stop_server.send(());
-        server.join().unwrap();
-        drop(hub);
-        std::fs::remove_dir_all(root).unwrap();
-        result.unwrap();
-        assert!(retained, "a tick in the publication window discarded buffered messages");
-        assert_eq!(stage.as_deref(), Some("received"), "buffered ingress was settled without being processed");
-        assert_eq!(adopted.as_deref(), Some(next.as_str()));
-        assert!(waited_for_publication && slot_held, "rotation must hold the slot until publication");
     }
 
     /// After a cap cancellation the collector can abandon and rotate again. Only its own
@@ -6043,8 +4972,8 @@ mod tests {
             hub.active.insert(key.into(), Active {
                 task:tokio::spawn(async { std::future::pending::<()>().await; DispatchResult::new(Err("cancelled".into()), false) }),
                 inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
-                at:now,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),session:Default::default(),
-                minted:minted.clone(),cap_abort_at:None,route: Default::default(), admitted: Default::default(),
+                at:now,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
+                minted:minted.clone(),route: Default::default(), admitted: Default::default(),
             });
             let driver = hub.drivers.get_mut(key).unwrap();
             driver.sched.turn_started_at = Some(now);
@@ -6087,8 +5016,8 @@ mod tests {
         hub.active.insert(key.into(), Active {
             task:tokio::spawn(async move { let _ = released.await; DispatchResult::new(Ok(1), false) }),
             inbound:vec![],reason:"atMention".into(),previous:previous.clone(),at:now,
-            token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),session:Default::default(),
-            minted:Default::default(),cap_abort_at:None,route: std::sync::Arc::new(std::sync::Mutex::new(pipeline::Reserved2Route::Cli)), admitted: Default::default(),
+            token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
+            minted:Default::default(),route: std::sync::Arc::new(std::sync::Mutex::new(pipeline::Reserved2Route::Cli)), admitted: Default::default(),
         });
         hub.drivers.get_mut(key).unwrap().sched.prompt_running = true;
         let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
@@ -6119,7 +5048,7 @@ mod tests {
 
     // #132: exercise real ingress, token persistence/publication and completion/dispatch.
     // Hooks fix the ordering; the observation is the base queue's exactly-once handoff.
-    async fn collector_completion_interleaving(capped: bool, reset: bool, twice: bool) {
+    async fn collector_completion_interleaving(capped: bool, reset: bool) {
         let (root, mut hub) = queued_hub("hf132-collector-completion").await;
         let key = "group:420042";
         hub.ready.clear();
@@ -6134,8 +5063,7 @@ mod tests {
         hub.tick_snapshot_hook = Some(snapshot);
         let (contended, contention) = std::sync::mpsc::channel();
         if capped { hub.epoch_contended_hook = Some(contended); }
-        std::fs::write(root.join("user/dsh/.credentials.yaml"), "secret: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n").unwrap();
-        let mut pipe = pipeline::Pipeline::new_with_runtime(&hub.context,&cfg,true).unwrap();
+        let mut pipe = pipeline::Pipeline::new(&hub.context,&cfg,true).unwrap();
         pipe.share_minted_epoch(minted.clone());
         let context = hub.context.clone();
         let task = tokio::spawn(async move {
@@ -6151,11 +5079,7 @@ mod tests {
                         contention.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
                     }));
                 }
-                if twice {
-                    assert!(pipe.pause_unknown_for_test(key).is_err());
-                } else {
-                    pipe.test_rotate_turn_token(key).unwrap();
-                }
+                pipe.test_rotate_turn_token(key).unwrap();
                 if reset {
                     let (status, reply) = console::admin_request(&context,"POST","/api/socialV2/reset",Some(&json!({})));
                     assert_eq!(status,200,"{reply}");
@@ -6174,8 +5098,8 @@ mod tests {
         });
         hub.active.insert(key.into(), Active {
             task,inbound:vec![],reason:"atMention".into(),previous,at:now,
-            token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),session:Default::default(),
-            minted:minted.clone(),cap_abort_at:None,route: Default::default(), admitted: Default::default(),
+            token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
+            minted:minted.clone(),route: Default::default(), admitted: Default::default(),
         });
         let driver = hub.drivers.get_mut(key).unwrap();
         driver.sched.prompt_running = true;
@@ -6184,15 +5108,6 @@ mod tests {
             "message_id":132501,"message":[{"type":"at","data":{"qq":"9001"}},{"type":"text","data":{"text":"unseen urgent after last read"}}]});
         let event = serde_json::from_value(frame.clone()).unwrap();
         hub.handle(&event,&frame.to_string(),false,9001,"bot",&HashMap::new()).await.unwrap();
-        if twice {
-            // A failed abandonment still persists/publishes T1. Tick must snapshot it
-            // while the base queue still belongs to T0; pause_unknown then publishes T2.
-            let mut abandon = pipeline::Pipeline::new_with_runtime(&hub.context,&cfg,true).unwrap();
-            abandon.share_minted_epoch(minted.clone());
-            assert!(abandon.abandon_attempt_for_test(key,"missing-session",|| {}).is_err());
-            assert_ne!(social_state::token(&hub.context,key).unwrap().as_deref(),Some("test-token"));
-            assert_eq!(hub.tokens[key],"test-token");
-        }
         hub.tick("bot",9001).await.unwrap();
         observer.await.unwrap();
         let contended = capped && hub.epoch_contended_hook.is_none();
@@ -6226,17 +5141,12 @@ mod tests {
 
     #[tokio::test]
     async fn hf129_fix4_collector_finishes_between_tick_snapshot_and_collection() {
-        for reset in [true,false] { collector_completion_interleaving(false,reset,false).await; }
+        for reset in [true,false] { collector_completion_interleaving(false,reset).await; }
     }
 
     #[tokio::test]
     async fn hf132_capped_collector_rotation_contends_with_tick_adoption() {
-        for reset in [true,false] { collector_completion_interleaving(true,reset,false).await; }
-    }
-
-    #[tokio::test]
-    async fn hf129_fix1_two_owned_rotations_preserve_one_urgent_followup() {
-        collector_completion_interleaving(false,false,true).await;
+        for reset in [true,false] { collector_completion_interleaving(true,reset).await; }
     }
 
     #[tokio::test]
@@ -6265,8 +5175,8 @@ mod tests {
             hub.active.insert(key.into(), Active {
                 task:tokio::spawn(async move { let _ = finished.await; DispatchResult::new(Ok(0), false) }),
                 inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),at:now,
-                token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),session:Default::default(),
-                minted:Default::default(),cap_abort_at:None,route: Default::default(), admitted: Default::default(),
+                token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
+                minted:Default::default(),route: Default::default(), admitted: Default::default(),
             });
             hub.drivers.get_mut(key).unwrap().sched.prompt_running = true;
             let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
@@ -6361,8 +5271,8 @@ mod tests {
         hub.active.insert(key.into(), Active {
             task:tokio::spawn(async move { let _ = finished.await; DispatchResult::new(Ok(0), false) }),
             inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),at:now,
-            token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),session:Default::default(),
-            minted:Default::default(),cap_abort_at:None,route: Default::default(), admitted: Default::default(),
+            token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
+            minted:Default::default(),route: Default::default(), admitted: Default::default(),
         });
         hub.drivers.get_mut(key).unwrap().sched.prompt_running = true;
         // Batch claims are process-wide, even when fixtures have separate runtime roots.
@@ -6554,7 +5464,7 @@ mod tests {
         hub.active.insert(key.into(), Active {
             task:tokio::spawn(async move { let _ = finished.await; DispatchResult::new(Err("回合已取消".into()), false) }),
             inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
-            at:now,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),session:Default::default(),minted:Default::default(),cap_abort_at:None,route: Default::default(), admitted: Default::default(),
+            at:now,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),minted:Default::default(),route: Default::default(), admitted: Default::default(),
         });
         hub.drivers.get_mut(key).unwrap().sched.turn_started_at = Some(now);
         let mut cfg = hub.context.load_config().unwrap();
@@ -6786,7 +5696,7 @@ mod tests {
         hub.active.insert(key.into(), Active {
             task: tokio::spawn(async move { wait.await.unwrap(); DispatchResult::new(Ok(0), false) }),
             inbound: vec![], reason: "atMention".into(), previous: state["conversations"][key].clone(),
-            at: now - 3000, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(), session: Default::default(), minted: Default::default(), cap_abort_at: None, route: Default::default(), admitted: Default::default(),
+            at: now - 3000, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(), minted: Default::default(), route: Default::default(), admitted: Default::default(),
         });
         driver.sched.turn_started_at = Some(now - 3000);
         hub.tick("bot", 9001).await.unwrap();
@@ -7041,34 +5951,4 @@ mod tests {
 
     mod ticket24_base { include!("reserved2_ticket24_base_tests.rs"); }
     mod ticket24 { include!("reserved2_ticket24_tests.rs"); }
-
-    /// Ticket 25 review 2: wakes waiting for DSH are bounded per conversation (`dsh_health::QUEUE_MAX` per key, the oldest of that
-    /// conversation dropped); no process-wide cap ever throws one conversation's work away for another's.
-    #[test]
-    fn waiting_wakes_are_bounded_per_conversation_not_per_process() {
-        let mut wait = DshWait::default();
-        for n in 0..120 {
-            assert_eq!(wait.push(&format!("group:{n}"), n, "batch".into()), None, "conversation {n} has its own queue");
-        }
-        for n in 0..crate::dsh_health::QUEUE_MAX as i64 {
-            assert_eq!(wait.push("group:full", 1_000 + n, format!("r{n}")), None);
-        }
-        assert_eq!(wait.push("group:full", 2_000, "r-new".into()), Some((1_000, "r0".to_string())), "that conversation's oldest wake goes");
-        assert_eq!(wait.len("group:full"), crate::dsh_health::QUEUE_MAX);
-        assert_eq!(wait.len("group:0"), 1, "other conversations lost nothing");
-        let released = wait.drain();
-        assert_eq!(released.len(), 120 + crate::dsh_health::QUEUE_MAX, "every waiting wake is released in the order it came");
-        assert_eq!(released.last().unwrap().1, "r-new");
-        assert!(wait.is_empty());
-    }
-
-    #[test]
-    fn a_conversation_that_ended_its_epoch_forgets_its_waiting_wakes_only() {
-        let mut wait = DshWait::default();
-        wait.push("group:1", 1, "a".into());
-        wait.push("group:2", 2, "b".into());
-        wait.remove("group:1");
-        assert_eq!(wait.len("group:1"), 0);
-        assert_eq!(wait.len("group:2"), 1);
-    }
 }

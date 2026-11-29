@@ -1,5 +1,3 @@
-mod dsh;
-mod dsh_credential;
 mod digest;
 mod loopback_http;
 mod onebot;
@@ -10,8 +8,6 @@ mod aux_fetch;
 mod guarded_fetch;
 mod aux_search;
 mod aux_mcp;
-mod dsh_mcp_config;
-mod dsh_profile;
 mod qq_tools;
 mod model_view;
 mod model_text_policy;
@@ -25,7 +21,6 @@ mod memory_actions;
 mod pipeline;
 mod harness;
 mod turn_engine;
-mod engine_switch;
 mod prompt;
 mod prompt_text;
 mod briefing;
@@ -47,13 +42,12 @@ mod live_bridge;
 pub(crate) use live_bridge::{
     append_runtime_json_line, decide, event_message_id, feed_slang, names_self, now_ms,
     parse_target, plain_text, protocol_integer, sync_wake_configs, text_seed, wake_cfg_of,
-    wake_needs_dsh, Event, Triggers,
+    Event, Triggers,
 };
 #[cfg(test)]
 pub(crate) use live_bridge::reserved2;
 mod reserved;
 mod sticker;
-mod failover;
 mod console;
 mod console_auth;
 mod console_ui;
@@ -94,8 +88,6 @@ mod recorded_send;
 mod group_mute;
 mod history_log;
 mod session_map;
-mod session_context;
-mod session_rotation;
 mod turn_ledger;
 mod turn_recovery;
 mod chat;
@@ -121,9 +113,7 @@ mod supervisor_dependencies;
 mod dependency;
 mod admin_alert;
 mod run_record;
-mod candidate_state;
 mod recovery_log;
-mod dsh_health;
 mod health_check;
 mod gateway_health;
 mod dependency_watch;
@@ -210,13 +200,6 @@ async fn run_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> 
     }
     if args.len() == 1 || args.get(1).map(String::as_str) == Some("app") {
         std::process::exit(desktop::run_cli(args.get(2..).unwrap_or(&[])));
-    }
-    if args.get(1).map(String::as_str) == Some("dsh-mcp-config") {
-        std::process::exit(dsh_mcp_config::run_cli(&args[2..]));
-    }
-    // #179: read-only check of the guarded DSH profile rows of a selected root.
-    if args.get(1).map(String::as_str) == Some("dsh-profile") {
-        std::process::exit(dsh_profile::run_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("report") {
         std::process::exit(report::run_cli(&args[2..]));

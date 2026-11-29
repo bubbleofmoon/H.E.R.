@@ -1,5 +1,4 @@
 //! The shared, read-only definition of a running HER runtime.
-use crate::dsh_credential::Login;
 use crate::lifecycle::{self, DesiredState, DesiredStore, Effective, OwnerRole};
 use crate::runtime::RuntimeContext;
 use serde::Serialize;
@@ -93,7 +92,7 @@ fn owner(data: &Path, role: OwnerRole) -> Part {
     }
 }
 
-/// One snapshot: the named parts of the health verdict (`dsh` and `dshLogin` come from one DSH probe).
+/// One snapshot: the named parts of the health verdict.
 pub fn check(root: &Path, deadline: Instant) -> Verdict {
     check_restore_candidate(root, deadline, None)
 }
@@ -103,14 +102,7 @@ pub(crate) fn check_restore_candidate(root: &Path, deadline: Instant, permit: Op
     let context = match RuntimeContext::for_console_recovery(root) {
         Ok(context) => context,
         Err(reason) => {
-            for name in [
-                "desired",
-                "supervisor",
-                "console",
-                "snowluma",
-                "dsh",
-                "dshLogin",
-            ] {
+            for name in ["desired", "supervisor", "console", "snowluma"] {
                 parts.insert(name, Part::new(false, reason));
             }
             return Verdict {
@@ -152,7 +144,7 @@ pub(crate) fn check_restore_candidate(root: &Path, deadline: Instant, permit: Op
     let cfg = match context.load_config() {
         Ok(cfg) => cfg,
         Err(reason) => {
-            for name in ["console", "snowluma", "dsh", "dshLogin", "relay"] {
+            for name in ["console", "snowluma", "relay"] {
                 let reason = if recovery && name == "console" { crate::restore::RECOVERY_REASON } else { reason };
                 parts.insert(name, Part::new(false, reason));
             }
@@ -169,10 +161,9 @@ pub(crate) fn check_restore_candidate(root: &Path, deadline: Instant, permit: Op
         }
     };
     // Each peer gets the same absolute deadline; a silent peer cannot hide the others' verdicts.
-    let (console, snowluma, dsh, relay) = std::thread::scope(|scope| {
+    let (console, snowluma, relay) = std::thread::scope(|scope| {
         let console = scope.spawn(|| console_part(&context, &cfg, deadline));
         let snowluma = scope.spawn(|| snowluma_part(&context, &cfg, deadline));
-        let dsh = scope.spawn(|| dsh_parts(&context, deadline));
         let relay = scope.spawn(|| {
             if cfg["dependencies"]["relay"].is_null() {
                 return None;
@@ -195,23 +186,15 @@ pub(crate) fn check_restore_candidate(root: &Path, deadline: Instant, permit: Op
             snowluma
                 .join()
                 .unwrap_or_else(|_| Part::new(false, "SnowLuma probe failed")),
-            dsh.join().unwrap_or_else(|_| {
-                (
-                    Part::new(false, "DSH probe failed"),
-                    Part::new(false, "DSH probe failed"),
-                )
-            }),
             relay
                 .join()
                 .unwrap_or_else(|_| Some(Part::new(false, "relay probe failed"))),
         )
     });
-    let (mut snowluma, (mut dsh, dsh_login)) = (snowluma, dsh);
-    for (name, part) in [("snowluma", &mut snowluma), ("dsh", &mut dsh)] {
-        match crate::supervisor_dependencies::runnable_pin(&cfg, name) {
-            Ok(version) => part.pinned_version = version,
-            Err(reason) => *part = Part::new(false, reason),
-        }
+    let mut snowluma = snowluma;
+    match crate::supervisor_dependencies::runnable_pin(&cfg, "snowluma") {
+        Ok(version) => snowluma.pinned_version = version,
+        Err(reason) => snowluma = Part::new(false, reason),
     }
     if let Some(relay) = relay {
         parts.insert("relay", relay);
@@ -223,8 +206,6 @@ pub(crate) fn check_restore_candidate(root: &Path, deadline: Instant, permit: Op
     } else { console };
     parts.insert("console", console);
     parts.insert("snowluma", snowluma);
-    parts.insert("dsh", dsh);
-    parts.insert("dshLogin", dsh_login);
     let live = live_status(&context, &cfg);
     Verdict {
         v: 1,
@@ -358,35 +339,6 @@ fn snowluma_part(context: &RuntimeContext, cfg: &serde_json::Value, deadline: In
     }
 }
 
-/// `dsh` (DSH answers `settings/describe`) and `dshLogin` (DSH accepts a freshly minted cookie; a rejection is
-/// refreshed once, two in a row fail) from one probe.
-fn dsh_parts(context: &RuntimeContext, deadline: Instant) -> (Part, Part) {
-    let check = crate::dsh_health::probe_login(context, Some(deadline));
-    let dsh = match &check.result {
-        Ok(()) => Part::new(true, "DSH settings/describe answered"),
-        Err(reason) if reason.contains("401") => Part::new(false, "DSH authentication was refused"),
-        Err(reason) if reason.contains("credentials") => {
-            Part::new(false, "DSH credentials are unavailable or invalid")
-        }
-        Err(_) => Part::new(false, "DSH settings/describe failed or timed out"),
-    };
-    let login = match check.login {
-        Login::Accepted => Part::new(true, "DSH accepted a freshly minted login cookie"),
-        login if login.failing() => Part::new(false, crate::dsh_credential::REJECTED_TWICE_REASON),
-        Login::Rejected { .. } => Part::new(
-            false,
-            "DSH rejected a freshly minted login cookie and no refreshed cookie could be minted",
-        ),
-        Login::Unchecked => match &check.result {
-            Err(reason) if reason.contains("credentials") => {
-                Part::new(false, "DSH credentials are unavailable or invalid")
-            }
-            _ => Part::new(false, "DSH login could not be checked: DSH did not answer"),
-        },
-    };
-    (dsh, login)
-}
-
 fn wait_duration(value: &str) -> Option<Duration> {
     let (number, multiplier) = if let Some(n) = value.strip_suffix("ms") {
         (n, 1)
@@ -512,7 +464,7 @@ mod tests {
         assert_eq!(notices.len(), 1, "one served conversation the allow list refuses: {verdict}");
         assert!(notices[0].as_str().unwrap().contains("group:420044"), "{verdict}");
         let parts: Vec<&str> = verdict["parts"].as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(parts, ["console", "desired", "dsh", "dshLogin", "snowluma", "supervisor"], "a scope gap is never a part");
+        assert_eq!(parts, ["console", "desired", "snowluma", "supervisor"], "a scope gap is never a part");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -550,7 +502,7 @@ mod tests {
         assert_eq!(states, [("primary-route", "failed"), ("backup-route", "failed")], "{verdict}");
         assert_eq!(verdict["modelRoutes"]["allFailed"], true, "{verdict}");
         let parts: Vec<&str> = verdict["parts"].as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(parts, ["console", "desired", "dsh", "dshLogin", "snowluma", "supervisor"], "route health is never a part");
+        assert_eq!(parts, ["console", "desired", "snowluma", "supervisor"], "route health is never a part");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -670,5 +622,45 @@ mod tests {
             serde_json::to_value(live_status_with(&mut fake, unused, &cfg).unwrap()).unwrap();
         assert_eq!(status["state"], "ready", "{status}");
         assert_eq!(status["pid"], 200, "{status}");
+    }
+
+    #[test]
+    fn dsh_retired_health_parts_omit_dsh_and_dsh_login() {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-13-health-{}", crate::turn_ledger::mint_id(""))),
+        );
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data/logs", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"consoleToken":"synthetic-health-token","consolePort":1}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let verdict = serde_json::to_value(check(&root, Instant::now() + Duration::from_secs(5))).unwrap();
+        let parts: Vec<&str> = verdict["parts"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            parts,
+            ["console", "desired", "snowluma", "supervisor"],
+            "retired DSH health check must not report dsh or dshLogin parts: {verdict}"
+        );
     }
 }

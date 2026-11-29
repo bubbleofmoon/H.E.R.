@@ -89,23 +89,6 @@ pub(crate) fn fetch(raw: &str, max: usize) -> Result<Vec<u8>, String> {
     )
 }
 
-/// Preserve the managed npm install's existing HTTP(S), credential-free registry contract.
-pub(crate) fn validate_registry_url(raw: &str) -> Result<(), String> {
-    crate::guarded_fetch::validate_url_syntax(
-        raw,
-        crate::guarded_fetch::FetchPolicy::RegistryHttpOrHttps,
-    )
-    .map(|_| ())
-}
-
-pub(crate) fn fetch_registry(raw: &str, max: usize) -> Result<Vec<u8>, String> {
-    fetch_with_policy(
-        raw,
-        max,
-        crate::guarded_fetch::FetchPolicy::RegistryHttpOrHttps,
-    )
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Release {
     pub tag: String,
@@ -1732,10 +1715,7 @@ mod tests {
         assert!(validate_url("https://169.254.169.254/feed").is_err(), "link-local metadata IP must be refused");
         assert!(validate_url("https://10.0.0.1/feed").is_err(), "RFC1918 private IP must be refused");
         assert!(validate_url("https://printer.local/feed").is_err(), ".local host must be refused");
-        assert!(validate_registry_url("http://10.0.0.1/npm").is_err(), "private registry IP must be refused");
-        assert!(validate_registry_url("http://printer.local/npm").is_err(), ".local registry host must be refused");
         assert!(validate_url(DEFAULT_FEED).is_ok());
-        assert!(validate_registry_url("http://registry.example.invalid/npm/?view=versions").is_ok());
 
         let url = url::Url::parse("https://api.github.com/repos/bubbleofmoon/H.E.R./releases?token=s").unwrap();
         let req = crate::guarded_fetch::TransferRequest {

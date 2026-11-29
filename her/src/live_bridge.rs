@@ -4,10 +4,9 @@
 
 #[path = "reserved2.rs"]
 pub(crate) mod reserved2;
-pub(crate) use reserved2::wake_needs_dsh;
 
 use crate::{
-    activity, chat, closed_agent, dependency, dependency_watch, dsh_profile,
+    activity, chat, closed_agent, dependency, dependency_watch,
     gateway_health, group_mute, harness, history_log, inbound, ledger, lifecycle, local_time,
     onebot, parity_clock, persona_command, pipeline, pricing, recovery_log,
     release, reserved, run_record, runtime, session, session_map, slang_learn, snowluma_heal,
@@ -771,7 +770,7 @@ fn prepare_live_pipeline(
     if !live_mode || live_groups.is_empty() {
         return Ok(None);
     }
-    match pipeline::Pipeline::new_with_runtime(context, cfg, true) {
+    match pipeline::Pipeline::new(context, cfg, true) {
         Ok(pipeline) => {
             println!("[her] LIVE 模式：会真的建会话并发送 QQ 消息");
             Ok(Some(pipeline))
@@ -1072,8 +1071,6 @@ pub(crate) async fn run(
         .await?;
     }
     dependency_watch::report_last_crash(runtime_context, &cfg_raw);
-    // #179: write the guarded DSH profile rows back and check the whole profile once at start.
-    dsh_profile::startup(runtime_context);
     harness::route_health::reconcile_startup(runtime_context, &cfg_raw);
     if let Err(error) = harness::usage::reconcile_startup(runtime_context) {
         recovery_log::record(
@@ -2288,33 +2285,6 @@ mod tests {
 
     #[test]
     fn hotfix128_fix2_snapshot_debug_and_json_diagnostics_mask_escaped_breaks() {
-        const CHILD_ROOT: &str = "HER_FIX2_SNAPSHOT_ROOT";
-        if let Some(root) = std::env::var_os(CHILD_ROOT) {
-            let context = runtime::RuntimeContext::from_root(std::path::Path::new(&root)).unwrap();
-            activity::set_log_context(&context);
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(crate::dsh::dump_snapshot(
-                    context.dependency_url("dsh").unwrap(),
-                    "synthetic-cookie",
-                    "snapshot-fix2",
-                ))
-                .unwrap();
-            let wrapped = context
-                .read_text(runtime::RuntimeArea::Data, "snapshot-text")
-                .unwrap();
-            let diagnostic = format!("snapshot text={wrapped:?}");
-            activity::append(&context, &diagnostic);
-            append_runtime_json_line(
-                &context,
-                "logs/snapshot128.jsonl",
-                &json!({"snapshot": diagnostic, "count": 2}),
-            )
-            .unwrap();
-            return;
-        }
         struct Fixture(std::path::PathBuf);
         impl Drop for Fixture {
             fn drop(&mut self) {
@@ -2333,75 +2303,15 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-            std::fs::write(root.join("data/snapshot-text"), &wrapped).unwrap();
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            std::fs::write(
-                root.join("dependencies.json"),
-                json!({"dsh":base,"model":base,"onebot":base}).to_string(),
+            let context = runtime::RuntimeContext::from_root(root).unwrap();
+            let diagnostic = format!("snapshot text={wrapped:?}");
+            activity::append(&context, &diagnostic);
+            append_runtime_json_line(
+                &context,
+                "logs/snapshot128.jsonl",
+                &json!({"snapshot": diagnostic, "count": 2}),
             )
             .unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let server = std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                let stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(
-                                std::time::Instant::now() < deadline,
-                                "snapshot client did not connect"
-                            );
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        Err(e) => panic!("snapshot listener: {e}"),
-                    }
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let mut socket = tokio_tungstenite::tungstenite::accept(stream).unwrap();
-                let open: Value =
-                    serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
-                assert_eq!(open["endpoint"], "session/follow");
-                let frame = json!({"type":"item","streamId":open["streamId"],"value":{"type":"snapshot","records":[
-                    {"event":{"type":"assistant/message","seq":1,"data":{"turn":1,"message":{"content":[{"type":"text","text":wrapped}]}}}},
-                    {"event":{"type":"error","seq":2,"data":{"message":wrapped}}}
-                ]}});
-                socket
-                    .send(tokio_tungstenite::tungstenite::Message::Text(
-                        frame.to_string(),
-                    ))
-                    .unwrap();
-            });
-            let output = crate::subprocess::command_without_console(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                .env(CHILD_ROOT, root)
-                .output()
-                .unwrap();
-            server.join().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let text = String::from_utf8(output.stdout).unwrap();
-            assert!(
-                text.contains("[dump] snapshot")
-                    && text.contains("assistant/message")
-                    && text.contains("error"),
-                "{text}"
-            );
-            assert!(
-                !text.contains("K128session") && !text.contains("VALUExyz"),
-                "snapshot leaked: {text}"
-            );
-            assert_eq!(
-                text.matches("***").count(),
-                2,
-                "one debug and one JSON mask: {text}"
-            );
             for name in ["data/qq-activity.log", "data/logs/snapshot128.jsonl"] {
                 let text = std::fs::read_to_string(root.join(name)).unwrap();
                 assert!(

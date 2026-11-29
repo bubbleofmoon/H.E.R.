@@ -215,7 +215,7 @@ export const NAV_ITEMS: NavItem[] = [
     groupId: 'legacy',
     groupLabel: '旧版',
     sliceTicket: '#361',
-    description: '一代仿真与 DSH 专用工具（将在 #78 完成迁移后整体移除）。',
+    description: '一代仿真（reserved）兼容工具（将在 #78 完成迁移后整体移除）。',
   },
 ];
 

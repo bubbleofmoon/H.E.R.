@@ -1,9 +1,9 @@
-//! The live bridge's dependency watch (ticket 25): the DSH probe loop, the SnowLuma status poll, the health snapshot the
-//! console reports, the crash marker, and the startup findings the administrator hears about.
+//! The live bridge's dependency watch (ticket 25): the SnowLuma status poll, the health snapshot
+//! the console reports, the crash marker, and the startup findings the administrator hears about.
 //!
 //! One task per process (`run`), not per gateway connection. Everything here is best effort and bounded: a probe that
 //! fails is an observation, never an error that stops the loop; every state change is an edge with one run-record entry
-//! (see `dsh_health`, `gateway_health`).
+//! (see `gateway_health`).
 
 use crate::gateway_health::{self, Report};
 use crate::recovery_log;
@@ -77,26 +77,14 @@ fn poll_status(context: &RuntimeContext, cfg: &Value) {
     });
 }
 
-/// The watch loop: a DSH probe every 5 s (JS `checkDsh`), the SnowLuma `get_status` poll every 60 s (first after 5 s),
-/// the gateway edge report every 30 s, the pending run-record summaries published every minute, and the health snapshot
-/// published after every probe for the console process.
+/// The watch loop: the SnowLuma `get_status` poll every 60 s (first after 5 s), the gateway edge
+/// report every 30 s, the pending run-record summaries published every minute, and the health snapshot
+/// published after every cycle for the console process.
 pub async fn run(context: RuntimeContext) {
     let mut tick: u64 = 0;
     loop {
         let cfg = context.load_config().unwrap_or(Value::Null);
         gateway_health::with(|h| h.configure(&cfg));
-        let probe_context = context.clone();
-        let probed = tokio::task::spawn_blocking(move || crate::dsh_health::probe_login(&probe_context, None)).await;
-        match probed {
-            Ok(check) => {
-                crate::dsh_health::observe_login(&context, &cfg, &check.login);
-                match check.result {
-                    Ok(()) => crate::dsh_health::observe(&context, &cfg, true, "", true),
-                    Err(error) => crate::dsh_health::observe(&context, &cfg, false, &error, true),
-                };
-            }
-            Err(error) => println!("[health] DSH 探测任务异常：{error}"),
-        }
         if tick % 12 == 1 {
             let (poll_context, poll_cfg) = (context.clone(), cfg.clone());
             let _ = tokio::task::spawn_blocking(move || poll_status(&poll_context, &poll_cfg)).await;
@@ -107,9 +95,9 @@ pub async fn run(context: RuntimeContext) {
         if tick.is_multiple_of(12) {
             recovery_log::flush(&context);
         }
-        crate::dsh_health::publish(&context);
+        gateway_health::publish(&context);
         tick += 1;
-        tokio::time::sleep(Duration::from_millis(crate::dsh_health::PROBE_INTERVAL_MS)).await;
+        tokio::time::sleep(Duration::from_millis(gateway_health::PROBE_INTERVAL_MS)).await;
     }
 }
 

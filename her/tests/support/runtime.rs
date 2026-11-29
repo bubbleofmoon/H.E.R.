@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CLOSED: &str = "http://127.0.0.1:1";
 
 /// `<temp>/her-test-<label>-<pid>-<nanos>-<seq>` behind the install-root guard, with config/,
-/// data/logs/, resources/ and user/dsh/. Removed on drop.
+/// data/logs/ and resources/. Removed on drop.
 pub struct RuntimeRoot(PathBuf);
 
 impl RuntimeRoot {
@@ -25,7 +25,7 @@ impl RuntimeRoot {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         )));
-        for dir in ["config", "data/logs", "resources", "user/dsh"] {
+        for dir in ["config", "data/logs", "resources"] {
             fs::create_dir_all(path.join(dir)).expect("create runtime root directory");
         }
         Self(path)
@@ -49,14 +49,8 @@ impl Drop for RuntimeRoot {
 }
 
 /// Writes `<root>/dependencies.json`; `onebot_ws` is written only when given.
-pub fn write_dependencies(
-    root: &Path,
-    dsh: &str,
-    model: &str,
-    onebot: &str,
-    onebot_ws: Option<&str>,
-) {
-    let mut map = json!({"dsh": dsh, "model": model, "onebot": onebot});
+pub fn write_dependencies(root: &Path, model: &str, onebot: &str, onebot_ws: Option<&str>) {
+    let mut map = json!({"model": model, "onebot": onebot});
     if let Some(ws) = onebot_ws {
         map["onebot_ws"] = json!(ws);
     }

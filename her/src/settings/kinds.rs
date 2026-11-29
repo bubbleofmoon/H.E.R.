@@ -21,6 +21,7 @@ mod time_zone;
 mod voice_number;
 
 pub(crate) use bounded_number::BoundedNumber;
+#[allow(unused_imports)]
 pub(crate) use choice::Choice;
 pub(crate) use daily_time::{daily_parts, DailyTime};
 pub(crate) use id_list::IdList;

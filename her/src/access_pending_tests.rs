@@ -340,9 +340,6 @@ fn t192_a_retired_session_stays_recorded_until_its_stop_finished() {
                 Err("t192: DSH unreachable".to_string())
             }
         }
-        fn sync_mode(&self, _context: &RuntimeContext, _cfg: &Value, _mode: &str) -> bool {
-            false
-        }
     }
     let (root, context) = admitted("t192 recorded stop");
     std::fs::write(

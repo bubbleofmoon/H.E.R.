@@ -49,8 +49,8 @@ fn serve_packets(context: &RuntimeContext, n: usize) -> (RuntimeContext, std::th
     (context, server)
 }
 
-fn wake(context: &RuntimeContext, cfg: &Value, rpc: &str) -> crate::prompt::DshWake {
-    crate::prompt::prepare_test_dsh_wake(context, cfg, KEY, "sid-18", "epoch-18", "atMention", rpc, "").unwrap()
+fn wake(context: &RuntimeContext, cfg: &Value, rpc: &str) -> crate::prompt::TestWake {
+    crate::prompt::prepare_test_wake(context, cfg, KEY, "sid-18", "epoch-18", "atMention", rpc, "").unwrap()
 }
 
 fn section(text: &str, name: &str) -> String {
@@ -94,11 +94,7 @@ fn wake_bookkeeping_stays_out_of_model_output_and_tool_input() {
 
     let (context, server) = serve_packets(&context, 7);
     let _ = wake(&context, &cfg, "rpc-bookkeeping-full");
-    crate::session_context::observe(&context, KEY, "sid-18", "epoch-18", &json!({
-        "type": "user/message",
-        "seq": 1,
-        "data": {"source": {"rpcId": "rpc-bookkeeping-full"}},
-    })).unwrap();
+    crate::prompt::deliver_test_wake(&context, KEY, "sid-18", "epoch-18", "rpc-bookkeeping-full", 1).unwrap();
     let delta = wake(&context, &cfg, "rpc-bookkeeping-delta");
     let omit = |text: &str| {
         for (name, _) in &bookkeeping {

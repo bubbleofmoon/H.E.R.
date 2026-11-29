@@ -32,7 +32,7 @@ fn start_console_moves_to_a_fresh_port_when_another_binder_takes_the_reserved_on
     )
     .unwrap();
     fs::write(root.join("data/social-v2.json"), "{}").unwrap();
-    support::write_dependencies(&root, CLOSED, CLOSED, CLOSED, None);
+    support::write_dependencies(&root, CLOSED, CLOSED, None);
     let mut squatter: Option<TcpListener> = None;
     let mut tried = Vec::new();
     let (mut child, port) = ports::start_console(Duration::from_secs(20), |port| {
@@ -99,7 +99,6 @@ fn write_dependencies_writes_the_selected_map_and_the_root_removes_itself() {
     let root = RuntimeRoot::new("support-deps");
     support::write_dependencies(
         &root,
-        CLOSED,
         "http://127.0.0.1:2",
         "http://127.0.0.1:3",
         Some("ws://127.0.0.1:4"),
@@ -108,7 +107,7 @@ fn write_dependencies_writes_the_selected_map_and_the_root_removes_itself() {
         serde_json::from_slice(&fs::read(root.join("dependencies.json")).unwrap()).unwrap();
     assert_eq!(
         written,
-        json!({"dsh":CLOSED,"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3","onebot_ws":"ws://127.0.0.1:4"})
+        json!({"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3","onebot_ws":"ws://127.0.0.1:4"})
     );
     let path = root.path().to_path_buf();
     drop(root);

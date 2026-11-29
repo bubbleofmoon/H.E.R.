@@ -25,7 +25,7 @@ fn runtime(configured: bool) -> RuntimeRoot {
     if !configured {
         std::fs::write(root.join("data/console-token"), format!("{RAW_TOKEN}\n")).unwrap();
     }
-    support::write_dependencies(&root, CLOSED, CLOSED, CLOSED, None);
+    support::write_dependencies(&root, CLOSED, CLOSED, None);
     root
 }
 

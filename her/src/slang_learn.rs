@@ -363,14 +363,14 @@ pub fn cooldown_ms(cfg: &Value) -> i64 {
     cfg_i64(cfg, &["slang", "extractCooldownMs"], 300_000).max(0)
 }
 
-/// `slang.learnerBackend`, trimmed; blank, absent, `"dsh"`, or `"harness"` routes to
-/// `harness::one_shot` (`route_extract`).
+/// `slang.learnerBackend`, trimmed; blank, absent, `"dsh"` (legacy alias), or `"harness"` routes
+/// to `harness::one_shot` (`route_extract`).
 fn learner_backend(cfg: &Value) -> &str {
-    match Some(cfg_str(cfg, &["slang", "learnerBackend"], "dsh").trim())
+    match Some(cfg_str(cfg, &["slang", "learnerBackend"], "harness").trim())
         .filter(|id| !id.is_empty())
-        .unwrap_or("dsh")
+        .unwrap_or("harness")
     {
-        "harness" => "dsh",
+        "dsh" | "harness" => "harness",
         other => other,
     }
 }
@@ -1490,15 +1490,17 @@ fn route_extract(
     })
 }
 
-/// `slang.learnerFallbackDsh`: after the pinned CLI learner fails, may the corpus go to the
-/// default route (`route_extract`)? Off unless exactly `true`.
-fn learner_fallback_dsh(cfg: &Value) -> bool {
-    cfg.pointer("/slang/learnerFallbackDsh") == Some(&Value::Bool(true))
+/// `slang.learnerFallbackHarness` (or legacy `slang.learnerFallbackDsh`): after the pinned CLI
+/// learner fails, may the corpus go to the default route (`route_extract`)? Off unless `true`.
+fn learner_fallback_harness(cfg: &Value) -> bool {
+    cfg.pointer("/slang/learnerFallbackHarness") == Some(&Value::Bool(true))
+        || cfg.pointer("/slang/learnerFallbackDsh") == Some(&Value::Bool(true))
 }
 
-/// The learner's model port: `slang.learnerBackend` `dsh` / `harness` / blank is the harness
+/// The learner's model port: `slang.learnerBackend` `harness` / legacy `dsh` / blank is the harness
 /// one-shot route chain (`route_extract`); any other id is that pinned CLI backend, whose failure
-/// reaches the default route only when `slang.learnerFallbackDsh` is exactly `true`.
+/// reaches the default route only when `slang.learnerFallbackHarness` (or legacy
+/// `slang.learnerFallbackDsh`) is `true`.
 fn ask_model(
     context: &RuntimeContext,
     cfg: &Value,
@@ -1508,7 +1510,7 @@ fn ask_model(
 ) -> Result<(String, String), AskError> {
     let backend_id = learner_backend(cfg);
     let mut errors: Vec<String> = Vec::new();
-    if backend_id != "dsh" {
+    if backend_id != "harness" {
         let mut cli_refusal = false;
         match backend::cli_fallback_by_id_with_runtime(
             context,
@@ -1545,14 +1547,14 @@ fn ask_model(
                 errors.push(format!("{backend_id}: {e}"));
             }
         }
-        if !learner_fallback_dsh(cfg) {
+        if !learner_fallback_harness(cfg) {
             return Err(AskError {
                 is_refusal: cli_refusal,
                 summary: errors.join("；"),
             });
         }
         crate::safe_println!(
-            "[slang] 学习后端 {backend_id} 失败，按 slang.learnerFallbackDsh 回落默认模型路由"
+            "[slang] 学习后端 {backend_id} 失败，按 slang.learnerFallbackHarness 回落默认模型路由"
         );
     }
     match route_extract(context, cfg, key, prompt, timeout_s) {
@@ -2333,7 +2335,6 @@ mod tests {
 
     #[cfg(windows)]
     struct AutoLearningDependencyProbes {
-        dsh: AutoLearningDependencyProbe,
         model: AutoLearningDependencyProbe,
         onebot: AutoLearningDependencyProbe,
     }
@@ -2342,14 +2343,12 @@ mod tests {
     impl AutoLearningDependencyProbes {
         fn bind() -> Self {
             Self {
-                dsh: AutoLearningDependencyProbe::bind(),
                 model: AutoLearningDependencyProbe::bind(),
                 onebot: AutoLearningDependencyProbe::bind(),
             }
         }
 
         fn assert_unused(&mut self) {
-            self.dsh.assert_unused("DSH");
             self.model.assert_unused("model");
             self.onebot.assert_unused("OneBot");
         }
@@ -2402,7 +2401,6 @@ mod tests {
         std::fs::write(
             root.join("dependencies.json"),
             json!({
-                "dsh":probes.dsh.endpoint,
                 "model":probes.model.endpoint,
                 "onebot":probes.onebot.endpoint
             })
@@ -3005,8 +3003,7 @@ if ($prompt -notmatch '<message source_id="([0-9]+)" speaker="[^"]*selected-send
             .read_text(RuntimeArea::Resources, "auto-learning-environment.txt")
             .unwrap_or_else(|error| {
                 panic!(
-                    "fake CLI did not record its selected environment: {error}; DSH probe connections={}",
-                    probes.dsh.connection_count()
+                    "fake CLI did not record its selected environment: {error}"
                 )
             });
         let observed_value = |name: &str| {
@@ -3288,15 +3285,16 @@ if ($prompt -notmatch '<message source_id="([0-9]+)" speaker="[^"]*selected-send
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn the_learner_backend_is_trimmed_and_blank_means_dsh() {
+    fn the_learner_backend_is_trimmed_and_blank_or_dsh_means_harness() {
         for (configured, expected) in [
             (json!("  oc-free "), "oc-free"),
             (json!("oc-free"), "oc-free"),
-            (json!("harness"), "dsh"),
-            (json!(""), "dsh"),
-            (json!("   "), "dsh"),
-            (json!(7), "dsh"),
-            (json!(null), "dsh"),
+            (json!("dsh"), "harness"),
+            (json!("harness"), "harness"),
+            (json!(""), "harness"),
+            (json!("   "), "harness"),
+            (json!(7), "harness"),
+            (json!(null), "harness"),
         ] {
             assert_eq!(
                 learner_backend(&json!({"slang": {"learnerBackend": configured.clone()}})),
@@ -3304,7 +3302,7 @@ if ($prompt -notmatch '<message source_id="([0-9]+)" speaker="[^"]*selected-send
                 "{configured}"
             );
         }
-        assert_eq!(learner_backend(&json!({})), "dsh");
+        assert_eq!(learner_backend(&json!({})), "harness");
     }
 
     /// A scripted first model route for the learner (`harness::one_shot`): reply `i` answers call `i`.
@@ -3453,12 +3451,18 @@ if ($prompt -notmatch '<message source_id="([0-9]+)" speaker="[^"]*selected-send
             matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "the corpus must not reach the model route"
         );
-        let allowed = json!({"slang":{"learnerBackend":"missing-learner","learnerFallbackDsh":true},"harness":{"model":"route-model"}});
+        let allowed = json!({"slang":{"learnerBackend":"missing-learner","learnerFallbackHarness":true},"harness":{"model":"route-model"}});
         let error = ask_model(&context, &allowed, "group:fallback", "prompt", 1)
             .unwrap_err()
             .summary;
         assert!(error.contains("missing-learner") && error.contains("harness:"), "both routes are reported: {error}");
         assert!(listener.accept().is_ok(), "the allowed fallback asked the model route");
+        let legacy = json!({"slang":{"learnerBackend":"missing-learner","learnerFallbackDsh":true},"harness":{"model":"route-model"}});
+        let legacy_error = ask_model(&context, &legacy, "group:fallback", "prompt", 1)
+            .unwrap_err()
+            .summary;
+        assert!(legacy_error.contains("missing-learner") && legacy_error.contains("harness:"), "legacy fallback key remains accepted: {legacy_error}");
+        assert!(listener.accept().is_ok(), "the legacy fallback key also asked the model route");
         std::fs::remove_dir_all(root).unwrap();
     }
 

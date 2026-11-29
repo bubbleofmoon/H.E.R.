@@ -13,8 +13,8 @@ use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use crate::guarded_file::{is_link, no_follow};
 
-const REQUIRED_DEPENDENCIES: [&str; 3] = ["dsh", "model", "onebot"];
-const OPTIONAL_DEPENDENCIES: [&str; 2] = ["onebot_ws", "relay"];
+const REQUIRED_DEPENDENCIES: [&str; 2] = ["model", "onebot"];
+const OPTIONAL_DEPENDENCIES: [&str; 3] = ["dsh", "onebot_ws", "relay"];
 #[cfg(test)]
 thread_local! {
     pub(crate) static AUTHORITY_WRITE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
@@ -34,7 +34,8 @@ pub enum RuntimeArea {
     Data,
     Resources,
     DshUser,
-    /// DSH's working folder for supervisor-launched DSH (selected runtimes only).
+    /// DSH's working folder for supervisor-launched DSH (selected runtimes only, retained until #127).
+    #[cfg(test)]
     DshWork,
     Memory,
     Logs,
@@ -373,6 +374,13 @@ impl RuntimeContext {
             };
             dependencies.insert(name.to_string(), url.to_string());
         }
+        if let Some(value) = dependency_object.get("dsh") {
+            let url = value
+                .as_str()
+                .filter(|url| is_loopback_http_endpoint(url))
+                .ok_or("runtime dependencies must use local test endpoints")?;
+            dependencies.insert("dsh".to_string(), url.to_string());
+        }
         if let Some(value) = dependency_object.get("relay") {
             let endpoint = value.as_str().filter(|url| is_loopback_http_endpoint(url))
                 .ok_or("runtime relay dependency must use a local endpoint")?;
@@ -490,6 +498,7 @@ impl RuntimeContext {
             RuntimeArea::Data | RuntimeArea::Memory => "data",
             RuntimeArea::Resources => "resources",
             RuntimeArea::DshUser => "user/dsh",
+            #[cfg(test)]
             RuntimeArea::DshWork => "dsh/work",
             RuntimeArea::Logs => "data",
         };
@@ -502,6 +511,7 @@ impl RuntimeContext {
             RuntimeArea::Data | RuntimeArea::Memory | RuntimeArea::Logs => "data",
             RuntimeArea::Resources => "resources",
             RuntimeArea::DshUser => "user/dsh",
+            #[cfg(test)]
             RuntimeArea::DshWork => "dsh/work",
         };
         resolve_contained_path(&self.runtime_root, base, relative, intent)
@@ -1229,14 +1239,7 @@ impl RuntimeContext {
     }
 
     pub fn health_metadata(&self) -> Value {
-        let mut dependency_names: Vec<&str> = REQUIRED_DEPENDENCIES
-            .iter()
-            .copied()
-            .filter(|name| self.dependency_url(name).is_some())
-            .collect();
-        for name in OPTIONAL_DEPENDENCIES {
-            if self.dependency_url(name).is_some() { dependency_names.push(name); }
-        }
+        let dependency_names: Vec<&str> = self.dependencies.keys().map(String::as_str).collect();
         json!({
             "mode": "isolated",
             "configLoaded": self.config.is_some() || (!crate::restore::recovery_pending(self) && self.load_config().is_ok()),
@@ -3467,5 +3470,29 @@ pub(crate) mod tests {
         assert!(!is_ntfs_deleted_path(Path::new("/$Extend/other/$Deleted/abc123")));
         assert!(!is_ntfs_deleted_path(Path::new("/$Extend/$DeletedExtra/abc123")));
         assert!(!is_ntfs_deleted_path(Path::new("/runtime/data/settings.db-wal")));
+    }
+
+    #[test]
+    fn dsh_retired_runtime_boots_without_dsh_dependency() {
+        let root = fixture_root("dsh-retired-no-dsh-dep");
+        fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root)
+            .expect("selected runtime must boot without a dsh entry in dependencies.json");
+        assert!(context.dependency_url("dsh").is_none());
+        assert_eq!(context.dependency_url("model"), Some("http://127.0.0.1:43102"));
+        assert_eq!(context.dependency_url("onebot"), Some("http://127.0.0.1:43103"));
+
+        // Existing configs carrying a legacy optional "dsh" field still boot cleanly.
+        fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:43101","model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        assert!(RuntimeContext::from_root(&root).is_ok());
+        cleanup(&root);
     }
 }

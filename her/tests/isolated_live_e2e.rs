@@ -257,207 +257,6 @@ fn serve_onebot(
     }
 }
 
-fn serve_dsh_connection(
-    mut stream: TcpStream,
-    stop: Arc<AtomicBool>,
-    requests: Arc<Mutex<Vec<String>>>,
-    deadline: Instant,
-) -> Result<(), String> {
-    // Independent sockets: an idle connection or a monitor waiting to send its open
-    // frame must not block HTTP readiness requests on another connection.
-    stream.set_nonblocking(false).map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .map_err(|e| e.to_string())?;
-    let mut first = [0u8; 1];
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err("fake DSH initial byte deadline".into());
-        }
-        match stream.peek(&mut first) {
-            Ok(0) => return Ok(()),
-            Ok(_) => break,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => return Err(format!("fake DSH initial peek: {e}")),
-        }
-    }
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|e| e.to_string())?;
-    if first[0] == b'G' {
-        let mut path = String::new();
-        #[allow(clippy::result_large_err)]
-        // tokio_tungstenite::accept_hdr requires external ErrorResponse by value.
-        let mut socket = tokio_tungstenite::tungstenite::accept_hdr(
-            stream,
-            |request: &Request, response: Response| {
-                path = request.uri().path().to_string();
-                Ok(response)
-            },
-        )
-        .map_err(|e| format!("fake DSH websocket handshake: {e}"))?;
-        socket
-            .get_mut()
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .map_err(|e| e.to_string())?;
-        let frame = loop {
-            if stop.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err("fake DSH open frame deadline".into());
-            }
-            match socket.read() {
-                Ok(frame) => break frame,
-                Err(tokio_tungstenite::tungstenite::Error::Io(e))
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(e) => return Err(format!("fake DSH websocket open frame: {e}")),
-            }
-        };
-        let open: Value = serde_json::from_str(frame.to_text().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        requests.lock().unwrap().push(format!(
-            "GET {path} stream:{}",
-            open["endpoint"].as_str().unwrap_or("<missing>")
-        ));
-        let _ = socket.close(None);
-    } else {
-        let (line, _, _) = read_http_request(&mut stream)?;
-        requests.lock().unwrap().push(line);
-        let _ = send_http_json(&mut stream, "503 Service Unavailable", &json!({}));
-    }
-    Ok(())
-}
-
-fn serve_dsh_probe(
-    listener: TcpListener,
-    stop: Arc<AtomicBool>,
-    requests: Arc<Mutex<Vec<String>>>,
-) -> Result<(), String> {
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| format!("set fake DSH listener nonblocking: {error}"))?;
-    let deadline = Instant::now() + FAKE_TURN_TIMEOUT;
-    let mut workers = Vec::new();
-    let mut result = Ok(());
-    while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let (stop, requests) = (stop.clone(), requests.clone());
-                workers.push(thread::spawn(move || {
-                    serve_dsh_connection(stream, stop, requests, deadline)
-                }));
-            }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    || error.raw_os_error() == Some(10035) =>
-            {
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(error) => {
-                result = Err(format!("accept fake DSH request: {error}"));
-                break;
-            }
-        }
-    }
-    for worker in workers {
-        let finished = worker
-            .join()
-            .map_err(|_| "fake DSH connection worker panicked".to_string())
-            .and_then(|r| r);
-        if result.is_ok() {
-            result = finished;
-        }
-    }
-    result
-}
-
-fn is_background_dsh_request(request: &str) -> bool {
-    matches!(
-        request,
-        "POST /api/settings/describe HTTP/1.1" | "GET /api/remote.mux stream:$events"
-    )
-}
-
-#[test]
-fn dsh_fixture_distinguishes_monitor_traffic_from_conversation_work() {
-    let (listener, url) = bind_http();
-    let address = listener.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let (stopped, observed) = (stop.clone(), requests.clone());
-    let worker = thread::spawn(move || serve_dsh_probe(listener, stopped, observed));
-    // An established background connection may not have sent its first byte yet.
-    // It must not prevent the sentinel from observing work on another connection.
-    let _idle = TcpStream::connect(address).unwrap();
-    let clients = std::panic::catch_unwind(|| {
-        for path in ["settings/describe", "session/prompt"] {
-            let mut stream = TcpStream::connect(address).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            write!(stream, "POST /api/{path} HTTP/1.1\r\nHost: {address}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            assert!(response.starts_with("HTTP/1.1 503"));
-        }
-        for endpoint in ["$events", "session/follow"] {
-            let stream = TcpStream::connect(address).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let (mut socket, _) = tokio_tungstenite::tungstenite::client(
-                format!("{}/api/remote.mux", url.replacen("http://", "ws://", 1)),
-                stream,
-            )
-            .unwrap();
-            socket.send(Message::Text(json!({"type":"open","streamId":"fixture","endpoint":endpoint,"payload":{"args":{}}}).to_string())).unwrap();
-            assert!(matches!(socket.read().unwrap(), Message::Close(_)));
-        }
-    });
-    stop.store(true, Ordering::SeqCst);
-    let result = worker.join().expect("join DSH fixture");
-    if let Err(panic) = clients {
-        std::panic::resume_unwind(panic);
-    }
-    result.expect("serve DSH fixture requests");
-    let observed = requests.lock().unwrap();
-    assert_eq!(
-        *observed,
-        [
-            "POST /api/settings/describe HTTP/1.1",
-            "POST /api/session/prompt HTTP/1.1",
-            "GET /api/remote.mux stream:$events",
-            "GET /api/remote.mux stream:session/follow",
-        ]
-    );
-    assert_eq!(
-        observed
-            .iter()
-            .filter(|request| is_background_dsh_request(request))
-            .count(),
-        2
-    );
-    assert!(
-        !is_background_dsh_request(&observed[1]),
-        "a prompt is conversation work"
-    );
-    assert!(
-        !is_background_dsh_request(&observed[3]),
-        "a follow stream is conversation work"
-    );
-}
-
 #[derive(Debug)]
 struct WsObservation {
     authorization: Option<String>,
@@ -574,7 +373,6 @@ fn serve_ws(
 fn selected_runtime_fixture(root: &Path, dependencies: &Value) {
     fs::create_dir_all(root.join("data/logs")).expect("create selected logs");
     fs::create_dir_all(root.join("resources")).expect("create selected resources");
-    fs::create_dir_all(root.join("user/dsh")).expect("create selected DSH home");
     fs::write(
         root.join("config/config.json"),
         json!({
@@ -624,11 +422,6 @@ fn selected_runtime_fixture(root: &Path, dependencies: &Value) {
         r#"{"format":1,"nextId":2,"default":"p1","overrides":{},"importedRolesAt":null,"personas":{"p1":{"id":"p1","activeVersion":1,"versions":[{"version":1,"approved":true,"name":"fixture-persona-from-selected-root","core":"selected-root persona core"}]}}}"#,
     )
     .expect("write selected persona library");
-    fs::write(
-        root.join("user/dsh/.credentials.yaml"),
-        "secret: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
-    )
-    .expect("write synthetic selected DSH credential fixture");
     fs::write(root.join("dependencies.json"), dependencies.to_string())
         .expect("write selected loopback dependencies");
 
@@ -807,7 +600,7 @@ fn isolated_live_companion_console_routes_selected_reply() {
     let root = TempRoot::new();
     let ambient = TempRoot::new();
     let (listener, onebot_url) = bind_http();
-    let dependencies = json!({"dsh":"http://127.0.0.1:1", "model":"http://127.0.0.1:2",
+    let dependencies = json!({"model":"http://127.0.0.1:2",
         "onebot":onebot_url, "onebot_ws":"ws://127.0.0.1:3"});
     selected_runtime_fixture(root.path(), &dependencies);
     let epoch = SystemTime::now()
@@ -989,28 +782,17 @@ fn run_isolated_preflight_failure(
     expected_exit_code: Option<i32>,
     sessions: &[u8],
     rollout_groups: Option<&[&str]>,
-    selected_credentials: Option<&str>,
 ) {
     let root = TempRoot::new();
     let ambient = TempRoot::new();
-    fs::write(
-        ambient.path().join(".credentials.yaml"),
-        "secret: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
-    )
-    .expect("write synthetic ambient credential sentinel");
     let (ws_listener, ws_url) = bind_ws();
     let console_port_reservation = crate::support::ports::reserve();
     let dependencies = json!({
-        "dsh":"http://127.0.0.1:9",
         "model":"http://127.0.0.1:9",
         "onebot":"http://127.0.0.1:9",
         "onebot_ws":ws_url
     });
     selected_runtime_fixture(root.path(), &dependencies);
-    if let Some(credentials) = selected_credentials {
-        fs::write(root.path().join("user/dsh/.credentials.yaml"), credentials)
-            .expect("write selected credential failure fixture");
-    }
     let session_path = root.path().join("data/sessions.json");
     fs::write(&session_path, sessions).expect("write selected session sentinel");
     if let Some(groups) = rollout_groups {
@@ -1088,7 +870,6 @@ fn isolated_live_rollout_mismatch_exits_before_ws_and_heartbeat() {
         Some(2),
         VALID_SESSION_STATE,
         Some(&["group:420099"]),
-        None,
     );
 }
 
@@ -1102,21 +883,6 @@ fn isolated_live_corrupt_sessions_exit_before_ws_without_rewriting_state() {
         None,
         b"{broken selected session sentinel",
         None,
-        None,
-    );
-}
-
-#[test]
-fn isolated_live_invalid_selected_credentials_do_not_fall_back_to_ambient_home() {
-    run_isolated_preflight_failure(
-        &[
-            "isolated live pipeline initialization failed; refusing to publish a live heartbeat",
-            "selected runtime DSH credentials are unavailable or invalid",
-        ],
-        None,
-        VALID_SESSION_STATE,
-        None,
-        Some("secret: \"invalid-selected-credential\"\n"),
     );
 }
 
@@ -1155,12 +921,10 @@ fn assert_runtime_path(value: &Value, field: &str, expected: &Path) {
 fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_endpoints() {
     let root = TempRoot::new();
     let ambient_root = TempRoot::new();
-    let (dsh_listener, dsh_url) = bind_http();
     let (model_listener, model_url) = bind_http();
     let (onebot_listener, onebot_url) = bind_http();
     let (ws_listener, ws_url) = bind_ws();
     let dependencies = json!({
-        "dsh":dsh_url,
         "model":model_url,
         "onebot":onebot_url,
         "onebot_ws":ws_url
@@ -1222,12 +986,9 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
         fs::write(ambient_root.path().join(relative), contents)
             .unwrap_or_else(|error| panic!("write decoy artifact {relative}: {error}"));
     }
-    let decoy_credentials = fs::read(ambient_root.path().join("user/dsh/.credentials.yaml"))
-        .expect("read second-runtime credential sentinel");
 
     let sent = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
-    let dsh_requests = Arc::new(Mutex::new(Vec::new()));
     let onebot_observations = Arc::new(Mutex::new(Vec::new()));
 
     let onebot_stop = stop.clone();
@@ -1262,9 +1023,6 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
     }
     let model_stop = stop.clone();
     let model_thread = thread::spawn(move || serve_model(model_listener, model_stop));
-    let dsh_stop = stop.clone();
-    let dsh_seen = dsh_requests.clone();
-    let dsh_thread = thread::spawn(move || serve_dsh_probe(dsh_listener, dsh_stop, dsh_seen));
     let ws_sent = sent.clone();
     let ws_stop = stop.clone();
     let ws_thread = thread::spawn(move || serve_ws(ws_listener, ws_sent, ws_stop));
@@ -1281,7 +1039,6 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
     let ws_result = ws_thread.join().expect("join fake WS server");
     let model_result = model_thread.join().expect("join fake model server");
     let onebot_result = onebot_thread.join().expect("join fake OneBot server");
-    let dsh_result = dsh_thread.join().expect("join fake DSH sentinel");
 
     let mut selected_log_files = [
         "data/logs/rbridge-live.jsonl",
@@ -1324,8 +1081,7 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
         String::from_utf8_lossy(&output.stderr),
     );
     eprintln!(
-        "ticket04 fake-server diagnostic: ws={ws_result:?}\nmodel={model_result:?}\nonebot={onebot_result:?}\ndsh={dsh_result:?}\ndsh_requests={:?}\nonebot_records={onebot_records}",
-        *dsh_requests.lock().unwrap(),
+        "ticket04 fake-server diagnostic: ws={ws_result:?}\nmodel={model_result:?}\nonebot={onebot_result:?}\nonebot_records={onebot_records}",
     );
     eprintln!("ticket04 selected-root decision/timing/log files: {selected_log_files:#?}");
 
@@ -1454,13 +1210,6 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
         send.body["message"][0]["data"]["text"], MODEL_REPLY,
         "the selected model response must reach the selected OneBot endpoint"
     );
-    let observed_dsh = dsh_requests.lock().unwrap().clone();
-    assert!(
-        observed_dsh.iter().all(|request| is_background_dsh_request(request)),
-        "the direct CLI session path must issue no DSH work; only the independent readiness/event monitor may contact it: {:?}",
-        observed_dsh
-    );
-    assert!(dsh_result.is_ok(), "fake DSH listener: {dsh_result:?}");
 
     let heartbeat: Value = serde_json::from_slice(
         &fs::read(root.path().join("data/rust-heartbeat-live.json"))
@@ -1537,11 +1286,6 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
             "selected live work modified second-runtime artifact {relative}"
         );
     }
-    assert_eq!(
-        fs::read(ambient_root.path().join("user/dsh/.credentials.yaml")).unwrap(),
-        decoy_credentials,
-        "selected live work modified second-runtime credentials"
-    );
     assert!(
         !ambient_root.path().join("data/slang-windows.lock").exists(),
         "selected learning path created its lock in the second runtime"

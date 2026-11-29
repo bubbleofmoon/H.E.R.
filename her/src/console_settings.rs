@@ -30,20 +30,6 @@ pub fn route(
     body: &str,
 ) -> (u16, &'static str, String, Option<crate::config_tx::ConfigDiff>) {
     let context = caller.context();
-    // The model route list only reads state, even if startup left a legacy engine map.
-    let import_diff = if (method, path) != ("GET", "/api/settings/models") {
-        match crate::config_tx::import_engine_choices(context)
-            .map_err(crate::social_state::SocialError::into_http)
-        {
-            Ok(diff) => diff,
-            Err((status, error)) => {
-                let (status, ctype, body) = failure(status, &error);
-                return (status, ctype, body, None);
-            }
-        }
-    } else {
-        None
-    };
     let result = match (method, path) {
         ("GET", "/api/settings") => crate::settings::view(context),
         ("GET", "/api/settings/conversations") => conversation::list(context),
@@ -54,7 +40,6 @@ pub fn route(
         ("POST", "/api/settings/undo") => undo(caller, body),
         ("POST", "/api/settings/conversation/set") => conversation::set(caller, body),
         ("POST", "/api/settings/conversation/reset") => conversation::reset(caller, body),
-        ("POST", "/api/settings/conversation/switch") => conversation::switch(caller, body),
         _ => Err((404, "unknown settings route".to_string())),
     };
     match result {
@@ -68,11 +53,11 @@ pub fn route(
             {
                 models::redact_route_settings(context, &mut value);
             }
-            (200, JSON_TYPE, value.to_string(), import_diff)
+            (200, JSON_TYPE, value.to_string(), None)
         }
         Err((status, message)) => {
             let (status, ctype, body) = failure(status, &message);
-            (status, ctype, body, import_diff)
+            (status, ctype, body, None)
         }
     }
 }

@@ -27,7 +27,11 @@ impl Fixture {
             br#"{"consoleToken":"fixture","backup":{}}"#,
         )
         .unwrap();
-        fs::write(path.join("dependencies.json"), br#"{"dsh":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1","model":"http://127.0.0.1:1"}"#).unwrap();
+        fs::write(
+            path.join("dependencies.json"),
+            br#"{"onebot":"http://127.0.0.1:1","model":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
         fs::write(path.join("data/social-v2.json"), "{}").unwrap();
         let db = rusqlite::Connection::open(path.join("data/memory.db")).unwrap();
         db.execute_batch("CREATE TABLE probe(value TEXT); INSERT INTO probe VALUES('fixture');")
@@ -190,7 +194,7 @@ fn restore_failure_waits_for_a_slow_administrator_notification_before_cli_exit()
     fs::write(
         f.0.join("dependencies.json"),
         json!({"onebot":url,
-        "dsh":"http://127.0.0.1:1", "model":"http://127.0.0.1:1"})
+        "model":"http://127.0.0.1:1"})
         .to_string(),
     )
     .unwrap();

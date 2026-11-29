@@ -64,7 +64,11 @@ fn supervisor_owns_the_runtime_and_honours_a_stopped_state() {
     std::fs::create_dir_all(dir.join("resources")).unwrap();
     std::fs::write(dir.join("config/config.json"), r#"{"consoleToken":"fixture-token","backends":{"mcpRustBridge":true},"rollout":{"rustGroups":[]},"consolePort":31999}"#).unwrap();
     std::fs::write(dir.join("data/social-v2.json"), "{}").unwrap();
-    std::fs::write(dir.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
+    std::fs::write(
+        dir.join("dependencies.json"),
+        r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+    )
+    .unwrap();
     assert_eq!(
         run(&["lifecycle", "set", "stopped", "--confirm"], &dir).0,
         0
@@ -148,7 +152,11 @@ fn console_owner(dir: &Path, image: &str) -> ConsoleOwner {
     )
     .unwrap();
     std::fs::write(dir.join("data/social-v2.json"), "{}").unwrap();
-    std::fs::write(dir.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
+    std::fs::write(
+        dir.join("dependencies.json"),
+        r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+    )
+    .unwrap();
     let (child, _port) = crate::support::ports::start_console(Duration::from_secs(12), |port| {
         hidden_command(image)
             .args([
@@ -344,7 +352,11 @@ fn task_list_reflects_explicit_enabled_configuration() {
     std::fs::create_dir_all(dir.join("resources")).unwrap();
     std::fs::write(dir.join("config/config.json"), r#"{"consoleToken":"fixture-token","tasks":{"upstream-check":{"enabled":true},"backup":{"enabled":false}}}"#).unwrap();
     std::fs::write(dir.join("data/social-v2.json"), "{}").unwrap();
-    std::fs::write(dir.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
+    std::fs::write(
+        dir.join("dependencies.json"),
+        r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+    )
+    .unwrap();
     let (code, list, _) = run(&["tasks", "list"], &dir);
     assert_eq!(code, 0);
     let tasks = list["tasks"].as_array().unwrap();
@@ -371,7 +383,11 @@ fn a_stopped_runtime_refuses_direct_console_startup() {
     )
     .unwrap();
     std::fs::write(dir.join("data/social-v2.json"), "{}").unwrap();
-    std::fs::write(dir.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
+    std::fs::write(
+        dir.join("dependencies.json"),
+        r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+    )
+    .unwrap();
     assert_eq!(
         run(&["lifecycle", "set", "stopped", "--confirm"], &dir).0,
         0
@@ -429,7 +445,11 @@ fn supervisor_reconciles_a_changed_desired_state_without_waiting_for_the_next_sc
     let port = reservation.port();
     std::fs::write(dir.join("config/config.json"), format!(r#"{{"consoleToken":"fixture-token","backends":{{"mcpRustBridge":true}},"rollout":{{"rustGroups":[]}},"consolePort":{port}}}"#)).unwrap();
     std::fs::write(dir.join("data/social-v2.json"), "{}").unwrap();
-    std::fs::write(dir.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
+    std::fs::write(
+        dir.join("dependencies.json"),
+        r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+    )
+    .unwrap();
     assert_eq!(
         run(&["lifecycle", "set", "stopped", "--confirm"], &dir).0,
         0
@@ -693,7 +713,11 @@ fn t186_conversation_admit_and_remove_through_her_cli() {
     .unwrap();
     std::fs::write(dir.join("data/social-v2.json"), "{}").unwrap();
     std::fs::write(dir.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-    std::fs::write(dir.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
+    std::fs::write(
+        dir.join("dependencies.json"),
+        r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+    )
+    .unwrap();
     let cli = env!("CARGO_BIN_EXE_her-cli");
     let config = || -> Value {
         serde_json::from_slice(&std::fs::read(dir.join("config/config.json")).unwrap()).unwrap()

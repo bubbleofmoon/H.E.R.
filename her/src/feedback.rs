@@ -53,7 +53,7 @@ fn acquire(context: &RuntimeContext) -> Result<Gate, Failure> {
 /// Moves a damaged store aside (same directory, atomic rename) and returns the backup name. A
 /// backup that cannot be made is an error: the damaged bytes are never overwritten unsaved.
 fn quarantine(context: &RuntimeContext) -> Result<(), Failure> {
-    let stamp = crate::dsh_mcp_config::utc_stamp();
+    let stamp = crate::local_time::utc_stamp();
     for attempt in 0..100 {
         let name = if attempt == 0 { format!("{FILE}.corrupt-{stamp}") } else { format!("{FILE}.corrupt-{stamp}-{attempt}") };
         let renamed = context.rename_file(RuntimeArea::Data, FILE, &name);

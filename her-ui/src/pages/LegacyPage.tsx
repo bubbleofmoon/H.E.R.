@@ -1,16 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Plus, RefreshCw, Send, Sparkles, Terminal, X } from 'lucide-react';
+import { AlertTriangle, Plus, RefreshCw, X } from 'lucide-react';
 import {
-  DshEffortLabel,
-  DshModelInfo,
-  LegacyAvailability,
   SocialV1Config,
   SocialV1Snapshot,
-  fetchDshModel,
   fetchSocialV1,
   flushSocialV1,
-  notifyDsh,
-  saveDshEffort,
   saveSocialV1,
   setSocialV1Phase,
 } from '../api/legacy';
@@ -70,36 +64,6 @@ const DEFAULT_SOCIAL_V1_CONFIG: SocialV1Config = {
   longGapMinMs: 2500,
   longGapMaxMs: 5000,
 };
-
-const DEFAULT_EFFORT_OPTIONS = ['low', 'medium', 'high', 'max'] as const;
-
-const DEFAULT_EFFORT_LABELS: Record<string, string> = {
-  low: 'low（低）',
-  medium: 'medium（中）',
-  high: 'high（高）',
-  max: 'max（最高）',
-};
-
-const DSH_MCP_TOOL_REFERENCE: { name: string; purpose: string }[] = [
-  { name: 'qq_status', purpose: '只读查看当前 QQ 连接态及本号基础资料' },
-  { name: 'qq_list_groups', purpose: '列出所在 QQ 群的群号与群名（只读）' },
-  { name: 'qq_get_group_members', purpose: '列出指定 QQ 群成员的 QQ 号、昵称与群名片（只读）' },
-  { name: 'qq_get_group_history', purpose: '按可选 messageSeq 读取指定 QQ 群的最近历史消息（只读）' },
-  {
-    name: 'qq_send_group_message',
-    purpose: '向允许名单里的指定群聊投递纯文本发言，也可附带引用消息编号进行回应',
-  },
-  {
-    name: 'qq_reply',
-    purpose: '针对允许名单群聊里的某条特定消息发出引用回应，并附带纯文本正文内容',
-  },
-  {
-    name: 'qq_send_private_message',
-    purpose: '向私聊允许名单里的指定好友递出纯文本私信，也可附带引用编号回应对方',
-  },
-  { name: 'qq_slang_query', purpose: '只读查询当前已确认的群黑话、梗与常用表达' },
-  { name: 'qq_slang_submit', purpose: '将群内遇到的陌生词或黑话提交至候选库供管理员审核' },
-];
 
 interface NumberFieldSpec {
   key: NumericSocialKey;
@@ -286,52 +250,22 @@ function phaseMeta(phase: string): { label: string; tone: BadgeTone } {
   }
 }
 
-function formatEffortOptionLabel(
-  option: string,
-  labels?: Record<string, DshEffortLabel | string>,
-): string {
-  const raw = labels?.[option];
-  if (typeof raw === 'string' && raw.trim()) {
-    return `${option}（${raw.trim()}）`;
-  }
-  if (raw && typeof raw === 'object') {
-    const name = raw.name?.trim();
-    const desc = raw.description?.trim();
-    if (name && desc) return `${option} — ${name}（${desc}）`;
-    if (name) return `${option} — ${name}`;
-  }
-  return DEFAULT_EFFORT_LABELS[option] ?? option;
-}
-
 export const LegacyPage: React.FC = () => {
-  const { pushToast, setDirtyEntry, conversations } = useConsole();
+  const { pushToast, setDirtyEntry } = useConsole();
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
-  const [dshBusy, setDshBusy] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [dshError, setDshError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<SocialV1Snapshot | null>(null);
   const [boolDraft, setBoolDraft] = useState<Record<BooleanSocialKey, boolean> | null>(null);
   const [numberInputs, setNumberInputs] = useState<Record<NumericSocialKey, string> | null>(null);
   const [keywordsDraft, setKeywordsDraft] = useState<string[]>([]);
   const [newKeyword, setNewKeyword] = useState('');
 
-  const [dshModel, setDshModel] = useState<LegacyAvailability<DshModelInfo> | null>(null);
-  const [effort, setEffort] = useState<string>('high');
-  const [notifyKey, setNotifyKey] = useState('');
-  const [notifyText, setNotifyText] = useState('');
-
   const loadSeqRef = useRef(0);
   const activeLoadsRef = useRef(0);
   const saveEpochRef = useRef(0);
-  const dshGetSeqRef = useRef(0);
-  const dshSaveEpochRef = useRef(0);
-  const dshSavingRef = useRef(false);
-  const effortEditGenRef = useRef(0);
-  const effortRef = useRef(effort);
-  const dshModelRef = useRef(dshModel);
   const mountedRef = useRef(true);
   const savingRef = useRef(false);
   const snapshotRef = useRef<SocialV1Snapshot | null>(null);
@@ -344,8 +278,6 @@ export const LegacyPage: React.FC = () => {
   boolDraftRef.current = boolDraft;
   numberInputsRef.current = numberInputs;
   keywordsDraftRef.current = keywordsDraft;
-  effortRef.current = effort;
-  dshModelRef.current = dshModel;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -422,110 +354,37 @@ export const LegacyPage: React.FC = () => {
     [syncAllDraftsFromConfig],
   );
 
-  const applyDshModelGetResult = useCallback(
-    (
-      modelState: LegacyAvailability<DshModelInfo>,
-      getSeq: number,
-      startSaveEpoch: number,
-      startedDuringDshSave: boolean,
-      startEffortGen: number,
-    ) => {
-      if (!mountedRef.current || getSeq !== dshGetSeqRef.current) return;
-      if (startedDuringDshSave || startSaveEpoch !== dshSaveEpochRef.current || dshSavingRef.current) {
-        return;
-      }
-
-      const prevModel = dshModelRef.current;
-      const prevServerEffort = prevModel?.available
-        ? prevModel.data.reasoningEffort ||
-          prevModel.data.providerDefault ||
-          prevModel.data.default ||
-          ''
-        : null;
-      const wasDirty = prevServerEffort !== null && effortRef.current !== prevServerEffort;
-      const editedDuringGet = effortEditGenRef.current !== startEffortGen;
-
-      setDshModel(modelState);
-      setDshError(null);
-
-      if (!modelState.available || wasDirty || editedDuringGet) return;
-      const opts =
-        Array.isArray(modelState.data.options) && modelState.data.options.length > 0
-          ? modelState.data.options
-          : [...DEFAULT_EFFORT_OPTIONS];
-      const candidate =
-        modelState.data.reasoningEffort ||
-        modelState.data.providerDefault ||
-        modelState.data.default ||
-        opts[0];
-      if (candidate && opts.includes(candidate)) {
-        setEffort(candidate);
-      } else if (opts[0]) {
-        setEffort(opts[0]);
-      }
-    },
-    [],
-  );
-
   const loadAll = useCallback(
     async (opts?: { preserveDirty?: boolean }) => {
       const seq = ++loadSeqRef.current;
-      const dshGetSeq = ++dshGetSeqRef.current;
       const startedDuringSocialSave = savingRef.current;
       const socialEpoch = saveEpochRef.current;
       const startGen = { ...fieldGenRef.current };
-      const startedDuringDshSave = dshSavingRef.current;
-      const dshSaveEpoch = dshSaveEpochRef.current;
-      const startEffortGen = effortEditGenRef.current;
 
       activeLoadsRef.current += 1;
       setLoading(true);
       setLoadError(null);
-      setDshError(null);
 
       try {
-        const [socialResult, modelResult] = await Promise.allSettled([
-          fetchSocialV1(),
-          fetchDshModel(),
-        ]);
+        const v1 = await fetchSocialV1();
         if (!mountedRef.current) return;
 
         if (seq === loadSeqRef.current) {
-          if (socialResult.status === 'fulfilled') {
-            const v1 = socialResult.value;
-            const normalized = normalizeSocialConfig(v1.config);
-            if (!startedDuringSocialSave && socialEpoch === saveEpochRef.current && !savingRef.current) {
-              mergeServerConfigPreservingDirty(normalized, Boolean(opts?.preserveDirty), startGen);
-              setSnapshot({ ...v1, config: normalized });
-            } else {
-              setSnapshot((prev) => ({
-                config: prev ? prev.config : normalized,
-                pendingSummaries: v1.pendingSummaries,
-                states: v1.states,
-              }));
-            }
+          const normalized = normalizeSocialConfig(v1.config);
+          if (!startedDuringSocialSave && socialEpoch === saveEpochRef.current && !savingRef.current) {
+            mergeServerConfigPreservingDirty(normalized, Boolean(opts?.preserveDirty), startGen);
+            setSnapshot({ ...v1, config: normalized });
           } else {
-            const err = socialResult.reason;
-            setLoadError(err instanceof Error ? err.message : '加载一代仿真配置失败');
+            setSnapshot((prev) => ({
+              config: prev ? prev.config : normalized,
+              pendingSummaries: v1.pendingSummaries,
+              states: v1.states,
+            }));
           }
         }
-
-        if (modelResult.status === 'fulfilled') {
-          applyDshModelGetResult(
-            modelResult.value,
-            dshGetSeq,
-            dshSaveEpoch,
-            startedDuringDshSave,
-            startEffortGen,
-          );
-        } else if (
-          dshGetSeq === dshGetSeqRef.current &&
-          !startedDuringDshSave &&
-          dshSaveEpoch === dshSaveEpochRef.current &&
-          !dshSavingRef.current
-        ) {
-          const err = modelResult.reason;
-          setDshError(err instanceof Error ? err.message : '读取 DSH 模型状态失败');
+      } catch (err) {
+        if (mountedRef.current && seq === loadSeqRef.current) {
+          setLoadError(err instanceof Error ? err.message : '加载一代仿真配置失败');
         }
       } finally {
         activeLoadsRef.current = Math.max(0, activeLoadsRef.current - 1);
@@ -534,7 +393,7 @@ export const LegacyPage: React.FC = () => {
         }
       }
     },
-    [mergeServerConfigPreservingDirty, applyDshModelGetResult],
+    [mergeServerConfigPreservingDirty],
   );
 
   useEffect(() => {
@@ -729,133 +588,6 @@ export const LegacyPage: React.FC = () => {
     }
   };
 
-  const handleRefreshDshModel = async () => {
-    if (dshBusy) return;
-    const myGetSeq = ++dshGetSeqRef.current;
-    const startSaveEpoch = dshSaveEpochRef.current;
-    const startedDuringDshSave = dshSavingRef.current;
-    const startEffortGen = effortEditGenRef.current;
-    setDshBusy(true);
-    setDshError(null);
-    try {
-      const res = await fetchDshModel();
-      if (!mountedRef.current || myGetSeq !== dshGetSeqRef.current) return;
-      applyDshModelGetResult(
-        res,
-        myGetSeq,
-        startSaveEpoch,
-        startedDuringDshSave,
-        startEffortGen,
-      );
-      if (res.available) {
-        pushToast('已读取 DSH 模型目录信息', 'success');
-      } else {
-        pushToast('当前隔离运行时已停用 DSH 旧版目录端点', 'info');
-      }
-    } catch (err) {
-      if (
-        mountedRef.current &&
-        myGetSeq === dshGetSeqRef.current &&
-        !startedDuringDshSave &&
-        startSaveEpoch === dshSaveEpochRef.current &&
-        !dshSavingRef.current
-      ) {
-        const msg = err instanceof Error ? err.message : '读取 DSH 模型失败';
-        setDshError(msg);
-        pushToast(msg, 'danger');
-      }
-    } finally {
-      if (mountedRef.current) {
-        setDshBusy(false);
-      }
-    }
-  };
-
-  const effortOptions = useMemo(() => {
-    if (
-      dshModel?.available &&
-      Array.isArray(dshModel.data.options) &&
-      dshModel.data.options.length > 0
-    ) {
-      return dshModel.data.options;
-    }
-    return [...DEFAULT_EFFORT_OPTIONS];
-  }, [dshModel]);
-
-  const handleSaveEffort = async () => {
-    if (dshBusy) return;
-    const selectedEffort = effortOptions.includes(effort) ? effort : (effortOptions[0] ?? effort);
-    const startEditGen = effortEditGenRef.current;
-    dshSaveEpochRef.current += 1;
-    dshSavingRef.current = true;
-    setDshBusy(true);
-    try {
-      const res = await saveDshEffort(selectedEffort);
-      if (!mountedRef.current) return;
-      if (res.available) {
-        const savedEffort = res.data.reasoningEffort || selectedEffort;
-        dshSaveEpochRef.current += 1;
-        setDshError(null);
-        setDshModel((prev) =>
-          prev?.available
-            ? { available: true, data: { ...prev.data, reasoningEffort: savedEffort } }
-            : {
-                available: true,
-                data: { reasoningEffort: savedEffort, options: effortOptions },
-              },
-        );
-        if (effortEditGenRef.current === startEditGen) {
-          setEffort(savedEffort);
-        }
-        pushToast(`DSH 思考强度已保存为 ${savedEffort}`, 'success');
-      } else {
-        pushToast(`当前运行时不可用 (${res.status}): ${res.reason}`, 'warn');
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        pushToast(err instanceof Error ? err.message : '保存 DSH 思考强度失败', 'danger');
-      }
-    } finally {
-      dshSavingRef.current = false;
-      if (mountedRef.current) {
-        setDshBusy(false);
-      }
-    }
-  };
-
-  const handleNotifyDsh = async () => {
-    const trimmedKey = notifyKey.trim();
-    const trimmedMsg = notifyText.trim();
-    if (!/^(group|private):\d+$/.test(trimmedKey)) {
-      pushToast('请输入格式合规的会话标识（群聊 group:<群ID> 或单聊 private:<账号>）', 'warn');
-      return;
-    }
-    if (!trimmedMsg) {
-      pushToast('请输入要发送给 DSH 的通知内容', 'warn');
-      return;
-    }
-    if (dshBusy) return;
-    setDshBusy(true);
-    try {
-      const res = await notifyDsh(trimmedKey, trimmedMsg);
-      if (!mountedRef.current) return;
-      if (res.available) {
-        pushToast(`已向 ${trimmedKey} 发送 DSH 通知`, 'success');
-        setNotifyText((cur) => (cur.trim() === trimmedMsg ? '' : cur));
-      } else {
-        pushToast(`当前运行时未挂载 DSH 通知接口 (${res.status}): ${res.reason}`, 'warn');
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        pushToast(err instanceof Error ? err.message : '通知 DSH 失败', 'danger');
-      }
-    } finally {
-      if (mountedRef.current) {
-        setDshBusy(false);
-      }
-    }
-  };
-
   const conversationKeys = useMemo(() => {
     const set = new Set<string>();
     if (snapshot) {
@@ -865,19 +597,11 @@ export const LegacyPage: React.FC = () => {
     return Array.from(set).sort();
   }, [snapshot]);
 
-  const notifyKeySuggestions = useMemo(() => {
-    const set = new Set<string>(conversationKeys);
-    for (const c of conversations) {
-      if (c.key) set.add(c.key);
-    }
-    return Array.from(set).sort();
-  }, [conversationKeys, conversations]);
-
   return (
     <div className="space-y-4">
       <PageHeader
         title="旧版工具隔离区"
-        description="集中收纳将在 #78 移除的一代仿真（reserved）与 DSH 专用旧工具，日常运维请使用主导航页。"
+        description="集中收纳将在 #78 移除的一代仿真（reserved）旧工具，日常运维请使用主导航页。"
         badge={<Badge tone="warn">#78 待退役</Badge>}
         actions={
           <Button
@@ -898,7 +622,7 @@ export const LegacyPage: React.FC = () => {
           <div className="space-y-1">
             <div className="font-semibold">隔离区说明：以下旧版功能计划于 #78 统一退役删除</div>
             <p className="text-[var(--text-secondary)]">
-              当前隔离仅用于平滑过渡。新一代控制台已在「总览」「会话」「参与模式与参数」与「模型与用量」中提供原生替代能力；部分仅旧版模式挂载的 DSH 接口在隔离运行时中会返回 503，属于预期行为。
+              当前隔离仅用于平滑过渡。新一代控制台已在「总览」「会话」「参与模式与参数」与「模型与用量」中提供原生替代能力。
             </p>
           </div>
         </div>
@@ -1127,172 +851,6 @@ export const LegacyPage: React.FC = () => {
           </div>
         )}
       </Card>
-
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader
-            title={
-              <span className="inline-flex items-center gap-1.5">
-                <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                DSH 专用工具
-              </span>
-            }
-            subtitle="查看 DSH 模型目录、保存思考强度与发送 DSH 通知"
-            actions={
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={dshBusy}
-                onClick={() => void handleRefreshDshModel()}
-              >
-                查看 DSH 模型
-              </Button>
-            }
-          />
-          <div className="space-y-4 p-4 text-xs">
-            {dshError && (
-              <div className="rounded border border-rose-300 bg-[var(--danger-soft)]/50 px-3 py-2 text-[var(--danger)] dark:border-rose-900">
-                DSH 模型请求异常：{dshError}
-              </div>
-            )}
-
-            <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-3">
-              {dshModel === null ? (
-                <span className="text-[var(--text-muted)]">尚未查询 DSH 模型目录</span>
-              ) : dshModel.available ? (
-                <dl className="grid grid-cols-2 gap-2">
-                  <div>
-                    <dt className="text-[var(--text-muted)]">提供方 / 模型</dt>
-                    <dd className="font-mono font-medium text-[var(--text-primary)]">
-                      {dshModel.data.provider || '—'} / {dshModel.data.model || '—'}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[var(--text-muted)]">当前思考强度 / 来源</dt>
-                    <dd className="font-mono text-[var(--text-primary)]">
-                      {dshModel.data.reasoningEffort ||
-                        dshModel.data.providerDefault ||
-                        dshModel.data.default ||
-                        '—'}{' '}
-                      ({dshModel.data.catalogSource || 'unknown'})
-                    </dd>
-                  </div>
-                </dl>
-              ) : (
-                <div className="space-y-1 text-[var(--text-secondary)]">
-                  <div className="font-medium text-[var(--text-primary)]">
-                    DSH 旧版目录在当前运行时不可用（HTTP {dshModel.status}）
-                  </div>
-                  <p className="text-[var(--text-muted)]">{dshModel.reason}</p>
-                </div>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-end gap-2">
-              <label className="min-w-[180px] flex-1 space-y-1">
-                <span className="block text-[var(--text-secondary)]">思考强度（DSH）</span>
-                <select
-                  value={effortOptions.includes(effort) ? effort : (effortOptions[0] ?? 'high')}
-                  onChange={(e) => {
-                    effortEditGenRef.current += 1;
-                    setEffort(e.target.value);
-                  }}
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                >
-                  {effortOptions.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {formatEffortOptionLabel(
-                        opt,
-                        dshModel?.available ? dshModel.data.labels : undefined,
-                      )}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={dshBusy}
-                onClick={() => void handleSaveEffort()}
-              >
-                保存思考强度
-              </Button>
-            </div>
-
-            <div className="space-y-2">
-              <div className="grid gap-2 sm:grid-cols-[200px_1fr]">
-                <label className="space-y-1">
-                  <span className="block text-[var(--text-secondary)]">目标会话 key</span>
-                  <input
-                    type="text"
-                    list="legacy-dsh-keys"
-                    value={notifyKey}
-                    onChange={(e) => setNotifyKey(e.target.value)}
-                    placeholder="group:<群号> 或 private:<QQ号>"
-                    className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                  />
-                  <datalist id="legacy-dsh-keys">
-                    {notifyKeySuggestions.map((k) => (
-                      <option key={k} value={k} />
-                    ))}
-                  </datalist>
-                </label>
-                <label className="space-y-1">
-                  <span className="block text-[var(--text-secondary)]">通知 DSH 内容</span>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={notifyText}
-                      onChange={(e) => setNotifyText(e.target.value)}
-                      placeholder="输入要通知 DSH agent 的提醒内容…"
-                      className="h-8 flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    />
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={dshBusy}
-                      onClick={() => void handleNotifyDsh()}
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                      发送通知
-                    </Button>
-                  </div>
-                </label>
-              </div>
-            </div>
-          </div>
-        </Card>
-
-        <Card>
-          <CardHeader
-            title={
-              <span className="inline-flex items-center gap-1.5">
-                <Terminal className="h-4 w-4 text-[var(--text-secondary)]" />
-                DSH 侧 MCP 工具
-              </span>
-            }
-            subtitle="经本地工具协议挂接给第一代引擎使用（改动后须重启外部宿主以重新拉取清单）；二代接口请看主导航页面。"
-          />
-          <div className="max-h-80 overflow-y-auto">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead className="sticky top-0 bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
-                <tr>
-                  <th className="px-3 py-2 font-medium">工具名</th>
-                  <th className="px-3 py-2 font-medium">说明</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
-                {DSH_MCP_TOOL_REFERENCE.map((tool) => (
-                  <tr key={tool.name}>
-                    <td className="px-3 py-2 font-mono text-[var(--text-primary)]">{tool.name}</td>
-                    <td className="px-3 py-2 text-[var(--text-secondary)]">{tool.purpose}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      </div>
     </div>
   );
 };

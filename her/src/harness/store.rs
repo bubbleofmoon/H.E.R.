@@ -140,6 +140,80 @@ impl Store {
         Ok(rows)
     }
 
+    fn open_read_only(context: &RuntimeContext) -> Result<Option<Connection>, String> {
+        let path = context
+            .resolve_path(RuntimeArea::Data, DB, PathIntent::ReadOptionalFile)
+            .map_err(|_| STORAGE_ERROR.to_string())?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(STORAGE_ERROR.to_string()),
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| STORAGE_ERROR.to_string())?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|_| STORAGE_ERROR.to_string())?;
+        if version == 0 {
+            return Ok(None);
+        }
+        Ok(Some(conn))
+    }
+
+    /// Whether the harness database already holds at least one session for `conversation`.
+    pub fn has_session(context: &RuntimeContext, conversation: &str) -> Result<bool, String> {
+        let Some(conn) = Self::open_read_only(context)? else {
+            return Ok(false);
+        };
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE conversation=?1)",
+            [conversation],
+            |r| r.get(0),
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())
+    }
+
+    /// Distinct conversations recorded in the harness sessions table.
+    pub fn conversations(context: &RuntimeContext) -> Result<Vec<String>, String> {
+        let Some(conn) = Self::open_read_only(context)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT conversation FROM sessions ORDER BY conversation")
+            .map_err(|_| STORAGE_ERROR.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|_| STORAGE_ERROR.to_string())?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(|_| STORAGE_ERROR.to_string())?;
+        Ok(rows)
+    }
+
+    /// Whether the active `(conversation, generation)` already recorded a completed wake briefing.
+    pub fn has_briefing(
+        context: &RuntimeContext,
+        conversation: &str,
+        generation: &str,
+    ) -> Result<bool, String> {
+        let Some(conn) = Self::open_read_only(context)? else {
+            return Ok(false);
+        };
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events e JOIN turns t ON e.turn_id=t.id
+             JOIN sessions s ON s.id=e.session_id
+             WHERE s.conversation=?1 AND s.generation=?2 AND e.kind='wake_briefing'
+               AND t.state='completed')",
+            params![conversation, generation],
+            |r| r.get(0),
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())
+    }
+
     /// A restored intent without a definite outcome still needs administrator confirmation.
     pub fn has_unsettled_tools(&self, turn: &str) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
@@ -228,11 +302,10 @@ impl Store {
     /// replays: the session's newest checkpoint summary, the completed turns after it and its idle start.
     pub(super) fn admit_with_briefing(&self, request: &TurnRequest, user: &ChatMessage, briefing: Option<Value>) -> Result<History, String> {
         let known = record_credentials(&self.context)?;
-        let initial = crate::engine_switch::summary(
+        let initial = crate::turn_engine::handover_summary(
             &self.context,
             &request.conversation,
             &request.generation,
-            crate::turn_engine::Engine::Harness,
         )?.map(|summary| safe_text(&known, &summary));
         let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
         let tx = conn
@@ -887,35 +960,6 @@ fn inspector_usage(
         "currency": rates.currency,
         "estimated": rates.estimated,
     }))
-}
-
-pub(crate) fn has_generation(context: &RuntimeContext, key: &str, generation: &str) -> Result<bool, String> {
-    let Some(conn) = switch_reader(context)? else { return Ok(false) };
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE conversation=?1 AND generation=?2)",
-        params![key, generation], |row| row.get(0)).map_err(|_| STORAGE_ERROR.to_string())
-}
-
-/// Read the latest completed text events in the source generation, with a byte bound before JSON allocation.
-pub(crate) fn switch_history(context: &RuntimeContext, key: &str, generation: &str, limit: usize) -> Result<Vec<String>, String> {
-    let Some(conn) = switch_reader(context)? else { return Ok(Vec::new()) };
-    let mut stmt = conn.prepare("SELECT e.kind, CASE WHEN length(CAST(e.payload AS BLOB)) <= 65536 THEN e.payload END
-        FROM sessions s JOIN events e ON e.session_id = s.id JOIN turns t ON e.turn_id = t.id
-        WHERE s.conversation = ?1 AND s.generation = ?2 AND t.state = 'completed'
-        AND e.kind IN ('user','assistant') ORDER BY e.seq DESC LIMIT ?3").map_err(|_| STORAGE_ERROR)?;
-    let rows = stmt.query_map(params![key, generation, limit as i64], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-    }).map_err(|_| STORAGE_ERROR)?;
-    let mut result = Vec::new();
-    for row in rows {
-        let (kind, Some(text)) = row.map_err(|_| STORAGE_ERROR)? else { continue };
-        let data: Value = serde_json::from_str(&text).map_err(|_| STORAGE_ERROR)?;
-        if let Some(message) = data["text"].as_str() {
-            let label = if kind == "user" { "〔对方〕" } else { "〔我〕" };
-            result.push(format!("{label}{message}"));
-        }
-    }
-    result.reverse();
-    Ok(result)
 }
 
 /// The newest model attempt of `conversation`'s session in `generation` that returned a response, ordered by its

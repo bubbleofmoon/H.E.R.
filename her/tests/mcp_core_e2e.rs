@@ -485,7 +485,6 @@ fn make_root(label: &str, onebot_port: u16, console_port: u16, extra_config: Val
     fs::write(r.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).expect("mode");
     crate::support::write_dependencies(
         &r.0,
-        "http://127.0.0.1:1",
         "http://127.0.0.1:2",
         &format!("http://127.0.0.1:{onebot_port}"),
         None,
@@ -1698,177 +1697,25 @@ fn media_self_image_is_compact_real_mcp_content_and_keeps_original() {
 }
 
 #[test]
-fn agent_status_dsh_readiness_tracks_authenticated_settings_describe() {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use hmac::{Hmac, Mac};
-    use sha2::{Digest, Sha256};
-
+fn agent_status_reports_mode_and_role_without_dsh_ready() {
     let onebot = OneBot::start();
-    // Keep the DSH listener bound before selecting the console port. Otherwise the OS
-    // can reuse that released port for DSH and route console health GETs into this fake.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fake DSH");
-    listener.set_nonblocking(true).unwrap();
-    let dsh_port = listener.local_addr().unwrap().port();
-    let root = make_root("status-dsh-readiness", onebot.port, 0, json!({}));
-    let secret = [7u8; 32];
-    let credential_dir = root.path().join("user/dsh");
-    fs::create_dir_all(&credential_dir).unwrap();
-    let credential_file = credential_dir.join(".credentials.yaml");
-    let credentials = format!("secret: \"{}\"\n", URL_SAFE_NO_PAD.encode(secret));
-    fs::write(&credential_file, &credentials).unwrap();
-    fs::write(
-        root.path().join("dependencies.json"),
-        json!({
-            "dsh": format!("http://127.0.0.1:{dsh_port}"), "model": "http://127.0.0.1:2",
-            "onebot": format!("http://127.0.0.1:{}", onebot.port)
-        })
-        .to_string(),
-    )
-    .unwrap();
-    // The selected dependency must win over config, even when config points elsewhere.
-    let mut config = root.config();
-    config["dsh"] = json!({"baseUrl": "http://127.0.0.1:1"});
-    root.write_config(&config);
-
-    let reply = Arc::new(Mutex::new((
-        200,
-        json!({"type": "server-response", "result": {"ok": true, "value": {"namespaces": []}}})
-            .to_string(),
-    )));
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (reply2, calls2, stop2) = (reply.clone(), calls.clone(), stop.clone());
-    let server = thread::spawn(move || {
-        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
-            let Ok((mut stream, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            // Winsock accept inherits the listener's mode. Request parsing must wait for
-            // bytes still in flight; the existing read timeout remains the watchdog.
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut head = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-                head.push_str(&line);
-            }
-            let length = head
-                .lines()
-                .find_map(|line| {
-                    line.split_once(':')
-                        .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-                })
-                .unwrap();
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let envelope: Value = serde_json::from_slice(&body).unwrap();
-            assert!(
-                head.starts_with("POST /api/settings/describe HTTP/1.1"),
-                "{head}"
-            );
-            assert_eq!(envelope["method"], "settings/describe");
-            assert_eq!(envelope["payload"]["args"], json!({}));
-            let cookie = head
-                .lines()
-                .find_map(|line| {
-                    line.split_once(':')
-                        .filter(|(key, _)| key.eq_ignore_ascii_case("cookie"))
-                        .map(|(_, value)| value.trim())
-                })
-                .expect("authenticated probe");
-            let (name, value) = cookie.split_once('=').unwrap();
-            let authority = format!("127.0.0.1:{dsh_port}");
-            assert_eq!(
-                name,
-                format!(
-                    "dsh-auth-{}",
-                    URL_SAFE_NO_PAD.encode(Sha256::digest(authority.as_bytes()))
-                )
-            );
-            let parts: Vec<_> = value.split('.').collect();
-            assert_eq!(parts[0], "v1");
-            let mut mac = Hmac::<Sha256>::new_from_slice(&secret).unwrap();
-            mac.update(parts[1].as_bytes());
-            mac.verify_slice(&URL_SAFE_NO_PAD.decode(parts[2]).unwrap())
-                .expect("selected credential signature");
-            let payload: Value =
-                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
-            assert_eq!(payload["authority"], authority);
-            let (status, mut body) = lock(&reply2).clone();
-            if let Ok(mut response) = serde_json::from_str::<Value>(&body) {
-                if response["type"] == "server-response" && response.get("rpcId").is_none() {
-                    response["rpcId"] = envelope["rpcId"].clone();
-                    body = response.to_string();
-                }
-            }
-            lock(&calls2).push(envelope);
-            write!(
-                stream,
-                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-        }
-    });
+    let root = make_root("status-no-dsh", onebot.port, 0, json!({}));
     let (_console, console_port) = Console::start_fresh(&root);
-    assert_ne!(
-        console_port, dsh_port,
-        "independent fake services need distinct ports"
-    );
-    let check = |expected: bool| {
-        for headers in [
-            vec![("x-console-token", CONSOLE_TOKEN), ("x-agent-call", "1")],
-            vec![
-                ("x-console-token", CONSOLE_TOKEN),
-                ("x-agent-token", GROUP_TOKEN),
-            ],
-        ] {
-            let (status, body) =
-                http(console_port, "GET", "/api/status", &headers, None).expect("agent status");
-            assert_eq!(status, 200, "{body}");
-            assert_eq!(
-                body,
-                json!({"mode": "reserved2", "role": null, "roleMode": "active", "dshReady": expected, "socialV2Paused": false})
-            );
-        }
-    };
-    check(true);
-    for response in [
-        (200, json!({"type": "server-response", "result": {"ok": false, "error": {"code": "unavailable"}}}).to_string()),
-        (401, "{}".to_string()),
-        (200, "not JSON".to_string()),
+    for headers in [
+        vec![("x-console-token", CONSOLE_TOKEN), ("x-agent-call", "1")],
+        vec![
+            ("x-console-token", CONSOLE_TOKEN),
+            ("x-agent-token", GROUP_TOKEN),
+        ],
     ] {
-        *lock(&reply) = response;
-        check(false);
+        let (status, body) =
+            http(console_port, "GET", "/api/status", &headers, None).expect("agent status");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"mode": "reserved2", "role": null, "roleMode": "active", "socialV2Paused": false})
+        );
     }
-    *lock(&reply) = (
-        200,
-        json!({"type": "server-response", "result": {"ok": true, "value": {"namespaces": []}}})
-            .to_string(),
-    );
-    check(true);
-    // Ticket 25: a 401 is answered with one re-authentication and one repeat of the same request, so the two routes make
-    // 5 probes each plus one repeat each for the 401 step (12), never more.
-    assert_eq!(
-        lock(&calls).len(),
-        12,
-        "both agent routes must probe actual DSH readiness (the 401 step is repeated once)"
-    );
-    fs::remove_file(&credential_file).unwrap();
-    check(false);
-    fs::write(&credential_file, credentials).unwrap();
-    check(true);
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    server.join().unwrap();
-    check(false);
 }
 
 #[test]

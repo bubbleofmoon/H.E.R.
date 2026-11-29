@@ -165,6 +165,7 @@ pub fn preview_chars(text: &str, n: usize) -> String {
 }
 
 /// Context-aware diagnostic prefix, including the existing sensitive-text mask.
+#[cfg(test)]
 pub fn redacted_preview(context: &RuntimeContext, text: &str, n: usize) -> String {
     // Preserve original credential key/value spans before decoding quoted tokens.
     let safe = redact(context, text);

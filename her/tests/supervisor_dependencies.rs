@@ -101,18 +101,11 @@ impl Fixture {
                     .unwrap()
                     .as_nanos()
             )));
-        for dir in [
-            "config",
-            "data/lifecycle",
-            "resources",
-            "snow",
-            "dsh",
-            "user/dsh",
-        ] {
+        for dir in ["config", "data/lifecycle", "resources", "snow"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        let reservations: Vec<_> = (0..3).map(|_| crate::support::ports::reserve()).collect();
-        let ports = std::array::from_fn(|i| reservations[i].port());
+        let reservations: Vec<_> = (0..2).map(|_| crate::support::ports::reserve()).collect();
+        let ports = [reservations[0].port(), 0, reservations[1].port()];
         let node = hidden(if cfg!(windows) { "where.exe" } else { "which" })
             .arg("node")
             .output()
@@ -135,22 +128,11 @@ impl Fixture {
             }),
         )
         .unwrap();
-        std::fs::copy(
-            &node,
-            root.join(if cfg!(windows) {
-                "dsh/node.exe"
-            } else {
-                "dsh/node"
-            }),
-        )
-        .unwrap();
         let script = r#"
 import http from 'node:http';
 import fs from 'node:fs';
-import path from 'node:path';
 const cfg=JSON.parse(fs.readFileSync(new URL('./fixture.json',import.meta.url)));
-if(cfg.dsh && path.resolve(process.env.DSH_HOME||'')!==path.resolve(cfg.home)) throw Error('wrong DSH_HOME');
-if(!cfg.dsh && process.env.SNOWLUMA_HOOK_AUTOLOAD!=='1') throw Error('missing SnowLuma hook');
+if(process.env.SNOWLUMA_HOOK_AUTOLOAD!=='1') throw Error('missing SnowLuma hook');
 const server=http.createServer((req,res)=>{
  let request='';req.on('data',chunk=>request+=chunk);
  req.on('end',()=>{
@@ -163,7 +145,7 @@ const server=http.createServer((req,res)=>{
    fs.appendFileSync(new URL('./alerts',import.meta.url),request+'\n');
    if(fs.existsSync(new URL('./lose-alert-reply',import.meta.url))) {req.socket.destroy();return;}
   }
-  const body=JSON.stringify(cfg.dsh ? {type:'server-response',rpcId:JSON.parse(request||'{}').rpcId,result:{ok:true,value:{}}} : {status:'ok',retcode:0,data:{online:true,good:true}});
+  const body=JSON.stringify({status:'ok',retcode:0,data:{online:true,good:true}});
   res.writeHead(200,{'Content-Length':Buffer.byteLength(body),'Connection':'close'});res.end(body);
  });
 });
@@ -185,28 +167,25 @@ const control=setInterval(()=>{
 setTimeout(()=>server.listen(cfg.port,'127.0.0.1',()=>fs.appendFileSync(new URL('./starts',import.meta.url),process.pid+'\n')),cfg.delay||0);
 setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
 "#;
-        for (i, name) in ["snow", "dsh"].iter().enumerate() {
-            std::fs::write(root.join(name).join("index.mjs"), script).unwrap();
-            std::fs::write(
-                root.join(name).join("fixture.json"),
-                json!({"dsh":i==1,"port":ports[i],"home":root.join("user/dsh")}).to_string(),
-            )
-            .unwrap();
-        }
+        std::fs::write(root.join("snow/index.mjs"), script).unwrap();
+        std::fs::write(
+            root.join("snow/fixture.json"),
+            json!({"port":ports[0]}).to_string(),
+        )
+        .unwrap();
         let config = json!({"consoleToken":"fixture-console","update":{"policy":"off"},"consolePort":ports[2],"snowluma":{"accessToken":"fixture-snow"},
             "backends":{"mcpRustBridge":false},"rollout":{"rustGroups":[]},
             "dependencies":{
-                "snowluma":{"program":root.join(if cfg!(windows) {"snow/node.exe"} else {"snow/node"}),"script":root.join("snow/index.mjs"),"workingDirectory":root.join("snow")},
-                "dsh":{"program":root.join(if cfg!(windows) {"dsh/node.exe"} else {"dsh/node"}),"script":root.join("dsh/index.mjs"),"workingDirectory":root.join("dsh")}},
+                "snowluma":{"program":root.join(if cfg!(windows) {"snow/node.exe"} else {"snow/node"}),"script":root.join("snow/index.mjs"),"workingDirectory":root.join("snow")}},
             "tasks":{"watchdog":{"enabled":false},"memory-digest":{"enabled":false},"memory-digest-check":{"enabled":false},"backup":{"enabled":false}}});
         std::fs::write(root.join("config/config.json"), config.to_string()).unwrap();
         std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
         std::fs::write(
-            root.join("user/dsh/.credentials.yaml"),
-            "secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+            root.join("dependencies.json"),
+            json!({"onebot":format!("http://127.0.0.1:{}",ports[0]),"model":"http://127.0.0.1:1"})
+                .to_string(),
         )
         .unwrap();
-        std::fs::write(root.join("dependencies.json"), json!({"onebot":format!("http://127.0.0.1:{}",ports[0]),"dsh":format!("http://127.0.0.1:{}",ports[1]),"model":"http://127.0.0.1:1"}).to_string()).unwrap();
         let fixture = Self {
             root,
             supervisor: None,
@@ -236,7 +215,7 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         std::fs::create_dir_all(folder.join("auth")).unwrap();
         let program = folder.join(if cfg!(windows) { "relay.exe" } else { "relay" });
         std::fs::copy(
-            self.config["dependencies"]["dsh"]["program"]
+            self.config["dependencies"]["snowluma"]["program"]
                 .as_str()
                 .unwrap(),
             &program,
@@ -339,7 +318,7 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         // HTTP readiness can precede the manager's post-spawn identity checkpoint.
         self.wait(|| {
             let states = self.states();
-            ["snowluma", "dsh"].iter().all(|name| {
+            ["snowluma"].iter().all(|name| {
                 states[name]["identity"].is_object()
                     && states[name]["healthySince"].is_number()
                     && matches!(states[name]["state"].as_str(), Some("started" | "adopted"))
@@ -374,7 +353,6 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         }
         command
             .current_dir(config["workingDirectory"].as_str().unwrap())
-            .env("DSH_HOME", self.root.join("user/dsh"))
             .env("SNOWLUMA_HOOK_AUTOLOAD", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -442,7 +420,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.supervisor.take();
         self.console.take();
-        for name in ["snowluma", "relay", "dsh"] {
+        for name in ["snowluma", "relay"] {
             if let Ok(identity) = serde_json::from_value::<process_identity::ProcessIdentity>(
                 self.states()[name]["identity"].clone(),
             ) {
@@ -546,16 +524,16 @@ impl Fixture {
             1
         );
     }
-    fn crash_dsh(&self) {
+    fn crash_dependency(&self, name: &str) {
         let instance = serde_json::from_value::<process_identity::ProcessIdentity>(
-            self.states()["dsh"]["identity"].clone(),
+            self.states()[name]["identity"].clone(),
         )
         .unwrap();
         assert_eq!(
             process_identity::kill_verified(&instance),
             process_identity::KillOutcome::Killed
         );
-        self.wait(|| self.states()["dsh"]["state"] == "backoff");
+        self.wait(|| self.states()[name]["state"] == "backoff");
     }
 }
 
@@ -567,16 +545,15 @@ fn dead_dependency_obeys_5_30_60_second_backoff_across_supervisor_replacement() 
     fixture.clock(now);
     fixture.start();
     fixture.healthy();
-    let sibling = fixture.states()["snowluma"]["identity"].clone();
     for (index, delay) in [5_000, 30_000, 60_000, 60_000].into_iter().enumerate() {
         let instance: process_identity::ProcessIdentity =
-            serde_json::from_value(fixture.states()["dsh"]["identity"].clone()).unwrap();
+            serde_json::from_value(fixture.states()["snowluma"]["identity"].clone()).unwrap();
         assert_eq!(
             process_identity::kill_verified(&instance),
             process_identity::KillOutcome::Killed
         );
-        fixture.wait(|| fixture.states()["dsh"]["state"] == "backoff");
-        assert_eq!(fixture.states()["dsh"]["restartAt"], now + delay);
+        fixture.wait(|| fixture.states()["snowluma"]["state"] == "backoff");
+        assert_eq!(fixture.states()["snowluma"]["restartAt"], now + delay);
         if index == 1 {
             fixture.supervisor.take();
             fixture.start();
@@ -584,13 +561,16 @@ fn dead_dependency_obeys_5_30_60_second_backoff_across_supervisor_replacement() 
         }
         fixture.clock(now + delay - 1);
         std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(fixture.attempts("dsh"), index + 1, "must not restart early");
+        assert_eq!(
+            fixture.attempts("snow"),
+            index + 1,
+            "must not restart early"
+        );
         now += delay;
         fixture.clock(now);
-        fixture.wait(|| fixture.attempts("dsh") == index + 2);
-        fixture.wait(|| fixture.states()["dsh"]["state"] == "started");
+        fixture.wait(|| fixture.attempts("snow") == index + 2);
+        fixture.wait(|| fixture.states()["snowluma"]["state"] == "started");
         fixture.healthy();
-        assert_eq!(fixture.states()["snowluma"]["identity"], sibling);
     }
 }
 
@@ -602,37 +582,37 @@ fn restored_backoff_after_clock_correction(correction: i64) {
     fixture.clock(epoch);
     fixture.start();
     fixture.healthy();
-    fixture.crash_dsh();
+    fixture.crash_dependency("snowluma");
     fixture.clock(epoch + 5_000);
-    fixture.wait(|| fixture.attempts("dsh") == 2);
+    fixture.wait(|| fixture.attempts("snow") == 2);
     fixture.healthy();
-    fixture.crash_dsh();
+    fixture.crash_dependency("snowluma");
     fixture.supervisor.take();
     let now = epoch + 5_000 + correction;
     fixture.clock(now);
     fixture.start();
-    fixture.wait(|| fixture.states()["snowluma"]["state"] == "adopted");
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "backoff");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
-        fixture.attempts("dsh"),
+        fixture.attempts("snow"),
         2,
         "clock correction must not erase pending backoff"
     );
     assert_eq!(
-        fixture.states()["dsh"]["restartAt"],
+        fixture.states()["snowluma"]["restartAt"],
         now + 30_000,
         "restored wait must be bounded by the current backoff step"
     );
     fixture.clock(now + 29_999);
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(fixture.attempts("dsh"), 2);
+    assert_eq!(fixture.attempts("snow"), 2);
     fixture.clock(now + 30_000);
-    fixture.wait(|| fixture.attempts("dsh") == 3);
+    fixture.wait(|| fixture.attempts("snow") == 3);
     fixture.healthy();
-    fixture.crash_dsh();
+    fixture.crash_dependency("snowluma");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
-        fixture.states()["dsh"]["failures"]
+        fixture.states()["snowluma"]["failures"]
             .as_array()
             .unwrap()
             .len(),
@@ -663,30 +643,30 @@ fn restored_hang_timer_keeps_observed_refusal_duration_across_clock_corrections(
         fixture.clock(epoch);
         fixture.start();
         fixture.healthy();
-        let identity = fixture.states()["dsh"]["identity"].clone();
-        std::fs::write(fixture.root.join("dsh/hang"), "").unwrap();
-        fixture.wait(|| fixture.states()["dsh"]["refusalSince"] == epoch);
+        let identity = fixture.states()["snowluma"]["identity"].clone();
+        std::fs::write(fixture.root.join("snow/hang"), "").unwrap();
+        fixture.wait(|| fixture.states()["snowluma"]["refusalSince"] == epoch);
         fixture.clock(epoch + 60_000);
-        fixture.wait(|| fixture.states()["dsh"]["timerAt"] == epoch + 60_000);
+        fixture.wait(|| fixture.states()["snowluma"]["timerAt"] == epoch + 60_000);
         fixture.supervisor.take();
         let now = epoch + 60_000 + correction;
         fixture.clock(now);
         fixture.start();
         fixture.wait(|| {
-            fixture.states()["dsh"]["state"] == "adopted"
-                && fixture.states()["dsh"]["timerAt"] == now
+            fixture.states()["snowluma"]["state"] == "adopted"
+                && fixture.states()["snowluma"]["timerAt"] == now
         });
         fixture.clock(now + 59_999);
         std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(fixture.states()["dsh"]["identity"], identity);
+        assert_eq!(fixture.states()["snowluma"]["identity"], identity);
         assert_eq!(
             process_identity::check_identity(&serde_json::from_value(identity).unwrap()),
             process_identity::Liveness::Matches,
             "must not kill before two observed refusal minutes"
         );
         fixture.clock(now + 60_000);
-        fixture.wait(|| fixture.states()["dsh"]["state"] == "backoff");
-        assert_eq!(fixture.states()["dsh"]["restartAt"], now + 65_000);
+        fixture.wait(|| fixture.states()["snowluma"]["state"] == "backoff");
+        assert_eq!(fixture.states()["snowluma"]["restartAt"], now + 65_000);
     }
 }
 
@@ -699,29 +679,29 @@ fn restored_healthy_timer_keeps_observed_recovery_duration_across_clock_correcti
         fixture.clock(epoch);
         fixture.start();
         fixture.healthy();
-        fixture.crash_dsh();
+        fixture.crash_dependency("snowluma");
         fixture.clock(epoch + 5_000);
         fixture.healthy();
         fixture.clock(epoch + 305_000);
-        fixture.wait(|| fixture.states()["dsh"]["timerAt"] == epoch + 305_000);
+        fixture.wait(|| fixture.states()["snowluma"]["timerAt"] == epoch + 305_000);
         fixture.supervisor.take();
         let now = epoch + 305_000 + correction;
         fixture.clock(now);
         fixture.start();
         fixture.wait(|| {
-            fixture.states()["dsh"]["state"] == "adopted"
-                && fixture.states()["dsh"]["timerAt"] == now
+            fixture.states()["snowluma"]["state"] == "adopted"
+                && fixture.states()["snowluma"]["timerAt"] == now
         });
-        assert_eq!(fixture.states()["dsh"]["restartStep"], 1);
+        assert_eq!(fixture.states()["snowluma"]["restartStep"], 1);
         fixture.clock(now + 299_999);
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(
-            fixture.states()["dsh"]["restartStep"],
+            fixture.states()["snowluma"]["restartStep"],
             1,
             "must not clear outage early"
         );
         fixture.clock(now + 300_000);
-        fixture.wait(|| fixture.states()["dsh"]["restartStep"] == 0);
+        fixture.wait(|| fixture.states()["snowluma"]["restartStep"] == 0);
     }
 }
 
@@ -729,15 +709,13 @@ fn restored_healthy_timer_keeps_observed_recovery_duration_across_clock_correcti
 #[test]
 fn supervisor_startup_with_ready_gateway_does_not_send_an_outage_notice() {
     // Drop the fixture's supervisor before the separately guarded fake peers.
-    let (_snow, _dsh);
+    let _snow;
     let mut fixture = Fixture::new();
     fixture.enable_alerts();
     fixture.clock(1_800_000_000_000);
     // Make startup notices deterministic instead of racing the gateway's boot.
     _snow = fixture.dependency("snowluma");
-    _dsh = fixture.dependency("dsh");
     fixture.wait(|| fixture.root.join("snow/starts").is_file());
-    fixture.wait(|| fixture.root.join("dsh/starts").is_file());
     fixture.start();
     fixture.healthy();
     fixture.wait(|| {
@@ -767,16 +745,18 @@ fn supervisor_startup_with_ready_gateway_does_not_send_an_outage_notice() {
 #[test]
 fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement() {
     let mut fixture = Fixture::new();
+    let folder = fixture.relay("ready");
     fixture.enable_alerts();
     let mut now = 1_800_000_000_000i64;
     fixture.clock(now);
     fixture.start();
     fixture.healthy();
+    fixture.wait(|| fixture.states()["relay"]["ready"] == true);
     for (index, delay) in [5_000, 30_000, 60_000, 60_000, 60_000]
         .into_iter()
         .enumerate()
     {
-        fixture.crash_dsh();
+        fixture.crash_dependency("relay");
         if index < 2 {
             assert_eq!(fixture.alerts(), 0);
         } else {
@@ -790,17 +770,18 @@ fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement
         }
         now += delay;
         fixture.clock(now);
-        fixture.wait(|| fixture.attempts("dsh") == index + 2);
+        fixture.wait(|| count_lines(&folder.join("attempts")) == index + 2);
         fixture.healthy();
+        fixture.wait(|| fixture.states()["relay"]["ready"] == true);
     }
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(fixture.alerts(), 1);
     // A sustained recovery allows one notice for a subsequent outage.
     now += 600_000;
     fixture.clock(now);
-    fixture.wait(|| fixture.states()["dsh"]["restartStep"] == 0);
+    fixture.wait(|| fixture.states()["relay"]["restartStep"] == 0);
     for (index, delay) in [5_000, 30_000, 60_000].into_iter().enumerate() {
-        fixture.crash_dsh();
+        fixture.crash_dependency("relay");
         if index < 2 {
             assert_eq!(fixture.alerts(), 1);
         } else {
@@ -808,8 +789,9 @@ fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement
         }
         now += delay;
         fixture.clock(now);
-        fixture.wait(|| fixture.attempts("dsh") == index + 7);
+        fixture.wait(|| count_lines(&folder.join("attempts")) == index + 7);
         fixture.healthy();
+        fixture.wait(|| fixture.states()["relay"]["ready"] == true);
     }
 }
 
@@ -823,13 +805,13 @@ fn dependency_failure_alert_uses_a_sliding_ten_minute_window() {
     fixture.start();
     fixture.healthy();
     for (index, next) in [epoch + 5_000, epoch + 35_000].into_iter().enumerate() {
-        fixture.crash_dsh();
+        fixture.crash_dependency("snowluma");
         fixture.clock(next);
-        fixture.wait(|| fixture.attempts("dsh") == index + 2);
+        fixture.wait(|| fixture.attempts("snow") == index + 2);
         fixture.healthy();
     }
     fixture.clock(epoch + 610_000);
-    fixture.crash_dsh();
+    fixture.crash_dependency("snowluma");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         fixture.alerts(),
@@ -839,7 +821,7 @@ fn dependency_failure_alert_uses_a_sliding_ten_minute_window() {
         std::fs::read_to_string(fixture.root.join("snow/alerts")).unwrap_or_default()
     );
     assert_eq!(
-        fixture.states()["dsh"]["failures"]
+        fixture.states()["snowluma"]["failures"]
             .as_array()
             .unwrap()
             .len(),
@@ -908,11 +890,13 @@ fn snowluma_crash_loop_delivers_one_pending_alert_after_recovery_and_replacement
 #[cfg(feature = "parity-clock")]
 fn outage_notice_after_send_failure(unknown: bool) {
     let mut fixture = Fixture::new();
+    let folder = fixture.relay("ready");
     fixture.enable_alerts();
     let mut now = 1_800_000_000_000i64;
     fixture.clock(now);
     fixture.start();
     fixture.healthy();
+    fixture.wait(|| fixture.states()["relay"]["ready"] == true);
     let control = fixture.root.join(if unknown {
         "snow/lose-alert-reply"
     } else {
@@ -920,17 +904,18 @@ fn outage_notice_after_send_failure(unknown: bool) {
     });
     std::fs::write(&control, "").unwrap();
     for (index, delay) in [5_000, 30_000, 60_000].into_iter().enumerate() {
-        fixture.crash_dsh();
+        fixture.crash_dependency("relay");
         if index == 2 {
             break;
         }
         now += delay;
         fixture.clock(now);
-        fixture.wait(|| fixture.attempts("dsh") == index + 2);
+        fixture.wait(|| count_lines(&folder.join("attempts")) == index + 2);
         fixture.healthy();
+        fixture.wait(|| fixture.states()["relay"]["ready"] == true);
     }
     if unknown {
-        fixture.wait(|| fixture.states()["dsh"]["outageNotice"]["status"] == "unknown");
+        fixture.wait(|| fixture.states()["relay"]["outageNotice"]["status"] == "unknown");
         assert_eq!(
             fixture.alerts(),
             1,
@@ -938,7 +923,7 @@ fn outage_notice_after_send_failure(unknown: bool) {
         );
     } else {
         fixture.wait(|| fixture.root.join("snow/alert-refusals").is_file());
-        fixture.wait(|| fixture.states()["dsh"]["outageNotice"]["status"] == "pending");
+        fixture.wait(|| fixture.states()["relay"]["outageNotice"]["status"] == "pending");
         assert_eq!(fixture.alerts(), 0, "401 refused the send action");
     }
     std::fs::remove_file(control).unwrap();
@@ -947,14 +932,15 @@ fn outage_notice_after_send_failure(unknown: bool) {
     now += 1;
     fixture.clock(now);
     fixture.start();
-    fixture.wait(|| fixture.states()["dsh"]["timerAt"] == now);
+    fixture.wait(|| fixture.states()["relay"]["timerAt"] == now);
     if !unknown {
         fixture.wait(|| fixture.alerts() == 1);
-        fixture.wait(|| fixture.states()["dsh"]["outageNotice"]["status"] == "sent");
+        fixture.wait(|| fixture.states()["relay"]["outageNotice"]["status"] == "sent");
     }
     now += 60_000;
     fixture.clock(now);
     fixture.healthy();
+    fixture.wait(|| fixture.states()["relay"]["ready"] == true);
     fixture.supervisor.take();
     fixture.start();
     fixture.healthy();
@@ -986,26 +972,26 @@ fn live_dependency_restarts_only_after_two_minutes_of_continuous_port_refusal() 
     fixture.clock(epoch);
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| fixture.states()["dsh"]["healthySince"].is_number());
+    fixture.wait(|| fixture.states()["snowluma"]["healthySince"].is_number());
     let before = fixture.states();
     let old: process_identity::ProcessIdentity =
-        serde_json::from_value(before["dsh"]["identity"].clone()).unwrap();
-    let hang = fixture.root.join("dsh/hang");
+        serde_json::from_value(before["snowluma"]["identity"].clone()).unwrap();
+    let hang = fixture.root.join("snow/hang");
     std::fs::write(&hang, "close owned fake listener").unwrap();
-    fixture.wait(|| fixture.root.join("dsh/hung").exists());
-    fixture.wait(|| fixture.states()["dsh"]["refusalSince"] == epoch);
+    fixture.wait(|| fixture.root.join("snow/hung").exists());
+    fixture.wait(|| fixture.states()["snowluma"]["refusalSince"] == epoch);
     fixture.clock(epoch + 119_999);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         process_identity::check_identity(&old),
         process_identity::Liveness::Matches
     );
-    assert_eq!(fixture.attempts("dsh"), 1);
+    assert_eq!(fixture.attempts("snow"), 1);
     // A reachable endpoint resets the continuous-refusal interval.
     std::fs::remove_file(&hang).unwrap();
-    fixture.wait(|| fixture.states()["dsh"]["refusalSince"].is_null());
+    fixture.wait(|| fixture.states()["snowluma"]["refusalSince"].is_null());
     std::fs::write(&hang, "hang again").unwrap();
-    fixture.wait(|| fixture.states()["dsh"]["refusalSince"] == epoch + 119_999);
+    fixture.wait(|| fixture.states()["snowluma"]["refusalSince"] == epoch + 119_999);
     fixture.clock(epoch + 120_000);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
@@ -1014,7 +1000,7 @@ fn live_dependency_restarts_only_after_two_minutes_of_continuous_port_refusal() 
     );
     fixture.clock(epoch + 239_998);
     // Replacement can restore only the refusal duration actually checkpointed.
-    fixture.wait(|| fixture.states()["dsh"]["timerAt"] == epoch + 239_998);
+    fixture.wait(|| fixture.states()["snowluma"]["timerAt"] == epoch + 239_998);
     assert_eq!(
         process_identity::check_identity(&old),
         process_identity::Liveness::Matches
@@ -1022,22 +1008,18 @@ fn live_dependency_restarts_only_after_two_minutes_of_continuous_port_refusal() 
     // The refusal interval survives supervisor replacement too.
     fixture.supervisor.take();
     fixture.start();
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "adopted");
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "adopted");
     fixture.clock(epoch + 239_999);
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "backoff");
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "backoff");
     fixture.wait(|| process_identity::check_identity(&old) == process_identity::Liveness::Gone);
-    assert_eq!(fixture.states()["dsh"]["restartAt"], epoch + 244_999);
-    assert_eq!(
-        fixture.states()["snowluma"]["identity"],
-        before["snowluma"]["identity"]
-    );
+    assert_eq!(fixture.states()["snowluma"]["restartAt"], epoch + 244_999);
     std::fs::remove_file(hang).unwrap();
     fixture.clock(epoch + 244_999);
-    fixture.wait(|| fixture.attempts("dsh") == 2);
+    fixture.wait(|| fixture.attempts("snow") == 2);
     fixture.healthy();
     assert_ne!(
-        fixture.states()["dsh"]["identity"],
-        before["dsh"]["identity"]
+        fixture.states()["snowluma"]["identity"],
+        before["snowluma"]["identity"]
     );
 }
 
@@ -1048,13 +1030,9 @@ fn explicit_stop_preserves_dependencies_unless_with_dependencies_is_requested() 
         for with_dependencies in [false, true] {
             let mut fixture = Fixture::new();
             fixture.clock(1_800_000_000_000);
-            let _adopted =
-                adopted.then(|| [fixture.dependency("snowluma"), fixture.dependency("dsh")]);
+            let _adopted = adopted.then(|| fixture.dependency("snowluma"));
             if adopted {
-                fixture.wait(|| {
-                    fixture.root.join("snow/starts").exists()
-                        && fixture.root.join("dsh/starts").exists()
-                });
+                fixture.wait(|| fixture.root.join("snow/starts").exists());
             }
             fixture.start();
             fixture.healthy();
@@ -1075,22 +1053,19 @@ fn explicit_stop_preserves_dependencies_unless_with_dependencies_is_requested() 
             fixture.wait(|| {
                 process_identity::check_identity(&console) == process_identity::Liveness::Gone
             });
-            for name in ["snowluma", "dsh"] {
-                let instance = serde_json::from_value::<process_identity::ProcessIdentity>(
-                    before[name]["identity"].clone(),
-                )
-                .unwrap();
-                let expected = if with_dependencies {
-                    process_identity::Liveness::Gone
-                } else {
-                    process_identity::Liveness::Matches
-                };
-                fixture.wait(|| process_identity::check_identity(&instance) == expected);
-            }
+            let instance = serde_json::from_value::<process_identity::ProcessIdentity>(
+                before["snowluma"]["identity"].clone(),
+            )
+            .unwrap();
+            let expected = if with_dependencies {
+                process_identity::Liveness::Gone
+            } else {
+                process_identity::Liveness::Matches
+            };
+            fixture.wait(|| process_identity::check_identity(&instance) == expected);
             fixture.clock(1_800_001_000_000);
             std::thread::sleep(Duration::from_millis(500));
             assert_eq!(fixture.attempts("snow"), 1);
-            assert_eq!(fixture.attempts("dsh"), 1);
             if with_dependencies {
                 let resume = fixture
                     .command(&fixture.cli)
@@ -1104,7 +1079,6 @@ fn explicit_stop_preserves_dependencies_unless_with_dependencies_is_requested() 
                 fixture.start();
                 fixture.healthy();
                 assert_eq!(fixture.attempts("snow"), 2);
-                assert_eq!(fixture.attempts("dsh"), 2);
             }
         }
     }
@@ -1117,18 +1091,15 @@ fn explicit_stop_and_hang_recovery_never_kill_uninspectable_dependencies() {
     let epoch = 1_800_000_000_000i64;
     fixture.clock(epoch);
     let snow = fixture.dependency("snowluma");
-    let dsh = fixture.dependency("dsh");
-    fixture.wait(|| {
-        fixture.root.join("snow/starts").exists() && fixture.root.join("dsh/starts").exists()
-    });
+    fixture.wait(|| fixture.root.join("snow/starts").exists());
     fixture.start();
     fixture.healthy();
-    std::fs::write(fixture.root.join("dsh/hang"), "close fake listener").unwrap();
-    fixture.wait(|| fixture.states()["dsh"]["refusalSince"] == epoch);
-    deny_full_inspection(&dsh);
+    std::fs::write(fixture.root.join("snow/hang"), "close fake listener").unwrap();
+    fixture.wait(|| fixture.states()["snowluma"]["refusalSince"] == epoch);
+    deny_full_inspection(&snow);
     fixture.clock(epoch + 120_000);
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "refused");
-    assert!(fixture.states()["dsh"]["reason"]
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "refused");
+    assert!(fixture.states()["snowluma"]["reason"]
         .as_str()
         .unwrap()
         .contains("cannot inspect elevated or access-restricted dependency"));
@@ -1139,26 +1110,29 @@ fn explicit_stop_and_hang_recovery_never_kill_uninspectable_dependencies() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(3), "{output:?}");
-    for instance in [&snow, &dsh] {
-        assert_eq!(
-            process_identity::check_identity(&instance.identity),
-            process_identity::Liveness::Matches
-        );
-    }
-    assert_eq!(fixture.attempts("dsh"), 1);
+    assert_eq!(
+        process_identity::check_identity(&snow.identity),
+        process_identity::Liveness::Matches
+    );
+    assert_eq!(fixture.attempts("snow"), 1);
 }
 
 #[cfg(feature = "parity-clock")]
 #[test]
 fn explicit_stop_refuses_a_foreign_port_before_stopping_any_dependency() {
     let mut fixture = Fixture::new();
+    let folder = fixture.relay("ready");
     fixture.clock(1_800_000_000_000);
     fixture.start();
     fixture.healthy();
+    fixture.wait(|| fixture.states()["relay"]["ready"] == true);
     let snow: process_identity::ProcessIdentity =
         serde_json::from_value(fixture.states()["snowluma"]["identity"].clone()).unwrap();
-    fixture.crash_dsh();
-    let foreign = std::net::TcpListener::bind(("127.0.0.1", fixture.ports[1])).unwrap();
+    let relay_cfg: Value =
+        serde_json::from_slice(&std::fs::read(folder.join("fixture.json")).unwrap()).unwrap();
+    let relay_port = relay_cfg["port"].as_u64().unwrap() as u16;
+    fixture.crash_dependency("relay");
+    let foreign = std::net::TcpListener::bind(("127.0.0.1", relay_port)).unwrap();
     let output = fixture
         .command(&fixture.cli)
         .args(["stop", "--with-dependencies", "--confirm", "--runtime-root"])
@@ -1175,64 +1149,6 @@ fn explicit_stop_refuses_a_foreign_port_before_stopping_any_dependency() {
         process_identity::Liveness::Matches
     );
     assert!(std::net::TcpStream::connect(foreign.local_addr().unwrap()).is_ok());
-}
-
-#[test]
-fn snowluma_failure_stops_dsh_startup_until_later_reconciliation() {
-    for failure in ["refusal", "exit", "timeout"] {
-        let mut fixture = Fixture::new();
-        #[cfg(feature = "parity-clock")]
-        fixture.clock(1_800_000_000_000);
-        crate::support::ports::release_held(); // this test squats the fixture port itself
-        let foreign = if failure == "refusal" {
-            Some(std::net::TcpListener::bind(("127.0.0.1", fixture.ports[0])).unwrap())
-        } else {
-            None
-        };
-        if failure == "exit" {
-            fixture.fake_config("snow", "failFirst", json!(true));
-        } else if failure == "timeout" {
-            fixture.fake_config("snow", "delay", json!(120000));
-        }
-        fixture.start();
-        #[cfg(feature = "parity-clock")]
-        if failure == "timeout" {
-            fixture.wait(|| fixture.root.join("snow/booting").exists());
-            fixture.clock(1_800_000_090_000);
-        }
-        fixture.wait_for(Duration::from_secs(110), || {
-            fixture.states()["snowluma"]["state"]
-                == if failure == "exit" {
-                    "backoff"
-                } else {
-                    "refused"
-                }
-        });
-        let reason = fixture.states()["snowluma"]["reason"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(
-            reason.contains(match failure {
-                "refusal" => "taken by an unknown process",
-                "exit" => "exited",
-                _ => "did not listen within 90 seconds",
-            }),
-            "{failure}: {reason}"
-        );
-        // Observe another pass while refusal/backoff still forbids initial DSH startup.
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(
-            !fixture.root.join("dsh/booting").exists(),
-            "{failure}: DSH started after SnowLuma failed"
-        );
-        assert!(
-            fixture.states()["dsh"].is_null(),
-            "{failure}: {}",
-            fixture.states()
-        );
-        drop(foreign);
-    }
 }
 
 fn initial_failure_is_retried(name: &str, folder: &str) {
@@ -1276,59 +1192,46 @@ fn snowluma_retries_after_initial_startup_failure() {
 }
 
 #[test]
-fn dsh_retries_after_initial_startup_failure() {
-    initial_failure_is_retried("dsh", "dsh");
-}
-
-fn running_dependency_recovers(name: &str, folder: &str, sibling: &str) {
+fn snowluma_recovers_after_a_previously_running_dependency_exits() {
     let mut fixture = Fixture::new();
+    let _folder = fixture.relay("ready");
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| fixture.states()["dsh"]["identity"].is_object());
+    fixture.wait(|| fixture.states()["relay"]["ready"] == true);
     let before = fixture.states();
     let failed: process_identity::ProcessIdentity =
-        serde_json::from_value(before[name]["identity"].clone()).unwrap();
-    let exit = fixture.root.join(folder).join("exit");
+        serde_json::from_value(before["snowluma"]["identity"].clone()).unwrap();
+    let exit = fixture.root.join("snow/exit");
     std::fs::write(&exit, "exit owned fake").unwrap();
     fixture.wait(|| process_identity::check_identity(&failed) == process_identity::Liveness::Gone);
     std::fs::remove_file(exit).unwrap();
     fixture.wait_for(Duration::from_secs(80), || {
         let states = fixture.states();
-        states[name]["state"] == "started"
-            && states[name]["identity"].is_object()
-            && states[name]["identity"] != before[name]["identity"]
+        states["snowluma"]["state"] == "started"
+            && states["snowluma"]["identity"].is_object()
+            && states["snowluma"]["identity"] != before["snowluma"]["identity"]
     });
     fixture.healthy();
-    assert_eq!(fixture.states()[name]["state"], "started");
+    assert_eq!(fixture.states()["snowluma"]["state"], "started");
     assert_eq!(
-        fixture.states()[sibling]["identity"],
-        before[sibling]["identity"],
+        fixture.states()["relay"]["identity"],
+        before["relay"]["identity"],
         "healthy sibling must survive recovery"
     );
     assert_eq!(
-        std::fs::read_to_string(fixture.root.join(folder).join("attempts"))
+        std::fs::read_to_string(fixture.root.join("snow/attempts"))
             .unwrap()
             .lines()
             .count(),
         2
     );
     assert_eq!(
-        std::fs::read_to_string(fixture.root.join(folder).join("starts"))
+        std::fs::read_to_string(fixture.root.join("snow/starts"))
             .unwrap()
             .lines()
             .count(),
         2
     );
-}
-
-#[test]
-fn snowluma_recovers_after_a_previously_running_dependency_exits() {
-    running_dependency_recovers("snowluma", "snow", "dsh");
-}
-
-#[test]
-fn dsh_recovers_after_a_previously_running_dependency_exits() {
-    running_dependency_recovers("dsh", "dsh", "snowluma");
 }
 
 fn immediately_exiting_adoption_recovers(name: &str, folder: &str) {
@@ -1394,11 +1297,6 @@ fn snowluma_recovers_after_exit_immediately_after_adoption() {
     immediately_exiting_adoption_recovers("snowluma", "snow");
 }
 
-#[test]
-fn dsh_recovers_after_exit_immediately_after_adoption() {
-    immediately_exiting_adoption_recovers("dsh", "dsh");
-}
-
 fn listening_adoption_recovers(name: &str, folder: &str) {
     let mut fixture = Fixture::new();
     let mut adopted = fixture.dependency(name);
@@ -1440,12 +1338,7 @@ fn snowluma_recovers_after_a_listening_dependency_exits_immediately_after_adopti
 }
 
 #[test]
-fn dsh_recovers_after_a_listening_dependency_exits_immediately_after_adoption() {
-    listening_adoption_recovers("dsh", "dsh");
-}
-
-#[test]
-fn cold_start_launches_both_configured_dependencies_and_health_passes() {
+fn cold_start_launches_configured_dependency_and_health_passes() {
     let mut fixture = Fixture::new();
     let closed = hidden(env!("CARGO_BIN_EXE_her-cli"))
         .args(["lifecycle", "assert-running", "--runtime-root"])
@@ -1454,85 +1347,64 @@ fn cold_start_launches_both_configured_dependencies_and_health_passes() {
         .unwrap();
     assert_eq!(closed.status.code(), Some(1));
     let verdict: Value = serde_json::from_slice(&closed.stdout).unwrap();
-    for name in ["snowluma", "dsh"] {
-        assert_eq!(
-            verdict["parts"][name]["verdict"], "fail",
-            "closed selected dependency ports must be down: {verdict}"
-        );
-    }
+    assert_eq!(
+        verdict["parts"]["snowluma"]["verdict"], "fail",
+        "closed selected dependency ports must be down: {verdict}"
+    );
     fixture.start();
     fixture.healthy();
-    for name in ["snowluma", "dsh"] {
-        assert_eq!(fixture.states()[name]["state"], "started");
-    }
+    assert_eq!(fixture.states()["snowluma"]["state"], "started");
 }
 
 #[test]
 fn adopts_existing_dependencies_and_readopts_them_after_supervisor_stop() {
     let mut fixture = Fixture::new();
     let snow = fixture.dependency("snowluma");
-    let dsh = fixture.dependency("dsh");
-    fixture.wait(|| {
-        fixture.root.join("snow/starts").exists() && fixture.root.join("dsh/starts").exists()
-    });
+    fixture.wait(|| fixture.root.join("snow/starts").exists());
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| {
-        fixture.states()["snowluma"]["state"] == "adopted"
-            && fixture.states()["dsh"]["state"] == "adopted"
-    });
-    for (name, instance) in [("snowluma", &snow), ("dsh", &dsh)] {
-        assert_eq!(
-            fixture.states()[name]["identity"]["pid"],
-            instance.identity.pid
-        );
-        assert_eq!(
-            fixture.states()[name]["identity"]["start"],
-            instance.identity.start
-        );
-    }
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "adopted");
+    assert_eq!(
+        fixture.states()["snowluma"]["identity"]["pid"],
+        snow.identity.pid
+    );
+    assert_eq!(
+        fixture.states()["snowluma"]["identity"]["start"],
+        snow.identity.start
+    );
     fixture.supervisor.take();
-    for instance in [&snow, &dsh] {
-        assert_eq!(
-            process_identity::check_identity(&instance.identity),
-            process_identity::Liveness::Matches
-        );
-    }
+    assert_eq!(
+        process_identity::check_identity(&snow.identity),
+        process_identity::Liveness::Matches
+    );
     // Adoption must be established from the OS even without the previous report.
     std::fs::remove_file(fixture.root.join("data/lifecycle/dependencies.json")).unwrap();
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| fixture.states()["dsh"]["identity"]["pid"] == dsh.identity.pid);
-    for (name, folder, instance) in [("snowluma", "snow", &snow), ("dsh", "dsh", &dsh)] {
-        assert_eq!(fixture.states()[name]["state"], "adopted");
-        assert_eq!(
-            fixture.states()[name]["identity"]["start"],
-            instance.identity.start
-        );
-        assert_eq!(
-            std::fs::read_to_string(fixture.root.join(folder).join("starts"))
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
-    }
+    fixture.wait(|| fixture.states()["snowluma"]["identity"]["pid"] == snow.identity.pid);
+    assert_eq!(fixture.states()["snowluma"]["state"], "adopted");
+    assert_eq!(
+        fixture.states()["snowluma"]["identity"]["start"],
+        snow.identity.start
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("snow/starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 #[test]
 fn adopts_matching_dependencies_that_are_still_starting_without_duplicates() {
     let mut fixture = Fixture::new();
-    for folder in ["snow", "dsh"] {
-        let path = fixture.root.join(folder).join("fixture.json");
-        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        config["delay"] = json!(if folder == "snow" { 2000 } else { 6000 });
-        std::fs::write(path, config.to_string()).unwrap();
-    }
+    let path = fixture.root.join("snow/fixture.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["delay"] = json!(2000);
+    std::fs::write(path, config.to_string()).unwrap();
     let snow = fixture.dependency("snowluma");
-    let dsh = fixture.dependency("dsh");
-    fixture.wait(|| {
-        fixture.root.join("snow/booting").exists() && fixture.root.join("dsh/booting").exists()
-    });
+    fixture.wait(|| fixture.root.join("snow/booting").exists());
     fixture.start();
     fixture.wait(|| fixture.states()["snowluma"]["identity"]["pid"].is_number());
     assert_eq!(
@@ -1541,85 +1413,74 @@ fn adopts_matching_dependencies_that_are_still_starting_without_duplicates() {
         "must wait for the matching booting process, never launch a duplicate"
     );
     fixture.healthy();
-    assert_eq!(fixture.states()["dsh"]["identity"]["pid"], dsh.identity.pid);
-    for folder in ["snow", "dsh"] {
-        assert_eq!(
-            std::fs::read_to_string(fixture.root.join(folder).join("starts"))
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
-    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("snow/starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 #[test]
 fn foreign_port_holders_are_alerted_and_left_running() {
-    for (name, folder) in [("snowluma", "snow"), ("dsh", "dsh")] {
-        let mut fixture = Fixture::new();
-        fixture.config["ownerQQ"] = json!(42);
-        std::fs::write(
-            fixture.root.join("config/config.json"),
-            fixture.config.to_string(),
-        )
-        .unwrap();
-        let foreign_dir = fixture.root.join("foreign");
-        std::fs::create_dir(&foreign_dir).unwrap();
-        for file in ["index.mjs", "fixture.json"] {
-            std::fs::copy(fixture.root.join(folder).join(file), foreign_dir.join(file)).unwrap();
-        }
-        let foreign = Owned::new(
-            hidden(
-                fixture.config["dependencies"][name]["program"]
-                    .as_str()
-                    .unwrap(),
-            )
-            .arg(foreign_dir.join("index.mjs"))
-            .current_dir(&foreign_dir)
-            .env("DSH_HOME", fixture.root.join("user/dsh"))
-            .env("SNOWLUMA_HOOK_AUTOLOAD", "1")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-        );
-        fixture.wait(|| foreign_dir.join("starts").exists());
-        fixture.start();
-        fixture.wait(|| fixture.states()[name]["state"] == "refused");
-        let reason = fixture.states()[name]["reason"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(
-            reason.contains("port") && reason.contains("taken by an unknown process"),
-            "{reason}"
-        );
-        assert_eq!(
-            process_identity::check_identity(&foreign.identity),
-            process_identity::Liveness::Matches
-        );
-        assert_eq!(
-            std::fs::read_to_string(foreign_dir.join("starts"))
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
-        assert!(
-            !fixture.root.join(folder).join("starts").exists(),
-            "foreign holder must prevent a configured duplicate"
-        );
-        let alert = if name == "snowluma" {
-            foreign_dir.join("alerts")
-        } else {
-            fixture.root.join("snow/alerts")
-        };
-        fixture.wait(|| {
-            std::fs::read_to_string(&alert)
-                .unwrap_or_default()
-                .contains("taken by an unknown process")
-        });
+    let mut fixture = Fixture::new();
+    fixture.config["ownerQQ"] = json!(42);
+    std::fs::write(
+        fixture.root.join("config/config.json"),
+        fixture.config.to_string(),
+    )
+    .unwrap();
+    let foreign_dir = fixture.root.join("foreign");
+    std::fs::create_dir(&foreign_dir).unwrap();
+    for file in ["index.mjs", "fixture.json"] {
+        std::fs::copy(fixture.root.join("snow").join(file), foreign_dir.join(file)).unwrap();
     }
+    let foreign = Owned::new(
+        hidden(
+            fixture.config["dependencies"]["snowluma"]["program"]
+                .as_str()
+                .unwrap(),
+        )
+        .arg(foreign_dir.join("index.mjs"))
+        .current_dir(&foreign_dir)
+        .env("SNOWLUMA_HOOK_AUTOLOAD", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    fixture.wait(|| foreign_dir.join("starts").exists());
+    fixture.start();
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "refused");
+    let reason = fixture.states()["snowluma"]["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        reason.contains("port") && reason.contains("taken by an unknown process"),
+        "{reason}"
+    );
+    assert_eq!(
+        process_identity::check_identity(&foreign.identity),
+        process_identity::Liveness::Matches
+    );
+    assert_eq!(
+        std::fs::read_to_string(foreign_dir.join("starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(
+        !fixture.root.join("snow/starts").exists(),
+        "foreign holder must prevent a configured duplicate"
+    );
+    fixture.wait(|| {
+        std::fs::read_to_string(foreign_dir.join("alerts"))
+            .unwrap_or_default()
+            .contains("taken by an unknown process")
+    });
 }
 
 /// An administrator token with SeDebugPrivilege enabled bypasses every process DACL, so the hosted
@@ -1753,13 +1614,16 @@ fn deny_image_access(process: &Owned) -> ImageHidden {
 }
 
 #[cfg(windows)]
-fn deny_full_inspection(dsh: &Owned) {
+fn deny_full_inspection(process: &Owned) {
     // Model the native access boundary of an elevated process, using only our
     // fake: VM_READ is denied while limited-query liveness and termination work.
     use std::os::windows::io::AsRawHandle;
-    set_process_dacl(dsh.child.as_raw_handle(), "D:(D;;0x0010;;;WD)(A;;GA;;;OW)");
+    set_process_dacl(
+        process.child.as_raw_handle(),
+        "D:(D;;0x0010;;;WD)(A;;GA;;;OW)",
+    );
     assert!(
-        process_identity::identify(dsh.identity.pid).is_err(),
+        process_identity::identify(process.identity.pid).is_err(),
         "native full inspection must actually be denied"
     );
 }
@@ -1768,25 +1632,25 @@ fn deny_full_inspection(dsh: &Owned) {
 #[test]
 fn denied_inspection_reports_an_elevated_or_access_restricted_dependency_and_leaves_it_alone() {
     let mut fixture = Fixture::new();
-    let dsh = fixture.dependency("dsh");
-    fixture.wait(|| fixture.root.join("dsh/starts").exists());
-    deny_full_inspection(&dsh);
+    let snow = fixture.dependency("snowluma");
+    fixture.wait(|| fixture.root.join("snow/starts").exists());
+    deny_full_inspection(&snow);
     assert_eq!(
-        process_identity::check_identity(&dsh.identity),
+        process_identity::check_identity(&snow.identity),
         process_identity::Liveness::Matches
     );
     fixture.start();
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "refused");
-    assert!(fixture.states()["dsh"]["reason"]
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "refused");
+    assert!(fixture.states()["snowluma"]["reason"]
         .as_str()
         .unwrap()
         .contains("cannot inspect elevated or access-restricted dependency"));
     assert_eq!(
-        process_identity::check_identity(&dsh.identity),
+        process_identity::check_identity(&snow.identity),
         process_identity::Liveness::Matches
     );
     assert_eq!(
-        std::fs::read_to_string(fixture.root.join("dsh/starts"))
+        std::fs::read_to_string(fixture.root.join("snow/starts"))
             .unwrap()
             .lines()
             .count(),
@@ -1796,13 +1660,13 @@ fn denied_inspection_reports_an_elevated_or_access_restricted_dependency_and_lea
 
 #[cfg(windows)]
 #[test]
-fn a_node_process_whose_image_cannot_be_read_does_not_block_dsh_startup() {
+fn a_node_process_whose_image_cannot_be_read_does_not_block_dependency_startup() {
     let mut fixture = Fixture::new();
     let foreign_dir = fixture.root.join("foreign");
     std::fs::create_dir(&foreign_dir).unwrap();
     let program = foreign_dir.join("node.exe");
     std::fs::copy(
-        fixture.config["dependencies"]["dsh"]["program"]
+        fixture.config["dependencies"]["snowluma"]["program"]
             .as_str()
             .unwrap(),
         &program,
@@ -1822,7 +1686,7 @@ fn a_node_process_whose_image_cannot_be_read_does_not_block_dsh_startup() {
     let hidden_image = deny_image_access(&foreign);
     fixture.start();
     fixture.healthy();
-    assert_eq!(fixture.states()["dsh"]["state"], "started");
+    assert_eq!(fixture.states()["snowluma"]["state"], "started");
     assert!(foreign.child.try_wait().unwrap().is_none());
     drop(hidden_image);
 }
@@ -1835,7 +1699,7 @@ fn an_uninspectable_foreign_node_image_does_not_block_configured_dependency_star
     std::fs::create_dir(&foreign_dir).unwrap();
     let program = foreign_dir.join("node.exe");
     std::fs::copy(
-        fixture.config["dependencies"]["dsh"]["program"]
+        fixture.config["dependencies"]["snowluma"]["program"]
             .as_str()
             .unwrap(),
         &program,
@@ -1854,15 +1718,15 @@ fn an_uninspectable_foreign_node_image_does_not_block_configured_dependency_star
     deny_full_inspection(&foreign);
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "started");
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "started");
     assert_eq!(
         process_identity::check_identity(&foreign.identity),
         process_identity::Liveness::Matches
     );
 }
 
-/// The legacy `tasks.nodePath` form, as the lifecycle fixture script and production configure it.
-fn legacy_node_config(fixture: &mut Fixture, node: &std::path::Path) {
+/// The legacy `tasks.start-all.snowLumaDirectory` form, as older installs configure it.
+fn legacy_node_config(fixture: &mut Fixture, folder: &std::path::Path) {
     let root = fixture.root.clone();
     fixture
         .config
@@ -1870,65 +1734,55 @@ fn legacy_node_config(fixture: &mut Fixture, node: &std::path::Path) {
         .unwrap()
         .remove("dependencies");
     fixture.config["ownerQQ"] = json!(42);
-    fixture.config["tasks"]["nodePath"] = json!(node);
     fixture.config["tasks"]["start-all"] = json!({
-        "snowLumaDirectory": root.join("snow"),
-        "dshScript": root.join("dsh/index.mjs"),
-        "dshWorkingDirectory": root.join("dsh"),
+        "snowLumaDirectory": folder,
     });
     std::fs::write(root.join("config/config.json"), fixture.config.to_string()).unwrap();
 }
 
-/// A node image whose folder name contains a space: the hosted Windows runner's own install under
-/// Program Files, else a copy inside a spaced folder.
-fn spaced_node(fixture: &Fixture) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let installed = PathBuf::from(r"C:\Program Files\nodejs\node.exe");
-        if installed.is_file() {
-            return installed;
-        }
-    }
+/// A folder with spaces holding node, index.mjs, and fixture.json.
+fn spaced_snow_dir(fixture: &Fixture) -> (PathBuf, PathBuf) {
     let folder = fixture.root.join("node folder with spaces");
     std::fs::create_dir(&folder).unwrap();
     let copy = folder.join(if cfg!(windows) { "node.exe" } else { "node" });
     std::fs::copy(
-        fixture.config["dependencies"]["dsh"]["program"]
+        fixture.config["dependencies"]["snowluma"]["program"]
             .as_str()
             .unwrap(),
         &copy,
     )
     .unwrap();
-    copy
+    for file in ["index.mjs", "fixture.json"] {
+        std::fs::copy(fixture.root.join("snow").join(file), folder.join(file)).unwrap();
+    }
+    (folder, copy)
 }
 
-/// A characterisation test: a node path with spaces (the runner's own install under Program
-/// Files) was never what refused DSH, and this pins that it keeps starting.
 #[test]
-fn spaced_node_path_starts_dsh_from_the_legacy_configuration() {
+fn spaced_node_path_starts_dependency_from_the_legacy_configuration() {
     let mut fixture = Fixture::new();
-    let node = spaced_node(&fixture);
+    let (folder, node) = spaced_snow_dir(&fixture);
     assert!(node.to_string_lossy().contains(' '), "{node:?}");
-    legacy_node_config(&mut fixture, &node);
+    legacy_node_config(&mut fixture, &folder);
     fixture.start();
     fixture.healthy();
     let states = fixture.states();
-    assert_eq!(states["dsh"]["state"], "started", "{states}");
+    assert_eq!(states["snowluma"]["state"], "started", "{states}");
     let identity: process_identity::ProcessIdentity =
-        serde_json::from_value(states["dsh"]["identity"].clone()).unwrap();
+        serde_json::from_value(states["snowluma"]["identity"].clone()).unwrap();
     assert!(
         identity.exe.eq_ignore_ascii_case(&node.to_string_lossy()) || cfg!(unix),
-        "DSH ran {} instead of {node:?}",
+        "SnowLuma ran {} instead of {node:?}",
         identity.exe
     );
-    assert!(fixture.root.join("dsh/starts").exists());
+    assert!(folder.join("starts").exists());
 }
 
 #[test]
-fn an_unrelated_process_of_the_same_node_image_does_not_block_dsh_startup() {
+fn an_unrelated_process_of_the_same_node_image_does_not_block_dependency_startup() {
     let mut fixture = Fixture::new();
-    let node = spaced_node(&fixture);
-    legacy_node_config(&mut fixture, &node);
+    let (folder, node) = spaced_snow_dir(&fixture);
+    legacy_node_config(&mut fixture, &folder);
     // Another tool on the host runs the same node image with a switch the supervisor cannot classify.
     let script = fixture.root.join("unrelated.js");
     std::fs::write(&script, "setInterval(()=>{},1000);").unwrap();
@@ -1943,7 +1797,7 @@ fn an_unrelated_process_of_the_same_node_image_does_not_block_dsh_startup() {
     );
     fixture.start();
     fixture.healthy();
-    assert_eq!(fixture.states()["dsh"]["state"], "started");
+    assert_eq!(fixture.states()["snowluma"]["state"], "started");
     assert_eq!(
         process_identity::check_identity(&bystander.identity),
         process_identity::Liveness::Matches
@@ -1951,20 +1805,19 @@ fn an_unrelated_process_of_the_same_node_image_does_not_block_dsh_startup() {
 }
 
 #[test]
-fn a_refused_dsh_start_leaves_a_log_line_and_an_owner_alert() {
+fn a_refused_dependency_start_leaves_a_log_line() {
     let mut fixture = Fixture::new();
-    let node = spaced_node(&fixture);
-    legacy_node_config(&mut fixture, &node);
-    fixture.config["tasks"]["start-all"]["dshScript"] = json!(fixture.root.join("dsh/missing.mjs"));
+    fixture.config["dependencies"]["snowluma"]["script"] =
+        json!(fixture.root.join("snow/missing.mjs"));
     std::fs::write(
         fixture.root.join("config/config.json"),
         fixture.config.to_string(),
     )
     .unwrap();
     fixture.start();
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "refused");
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "refused");
     let reason = "script or working directory is unavailable";
-    let log = fixture.root.join("data/logs/dependency-dsh.err.log");
+    let log = fixture.root.join("data/logs/dependency-snowluma.err.log");
     // The err log also takes the dependency's own stderr once it has run; count only our lines.
     let lines = || -> Vec<String> {
         std::fs::read_to_string(&log)
@@ -1975,12 +1828,7 @@ fn a_refused_dsh_start_leaves_a_log_line_and_an_owner_alert() {
             .collect()
     };
     fixture.wait(|| lines().iter().any(|line| line.contains(reason)));
-    fixture.wait(|| {
-        std::fs::read_to_string(fixture.root.join("snow/alerts"))
-            .unwrap_or_default()
-            .contains(reason)
-    });
-    assert!(!fixture.root.join("dsh/starts").exists());
+    assert!(!fixture.root.join("snow/starts").exists());
     // One `[epoch-ms] refused: <reason>` line per refusal episode, not one per reconcile pass.
     std::thread::sleep(Duration::from_millis(1500));
     let first = lines();
@@ -1989,16 +1837,16 @@ fn a_refused_dsh_start_leaves_a_log_line_and_an_owner_alert() {
     assert!(first[0].starts_with('['));
     stamp.parse::<i64>().expect("epoch-ms stamp");
     assert!(text.contains(reason), "{text}");
-    // The episode ends when DSH runs again; a later refusal for the same reason logs again.
+    // The episode ends when the dependency runs again; a later refusal for the same reason logs again.
     std::fs::copy(
-        fixture.root.join("dsh/index.mjs"),
-        fixture.root.join("dsh/missing.mjs"),
+        fixture.root.join("snow/index.mjs"),
+        fixture.root.join("snow/missing.mjs"),
     )
     .unwrap();
     // "started" is recorded at spawn; wait until node has loaded the script and listens.
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "started");
-    fixture.wait(|| fixture.root.join("dsh/starts").exists());
-    std::fs::remove_file(fixture.root.join("dsh/missing.mjs")).unwrap();
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "started");
+    fixture.wait(|| fixture.root.join("snow/starts").exists());
+    std::fs::remove_file(fixture.root.join("snow/missing.mjs")).unwrap();
     fixture.wait(|| lines().len() == 2);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(lines().len(), 2, "{:?}", lines());
@@ -2028,16 +1876,14 @@ fn dependencies_started_by_the_supervisor_survive_cli_stop_and_are_readopted() {
     }
     fixture.supervisor.take();
     fixture.console.take();
-    for name in ["snowluma", "dsh"] {
-        let instance = serde_json::from_value::<process_identity::ProcessIdentity>(
-            before[name]["identity"].clone(),
-        )
-        .unwrap();
-        assert_eq!(
-            process_identity::check_identity(&instance),
-            process_identity::Liveness::Matches
-        );
-    }
+    let instance = serde_json::from_value::<process_identity::ProcessIdentity>(
+        before["snowluma"]["identity"].clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        process_identity::check_identity(&instance),
+        process_identity::Liveness::Matches
+    );
     let output = hidden(env!("CARGO_BIN_EXE_her-cli"))
         .args(["lifecycle", "set", "running", "--runtime-root"])
         .arg(&fixture.root)
@@ -2046,10 +1892,11 @@ fn dependencies_started_by_the_supervisor_survive_cli_stop_and_are_readopted() {
     assert!(output.status.success(), "selected CLI resume: {output:?}");
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "adopted");
-    for name in ["snowluma", "dsh"] {
-        assert_eq!(fixture.states()[name]["identity"], before[name]["identity"]);
-    }
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "adopted");
+    assert_eq!(
+        fixture.states()["snowluma"]["identity"],
+        before["snowluma"]["identity"]
+    );
 }
 
 #[test]
@@ -2096,217 +1943,32 @@ fn start_all_helper_and_task_entry_are_retired() {
     }
 }
 
-struct Wrapper {
-    process: Owned,
-    children: std::sync::Arc<std::sync::Mutex<Vec<process_identity::ProcessIdentity>>>,
-    reader: Option<std::thread::JoinHandle<()>>,
-}
-impl Wrapper {
-    fn new(fixture: &Fixture, delay: Option<u64>, entry: PathBuf, via_cmd: bool) -> Self {
-        Self::with_program(
-            fixture,
-            delay,
-            entry,
-            via_cmd,
-            fixture.config["dependencies"]["dsh"]["program"]
-                .as_str()
-                .unwrap(),
-        )
-    }
-    fn with_program(
-        fixture: &Fixture,
-        delay: Option<u64>,
-        entry: PathBuf,
-        via_cmd: bool,
-        program: &str,
-    ) -> Self {
-        use std::io::BufRead;
-        let root = &fixture.root;
-        let wrapper = root.join("npx-cli.js");
-        std::fs::write(&wrapper,r#"
-const fs=require('fs'),cp=require('child_process');
-const cfg=JSON.parse(fs.readFileSync(process.argv[3]));
-fs.writeFileSync(cfg.ready,String(process.pid));
-if(cfg.delay!==null) setTimeout(()=>{
- const args=cfg.cmd ? ['/d','/s','/c','""'+cfg.batch+'""'] : [cfg.entry];
- const child=cp.spawn(cfg.cmd ? process.env.ComSpec : process.execPath,args,{cwd:cfg.cwd,env:process.env,windowsHide:true,windowsVerbatimArguments:cfg.cmd,stdio:['ignore','inherit','inherit']});
- console.log('CHILD '+child.pid);
- child.on('exit',()=>process.exit(0));
-},cfg.delay);
-setInterval(()=>{},1000);
-"#).unwrap();
-        let cfg = root.join("wrapper.json");
-        let batch = root.join("launch-entry.cmd");
-        if via_cmd && cfg!(windows) {
-            std::fs::write(
-                &batch,
-                format!(
-                    "@echo off\r\nchcp 65001 >nul\r\n\"{program}\" \"{}\"\r\n",
-                    entry.display()
-                ),
-            )
-            .unwrap();
-        }
-        std::fs::write(&cfg,json!({"delay":delay,"entry":entry,"cwd":root.join("dsh"),"cmd":via_cmd && cfg!(windows),"batch":batch,"ready":root.join("npx-ready")}).to_string()).unwrap();
-        let mut process = Owned::new(
-            hidden(program)
-                .arg(&wrapper)
-                .arg("@deepseek-ai/dsh@fixture")
-                .arg(cfg)
-                .env("DSH_HOME", root.join("user/dsh"))
-                .env("SNOWLUMA_HOOK_AUTOLOAD", "1")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let out = process.child.stdout.take().unwrap();
-        let children = std::sync::Arc::new(std::sync::Mutex::new(Vec::<
-            process_identity::ProcessIdentity,
-        >::new()));
-        let records = children.clone();
-        let reader = std::thread::spawn(move || {
-            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                let Some(pid) = line
-                    .strip_prefix("CHILD ")
-                    .or_else(|| line.strip_prefix("BIRTH "))
-                    .and_then(|s| s.parse().ok())
-                else {
-                    continue;
-                };
-                if let Ok(Some(instance)) = process_identity::identity_of(pid) {
-                    let mut records = records.lock().unwrap();
-                    if !records.iter().any(|p| p == &instance) {
-                        records.push(instance);
-                    }
-                }
-            }
-        });
-        fixture.wait(|| root.join("npx-ready").exists());
-        Self {
-            process,
-            children,
-            reader: Some(reader),
-        }
-    }
-}
-impl Drop for Wrapper {
-    fn drop(&mut self) {
-        if self.process.child.try_wait().unwrap().is_none() {
-            self.process.stop();
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            for instance in self.children.lock().unwrap().iter() {
-                if matches!(
-                    process_identity::check_identity(instance),
-                    process_identity::Liveness::Matches
-                ) {
-                    let outcome = process_identity::kill_verified(instance);
-                    assert!(
-                        matches!(
-                            outcome,
-                            process_identity::KillOutcome::Killed
-                                | process_identity::KillOutcome::Gone
-                        ),
-                        "wrapper cleanup: {outcome:?}"
-                    );
-                }
-            }
-            if self.reader.as_ref().unwrap().is_finished() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "wrapper output still held by a fixture child"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        self.reader.take().unwrap().join().unwrap();
-        for instance in self.children.lock().unwrap().iter() {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while matches!(
-                process_identity::check_identity(instance),
-                process_identity::Liveness::Matches
-            ) {
-                assert!(Instant::now() < deadline, "wrapper child still alive");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
-}
-
-#[test]
-fn pending_npx_wrapper_resolves_through_cmd_before_dsh_is_adopted() {
-    let mut fixture = Fixture::new();
-    let wrapper = Wrapper::new(
-        &fixture,
-        Some(6000),
-        fixture.root.join("dsh/index.mjs"),
-        true,
-    );
-    fixture.start();
-    fixture.wait(|| fixture.states()["snowluma"]["identity"].is_object());
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        !fixture.root.join("dsh/booting").exists(),
-        "unresolved npx wrapper must defer direct DSH launch"
-    );
-    fixture.healthy();
-    fixture.wait(|| !wrapper.children.lock().unwrap().is_empty());
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "adopted");
-    let state = fixture.states();
-    assert_eq!(state["dsh"]["state"], "adopted");
-    assert_ne!(
-        state["dsh"]["identity"]["pid"], wrapper.process.identity.pid,
-        "the wrapper itself is never adopted"
-    );
-    assert!(wrapper
-        .children
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|p| state["dsh"]["identity"]["pid"] == p.pid
-            && state["dsh"]["identity"]["start"] == p.start));
-    assert_eq!(
-        std::fs::read_to_string(fixture.root.join("dsh/starts"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
-    let identity = state["dsh"]["identity"].clone();
-    fixture.supervisor.take();
-    fixture.start();
-    fixture.healthy();
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "adopted");
-    assert_eq!(fixture.states()["dsh"]["identity"], identity);
-    assert_eq!(
-        process_identity::check_identity(&wrapper.process.identity),
-        process_identity::Liveness::Matches
-    );
-}
-
 #[test]
 fn matching_script_from_another_node_installation_is_never_adopted() {
     let mut fixture = Fixture::new();
+    let foreign_dir = fixture.root.join("foreign-node");
+    std::fs::create_dir(&foreign_dir).unwrap();
+    let other_node = foreign_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+    std::fs::copy(
+        fixture.config["dependencies"]["snowluma"]["program"]
+            .as_str()
+            .unwrap(),
+        &other_node,
+    )
+    .unwrap();
     let foreign = Owned::new(
-        hidden(
-            fixture.config["dependencies"]["snowluma"]["program"]
-                .as_str()
-                .unwrap(),
-        )
-        .arg(fixture.root.join("dsh/index.mjs"))
-        .env("DSH_HOME", fixture.root.join("user/dsh"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap(),
+        hidden(&other_node)
+            .arg(fixture.root.join("snow/index.mjs"))
+            .env("SNOWLUMA_HOOK_AUTOLOAD", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
     );
-    fixture.wait(|| fixture.root.join("dsh/starts").exists());
+    fixture.wait(|| fixture.root.join("snow/starts").exists());
     fixture.start();
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "refused");
-    assert!(fixture.states()["dsh"]["reason"]
+    fixture.wait(|| fixture.states()["snowluma"]["state"] == "refused");
+    assert!(fixture.states()["snowluma"]["reason"]
         .as_str()
         .unwrap()
         .contains("taken by an unknown process"));
@@ -2315,136 +1977,12 @@ fn matching_script_from_another_node_installation_is_never_adopted() {
         process_identity::Liveness::Matches
     );
     assert_eq!(
-        std::fs::read_to_string(fixture.root.join("dsh/starts"))
+        std::fs::read_to_string(fixture.root.join("snow/starts"))
             .unwrap()
             .lines()
             .count(),
         1
     );
-}
-
-#[test]
-fn unresolved_npx_wrapper_using_another_node_installation_defers_and_refuses_launch() {
-    let mut fixture = Fixture::new();
-    let wrapper = Wrapper::with_program(
-        &fixture,
-        None,
-        fixture.root.join("dsh/index.mjs"),
-        false,
-        fixture.config["dependencies"]["snowluma"]["program"]
-            .as_str()
-            .unwrap(),
-    );
-    fixture.start();
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "waiting");
-    let waiting = Instant::now();
-    let deadline = waiting + Duration::from_secs(40);
-    while fixture.states()["dsh"]["state"] != "refused" {
-        assert!(Instant::now() < deadline, "unbounded wrapper deferral");
-        assert!(!fixture.root.join("dsh/booting").exists());
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(waiting.elapsed() >= Duration::from_secs(29));
-    assert!(fixture.states()["dsh"]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("did not resolve within 30 seconds"));
-    assert_eq!(
-        process_identity::check_identity(&wrapper.process.identity),
-        process_identity::Liveness::Matches
-    );
-    assert!(wrapper.children.lock().unwrap().is_empty());
-}
-
-#[test]
-fn unresolved_npx_wrapper_is_refused_after_30_seconds_without_launch_or_stop() {
-    let mut fixture = Fixture::new();
-    let wrapper = Wrapper::new(&fixture, None, fixture.root.join("dsh/index.mjs"), false);
-    let started = Instant::now();
-    fixture.start();
-    fixture.wait(|| fixture.states()["dsh"]["state"] == "waiting");
-    let deadline = Instant::now() + Duration::from_secs(40);
-    while fixture.states()["dsh"]["state"] != "refused" {
-        assert!(Instant::now() < deadline, "unbounded wrapper deferral");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(started.elapsed() >= Duration::from_secs(30));
-    assert!(fixture.states()["dsh"]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("did not resolve within 30 seconds"));
-    assert!(!fixture.root.join("dsh/booting").exists());
-    assert_eq!(
-        process_identity::check_identity(&wrapper.process.identity),
-        process_identity::Liveness::Matches
-    );
-    assert!(wrapper.children.lock().unwrap().is_empty());
-}
-
-#[test]
-fn resolved_foreign_npx_entries_are_preserved_and_refused_only_on_the_selected_port() {
-    for selected_port in [false, true] {
-        let mut fixture = Fixture::new();
-        let foreign = fixture.root.join("foreign");
-        std::fs::create_dir(&foreign).unwrap();
-        std::fs::copy(
-            fixture.root.join("dsh/index.mjs"),
-            foreign.join("index.mjs"),
-        )
-        .unwrap();
-        let mut config: Value =
-            serde_json::from_slice(&std::fs::read(fixture.root.join("dsh/fixture.json")).unwrap())
-                .unwrap();
-        if !selected_port {
-            let reservation = crate::support::ports::reserve();
-            config["port"] = json!(reservation.port());
-            crate::support::ports::hold(reservation);
-        }
-        std::fs::write(foreign.join("fixture.json"), config.to_string()).unwrap();
-        let wrapper = Wrapper::new(&fixture, Some(3000), foreign.join("index.mjs"), true);
-        if selected_port {
-            // Port-holder refusal requires a listener to exist before the launch
-            // decision; resolving a foreign script does not predict its future port.
-            fixture.wait(|| foreign.join("starts").exists());
-        }
-        fixture.start();
-        fixture.wait(|| foreign.join("starts").exists());
-        if selected_port {
-            fixture.wait(|| fixture.states()["dsh"]["state"] == "refused");
-            assert!(fixture.states()["dsh"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("taken by an unknown process"));
-            assert!(!fixture.root.join("dsh/booting").exists());
-        } else {
-            fixture.healthy();
-            assert_eq!(fixture.states()["dsh"]["state"], "started");
-        }
-        fixture.wait(|| {
-            wrapper.children.lock().unwrap().iter().any(|p| {
-                p.exe
-                    .to_lowercase()
-                    .ends_with(if cfg!(windows) { "node.exe" } else { "node" })
-            })
-        });
-        assert_eq!(
-            process_identity::check_identity(&wrapper.process.identity),
-            process_identity::Liveness::Matches
-        );
-        for child in wrapper.children.lock().unwrap().iter() {
-            assert_eq!(
-                process_identity::check_identity(child),
-                process_identity::Liveness::Matches
-            );
-        }
-        assert_eq!(
-            std::fs::read_to_string(foreign.join("starts"))
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
-    }
 }
 
 #[cfg(windows)]
@@ -2490,9 +2028,7 @@ fn native_dependency_actions_serialize_with_the_runtime_mutex() {
             .unwrap_or_default()
             .contains("already running")
     });
-    for folder in ["snow", "dsh"] {
-        assert!(!fixture.root.join(folder).join("booting").exists());
-    }
+    assert!(!fixture.root.join("snow/booting").exists());
     fixture.supervisor.take();
     assert!(holder.child.wait().unwrap().success());
     fixture.start();
@@ -2562,7 +2098,6 @@ fn supervisor_and_dependencies_have_no_sampled_visible_windows_during_startup() 
         fixture.supervisor.as_ref().unwrap().identity.pid,
         fixture.console.as_ref().unwrap().identity.pid,
         states["snowluma"]["identity"]["pid"].as_u64().unwrap() as u32,
-        states["dsh"]["identity"]["pid"].as_u64().unwrap() as u32,
     ];
     for pid in pids {
         assert!(
@@ -2612,12 +2147,10 @@ fn stopped_or_unknown_desired_state_never_starts_dependencies_from_either_image(
                     .is_some_and(|v| v["owners"]["supervisor"]["state"] == "held")
             });
             std::thread::sleep(Duration::from_millis(300));
-            for folder in ["snow", "dsh"] {
-                assert!(
-                    !fixture.root.join(folder).join("booting").exists(),
-                    "{image}: dependency started while {state}"
-                );
-            }
+            assert!(
+                !fixture.root.join("snow/booting").exists(),
+                "{image}: dependency started while {state}"
+            );
             assert!(fixture.states().as_object().unwrap().is_empty());
         }
     }
@@ -2639,17 +2172,7 @@ fn an_installed_release_starts_dependencies_inside_a_throwaway_install_root() {
     fixture.install_root = Some(fixture.root.clone());
     fixture.start();
     fixture.healthy();
-    for name in ["snowluma", "dsh"] {
-        assert_eq!(fixture.states()[name]["state"], "started");
-    }
-    // #179: in the install root's runtime the supervisor writes the guarded DSH profile rows before it starts DSH.
-    let profile =
-        std::fs::read_to_string(fixture.root.join("user/dsh/profiles/web/cordis.patch.yml"))
-            .unwrap();
-    assert!(
-        profile.contains("# === her profile guard BEGIN ==="),
-        "{profile}"
-    );
+    assert_eq!(fixture.states()["snowluma"]["state"], "started");
 }
 
 #[test]
@@ -2699,11 +2222,7 @@ fn a_development_image_refuses_dependency_paths_inside_a_protected_install_root(
             "{field}: development image used a protected dependency path: {}",
             fixture.states()
         );
-        for folder in [
-            fixture.root.join("snow"),
-            fixture.root.join("dsh"),
-            protected,
-        ] {
+        for folder in [fixture.root.join("snow"), protected] {
             assert!(
                 !folder.join("booting").exists(),
                 "{field}: dependency started across install boundary"
@@ -2713,15 +2232,11 @@ fn a_development_image_refuses_dependency_paths_inside_a_protected_install_root(
 }
 
 #[test]
-fn relay_readiness_gates_dsh_and_shared_health_without_exposing_secrets() {
+fn relay_readiness_gates_shared_health_without_exposing_secrets() {
     let mut fixture = Fixture::new();
     let folder = fixture.relay("503");
     fixture.start();
     fixture.wait(|| folder.join("probes").exists());
-    assert!(
-        !fixture.root.join("dsh/attempts").exists(),
-        "DSH must wait for relay HTTP readiness"
-    );
     std::fs::write(folder.join("mode"), "ready").unwrap();
     fixture.healthy();
     fixture.wait(|| fixture.states()["relay"]["ready"] == true);
@@ -3297,7 +2812,7 @@ fn relay_crashes_share_backoff_and_one_outage_notice_across_supervisor_replaceme
     fixture.start();
     fixture.healthy();
     fixture.wait(|| fixture.states()["relay"]["ready"] == true);
-    let dsh = fixture.states()["dsh"]["identity"].clone();
+    let snow = fixture.states()["snowluma"]["identity"].clone();
     for (index, delay) in [5_000, 30_000, 60_000, 60_000].into_iter().enumerate() {
         let identity =
             serde_json::from_value(fixture.states()["relay"]["identity"].clone()).unwrap();
@@ -3310,7 +2825,7 @@ fn relay_crashes_share_backoff_and_one_outage_notice_across_supervisor_replaceme
         if index == 1 {
             fixture.supervisor.take();
             fixture.start();
-            fixture.wait(|| fixture.states()["dsh"]["state"] == "adopted");
+            fixture.wait(|| fixture.states()["snowluma"]["state"] == "adopted");
         }
         fixture.clock(now + delay - 1);
         fixture.wait(|| fixture.states()["relay"]["timerAt"] == now + delay - 1);
@@ -3329,9 +2844,9 @@ fn relay_crashes_share_backoff_and_one_outage_notice_across_supervisor_replaceme
         });
         fixture.healthy();
         assert_eq!(
-            fixture.states()["dsh"]["identity"],
-            dsh,
-            "established DSH heals independently"
+            fixture.states()["snowluma"]["identity"],
+            snow,
+            "established SnowLuma heals independently"
         );
     }
     fixture.wait(|| fixture.states()["relay"]["outageNotice"]["status"] == "sent");
@@ -3385,7 +2900,6 @@ fn relay_with_foreign_arguments_is_never_adopted_or_stopped() {
         process_identity::check_identity(&foreign.identity),
         process_identity::Liveness::Matches
     );
-    assert!(!fixture.root.join("dsh/attempts").exists());
     let output = fixture
         .command(&fixture.cli)
         .args(["stop", "--confirm", "--with-dependencies", "--runtime-root"])
@@ -3413,7 +2927,7 @@ fn relay_pin_and_private_paths_are_validated_before_launch() {
         fixture.config["dependencies"]["relay"][field] = if field == "version" {
             json!("^8.0.36")
         } else {
-            json!(fixture.root.join("dsh"))
+            json!(fixture.root.join("snow"))
         };
         std::fs::write(
             fixture.root.join("config/config.json"),
@@ -3426,7 +2940,6 @@ fn relay_pin_and_private_paths_are_validated_before_launch() {
             !folder.join("attempts").exists(),
             "invalid relay must not launch"
         );
-        assert!(!fixture.root.join("dsh/attempts").exists(), "DSH must wait");
         assert_eq!(fixture.states()["snowluma"]["state"], "started");
     }
 }
@@ -3437,9 +2950,8 @@ fn installed_relay_uses_default_deps_directory_and_reports_its_pin() {
     let folder = fixture.relay("ready");
     let install = fixture.root.clone();
     let runtime = install.join("runtime");
-    fixture.fake_config("dsh", "home", json!(runtime.join("user/dsh")));
     std::fs::create_dir(&runtime).unwrap();
-    for name in ["config", "data", "resources", "user", "dependencies.json"] {
+    for name in ["config", "data", "resources", "dependencies.json"] {
         std::fs::rename(install.join(name), runtime.join(name)).unwrap();
     }
     fixture.root = runtime;
@@ -3504,7 +3016,6 @@ fn relay_refuses_configuration_arguments_outside_its_pinned_folder() {
         "configuration outside the relay pin must be refused"
     );
     assert!(!folder.join("attempts").exists());
-    assert!(!fixture.root.join("dsh/attempts").exists());
 }
 
 // Dependency upgrades use the real console/supervisor boundary and loopback metadata only.
@@ -3541,68 +3052,29 @@ fn upgrade_feed(f: &Fixture) -> (Owned, String) {
 import http from 'node:http'; import fs from 'node:fs';
 http.createServer((req,res)=>{{
  fs.appendFileSync(new URL('./feed-requests',import.meta.url),req.url+'\n');
- // Fault modes target npm metadata; SnowLuma has its own independent release-list response.
- const mode=req.url.includes('@deepseek-ai') && fs.existsSync(new URL('./feed-mode',import.meta.url))?fs.readFileSync(new URL('./feed-mode',import.meta.url),'utf8'):'';
+ const mode=req.url!=='/archive.zip'&&fs.existsSync(new URL('./feed-mode',import.meta.url))?fs.readFileSync(new URL('./feed-mode',import.meta.url),'utf8'):'';
  if(mode==='timeout'){{fs.appendFileSync(new URL('./feed-stalled',import.meta.url),req.url+'\n');return;}}
  if(mode){{res.writeHead(Number(mode),{{'Content-Length':0,'Connection':'close'}});res.end();return;}}
  if(req.url==='/archive.zip'){{const data=fs.readFileSync(new URL('./snow.zip',import.meta.url));res.writeHead(200,{{'Content-Length':data.length,'Connection':'close'}});res.end(data);return;}}
- const file=(req.url.startsWith('/snow')||req.url.startsWith('/repos/SnowLuma/SnowLuma/releases'))?'snow-feed.json':'dsh-feed.json';
- const data=fs.readFileSync(new URL('./'+file,import.meta.url));
+ const data=fs.readFileSync(new URL('./snow-feed.json',import.meta.url));
  res.writeHead(200,{{'Content-Length':data.length,'Connection':'close'}});res.end(data);
 }}).listen({port},'127.0.0.1',()=>fs.writeFileSync(new URL('./feed-ready',import.meta.url),'ready'));
 "#)).unwrap();
-    std::fs::write(
-        f.root.join("dsh-feed.json"),
-        json!({"dist-tags":{"latest":"0.2.1-rc.5"},"versions":{"0.2.1-rc.5":{}}}).to_string(),
-    )
-    .unwrap();
     std::fs::write(f.root.join("snow-feed.json"), "[]").unwrap();
     let process = Owned::new(
-        hidden(f.config["dependencies"]["dsh"]["program"].as_str().unwrap())
-            .arg(script)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
+        hidden(
+            f.config["dependencies"]["snowluma"]["program"]
+                .as_str()
+                .unwrap(),
+        )
+        .arg(script)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
     );
     f.wait(|| f.root.join("feed-ready").exists());
     (process, format!("http://127.0.0.1:{port}/"))
-}
-
-#[test]
-fn approval_refuses_a_dsh_candidate_without_contract_coverage() {
-    let mut f = Fixture::new();
-    let (_feed, url) = upgrade_feed(&f);
-    dsh_upgrade(&mut f, &url, true);
-    let version = "0.3.0";
-    std::fs::write(
-        f.root.join("dsh-feed.json"),
-        json!({"dist-tags":{"latest":version},"versions":{(version):{}}}).to_string(),
-    )
-    .unwrap();
-    f.console = Some(f.spawn_her(&["--console-serve", "--console-port", &f.ports[2].to_string()]));
-    f.wait(|| std::net::TcpStream::connect(("127.0.0.1", f.ports[2])).is_ok());
-    let (code, checked) = dependency_api(&f, "POST", "/api/dependencies/check", json!({}), false);
-    assert_eq!(code, 200, "{checked}");
-    assert_eq!(checked["dependencies"]["dsh"]["available"], version);
-    let (code, result) = dependency_api(
-        &f,
-        "POST",
-        "/api/dependencies/approve",
-        json!({"confirm":true,"name":"dsh","version":version}),
-        false,
-    );
-    assert_eq!(
-        (code, result["error"].as_str()),
-        (
-            409,
-            Some("DSH version 0.3.0 has no credential contract coverage")
-        ),
-        "approval must refuse a discovered DSH candidate without contract coverage: {result}"
-    );
-    let (_, status) = dependency_api(&f, "GET", "/api/dependencies", Value::Null, false);
-    assert!(status["approval"].is_null(), "{status}");
-    assert!(!f.root.join("npm-installs").exists());
 }
 
 #[test]
@@ -3610,23 +3082,9 @@ fn dependency_discovery_reports_sources_and_never_installs_under_any_policy() {
     for policy in ["off", "notify", "auto"] {
         let mut f = Fixture::new();
         let (_feed, url) = upgrade_feed(&f);
+        let destination = snow_upgrade(&mut f, &url, true);
         f.config["update"]["policy"] = json!(policy);
         f.config["update"]["feedUrl"] = json!(format!("{url}snow"));
-        // A real pinned dependency with an available upgrade must remain on its old process.
-        f.config["dependencies"]["directory"] = json!(f.root.join("deps"));
-        f.config["dependencies"]["dsh"]["version"] = json!("0.2.1-rc.2");
-        f.config["dependencies"]["dsh"]
-            .as_object_mut()
-            .unwrap()
-            .remove("workingDirectory");
-        std::fs::write(
-            f.root.join("dsh/package.json"),
-            json!({"name":"@deepseek-ai/dsh","version":"0.2.1-rc.2","bin":{"dsh":"index.mjs"}})
-                .to_string(),
-        )
-        .unwrap();
-        f.config["dependencies"]["snowluma"]["feedUrl"] = json!(format!("{url}snow"));
-        f.config["dependencies"]["dsh"]["registry"] = json!(url);
         std::fs::write(f.root.join("config/config.json"), f.config.to_string()).unwrap();
         f.start();
         f.healthy();
@@ -3644,22 +3102,22 @@ fn dependency_discovery_reports_sources_and_never_installs_under_any_policy() {
             dependency_api(&f, "POST", "/api/dependencies/check", json!({}), false);
         assert_eq!(code, 200, "{checked}");
         assert_eq!(
-            checked["dependencies"]["dsh"]["latest"],
+            checked["dependencies"]["snowluma"]["latest"],
             if policy == "off" {
                 Value::Null
             } else {
-                json!("0.2.1-rc.5")
+                json!("1.14.23")
             }
         );
-        let identity = f.states()["dsh"]["identity"].clone();
+        let identity = f.states()["snowluma"]["identity"].clone();
         std::thread::sleep(Duration::from_millis(1200));
-        assert_eq!(f.states()["dsh"]["identity"], identity);
-        assert!(!f.root.join("deps/dsh/0.2.1-rc.5").exists());
+        assert_eq!(f.states()["snowluma"]["identity"], identity);
+        assert!(!destination.exists());
         let (code, _) = dependency_api(
             &f,
             "POST",
             "/api/dependencies/approve",
-            json!({"confirm":true,"name":"dsh","version":"0.2.1-rc.5"}),
+            json!({"confirm":true,"name":"snowluma","version":"1.14.23"}),
             true,
         );
         assert!(code == 401 || code == 403);
@@ -3667,7 +3125,7 @@ fn dependency_discovery_reports_sources_and_never_installs_under_any_policy() {
             &f,
             "POST",
             "/api/dependencies/approve",
-            json!({"confirm":true,"name":"dsh","version":"0.3.1"}),
+            json!({"confirm":true,"name":"snowluma","version":"9.9.9"}),
             false,
         );
         assert_eq!(code, 409, "approval must bind the displayed version");
@@ -3681,7 +3139,6 @@ fn snow_upgrade(f: &mut Fixture, url: &str, healthy: bool) -> PathBuf {
     f.config["dependencies"]["directory"] = json!(f.root.join("deps"));
     f.config["dependencies"]["snowluma"]["version"] = json!("1.14.22");
     f.config["dependencies"]["snowluma"]["feedUrl"] = json!(format!("{url}snow"));
-    f.config["dependencies"]["dsh"]["registry"] = json!(url);
     f.config["update"] = json!({"policy":"notify","feedUrl":format!("{url}snow")});
     for dir in ["config", "data/session"] {
         std::fs::create_dir_all(f.root.join("snow").join(dir)).unwrap();
@@ -3832,134 +3289,29 @@ fn snowluma_upgrade_health_failure_restores_pin_process_and_alerts_administrator
     });
 }
 
-fn dsh_upgrade(f: &mut Fixture, url: &str, healthy: bool) -> PathBuf {
-    let destination = f.root.join("deps/dsh/0.2.1-rc.5");
-    f.config["dependencies"]["directory"] = json!(f.root.join("deps"));
-    f.config["dependencies"]["dsh"]["version"] = json!("0.2.1-rc.2");
-    f.config["dependencies"]["snowluma"]["feedUrl"] = json!(format!("{url}snow"));
-    f.config["dependencies"]["dsh"]["registry"] = json!(url);
-    f.config["dependencies"]["dsh"]["npm"] = json!(f.root.join("fake-npm.mjs"));
-    f.config["dependencies"]["dsh"]
-        .as_object_mut()
-        .unwrap()
-        .remove("workingDirectory");
-    f.config["update"] = json!({"policy":"auto","feedUrl":format!("{url}snow")});
-    f.config["ownerQQ"] = json!(42);
-    std::fs::write(
-        f.root.join("dsh/package.json"),
-        json!({"name":"@deepseek-ai/dsh","version":"0.2.1-rc.2","bin":{"dsh":"index.mjs"}})
-            .to_string(),
-    )
-    .unwrap();
-    let script = std::fs::read_to_string(f.root.join("dsh/index.mjs")).unwrap();
-    let script = if healthy {
-        script
-    } else {
-        script.replace(
-            "const body=JSON.stringify",
-            "if(cfg.dsh){res.writeHead(401,{'Content-Length':0,'Connection':'close'});res.end();return;} const body=JSON.stringify",
-        )
-    };
-    std::fs::write(f.root.join("candidate-dsh.mjs"), script).unwrap();
-    std::fs::write(f.root.join("fake-npm.mjs"),r#"
-import fs from 'node:fs'; import path from 'node:path';
-const prefix=process.argv[process.argv.indexOf('--prefix')+1];
-const requested=process.argv.find(a=>a.startsWith('@deepseek-ai/dsh@'));
-if(!requested || !prefix)process.exit(2);
-const folder=path.join(prefix,'node_modules/@deepseek-ai/dsh');fs.mkdirSync(folder,{recursive:true});
-fs.writeFileSync(path.join(folder,'package.json'),JSON.stringify({name:'@deepseek-ai/dsh',version:requested.slice('@deepseek-ai/dsh@'.length),bin:{dsh:'index.mjs'}}));
-fs.copyFileSync(new URL('./candidate-dsh.mjs',import.meta.url),path.join(folder,'index.mjs'));
-fs.copyFileSync(new URL('./dsh/fixture.json',import.meta.url),path.join(folder,'fixture.json'));
-fs.appendFileSync(new URL('./npm-installs',import.meta.url),requested+'\n');
-"#).unwrap();
-    std::fs::write(
-        f.root.join("user/dsh/login-state"),
-        "synthetic-retained-dsh-session",
-    )
-    .unwrap();
-    std::fs::write(f.root.join("config/config.json"), f.config.to_string()).unwrap();
-    destination
-}
-#[test]
-fn dsh_upgrade_needs_approval_even_under_auto_and_retains_the_old_install() {
-    let mut f = Fixture::new();
-    let (_feed, url) = upgrade_feed(&f);
-    let destination = dsh_upgrade(&mut f, &url, true);
-    f.start();
-    f.healthy();
-    std::thread::sleep(Duration::from_millis(1200));
-    assert!(!f.root.join("npm-installs").exists());
-    assert!(!destination.exists());
-    let previous = f.states()["dsh"]["identity"].clone();
-    approve_upgrade(&f, "dsh", "0.2.1-rc.5");
-    await_upgrade(&f, "succeeded");
-    f.healthy();
-    let cfg: Value =
-        serde_json::from_slice(&std::fs::read(f.root.join("config/config.json")).unwrap()).unwrap();
-    assert_eq!(cfg["dependencies"]["dsh"]["version"], "0.2.1-rc.5");
-    assert!(cfg["dependencies"]["dsh"]["script"].is_null());
-    assert!(f.root.join("dsh/index.mjs").exists());
-    assert!(destination
-        .join("node_modules/@deepseek-ai/dsh/index.mjs")
-        .exists());
-    assert_ne!(f.states()["dsh"]["identity"], previous);
-    assert_eq!(
-        std::fs::read_to_string(f.root.join("user/dsh/login-state")).unwrap(),
-        "synthetic-retained-dsh-session"
-    );
-}
-#[test]
-fn dsh_upgrade_health_failure_restores_pin_process_and_alerts_administrator() {
-    let mut f = Fixture::new();
-    let (_feed, url) = upgrade_feed(&f);
-    let destination = dsh_upgrade(&mut f, &url, false);
-    f.start();
-    f.healthy();
-    approve_upgrade(&f, "dsh", "0.2.1-rc.5");
-    let result = await_upgrade(&f, "rolled-back");
-    assert_eq!(result["result"]["rollback"], "succeeded");
-    f.healthy();
-    let cfg: Value =
-        serde_json::from_slice(&std::fs::read(f.root.join("config/config.json")).unwrap()).unwrap();
-    assert_eq!(cfg["dependencies"]["dsh"], f.config["dependencies"]["dsh"]);
-    assert!(destination
-        .join("node_modules/@deepseek-ai/dsh/index.mjs")
-        .exists());
-    assert!(f.root.join("dsh/index.mjs").exists());
-    f.wait(|| {
-        std::fs::read_to_string(f.root.join("snow/alerts"))
-            .unwrap_or_default()
-            .contains("依赖升级失败")
-    });
-}
-
 #[test]
 fn dependency_metadata_failures_never_leave_an_approvable_candidate() {
     let mut f = Fixture::new();
     let (_feed, url) = upgrade_feed(&f);
+    let destination = snow_upgrade(&mut f, &url, true);
+    let valid_feed = std::fs::read(f.root.join("snow-feed.json")).unwrap();
     // Only the console is needed. No supervisor races the explicit refreshes.
-    f.config["dependencies"]["snowluma"]["feedUrl"] = json!(format!("{url}snow"));
-    f.config["dependencies"]["dsh"]["registry"] = json!(url);
-    f.config["dependencies"]["dsh"]["version"] = json!("0.2.1-rc.2");
-    f.config["update"] = json!({"policy":"notify","feedUrl":format!("{url}snow")});
-    std::fs::write(f.root.join("config/config.json"), f.config.to_string()).unwrap();
     f.console = Some(f.spawn_her(&["--console-serve", "--console-port", &f.ports[2].to_string()]));
     f.wait(|| std::net::TcpStream::connect(("127.0.0.1", f.ports[2])).is_ok());
     for failure in ["429", "500", "empty", "malformed", "timeout"] {
         let _ = std::fs::remove_file(f.root.join("feed-mode"));
-        std::fs::write(
-            f.root.join("dsh-feed.json"),
-            json!({"dist-tags":{"latest":"0.2.1-rc.5"},"versions":{"0.2.1-rc.5":{}}}).to_string(),
-        )
-        .unwrap();
+        std::fs::write(f.root.join("snow-feed.json"), &valid_feed).unwrap();
         let (code, available) =
             dependency_api(&f, "POST", "/api/dependencies/check", json!({}), false);
         assert_eq!(code, 200, "{available}");
-        assert_eq!(available["dependencies"]["dsh"]["available"], "0.2.1-rc.5");
+        assert_eq!(
+            available["dependencies"]["snowluma"]["available"],
+            "1.14.23"
+        );
         match failure {
-            "empty" => std::fs::write(f.root.join("dsh-feed.json"), "").unwrap(),
+            "empty" => std::fs::write(f.root.join("snow-feed.json"), "").unwrap(),
             "malformed" => std::fs::write(
-                f.root.join("dsh-feed.json"),
+                f.root.join("snow-feed.json"),
                 "printed an error with HTTP 200",
             )
             .unwrap(),
@@ -3969,11 +3321,11 @@ fn dependency_metadata_failures_never_leave_an_approvable_candidate() {
             dependency_api(&f, "POST", "/api/dependencies/check", json!({}), false);
         assert_eq!(code, 200, "{failure}: {result}");
         assert!(
-            result["dependencies"]["dsh"]["available"].is_null(),
+            result["dependencies"]["snowluma"]["available"].is_null(),
             "{failure}: {result}"
         );
         assert!(
-            result["dependencies"]["dsh"]["error"].is_string(),
+            result["dependencies"]["snowluma"]["error"].is_string(),
             "{failure}: {result}"
         );
         assert_eq!(
@@ -3981,13 +3333,13 @@ fn dependency_metadata_failures_never_leave_an_approvable_candidate() {
                 &f,
                 "POST",
                 "/api/dependencies/approve",
-                json!({"confirm":true,"name":"dsh","version":"0.2.1-rc.5"}),
+                json!({"confirm":true,"name":"snowluma","version":"1.14.23"}),
                 false
             )
             .0,
             409
         );
-        assert!(!f.root.join("deps/dsh/0.2.1-rc.5").exists());
+        assert!(!destination.exists());
     }
 }
 
@@ -4066,41 +3418,38 @@ fn stalled_dependency_discovery_does_not_delay_dependency_recovery() {
     f.healthy();
     std::fs::write(f.root.join("feed-mode"), "timeout").unwrap();
     f.config["dependencies"]["snowluma"]["feedUrl"] = json!(format!("{url}snow"));
-    f.config["dependencies"]["dsh"]["registry"] = json!(url);
     f.config["update"] = json!({"policy":"notify","feedUrl":format!("{url}snow")});
     std::fs::write(f.root.join("config/config.json"), f.config.to_string()).unwrap();
     f.wait(|| {
-        // Native Windows curl can uppercase percent escapes. Wait for the fake's
-        // timeout branch so recovery starts only after metadata I/O has stalled.
         std::fs::read_to_string(f.root.join("feed-stalled"))
             .unwrap_or_default()
             .lines()
-            .any(|path| matches!(path, "/@deepseek-ai%2fdsh" | "/@deepseek-ai%2Fdsh"))
+            .any(|path| path == "/snow")
     });
     let instance: process_identity::ProcessIdentity =
-        serde_json::from_value(f.states()["dsh"]["identity"].clone()).unwrap();
+        serde_json::from_value(f.states()["snowluma"]["identity"].clone()).unwrap();
     assert_eq!(
         process_identity::kill_verified(&instance),
         process_identity::KillOutcome::Killed
     );
     f.wait_for(Duration::from_secs(3), || {
-        f.states()["dsh"]["state"] == "backoff"
+        f.states()["snowluma"]["state"] == "backoff"
     });
     f.clock(1_005_001);
     f.healthy();
-    assert_ne!(f.states()["dsh"]["identity"], json!(instance));
+    assert_ne!(f.states()["snowluma"]["identity"], json!(instance));
 }
 
 #[test]
 fn approved_upgrade_finishes_while_an_independent_metadata_refresh_is_stalled() {
     let mut f = Fixture::new();
     let (_feed, url) = upgrade_feed(&f);
-    dsh_upgrade(&mut f, &url, true);
+    snow_upgrade(&mut f, &url, true);
     f.start();
     f.healthy();
     let (code, checked) = dependency_api(&f, "POST", "/api/dependencies/check", json!({}), false);
     assert_eq!(code, 200, "{checked}");
-    assert_eq!(checked["dependencies"]["dsh"]["available"], "0.2.1-rc.5");
+    assert_eq!(checked["dependencies"]["snowluma"]["available"], "1.14.23");
     let before = std::fs::read_to_string(f.root.join("feed-requests"))
         .unwrap()
         .lines()
@@ -4124,7 +3473,7 @@ fn approved_upgrade_finishes_while_an_independent_metadata_refresh_is_stalled() 
             &f,
             "POST",
             "/api/dependencies/approve",
-            json!({"confirm":true,"name":"dsh","version":"0.2.1-rc.5"}),
+            json!({"confirm":true,"name":"snowluma","version":"1.14.23"}),
             false,
         );
         assert_eq!(code, 200, "{result}");
@@ -4185,10 +3534,10 @@ fn dependency_discovery_reports_newest_snowluma_without_requiring_old_release_as
 }
 
 #[test]
-fn dependency_discovery_keeps_existing_http_registry_configuration_without_network_when_off() {
+fn dependency_discovery_keeps_existing_http_feed_configuration_without_network_when_off() {
     let mut f = Fixture::new();
-    f.config["dependencies"]["dsh"]["registry"] =
-        json!("http://registry.example.invalid/npm/?view=versions");
+    f.config["dependencies"]["snowluma"]["feedUrl"] =
+        json!("https://feed.example.invalid/releases");
     std::fs::write(f.root.join("config/config.json"), f.config.to_string()).unwrap();
     // Status only, with policy off: the reserved .invalid host must never be contacted.
     f.console = Some(f.spawn_her(&["--console-serve", "--console-port", &f.ports[2].to_string()]));
@@ -4196,8 +3545,8 @@ fn dependency_discovery_keeps_existing_http_registry_configuration_without_netwo
     let (code, result) = dependency_api(&f, "GET", "/api/dependencies", Value::Null, false);
     assert_eq!(code, 200, "{result}");
     assert_eq!(
-        result["dependencies"]["dsh"]["source"],
-        "http://registry.example.invalid/npm/@deepseek-ai%2fdsh?view=versions"
+        result["dependencies"]["snowluma"]["source"],
+        "https://feed.example.invalid/releases"
     );
     assert_eq!(
         dependency_api(&f, "POST", "/api/dependencies/check", json!({}), false).0,
@@ -4216,19 +3565,21 @@ fn interrupted_dependency_upgrade_recovers_pin_process_and_failure_notice() {
     ] {
         let mut f = Fixture::new();
         let (_feed, url) = upgrade_feed(&f);
-        dsh_upgrade(&mut f, &url, healthy);
+        snow_upgrade(&mut f, &url, healthy);
+        f.config["ownerQQ"] = json!(42);
+        std::fs::write(f.root.join("config/config.json"), f.config.to_string()).unwrap();
         f.start();
         f.healthy();
         let control = f.root.join("data/lifecycle/dependency-upgrade-pause");
         std::fs::write(&control, point).unwrap();
-        approve_upgrade(&f, "dsh", "0.2.1-rc.5");
+        approve_upgrade(&f, "snowluma", "1.14.23");
         f.wait(|| {
             std::fs::read_to_string(f.root.join("data/lifecycle/dependency-upgrade-reached"))
                 .ok()
                 .as_deref()
                 == Some(point)
         });
-        let candidate = f.states()["dsh"]["identity"].clone();
+        let candidate = f.states()["snowluma"]["identity"].clone();
         f.supervisor.take(); // Verified PID/start/image kill, leaving dependencies alive.
         std::fs::remove_file(&control).unwrap();
         let config_path = f.root.join("config/config.json");
@@ -4247,11 +3598,14 @@ fn interrupted_dependency_upgrade_recovers_pin_process_and_failure_notice() {
             serde_json::from_slice(&std::fs::read(f.root.join("config/config.json")).unwrap())
                 .unwrap();
         if healthy {
-            assert_eq!(cfg["dependencies"]["dsh"]["version"], "0.2.1-rc.5");
-            assert_eq!(f.states()["dsh"]["identity"], candidate);
+            assert_eq!(cfg["dependencies"]["snowluma"]["version"], "1.14.23");
+            assert_eq!(f.states()["snowluma"]["identity"], candidate);
             continue;
         }
-        assert_eq!(cfg["dependencies"]["dsh"], f.config["dependencies"]["dsh"]);
+        assert_eq!(
+            cfg["dependencies"]["snowluma"],
+            f.config["dependencies"]["snowluma"]
+        );
         if point == "candidate-started" {
             assert!(matches!(
                 process_identity::check_identity(&serde_json::from_value(candidate).unwrap()),
@@ -4268,114 +3622,30 @@ fn interrupted_dependency_upgrade_recovers_pin_process_and_failure_notice() {
 
 #[cfg(feature = "parity-clock")]
 #[test]
-fn recovery_retires_an_unlisted_dsh_candidate_and_checks_the_rollback_pin() {
-    for previous_is_listed in [true, false] {
-        let mut f = Fixture::new();
-        let (_feed, url) = upgrade_feed(&f);
-        let destination = dsh_upgrade(&mut f, &url, true);
-        f.start();
-        f.healthy();
-        let lifecycle = f.root.join("data/lifecycle");
-        let control = lifecycle.join("dependency-upgrade-pause");
-        std::fs::write(&control, "candidate-started").unwrap();
-        approve_upgrade(&f, "dsh", "0.2.1-rc.5");
-        f.wait(|| {
-            std::fs::read_to_string(lifecycle.join("dependency-upgrade-reached"))
-                .ok()
-                .as_deref()
-                == Some("candidate-started")
-        });
-        let candidate: process_identity::ProcessIdentity =
-            serde_json::from_value(f.states()["dsh"]["identity"].clone()).unwrap();
-        f.supervisor.take();
-        std::fs::remove_file(control).unwrap();
-
-        // Model a transaction started before the version gate was installed.
-        let config_path = f.root.join("config/config.json");
-        let journal_path = lifecycle.join("dependency-upgrades.json");
-        let mut cfg: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
-        let mut journal: Value =
-            serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
-        let package = destination.join("node_modules/@deepseek-ai/dsh");
-        let mut manifest: Value =
-            serde_json::from_slice(&std::fs::read(package.join("package.json")).unwrap()).unwrap();
-        manifest["version"] = json!("0.3.0");
-        std::fs::write(package.join("package.json"), manifest.to_string()).unwrap();
-        cfg["update"]["policy"] = json!("off");
-        cfg["dependencies"]["dsh"]["version"] = json!("0.3.0");
-        cfg["dependencies"]["dsh"]["script"] = json!(package.join("index.mjs"));
-        journal["transaction"]["candidate"]["version"] = json!("0.3.0");
-        journal["transaction"]["next"] = cfg["dependencies"]["dsh"].clone();
-        if !previous_is_listed {
-            manifest["version"] = json!("0.3.1");
-            std::fs::write(f.root.join("dsh/package.json"), manifest.to_string()).unwrap();
-            journal["transaction"]["previous"]["version"] = json!("0.3.1");
-            journal["transaction"]["candidate"]["current"] = json!("0.3.1");
-        }
-        let previous = journal["transaction"]["previous"].clone();
-        std::fs::write(&config_path, cfg.to_string()).unwrap();
-        std::fs::write(&journal_path, journal.to_string()).unwrap();
-        f.start();
-        let read_journal =
-            || serde_json::from_slice::<Value>(&std::fs::read(&journal_path).unwrap()).unwrap();
-        f.wait(|| read_journal()["result"]["status"] != "running");
-        let journal = read_journal();
-        assert_eq!(
-            journal["result"]["reason"], "DSH version 0.3.0 has no credential contract coverage",
-            "recovery must refuse to accept an unlisted running DSH candidate: {journal}"
-        );
-        assert_eq!(
-            journal["result"]["rollback"],
-            if previous_is_listed {
-                "succeeded"
-            } else {
-                "pin-restored"
-            },
-            "rollback must restore an unlisted pin without restarting it: {journal}"
-        );
-        assert!(journal["transaction"].is_null(), "{journal}");
-        let cfg: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
-        assert_eq!(cfg["dependencies"]["dsh"], previous);
-        assert!(matches!(
-            process_identity::check_identity(&candidate),
-            process_identity::Liveness::Gone | process_identity::Liveness::Mismatch(_)
-        ));
-        if previous_is_listed {
-            f.healthy();
-        } else {
-            f.wait(|| f.states()["dsh"]["state"] == "refused");
-        }
-    }
-}
-
-#[cfg(feature = "parity-clock")]
-#[test]
 fn dependency_upgrade_rollback_obeys_changed_desired_revision_during_candidate_startup() {
     for desired in ["running", "stopped", "maintenance"] {
         let mut f = Fixture::new();
         let (_feed, url) = upgrade_feed(&f);
-        let destination = dsh_upgrade(&mut f, &url, true);
-        f.fake_config("dsh", "delay", json!(1000));
+        let destination = snow_upgrade(&mut f, &url, true);
+        f.config["ownerQQ"] = json!(42);
+        std::fs::write(f.root.join("config/config.json"), f.config.to_string()).unwrap();
+        f.fake_config("snow", "delay", json!(1000));
         f.start();
         f.healthy();
         let old: process_identity::ProcessIdentity =
-            serde_json::from_value(f.states()["dsh"]["identity"].clone()).unwrap();
+            serde_json::from_value(f.states()["snowluma"]["identity"].clone()).unwrap();
         let control = f.root.join("data/lifecycle/dependency-upgrade-pause");
         std::fs::write(&control, "candidate-started").unwrap();
-        approve_upgrade(&f, "dsh", "0.2.1-rc.5");
+        approve_upgrade(&f, "snowluma", "1.14.23");
         f.wait(|| {
             std::fs::read_to_string(f.root.join("data/lifecycle/dependency-upgrade-reached"))
                 .ok()
                 .as_deref()
                 == Some("candidate-started")
         });
-        f.wait(|| {
-            destination
-                .join("node_modules/@deepseek-ai/dsh/booting")
-                .exists()
-        });
+        f.wait(|| destination.join("booting").exists());
         let candidate: process_identity::ProcessIdentity =
-            serde_json::from_value(f.states()["dsh"]["identity"].clone()).unwrap();
+            serde_json::from_value(f.states()["snowluma"]["identity"].clone()).unwrap();
         let output = f
             .command(&f.cli)
             .args(["lifecycle", "set", desired, "--confirm", "--runtime-root"])
@@ -4394,7 +3664,7 @@ fn dependency_upgrade_rollback_obeys_changed_desired_revision_during_candidate_s
             serde_json::from_slice(&std::fs::read(f.root.join("config/config.json")).unwrap())
                 .unwrap();
         assert_eq!(
-            cfg["dependencies"]["dsh"], f.config["dependencies"]["dsh"],
+            cfg["dependencies"]["snowluma"], f.config["dependencies"]["snowluma"],
             "{desired}"
         );
         assert!(
@@ -4410,21 +3680,21 @@ fn dependency_upgrade_rollback_obeys_changed_desired_revision_during_candidate_s
         ));
         if desired == "running" {
             f.healthy();
+            f.wait(|| {
+                std::fs::read_to_string(f.root.join("snow/alerts"))
+                    .unwrap_or_default()
+                    .contains("依赖升级失败")
+            });
         } else {
-            let attempts = std::fs::read_to_string(f.root.join("dsh/attempts")).unwrap();
+            let attempts = std::fs::read_to_string(f.root.join("snow/attempts")).unwrap();
             std::thread::sleep(Duration::from_millis(500));
             assert_eq!(
-                std::fs::read_to_string(f.root.join("dsh/attempts")).unwrap(),
+                std::fs::read_to_string(f.root.join("snow/attempts")).unwrap(),
                 attempts,
-                "rollback restarted old DSH while {desired}"
+                "rollback restarted old SnowLuma while {desired}"
             );
             assert_eq!(attempts.lines().count(), 1);
         }
-        f.wait(|| {
-            std::fs::read_to_string(f.root.join("snow/alerts"))
-                .unwrap_or_default()
-                .contains("依赖升级失败")
-        });
     }
 }
 
@@ -4535,12 +3805,14 @@ fn snowluma_default_source_full_windows_asset_and_github_digest_are_enforced() {
 fn unfinished_candidate_retirement_keeps_its_pin_across_restart_until_authority_recovers() {
     let mut f = Fixture::new();
     let (_feed, url) = upgrade_feed(&f);
-    dsh_upgrade(&mut f, &url, true);
+    snow_upgrade(&mut f, &url, true);
+    f.config["ownerQQ"] = json!(42);
+    std::fs::write(f.root.join("config/config.json"), f.config.to_string()).unwrap();
     f.start();
     f.healthy();
     let control = f.root.join("data/lifecycle/dependency-upgrade-pause");
     std::fs::write(&control, "candidate-started").unwrap();
-    approve_upgrade(&f, "dsh", "0.2.1-rc.5");
+    approve_upgrade(&f, "snowluma", "1.14.23");
     f.wait(|| {
         std::fs::read_to_string(f.root.join("data/lifecycle/dependency-upgrade-reached"))
             .ok()
@@ -4548,7 +3820,7 @@ fn unfinished_candidate_retirement_keeps_its_pin_across_restart_until_authority_
             == Some("candidate-started")
     });
     let candidate: process_identity::ProcessIdentity =
-        serde_json::from_value(f.states()["dsh"]["identity"].clone()).unwrap();
+        serde_json::from_value(f.states()["snowluma"]["identity"].clone()).unwrap();
     std::fs::write(
         f.root.join("data/lifecycle/desired-state.json"),
         "{unreadable",
@@ -4565,7 +3837,7 @@ fn unfinished_candidate_retirement_keeps_its_pin_across_restart_until_authority_
     let cfg: Value =
         serde_json::from_slice(&std::fs::read(f.root.join("config/config.json")).unwrap()).unwrap();
     assert_eq!(
-        cfg["dependencies"]["dsh"]["version"], "0.2.1-rc.5",
+        cfg["dependencies"]["snowluma"]["version"], "1.14.23",
         "unproven retirement must preserve the candidate pin"
     );
     assert_eq!(
@@ -4598,23 +3870,21 @@ fn unfinished_candidate_retirement_keeps_its_pin_across_restart_until_authority_
     assert_eq!(result["result"]["rollback"], "succeeded");
     let cfg: Value =
         serde_json::from_slice(&std::fs::read(f.root.join("config/config.json")).unwrap()).unwrap();
-    assert_eq!(cfg["dependencies"]["dsh"], f.config["dependencies"]["dsh"]);
+    assert_eq!(
+        cfg["dependencies"]["snowluma"],
+        f.config["dependencies"]["snowluma"]
+    );
     assert!(matches!(
         process_identity::check_identity(&candidate),
         process_identity::Liveness::Gone | process_identity::Liveness::Mismatch(_)
     ));
     assert_eq!(
-        std::fs::read_to_string(f.root.join("dsh/attempts"))
+        std::fs::read_to_string(f.root.join("snow/attempts"))
             .unwrap()
             .lines()
             .count(),
         1
     );
-    f.wait(|| {
-        std::fs::read_to_string(f.root.join("snow/alerts"))
-            .unwrap_or_default()
-            .contains("依赖升级失败")
-    });
 }
 
 #[cfg(windows)]
@@ -4627,7 +3897,7 @@ fn stop_still_refuses_while_a_same_name_process_cannot_be_read() {
     std::fs::create_dir(&foreign_dir).unwrap();
     let program = foreign_dir.join("node.exe");
     std::fs::copy(
-        fixture.config["dependencies"]["dsh"]["program"]
+        fixture.config["dependencies"]["snowluma"]["program"]
             .as_str()
             .unwrap(),
         &program,
@@ -4654,15 +3924,13 @@ fn stop_still_refuses_while_a_same_name_process_cannot_be_read() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(3), "{output:?}");
-    for name in ["snowluma", "dsh"] {
-        let identity: process_identity::ProcessIdentity =
-            serde_json::from_value(before[name]["identity"].clone()).unwrap();
-        assert_eq!(
-            process_identity::check_identity(&identity),
-            process_identity::Liveness::Matches,
-            "{name} must not be stopped"
-        );
-    }
+    let identity: process_identity::ProcessIdentity =
+        serde_json::from_value(before["snowluma"]["identity"].clone()).unwrap();
+    assert_eq!(
+        process_identity::check_identity(&identity),
+        process_identity::Liveness::Matches,
+        "snowluma must not be stopped"
+    );
     drop(hidden_image);
 }
 
@@ -4688,7 +3956,7 @@ fn build_local_snowluma_release(
     } else {
         String::new()
     };
-    let script = format!("import {{fileURLToPath}} from 'node:url';\n{script}")
+    let script = format!("import path from 'node:path';\nimport {{fileURLToPath}} from 'node:url';\n{script}")
         .replace(
             "const server=http",
             &format!(

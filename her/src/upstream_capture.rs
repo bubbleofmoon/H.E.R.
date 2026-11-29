@@ -6,7 +6,6 @@
 //! capture. Nothing is captured unless armed, and an arming expires.
 //!
 //! Capture points (`offer`):
-//! - `dsh`: every `session/prompt` envelope `dsh::Rpc` posts (wake, chat and learner prompts).
 //! - `harness`: every model step's request in `harness::tool_loop`, as the provider-neutral
 //!   `ChatRequest` with the model id and token limit that the model client turns into the relay call.
 //!
@@ -52,7 +51,7 @@ const STRUCTURAL_KEYS: &[&str] = &[
     "title", "tools", "type", "url",
 ];
 
-const USAGE: &str = "usage: her-cli upstream-capture arm --runtime-root <root> --route <dsh|harness> [--minutes <1-1440>]\n       her-cli upstream-capture status --runtime-root <root>\n       her-cli upstream-capture sweep --runtime-root <root>\n       her-cli upstream-capture disarm --runtime-root <root>";
+const USAGE: &str = "usage: her-cli upstream-capture arm --runtime-root <root> --route <harness> [--minutes <1-1440>]\n       her-cli upstream-capture status --runtime-root <root>\n       her-cli upstream-capture sweep --runtime-root <root>\n       her-cli upstream-capture disarm --runtime-root <root>";
 
 /// Selected runtimes (by data folder) with a capture attempt in flight in this process. One attempt
 /// per runtime at a time, so a burst of requests while armed starts no pile of threads; a request
@@ -72,21 +71,18 @@ fn note(text: &str) {
 /// The upstream path a capture is armed for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
-    Dsh,
     Harness,
 }
 
 impl Route {
     fn id(self) -> &'static str {
         match self {
-            Self::Dsh => "dsh",
             Self::Harness => "harness",
         }
     }
 
     fn parse(text: &str) -> Option<Self> {
         match text {
-            "dsh" => Some(Self::Dsh),
             "harness" => Some(Self::Harness),
             _ => None,
         }
@@ -643,11 +639,6 @@ pub(crate) mod test_support {
         captured(context)
     }
 
-    /// Removes the arming, a claim and a capture.
-    pub(crate) fn disarm(context: &RuntimeContext) {
-        super::disarm(context).unwrap();
-    }
-
     /// Whether the arming or the claim file exists.
     pub(crate) fn armed_or_claimed(context: &RuntimeContext) -> (bool, bool) {
         (super::present(context, super::ARMED_FILE).unwrap(), super::present(context, super::CLAIMED_FILE).unwrap())
@@ -679,46 +670,45 @@ mod tests {
     fn nothing_is_captured_unless_armed_for_the_route_and_then_only_once() {
         let (_root, context) = runtime("once", "http://127.0.0.1:1");
         let built = std::cell::Cell::new(0);
-        assert!(!attempt(&context, Route::Dsh, 1_000, || {
+        assert!(!attempt(&context, Route::Harness, 1_000, || {
             built.set(built.get() + 1);
             json!({"n": 0})
         }));
         assert_eq!(built.get(), 0, "an unarmed offer builds no request");
         assert!(captured(&context).is_none());
-        // An arming for the other route is left alone.
+        // An arming can be removed cleanly before capture.
         arm(&context, Some("harness"), None, 1_000).unwrap();
-        assert!(!attempt(&context, Route::Dsh, 2_000, || json!({"n": 1})));
         assert_eq!(armed_or_claimed(&context), (true, false));
         assert_eq!(disarm(&context).unwrap(), json!({"removed": ["armed"]}));
         // Armed for this route: the next request is captured, and the next one is not.
-        arm(&context, Some("dsh"), None, 1_000).unwrap();
-        assert!(attempt(&context, Route::Dsh, 2_000, || json!({"n": 2})));
-        assert!(!attempt(&context, Route::Dsh, 3_000, || json!({"n": 3})));
-        assert_eq!(captured(&context).unwrap(), json!({"v": 1, "route": "dsh", "capturedAt": 2_000, "request": {"n": 2}}));
+        arm(&context, Some("harness"), None, 1_000).unwrap();
+        assert!(attempt(&context, Route::Harness, 2_000, || json!({"n": 2})));
+        assert!(!attempt(&context, Route::Harness, 3_000, || json!({"n": 3})));
+        assert_eq!(captured(&context).unwrap(), json!({"v": 1, "route": "harness", "capturedAt": 2_000, "request": {"n": 2}}));
         assert_eq!(armed_or_claimed(&context), (false, false));
     }
 
     #[test]
     fn a_slow_or_failing_writer_never_holds_up_the_request() {
         let (_root, context) = runtime("slow-writer", "http://127.0.0.1:1");
-        arm(&context, Some("dsh"), None, 1_000).unwrap();
+        arm(&context, Some("harness"), None, 1_000).unwrap();
         // The writer takes a second; the send path returns at once, and a request meanwhile is not
         // held either (the attempt in flight makes it skip the capture).
         let started = Instant::now();
-        let slow = offer_at(&context, Route::Dsh, 2_000, || json!({"n": 1}), slow_persist).expect("an armed offer starts a writer");
-        let second = offer_at(&context, Route::Dsh, 2_000, || json!({"n": 2}), persist);
+        let slow = offer_at(&context, Route::Harness, 2_000, || json!({"n": 1}), slow_persist).expect("an armed offer starts a writer");
+        let second = offer_at(&context, Route::Harness, 2_000, || json!({"n": 2}), persist);
         assert!(started.elapsed() < Duration::from_millis(500), "the send path waited {:?}", started.elapsed());
         assert!(second.is_none(), "a request during an attempt in flight starts no second writer");
         assert!(slow.join().unwrap());
         assert_eq!(captured(&context).unwrap()["request"], json!({"n": 1}));
         disarm(&context).unwrap();
         // A writer that fails outright ends only its own thread and frees the runtime for the next one.
-        arm(&context, Some("dsh"), None, 1_000).unwrap();
+        arm(&context, Some("harness"), None, 1_000).unwrap();
         let started = Instant::now();
-        let failed = offer_at(&context, Route::Dsh, 2_000, || json!({"n": 3}), panicking_persist).expect("an armed offer starts a writer");
+        let failed = offer_at(&context, Route::Harness, 2_000, || json!({"n": 3}), panicking_persist).expect("an armed offer starts a writer");
         assert!(started.elapsed() < Duration::from_millis(500), "the send path waited {:?}", started.elapsed());
         assert!(failed.join().is_err());
-        assert!(attempt(&context, Route::Dsh, 2_000, || json!({"n": 4})));
+        assert!(attempt(&context, Route::Harness, 2_000, || json!({"n": 4})));
         assert_eq!(captured(&context).unwrap()["request"], json!({"n": 4}));
     }
 
@@ -726,10 +716,10 @@ mod tests {
     fn offer_returns_while_its_writer_is_stalled() {
         // The production entry, with persistence stalled for a second: the request goes on at once.
         let (_root, context) = runtime("stalled", "http://127.0.0.1:1");
-        arm(&context, Some("dsh"), None, crate::turn_ledger::now_ms()).unwrap();
+        arm(&context, Some("harness"), None, crate::turn_ledger::now_ms()).unwrap();
         super::test_support::use_writer(&context, slow_persist);
         let started = Instant::now();
-        offer(&context, Route::Dsh, || json!({"n": 1}));
+        offer(&context, Route::Harness, || json!({"n": 1}));
         assert!(started.elapsed() < Duration::from_millis(500), "the send path waited {:?}", started.elapsed());
         assert_eq!(settled(&context).expect("the stalled writer still captured")["request"], json!({"n": 1}));
     }
@@ -747,18 +737,14 @@ mod tests {
     fn an_arming_expires_at_its_minute_boundary_without_a_capture() {
         let (_root, context) = runtime("expiry", "http://127.0.0.1:1");
         // Armed at 1000 for one minute: still valid at 61000, expired at 61001.
-        arm(&context, Some("dsh"), Some("1"), 1_000).unwrap();
-        assert!(attempt(&context, Route::Dsh, 61_000, || json!({"at": "boundary"})));
+        arm(&context, Some("harness"), Some("1"), 1_000).unwrap();
+        assert!(attempt(&context, Route::Harness, 61_000, || json!({"at": "boundary"})));
         disarm(&context).unwrap();
-        arm(&context, Some("dsh"), Some("1"), 1_000).unwrap();
-        assert!(!attempt(&context, Route::Dsh, 61_001, || json!({"at": "late"})));
+        arm(&context, Some("harness"), Some("1"), 1_000).unwrap();
+        assert!(!attempt(&context, Route::Harness, 61_001, || json!({"at": "late"})));
         // The writer recorded why, without a diagnostic; `status` reports it.
         assert_eq!(status(&context, 61_001).unwrap()["lastFailure"]["reason"], "expired");
         assert!(captured(&context).is_none());
-        assert_eq!(armed_or_claimed(&context), (false, false));
-        // An expired arming for the other route is removed by any route's request.
-        arm(&context, Some("harness"), Some("1"), 1_000).unwrap();
-        assert!(!attempt(&context, Route::Dsh, 61_001, || json!({"at": "other"})));
         assert_eq!(armed_or_claimed(&context), (false, false));
     }
 
@@ -766,14 +752,14 @@ mod tests {
     fn concurrent_writers_capture_once() {
         // Writers in different processes meet only at the claim; eight threads stand in for them.
         let (_root, context) = runtime("concurrent", "http://127.0.0.1:1");
-        arm(&context, Some("dsh"), None, 1_000).unwrap();
+        arm(&context, Some("harness"), None, 1_000).unwrap();
         let start = Arc::new(Barrier::new(8));
         let callers: Vec<_> = (0..8)
             .map(|caller| {
                 let (context, start) = (context.clone(), start.clone());
                 std::thread::spawn(move || {
                     start.wait();
-                    persist(&context, Route::Dsh, 2_000, json!({"caller": caller}))
+                    persist(&context, Route::Harness, 2_000, json!({"caller": caller}))
                 })
             })
             .collect();
@@ -786,24 +772,24 @@ mod tests {
     #[test]
     fn a_claim_left_by_an_interrupted_capture_blocks_capture_and_arming_until_disarm() {
         let (_root, context) = runtime("interrupted", "http://127.0.0.1:1");
-        arm(&context, Some("dsh"), None, 1_000).unwrap();
+        arm(&context, Some("harness"), None, 1_000).unwrap();
         // A process stopped between its claim and its capture left the claim behind.
         context
-            .write_atomic(RuntimeArea::Data, CLAIMED_FILE, br#"{"v":1,"route":"dsh","expiresAt":9000}"#)
+            .write_atomic(RuntimeArea::Data, CLAIMED_FILE, br#"{"v":1,"route":"harness","expiresAt":9000}"#)
             .unwrap();
-        assert!(!attempt(&context, Route::Dsh, 2_000, || json!({"n": 1})));
+        assert!(!attempt(&context, Route::Harness, 2_000, || json!({"n": 1})));
         assert!(captured(&context).is_none());
         assert_eq!(status(&context, 2_000).unwrap()["interrupted"], true);
-        assert_eq!(arm(&context, Some("dsh"), None, 2_000).unwrap_err().1, "an interrupted capture is left; run disarm");
+        assert_eq!(arm(&context, Some("harness"), None, 2_000).unwrap_err().1, "an interrupted capture is left; run disarm");
         assert_eq!(disarm(&context).unwrap(), json!({"removed": ["armed", "interrupted"]}));
-        assert_eq!(arm(&context, Some("dsh"), None, 2_000).unwrap()["armed"], true);
+        assert_eq!(arm(&context, Some("harness"), None, 2_000).unwrap()["armed"], true);
     }
 
     #[test]
     fn a_disarm_during_the_write_removes_the_capture() {
         let (_root, context) = runtime("disarm-race", "http://127.0.0.1:1");
         // The writer holds no claim any more: `disarm` removed it between the claim and the write.
-        assert!(!write_claimed(&context, Route::Dsh, 2_000, &json!({"n": 1})));
+        assert!(!write_claimed(&context, Route::Harness, 2_000, &json!({"n": 1})));
         assert!(captured(&context).is_none());
         assert_eq!(armed_or_claimed(&context), (false, false));
     }
@@ -811,10 +797,10 @@ mod tests {
     #[test]
     fn a_failed_capture_write_uses_up_the_arming_and_keeps_the_file_it_found() {
         let (_root, context) = runtime("write-failure", "http://127.0.0.1:1");
-        arm(&context, Some("dsh"), None, 1_000).unwrap();
+        arm(&context, Some("harness"), None, 1_000).unwrap();
         // The capture file appeared after the arming (the exclusive create then fails).
-        context.create_new_file(RuntimeArea::Data, CAPTURED_FILE, br#"{"v":1,"route":"dsh","capturedAt":1,"request":{"n":0}}"#).unwrap();
-        assert!(!attempt(&context, Route::Dsh, 2_000, || json!({"n": 1})));
+        context.create_new_file(RuntimeArea::Data, CAPTURED_FILE, br#"{"v":1,"route":"harness","capturedAt":1,"request":{"n":0}}"#).unwrap();
+        assert!(!attempt(&context, Route::Harness, 2_000, || json!({"n": 1})));
         assert_eq!(captured(&context).unwrap()["request"], json!({"n": 0}));
         assert_eq!(armed_or_claimed(&context), (false, false));
     }
@@ -823,7 +809,7 @@ mod tests {
     fn an_unreadable_arming_captures_nothing_and_status_names_it() {
         let (_root, context) = runtime("unreadable", "http://127.0.0.1:1");
         context.create_new_file(RuntimeArea::Data, ARMED_FILE, br#"{"v":1,"route":"relay","expiresAt":9000}"#).unwrap();
-        assert!(!attempt(&context, Route::Dsh, 2_000, || json!({"n": 1})));
+        assert!(!attempt(&context, Route::Harness, 2_000, || json!({"n": 1})));
         assert!(captured(&context).is_none());
         let state = status(&context, 2_000).unwrap();
         assert_eq!((state["armed"].clone(), state["unreadable"].clone()), (json!(true), json!(true)));
@@ -833,12 +819,12 @@ mod tests {
     #[test]
     fn arm_checks_its_route_minutes_and_existing_files() {
         let (_root, context) = runtime("arm", "http://127.0.0.1:1");
-        for (route, minutes) in [(None, None), (Some("other"), None), (Some("dsh"), Some("0")), (Some("dsh"), Some("1441")), (Some("dsh"), Some("x"))] {
+        for (route, minutes) in [(None, None), (Some("other"), None), (Some("dsh"), None), (Some("harness"), Some("0")), (Some("harness"), Some("1441")), (Some("harness"), Some("x"))] {
             assert_eq!(arm(&context, route, minutes, 1_000).unwrap_err().0, 2, "{route:?} {minutes:?}");
         }
-        assert_eq!(arm(&context, Some("dsh"), Some("1440"), 1_000).unwrap()["expiresAt"], 1_000 + 1440 * 60_000);
-        assert_eq!(arm(&context, Some("dsh"), None, 1_000).unwrap_err(), (1, "a capture is already armed".to_string()));
-        assert!(attempt(&context, Route::Dsh, 2_000, || json!({"n": 1})));
+        assert_eq!(arm(&context, Some("harness"), Some("1440"), 1_000).unwrap()["expiresAt"], 1_000 + 1440 * 60_000);
+        assert_eq!(arm(&context, Some("harness"), None, 1_000).unwrap_err(), (1, "a capture is already armed".to_string()));
+        assert!(attempt(&context, Route::Harness, 2_000, || json!({"n": 1})));
         assert_eq!(arm(&context, Some("harness"), None, 3_000).unwrap_err(), (1, "a capture waits for sweep or disarm".to_string()));
         assert_eq!(status(&context, 3_000).unwrap()["captured"], true);
         assert_eq!(disarm(&context).unwrap(), json!({"removed": ["captured"]}));
@@ -909,19 +895,19 @@ mod tests {
     fn a_request_over_the_limit_is_recorded_by_size_only() {
         let request = json!({"text": "fixture request 183"});
         let size = request.to_string().len();
-        let kept: Value = serde_json::from_slice(&capture_record(Route::Dsh, 5, &request, size)).unwrap();
+        let kept: Value = serde_json::from_slice(&capture_record(Route::Harness, 5, &request, size)).unwrap();
         assert_eq!(kept["request"], request);
-        let dropped: Value = serde_json::from_slice(&capture_record(Route::Dsh, 5, &request, size - 1)).unwrap();
-        assert_eq!(dropped, json!({"v": 1, "route": "dsh", "capturedAt": 5, "tooLarge": true, "bytes": size}));
+        let dropped: Value = serde_json::from_slice(&capture_record(Route::Harness, 5, &request, size - 1)).unwrap();
+        assert_eq!(dropped, json!({"v": 1, "route": "harness", "capturedAt": 5, "tooLarge": true, "bytes": size}));
     }
 
     #[test]
     fn sweeping_deletes_the_capture_and_a_second_sweep_finds_nothing() {
         let (_root, context) = runtime("sweep", "http://127.0.0.1:1");
-        arm(&context, Some("dsh"), None, 1_000).unwrap();
-        assert!(attempt(&context, Route::Dsh, 2_000, || json!({"text": "fixture wake 183 dsh"})));
+        arm(&context, Some("harness"), None, 1_000).unwrap();
+        assert!(attempt(&context, Route::Harness, 2_000, || json!({"text": "fixture wake 183 dsh"})));
         let report = sweep_capture(&context).unwrap();
-        assert_eq!(report["route"], "dsh");
+        assert_eq!(report["route"], "harness");
         assert_eq!(report["counts"], json!({"dsh": 1}));
         assert_eq!(report["fields"], json!([{"path": "/text", "part": "value", "terms": ["dsh"]}]));
         assert_eq!(report["removed"], true);
@@ -941,8 +927,8 @@ mod tests {
         let (_root, context) = runtime("invalid", "http://127.0.0.1:1");
         // Metadata of the wrong type, and a capture of another shape, are refused without a value.
         for record in [
-            r#"{"v":1,"route":"dsh","capturedAt":"PRIVATE_CHAT","request":{}}"#,
-            r#"{"v":1,"route":"dsh","capturedAt":0,"tooLarge":true,"bytes":"PRIVATE_TOKEN"}"#,
+            r#"{"v":1,"route":"harness","capturedAt":"PRIVATE_CHAT","request":{}}"#,
+            r#"{"v":1,"route":"harness","capturedAt":0,"tooLarge":true,"bytes":"PRIVATE_TOKEN"}"#,
             r#"{"v":2}"#,
         ] {
             context.write_atomic(RuntimeArea::Data, CAPTURED_FILE, record.as_bytes()).unwrap();

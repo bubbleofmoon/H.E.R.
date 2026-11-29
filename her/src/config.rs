@@ -2,9 +2,6 @@
 
 use serde_json::{json, Value};
 
-const REASONING_DEFAULT: &str = "max";
-const REASONING_OPTIONS: [&str; 4] = ["low", "medium", "high", "max"];
-
 /// Public mode spellings mapped to the internal spelling the runtime compares against.
 /// `simulation` is the canonical public name of `reserved2`, for participation mode selection.
 pub fn normalize_mode(raw: &str) -> Option<&'static str> {
@@ -65,37 +62,6 @@ pub fn canonical_config(raw: &Value) -> Result<(Value, Vec<String>), String> {
         updated.insert("groups".into(), json!(groups));
         root.insert(section.into(), Value::Object(updated));
     }
-
-    let dsh = match root.get("dsh").cloned() {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(object)) => object,
-        Some(_) => return Err("dsh must be a JSON object".to_string()),
-    };
-    let mut dsh = dsh;
-    let effort = match dsh.get("reasoningEffort").cloned() {
-        None | Some(Value::Null) => {
-            notes.push(format!(
-                "dsh.reasoningEffort: missing -> {REASONING_DEFAULT}"
-            ));
-            REASONING_DEFAULT.to_string()
-        }
-        Some(value) => {
-            let text = match &value {
-                Value::String(s) => s.trim().to_lowercase(),
-                other => other.to_string(),
-            };
-            if REASONING_OPTIONS.contains(&text.as_str()) {
-                text
-            } else {
-                notes.push(format!(
-                    "dsh.reasoningEffort: invalid -> {REASONING_DEFAULT}"
-                ));
-                REASONING_DEFAULT.to_string()
-            }
-        }
-    };
-    dsh.insert("reasoningEffort".into(), json!(effort));
-    root.insert("dsh".into(), Value::Object(dsh));
 
     if raw["backup"].get("keep").is_some() {
         notes.push("backup.keep: retired; default backup.keepDays is 7".to_string());

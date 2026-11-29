@@ -131,7 +131,7 @@ async fn a_whole_reset_keeps_a_running_turn_attached_until_it_ends() {
             DispatchResult::new(Ok(0), false)
         }),
         inbound: event.clone(), reason: "operatorMarker".into(), previous: state["conversations"][key].clone(),
-        at: crate::now_ms() as i64, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(), session: Default::default(), minted: Default::default(), cap_abort_at: None,
+        at: crate::now_ms() as i64, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(), minted: Default::default(),
         route: Default::default(), admitted: Default::default(),
     });
     let (status, reply) = crate::console::admin_request(&hub.context, "POST", "/api/socialV2/reset", Some(&json!({})));

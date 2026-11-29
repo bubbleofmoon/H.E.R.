@@ -5,8 +5,6 @@ import {
   DetailedModelRoute,
   DetailedModelsResponse,
   fetchDetailedModelRoutes,
-  fetchLegacyModelChain,
-  LegacyModelChainResponse,
 } from '../../api/config';
 import { EmptyState } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
@@ -37,7 +35,6 @@ const MODEL_SETTING_KEYS = new Set([
   'harness.maxSteps',
   'harness.maxTokens',
   'webSearch.model',
-  'engine.default',
 ]);
 
 function isValidSecretValue(value: string): string | null {
@@ -71,7 +68,6 @@ export const ModelRoutesTab: React.FC = () => {
 
   const [modelsData, setModelsData] = useState<DetailedModelsResponse | null>(null);
   const [modelsSyncedSeq, setModelsSyncedSeq] = useState(0);
-  const [legacyChain, setLegacyChain] = useState<LegacyModelChainResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [reordering, setReordering] = useState(false);
 
@@ -92,9 +88,8 @@ export const ModelRoutesTab: React.FC = () => {
       const capturedMutationSeq = settingsMutationSeqRef.current;
       setLoading(true);
       try {
-        const [modelsRes, legacyRes] = await Promise.allSettled([
+        const [modelsRes] = await Promise.allSettled([
           fetchDetailedModelRoutes(),
-          fetchLegacyModelChain(),
           ...(opts?.syncSettings ? [refreshLiveData()] : []),
         ]);
         if (!mountedRef.current || seq !== loadSeqRef.current) return null;
@@ -105,11 +100,6 @@ export const ModelRoutesTab: React.FC = () => {
           fetchedModels = modelsRes.value;
         } else {
           pushToast(formatErrorMessage(modelsRes.reason, '加载模型路由详情失败'), 'danger');
-        }
-        if (legacyRes.status === 'fulfilled') {
-          setLegacyChain(legacyRes.value);
-        } else {
-          setLegacyChain(null);
         }
         return fetchedModels;
       } finally {
@@ -720,28 +710,12 @@ export const ModelRoutesTab: React.FC = () => {
             })}
           </div>
         )}
-
-        {legacyChain && legacyChain.chain && legacyChain.chain.length > 0 && (
-          <details className="mt-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/25 px-3 py-2 text-xs">
-            <summary className="cursor-pointer font-medium text-[var(--text-secondary)]">
-              只读有效链快照（GET /api/model-chain · {legacyChain.chain.length} 项）
-            </summary>
-            <div className="mt-2 space-y-1 font-mono text-[11px] text-[var(--text-muted)]">
-              {legacyChain.chain.map((c, idx) => (
-                <div key={`${c.provider}-${c.model}-${idx}`}>
-                  #{idx + 1} {c.provider || '—'} / {c.model || '—'} (effort: {c.effort || '—'}, source:{' '}
-                  {c.source || '—'})
-                </div>
-              ))}
-            </div>
-          </details>
-        )}
       </Card>
 
       <Card className="p-4">
         <CardHeader
           title="模型与推理参数"
-          subtitle="harness.*、webSearch.model、engine.default 与模型成本相关设置"
+          subtitle="harness.*、webSearch.model 与模型成本相关设置"
           actions={<Badge tone="neutral">{curatedModelSettings.length} 项</Badge>}
         />
         {curatedModelSettings.length === 0 ? (

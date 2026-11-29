@@ -218,13 +218,7 @@ fn fixture(label: &str, onebot_url: &str, options: Options) -> Fixture {
         json!({ "mode": options.mode }).to_string(),
     )
     .unwrap();
-    crate::support::write_dependencies(
-        &root,
-        "http://127.0.0.1:1",
-        "http://127.0.0.1:2",
-        onebot_url,
-        None,
-    );
+    crate::support::write_dependencies(&root, "http://127.0.0.1:2", onebot_url, None);
     let tools = root.join("tools");
     let ffprobe = write_fake_tool(&tools, "ffprobe");
     let ffmpeg = write_fake_tool(&tools, "ffmpeg");

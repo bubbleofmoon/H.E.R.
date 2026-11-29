@@ -1,29 +1,18 @@
 //! Restart reconciliation of unfinished turns (ticket 10).
 //!
 //! At startup the ledger (`turn_ledger`) lists turns that never reached an end record, and the
-//! inbound journal (`inbound`) lists events found `interrupted`. Before anything is re-run, each
-//! turn is checked against what DSH actually holds (`dsh::probe_prompt`, keyed by the JSON-RPC id
-//! DSH stored as `source.rpcId`) and against the send outbox (`send_outbox`, linked by agent-token
-//! epoch). The verdict is one of:
-//!
-//! * finished in DSH (completed, failed with side effects, cancelled): recorded, never redone;
-//! * still running or queued in DSH: re-attached, waiting for DSH to finish it, never resubmitted;
-//! * provably never executed and still valid: its events go back to the normal replay path;
-//! * provably never executed but no longer valid (session reset, token changed, chat removed):
-//!   abandoned with the reason;
-//! * DSH cannot be asked: paused as `dsh-unreachable` and retried; it never resumes unchecked;
-//! * anything else unprovable: paused for the administrator, the agent token is rotated so late
-//!   results are refused, and nothing is cleared, rebuilt or resubmitted.
+//! inbound journal (`inbound`) lists events found `interrupted`. Each interrupted harness turn is
+//! reconciled against conversation storage and the send outbox (`send_outbox`); any historic
+//! non-harness turn with a submitted attempt fails closed locally without remote DSH probing.
 //!
 //! Console, private owner commands and expiry share one paused-turn resolution path; this task applies it.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::dsh::{PromptProbe, Rpc, TurnFacts};
 use crate::inbound::{Journal, Replayable};
 use crate::runtime::RuntimeContext;
 use crate::send_outbox::Batch;
@@ -31,19 +20,6 @@ use crate::turn_ledger::{self, Recorder, State, Turn};
 
 const PASS_INTERVAL: Duration = Duration::from_secs(2);
 const UNREACHABLE_RETRY_MS: i64 = 10_000;
-const DEFAULT_WAIT_SECS: u64 = 900;
-const MAX_CONCURRENT_DSH_PROBES: usize = 4;
-
-/// Bound concurrent startup DSH probes.
-///
-/// Lock acquisition order: `dsh_probe_semaphore` -> `active_turns` -> `resolution_gate` ->
-/// `turn_ledger` finalization gate. `dsh_probe_semaphore` is released before `Pass::reattach`
-/// re-acquires `active_turns`; no path acquires `dsh_probe_semaphore` while holding
-/// `active_turns`, `resolution_gate`, or any store lock.
-fn dsh_probe_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
-    static DSH_PROBE_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    DSH_PROBE_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DSH_PROBES)))
-}
 
 /// Anchor expiry to the first durable pause, never to a recovery pass or process start.
 fn auto_abandon_at(cfg: &Value, turn: &Turn) -> Option<i64> {
@@ -427,26 +403,16 @@ pub enum Verdict {
     Complete(String),
     Fail(String),
     Cancel(String),
-    /// Running or queued in DSH: wait for DSH.
-    Reattach,
-    /// DSH cannot be asked right now: keep, retry later.
-    Defer(String),
     Pause { reason: String, detail: String, rotate: bool },
-}
-
-fn kind_of_end(ended: &Value) -> &str {
-    ended.pointer("/reason/kind").and_then(Value::as_str).unwrap_or("")
 }
 
 fn pause(reason: &str, detail: impl Into<String>, rotate: bool) -> Verdict {
     Verdict::Pause { reason: reason.to_string(), detail: detail.into(), rotate }
 }
 
-/// The decision table. `validity` is `Ok` while the turn may still run (same session mapping,
-/// same agent token, conversation still allowed); `probe` is `None` for a turn that never
-/// reached the point of calling DSH.
-pub fn decide(turn: &Turn, probe: Option<&PromptProbe>, sends: &SendState, validity: Result<(), String>) -> Verdict {
-    preserve_finalization_claim(turn, decide_evidence(turn, probe, sends, validity))
+/// The decision table for non-harness turns. `validity` is `Ok` while the turn may still run.
+pub fn decide(turn: &Turn, sends: &SendState, validity: Result<(), String>) -> Verdict {
+    preserve_finalization_claim(turn, decide_evidence(turn, sends, validity))
 }
 
 /// Reconciliation still proves external work/sends before claiming a terminal. Once proven,
@@ -460,13 +426,13 @@ fn preserve_finalization_claim(turn: &Turn, verdict: Verdict) -> Verdict {
         Some(("cancel-requested", reason)) => Verdict::Cancel(reason.into()),
         Some(("completion-observed", _)) => match verdict {
             Verdict::Complete(_) | Verdict::Fail(_) => verdict,
-            _ => Verdict::Complete("DSH completion observed before handler loss".into()),
+            _ => Verdict::Complete("turn completion observed before handler loss".into()),
         },
         _ => verdict,
     }
 }
 
-fn decide_evidence(turn: &Turn, probe: Option<&PromptProbe>, sends: &SendState, validity: Result<(), String>) -> Verdict {
+fn decide_evidence(turn: &Turn, sends: &SendState, validity: Result<(), String>) -> Verdict {
     if turn.attempts.iter().any(|a| a.rpc_id.starts_with("cli:")) {
         return pause(
             "cli-send-unverifiable",
@@ -478,62 +444,25 @@ fn decide_evidence(turn: &Turn, probe: Option<&PromptProbe>, sends: &SendState, 
         (SendState::None, Ok(())) => Verdict::Resume("未执行且仍有效".to_string()),
         (SendState::None, Err(why)) => Verdict::Abandon(format!("未执行但已失效：{why}")),
         (SendState::Unreadable(detail), _) => pause("send-unresolved", detail.clone(), true),
-        (_, _) => pause("inconsistent-state", "回合未提交到 DSH，却已有发送批次；状态矛盾，交管理员", true),
+        (_, _) => pause("inconsistent-state", "回合未提交执行，却已有发送批次；状态矛盾，交管理员", true),
     };
     if turn.attempts.is_empty() {
         return not_executed(validity);
     }
-    let Some(probe) = probe else {
-        return Verdict::Defer("尚未核对".to_string());
-    };
-    match probe {
-        PromptProbe::Unreachable(why) => Verdict::Defer(why.clone()),
-        PromptProbe::NotFound { proved: false } => pause(
-            "dsh-history-incomplete",
-            "DSH 日志被截断且队列里没有这条 prompt，无法证明它没有执行",
-            true,
-        ),
-        PromptProbe::NotFound { proved: true } | PromptProbe::SessionGone | PromptProbe::RemovedFromQueue => {
-            not_executed(validity)
+    match sends {
+        SendState::Unresolved(detail) | SendState::Unreadable(detail) => {
+            return pause("send-unresolved", detail.clone(), true);
         }
-        PromptProbe::Queued => Verdict::Reattach,
-        PromptProbe::Turn(TurnFacts { ended: None, .. }) => Verdict::Reattach,
-        PromptProbe::Turn(TurnFacts { ended: Some(ended), tools, .. }) => {
-            match sends {
-                SendState::Unresolved(detail) => return pause("send-unresolved", detail.clone(), false),
-                SendState::Unreadable(detail) => return pause("send-unresolved", detail.clone(), true),
-                _ => {}
-            }
-            match kind_of_end(ended) {
-                "completed" => Verdict::Complete("DSH 已完成该回合".to_string()),
-                "error" => {
-                    if tools.is_empty() && *sends == SendState::None {
-                        match validity {
-                            Ok(()) => Verdict::Resume("DSH 回合出错收尾，没有工具调用和发送，可安全重做".to_string()),
-                            Err(why) => Verdict::Abandon(format!("回合出错收尾且已失效：{why}")),
-                        }
-                    } else {
-                        Verdict::Fail("DSH 回合出错收尾，且已有工具调用或发送，不重做".to_string())
-                    }
-                }
-                other => Verdict::Cancel(format!("DSH 回合以 {other} 收尾")),
-            }
-        }
+        SendState::None | SendState::Settled => {}
     }
-}
-
-fn dsh_base(context: &RuntimeContext) -> Result<String, String> {
-    context
-        .dependency_url("dsh")
-        .map(str::to_string)
-        .ok_or_else(|| "runtime DSH dependency is unavailable".to_string())
-}
-
-fn wait_secs(cfg: &Value) -> u64 {
-    cfg.pointer("/socialV2/recovery/waitSecs")
-        .and_then(Value::as_u64)
-        .map(|v| v.clamp(1, 3600))
-        .unwrap_or(DEFAULT_WAIT_SECS)
+    if turn.finalization_claim().is_some() {
+        return Verdict::Complete("recorded outcome preserved".into());
+    }
+    pause(
+        "dsh-retired",
+        "DSH 后端已退役，无法核实该历史回合状态；请确认后手动恢复或放弃",
+        true,
+    )
 }
 
 /// Same session mapping, same token epoch, conversation still allowed.
@@ -563,14 +492,6 @@ fn validity(context: &RuntimeContext, cfg: &Value, turn: &Turn) -> Result<(), St
 /// The ledger recorded something at or before `at_ms`, so a turn started then would be in it.
 pub fn ledger_covers(records: &[Value], at_ms: i64) -> bool {
     records.iter().filter_map(|r| r.get("t").and_then(Value::as_i64)).min().is_some_and(|first| first <= at_ms)
-}
-
-/// 恢复核对时把 DSH 账本事实（快照里的历史 usage 与基线）补写进账本：已记过的按序号跳过，不重复计费。
-fn record_harvest(context: &crate::runtime::RuntimeContext, key: &str, session: &str, harvest: &crate::dsh::UsageHarvest) {
-    let rows = crate::ledger::harvest_candidates(Some(key), session, harvest, now());
-    if let Err(error) = crate::ledger::append_planned(context, &rows) {
-        println!("[recovery] 回合核对时补记账本失败：{error}");
-    }
 }
 
 fn now() -> i64 {
@@ -721,8 +642,9 @@ fn rearm_reserved2_if_needed(
 
 /// Apply one verdict. The ledger record comes first and is the commit point: if it cannot be
 /// written nothing is settled or queued for replay (fail closed), and the next pass retries.
-fn apply(context: &RuntimeContext, cfg: &Value, journal: &Journal, turn: &Turn, verdict: &Verdict, facts: Option<&TurnFacts>) {
-    apply_at(context, cfg, journal, turn, verdict, facts, None);
+#[cfg(test)]
+fn apply(context: &RuntimeContext, cfg: &Value, journal: &Journal, turn: &Turn, verdict: &Verdict) {
+    apply_at(context, cfg, journal, turn, verdict, None);
 }
 
 fn apply_at(
@@ -731,11 +653,9 @@ fn apply_at(
     journal: &Journal,
     turn: &Turn,
     verdict: &Verdict,
-    facts: Option<&TurnFacts>,
     live_cutoff: Option<i64>,
 ) {
-    // A DSH probe can finish after the owner or expiry resolved this turn. Serialize the
-    // commit and its hand-back with resolutions; a stale verdict must never replay it.
+    // Serialize the commit and its hand-back with operator resolutions; a stale verdict must never replay it.
     let current = resolution_gate(context).and_then(|gate| {
         let records = turn_ledger::read_records(context).map_err(|e| (503, e))?;
         let (turns, _) = turn_ledger::fold(&records);
@@ -781,10 +701,6 @@ fn apply_at(
             log(&message);
         }
     };
-    if let Some(facts) = facts {
-        let _ = recorder.tools(facts.tools.iter().map(|t| t.to_json()).collect());
-        let _ = recorder.dsh_turn(&facts.rpc_id, facts.dsh_turn);
-    }
     // A crash can leave cancellation intent without its handler's terminal write.
     // Only a proven terminal verdict can take over; unknown work/sends stay held.
     if matches!(verdict, Verdict::Resume(_) | Verdict::Abandon(_) | Verdict::Complete(_) | Verdict::Fail(_) | Verdict::Cancel(_)) {
@@ -911,7 +827,6 @@ fn apply_at(
                 format!("已核实取消：{why}"),
             );
         }
-        Verdict::Reattach | Verdict::Defer(_) => {}
         Verdict::Pause { reason, detail, rotate } => {
             if *rotate {
                 if let Err(error) =
@@ -1028,65 +943,9 @@ impl Pass<'_> {
         true
     }
 
-    async fn assess_non_harness(
-        &self,
-        turn: &Turn,
-        turns: &[Turn],
-        outbox: &Result<Vec<Value>, String>,
-    ) -> Option<(Verdict, Option<TurnFacts>)> {
-        // Intent can survive a crash before the cancelling handler revokes authority.
-        // Revoke before any probe/wait, without claiming that the work has ended.
-        if !self.revoke_cancel_requested(turn) {
-            return None;
-        }
-        let sends = self.sends_of(turn, turns, outbox);
+    fn reconcile_non_harness(&self, turn: &Turn, sends: &SendState) -> Verdict {
         let check = validity(self.context, self.cfg, turn);
-        let probe = if turn.attempts.is_empty() || turn.attempts.iter().any(|a| a.rpc_id.starts_with("cli:")) {
-            None
-        } else {
-            let session = turn.attempts.last().map(|a| a.session_id.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| turn.session_id.clone());
-            let rpc_ids: Vec<String> = turn.attempts.iter().map(|a| a.rpc_id.clone()).collect();
-            match dsh_base(self.context).and_then(|base| Rpc::connect(self.context, &base)) {
-                Ok(rpc) => {
-                    let (probe, harvest) = crate::dsh::probe_prompt_harvest(&rpc, &session, &rpc_ids).await;
-                    record_harvest(self.context, &turn.key, &session, &harvest);
-                    Some(probe)
-                }
-                Err(error) => Some(PromptProbe::Unreachable(error)),
-            }
-        };
-        let verdict = decide(turn, probe.as_ref(), &sends, check);
-        let facts = match &probe {
-            Some(PromptProbe::Turn(facts)) => Some(facts.clone()),
-            _ => None,
-        };
-        Some((verdict, facts))
-    }
-
-    fn apply_non_harness_verdict(
-        &self,
-        journal: Option<&Journal>,
-        turn: &Turn,
-        verdict: &Verdict,
-        facts: Option<&TurnFacts>,
-    ) {
-        match verdict {
-            Verdict::Reattach => self.reattach(turn),
-            Verdict::Defer(why) => {
-                if !(turn.state == State::Paused && turn.pause_reason == "dsh-unreachable") {
-                    let recorder = Recorder::attach(self.context, &turn.id, &turn.key);
-                    let _ = recorder.unknown("dsh-unreachable", why);
-                    println!("[recovery] 回合 {} 暂时无法向 DSH 核对，稍后重试：{why}", turn.id);
-                }
-            }
-            other => {
-                if let Some(journal) = journal {
-                    apply(self.context, self.cfg, journal, turn, other, facts);
-                } else if let Ok(journal) = Journal::open(self.context) {
-                    apply(self.context, self.cfg, &journal, turn, other, facts);
-                }
-            }
-        }
+        decide(turn, sends, check)
     }
 
     async fn reconcile_at(
@@ -1097,62 +956,16 @@ impl Pass<'_> {
         outbox: &Result<Vec<Value>, String>,
         live_cutoff: Option<i64>,
     ) {
-        if turn.backend == "harness" {
-            // Intent can survive a crash before the cancelling handler revokes authority.
-            // Revoke before any probe/wait, without claiming that the work has ended.
-            if !self.revoke_cancel_requested(turn) {
-                return;
-            }
-            let sends = self.sends_of(turn, turns, outbox);
-            let verdict = self.reconcile_harness(turn, &sends);
-            apply_at(self.context, self.cfg, journal, turn, &verdict, None, live_cutoff);
+        if !self.revoke_cancel_requested(turn) {
             return;
         }
-        if let Some((verdict, facts)) = self.assess_non_harness(turn, turns, outbox).await {
-            self.apply_non_harness_verdict(Some(journal), turn, &verdict, facts.as_ref());
-        }
-    }
-
-    /// Wait for DSH to finish a turn that was running or queued when the bridge went down.
-    fn reattach(&self, turn: &Turn) {
-        {
-            let mut active = active_turns().lock().unwrap_or_else(|p| p.into_inner());
-            if !active.insert(turn.id.clone()) {
-                return;
-            }
-        }
-        let recorder = Recorder::attach(self.context, &turn.id, &turn.key);
-        let _ = recorder.reattach();
-        let context = self.context.clone();
-        let cfg = self.cfg.clone();
-        let turn = turn.clone();
-        println!("[recovery] 回合 {} ({}) 仍在 DSH 运行或排队，重新接入等待，不重投", turn.id, turn.key);
-        tokio::spawn(async move {
-            let session = turn.attempts.last().map(|a| a.session_id.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| turn.session_id.clone());
-            let rpc_ids: Vec<String> = turn.attempts.iter().map(|a| a.rpc_id.clone()).collect();
-            let outcome = match dsh_base(&context).and_then(|base| Rpc::connect(&context, &base)) {
-                Ok(rpc) => crate::dsh::wait_prompt_outcome(&rpc, &session, &rpc_ids, Duration::from_secs(wait_secs(&cfg)))
-                    .await
-                    .map(|(probe, harvest)| {
-                        record_harvest(&context, &turn.key, &session, &harvest);
-                        probe
-                    }),
-                Err(error) => Err(error),
-            };
-            if let Ok(journal) = Journal::open(&context) {
-                let sends = reattach_sends(&context, &cfg, &turn);
-                let facts = match &outcome {
-                    Ok(PromptProbe::Turn(facts)) => Some(facts.clone()),
-                    _ => None,
-                };
-                let verdict = match outcome {
-                    Ok(probe) => decide(&turn, Some(&probe), &sends, validity(&context, &cfg, &turn)),
-                    Err(error) => pause("dsh-turn-unresolved", format!("重新接入后仍未等到回合结束：{error}"), true),
-                };
-                apply(&context, &cfg, &journal, &turn, &verdict, facts.as_ref());
-            }
-            active_turns().lock().unwrap_or_else(|p| p.into_inner()).remove(&turn.id);
-        });
+        let sends = self.sends_of(turn, turns, outbox);
+        let verdict = if turn.backend == "harness" {
+            self.reconcile_harness(turn, &sends)
+        } else {
+            self.reconcile_non_harness(turn, &sends)
+        };
+        apply_at(self.context, self.cfg, journal, turn, &verdict, live_cutoff);
     }
 
     /// Act on administrator decisions: `retry` hands the paused turn's events back, `abandon`
@@ -1391,18 +1204,6 @@ fn first_reported_in(seen: &Mutex<HashSet<String>>, context: &RuntimeContext, ev
 
 /// What a re-attached turn has sent. An unreadable turn ledger or send ledger leaves the sends
 /// unknown (the turn pauses as `send-unresolved`); an empty read must never stand in for a failure.
-fn reattach_sends(context: &RuntimeContext, cfg: &Value, turn: &Turn) -> SendState {
-    let records = match turn_ledger::read_records(context) {
-        Ok(records) => records,
-        Err(error) => return SendState::Unreadable(format!("回合账本无法读取，已发送内容未知：{error}")),
-    };
-    let (turns, _) = turn_ledger::fold(&records);
-    let outbox = crate::send_outbox::read_records(context);
-    Pass { context, cfg }.sends_of(turn, &turns, &outbox)
-}
-
-/// Turns that were left open (or waiting for DSH) by an earlier process: begun at or before `cutoff`,
-/// the instant this process started. A turn begun later belongs to the live process.
 fn startup_turns(records: &[Value], cutoff: i64) -> HashSet<String> {
     turn_ledger::fold(records)
         .0
@@ -1430,10 +1231,10 @@ pub fn spawn(context: RuntimeContext) {
         }
     };
     if let Some(startup) = startup.as_ref().filter(|s| !s.is_empty()) {
-        println!("[recovery] 启动时有 {} 个未完成回合，先向 DSH 与发送账本核对", startup.len());
+        println!("[recovery] 启动时有 {} 个未完成回合，先向存储与发送账本核对", startup.len());
     }
     // Own thread and runtime: the journal connection is not `Sync`, so this loop cannot live on the
-    // main multi-thread runtime. Re-attached turns spawn onto this runtime's own handle.
+    // main multi-thread runtime.
     std::thread::spawn(move || {
         let Ok(runtime) = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build() else {
             println!("[recovery] ❌ 无法创建恢复任务的运行时");
@@ -1578,17 +1379,7 @@ struct RecoveryState {
     abandoned_closed: HashSet<String>,
 }
 
-struct ActiveTurnGuard(Option<String>);
-
-impl Drop for ActiveTurnGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.0.take() {
-            active_turns().lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-        }
-    }
-}
-
-async fn reconcile_harness_turns(
+async fn reconcile_startup_turns(
     pass: &Pass<'_>,
     journal: &Journal,
     turns: &[Turn],
@@ -1598,7 +1389,7 @@ async fn reconcile_harness_turns(
 ) -> bool {
     let startup = state.startup.as_ref().expect("startup initialized before reconciliation");
     let mut reconciled = false;
-    for turn in turns.iter().filter(|t| t.backend == "harness") {
+    for turn in turns {
         let working = startup.contains(&turn.id)
             && (turn.state.is_open() || (turn.state == State::Paused && turn.pause_reason == "dsh-unreachable"));
         if !working {
@@ -1620,90 +1411,6 @@ async fn reconcile_harness_turns(
     reconciled
 }
 
-type SharedDshSnapshot = (Arc<Vec<Turn>>, Arc<Result<Vec<Value>, String>>);
-
-fn get_or_init_dsh_snapshot(
-    slot: &mut Option<SharedDshSnapshot>,
-    turns: &[Turn],
-    outbox: &Result<Vec<Value>, String>,
-) -> SharedDshSnapshot {
-    let (shared_turns, shared_outbox) = slot.get_or_insert_with(|| {
-        (Arc::new(turns.to_vec()), Arc::new(outbox.clone()))
-    });
-    (Arc::clone(shared_turns), Arc::clone(shared_outbox))
-}
-
-fn spawn_dsh_reconcile_turns(
-    context: &RuntimeContext,
-    cfg: &Value,
-    turns: &[Turn],
-    outbox: &Result<Vec<Value>, String>,
-    state: &mut RecoveryState,
-) -> Option<SharedDshSnapshot> {
-    let startup = state.startup.as_ref().expect("startup initialized before reconciliation");
-    let mut shared_snapshot: Option<SharedDshSnapshot> = None;
-    for turn in turns.iter().filter(|t| t.backend != "harness") {
-        let working = startup.contains(&turn.id)
-            && (turn.state.is_open() || (turn.state == State::Paused && turn.pause_reason == "dsh-unreachable"));
-        if !working {
-            continue;
-        }
-        if turn.state == State::Paused {
-            let tried = state.last_try.get(&turn.id).copied().unwrap_or(0);
-            if now() - tried < UNREACHABLE_RETRY_MS {
-                continue;
-            }
-        }
-        let Ok(permit) = dsh_probe_semaphore().clone().try_acquire_owned() else {
-            continue;
-        };
-        {
-            let mut active = active_turns().lock().unwrap_or_else(|p| p.into_inner());
-            if !active.insert(turn.id.clone()) {
-                continue;
-            }
-        }
-        state.last_try.insert(turn.id.clone(), now());
-        let context = context.clone();
-        let cfg = cfg.clone();
-        let turn = turn.clone();
-        let (turns, outbox) = get_or_init_dsh_snapshot(&mut shared_snapshot, turns, outbox);
-        tokio::spawn(async move {
-            let _permit = permit;
-            let mut guard = ActiveTurnGuard(Some(turn.id.clone()));
-            let context_bg = context.clone();
-            let cfg_bg = cfg.clone();
-            let turn_bg = turn.clone();
-            let assessed = tokio::task::spawn_blocking(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                    println!("[recovery] ❌ 无法为回合 {} 创建 DSH 核对运行时", turn_bg.id);
-                    return None;
-                };
-                let pass = Pass { context: &context_bg, cfg: &cfg_bg };
-                match rt.block_on(pass.assess_non_harness(&turn_bg, &turns, &outbox)) {
-                    Some((Verdict::Reattach, _)) => Some(true),
-                    Some((verdict, facts)) => {
-                        pass.apply_non_harness_verdict(None, &turn_bg, &verdict, facts.as_ref());
-                        Some(false)
-                    }
-                    None => Some(false),
-                }
-            })
-            .await;
-            if matches!(assessed, Ok(Some(true))) {
-                // Release the reconcile guard and probe permit before reattach re-claims `turn.id` in active_turns().
-                drop(guard);
-                drop(_permit);
-                let pass = Pass { context: &context, cfg: &cfg };
-                pass.reattach(&turn);
-                return;
-            }
-            let _ = &mut guard;
-        });
-    }
-    shared_snapshot
-}
-
 async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mut RecoveryState) {
     if let (Ok(cfg), Ok(journal), Ok(records)) =
         (context.load_config(), Journal::open(context), turn_ledger::read_records(context))
@@ -1711,7 +1418,7 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
         if state.startup.is_none() {
             let set = startup_turns(&records, started_at);
             if !set.is_empty() {
-                println!("[recovery] 启动时有 {} 个未完成回合，先向 DSH 与发送账本核对", set.len());
+                println!("[recovery] 启动时有 {} 个未完成回合，先向存储与发送账本核对", set.len());
             }
             state.startup = Some(set);
         }
@@ -1754,7 +1461,6 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
         };
         let outbox = crate::send_outbox::read_records(context);
         let pass = Pass { context, cfg: &cfg };
-        // Re-arm already-settled harness conversations before any slow DSH probe can block the pass.
         rearm_startup_terminal_sleeps(
             context,
             &cfg,
@@ -1763,10 +1469,9 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
             state.startup.as_ref().expect("startup initialized"),
             &mut state.terminal_rearm_done,
         );
-        // Reconcile harness turns synchronously before spawning non-blocking DSH recovery tasks.
-        let harness_reconciled =
-            reconcile_harness_turns(&pass, &journal, &turns, &outbox, started_at, state).await;
-        let (records, turns) = if harness_reconciled {
+        let reconciled =
+            reconcile_startup_turns(&pass, &journal, &turns, &outbox, started_at, state).await;
+        let (records, turns) = if reconciled {
             let Ok(records) = turn_ledger::read_records(context) else { return };
             let (turns, _) = turn_ledger::fold(&records);
             rearm_startup_terminal_sleeps(
@@ -1781,7 +1486,6 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
         } else {
             (records, turns)
         };
-        let _ = spawn_dsh_reconcile_turns(context, &cfg, &turns, &outbox, state);
         let startup = state.startup.as_ref().expect("startup initialized");
         pass.resolutions(&journal, &turns, &records);
         pass.release_held(&journal, &turns, &records);
@@ -1853,7 +1557,7 @@ mod tests {
             recorder.verified("cancel-requested", "turnTimeout").unwrap();
             let pending = turn(crate::turn_ledger::read_records(&context).unwrap());
             let cfg = context.load_config().unwrap();
-            apply(&context, &cfg, &journal, &pending, &verdict, None);
+            apply(&context, &cfg, &journal, &pending, &verdict);
             let records = crate::turn_ledger::read_records(&context).unwrap();
             let ended = turn(records.clone());
             assert_eq!(ended.state, State::Cancelled, "{verdict:?}: {records:?}");
@@ -1886,7 +1590,7 @@ mod tests {
         journal.mark_processing(std::slice::from_ref(&input), 2).unwrap();
         let paused = Recorder::begin(&context, key, "dsh", "atMention", "earlier", &[], None).unwrap();
         paused.unknown("send-unresolved", "fixture").unwrap();
-        let mut pipe = crate::pipeline::Pipeline::new_without_dsh(&context, &cfg, true).unwrap();
+        let mut pipe = crate::pipeline::Pipeline::new(&context, &cfg, true).unwrap();
         pipe.note_turn("atMention", std::slice::from_ref(&input));
         pipe.expect_dispatch_deadline(10);
         let clock_context = context.clone();
@@ -1998,7 +1702,7 @@ mod tests {
         crate::turn_ledger::append_record(&context, &lease).unwrap();
         let t = turn(vec![begin, lease]);
         let cfg = context.load_config().unwrap();
-        apply(&context, &cfg, &journal, &t, &Verdict::Resume("never submitted".into()), None);
+        apply(&context, &cfg, &journal, &t, &Verdict::Resume("never submitted".into()));
         assert_eq!(context.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"], previous["wakeConfig"]["sleepUntil"], "timer-only recovery has no inbound event to replay");
         assert_eq!(fold(&crate::turn_ledger::read_records(&context).unwrap()).0[0].state, State::Resumed);
         drop(journal);
@@ -2569,7 +2273,7 @@ mod tests {
         // Force a transient rearm failure before ledger abandonment: apply() keeps the turn open, then retries once recovered.
         std::fs::write(root_pre_abandon.join("data/mode.json"), "{broken").unwrap();
         let pre_turns = fold(&turn_ledger::read_records(&pre_ctx).unwrap()).0;
-        apply(&pre_ctx, &pre_cfg, &pre_journal, &pre_turns[0], &Verdict::Abandon("token changed".into()), None);
+        apply(&pre_ctx, &pre_cfg, &pre_journal, &pre_turns[0], &Verdict::Abandon("token changed".into()));
         assert_eq!(
             fold(&turn_ledger::read_records(&pre_ctx).unwrap()).0.remove(0).state,
             State::Begun,
@@ -2854,178 +2558,6 @@ mod tests {
         assert!(
             state["conversations"]["group:2"]["wakeConfig"]["sleepUntil"].is_null(),
             "unrelated open startup turn group:2 must not be re-armed before settling"
-        );
-    }
-
-    #[tokio::test]
-    async fn ticket297_recovery_pass_sweeps_harness_before_dsh_probe() {
-        use std::io::{BufRead, Read, Write};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let dsh_url = format!("http://{}", listener.local_addr().unwrap());
-        let stop = Arc::new(AtomicBool::new(false));
-        let follow_probed = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let follow_probed_srv = Arc::clone(&follow_probed);
-        let server = std::thread::spawn(move || {
-            let mut held_streams = Vec::new();
-            while !stop_srv.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).unwrap();
-                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-                        let mut first_line = String::new();
-                        let _ = reader.read_line(&mut first_line);
-                        let mut length = 0usize;
-                        loop {
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                break;
-                            }
-                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                                length = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                        if first_line.starts_with("POST ") {
-                            let mut body = vec![0; length];
-                            let _ = reader.read_exact(&mut body);
-                            let reply = r#"{"type":"server-response","ok":true,"payload":{"result":null}}"#;
-                            let _ = write!(
-                                stream,
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                                reply.len()
-                            );
-                        } else {
-                            follow_probed_srv.store(true, Ordering::Relaxed);
-                            held_streams.push(stream);
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let cfg = json!({
-            "consoleToken": "synthetic-review-token-297",
-            "allow": {"groups": [1, 2, 3]},
-            "harness": {"model": "fake-chat"},
-            "socialV2": {"wake": {"recommendedSleepMinMs": 60_000, "recommendedSleepMaxMs": 60_000}},
-        });
-        let root = crate::runtime::tests::runtime_fixture(
-            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-297-preloop-sweep-")),
-            &cfg,
-            &json!({"dsh": dsh_url, "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
-        );
-        std::fs::create_dir_all(root.0.join("user/dsh")).unwrap();
-        std::fs::write(
-            root.0.join("user/dsh/.credentials.yaml"),
-            "secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
-        )
-        .unwrap();
-        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-        let future_iso = crate::sticker::iso_at(now() + 300_000);
-        let wake_cfg = json!({
-            "mode": "diving",
-            "infinite": false,
-            "sleepUntil": null,
-            "triggers": {"atMention": true},
-            "confirmedAt": 1,
-            "lastWakeAt": 10,
-            "wakeCount": 1
-        });
-        std::fs::write(
-            root.0.join("data/social-v2.json"),
-            json!({
-                "conversations": {
-                    "group:1": {"agentToken": "tok-297-g1", "wakeTimes": [10], "wakeConfig": wake_cfg},
-                    "group:2": {"agentToken": "tok-297-g2", "wakeTimes": [10], "wakeConfig": wake_cfg},
-                    "group:3": {"agentToken": "tok-297-g3", "wakeTimes": [10], "wakeConfig": wake_cfg}
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let context = RuntimeContext::from_root(&root.0).unwrap();
-        let _journal = Journal::open(&context).unwrap();
-
-        // Write the slow DSH turn FIRST in turns.jsonl so sequential order would block on it.
-        let rec2 = Recorder::begin_reserved2(
-            &context,
-            "group:2",
-            "dsh",
-            "timeout",
-            &crate::send_outbox::token_epoch("tok-297-g2"),
-            &[],
-        )
-        .unwrap();
-        rec2.attempt("rpc-297-dsh", "sess-297-dsh").unwrap();
-
-        let rec1 = Recorder::begin_reserved2(
-            &context,
-            "group:1",
-            "harness",
-            "timeout",
-            &crate::send_outbox::token_epoch("tok-297-g1"),
-            &[],
-        )
-        .unwrap();
-        rec1.wake_claim(&json!({
-            "at": 10,
-            "previous": {
-                "wakeConfig": {"confirmedAt": 1, "infinite": false, "sleepUntil": future_iso}
-            }
-        }))
-        .unwrap();
-        rec1.end("completed", "ok").unwrap();
-
-        let rec3 = Recorder::begin_reserved2(
-            &context,
-            "group:3",
-            "harness",
-            "timeout",
-            &crate::send_outbox::token_epoch("tok-297-g3"),
-            &[],
-        )
-        .unwrap();
-        rec3.wake_claim(&json!({
-            "at": 10,
-            "previous": {
-                "wakeConfig": {"confirmedAt": 1, "infinite": false, "sleepUntil": future_iso}
-            }
-        }))
-        .unwrap();
-
-        let cutoff = now() + 500;
-        let startup = startup_turns(&turn_ledger::read_records(&context).unwrap(), cutoff);
-        assert!(startup.contains(&rec2.id));
-        assert!(startup.contains(&rec3.id));
-
-        let _ = tokio::time::timeout(
-            Duration::from_millis(500),
-            recovery_loop(context.clone(), Some(startup), cutoff),
-        )
-        .await;
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = server.join();
-
-        let state = context.read_social_state().unwrap();
-        assert_eq!(
-            state["conversations"]["group:1"]["wakeConfig"]["sleepUntil"].as_str(),
-            Some(future_iso.as_str()),
-            "settled harness group:1 must re-arm before unrelated group:2 DSH probe blocks"
-        );
-        assert_eq!(
-            state["conversations"]["group:3"]["wakeConfig"]["sleepUntil"].as_str(),
-            Some(future_iso.as_str()),
-            "open harness group:3 must reconcile and re-arm before unrelated group:2 DSH probe blocks"
         );
     }
 
@@ -3333,359 +2865,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ticket297_persistent_harness_err_does_not_starve_dsh_recovery() {
-        use std::io::{BufRead, Read, Write};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
-        let _probe_lock = dsh_probe_test_lock().lock().await;
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let dsh_url = format!("http://{}", listener.local_addr().unwrap());
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let server = std::thread::spawn(move || {
-            while !stop_srv.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).unwrap();
-                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-                        let mut first_line = String::new();
-                        let _ = reader.read_line(&mut first_line);
-                        let mut length = 0usize;
-                        loop {
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                break;
-                            }
-                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                                length = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                        if first_line.starts_with("POST ") {
-                            let mut body = vec![0; length];
-                            let _ = reader.read_exact(&mut body);
-                            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                            let rpc_id = req["rpcId"].as_str().unwrap_or("");
-                            let reply = json!({
-                                "type": "server-response",
-                                "rpcId": rpc_id,
-                                "result": {
-                                    "ok": false,
-                                    "error": {"code": "session-not-found", "message": "gone"}
-                                }
-                            })
-                            .to_string();
-                            let _ = write!(
-                                stream,
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                                reply.len()
-                            );
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let cfg = json!({
-            "consoleToken": "synthetic-review-token-297",
-            "allow": {"groups": [1, 2]},
-            "harness": {"model": "fake-chat"},
-            "socialV2": {"wake": {"recommendedSleepMinMs": 60_000, "recommendedSleepMaxMs": 60_000}},
-        });
-        let root = crate::runtime::tests::runtime_fixture(
-            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-297-dsh-nonstarving-")),
-            &cfg,
-            &json!({"dsh": dsh_url, "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
-        );
-        std::fs::create_dir_all(root.0.join("user/dsh")).unwrap();
-        std::fs::write(
-            root.0.join("user/dsh/.credentials.yaml"),
-            "secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
-        )
-        .unwrap();
-        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-        let future_iso = crate::sticker::iso_at(now() + 300_000);
-        let wake_cfg = json!({
-            "mode": "diving",
-            "infinite": false,
-            "sleepUntil": null,
-            "triggers": {"atMention": true},
-            "confirmedAt": 1,
-            "lastWakeAt": 10,
-            "wakeCount": 1
-        });
-        std::fs::write(
-            root.0.join("data/social-v2.json"),
-            json!({
-                "conversations": {
-                    "group:1": {"agentToken": "tok-297-g1", "wakeTimes": [10], "wakeConfig": wake_cfg},
-                    "group:2": {"agentToken": "tok-297-g2", "wakeTimes": [10], "wakeConfig": wake_cfg}
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let context = RuntimeContext::from_root(&root.0).unwrap();
-        let _journal = Journal::open(&context).unwrap();
-
-        let rec1 = Recorder::begin_reserved2(
-            &context,
-            "group:1",
-            "harness",
-            "timeout",
-            &crate::send_outbox::token_epoch("tok-297-g1"),
-            &[],
-        )
-        .unwrap();
-        rec1.wake_claim(&json!({
-            "at": 10,
-            "previous": {
-                "wakeConfig": {"confirmedAt": 1, "infinite": false, "sleepUntil": future_iso}
-            }
-        }))
-        .unwrap();
-        rec1.end("completed", "ok").unwrap();
-
-        let rec2 = Recorder::begin_reserved2(
-            &context,
-            "group:2",
-            "dsh",
-            "timeout",
-            &crate::send_outbox::token_epoch("tok-297-g2"),
-            &[],
-        )
-        .unwrap();
-        rec2.attempt("rpc-297-dsh", "sess-297-dsh").unwrap();
-
-        // Persistent social-state error causes group:1's startup rearm to fail (!rearm_ok).
-        std::fs::write(root.0.join("data/social-v2.json"), "{broken").unwrap();
-        let cutoff = now() + 500;
-        let startup = startup_turns(&turn_ledger::read_records(&context).unwrap(), cutoff);
-        assert!(startup.contains(&rec2.id));
-        let mut state = RecoveryState { startup: Some(startup), ..Default::default() };
-
-        run_recovery_pass(&context, cutoff, &mut state).await;
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            let turns = fold(&turn_ledger::read_records(&context).unwrap()).0;
-            if turns.iter().any(|t| t.id == rec2.id && !t.state.is_open()) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = server.join();
-
-        let turns = fold(&turn_ledger::read_records(&context).unwrap()).0;
-        assert!(
-            turns.iter().any(|t| t.id == rec2.id && !t.state.is_open()),
-            "group:2 DSH turn must settle even when group:1 harness rearm persistently errors"
-        );
-    }
-
-    fn dsh_probe_test_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
-
-    #[test]
-    fn ticket297_blocking_dsh_probe_does_not_starve_single_worker_harness_pass() {
-        let _probe_lock = dsh_probe_test_lock().blocking_lock();
-        use std::io::{BufRead, Read, Write};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let dsh_url = format!("http://{}", listener.local_addr().unwrap());
-        let stop = Arc::new(AtomicBool::new(false));
-        let probe_in_flight = Arc::new(AtomicBool::new(false));
-        let probe_finished = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let in_flight_srv = Arc::clone(&probe_in_flight);
-        let finished_srv = Arc::clone(&probe_finished);
-        let server = std::thread::spawn(move || {
-            while !stop_srv.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).unwrap();
-                        stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-                        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-                        let mut first_line = String::new();
-                        let _ = reader.read_line(&mut first_line);
-                        let mut length = 0usize;
-                        loop {
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                break;
-                            }
-                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                                length = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                        if first_line.starts_with("POST ") {
-                            let mut body = vec![0; length];
-                            let _ = reader.read_exact(&mut body);
-                            in_flight_srv.store(true, Ordering::Release);
-                            for _ in 0..150 {
-                                if stop_srv.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(20));
-                            }
-                            finished_srv.store(true, Ordering::Release);
-                            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                            let rpc_id = req["rpcId"].as_str().unwrap_or("");
-                            let reply = json!({
-                                "type": "server-response",
-                                "rpcId": rpc_id,
-                                "result": {
-                                    "ok": false,
-                                    "error": {"code": "session-not-found", "message": "gone"}
-                                }
-                            })
-                            .to_string();
-                            let _ = write!(
-                                stream,
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                                reply.len()
-                            );
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let cfg = json!({
-            "consoleToken": "synthetic-review-token-297",
-            "allow": {"groups": [1, 2]},
-            "harness": {"model": "fake-chat"},
-            "socialV2": {"wake": {"recommendedSleepMinMs": 60_000, "recommendedSleepMaxMs": 60_000}},
-        });
-        let root = crate::runtime::tests::runtime_fixture(
-            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-297-blocking-probe-")),
-            &cfg,
-            &json!({"dsh": dsh_url, "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
-        );
-        std::fs::create_dir_all(root.0.join("user/dsh")).unwrap();
-        std::fs::write(
-            root.0.join("user/dsh/.credentials.yaml"),
-            "secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
-        )
-        .unwrap();
-        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-        let future_iso = crate::sticker::iso_at(now() + 300_000);
-        let wake_cfg = json!({
-            "mode": "diving",
-            "infinite": false,
-            "sleepUntil": null,
-            "triggers": {"atMention": true},
-            "confirmedAt": 1,
-            "lastWakeAt": 10,
-            "wakeCount": 1
-        });
-        let valid_social = json!({
-            "conversations": {
-                "group:1": {"agentToken": "tok-297-g1", "wakeTimes": [10], "wakeConfig": wake_cfg},
-                "group:2": {"agentToken": "tok-297-g2", "wakeTimes": [10], "wakeConfig": wake_cfg}
-            }
-        })
-        .to_string();
-        std::fs::write(root.0.join("data/social-v2.json"), &valid_social).unwrap();
-        let context = RuntimeContext::from_root(&root.0).unwrap();
-        let _journal = Journal::open(&context).unwrap();
-
-        let rec1 = Recorder::begin_reserved2(
-            &context,
-            "group:1",
-            "harness",
-            "timeout",
-            &crate::send_outbox::token_epoch("tok-297-g1"),
-            &[],
-        )
-        .unwrap();
-        rec1.wake_claim(&json!({
-            "at": 10,
-            "previous": {
-                "wakeConfig": {"confirmedAt": 1, "infinite": false, "sleepUntil": future_iso}
-            }
-        }))
-        .unwrap();
-        rec1.end("completed", "ok").unwrap();
-
-        let rec2 = Recorder::begin_reserved2(
-            &context,
-            "group:2",
-            "dsh",
-            "timeout",
-            &crate::send_outbox::token_epoch("tok-297-g2"),
-            &[],
-        )
-        .unwrap();
-        rec2.attempt("rpc-297-dsh", "sess-297-dsh").unwrap();
-
-        // Fail pass 1's startup rearm transiently so group:1 needs pass 2 while group:2's DSH probe is in flight.
-        std::fs::write(root.0.join("data/social-v2.json"), "{broken").unwrap();
-        let cutoff = now() + 500;
-        let startup = startup_turns(&turn_ledger::read_records(&context).unwrap(), cutoff);
-        assert!(startup.contains(&rec2.id));
-        let mut state = RecoveryState { startup: Some(startup), ..Default::default() };
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            run_recovery_pass(&context, cutoff, &mut state).await;
-            std::fs::write(root.0.join("data/social-v2.json"), &valid_social).unwrap();
-
-            let pass2 = tokio::time::timeout(Duration::from_millis(400), async {
-                while !probe_in_flight.load(Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                run_recovery_pass(&context, cutoff, &mut state).await;
-            })
-            .await;
-
-            assert!(
-                pass2.is_ok(),
-                "pass 2 on worker_threads(1) must finish in <400ms while DSH probe is in flight"
-            );
-            assert!(
-                !probe_finished.load(Ordering::Acquire),
-                "DSH probe must still be in flight when pass 2 finishes"
-            );
-        });
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = server.join();
-
-        assert!(
-            state.terminal_rearm_done.contains("group:1"),
-            "pass 2 must mark group:1 done once social-v2.json recovers"
-        );
-        let social = context.read_social_state().unwrap();
-        assert_eq!(
-            social["conversations"]["group:1"]["wakeConfig"]["sleepUntil"].as_str(),
-            Some(future_iso.as_str()),
-            "pass 2 must restore group:1's deadline without starving behind the DSH probe"
-        );
-    }
-
-    #[tokio::test]
     async fn ticket297_cancel_claim_recovery_preserves_replacement_epoch_wake() {
         // 1) Replacement epoch ep2 and its queued admin wake must stay untouched when T1 (ep1) settles.
         let fx = setup_submitted_harness_turn("her-297-epoch-revoke-", "reserved2", true, None, true);
@@ -3772,7 +2951,7 @@ mod tests {
             detail: "unresolved test".into(),
             rotate: true,
         };
-        apply_at(&fx.context, &fx.cfg, &fx.journal, &turns[0], &pause, None, None);
+        apply_at(&fx.context, &fx.cfg, &fx.journal, &turns[0], &pause, None);
 
         let paused = fold(&turn_ledger::read_records(&fx.context).unwrap()).0.remove(0);
         assert_eq!(paused.state, State::Paused);
@@ -3788,7 +2967,7 @@ mod tests {
         // Matching epoch still rotates on Verdict::Pause with rotate=true.
         let fx_match = setup_submitted_harness_turn("her-297-pause-match-", "reserved2", true, None, true);
         let turns_match = fold(&turn_ledger::read_records(&fx_match.context).unwrap()).0;
-        apply_at(&fx_match.context, &fx_match.cfg, &fx_match.journal, &turns_match[0], &pause, None, None);
+        apply_at(&fx_match.context, &fx_match.cfg, &fx_match.journal, &turns_match[0], &pause, None);
         assert_ne!(
             crate::social_state::token(&fx_match.context, "group:1").unwrap().as_deref(),
             Some("fixture-token-297"),
@@ -4511,218 +3690,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ticket297_dsh_reconcile_bounds_concurrency_and_shares_snapshot() {
-        use std::io::{BufRead, Read, Write};
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        struct ReleaseOnDrop(Arc<AtomicBool>, Arc<AtomicBool>);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-                self.1.store(true, Ordering::Relaxed);
-            }
-        }
-
-        let _probe_lock = dsh_probe_test_lock().blocking_lock();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let dsh_url = format!("http://{}", listener.local_addr().unwrap());
-        let hold_probes = Arc::new(AtomicBool::new(true));
-        let stop = Arc::new(AtomicBool::new(false));
-        let _release_guard = ReleaseOnDrop(Arc::clone(&hold_probes), Arc::clone(&stop));
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let hold_srv = Arc::clone(&hold_probes);
-        let stop_srv = Arc::clone(&stop);
-        let in_flight_srv = Arc::clone(&in_flight);
-        let server = std::thread::spawn(move || {
-            let mut handlers = Vec::new();
-            while !stop_srv.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let hold = Arc::clone(&hold_srv);
-                        let stop = Arc::clone(&stop_srv);
-                        let in_flight = Arc::clone(&in_flight_srv);
-                        handlers.push(std::thread::spawn(move || {
-                            stream.set_nonblocking(false).unwrap();
-                            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-                            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-                            let mut first_line = String::new();
-                            let _ = reader.read_line(&mut first_line);
-                            let mut length = 0usize;
-                            loop {
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                    break;
-                                }
-                                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                                    length = v.trim().parse().unwrap_or(0);
-                                }
-                            }
-                            if first_line.starts_with("POST ") {
-                                let mut body = vec![0; length];
-                                let _ = reader.read_exact(&mut body);
-                                in_flight.fetch_add(1, Ordering::AcqRel);
-                                while hold.load(Ordering::Acquire) && !stop.load(Ordering::Relaxed) {
-                                    std::thread::sleep(Duration::from_millis(10));
-                                }
-                                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                                let rpc_id = req["rpcId"].as_str().unwrap_or("");
-                                let reply = json!({
-                                    "type": "server-response",
-                                    "rpcId": rpc_id,
-                                    "result": {
-                                        "ok": false,
-                                        "error": {"code": "session-not-found", "message": "gone"}
-                                    }
-                                })
-                                .to_string();
-                                let _ = write!(
-                                    stream,
-                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                                    reply.len()
-                                );
-                                in_flight.fetch_sub(1, Ordering::AcqRel);
-                            }
-                        }));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-            for h in handlers {
-                let _ = h.join();
-            }
-        });
-
-        let cfg = json!({
-            "consoleToken": "synthetic-review-token-297",
-            "allow": {"groups": [1, 2, 3, 4, 5, 6]},
-        });
-        let root = crate::runtime::tests::runtime_fixture(
-            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-297-dsh-bound-")),
-            &cfg,
-            &json!({"dsh": dsh_url, "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
-        );
-        std::fs::create_dir_all(root.0.join("user/dsh")).unwrap();
-        std::fs::write(
-            root.0.join("user/dsh/.credentials.yaml"),
-            "secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
-        )
-        .unwrap();
-        let mut convs = serde_json::Map::new();
-        for g in 1..=6 {
-            convs.insert(format!("group:{g}"), json!({"agentToken": format!("tok-297-g{g}")}));
-        }
-        std::fs::write(root.0.join("data/social-v2.json"), json!({"conversations": convs}).to_string()).unwrap();
-        let context = RuntimeContext::from_root(&root.0).unwrap();
-        let _journal = Journal::open(&context).unwrap();
-
-        let empty_turns: Vec<Turn> = Vec::new();
-        let outbox = crate::send_outbox::read_records(&context);
-        let mut empty_state = RecoveryState { startup: Some(HashSet::new()), ..Default::default() };
-        assert!(
-            spawn_dsh_reconcile_turns(&context, &cfg, &empty_turns, &outbox, &mut empty_state).is_none(),
-            "spawn_dsh_reconcile_turns must not allocate a snapshot when no DSH turns are eligible"
-        );
-
-        let mut turn_ids = Vec::new();
-        for g in 1..=6 {
-            let tok = format!("tok-297-g{g}");
-            let rec = Recorder::begin_reserved2(
-                &context,
-                &format!("group:{g}"),
-                "dsh",
-                "timeout",
-                &crate::send_outbox::token_epoch(&tok),
-                &[],
-            )
-            .unwrap();
-            rec.attempt(&format!("rpc-297-{g}"), &format!("sess-297-{g}")).unwrap();
-            turn_ids.push(rec.id);
-        }
-
-        let turns = fold(&turn_ledger::read_records(&context).unwrap()).0;
-        let cutoff = now() + 500;
-        let startup = startup_turns(&turn_ledger::read_records(&context).unwrap(), cutoff);
-        let mut state = RecoveryState { startup: Some(startup), ..Default::default() };
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let (shared_turns, shared_outbox) =
-                spawn_dsh_reconcile_turns(&context, &cfg, &turns, &outbox, &mut state)
-                    .expect("expected shared Arc snapshot when spawning DSH probes");
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while std::time::Instant::now() < deadline && in_flight.load(Ordering::Acquire) < MAX_CONCURRENT_DSH_PROBES {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            // Allow any unbounded spawns a moment to hit active_turns() and the mock listener.
-            tokio::time::sleep(Duration::from_millis(60)).await;
-
-            assert_eq!(
-                Arc::strong_count(&shared_turns),
-                1 + MAX_CONCURRENT_DSH_PROBES,
-                "all spawned DSH probes must share one Arc<Vec<Turn>> snapshot"
-            );
-            assert_eq!(
-                Arc::strong_count(&shared_outbox),
-                1 + MAX_CONCURRENT_DSH_PROBES,
-                "all spawned DSH probes must share one Arc<Result<Vec<Value>, String>> outbox snapshot"
-            );
-            drop(shared_turns);
-            drop(shared_outbox);
-
-            let active_count = {
-                let active = active_turns().lock().unwrap_or_else(|p| p.into_inner());
-                turn_ids.iter().filter(|id| active.contains(*id)).count()
-            };
-            assert_eq!(active_count, MAX_CONCURRENT_DSH_PROBES);
-            assert_eq!(in_flight.load(Ordering::Acquire), MAX_CONCURRENT_DSH_PROBES);
-
-            hold_probes.store(false, Ordering::Release);
-            let settle_deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while std::time::Instant::now() < settle_deadline {
-                let current_turns = fold(&turn_ledger::read_records(&context).unwrap()).0;
-                if turn_ids
-                    .iter()
-                    .all(|id| current_turns.iter().any(|t| &t.id == id && !t.state.is_open()))
-                {
-                    break;
-                }
-                let _ = spawn_dsh_reconcile_turns(&context, &cfg, &current_turns, &outbox, &mut state);
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-            let active_deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while std::time::Instant::now() < active_deadline {
-                let drained = {
-                    let active = active_turns().lock().unwrap_or_else(|p| p.into_inner());
-                    turn_ids.iter().all(|id| !active.contains(id))
-                };
-                if drained {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        });
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = server.join();
-        let final_turns = fold(&turn_ledger::read_records(&context).unwrap()).0;
-        for id in &turn_ids {
-            assert!(
-                final_turns.iter().any(|t| &t.id == id && !t.state.is_open()),
-                "excess DSH turn {id} must settle once permits free"
-            );
-        }
-    }
-
     /// Ticket 24 second fix round (Codex 7): a revocation (or reset) voids work of the old epoch
     /// that recovery still holds: an administrator's pending `retry` of a paused turn and wakes held
     /// while that turn blocked the conversation. Re-granting access must not hand them back.
@@ -4771,110 +3738,29 @@ mod tests {
         json!({"k":"attempt","turn":"t1","t":11,"rpcId":rpc,"sessionId":"s1"})
     }
 
-    fn facts(ended: Option<Value>, tools: usize) -> PromptProbe {
-        PromptProbe::Turn(TurnFacts {
-            rpc_id: "r1".into(),
-            dsh_turn: 1,
-            ended,
-            tools: (0..tools)
-                .map(|i| crate::dsh::ToolFact { call_id: i.to_string(), name: "x".into(), done: true, ok: true, step: None })
-                .collect(),
-            text: String::new(),
-        })
-    }
-
     #[test]
-    fn a_turn_that_never_called_dsh_resumes_only_while_valid() {
+    fn a_turn_without_attempts_resumes_only_while_valid() {
         let t = turn(vec![begun()]);
-        assert!(matches!(decide(&t, None, &SendState::None, Ok(())), Verdict::Resume(_)));
-        assert!(matches!(decide(&t, None, &SendState::None, Err("reset".into())), Verdict::Abandon(_)));
+        assert!(matches!(decide(&t, &SendState::None, Ok(())), Verdict::Resume(_)));
+        assert!(matches!(decide(&t, &SendState::None, Err("reset".into())), Verdict::Abandon(_)));
     }
 
     #[test]
     fn hf136_fix1_recovery_preserves_the_first_claim_after_a_crash() {
         for (verdict, detail, expected) in [
-            ("completion-observed", "DSH completed", Verdict::Complete("ok".into())),
+            ("completion-observed", "turn completed", Verdict::Complete("recorded outcome preserved".into())),
             ("cancel-requested", "turnTimeout", Verdict::Cancel("turnTimeout".into())),
             ("cancel-requested", "observationSleep", Verdict::Complete("observationSleep".into())),
         ] {
             let t = turn(vec![begun(), attempt("r1"), json!({"k":"verified","turn":"t1","t":12,"verdict":verdict,"detail":detail})]);
-            // Completion and definite non-execution must both close the claimed turn,
-            // without replay. Unresolved evidence still pauses/defers normally.
-            let done = facts(Some(json!({"turn":1,"reason":{"kind":"completed"}})), 0);
-            for probe in [&done, &PromptProbe::SessionGone] {
-                let actual = decide(&t, Some(probe), &SendState::None, Ok(()));
-                if verdict == "completion-observed" { assert!(matches!(actual, Verdict::Complete(_)), "observed completion cannot replay: {actual:?}"); }
-                else { assert_eq!(actual, expected); }
+            let actual = decide(&t, &SendState::None, Ok(()));
+            if verdict == "completion-observed" {
+                assert!(matches!(actual, Verdict::Complete(_)), "observed completion cannot replay: {actual:?}");
+            } else {
+                assert_eq!(actual, expected);
             }
-            assert!(matches!(decide(&t, Some(&done), &SendState::Unresolved("unknown".into()), Ok(())), Verdict::Pause { .. }));
-            assert!(matches!(decide(&t, Some(&PromptProbe::Unreachable("offline".into())), &SendState::None, Ok(())), Verdict::Defer(_)));
+            assert!(matches!(decide(&t, &SendState::Unresolved("unknown".into()), Ok(())), Verdict::Pause { .. }));
         }
-    }
-
-    #[test]
-    fn a_completed_dsh_turn_is_never_redone() {
-        let t = turn(vec![begun(), attempt("r1")]);
-        let done = facts(Some(json!({"turn":1,"reason":{"kind":"completed"}})), 1);
-        assert!(matches!(decide(&t, Some(&done), &SendState::Settled, Ok(())), Verdict::Complete(_)));
-    }
-
-    #[test]
-    fn a_failed_turn_is_redone_only_without_tools_or_sends() {
-        let t = turn(vec![begun(), attempt("r1")]);
-        let err = json!({"turn":1,"reason":{"kind":"error","error":{"code":"x","message":"y"}}});
-        assert!(matches!(decide(&t, Some(&facts(Some(err.clone()), 0)), &SendState::None, Ok(())), Verdict::Resume(_)));
-        assert!(matches!(decide(&t, Some(&facts(Some(err.clone()), 2)), &SendState::None, Ok(())), Verdict::Fail(_)));
-        assert!(matches!(decide(&t, Some(&facts(Some(err), 0)), &SendState::Settled, Ok(())), Verdict::Fail(_)));
-    }
-
-    #[test]
-    fn running_or_queued_turns_are_reattached_not_resubmitted() {
-        let t = turn(vec![begun(), attempt("r1")]);
-        assert_eq!(decide(&t, Some(&facts(None, 0)), &SendState::None, Ok(())), Verdict::Reattach);
-        assert_eq!(decide(&t, Some(&PromptProbe::Queued), &SendState::None, Ok(())), Verdict::Reattach);
-    }
-
-    #[test]
-    fn unprovable_or_unreachable_states_never_resume() {
-        let t = turn(vec![begun(), attempt("r1")]);
-        assert!(matches!(
-            decide(&t, Some(&PromptProbe::NotFound { proved: false }), &SendState::None, Ok(())),
-            Verdict::Pause { rotate: true, .. }
-        ));
-        assert!(matches!(
-            decide(&t, Some(&PromptProbe::Unreachable("down".into())), &SendState::None, Ok(())),
-            Verdict::Defer(_)
-        ));
-        assert!(matches!(
-            decide(&t, Some(&PromptProbe::NotFound { proved: true }), &SendState::None, Ok(())),
-            Verdict::Resume(_)
-        ));
-    }
-
-    #[test]
-    fn unresolved_sends_pause_even_a_finished_turn() {
-        let t = turn(vec![begun(), attempt("r1")]);
-        let done = facts(Some(json!({"turn":1,"reason":{"kind":"completed"}})), 1);
-        let unresolved = SendState::Unresolved("batch b1".into());
-        assert!(matches!(decide(&t, Some(&done), &unresolved, Ok(())), Verdict::Pause { reason, .. } if reason == "send-unresolved"));
-    }
-
-    #[test]
-    fn gap_ledger_an_unreadable_turn_ledger_makes_the_reattached_turn_sends_unknown() {
-        let root = crate::install_root::development_root(std::env::temp_dir().join(crate::turn_ledger::mint_id("her-reattach-unreadable-")));
-        for dir in ["config", "data", "resources", "user/dsh"] { std::fs::create_dir_all(root.join(dir)).unwrap(); }
-        std::fs::write(root.join("config/config.json"), r#"{"consoleToken":"synthetic-review-token-abcdefghij","allow":{"groups":[1]}}"#).unwrap();
-        std::fs::write(root.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
-        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
-        let context = RuntimeContext::from_root(&root).unwrap();
-        let cfg = context.load_config().unwrap();
-        let t = turn(vec![begun(), attempt("r1")]);
-        crate::turn_ledger::append_record(&context, &begun()).unwrap();
-        assert!(matches!(reattach_sends(&context, &cfg, &t), SendState::None), "an intact ledger has no sends for this turn");
-        let path = root.join("data").join(crate::turn_ledger::ISOLATED_LEDGER_FILE);
-        std::fs::write(&path, format!("{}\nnot json\n{}\n", begun(), begun())).unwrap();
-        assert!(matches!(reattach_sends(&context, &cfg, &t), SendState::Unreadable(_)), "a damaged ledger must not read as no sends");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4890,20 +3776,15 @@ mod tests {
         let unreadable = SendState::Unreadable("ledger torn".into());
         let is_rotating_pause = |v: Verdict| matches!(v, Verdict::Pause { reason, rotate: true, .. } if reason == "send-unresolved");
         let t = turn(vec![begun(), attempt("r1")]);
-        let done = facts(Some(json!({"turn":1,"reason":{"kind":"completed"}})), 1);
-        assert!(is_rotating_pause(decide(&t, Some(&done), &unreadable, Ok(()))), "a finished turn is not closed");
-        let err = json!({"turn":1,"reason":{"kind":"error","error":{"code":"x","message":"y"}}});
-        assert!(is_rotating_pause(decide(&t, Some(&facts(Some(err), 0)), &unreadable, Ok(()))), "an errored turn without tools is not redone");
-        assert!(is_rotating_pause(decide(&t, Some(&PromptProbe::NotFound { proved: true }), &unreadable, Ok(()))));
+        assert!(is_rotating_pause(decide(&t, &unreadable, Ok(()))));
         let never_sent = turn(vec![begun()]);
-        assert!(is_rotating_pause(decide(&never_sent, None, &unreadable, Ok(()))), "a turn that never reached DSH is not resumed");
-        assert_eq!(decide(&t, Some(&facts(None, 0)), &unreadable, Ok(())), Verdict::Reattach, "a running turn is still waited for");
+        assert!(is_rotating_pause(decide(&never_sent, &unreadable, Ok(()))));
     }
 
     #[test]
     fn cli_turns_with_an_attempt_are_paused() {
         let t = turn(vec![begun(), attempt("cli:abc")]);
-        assert!(matches!(decide(&t, None, &SendState::None, Ok(())), Verdict::Pause { reason, .. } if reason == "cli-send-unverifiable"));
+        assert!(matches!(decide(&t, &SendState::None, Ok(())), Verdict::Pause { reason, .. } if reason == "cli-send-unverifiable"));
     }
 
     #[test]
@@ -5054,5 +3935,40 @@ mod tests {
         Pass { context: &fx2.context, cfg: &allow_empty_cfg }.orphans(&fx2.journal, &turns, &records);
         assert_eq!(fx2.journal.stage_of(orphan_res2).unwrap().as_deref(), Some("handled"));
         assert_eq!(fx2.journal.stage_of(&fx2.input).unwrap().as_deref(), Some("handled"));
+    }
+
+    #[tokio::test]
+    async fn dsh_retired_open_dsh_turns_pause_without_rpc() {
+        let fx = setup_submitted_harness_turn("her-13-open-dsh-", "chat", false, None, false);
+        // Rewrite the begun record's backend to historic "dsh" with a submitted DSH attempt
+        // and no DSH endpoint in dependencies.json.
+        std::fs::write(
+            fx.context.runtime_root().join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let mut records = turn_ledger::read_records(&fx.context).unwrap();
+        let begun_idx = records.iter().position(|r| r["k"] == "begun").unwrap();
+        records[begun_idx]["backend"] = json!("dsh");
+        let attempt_idx = records.iter().position(|r| r["k"] == "attempt").unwrap();
+        records[attempt_idx]["rpcId"] = json!("rpc-historic-dsh");
+        records[attempt_idx]["sessionId"] = json!("sess-historic-dsh");
+        std::fs::write(
+            fx.context.runtime_root().join("data/turn-ledger.jsonl"),
+            records.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+        )
+        .unwrap();
+        let journal = Journal::open(&fx.context).unwrap();
+        let records = turn_ledger::read_records(&fx.context).unwrap();
+        let (turns, _) = fold(&records);
+        let turn = turns.iter().find(|t| t.id == fx.turn_id).unwrap();
+        Pass { context: &fx.context, cfg: &fx.cfg }.reconcile(&journal, turn, &turns, &Ok(vec![])).await;
+        let updated = fold(&turn_ledger::read_records(&fx.context).unwrap()).0;
+        let paused = updated.iter().find(|t| t.id == fx.turn_id).unwrap();
+        assert_eq!(paused.state, State::Paused);
+        assert_ne!(
+            paused.pause_reason, "dsh-unreachable",
+            "retired DSH must fail closed locally without attempting DSH RPC"
+        );
     }
 }

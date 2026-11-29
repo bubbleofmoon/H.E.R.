@@ -134,7 +134,7 @@ impl Fixture {
         std::fs::write(runtime.join("data/social-v2.json"), "{}").unwrap();
         std::fs::write(
             runtime.join("dependencies.json"),
-            serde_json::json!({"dsh":endpoint,"model":endpoint,"onebot":endpoint}).to_string(),
+            serde_json::json!({"model":endpoint,"onebot":endpoint}).to_string(),
         )
         .unwrap();
         let root = runtime.to_str().unwrap();

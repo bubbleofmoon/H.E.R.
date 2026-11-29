@@ -3,10 +3,10 @@
 //! session reset, never twice across restarts) and the console that maintains all of it.
 //!
 //! Everything runs against real `her` processes (live bridge + `--console-serve`) on a
-//! synthetic runtime root, a fake DSH (the simulated model reads the prompt it was given, asks
+//! synthetic runtime root, a fake OpenAI model (the simulated model reads the prompt it was given, asks
 //! `qq_get_prompt` through the public console route with the token from the prompt, then sends
-//! through the public send route), a fake OneBot WebSocket gateway and HTTP API. No real QQ,
-//! model or DSH endpoint is contacted.
+//! through the public send route), a fake OneBot WebSocket gateway and HTTP API. No real QQ
+//! or model endpoint is contacted.
 
 use support::hide_window;
 use support::http_mock::{http_json_call, read_http_request, write_http_response, MockResponse};
@@ -17,12 +17,13 @@ mod model_copy;
 mod support;
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,7 +35,6 @@ const SELF_ID: i64 = 9001;
 const ONEBOT_TOKEN: &str = "ticket11-onebot-token-0001";
 const CONSOLE_TOKEN: &str = "ticket11-console-token-0001";
 const SEED_TOKEN: &str = "ticket11-seed-agent-token-0001";
-const SECRET: &str = "secret: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n";
 const LONG: Duration = Duration::from_secs(45);
 
 fn now_ms() -> i64 {
@@ -48,353 +48,192 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-// ───────────────────────── fake DSH with a simulated model ─────────────────────────
-
-#[derive(Default)]
-struct Sess {
-    events: Vec<Value>,
-    seq: i64,
-    turn_no: i64,
-}
+// ───────────────────────── fake OpenAI-compatible model ─────────────────────────
 
 #[derive(Clone, Debug)]
 struct PromptRec {
-    session: String,
     text: String,
     is_reminder: bool,
+    prior_count: usize,
     /// What `qq_get_prompt` answered while this turn ran (the model's view of its role).
     get_prompt: Value,
 }
 
-struct DshInner {
-    sessions: HashMap<String, Sess>,
-    next_sid: u32,
-    rpc: Vec<String>,
-    prompts: Vec<PromptRec>,
+struct Model {
+    prompts: Mutex<Vec<PromptRec>>,
+    completed_turns: AtomicUsize,
+    stop: Arc<AtomicBool>,
 }
 
-struct Dsh {
-    inner: Mutex<DshInner>,
-    console_port: AtomicU16,
-}
-
-fn event(sess: &mut Sess, kind: &str, data: Value) {
-    sess.seq += 1;
-    sess.events
-        .push(json!({"seq": sess.seq, "type": kind, "time": now_ms(), "data": data}));
-}
-
-impl Dsh {
-    fn new(console_port: u16) -> Arc<Self> {
+impl Model {
+    fn new(stop: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
-            console_port: AtomicU16::new(console_port),
-            inner: Mutex::new(DshInner {
-                sessions: HashMap::new(),
-                next_sid: 0,
-                rpc: Vec::new(),
-                prompts: Vec::new(),
-            }),
+            prompts: Mutex::new(Vec::new()),
+            completed_turns: AtomicUsize::new(0),
+            stop,
         })
     }
 
     fn prompts(&self) -> Vec<PromptRec> {
-        lock(&self.inner).prompts.clone()
+        lock(&self.prompts).clone()
     }
 
     fn wake_prompts(&self) -> Vec<PromptRec> {
-        lock(&self.inner)
-            .prompts
+        lock(&self.prompts)
             .iter()
             .filter(|p| !p.is_reminder)
             .cloned()
             .collect()
     }
-
-    fn rpc(self: &Arc<Self>, method: &str, args: &Value) -> Result<Value, (String, String)> {
-        let mut inner = lock(&self.inner);
-        inner.rpc.push(method.to_string());
-        let sid = args
-            .pointer("/request/sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        match method {
-            "workspace/create" => {
-                Ok(json!({"workspace": {"workspaceId": "ws-ticket11"}, "created": false}))
-            }
-            "workspace/rename"
-            | "agentPresets/list"
-            | "session/selectModel"
-            | "workspace/archiveSession" => Ok(json!({})),
-            "session/create" => {
-                inner.next_sid += 1;
-                let id = format!("fake-session-{}", inner.next_sid);
-                inner.sessions.insert(id.clone(), Sess::default());
-                Ok(json!({"sessionId": id}))
-            }
-            "session/projections" => {
-                let seq = inner.sessions.get(&sid).map(|s| s.seq).unwrap_or(0);
-                Ok(json!({"asOfSeq": seq, "values": {"inbox": {"next-turn": [], "next-step": []}}}))
-            }
-            "session/updateQueue" | "session/cancel" => Ok(json!({"accepted": true})),
-            _ => Err((
-                "unexpected".into(),
-                format!("unexpected fake DSH method {method}"),
-            )),
-        }
-    }
-
-    fn prompt(self: &Arc<Self>, args: &Value, rpc_id: &str) -> Result<Value, (String, String)> {
-        let sid = args
-            .pointer("/request/sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let text = args
-            .pointer("/request/content/0/text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        {
-            let mut inner = lock(&self.inner);
-            inner.rpc.push("session/prompt".into());
-            let Some(sess) = inner.sessions.get_mut(&sid) else {
-                return Err(("session-not-found".into(), "session not found".into()));
-            };
-            event(
-                sess,
-                "user/message",
-                json!({"role": "user", "id": format!("msg-{rpc_id}"), "content": [{"type": "text", "text": text}],
-                       "source": {"kind": "user", "rpcId": rpc_id}}),
-            );
-            inner.prompts.push(PromptRec {
-                session: sid.clone(),
-                text: text.clone(),
-                is_reminder: text.contains("【提醒】本轮对话还没执行收尾动作"),
-                get_prompt: Value::Null,
-            });
-        }
-        let world = self.clone();
-        thread::spawn(move || world.run_turn(&sid, &text));
-        Ok(json!({"accepted": true}))
-    }
-
-    /// The simulated model: reads key and token from the prompt it received, calls the public
-    /// `qq_get_prompt` route, then sends one message through the public send route.
-    fn run_turn(self: &Arc<Self>, sid: &str, prompt: &str) {
-        let turn = {
-            let mut inner = lock(&self.inner);
-            let sess = inner.sessions.get_mut(sid).expect("session");
-            sess.turn_no += 1;
-            let turn = sess.turn_no;
-            event(sess, "turn/start", json!({"turn": turn}));
-            event(
-                sess,
-                "tool/call",
-                json!({"turn": turn, "step": 0, "callId": format!("c{turn}"), "name": "mcp__snowluma__qq_send_message", "arguments": "{}"}),
-            );
-            turn
-        };
-        let key = prompt
-            .lines()
-            .find_map(|l| {
-                l.strip_prefix("【唤醒】")
-                    .or_else(|| l.strip_prefix("【主动机会】"))
-                    .or_else(|| l.strip_prefix("【引导唤醒】已接入 QQ 对话："))
-            })
-            .map(|l| l.trim().trim_end_matches('。').to_string());
-        let token = prompt
-            .lines()
-            .find_map(|line| line.strip_prefix("【会话令牌】"))
-            .and_then(|line| {
-                line.split_once('（')
-                    .map(|(token, _)| token.trim().to_string())
-            });
-        let mut prompt_view = Value::Null;
-        if let (Some(key), Some(token)) = (key.clone(), token.clone()) {
-            let path = format!("/api/socialV2/prompt?key={key}");
-            let got = http_json_call(
-                self.console_port.load(Ordering::Relaxed),
-                "GET",
-                &path,
-                &[
-                    ("x-console-token", CONSOLE_TOKEN),
-                    ("x-agent-token", &token),
-                ],
-                None,
-            );
-            prompt_view = got
-                .map(|(status, body)| json!({"status": status, "body": body}))
-                .unwrap_or(Value::Null);
-            let _ = http_json_call(
-                self.console_port.load(Ordering::Relaxed),
-                "POST",
-                "/api/socialV2/send-message",
-                &[
-                    ("x-console-token", CONSOLE_TOKEN),
-                    ("x-agent-token", &token),
-                ],
-                Some(&json!({"key": key, "messages": ["收到"]})),
-            );
-        }
-        let mut inner = lock(&self.inner);
-        if let Some(rec) = inner
-            .prompts
-            .iter_mut()
-            .rev()
-            .find(|p| p.text == prompt && p.session == sid)
-        {
-            rec.get_prompt = prompt_view;
-        }
-        let sess = inner.sessions.get_mut(sid).expect("session");
-        event(
-            sess,
-            "tool/result",
-            json!({"turn": turn, "step": 0, "message": {"isError": false, "source": {"callId": format!("c{turn}")}, "content": [{"type": "text", "text": "ok"}]}}),
-        );
-        event(
-            sess,
-            "assistant/message",
-            json!({"turn": turn, "step": 1, "provider": "ticket11-provider",
-                   "usage": {"inputTokens": 7, "outputTokens": 3},
-                   "message": {"content": [{"type": "text", "text": "synthetic turn complete"}]}}),
-        );
-        event(
-            sess,
-            "turn/end",
-            json!({"turn": turn, "reason": {"kind": "completed"}}),
-        );
-    }
 }
 
-fn dsh_connection(world: Arc<Dsh>, mut stream: TcpStream) {
-    let mut peek = [0u8; 64];
-    let Ok(n) = stream.peek(&mut peek) else {
-        return;
-    };
-    if String::from_utf8_lossy(&peek[..n]).starts_with("GET /api/remote.mux") {
-        dsh_follow(world, stream);
-        return;
-    }
+fn write_sse_text(stream: &mut TcpStream, text: &str) {
+    let mut sse = String::new();
+    let chunk = json!({
+        "id": "fake-persona-1",
+        "object": "chat.completion.chunk",
+        "model": "ticket11-model",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": Value::Null}]
+    });
+    let done = json!({
+        "id": "fake-persona-1",
+        "object": "chat.completion.chunk",
+        "model": "ticket11-model",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+    });
+    sse.push_str(&format!(
+        "data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n"
+    ));
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
+        )
+        .as_bytes(),
+    );
+}
+
+fn write_sse_tool(stream: &mut TcpStream, id: &str, name: &str, args: Value) {
+    let first = json!({
+        "id": "fake-persona-1",
+        "object": "chat.completion.chunk",
+        "model": "ticket11-model",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{
+            "index": 0, "id": id, "type": "function",
+            "function": {"name": name, "arguments": args.to_string()}
+        }]}, "finish_reason": Value::Null}]
+    });
+    let done = json!({
+        "id": "fake-persona-1",
+        "object": "chat.completion.chunk",
+        "model": "ticket11-model",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+    });
+    let sse = format!("data: {first}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
+        )
+        .as_bytes(),
+    );
+}
+
+fn model_connection(world: Arc<Model>, mut stream: TcpStream) {
     let stop = AtomicBool::new(false);
     let Some(request) = read_http_request(&mut stream, &stop, Duration::from_secs(8)) else {
         return;
     };
-    let Ok(envelope) = serde_json::from_slice::<Value>(&request.body) else {
+    let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
         return;
     };
-    let method = envelope
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let rpc_id = envelope
-        .get("rpcId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let args = envelope
-        .pointer("/payload/args")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let outcome = if method == "session/prompt" {
-        world.prompt(&args, &rpc_id)
-    } else {
-        world.rpc(&method, &args)
-    };
-    let reply = match outcome {
-        Ok(value) => {
-            json!({"type": "server-response", "rpcId": rpc_id, "result": {"ok": true, "value": value}})
-        }
-        Err((code, message)) => {
-            json!({"type": "server-response", "rpcId": rpc_id, "result": {"ok": false, "error": {"code": code, "message": message}}})
-        }
-    };
-    let _ = write_http_response(&mut stream, &MockResponse::json(200, &reply));
-}
-
-fn dsh_follow(world: Arc<Dsh>, stream: TcpStream) {
-    let Ok(mut socket) = accept(stream) else {
-        return;
-    };
-    let Ok(Message::Text(open)) = socket.read() else {
-        return;
-    };
-    let Ok(frame) = serde_json::from_str::<Value>(&open) else {
-        return;
-    };
-    let stream_id = frame
-        .get("streamId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let sid = frame
-        .pointer("/payload/args/request/address/sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let events = lock(&world.inner)
-        .sessions
-        .get(&sid)
-        .map(|s| s.events.clone())
-        .unwrap_or_default();
-    let mut sent = events.last().and_then(|e| e["seq"].as_i64()).unwrap_or(0);
-    let records: Vec<Value> = events
-        .iter()
-        .map(|e| json!({"type": "event", "event": e}))
-        .collect();
-    let snapshot = json!({
-        "type": "item", "streamId": stream_id,
-        "value": {"type": "snapshot", "records": records, "hasMore": false,
-                  "projections": {"values": {"inbox": {"next-turn": [], "next-step": []}}}}
-    });
-    if socket.send(Message::Text(snapshot.to_string())).is_err() {
-        return;
-    }
-    let _ = socket
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(50)));
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while Instant::now() < deadline {
-        let fresh: Vec<Value> = {
-            let inner = lock(&world.inner);
-            inner
-                .sessions
-                .get(&sid)
-                .map(|s| {
-                    s.events
-                        .iter()
-                        .filter(|e| e["seq"].as_i64().unwrap_or(0) > sent)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        for ev in fresh {
-            sent = ev["seq"].as_i64().unwrap_or(sent);
-            let item = json!({"type": "item", "streamId": stream_id, "value": {"type": "event", "event": ev}});
-            if socket.send(Message::Text(item.to_string())).is_err() {
-                return;
+    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+    let last_role = messages
+        .last()
+        .and_then(|m| m["role"].as_str())
+        .unwrap_or("");
+    if last_role == "tool" {
+        let last_msg = messages.last().unwrap();
+        let call_id = last_msg["tool_call_id"].as_str().unwrap_or("");
+        if call_id == "get_prompt" {
+            let parsed: Value = serde_json::from_str(last_msg["content"].as_str().unwrap_or(""))
+                .unwrap_or(Value::Null);
+            let body = parsed
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or(parsed);
+            let mut prompts = lock(&world.prompts);
+            if let Some(rec) = prompts.iter_mut().rev().find(|p| p.get_prompt.is_null()) {
+                rec.get_prompt = json!({"status": 200, "body": body});
             }
+            drop(prompts);
+            write_sse_tool(
+                &mut stream,
+                "send_msg",
+                "qq_send_message",
+                json!({"key": GROUP_KEY, "token": "", "messages": ["收到"]}),
+            );
+            return;
         }
-        match socket.read() {
-            Ok(Message::Close(_)) => return,
-            Err(tokio_tungstenite::tungstenite::Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => return,
-            Ok(_) => {}
-        }
+        world.completed_turns.fetch_add(1, Ordering::SeqCst);
+        write_sse_text(&mut stream, "synthetic turn complete");
+        return;
+    }
+
+    let text = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let prior_count = messages
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .count()
+        .saturating_sub(1);
+    let is_reminder = text.contains("【提醒】本轮对话还没执行收尾动作");
+    let key = text
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("【唤醒】")
+                .or_else(|| l.strip_prefix("【主动机会】"))
+                .or_else(|| l.strip_prefix("【引导唤醒】已接入 QQ 对话："))
+        })
+        .map(|l| l.trim().trim_end_matches('。').to_string());
+    lock(&world.prompts).push(PromptRec {
+        text,
+        is_reminder,
+        prior_count,
+        get_prompt: Value::Null,
+    });
+    if let Some(key) = key {
+        write_sse_tool(
+            &mut stream,
+            "get_prompt",
+            "qq_get_prompt",
+            json!({"key": key, "token": ""}),
+        );
+    } else {
+        world.completed_turns.fetch_add(1, Ordering::SeqCst);
+        write_sse_text(&mut stream, "synthetic turn complete");
     }
 }
 
-fn serve_dsh(listener: TcpListener, world: Arc<Dsh>) {
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let world = world.clone();
-        thread::spawn(move || dsh_connection(world, stream));
+fn serve_model(listener: TcpListener, world: Arc<Model>) {
+    let _ = listener.set_nonblocking(true);
+    while !world.stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let world = world.clone();
+                thread::spawn(move || model_connection(world, stream));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => break,
+        }
     }
 }
 
@@ -500,16 +339,18 @@ fn serve_onebot(listener: TcpListener, gateway: Arc<Mutex<Gateway>>) {
 
 struct Rig {
     console_port: u16,
-    dsh: Arc<Dsh>,
+    model: Arc<Model>,
     gateway: Arc<Mutex<Gateway>>,
     // Stop child processes before `RuntimeRoot::drop` removes `root`.
     candidate: Option<OwnedChild>,
     console: OwnedChild,
     root: crate::support::RuntimeRoot,
+    stop: Arc<AtomicBool>,
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
         if thread::panicking() {
             for name in [
                 "candidate-out.log",
@@ -567,22 +408,17 @@ impl Rig {
 
     fn new_with_console_hook(name: &str, seed: Seed, mut after_release: impl FnMut(u16)) -> Self {
         let root = crate::support::RuntimeRoot::new(&format!("ticket11-{name}"));
-        for dir in [
-            "config",
-            "data/logs",
-            "resources/roles",
-            "user/dsh",
-            "ambient",
-        ] {
+        for dir in ["config", "data/logs", "resources/roles", "ambient"] {
             fs::create_dir_all(root.join(dir)).expect("create runtime dir");
         }
         // start_console names the console port before each spawn; the fakes below bind theirs first.
-        let dsh = Dsh::new(0);
+        let stop = Arc::new(AtomicBool::new(false));
+        let model = Model::new(stop.clone());
         let gateway = Arc::new(Mutex::new(Gateway::default()));
-        let dsh_listener = reserve().into_listener();
-        let dsh_url = format!(
+        let model_listener = reserve().into_listener();
+        let model_url = format!(
             "http://127.0.0.1:{}",
-            dsh_listener.local_addr().unwrap().port()
+            model_listener.local_addr().unwrap().port()
         );
         let ob_listener = reserve().into_listener();
         let ob_url = format!(
@@ -595,8 +431,8 @@ impl Rig {
             ws_listener.local_addr().unwrap().port()
         );
         {
-            let dsh = dsh.clone();
-            thread::spawn(move || serve_dsh(dsh_listener, dsh));
+            let m = model.clone();
+            thread::spawn(move || serve_model(model_listener, m));
             let g = gateway.clone();
             thread::spawn(move || serve_onebot(ob_listener, g));
             let g = gateway.clone();
@@ -605,10 +441,9 @@ impl Rig {
         let mut config = json!({
             "consoleToken": CONSOLE_TOKEN, "ownerQQ": 8808,
             "allow": {"groups": [GROUP_ID], "private": []},
-            "dsh": {"baseUrl": dsh_url, "provider": "ticket11-provider", "model": "ticket11-model", "reasoningEffort": "medium", "fallbacks": []},
+            "harness": {"model": "ticket11-model", "summaries": false, "fallbacks": []},
             "snowluma": {"accessToken": ONEBOT_TOKEN, "httpUrl": ob_url, "wsUrl": ws_url},
             "socialV2": {
-                "agentPreset": "ticket11-preset",
                 "wake": {"batchWindowMs": 1000, "maxWakePerMinute": 30, "maxWakePerHour": 100},
                 "social": {"skipProbability": 0.0},
                 "tools": {"sendMessage": true, "getPrompt": true},
@@ -626,6 +461,11 @@ impl Rig {
         }
         fs::write(root.join("config/config.json"), config.to_string()).unwrap();
         fs::write(
+            root.join("config/harness-api-key"),
+            "synthetic-model-key-11",
+        )
+        .unwrap();
+        fs::write(
             root.join("data/social-v2.json"),
             json!({"conversations": {GROUP_KEY: {
                 "agentToken": SEED_TOKEN, "unread": [], "recentMessages": [], "bootstrapSent": seed.bootstrap_sent,
@@ -637,11 +477,9 @@ impl Rig {
         )
         .unwrap();
         fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-        fs::write(root.join("user/dsh/.credentials.yaml"), SECRET).unwrap();
         fs::write(
             root.join("dependencies.json"),
-            json!({"dsh": dsh_url, "model": dsh_url, "onebot": ob_url, "onebot_ws": ws_url})
-                .to_string(),
+            json!({"model": model_url, "onebot": ob_url, "onebot_ws": ws_url}).to_string(),
         )
         .unwrap();
         if let Some(map) = &seed.role_map {
@@ -661,17 +499,17 @@ impl Rig {
         }
         let (console, console_port) =
             crate::support::ports::start_console(Duration::from_secs(20), |port| {
-                dsh.console_port.store(port, Ordering::Relaxed);
                 after_release(port);
                 spawn_console(&root, port)
             });
         Self {
             console_port,
-            dsh,
+            model,
             gateway,
             candidate: None,
             console: OwnedChild(console),
             root,
+            stop,
         }
     }
 
@@ -702,7 +540,6 @@ impl Rig {
             .env("TZ", "UTC")
             .env("HOME", &ambient)
             .env("USERPROFILE", &ambient)
-            .env("DSH_HOME", &ambient)
             .env("APPDATA", ambient.join("Roaming"))
             .env("LOCALAPPDATA", ambient.join("Local"))
             .stdout(Stdio::from(log("candidate-out.log")))
@@ -763,32 +600,67 @@ impl Rig {
         lock(&self.gateway).sends.len()
     }
 
-    /// Wait until `count` ordinary wake prompts reached DSH and every simulated turn finished its tool calls.
+    fn ended_turns(&self) -> usize {
+        let path = self.root.join("data/turn-ledger.jsonl");
+        let mut text = String::new();
+        for attempt in 0..40 {
+            match fs::read_to_string(&path) {
+                Ok(content) => {
+                    text = content;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+                Err(e)
+                    if cfg!(windows)
+                        && matches!(e.raw_os_error(), Some(32) | Some(33))
+                        && attempt < 39 =>
+                {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => panic!("read {}: {e}", path.display()),
+            }
+        }
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|rec| rec["k"] == "ended")
+            .count()
+    }
+
+    /// Wait until `count` ordinary wake prompts reached the model and every simulated turn finished.
     fn wait_prompts(&self, count: usize) -> Vec<PromptRec> {
         assert_eventually(
             LONG,
             Duration::from_millis(50),
-            || self.dsh.wake_prompts().len() >= count,
-            || format!("prompt {count} never reached DSH: {:?}", self.dsh.prompts()),
+            || self.model.wake_prompts().len() >= count,
+            || {
+                format!(
+                    "prompt {count} never reached model: {:?}",
+                    self.model.prompts()
+                )
+            },
         );
         assert_eventually(
             LONG,
             Duration::from_millis(50),
             || {
-                self.dsh
+                self.model
                     .wake_prompts()
                     .iter()
                     .take(count)
                     .all(|p| !p.get_prompt.is_null())
+                    && self.model.completed_turns.load(Ordering::SeqCst) >= count
+                    && self.ended_turns() >= count
             },
             || {
                 format!(
-                    "the simulated model did not finish its tool calls: {:?}",
-                    self.dsh.wake_prompts()
+                    "the simulated model did not finish its tool calls or ledger turn (completed={}, ended={}): {:?}",
+                    self.model.completed_turns.load(Ordering::SeqCst),
+                    self.ended_turns(),
+                    self.model.wake_prompts()
                 )
             },
         );
-        self.dsh.wake_prompts()
+        self.model.wake_prompts()
     }
 }
 
@@ -804,7 +676,6 @@ fn spawn_console(root: &Path, port: u16) -> Child {
         .env_remove("HER_RUNTIME_ROOT")
         .env("HOME", &ambient)
         .env("USERPROFILE", &ambient)
-        .env("DSH_HOME", &ambient)
         .env("APPDATA", ambient.join("Roaming"))
         .env("LOCALAPPDATA", ambient.join("Local"))
         .stdout(Stdio::from(
@@ -1061,8 +932,8 @@ fn first_wake_delivers_a_briefing_before_current_authority_state_and_snapshot() 
         "clock line {at_ms} not within [{before},{after}]"
     );
 
-    // Live DSH sends briefing first, then current authority/state/reason and its packet.
-    // Compatibility full/debug builders retain their separate historical order.
+    // Harness sends briefing first, then current authority/state/reason and its packet (without raw session token).
+    assert!(!text.contains("【会话令牌】"), "{text}");
     assert_in_order(
         text,
         &[
@@ -1072,7 +943,6 @@ fn first_wake_delivers_a_briefing_before_current_authority_state_and_snapshot() 
             "【你的身份】",
             "【群聊环境（管理员预置，仅首次唤醒附带）】",
             "【沉睡前强制等待】",
-            "【会话令牌】",
             "【此刻状态】",
             "【当前唤醒】",
             "【引导唤醒】已接入 QQ 对话：group:420042",
@@ -1083,7 +953,7 @@ fn first_wake_delivers_a_briefing_before_current_authority_state_and_snapshot() 
         !text.contains("qq_wait_for_messages(purpose=\"reply\""),
         "{text}"
     );
-    let briefing = text.split("【会话令牌】").next().unwrap();
+    let briefing = text.split("【此刻状态】").next().unwrap();
     for rule in ["【在群里怎么说话】", "【别反复用同一个梗】", "【回复节奏】"]
     {
         assert!(briefing.contains(rule), "briefing omitted {rule}: {text}");
@@ -1311,14 +1181,6 @@ fn a_session_reset_brings_the_initial_prompt_back_once_and_keeps_the_saved_text(
             ..Seed::default()
         },
     );
-    fs::write(
-        rig.root.join("data/sessions.json"),
-        json!({"sessions": {GROUP_KEY: "fake-session-seed"}, "sessionPolicies": {GROUP_KEY: "[\"reserved2\",\"ticket11-preset\",null]"}}).to_string(),
-    )
-    .unwrap();
-    lock(&rig.dsh.inner)
-        .sessions
-        .insert("fake-session-seed".into(), Sess::default());
     rig.restart_mention(3001, "重置前");
     let before = rig.wait_prompts(1);
     assert_eq!(
@@ -1875,8 +1737,8 @@ fn a_persona_switch_starts_a_new_briefing_generation_in_the_same_session() {
         text.contains("【人设】会计\n你是会计助手，只讲数字。") && !text.contains("【人设】小鲸鱼"),
         "{text}"
     );
-    assert_eq!(
-        second[1].session, second[0].session,
+    assert!(
+        second[1].prior_count > 0,
         "the switch keeps the session and its memory"
     );
 
@@ -1948,7 +1810,7 @@ fn a_group_member_cannot_switch_personas_and_gets_the_fixed_refusal() {
     );
     // The rig fires its own timed wakes (bootstrap, then wakeReminder), so the count is not the check:
     // no prompt carries the command, and every prompt is one of those timed wakes.
-    let delivered = rig.dsh.prompts();
+    let delivered = rig.model.prompts();
     assert!(
         delivered.iter().all(|p| !p.text.contains("/persona")),
         "the command reached the model: {delivered:?}"
@@ -2058,17 +1920,17 @@ fn wake_words_persona_names_wake_her_and_switch_with_the_persona() {
     );
     assert!(
         wait_until(LONG, Duration::from_millis(50), || rig
-            .dsh
+            .model
             .prompts()
             .iter()
             .any(|p| p
                 .text
                 .contains(&format!("【唤醒】{GROUP_KEY}\n原因：keyword:会计")))),
         "the wake never reached the model: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
     let line = rig
-        .dsh
+        .model
         .prompts()
         .iter()
         .find_map(|p| {

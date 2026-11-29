@@ -213,11 +213,7 @@ async function captureRoute(page, { browser, size, route, theme, spec, origin, t
   };
   try {
     await page.emulateMedia({ colorScheme: theme }).catch(() => {});
-    if (route === '/legacy') {
-      await allowHttpErrors(page, [503], loadTarget, '/api/dsh/model');
-    } else {
-      await loadTarget();
-    }
+    await loadTarget();
     if (theme === 'dark') {
       await page.waitForFunction(() => document.documentElement.classList.contains('dark'), null, { timeout: 5000 });
       entry.hasDarkStyles = await page.evaluate(() => {
@@ -405,11 +401,7 @@ async function runLinuxViewport(browser, { viewport, theme, includeCaptures }) {
         await withPage(browser, viewport, fixture.origin, async page => {
           const watcher = attachIssueWatchers(page);
           try {
-            if (group === 'legacy') {
-              await allowHttpErrors(page, [503], () => openPage(page, canonical, spec.route, spec), '/api/dsh/model');
-            } else {
-              await openPage(page, canonical, spec.route, spec);
-            }
+            await openPage(page, canonical, spec.route, spec);
             const startupIssues = await watcher.drain();
             assert.equal(startupIssues.length, 0, `${spec.route} startup: ${startupIssues.join('; ')}`);
             await runWalk(page, group, fixture, 'chromium', size, sharedState, watcher);

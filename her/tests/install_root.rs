@@ -97,13 +97,6 @@ fn development_commands_refuse_install_runtime_before_dispatch() {
             "--console-port",
             "43151",
         ],
-        vec![
-            "dsh-mcp-config",
-            "--patch-file",
-            "unused.yml",
-            "--console-port",
-            "43151",
-        ],
         vec!["release", "check"],
         vec!["release", "install"],
         vec!["install-root", "check-development"],
@@ -220,18 +213,18 @@ fn development_destinations_are_guarded_without_a_runtime_even_from_installed_cl
     });
     std::fs::copy(env!("CARGO_BIN_EXE_her-cli"), &cli).unwrap();
     for image in [Path::new(env!("CARGO_BIN_EXE_her-cli")), cli.as_path()] {
-        let patch = install.join("patch/new.yml");
+        let runtime = install.join("runtime");
         let output = command(image)
             .env("HER_INSTALL_ROOT", &install)
-            .args(["dsh-mcp-config", "--patch-file"])
-            .arg(&patch)
+            .args(["install-root", "check-development", "--runtime-root"])
+            .arg(&runtime)
             .output()
             .unwrap();
         refused(
             output,
             "development runtime root is under the production install root",
         );
-        assert!(!install.join("patch").exists());
+        assert!(!runtime.exists());
     }
 }
 

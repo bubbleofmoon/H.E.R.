@@ -6,22 +6,14 @@
 //!   3. **会话映射落盘**（等价 JS 的 `state.sessions`），重启不丢。
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(test)]
 use std::path::PathBuf;
 
-use crate::dsh::Rpc;
-use crate::candidate_state::FailoverState;
-use crate::failover;
 use crate::recovery_log;
 use crate::run_record::{Component, Outcome, Trigger};
-use std::sync::{Arc, Mutex, OnceLock};
-use crate::onebot::{OneBot, RateLimiter, SendTuning, Target};
+use crate::onebot::{OneBot, Target};
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
-
-// The DSH turn adapter (`turn_engine::Adapter::Dsh`): its sessions, model failover, prompt
-// submission, collector, cancellation and usage rows.
-mod dsh_adapter;
-pub(crate) use dsh_adapter::is_dsh_access_refusal;
 
 /// The explicit per-conversation CLI route, using the same rules as turn dispatch.
 pub(crate) fn pinned_cli_backend<'a>(cfg: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -33,7 +25,7 @@ pub(crate) fn pinned_cli_backend<'a>(cfg: &'a serde_json::Value, key: &str) -> O
 }
 
 struct WakePromptRefs {
-    dsh: Option<Vec<serde_json::Value>>,
+    harness: Option<Vec<serde_json::Value>>,
     cli: Option<Vec<serde_json::Value>>,
 }
 
@@ -241,10 +233,6 @@ pub fn outbound_violation(text: &str, secrets: &[String]) -> Option<String> {
     None
 }
 
-fn now_ms() -> i64 {
-    crate::parity_clock::now_ms() as i64
-}
-
 /// A model turn error (`turn/end` error) of a conversation, noted by the pipeline when it reports the error (activity line
 /// and administrator message) so the caller that runs the turn on a task knows the error was already reported and that
 /// the turn ended in a model error rather than a bridge failure. Taken once by `take_model_error`.
@@ -267,48 +255,9 @@ pub fn take_model_error(context: &RuntimeContext, key: &str) -> Option<String> {
 }
 
 /// The failover state of a runtime (JS `modelCandidateIndex`, `modelAppliedSessions`, `failoverRetries`): every turn
-/// builds its own `Pipeline`, so the state that must outlive a turn lives here, one per selected root.
-/// A DSH session left the conversation map (reset, mode switch, revocation, replacement): the failover memory forgets it, as
-/// JS deletes `modelAppliedSessions` and `sessionModels` for it.
-pub fn forget_failover_session(context: &RuntimeContext, session: &str) {
-    failover_state_for(context).lock().unwrap_or_else(|p| p.into_inner()).forget_session(session);
-}
-
-fn failover_state_for(context: &RuntimeContext) -> Arc<Mutex<FailoverState>> {
-    static STATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<FailoverState>>>>> = OnceLock::new();
-    let scope = context.runtime_root().to_string_lossy().to_string();
-    STATES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entry(scope)
-        .or_default()
-        .clone()
-}
-
 #[derive(Debug)]
 pub(crate) enum ChatTurnOutcome {
     Completed,
-    WaitForDsh,
-    ParkSwitchUntil(i64),
-}
-
-enum TurnAdmissionError {
-    Refused(String),
-    ParkSwitchUntil(i64),
-}
-
-impl From<String> for TurnAdmissionError {
-    fn from(error: String) -> Self { Self::Refused(error) }
-}
-
-impl From<TurnAdmissionError> for String {
-    fn from(error: TurnAdmissionError) -> Self {
-        match error {
-            TurnAdmissionError::Refused(reason) => reason,
-            TurnAdmissionError::ParkSwitchUntil(_) => "engine switch admission deferred".into(),
-        }
-    }
 }
 
 enum LedgerAdmissionError {
@@ -332,15 +281,22 @@ pub(crate) type MintedEpoch = Arc<Mutex<Option<String>>>;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Reserved2Route {
-    #[default]
-    Dsh,
     Cli,
+    #[default]
     PendingHarness,
     Harness,
     ExpiredBeforeAdmission,
 }
 
 pub(crate) type SharedReserved2Route = Arc<Mutex<Reserved2Route>>;
+
+pub(crate) struct ReservedEpochCancel {
+    pub(crate) open_harness: bool,
+}
+
+pub(crate) struct CapCancelled {
+    pub(crate) token: Option<String>,
+}
 
 const RESERVED2_CAP_BEFORE_ADMISSION: &str = "reserved2 wake reached turnTimeout before admission";
 
@@ -386,18 +342,8 @@ impl Reserved2Budget {
 }
 
 pub struct Pipeline {
-    /// Per-runtime failover memory shared by every pipeline of the process (see `failover_state_for`).
-    failover: Arc<Mutex<FailoverState>>,
-    pub rpc: Rpc,
     pub ob: OneBot,
-    pub tune: SendTuning,
-    pub limiter: RateLimiter,
-    pub store: SessionStore,
     pub live: bool,
-    pub preset_group: String,
-    pub preset_owner: String,
-    pub owner_qq: String,
-    pub workspace_dir: String,
     pub secrets: Vec<String>,
     context: RuntimeContext,
     /// Turn lifecycle (ticket 10, selected runtime only): the ledger writer of the turn in flight,
@@ -415,8 +361,6 @@ pub struct Pipeline {
     next_reason: String,
     current_reason: String,
     dispatch_token: Option<String>,
-    /// Where the scheduler learns which DSH session this turn uses (to cancel exactly that one).
-    session_slot: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     /// Where the scheduler learns the epoch this turn minted when it abandoned an attempt.
     minted_slot: Option<MintedEpoch>,
     reserved2_route: Option<SharedReserved2Route>,
@@ -426,8 +370,6 @@ pub struct Pipeline {
     pub(crate) rotation_locked_hook: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     after_abandon_rotation: Option<Box<dyn FnOnce() + Send>>,
-    #[cfg(test)]
-    completion_observed_hook: Option<Box<dyn FnMut(&str) + Send>>,
     #[cfg(test)]
     pub(crate) harness_cap_poll_hook: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>,
     /// The scripted adapter the next admitted turn runs on, instead of its selected engine.
@@ -445,33 +387,17 @@ pub struct Pipeline {
     dispatch_unsubmitted: bool,
     // Set by the hub for its own wakes. Compatibility turns have no hub retry.
     reserved2_retries_remaining: Option<bool>,
-    // Once the final unsubmitted failure is eligible for a line, the worker and hub
-    // must use the same DSH parking decision even if health changes before collection.
-    reserved2_failure_parks: Option<bool>,
-    // Set by the reserved hub (`work.attempt < 3`) and synced for DSH parking.
     reserved_retries_remaining: Option<bool>,
-    reserved_failure_parks: Option<bool>,
-    chat_failure_defers: Option<bool>,
     /// Chat mode (ticket 12): the run state of the chat turn in flight.
     chat: Option<ChatRun>,
     /// Facts of the last finished turn, for the chat reply decision.
     last_report: Option<TurnReport>,
     failure_reported: bool,
     owner_interaction_closed: bool,
-    active_candidate: Option<failover::Candidate>,
     carried_messages: Vec<serde_json::Value>,
-    /// Memories the compatibility render of the turn in flight carries as recall: counted when that text
-    /// itself is delivered (DSH without a per-attempt render, or a CLI fallback), never when merely rendered.
-    compat_recall: Vec<i64>,
     refusals_recorded: std::collections::HashSet<(String, String, String)>,
     /// Agent preset of chat sessions (`agentPreset`, never the reserved2 one).
     preset_chat: String,
-    preset_closed: String,
-    /// Title of a session created by this pipeline, sent with `session/rename` once the first
-    /// prompt is in DSH's hands (JS `renameSessionForUi` runs after the session exists, unawaited).
-    pending_title: Option<(String, String)>,
-    /// A session created by this pipeline whose title is not resolved yet: (session id, key).
-    title_for: Option<(String, String)>,
 }
 
 /// State of a chat turn while it runs.
@@ -483,22 +409,17 @@ struct ChatRun {
     mode: String,
     silent: bool,
     media_parts: Vec<serde_json::Value>,
-    /// Acknowledgement to send once DSH accepted the prompt (sent at most once per message).
+    /// Acknowledgement to send once the turn is accepted (sent at most once per message).
     ack: Option<String>,
-    /// The owner sent the message that started this turn: only then may a DSH slash-command
-    /// result be relayed to the conversation.
-    owner_started: bool,
 }
 
 /// What the chat reply decision needs to know about a finished turn.
 #[derive(Debug, Clone, Default)]
 struct TurnReport {
-    /// `completed`, `aborted`, ... (the `turn/end` reason kind), or `command`.
+    /// `completed`, `aborted`, ... (the turn end kind).
     end_kind: String,
     /// A send tool of this turn finished successfully: the model already spoke.
     send_tool_ok: bool,
-    /// Result text of a DSH slash command that ran instead of a model turn.
-    command: Option<String>,
 }
 
 /// Chat/first-generation collector budget (`socialV2.turnTimeoutSecs`, default 180).
@@ -510,16 +431,9 @@ fn turn_timeout_secs(cfg: &serde_json::Value) -> u64 {
 }
 
 /// Covers an engaged turn up to its absolute ceiling; the hub's cap stays the enforcer.
+#[cfg(test)]
 fn reserved2_turn_timeout(cfg: &serde_json::Value) -> std::time::Duration {
     std::time::Duration::from_millis(crate::wake::reserved2_collector_ms(cfg))
-}
-
-/// What a cancellation did: the epoch it minted (when it rotated the token) and a failure to stop
-/// DSH's work. The rotation stands even when the stop failed: the old epoch is revoked either way.
-#[derive(Debug, Default)]
-pub struct Cancelled {
-    pub token: Option<String>,
-    pub stop_error: Option<String>,
 }
 
 /// Prefix of the error `run_turn` returns when it refuses to start because the conversation has a
@@ -570,45 +484,15 @@ pub fn patch_token_line(prompt: &str, token: &str) -> String {
 }
 
 impl Pipeline {
-    pub fn new_with_runtime(
+    pub fn new(
         context: &RuntimeContext,
         cfg: &serde_json::Value,
         live: bool,
-    ) -> Result<Self, String> {
-        Self::build(context, cfg, live, true)
-    }
-
-    /// A pipeline for turns whose engine needs no DSH (`turn_engine::Engine::uses_dsh` is false;
-    /// selected runtime only). It reads no DSH credential and needs no DSH dependency; every DSH
-    /// call on it fails locally (`dsh_credential::UNBOUND`) without contacting DSH.
-    pub fn new_without_dsh(
-        context: &RuntimeContext,
-        cfg: &serde_json::Value,
-        live: bool,
-    ) -> Result<Self, String> {
-        Self::build(context, cfg, live, false)
-    }
-
-    fn build(
-        context: &RuntimeContext,
-        cfg: &serde_json::Value,
-        live: bool,
-        dsh: bool,
     ) -> Result<Self, String> {
         // Validate selected-root session state before constructing any live dependencies or
         // creating the candidate workspace. A corrupt file must not silently start a new session
         // and later overwrite the evidence needed to repair it.
-        let store = SessionStore::load(context)?;
-        let rpc = if !dsh {
-            Rpc::unbound(context, context.dependency_url("dsh").unwrap_or_default())
-        } else {
-            let base = context
-                .dependency_url("dsh")
-                .ok_or_else(|| "runtime DSH dependency is unavailable".to_string())?
-                .to_string();
-            Rpc::connect(context, &base)?
-        };
-
+        let _ = SessionStore::load(context)?;
         let http_url = context
             .dependency_url("onebot")
             .ok_or_else(|| "runtime OneBot dependency is unavailable".to_string())?
@@ -626,43 +510,15 @@ impl Pipeline {
             secrets.push(console_token);
         }
 
-        let preset_group = cfg
-            .get("socialV2")
-            .and_then(|s| s.get("agentPreset"))
-            .and_then(|p| p.as_str())
-            .or_else(|| cfg.get("agentPreset").and_then(|p| p.as_str()))
-            .unwrap_or("qq-chat-v2")
-            .to_string();
-        let preset_owner = cfg
-            .get("socialV2")
-            .and_then(|s| s.get("ownerDevPreset"))
-            .and_then(|p| p.as_str())
-            .unwrap_or(&preset_group)
-            .to_string();
-        let owner_qq = crate::chat::owner_qq(cfg);
-        let workspace_dir = context
+        let _workspace_dir = context
             .resolve_path(RuntimeArea::Data, "agents", PathIntent::CreateDirectory)
-            .map_err(str::to_string)?
-            .to_string_lossy()
-            .to_string();
+            .map_err(str::to_string)?;
 
         let ob = OneBot::try_new_url(&http_url, token.clone())?;
 
         Ok(Self {
-            failover: failover_state_for(context),
-            rpc,
             ob,
-            tune: SendTuning::from_config(cfg),
-            limiter: RateLimiter::new(
-                SendTuning::max_per_minute(cfg),
-                SendTuning::max_per_hour(cfg),
-            ),
-            store,
             live,
-            preset_group,
-            preset_owner,
-            owner_qq,
-            workspace_dir,
             secrets,
             context: context.clone(),
             cur_turn: None,
@@ -677,7 +533,6 @@ impl Pipeline {
             next_reason: String::new(),
             current_reason: String::new(),
             dispatch_token: None,
-            session_slot: None,
             minted_slot: None,
             reserved2_route: None,
             reserved2_budget: None,
@@ -686,8 +541,6 @@ impl Pipeline {
             rotation_locked_hook: None,
             #[cfg(test)]
             after_abandon_rotation: None,
-            #[cfg(test)]
-            completion_observed_hook: None,
             #[cfg(test)]
             harness_cap_poll_hook: None,
             #[cfg(test)]
@@ -702,29 +555,77 @@ impl Pipeline {
             cap_clock: None,
             dispatch_unsubmitted: true,
             reserved2_retries_remaining: None,
-            reserved2_failure_parks: None,
             reserved_retries_remaining: None,
-            reserved_failure_parks: None,
-            chat_failure_defers: None,
             chat: None,
             last_report: None,
             failure_reported: false,
             owner_interaction_closed: false,
-            active_candidate: None,
             carried_messages: Vec::new(),
-            compat_recall: Vec::new(),
             refusals_recorded: Default::default(),
             preset_chat: crate::chat::chat_preset(cfg),
-            preset_closed: String::new(),
-            pending_title: None,
-            title_for: None,
         })
+    }
+
+    pub(crate) fn cancel_reserved_epoch(&self, key: &str, token: &str) -> Result<ReservedEpochCancel, String> {
+        let epoch = crate::send_outbox::token_epoch(token);
+        let records = crate::turn_ledger::read_records(&self.context)?;
+        let (turns, _) = crate::turn_ledger::fold(&records);
+        let mut open_harness = false;
+        for turn in turns.into_iter().filter(|t| {
+            t.key == key && t.state.is_open() && t.epochs.iter().any(|e| e == &epoch)
+        }) {
+            if turn.backend == "harness" {
+                open_harness = true;
+            } else {
+                crate::turn_ledger::Recorder::attach(&self.context, &turn.id, key)
+                    .end("cancelled", "mode-changed")?;
+            }
+        }
+        Ok(ReservedEpochCancel { open_harness })
+    }
+
+    pub(crate) fn cancel_reserved2_cap(
+        context: &RuntimeContext,
+        _cfg: &serde_json::Value,
+        key: &str,
+        dispatch: Option<(&str, &MintedEpoch)>,
+    ) -> Result<CapCancelled, String> {
+        let token = if let Some((expected, slot)) = dispatch {
+            let mut minted = slot.lock().unwrap_or_else(|p| p.into_inner());
+            let next = crate::social_state::revoke_if_current(context, key, expected)?;
+            if let Some(t) = &next {
+                *minted = Some(t.clone());
+            }
+            next
+        } else {
+            Some(crate::social_state::ensure_or_rotate(context, key, true)?)
+        };
+        if let Ok(records) = crate::turn_ledger::read_records(context) {
+            let (turns, _) = crate::turn_ledger::fold(&records);
+            for turn in turns.into_iter().filter(|t| t.key == key && t.state.is_open() && t.backend != "harness") {
+                let _ = crate::turn_ledger::Recorder::attach(context, &turn.id, key)
+                    .end("cancelled", "turnTimeout");
+            }
+        }
+        Ok(CapCancelled { token })
+    }
+
+    pub(crate) fn cancel_with_reason(&mut self, key: &str, reason: &str) -> Result<CapCancelled, String> {
+        let token = crate::social_state::ensure_or_rotate(&self.context, key, true)?;
+        if let Ok(records) = crate::turn_ledger::read_records(&self.context) {
+            let (turns, _) = crate::turn_ledger::fold(&records);
+            for turn in turns.into_iter().filter(|t| t.key == key && t.state.is_open() && t.backend != "harness") {
+                let _ = crate::turn_ledger::Recorder::attach(&self.context, &turn.id, key)
+                    .end("cancelled", reason);
+            }
+        }
+        Ok(CapCancelled { token: Some(token) })
     }
 
     // ── 回合生命周期（ticket 10）──────────────────────────────────────────────────
 
     /// 主循环在 `run_turn` 之前告知：这一回合由哪些入站事件触发、原因是什么，
-    /// 账本据此把输入、DSH 回合、工具和发送结果关联起来。
+    /// 账本据此把输入、回合、工具和发送结果关联起来。
     pub fn note_turn(&mut self, reason: &str, inbound: &[String]) {
         self.next_reason = reason.to_string();
         self.next_inbound = inbound.to_vec();
@@ -732,8 +633,6 @@ impl Pipeline {
 
 
     pub fn expect_dispatch_token(&mut self, token: String) { self.dispatch_token = Some(token); }
-    /// The scheduler's view of this turn's session (filled when the session is known).
-    pub fn share_session(&mut self, slot: std::sync::Arc<std::sync::Mutex<Option<String>>>) { self.session_slot = Some(slot); }
     /// The scheduler's view of the token this turn mints when it abandons an attempt.
     pub fn share_minted_epoch(&mut self, slot: MintedEpoch) { self.minted_slot = Some(slot); }
     pub(crate) fn share_reserved2_route(&mut self, slot: SharedReserved2Route, admitted: MintedEpoch) {
@@ -751,16 +650,8 @@ impl Pipeline {
         self.reserved2_retries_remaining = Some(retries_remaining);
     }
 
-    pub(crate) fn reserved2_failure_parks(&self) -> Option<bool> {
-        self.reserved2_failure_parks
-    }
-
     pub(crate) fn set_reserved_retry_budget(&mut self, retries_remaining: bool) {
         self.reserved_retries_remaining = Some(retries_remaining);
-    }
-
-    pub(crate) fn reserved_failure_parks(&self) -> Option<bool> {
-        self.reserved_failure_parks
     }
 
     fn set_turn_token(&mut self, token: String) {
@@ -774,10 +665,6 @@ impl Pipeline {
 
     fn finish_turn(&mut self, outcome: &str, reason: &str) {
         self.finish_attempt(outcome, reason, None, true);
-    }
-
-    fn finish_turn_with_retry(&mut self, outcome: &str, reason: &str, retry: bool) {
-        self.finish_attempt(outcome, reason, None, retry);
     }
 
     fn finish_attempt(&mut self, outcome: &str, reason: &str, rpc_id: Option<&str>, retry: bool) {
@@ -831,11 +718,6 @@ impl Pipeline {
         self.rotate_turn_token(key)
     }
 
-    #[cfg(test)]
-    pub(crate) fn pause_unknown_for_test(&mut self, key: &str) -> Result<String, String> {
-        self.pause_unknown(key, "turn-unverified", "fixture failed abandonment stop")
-    }
-
     /// 状态不明：撤换令牌（它此后迟到的工具调用与发送都会被拒）、记账本、报错。
     /// 不清空上下文、不重建会话、不重投。
     fn pause_unknown(&mut self, key: &str, reason: &str, detail: &str) -> Result<String, String> {
@@ -874,14 +756,7 @@ impl Pipeline {
                 return Err("mode or permission changed".to_string());
             }
         }
-        // Only DSH turns are bound to a DSH session mapping.
-        if self.chat.as_ref().is_none_or(|c| c.adapter.uses_dsh()) {
-            match crate::session_map::lookup(&self.context, key) {
-                Ok(Some(current)) if current == sid => {},
-                Ok(_) => return Err("会话映射已变化（重置或替换）".to_string()),
-                Err(error) => return Err(error),
-            }
-        }
+        let _ = sid;
         match crate::social_state::token(&self.context, key) {
             Ok(Some(token)) if crate::send_outbox::token_epoch(&token) == self.turn_epoch => Ok(()),
             Ok(_) => Err("会话令牌已变化（重置、取消或被替代）".to_string()),
@@ -987,31 +862,27 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
     pub async fn run_turn(
         &mut self,
         target: &Target,
-        dsh_prompt: &str,
+        harness_prompt: &str,
         cli_prompt: &str,
         cfg: &serde_json::Value,
     ) -> Result<usize, String> {
-        // The recall the compatibility render carries; counted only if that text is delivered during this turn.
-        self.compat_recall = crate::model_failure::take_prompt_refs(&self.context, &target.key(), "recall", dsh_prompt)
-            .unwrap_or_default().iter().filter_map(serde_json::Value::as_i64).collect();
-        let result = self.run_turn_ledgered(target, dsh_prompt, cli_prompt, cfg).await;
-        self.compat_recall.clear();
-        result
+        let _ = crate::model_failure::take_prompt_refs(&self.context, &target.key(), "recall", harness_prompt);
+        self.run_turn_ledgered(target, harness_prompt, cli_prompt, cfg).await
     }
 
     async fn run_turn_ledgered(
         &mut self,
         target: &Target,
-        dsh_prompt: &str,
+        harness_prompt: &str,
         cli_prompt: &str,
         cfg: &serde_json::Value,
     ) -> Result<usize, String> {
         self.refusals_recorded.clear();
         let key = target.key();
-        let dsh_refs = crate::model_failure::take_prompt_refs(&self.context, &key, "dsh", dsh_prompt);
+        let harness_refs = crate::model_failure::take_prompt_refs(&self.context, &key, "harness", harness_prompt);
         let cli_refs = crate::model_failure::take_prompt_refs(&self.context, &key, "cli", cli_prompt)
             .or_else(|| crate::model_failure::snapshot_refs(cli_prompt));
-        let refs = WakePromptRefs { dsh: dsh_refs, cli: cli_refs };
+        let refs = WakePromptRefs { harness: harness_refs, cli: cli_refs };
         let admission = self.turn_adapter(&key, "reserved2").await;
         if let Some(route) = &self.reserved2_route {
             let mut route = route.lock().unwrap_or_else(|p| p.into_inner());
@@ -1028,14 +899,12 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
                 );
                 return Err(RESERVED2_CAP_BEFORE_ADMISSION.into());
             }
-            if let Ok((adapter, _, admitted_cfg)) = &admission {
+            if let Ok((_adapter, _, admitted_cfg)) = &admission {
                 let cli_cfg = admitted_cfg.as_ref().unwrap_or(cfg);
-                *route = if matches!(adapter, crate::turn_engine::Adapter::Harness) {
-                    Reserved2Route::Harness
-                } else if adapter.uses_dsh() && pinned_cli_backend(cli_cfg, &key).is_some() {
+                *route = if pinned_cli_backend(cli_cfg, &key).is_some() {
                     Reserved2Route::Cli
                 } else {
-                    Reserved2Route::Dsh
+                    Reserved2Route::Harness
                 };
             }
         } else if admission.is_ok() && self.dispatch_expired() {
@@ -1103,8 +972,8 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
         })();
         let result = match prepared {
             Ok(()) => {
-                let dsh_prompt = patch_token_line(dsh_prompt, &token);
-                self.run_turn_inner(target, &dsh_prompt, cli_prompt, cfg, cli_cfg, adapter, refs).await
+                let harness_prompt = patch_token_line(harness_prompt, &token);
+                self.run_turn_inner(target, &harness_prompt, cli_prompt, cfg, cli_cfg, adapter, refs).await
             }
             Err(error) => Err(error),
         };
@@ -1125,7 +994,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
     /// while the conversation has a paused or unreconciled turn. Returns the agent token in force.
     #[cfg(test)]
     fn begin_ledger_turn(&mut self, key: &str) -> Result<String, String> {
-        self.begin_ledger_turn_as(key, crate::turn_engine::Engine::Dsh.id(), false).map_err(String::from)
+        self.begin_ledger_turn_as(key, crate::turn_engine::Engine::Harness.id(), false).map_err(String::from)
     }
 
     /// Begin a durable turn for the adapter that will run it.
@@ -1174,7 +1043,6 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
     fn end_ledger_turn(&mut self, outcome: Result<(), &str>) {
         match outcome {
             Ok(()) => self.finish_turn("completed", "ok"),
-            Err(error) if is_dsh_access_refusal(error) => self.finish_turn("cancelled", error),
             Err(error) => self.finish_turn("failed", error),
         }
         self.cur_turn = None;
@@ -1362,7 +1230,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
 
     /// A terminal backend failure may send one owner-authored line while the turn still owns its
     /// conversation. It uses the mode's send guards and the shared recorded text send.
-    fn send_persona_failure_line(&mut self, key: &str, dsh_session: Option<&str>) {
+    fn send_persona_failure_line(&mut self, key: &str) {
         let Some(turn) = self.cur_turn.as_ref() else { return };
         let mode = self.chat.as_ref().map_or("reserved2", |chat| chat.mode.as_str());
         if !self.live || self.turn_final || mode == "closed-agent" || self.current_reason == "wakeReminder"
@@ -1377,37 +1245,8 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
         }
         if self.dispatch_unsubmitted {
             match mode {
-                "reserved2" => {
-                    if let Some(retries_remaining) = self.reserved2_retries_remaining {
-                        if retries_remaining {
-                            return;
-                        }
-                        let Ok(cfg) = self.context.load_config() else { return };
-                        let parks = self.reserved2_wake_parks(&cfg, key);
-                        self.reserved2_failure_parks = Some(parks);
-                        if parks {
-                            return;
-                        }
-                    }
-                }
-                "reserved" => {
-                    if self.reserved_retries_remaining == Some(true) {
-                        return;
-                    }
-                    let Ok(cfg) = self.context.load_config() else { return };
-                    let parks = self.reserved_wake_parks(&cfg, key);
-                    self.reserved_failure_parks = Some(parks);
-                    if parks {
-                        return;
-                    }
-                }
-                "chat" if dsh_session.is_some() => {
-                    let defers = self.unsubmitted_dsh_deferred();
-                    self.chat_failure_defers = Some(defers);
-                    if defers {
-                        return;
-                    }
-                }
+                "reserved2" if self.reserved2_retries_remaining == Some(true) => return,
+                "reserved" if self.reserved_retries_remaining == Some(true) => return,
                 _ => {}
             }
         }
@@ -1422,11 +1261,8 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
                 }
                 crate::console::send_guard(&self.context, &cfg, key, &self.turn_epoch)
                     .map_err(|(_, reason)| reason)?;
-                if let Some(session) = dsh_session {
-                    self.turn_validity(key, session)?;
-                }
             } else {
-                self.chat_guard(key, dsh_session.unwrap_or_default())?;
+                self.chat_guard(key, "")?;
                 if crate::social_state::silent_blocks_send(&self.context, &cfg, key)
                     .map_err(|error| error.message().to_string())?
                 {
@@ -1471,22 +1307,12 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
         inbound: &[String],
         media: &[serde_json::Value],
         mode: &str,
-        owner_started: bool,
+        _owner_started: bool,
     ) -> Result<ChatTurnOutcome, String> {
         self.owner_interaction_closed = false;
-        self.chat_failure_defers = None;
         self.preset_chat = crate::chat::chat_preset(cfg);
-        self.owner_qq = crate::chat::owner_qq(cfg);
         self.note_turn("chat", inbound);
-        let (adapter, _admission, _) = match self.turn_adapter(key, mode).await {
-            Ok(admission) => admission,
-            Err(TurnAdmissionError::ParkSwitchUntil(at)) => return Ok(ChatTurnOutcome::ParkSwitchUntil(at)),
-            Err(TurnAdmissionError::Refused(reason)) => return Err(reason),
-        };
-        let uses_dsh = adapter.uses_dsh();
-        if uses_dsh && !self.prepare_dsh_chat(cfg, mode)? {
-            return Ok(ChatTurnOutcome::WaitForDsh);
-        }
+        let (adapter, _admission, _) = self.turn_adapter(key, mode).await?;
         let context = self.context.clone();
         let media_cfg = cfg.clone();
         let media = media.to_vec();
@@ -1508,14 +1334,10 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
             silent: false,
             ack,
             media_parts,
-            owner_started,
         });
         let result = self.run_chat_inner(key, "", cfg).await;
         self.chat = None;
         self.end_ledger_turn(result.as_ref().map(|_| ()).map_err(String::as_str));
-        if result.is_err() && uses_dsh && self.defer_unsubmitted_dsh_chat(key, cfg) {
-            return Ok(ChatTurnOutcome::WaitForDsh);
-        }
         result.map(|()| ChatTurnOutcome::Completed)
     }
 
@@ -1535,7 +1357,6 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
         mut authority: crate::reserved::Authority,
     ) -> Result<(), String> {
         authority.check(&self.context, key)?;
-        self.reserved_failure_parks = None;
         self.expect_dispatch_token(authority.token.clone());
         self.preset_chat = crate::chat::chat_preset(cfg);
         self.note_turn(
@@ -1551,10 +1372,6 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
             authority.token = token.clone();
         }
         authority.check(&self.context, key)?;
-        if adapter.uses_dsh() && !self.prepare_dsh_chat(cfg, "reserved")? {
-            self.reserved_failure_parks = Some(true);
-            return Err("DSH is unavailable".into());
-        }
         let context = self.context.clone();
         let media_cfg = cfg.clone();
         let media = media.to_vec();
@@ -1578,8 +1395,6 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
             silent,
             ack,
             media_parts,
-            // A reserved batch has no single sender; only the owner's private conversation counts.
-            owner_started: crate::chat::is_owner_key(cfg, key),
         });
         let result = self.run_chat_inner(key, prompt, cfg).await;
         self.chat = None;
@@ -1597,39 +1412,23 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
 
     /// The adapter admitted for the next turn, or the scripted adapter a test installed.
     async fn turn_adapter(&mut self, key: &str, mode: &str) -> Result<(
-        crate::turn_engine::Adapter, Option<crate::engine_switch::TurnGates>, Option<serde_json::Value>,
-    ), TurnAdmissionError> {
+        crate::turn_engine::Adapter, Option<crate::turn_engine::TurnGates>, Option<serde_json::Value>,
+    ), String> {
         let release = crate::release::turn_guard(&self.context).await?;
-        let gate = crate::engine_switch::turn_gate(&self.context, key).await?;
+        let gate = crate::turn_engine::turn_gate(&self.context, key).await?;
         if self.reserved2_route.as_ref().is_some_and(|route| {
             *route.lock().unwrap_or_else(|p| p.into_inner()) == Reserved2Route::ExpiredBeforeAdmission
         }) {
-            return Err(TurnAdmissionError::Refused(RESERVED2_CAP_BEFORE_ADMISSION.into()));
+            return Err(RESERVED2_CAP_BEFORE_ADMISSION.into());
         }
         let gates = (release, gate);
         #[cfg(test)]
         if let Some(script) = self.scripted.take() {
             return Ok((crate::turn_engine::Adapter::Scripted(script), Some(gates), None));
         }
-        let (context, key, mode) = (self.context.clone(), key.to_string(), mode.to_string());
-        let reserved = matches!(mode.as_str(), "reserved" | "reserved2");
+        let cfg = self.context.load_config().map_err(|error| error.to_string())?;
+        let engine = crate::turn_engine::Engine::selected(&self.context, &cfg, key, mode)?;
         let simulation = mode == "reserved2";
-        let expected = self.dispatch_token.clone().filter(|_| reserved);
-        let publication = self.minted_slot.clone().filter(|_| reserved);
-        // The blocking task retains both gates if its async caller is cancelled.
-        let (engine, token, gates, cfg) = tokio::task::spawn_blocking(move || {
-            use crate::engine_switch::TurnPreparation;
-            let (preparation, cfg) =
-                crate::engine_switch::prepare_turn(&context, &key, &mode, expected.as_deref(), publication.as_ref())?;
-            match preparation {
-                TurnPreparation::Ready(engine) => Ok((engine, None, gates, cfg)),
-                TurnPreparation::Switched(engine, token) => Ok((engine, Some(token), gates, cfg)),
-                TurnPreparation::ParkUntil(at) => Err(TurnAdmissionError::ParkSwitchUntil(at)),
-            }
-        }).await.map_err(|_| "engine admission worker stopped".to_string())??;
-        if let Some(token) = token.filter(|_| reserved && self.dispatch_token.is_some()) {
-            self.dispatch_token = Some(token);
-        }
         Ok((crate::turn_engine::Adapter::for_engine(engine), Some(gates), simulation.then_some(cfg)))
     }
 
@@ -1642,12 +1441,11 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
         key: &str,
         prompt: &str,
         timeout: std::time::Duration,
-        cfg: &serde_json::Value,
+        _cfg: &serde_json::Value,
     ) -> Result<String, String> {
         match adapter {
-            crate::turn_engine::Adapter::Dsh => self.run_dsh_turn(key, prompt, timeout, cfg).await,
             crate::turn_engine::Adapter::Harness => {
-                // Gate waits and a handover can outlast the queued job's route configuration.
+                // Gate waits can outlast the queued job's route configuration.
                 let fresh = self.context.load_config().map_err(|error| error.to_string())?;
                 self.ask_harness(key, prompt, timeout, &fresh).await
             }
@@ -1667,7 +1465,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
     }
 
     /// The scripted test adapter: records the attempt, its acceptance and the thinking start like
-    /// a live engine, answers with the script and reports facts. It never contacts DSH or a model.
+    /// a live engine, answers with the script and reports facts. It never contacts a model.
     #[cfg(test)]
     fn run_scripted(&mut self, script: &crate::turn_engine::Script, key: &str, prompt: &str) -> Result<String, String> {
         let begun = std::time::Instant::now();
@@ -1698,7 +1496,6 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
             self.last_report = Some(TurnReport {
                 end_kind: script.end_kind.to_string(),
                 send_tool_ok: script.send_tool_ok,
-                command: None,
             });
         }
         script.reply.clone()
@@ -2054,7 +1851,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
             crate::harness::route_health::alert_if_owed(&self.context, cfg, key);
         }
         if matches!(&status, Status::Failed(_)) && turn.route_chain_exhausted() && !capped && !invalidated {
-            self.send_persona_failure_line(key, None);
+            self.send_persona_failure_line(key);
         }
         let text = match result {
             Ok(text) => text,
@@ -2071,22 +1868,17 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
         if !capped {
             self.check_harness_authority(key)?;
         }
-        self.last_report = Some(TurnReport { end_kind: "completed".into(), send_tool_ok: turn.sent_tool_reply(), ..Default::default() });
+        self.last_report = Some(TurnReport { end_kind: "completed".into(), send_tool_ok: turn.sent_tool_reply() });
         Ok(text)
     }
 
     async fn run_chat_inner(&mut self, key: &str, prompt: &str, cfg: &serde_json::Value) -> Result<(), String> {
-        let adapter = self.chat.as_ref().map_or(crate::turn_engine::Adapter::Dsh, |c| c.adapter.clone());
+        let adapter = self.chat.as_ref().map_or(crate::turn_engine::Adapter::Harness, |c| c.adapter.clone());
         let at = crate::parity_clock::now_ms();
         let delivered = if let Some(chat_prompt) = self.chat.as_mut().and_then(|chat| chat.prompt.as_mut()) {
             let prefix = crate::prompt::wrap_for_delivery_with_runtime(&self.context, "", cfg, at);
             chat_prompt.prefix.insert_str(0, &prefix);
-            let view = if adapter.uses_dsh() {
-                crate::model_view::with_blacklist(&self.context, cfg)
-            } else {
-                serde_json::Value::Null
-            };
-            chat_prompt.render(&view)
+            chat_prompt.render(&serde_json::Value::Null)
         } else {
             crate::prompt::wrap_for_delivery_with_runtime(&self.context, prompt, cfg, at)
         };
@@ -2094,35 +1886,12 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
         let text = self.run_admitted_turn(&adapter, key, &delivered, timeout, cfg).await?;
         let report = self.last_report.take().unwrap_or_default();
         if self.chat.as_ref().is_some_and(|c|c.silent) { return Ok(()); }
-        let sid = crate::session_map::lookup(&self.context, key)?.unwrap_or_default();
         let reply_cfg = self.context.load_config().unwrap_or_else(|_| cfg.clone());
         let audit = outbound_guard_enabled(&reply_cfg)
             && (!self.chat.as_ref().is_some_and(|c| c.mode == "closed-agent") || !crate::chat::is_owner_key(cfg, key));
         let mut secrets = self.secrets.clone();
         if let Ok(Some(token)) = crate::social_state::token(&self.context, key) {
             secrets.push(token);
-        }
-        if let Some(command) = report.command {
-            if !self.chat.as_ref().is_some_and(|c| c.owner_started) {
-                // DSH ran a slash command for a turn the owner did not start: never relay its output.
-                println!("[chat] {key} DSH 命令结果来自非管理员回合，未发出");
-                return Ok(());
-            }
-            // `auditAndSend`: a command result passes the same sentinel as a reply.
-            let plain = crate::chat::md_to_plain(&command);
-            if plain.is_empty() {
-                return Ok(());
-            }
-            match audit.then(|| configured_outbound_violation(&reply_cfg, &plain, &secrets)).flatten() {
-                Some(why) => {
-                    self.alert_blocked_reply(cfg, key);
-                    println!("[chat] {key} 命令结果被安全策略拦截（{why}），未发出")
-                }
-                None => {
-                    self.send_chat_text(key, &sid, "reply", &plain);
-                }
-            }
-            return Ok(());
         }
         match crate::chat::reply_plan_with_audit(&report.end_kind, &text, report.send_tool_ok, &secrets, audit) {
             crate::chat::Reply::Silent(why) => println!("[chat] {key} 不发送（{why}）"),
@@ -2138,7 +1907,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
             }
             crate::chat::Reply::Stopped => {
                 println!("[chat] {key} 回合被中止");
-                self.send_chat_text(key, &sid, "reply", "⏹️ 已停止");
+                self.send_chat_text(key, "", "reply", "⏹️ 已停止");
             }
             crate::chat::Reply::Send(plain) => {
                 let silent_for_members = crate::social_state::role_state(&self.context)
@@ -2150,7 +1919,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
                     println!("[chat] {key} 处于静默状态，截停在途回复");
                 } else {
                     self.log_reply_activity(key, &plain);
-                    self.send_chat_text(key, &sid, "reply", &plain);
+                    self.send_chat_text(key, "", "reply", &plain);
                 }
             }
         }
@@ -2187,7 +1956,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
                     let (provider, model) = crate::model_failure::cli_identity(cfg,id);
                     self.report_backend_failure(cfg,&key,id,&provider,&model,"",&note);
                     if failure.class != "refusal" {
-                        self.send_persona_failure_line(&key, None);
+                        self.send_persona_failure_line(&key);
                     }
                     return Err(failure.summary());
                 }
@@ -2195,7 +1964,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
             if text.trim().is_empty() { return Ok(if revision == 0 { None } else { Some(0) }); }
             if is_silent_marker(&text) { return Ok(Some(0)); }
             if let Some(turn) = &self.cur_turn {
-                turn.attempt(&format!("cli:{}",crate::dsh::mint_request_id()),"")
+                turn.attempt(&format!("cli:{}",crate::turn_ledger::mint_id("")),"")
                     .map_err(|e|format!("回合账本写入失败，不代发：{e}"))?;
             }
             let fresh = self.context.load_config().map_err(str::to_string)?;
@@ -2250,7 +2019,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
     async fn run_turn_inner(
         &mut self,
         target: &Target,
-        dsh_prompt: &str,
+        harness_prompt: &str,
         cli_prompt: &str,
         cfg: &serde_json::Value,
         cli_cfg: &serde_json::Value,
@@ -2260,15 +2029,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
         let key = target.key();
         let key: &str = &key;
 
-        // ── 1) 纯文本后端（opencode 免费档）──
-        //
-        // 关键设计：给它 `build_text_only` 那份**自包含**提示词（消息、状态都塞进去），
-        // 要求它只输出一句话、不调任何工具；拿到文本后**由 Rust 代发**。
-        //
-        // 为什么不能让它自己调工具：opencode v2 的 MCP 工具藏在 `execute` 代码沙箱里，
-        // flash 档模型想不明白，实测会转去 `shell`/`grep`/`glob` 翻仓库，
-        // 15 步烧 95 秒还一条消息没读到。改成纯文本后它没有别的路可走。
-        if let Some(id) = pinned_cli_backend(cli_cfg, key).filter(|_| adapter.uses_dsh()) {
+        if let Some(id) = pinned_cli_backend(cli_cfg, key) {
             let inbound_refs = refs.cli.map(|cli| std::mem::replace(&mut self.carried_messages, cli));
             let (context, backend_cfg, backend_id, backend_key) =
                 (self.context.clone(), cli_cfg.clone(), id.to_owned(), key.to_owned());
@@ -2279,42 +2040,18 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
             }).await? { return Ok(sent); }
             if let Some(inbound_refs) = inbound_refs { self.carried_messages = inbound_refs; }
         }
-        if adapter.uses_dsh() {
-            if let Some(dsh) = refs.dsh { self.carried_messages = dsh; }
+        if let Some(harness_refs) = refs.harness {
+            self.carried_messages = harness_refs;
         }
 
-        // ── 2) The turn engine: full prompt, the model sends through its own tools ──
-        //
-        // The DSH adapter drops `backends.sessions` from its configuration copy, so the pinned
-        // CLI above never runs a second time inside its failover chain.
-        //
-        // **不要代发模型输出**。
-        //
-        // 2026-10-23 20:2x 我在这里加过一条"安全网"：模型没调发送工具就把它输出的文本代发出去。
-        // 结果它把**内心独白**发进了群：
-        //   「群里还是没动静（水位仍在 2016，未读为 0），我只把已读状态提交了一下，
-        //     没多发消息，继续按原配置潜水。」
-        // 原因很简单：模型决定**潜水**时也会输出一段推理，那段文字不是要说的话。
-        // 在"代发"这一层无法可靠区分「要说的话」和「为什么不说」，所以这条路彻底不走。
-        //
-        // 正确的分工：说话 = 模型显式调 `qq_send_message`；不说话 = 什么都没发生。
-        // 如果它该说而没说，那是**提示词**的问题（见 prompt::build 的唤醒上下文），
-        // 要在提示词里把"谁说了什么、要不要接"说清楚，而不是在这里瞎补。
         let before = Self::last_ai_reply_at(&self.context, key);
-        // JS `withSlangContext`: every prompt handed to DSH starts with the clock line (and the
-        // confirmed slang block) at the moment of delivery.
         let delivered = crate::prompt::wrap_for_delivery_with_runtime(
             &self.context,
-            dsh_prompt,
+            harness_prompt,
             cfg,
             crate::parity_clock::now_ms(),
         );
-        let timeout = if matches!(&adapter, crate::turn_engine::Adapter::Harness) {
-            // The adapter reads the absolute dispatch budget itself.
-            std::time::Duration::ZERO
-        } else {
-            reserved2_turn_timeout(cfg)
-        };
+        let timeout = std::time::Duration::ZERO;
         let reply = self.run_admitted_turn(&adapter, key, &delivered, timeout, cfg).await?;
         let after = Self::last_ai_reply_at(&self.context, key);
         let trimmed = reply.trim();
@@ -2326,7 +2063,7 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
         }
         println!(
             "[pipeline] {key}：{} 回合结束（输出 {n} 字，{}）｜{preview}",
-            if adapter.uses_dsh() { "DSH" } else { adapter.id() },
+            adapter.id(),
             if after > before {
                 "模型自己发过"
             } else {
@@ -2341,11 +2078,8 @@ fn append_runtime_log(context: &RuntimeContext, relative: &str, line: &str) -> R
 #[cfg(test)]
 mod tests {
     include!("pipeline_cli_relay_tests.rs");
-    include!("pipeline_completion_tests.rs");
     include!("pipeline_engine_tests.rs");
     use super::*;
-    use super::dsh_adapter::{prompt_error_needs_probe, turn_records};
-    use crate::dsh::TurnUsage;
     use serde_json::{json, Value};
 
     #[test]
@@ -2382,32 +2116,9 @@ mod tests {
         assert_eq!(value, json!({"err":"ordinary *** ***","ok":false}), "{raw}");
     }
 
-    static DSH_HOME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct RestoreDshHome(Option<std::ffi::OsString>);
-
-    impl RestoreDshHome {
-        fn set_to(path: &std::path::Path) -> Self {
-            let previous = std::env::var_os("DSH_HOME");
-            std::env::set_var("DSH_HOME", path);
-            Self(previous)
-        }
-    }
-
-    impl Drop for RestoreDshHome {
-        fn drop(&mut self) {
-            if let Some(previous) = self.0.take() {
-                std::env::set_var("DSH_HOME", previous);
-            } else {
-                std::env::remove_var("DSH_HOME");
-            }
-        }
-    }
-
     #[derive(Debug)]
     struct FakeDshRequest {
         path: String,
-        cookie: Option<String>,
         body: String,
     }
 
@@ -2460,12 +2171,9 @@ mod tests {
                         .unwrap_or("")
                         .to_string();
                     assert_eq!(raw.len(), body_start + body_len, "unexpected bytes after request body");
-                    let cookie = header.lines().find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("cookie").then(|| value.trim().to_string())
-                    });
                     let body = String::from_utf8_lossy(&raw[body_start..]).to_string();
-                    return Some((stream, FakeDshRequest { path, cookie, body }));
+                    let _ = header;
+                    return Some((stream, FakeDshRequest { path, body }));
                 }
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
@@ -2479,135 +2187,6 @@ mod tests {
                 Err(error) => panic!("fake DSH accept failed: {error}"),
             }
         }
-    }
-
-    fn fake_dsh_respond(
-        stream: &mut std::net::TcpStream,
-        request: &FakeDshRequest,
-        status: u16,
-        value: serde_json::Value,
-    ) {
-        use std::io::Write as _;
-        if status == 401 {
-            stream
-                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            return;
-        }
-        let body = serde_json::json!({
-            "type": "server-response",
-            "rpcId": serde_json::from_str::<Value>(&request.body).unwrap()["rpcId"],
-            "result": { "ok": true, "value": value }
-        })
-        .to_string();
-        write!(
-            stream,
-            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-    }
-
-
-    #[test]
-    fn hf85_port_ack_rpc_identity_and_explicit_request_id() {
-        use std::io::Write as _;
-        use std::net::TcpListener;
-        for bounded in [false, true] {
-            for explicit in [false, true] {
-                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-                listener.set_nonblocking(true).unwrap();
-                let root = fake_runtime_root("hf85-prompt-id");
-                write_selected_secret(&root, [0x41; 32]);
-                let (_context, pipeline) = pipeline_for_fake_dsh(&root, listener.local_addr().unwrap().port());
-                let server = std::thread::spawn(move || {
-                    let (mut stream, request) = fake_dsh_accept(&listener, std::time::Duration::from_secs(5)).unwrap();
-                    let request: Value = serde_json::from_str(&request.body).unwrap();
-                    let body = serde_json::json!({"type":"server-response", "rpcId":request["rpcId"],
-                        "result":{"ok":true,"value":{"accepted":true}}}).to_string();
-                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                    request
-                });
-                let mut payload = serde_json::json!({"sessionId":"s", "mode":"queue", "content":[{"type":"text","text":"synthetic briefing"}]});
-                if explicit { payload["requestId"] = serde_json::json!("explicit-prompt-id"); }
-                let result = if bounded {
-                    pipeline.rpc.call_with_cancellation_as("session/prompt", payload, "hf85-prompt-request-id",
-                        std::time::Instant::now() + std::time::Duration::from_secs(5), &|| false)
-                } else {
-                    pipeline.rpc.call_with_rpc_id("session/prompt", payload, "hf85-prompt-request-id")
-                };
-                let request = server.join().unwrap();
-                std::fs::remove_dir_all(root).unwrap();
-                assert_eq!(result.unwrap()["accepted"], true);
-                assert_eq!(request["rpcId"], "hf85-prompt-request-id");
-                assert_eq!(request["payload"]["args"]["request"]["requestId"],
-                    if explicit { "explicit-prompt-id" } else { "hf85-prompt-request-id" },
-                    "prompt correlation diverged: bounded={bounded}, explicit={explicit}");
-            }
-        }
-    }
-
-    fn selected_credentials_path(root: &std::path::Path) -> PathBuf {
-        root.join("user/dsh/.credentials.yaml")
-    }
-
-    fn write_selected_secret(root: &std::path::Path, secret: [u8; 32]) -> String {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine as _;
-        let encoded = URL_SAFE_NO_PAD.encode(secret);
-        let path = selected_credentials_path(root);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("secret: \"{encoded}\"\n")).unwrap();
-        encoded
-    }
-
-    fn cookie_is_signed_for(
-        cookie: Option<&str>,
-        secret: &[u8; 32],
-        expected_authority: &str,
-    ) -> bool {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine as _;
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
-
-        let Some(cookie) = cookie else { return false };
-        let Some((_name, value)) = cookie.split_once('=') else { return false };
-        let mut parts = value.split('.');
-        if parts.next() != Some("v1") {
-            return false;
-        }
-        let Some(body) = parts.next() else { return false };
-        let Some(signature) = parts.next() else { return false };
-        if parts.next().is_some() {
-            return false;
-        }
-        let Ok(payload_bytes) = URL_SAFE_NO_PAD.decode(body) else { return false };
-        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&payload_bytes) else {
-            return false;
-        };
-        if payload.get("authority").and_then(|value| value.as_str()) != Some(expected_authority) {
-            return false;
-        }
-        let Ok(signature) = URL_SAFE_NO_PAD.decode(signature) else { return false };
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else { return false };
-        mac.update(body.as_bytes());
-        mac.verify_slice(&signature).is_ok()
-    }
-    fn pipeline_for_fake_dsh(
-        root: &std::path::Path,
-        port: u16,
-    ) -> (RuntimeContext, Pipeline) {
-        std::fs::write(
-            root.join("dependencies.json"),
-            format!(
-                r#"{{"dsh":"http://127.0.0.1:{port}","model":"http://127.0.0.1:43202","onebot":"http://127.0.0.1:43203"}}"#
-            ),
-        )
-        .unwrap();
-        let context = RuntimeContext::from_root(root).unwrap();
-        let pipeline = Pipeline::new_with_runtime(&context, &serde_json::json!({}), true).unwrap();
-        (context, pipeline)
     }
 
     fn fake_runtime_root(tag: &str) -> PathBuf {
@@ -2644,17 +2223,14 @@ mod tests {
         (root, context)
     }
 
-    fn cli_recall_fixture(tag: &str) -> (PathBuf, RuntimeContext, Pipeline, rusqlite::Connection) {
+    fn cli_recall_fixture(tag: &str) -> (PathBuf, RuntimeContext, rusqlite::Connection) {
         let (root, context) = isolated_fixture(tag);
         let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
         crate::memory::write_memory(&conn, &crate::memory::MemoryInput {
             owner_type: "session", owner_id: "group:42", scope: "group", kind: "fact", subject: None,
             content: "recalled fixture memory", tags: None, source: "fixture", importance: 0.5,
         }).unwrap();
-        write_selected_secret(&root, [0x71; 32]);
-        let (context, mut pipe) = pipeline_for_fake_dsh(&root, 1);
-        pipe.compat_recall = vec![1];
-        (root, context, pipe, conn)
+        (root, context, conn)
     }
 
     fn recall_hits_of(conn: &rusqlite::Connection) -> i64 {
@@ -2663,10 +2239,10 @@ mod tests {
 
     #[test]
     fn a_cli_fallback_that_fails_delivers_nothing_and_counts_no_recall_hit() {
-        let (root, _context, mut pipe, conn) = cli_recall_fixture("cli-recall-failed");
+        let (root, context, conn) = cli_recall_fixture("cli-recall-failed");
         let cfg = json!({"backends":{"failoverFallback":true,"list":[{"id":"fixture-cli","kind":"cli","cmd":"definitely-not-a-real-command-xyz"}]}});
-        assert!(pipe.cli_fallback(&cfg, "group:42", "prompt", 5).is_err());
-        assert!(pipe.cli_fallback(&json!({}), "group:42", "prompt", 5).is_err(), "the fallback is off by default");
+        assert!(crate::backend::cli_fallback_with_runtime(&context, &cfg, "group:42", "prompt", 5).is_err());
+        assert!(crate::backend::cli_fallback_with_runtime(&context, &json!({}), "group:42", "prompt", 5).is_err(), "the fallback is off by default");
         assert_eq!(recall_hits_of(&conn), 0);
         drop(conn);
         std::fs::remove_dir_all(root).unwrap();
@@ -2675,25 +2251,12 @@ mod tests {
     #[test]
     fn hf136_fix1_intent_write_failure_still_stops_and_revokes() {
         let root = fake_runtime_root("hf136-fix1-intent-failure");
-        write_selected_secret(&root, [0x13; 32]);
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let (context, mut pipe) = pipeline_for_fake_dsh(&root, listener.local_addr().unwrap().port());
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let mut pipe = Pipeline::new(&context, &serde_json::json!({}), true).unwrap();
         let key = "group:42";
-        crate::session_map::bind(&context, key, "sid-136", None).unwrap();
         let before = crate::social_state::ensure_or_rotate(&context, key, false).unwrap();
         let epoch = crate::send_outbox::token_epoch(&before);
-        let turn = crate::turn_ledger::Recorder::begin(&context, key, "dsh", "test", &epoch, &[], None).unwrap();
-        turn.session("sid-136").unwrap();
-        let server = std::thread::spawn(move || {
-            let mut methods = vec![];
-            while let Some((mut stream, req)) = fake_dsh_accept(&listener, std::time::Duration::from_secs(2)) {
-                methods.push(req.path.trim_start_matches("/api/").to_string());
-                fake_dsh_respond(&mut stream, &req, 200, serde_json::json!({"values":[]}));
-                if methods.len() == 2 { break; }
-            }
-            methods
-        });
+        let _turn = crate::turn_ledger::Recorder::begin(&context, key, "cli", "test", &epoch, &[], None).unwrap();
         let failed = std::rc::Rc::new(std::cell::Cell::new(false));
         let injected = failed.clone();
         crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move |stage| {
@@ -2705,12 +2268,10 @@ mod tests {
         let result = pipe.cancel_with_reason(key, "turnTimeout");
         crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
         let after = crate::social_state::token(&context, key).unwrap().unwrap();
-        let methods = server.join().unwrap();
         let records = crate::turn_ledger::read_records(&context).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert!(failed.get(), "must exercise intent append failure");
         assert_ne!(after, before, "the cap must revoke authority even when intent persistence fails");
-        assert_eq!(methods, ["session/projections", "session/cancel"]);
         assert_eq!(result.unwrap().token.as_deref(), Some(after.as_str()));
         assert!(records.iter().any(|r| r["k"] == "ended" && r["reason"] == "turnTimeout"), "retain terminal evidence when that write is available");
     }
@@ -2718,9 +2279,8 @@ mod tests {
     #[test]
     fn hf129_fix1_pausing_an_unknown_turn_publishes_its_rotated_epoch() {
         let root = fake_runtime_root("hf129-owned-pause");
-        write_selected_secret(&root, [0x11;32]);
-        let listener = std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
-        let (context, mut pipe) = pipeline_for_fake_dsh(&root, listener.local_addr().unwrap().port());
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let mut pipe = Pipeline::new(&context, &serde_json::json!({}), true).unwrap();
         let key = "group:42";
         let before = crate::social_state::ensure_or_rotate(&context,key,false).unwrap();
         let minted: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
@@ -2752,7 +2312,7 @@ mod tests {
         let original = b"{this is deliberately invalid";
         std::fs::write(&session_file, original).unwrap();
 
-        let error = match Pipeline::new_with_runtime(&context, &serde_json::json!({}), true) {
+        let error = match Pipeline::new(&context, &serde_json::json!({}), true) {
             Ok(_) => panic!("corrupt selected session data must not initialize a live pipeline"),
             Err(error) => error,
         };
@@ -2765,317 +2325,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn isolated_401_relogin_uses_rotated_selected_secret_and_preserves_other_context() {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine as _;
-        use std::net::TcpListener;
-
-        let _env_lock = DSH_HOME_TEST_LOCK.lock().unwrap();
-        let ambient_root = fake_runtime_root("ambient-secret");
-        let ambient_secret = [0xa5; 32];
-        write_selected_secret(&ambient_root, ambient_secret);
-        let _restore_dsh_home = RestoreDshHome::set_to(&ambient_root.join("user/dsh"));
-        let ambient_original = std::fs::read(selected_credentials_path(&ambient_root)).unwrap();
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let root_a = fake_runtime_root("refresh-a");
-        let old_secret = [0x11; 32];
-        let new_secret = [0x22; 32];
-        let old_encoded = write_selected_secret(&root_a, old_secret);
-        let new_encoded = URL_SAFE_NO_PAD.encode(new_secret);
-        let (context_a, mut pipeline_a) = pipeline_for_fake_dsh(&root_a, port);
-        let old_cookie = pipeline_a.rpc.cookie();
-
-        let root_b = fake_runtime_root("refresh-b");
-        let b_secret = [0x33; 32];
-        let _b_encoded = write_selected_secret(&root_b, b_secret);
-        let (_context_b, pipeline_b) = pipeline_for_fake_dsh(&root_b, port);
-        let b_cookie = pipeline_b.rpc.cookie();
-        let b_credentials = std::fs::read(selected_credentials_path(&root_b)).unwrap();
-
-        let rotate_path = selected_credentials_path(&root_a);
-        let expected_old_cookie = old_cookie.clone();
-        let rotated_credentials = new_encoded.clone();
-        let server = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            // A 401 now heals inside the call (one re-authentication and one repeat of that request), so the
-            // verifying `agentPresets/list` probe of the old relogin path no longer appears between the two.
-            for (index, expected_path) in [
-                "/api/workspace/create",
-                "/api/session/create",
-                "/api/session/create",
-                "/api/workspace/rename",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let (mut stream, request) = fake_dsh_accept(&listener, std::time::Duration::from_secs(5))
-                    .expect("pipeline should call the selected fake DSH endpoint");
-                assert_eq!(request.path, expected_path, "request {index}: {request:?}");
-                if index <= 1 {
-                    assert_eq!(request.cookie.as_deref(), Some(expected_old_cookie.as_str()));
-                } else {
-                    assert_ne!(request.cookie.as_deref(), Some(expected_old_cookie.as_str()));
-                }
-                if index == 1 {
-                    std::fs::write(&rotate_path, format!("secret: \"{rotated_credentials}\"\n")).unwrap();
-                    fake_dsh_respond(&mut stream, &request, 401, serde_json::Value::Null);
-                } else {
-                    let value = match request.path.as_str() {
-                        "/api/workspace/create" => serde_json::json!({
-                            "workspace": { "workspaceId": "ws-fixture-a" }
-                        }),
-                        "/api/agentPresets/list" => serde_json::json!([]),
-                        "/api/session/create" => serde_json::json!({ "sessionId": "sid-fixture-a" }),
-                        _ => serde_json::json!({}),
-                    };
-                    fake_dsh_respond(&mut stream, &request, 200, value);
-                }
-                seen.push(request);
-            }
-            seen
-        });
-
-        let sid = pipeline_a.ensure_session("group:42").unwrap();
-        assert_eq!(sid, "sid-fixture-a");
-        let seen = server.join().unwrap();
-        assert_eq!(seen.len(), 4);
-        assert_eq!(seen[0].cookie.as_deref(), Some(old_cookie.as_str()));
-        assert_eq!(seen[1].cookie.as_deref(), Some(old_cookie.as_str()));
-        let authority = format!("127.0.0.1:{port}");
-        assert!(cookie_is_signed_for(seen[0].cookie.as_deref(), &old_secret, &authority));
-        assert!(cookie_is_signed_for(seen[1].cookie.as_deref(), &old_secret, &authority));
-        let refreshed_cookie = seen[2].cookie.as_ref().unwrap();
-        assert!(cookie_is_signed_for(Some(refreshed_cookie), &new_secret, &authority));
-        assert!(!cookie_is_signed_for(Some(refreshed_cookie), &old_secret, &authority));
-        assert!(!cookie_is_signed_for(Some(refreshed_cookie), &ambient_secret, &authority));
-        assert!(!cookie_is_signed_for(Some(refreshed_cookie), &b_secret, &authority));
-        assert_ne!(refreshed_cookie, &old_cookie);
-        assert_eq!(seen[3].cookie.as_ref(), Some(refreshed_cookie));
-        assert_eq!(pipeline_a.rpc.cookie(), *refreshed_cookie);
-        assert_eq!(std::fs::read(selected_credentials_path(&root_a)).unwrap(), format!("secret: \"{new_encoded}\"\n").as_bytes());
-        assert!(!std::fs::read(root_a.join("data/sessions.json")).unwrap().is_empty());
-        assert_eq!(std::fs::read(selected_credentials_path(&root_b)).unwrap(), b_credentials);
-        assert_eq!(pipeline_b.rpc.cookie(), b_cookie, "refresh in context A must not mutate context B");
-        assert!(cookie_is_signed_for(Some(&b_cookie), &b_secret, &authority));
-        assert!(!cookie_is_signed_for(Some(&b_cookie), &new_secret, &authority));
-        assert_eq!(std::fs::read(selected_credentials_path(&ambient_root)).unwrap(), ambient_original);
-        assert_eq!(old_encoded, URL_SAFE_NO_PAD.encode([0x11; 32]));
-        let canonical_root_a = std::fs::canonicalize(&root_a).unwrap();
-        assert_eq!(context_a.runtime_root(), canonical_root_a.as_path());
-
-        drop(pipeline_a);
-        drop(pipeline_b);
-        std::fs::remove_dir_all(root_a).unwrap();
-        std::fs::remove_dir_all(root_b).unwrap();
-        std::fs::remove_dir_all(ambient_root).unwrap();
-    }
-
-    /// Ticket 25 AC3: every RPC heals a 401 once, `session/prompt` included. The 401 is refused before the request is
-    /// processed, so the same request (same JSON-RPC id) is repeated once with a cookie signed by the credentials
-    /// as they are now.
-    #[test]
-    fn ticket25_a_401_on_session_prompt_reauthenticates_once_and_repeats_the_same_request_once() {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine as _;
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let root = fake_runtime_root("t25-prompt-401");
-        write_selected_secret(&root, [0x41; 32]);
-        let (_context, pipeline) = pipeline_for_fake_dsh(&root, port);
-        let rotate = selected_credentials_path(&root);
-        let new_secret = [0x42; 32];
-        let server = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            for index in 0..2 {
-                let (mut stream, request) = fake_dsh_accept(&listener, std::time::Duration::from_secs(5))
-                    .expect("the prompt must be sent twice: refused, then repeated");
-                assert_eq!(request.path, "/api/session/prompt");
-                if index == 0 {
-                    std::fs::write(&rotate, format!("secret: \"{}\"\n", URL_SAFE_NO_PAD.encode(new_secret))).unwrap();
-                    fake_dsh_respond(&mut stream, &request, 401, serde_json::Value::Null);
-                } else {
-                    fake_dsh_respond(&mut stream, &request, 200, serde_json::json!({"accepted": true}));
-                }
-                seen.push(request);
-            }
-            // nothing else may arrive
-            assert!(fake_dsh_accept(&listener, std::time::Duration::from_millis(700)).is_none(), "a third request was made");
-            seen
-        });
-        let answer = pipeline
-            .rpc
-            .call_with_rpc_id("session/prompt", serde_json::json!({"sessionId": "s", "mode": "queue", "content": []}), "rpc-fixed-25")
-            .expect("the repeated request is accepted");
-        assert_eq!(answer["accepted"], true);
-        let seen = server.join().unwrap();
-        let authority = format!("127.0.0.1:{port}");
-        assert!(cookie_is_signed_for(seen[0].cookie.as_deref(), &[0x41; 32], &authority));
-        assert!(cookie_is_signed_for(seen[1].cookie.as_deref(), &new_secret, &authority), "repeat uses the re-read credentials");
-        let rpc_id = |r: &FakeDshRequest| serde_json::from_str::<Value>(&r.body).unwrap()["rpcId"].clone();
-        assert_eq!(rpc_id(&seen[0]), "rpc-fixed-25");
-        assert_eq!(rpc_id(&seen[0]), rpc_id(&seen[1]), "the repeat is the same request");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn ticket25_a_second_401_is_not_retried_again() {
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let root = fake_runtime_root("t25-401-bounded");
-        write_selected_secret(&root, [0x51; 32]);
-        let (_context, pipeline) = pipeline_for_fake_dsh(&root, port);
-        let server = std::thread::spawn(move || {
-            let mut count = 0;
-            while let Some((mut stream, request)) = fake_dsh_accept(&listener, std::time::Duration::from_millis(1500)) {
-                assert_eq!(request.path, "/api/settings/describe");
-                fake_dsh_respond(&mut stream, &request, 401, serde_json::Value::Null);
-                count += 1;
-            }
-            count
-        });
-        let error = pipeline.rpc.call("settings/describe", serde_json::json!({})).unwrap_err();
-        assert!(error.contains("401"), "{error}");
-        assert_eq!(server.join().unwrap(), 2, "one request and exactly one repeat, never a loop");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    fn fake_dsh_refuse(stream: &mut std::net::TcpStream, request: &FakeDshRequest, code: &str, message: &str) {
-        use std::io::Write as _;
-        let body = serde_json::json!({
-            "type": "server-response",
-            "rpcId": serde_json::from_str::<Value>(&request.body).unwrap()["rpcId"],
-            "result": { "ok": false, "error": { "code": code, "message": message } }
-        })
-        .to_string();
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-    }
-
-    fn selected(body: &str) -> String {
-        let v: Value = serde_json::from_str(body).unwrap();
-        format!("{}/{}", v["payload"]["args"]["request"]["provider"].as_str().unwrap_or("?"), v["payload"]["args"]["request"]["model"].as_str().unwrap_or("?"))
-    }
-
-    /// Ticket 25 AC3: the frozen JS applies the model once per session (`modelAppliedSessions`); a second turn on the same
-    /// session sends no `session/selectModel`.
-    #[test]
-    fn ticket25_the_model_is_selected_once_per_session_and_not_again_on_the_next_turn() {
-        use std::net::TcpListener;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let root = fake_runtime_root("t25-select-once");
-        write_selected_secret(&root, [0x61; 32]);
-        let (_context, mut pipeline) = pipeline_for_fake_dsh(&root, port);
-        let chain = failover::model_chain(&json!({"dsh": {"provider": "pa", "model": "ma", "fallbacks": [{"provider": "pb", "model": "mb"}]}}));
-        let server = std::thread::spawn(move || {
-            let mut bodies = Vec::new();
-            while let Some((mut stream, request)) = fake_dsh_accept(&listener, std::time::Duration::from_millis(1500)) {
-                assert_eq!(request.path, "/api/session/selectModel");
-                fake_dsh_respond(&mut stream, &request, 200, serde_json::json!({"selected": {}}));
-                bodies.push(request.body);
-            }
-            bodies
-        });
-        let cfg = json!({});
-        assert_eq!(pipeline.apply_model(&cfg, "group:42", "sid-once", &chain).unwrap(), 0);
-        assert_eq!(pipeline.apply_model(&cfg, "group:42", "sid-once", &chain).unwrap(), 0, "second turn: no request");
-        let bodies = server.join().unwrap();
-        assert_eq!(bodies.len(), 1, "exactly one selectModel for the session: {bodies:?}");
-        assert_eq!(selected(&bodies[0]), "pa/ma");
-        let v: Value = serde_json::from_str(&bodies[0]).unwrap();
-        assert_eq!(v["payload"]["args"]["request"]["reasoningEffort"], "max", "default effort is max, as JS");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    /// Ticket 25 AC3: after a failover step the next selection starts at the degraded candidate (never the broken primary),
-    /// and a primary that refuses twice is left after exactly two attempts (JS `ensureChatModel`).
-    #[test]
-    fn ticket25_selection_starts_at_the_sticky_candidate_and_gives_each_candidate_two_attempts() {
-        use std::net::TcpListener;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let root = fake_runtime_root("t25-select-sticky");
-        write_selected_secret(&root, [0x62; 32]);
-        let (_context, mut pipeline) = pipeline_for_fake_dsh(&root, port);
-        let chain = failover::model_chain(&json!({"dsh": {"provider": "pa", "model": "ma", "fallbacks": [{"provider": "pb", "model": "mb"}, {"provider": "pc", "model": "mc"}]}}));
-        let server = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            while let Some((mut stream, request)) = fake_dsh_accept(&listener, std::time::Duration::from_millis(4000)) {
-                let which = selected(&request.body);
-                if which == "pa/ma" {
-                    fake_dsh_refuse(&mut stream, &request, "not-found", "model not found");
-                } else {
-                    fake_dsh_respond(&mut stream, &request, 200, serde_json::json!({"selected": {}}));
-                }
-                seen.push(which);
-            }
-            seen
-        });
-        let cfg = json!({});
-        // 1) primary refuses twice (1 s pause between), the first fallback accepts
-        assert_eq!(pipeline.apply_model(&cfg, "group:42", "sid-sticky", &chain).unwrap(), 1);
-        // 2) a failed turn on candidate 1: the failover step records candidate 2; selecting again starts there
-        {
-            let mut state = pipeline.failover_state();
-            assert_eq!(state.plan("group:42", "sid-sticky", chain.len(), false), failover::FailoverAction::Retry { idx: 2 });
-            state.on_failover("group:42", "sid-sticky", 2);
-        }
-        assert_eq!(pipeline.apply_model(&cfg, "group:42", "sid-sticky", &chain).unwrap(), 2);
-        let seen = server.join().unwrap();
-        assert_eq!(seen, vec!["pa/ma", "pa/ma", "pb/mb", "pc/mc"], "two attempts on the primary, then the fallback, then straight to the sticky candidate");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    /// Ticket 25 AC3 (decision Q5): the retry cap is per conversation and lives across messages, one memory per runtime.
-    #[test]
-    fn ticket25_the_failover_retry_cap_holds_across_messages_of_one_conversation() {
-        let (_root, context) = isolated_fixture("t25-cap");
-        let state = failover_state_for(&context);
-        let mut s = state.lock().unwrap();
-        s.mark_applied("sid-cap", 0);
-        assert_eq!(s.plan("group:42", "sid-cap", 3, false), failover::FailoverAction::Retry { idx: 1 });
-        s.on_failover("group:42", "sid-cap", 1);
-        s.mark_applied("sid-cap", 1);
-        assert_eq!(s.plan("group:42", "sid-cap", 3, false), failover::FailoverAction::Retry { idx: 2 });
-        s.on_failover("group:42", "sid-cap", 2);
-        s.mark_applied("sid-cap", 2);
-        drop(s);
-        // another pipeline of the same runtime (the next message) sees the same budget
-        let again = failover_state_for(&context);
-        assert!(Arc::ptr_eq(&state, &again), "one failover memory per runtime, shared by every turn's pipeline");
-        assert_eq!(again.lock().unwrap().retries("group:42"), 2);
-    }
-
-    /// Ticket 25 review 11: without a ledger turn, an error of `session/prompt` is not a refusal unless
-    /// DSH said so: a timeout or a dropped connection leaves the outcome unknown, is checked with DSH and never fails over.
-    #[test]
-    fn ticket25_a_transport_error_without_a_ledger_turn_is_checked_not_assumed_refused() {
-        for has_turn in [true, false] {
-            assert!(prompt_error_needs_probe(has_turn, "HTTP 连接失败：session/prompt"), "has_turn={has_turn}");
-            assert!(prompt_error_needs_probe(has_turn, "响应不是 JSON（session/prompt）：eof"), "has_turn={has_turn}");
-            assert!(!prompt_error_needs_probe(has_turn, "session/prompt 被拒：invalid: bad"), "DSH refused: definite");
-            assert!(!prompt_error_needs_probe(has_turn, "401 未授权：session/prompt"), "a 401 is refused before processing");
-        }
-    }
-
-    /// Ticket 25 review (minor): only the bridge's own cancellation wording is a cancellation; a model or DSH error that happens
-    /// to contain "丢弃" or "已变化" still raises its alert.
     #[test]
     fn ticket25_cancellation_errors_are_recognised_by_the_bridges_own_wording_only() {
         for real in [
@@ -3114,357 +2363,6 @@ mod tests {
             assert_eq!(reserved2_turn_timeout(&serde_json::json!({"socialV2":{"wake":{"turnCeilingMs":invalid}}})).as_millis(), 1_830_000);
         }
         assert_eq!(turn_timeout_secs(&serde_json::json!({})),180,"chat keeps its own collector setting");
-    }
-
-    /// Ticket 25 review 7: the 401 re-authentication is recorded against the runtime the call belongs to, not the process default.
-    #[test]
-    fn ticket25_a_reauthenticated_401_is_recorded_on_the_calls_own_run_record() {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine as _;
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let root = fake_runtime_root("t25-401-record");
-        write_selected_secret(&root, [0x43; 32]);
-        let (context, pipeline) = pipeline_for_fake_dsh(&root, port);
-        let rotate = selected_credentials_path(&root);
-        let server = std::thread::spawn(move || {
-            for index in 0..2 {
-                let (mut stream, request) = fake_dsh_accept(&listener, std::time::Duration::from_secs(5)).expect("refused, then repeated");
-                if index == 0 {
-                    std::fs::write(&rotate, format!("secret: \"{}\"\n", URL_SAFE_NO_PAD.encode([0x44u8; 32]))).unwrap();
-                    fake_dsh_respond(&mut stream, &request, 401, serde_json::Value::Null);
-                } else {
-                    fake_dsh_respond(&mut stream, &request, 200, serde_json::json!({"accepted": true}));
-                }
-            }
-        });
-        pipeline.rpc.call("session/prompt", serde_json::json!({"sessionId": "s", "mode": "queue", "content": []})).expect("healed");
-        server.join().unwrap();
-        let page = crate::recovery_log::page(&context, &crate::run_record::Query::default()).unwrap();
-        assert!(
-            page.records.iter().any(|r| r.event == "reauth-401"),
-            "the re-authentication is on this runtime's record: {:?}",
-            page.records.iter().map(|r| &r.event).collect::<Vec<_>>()
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    /// Ticket 25 review (minor, JS `modelAppliedSessions.delete` on reset, mode switch and revocation): when a session leaves the
-    /// conversation map, the failover memory forgets it, so nothing about a retired session lingers.
-    #[test]
-    fn ticket25_retiring_a_session_from_the_map_forgets_its_failover_memory() {
-        let (root, context) = isolated_fixture("t25-forget-retire");
-        crate::session_map::bind(&context, "group:42", "sid-retired", None).unwrap();
-        {
-            let state = failover_state_for(&context);
-            let mut s = state.lock().unwrap();
-            s.note_chain("sid-retired", "chain-a");
-            s.mark_applied("sid-retired", 2);
-            assert!(!s.needs_apply("sid-retired"));
-            assert_eq!(s.selected_index("sid-retired", 3), 2);
-        }
-        assert!(crate::session_map::retire_if(&context, "group:42", "sid-retired").unwrap());
-        let state = failover_state_for(&context);
-        let s = state.lock().unwrap();
-        assert!(s.needs_apply("sid-retired"), "a retired session is selected again if it ever returns");
-        assert_eq!(s.selected_index("sid-retired", 3), 0, "its degraded candidate is forgotten");
-        drop(s);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// Ticket 24 S3: an access change (revocation or whole reset) that lands while DSH is creating a
-    /// conversation's session must not let the new session be bound; it is archived instead (JS
-    /// `ensureSession` re-checks epoch, policy and mode after creation).
-    #[tokio::test]
-    async fn ticket24_a_session_created_across_a_revocation_or_reset_is_archived_not_bound() {
-        use std::net::TcpListener;
-        for (tag, path, body) in [
-            ("t24-create-revoke", "/api/whitelist", serde_json::json!({"allow": {"groups": []}, "confirm": true})),
-            ("t24-create-reset", "/api/socialV2/reset", serde_json::json!({})),
-        ] {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let root = fake_runtime_root(tag);
-            std::fs::write(root.join("config/config.json"), r#"{"consoleToken":"fixture-token","allow":{"groups":[42]}}"#).unwrap();
-            std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-            std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{"group:42":{"agentToken":"fixture-group-token-abcdefghij"}}}"#).unwrap();
-            write_selected_secret(&root, [0x24; 32]);
-            let (context, mut pipeline) = pipeline_for_fake_dsh(&root, port);
-            let server_context = context.clone();
-            let server = std::thread::spawn(move || {
-                let mut seen = Vec::new();
-                while let Some((mut stream, request)) = fake_dsh_accept(&listener, std::time::Duration::from_millis(1500)) {
-                    let value = match request.path.as_str() {
-                        "/api/workspace/create" => serde_json::json!({ "workspace": { "workspaceId": "ws-t24" } }),
-                        "/api/session/create" => {
-                            // The administrator acts while DSH is still creating the session.
-                            let (status, reply) = crate::console::admin_request(&server_context, "POST", path, Some(&body));
-                            assert_eq!(status, 200, "{path}: {reply}");
-                            serde_json::json!({ "sessionId": "sid-created-across-change" })
-                        }
-                        _ => serde_json::json!({}),
-                    };
-                    fake_dsh_respond(&mut stream, &request, 200, value);
-                    seen.push(request.path);
-                }
-                seen
-            });
-            let cfg = context.load_config().unwrap();
-            let result = pipeline.ask_with_failover("group:42", "fixture prompt", 5, &cfg).await;
-            let seen = server.join().unwrap();
-            assert!(is_dsh_access_refusal(&result.unwrap_err()), "{tag}: the authority change must cancel admission");
-            assert!(take_model_error(&context, "group:42").is_none() && !pipeline.failure_reported);
-            assert!(!seen.iter().any(|p| p == "/api/session/prompt" || p == "/api/session/selectModel"));
-            assert_eq!(crate::session_map::lookup(&context, "group:42").unwrap(), None, "{tag}: the new session was bound");
-            assert!(seen.iter().any(|p| p == "/api/workspace/archiveSession"), "{tag}: the new session must be archived: {seen:?}");
-            drop(pipeline);
-            std::fs::remove_dir_all(root).unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn t48_session_admission_is_not_a_model_error() {
-        use std::io::Write as _;
-        use std::net::TcpListener;
-        for (allow, deny, admitted) in [
-            (serde_json::json!([]), serde_json::json!([]), false),
-            (serde_json::json!([42]), serde_json::json!([42]), false),
-            (serde_json::json!([42]), serde_json::json!([]), true),
-        ] {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let root = fake_runtime_root("t48-session-admission");
-            let config = serde_json::json!({"consoleToken":"fixture-token","ownerQQ":"7001",
-                "allow":{"groups":allow},"deny":{"groups":deny},"allowAllWhenEmpty":true});
-            std::fs::write(root.join("config/config.json"), config.to_string()).unwrap();
-            std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-            write_selected_secret(&root, [0x48; 32]);
-            let dependencies = serde_json::json!({
-                "dsh":format!("http://127.0.0.1:{port}"),
-                "model":format!("http://127.0.0.1:{port}"),
-                "onebot":format!("http://127.0.0.1:{port}")
-            });
-            std::fs::write(root.join("dependencies.json"), dependencies.to_string()).unwrap();
-            let context = RuntimeContext::from_root(&root).unwrap();
-            let cfg = context.load_config().unwrap();
-            let mut pipeline = Pipeline::new_with_runtime(&context, &cfg, true).unwrap();
-            let server = std::thread::spawn(move || {
-                let mut paths = Vec::new();
-                while let Some((mut stream, request)) =
-                    fake_dsh_accept(&listener, std::time::Duration::from_secs(2))
-                {
-                    if request.path == "/send_private_msg" {
-                        let body = r#"{"status":"ok","retcode":0,"data":{"message_id":123}}"#;
-                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                    } else {
-                        // DSH returns a malformed workspace result. This is a genuine backend failure.
-                        fake_dsh_respond(&mut stream, &request, 200, serde_json::json!({}));
-                    }
-                    paths.push(request.path);
-                }
-                paths
-            });
-            let error = pipeline.ask_with_failover("group:42", "fixture prompt", 5, &cfg).await.unwrap_err();
-            let note = take_model_error(&context, "group:42");
-            let reported = pipeline.failure_reported;
-            let paths = server.join().unwrap();
-            drop(pipeline);
-            std::fs::remove_dir_all(root).unwrap();
-            if admitted {
-                assert!(note.is_some() && reported, "backend failure must be reported: {error}");
-                assert_eq!(paths, ["/api/workspace/create", "/send_private_msg"]);
-            } else {
-                assert!(note.is_none(), "session admission must not leave a model error note: {note:?}");
-                assert!(!reported && paths.is_empty(), "session admission must not call DSH or alert the owner: {paths:?}");
-                assert!(is_cancellation_error(&error), "{error}");
-            }
-        }
-    }
-
-    /// Ticket 24 second fix round (F3 / Codex 15): a conversation that is not allowed when the
-    /// session is requested never gets one (JS `ensureSession` checks `isSessionAllowedInCurrentMode`
-    /// first), even when nothing changes while DSH creates it.
-    #[test]
-    fn ticket24_fix2_a_conversation_denied_before_creation_gets_no_session() {
-        use std::net::TcpListener;
-        let _env_lock = DSH_HOME_TEST_LOCK.lock().unwrap();
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let root = fake_runtime_root("t24-fix2-denied");
-        std::fs::write(root.join("config/config.json"), r#"{"consoleToken":"fixture-token","allow":{"groups":[]}}"#).unwrap();
-        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{"group:42":{"agentToken":"fixture-group-token-abcdefghij"}}}"#).unwrap();
-        write_selected_secret(&root, [0x25; 32]);
-        let (context, mut pipeline) = pipeline_for_fake_dsh(&root, port);
-        let server = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            while let Some((mut stream, request)) = fake_dsh_accept(&listener, std::time::Duration::from_millis(1500)) {
-                let value = match request.path.as_str() {
-                    "/api/workspace/create" => serde_json::json!({ "workspace": { "workspaceId": "ws-t24" } }),
-                    "/api/session/create" => serde_json::json!({ "sessionId": "sid-denied" }),
-                    _ => serde_json::json!({}),
-                };
-                fake_dsh_respond(&mut stream, &request, 200, value);
-                seen.push(request.path);
-            }
-            seen
-        });
-        let result = pipeline.ensure_session("group:42");
-        let seen = server.join().unwrap();
-        assert!(result.is_err(), "a denied conversation got a session: {result:?}");
-        assert!(!seen.iter().any(|p| p == "/api/session/create"), "DSH was asked to create a session for a denied conversation: {seen:?}");
-        assert_eq!(crate::session_map::lookup(&context, "group:42").unwrap(), None);
-        drop(pipeline);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    /// Ticket 24 second fix round (Codex 15): a new session that cannot be bound is archived, and
-    /// a discarded session's archive failure is reported, not swallowed.
-    #[test]
-    fn ticket24_fix2_unbound_or_discarded_sessions_are_archived_and_failures_reported() {
-        use std::net::TcpListener;
-        let _env_lock = DSH_HOME_TEST_LOCK.lock().unwrap();
-        for (tag, refuse_archive) in [("t24-fix2-bind-fails", false), ("t24-fix2-archive-fails", true)] {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let root = fake_runtime_root(tag);
-            std::fs::write(root.join("config/config.json"), r#"{"consoleToken":"fixture-token","allow":{"groups":[42]}}"#).unwrap();
-            std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-            std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{"group:42":{"agentToken":"fixture-group-token-abcdefghij"}}}"#).unwrap();
-            write_selected_secret(&root, [0x26; 32]);
-            let (context, mut pipeline) = pipeline_for_fake_dsh(&root, port);
-            let server_context = context.clone();
-            let server_root = root.clone();
-            let server = std::thread::spawn(move || {
-                let mut seen = Vec::new();
-                while let Some((mut stream, request)) = fake_dsh_accept(&listener, std::time::Duration::from_millis(1500)) {
-                    seen.push(request.path.clone());
-                    let value = match request.path.as_str() {
-                        "/api/workspace/create" => serde_json::json!({ "workspace": { "workspaceId": "ws-t24" } }),
-                        "/api/session/create" => {
-                            if refuse_archive {
-                                // The administrator revokes while DSH creates the session.
-                                let (status, reply) = crate::console::admin_request(&server_context, "POST", "/api/whitelist", Some(&serde_json::json!({"allow": {"groups": []}, "confirm": true})));
-                                assert_eq!(status, 200, "{reply}");
-                            } else {
-                                // The mapping store cannot be written any more: binding fails.
-                                std::fs::remove_file(server_root.join("data/sessions.json")).ok();
-                                std::fs::create_dir_all(server_root.join("data/sessions.json")).unwrap();
-                            }
-                            serde_json::json!({ "sessionId": "sid-unbound" })
-                        }
-                        "/api/workspace/archiveSession" if refuse_archive => {
-                            let body = serde_json::json!({"type": "server-response", "rpcId": serde_json::from_str::<Value>(&request.body).unwrap()["rpcId"], "result": {"ok": false, "error": {"code": "fixture-archive-refused", "message": "synthetic"}}}).to_string();
-                            use std::io::Write as _;
-                            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                            continue;
-                        }
-                        _ => serde_json::json!({}),
-                    };
-                    fake_dsh_respond(&mut stream, &request, 200, value);
-                }
-                seen
-            });
-            let result = pipeline.ensure_session("group:42");
-            let seen = server.join().unwrap();
-            let error = String::from(result.expect_err(&format!("{tag}: the session was used")));
-            assert!(seen.iter().any(|p| p == "/api/workspace/archiveSession"), "{tag}: the new session must be archived: {seen:?}");
-            if refuse_archive {
-                assert!(error.contains("fixture-archive-refused"), "{tag}: the archive failure was swallowed: {error}");
-            }
-            drop(pipeline);
-            let _ = std::fs::remove_dir_all(root.join("data/sessions.json"));
-            std::fs::remove_dir_all(root).unwrap();
-        }
-    }
-
-    #[test]
-    fn isolated_401_relogin_fails_closed_when_selected_secret_is_missing_or_invalid() {
-        use std::net::TcpListener;
-
-        let _env_lock = DSH_HOME_TEST_LOCK.lock().unwrap();
-        let ambient_root = fake_runtime_root("ambient-valid-secret");
-        write_selected_secret(&ambient_root, [0xa6; 32]);
-        let _restore_dsh_home = RestoreDshHome::set_to(&ambient_root.join("user/dsh"));
-        let ambient_original = std::fs::read(selected_credentials_path(&ambient_root)).unwrap();
-
-        for (tag, replacement) in [
-            ("missing-after-401", None),
-            ("invalid-after-401", Some(b"secret: invalid\n".as_slice())),
-        ] {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let root = fake_runtime_root(tag);
-            write_selected_secret(&root, [0x44; 32]);
-            let (_context, mut pipeline) = pipeline_for_fake_dsh(&root, port);
-            let selected_path = selected_credentials_path(&root);
-            let server_selected_path = selected_path.clone();
-
-            let server = std::thread::spawn(move || {
-                let mut seen = Vec::new();
-                for index in 0..2 {
-                    let (mut stream, request) = fake_dsh_accept(&listener, std::time::Duration::from_secs(5))
-                        .expect("pipeline should call the selected fake DSH endpoint");
-                    let expected = if index == 0 { "/api/workspace/create" } else { "/api/session/create" };
-                    assert_eq!(request.path, expected);
-                    if index == 1 {
-                        if let Some(contents) = replacement {
-                            std::fs::write(&server_selected_path, contents).unwrap();
-                        } else {
-                            std::fs::remove_file(&server_selected_path).unwrap();
-                        }
-                        fake_dsh_respond(&mut stream, &request, 401, serde_json::Value::Null);
-                    } else {
-                        fake_dsh_respond(
-                            &mut stream,
-                            &request,
-                            200,
-                            serde_json::json!({ "workspace": { "workspaceId": "ws-before-401" } }),
-                        );
-                    }
-                    seen.push(request);
-                }
-
-                // If isolated relogin consulted ambient DSH_HOME, it would issue agentPresets/list
-                // with the synthetic ambient credential. Observe and answer any such request so
-                // the test can verify the complete fail-closed boundary without hanging the client.
-                while let Some((mut stream, request)) =
-                    fake_dsh_accept(&listener, std::time::Duration::from_millis(700))
-                {
-                    let value = match request.path.as_str() {
-                        "/api/agentPresets/list" => serde_json::json!([]),
-                        "/api/session/create" => serde_json::json!({ "sessionId": "sid-ambient-fallback" }),
-                        _ => serde_json::json!({}),
-                    };
-                    fake_dsh_respond(&mut stream, &request, 200, value);
-                    seen.push(request);
-                }
-                seen
-            });
-
-            let error = String::from(pipeline.ensure_session("group:42").unwrap_err());
-            assert!(error.contains("重新登录也失败"), "unexpected refresh error: {error}");
-            let seen = server.join().unwrap();
-            assert_eq!(seen.len(), 2, "isolated refresh must not use ambient DSH_HOME: {seen:?}");
-            assert!(seen.iter().all(|request| request.path != "/api/agentPresets/list"));
-            match replacement {
-                Some(contents) => assert_eq!(std::fs::read(&selected_path).unwrap(), contents),
-                None => assert!(!selected_path.exists()),
-            }
-            drop(pipeline);
-            std::fs::remove_dir_all(root).unwrap();
-        }
-
-        assert_eq!(std::fs::read(selected_credentials_path(&ambient_root)).unwrap(), ambient_original);
-        std::fs::remove_dir_all(ambient_root).unwrap();
     }
 
     #[test]
@@ -3538,420 +2436,5 @@ mod tests {
         assert_eq!(back.sessions.get("group:1").unwrap().session_id, "s-1");
         // 字段名必须是 JS 兼容的 camelCase
         assert!(text.contains("\"sessionId\""));
-    }
-
-    #[test]
-    fn one_turn_appends_exactly_one_ledger_line() {
-        // 验收 T5：跑完一轮 → 账本文件正好多一行，且 Ledger 能把它读回来。
-        let at = 1_792_700_000_000i64;
-        let sample = TurnUsage {
-            turn: 7,
-            step: 2,
-            retry: 0,
-            seq: 42,
-            t: at,
-            model: Some("deepseek-flash".into()),
-            provider: Some("deepseek".into()),
-            usage: serde_json::json!({
-                "cacheMiss": 10, "cacheHit": 20, "cacheWrite": 0, "output": 5, "reasoning": 0
-            }),
-        };
-        let records = turn_records(
-            "group:1",
-            "sid-test-1",
-            &[sample],
-            42,
-            Some(7),
-            &Some("deepseek-flash".into()),
-            &Some("deepseek".into()),
-            at,
-        );
-        assert_eq!(records.len(), 1, "一条 usage 对应一条账本记录");
-        let rec = &records[0];
-        assert_eq!(rec["k"], "turn");
-        assert_eq!(rec["sid"], "sid-test-1");
-        assert_eq!(rec["key"], "group:1");
-        assert_eq!(rec["seq"], 42);
-        assert_eq!(rec["turn"], 7);
-        assert_eq!(rec["step"], 2);
-        assert_eq!(rec["model"], "deepseek-flash");
-        assert_eq!(rec["provider"], "deepseek");
-
-        let dir = crate::install_root::development_root(std::env::temp_dir().join(format!(
-            "her-ledger-test-{}-{}",
-            std::process::id(),
-            now_ms()
-        )));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("token-usage.jsonl");
-        let path = path.to_string_lossy().to_string();
-        crate::ledger::append_record_to(&path, rec).unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(raw.lines().count(), 1, "一轮必须只多一行");
-        let ledger = crate::ledger::Ledger::load(&path);
-        assert_eq!(ledger.dropped_lines, 0, "写出去的格式必须能被账本读回");
-        assert_eq!(ledger.samples.len(), 1);
-        let back = ledger.samples.values().next().unwrap();
-        assert_eq!(back.key.as_deref(), Some("group:1"));
-        assert_eq!(back.buckets.cache_hit, 20.0);
-        assert_eq!(back.buckets.output, 5.0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn missing_usage_writes_null_buckets_not_fake_numbers() {
-        let records = turn_records(
-            "group:1",
-            "sid-test-2",
-            &[],
-            99,
-            Some(3),
-            &None,
-            &None,
-            1_792_700_000_000,
-        );
-        assert_eq!(records.len(), 1, "回合跑过但没有 usage：仍要留一行证据");
-        assert!(records[0]["b"].is_null(), "拿不到明细必须写 b:null");
-        assert_eq!(records[0]["step"], 0, "step=0 表示无明细，不冒充正常 step");
-        // 连 turn/start 都没看到（prompt 未被接受）：不要凭空造一行
-        assert!(turn_records("group:1", "sid-test-3", &[], 0, None, &None, &None, 0).is_empty());
-    }
-
-    struct FakeUnsubmittedDsh {
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        server: Option<std::thread::JoinHandle<()>>,
-        port: u16,
-    }
-
-    impl FakeUnsubmittedDsh {
-        fn start(unreachable_prompt: bool) -> Self {
-            use std::io::{Read, Write};
-            use std::sync::atomic::Ordering;
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stopping = stop.clone();
-            let server = std::thread::spawn(move || {
-                let mut clients = vec![];
-                while !stopping.load(Ordering::SeqCst) {
-                    let Ok((stream, _)) = listener.accept() else {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        continue;
-                    };
-                    clients.push(std::thread::spawn(move || {
-                        stream.set_nonblocking(false).unwrap();
-                        stream
-                            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-                            .unwrap();
-                        let mut head = [0; 4];
-                        if stream.peek(&mut head).is_err() {
-                            return;
-                        }
-                        if &head[..3] == b"GET" {
-                            use tokio_tungstenite::tungstenite::{accept, Message};
-                            let Ok(mut ws) = accept(stream) else { return };
-                            let Ok(msg) = ws.read() else { return };
-                            let Ok(text) = msg.to_text() else { return };
-                            let Ok(open) = serde_json::from_str::<Value>(text) else { return };
-                            let id = &open["streamId"];
-                            let _ = ws.send(Message::Text(
-                                serde_json::json!({
-                                    "type": "item",
-                                    "streamId": id,
-                                    "value": {"type": "snapshot", "records": [], "hasMore": false}
-                                })
-                                .to_string(),
-                            ));
-                            let _ = ws.read();
-                        } else {
-                            let mut stream = stream;
-                            let mut bytes = vec![];
-                            let (path, body) = loop {
-                                let mut chunk = [0; 4096];
-                                let Ok(n) = stream.read(&mut chunk) else { return };
-                                if n == 0 {
-                                    return;
-                                }
-                                bytes.extend_from_slice(&chunk[..n]);
-                                let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                                    continue;
-                                };
-                                let head = String::from_utf8_lossy(&bytes[..end]);
-                                let len = head
-                                    .lines()
-                                    .find_map(|line| {
-                                        let (k, v) = line.split_once(':')?;
-                                        k.eq_ignore_ascii_case("content-length")
-                                            .then(|| v.trim().parse::<usize>().unwrap_or(0))
-                                    })
-                                    .unwrap_or(0);
-                                if bytes.len() >= end + 4 + len {
-                                    break (
-                                        head.lines()
-                                            .next()
-                                            .unwrap()
-                                            .split_whitespace()
-                                            .nth(1)
-                                            .unwrap()
-                                            .to_string(),
-                                        String::from_utf8_lossy(&bytes[end + 4..end + 4 + len])
-                                            .to_string(),
-                                    );
-                                }
-                            };
-                            if path == "/api/session/prompt" && unreachable_prompt {
-                                let _ = write!(
-                                    stream,
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json"
-                                );
-                            } else {
-                                let value = match path.as_str() {
-                                    "/api/session/prompt" => serde_json::json!({"accepted": false}),
-                                    "/api/session/projections" => serde_json::json!({"values": []}),
-                                    _ => serde_json::json!({}),
-                                };
-                                fake_dsh_respond(
-                                    &mut stream,
-                                    &FakeDshRequest {
-                                        path,
-                                        cookie: None,
-                                        body,
-                                    },
-                                    200,
-                                    value,
-                                );
-                            }
-                        }
-                    }));
-                }
-                for client in clients {
-                    let _ = client.join();
-                }
-            });
-            Self {
-                stop,
-                server: Some(server),
-                port,
-            }
-        }
-    }
-
-    impl Drop for FakeUnsubmittedDsh {
-        fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(server) = self.server.take() {
-                let _ = server.join();
-            }
-        }
-    }
-
-    struct FailureLineFixture {
-        root: PathBuf,
-        context: RuntimeContext,
-        cfg: serde_json::Value,
-        ob_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        ob_reqs: std::sync::Arc<std::sync::Mutex<Vec<FakeDshRequest>>>,
-        ob_server: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl FailureLineFixture {
-        fn finish(mut self) -> (Vec<Value>, Vec<FakeDshRequest>) {
-            self.ob_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(server) = self.ob_server.take() {
-                server.join().unwrap();
-            }
-            let outbox = crate::send_outbox::read_records(&self.context).unwrap();
-            let reqs = self.ob_reqs.lock().unwrap().drain(..).collect();
-            std::fs::remove_dir_all(&self.root).unwrap();
-            (outbox, reqs)
-        }
-    }
-
-    fn setup_failure_line_fixture(
-        tag: &str,
-        mode: &str,
-        dsh_port: u16,
-        line: &str,
-    ) -> FailureLineFixture {
-        use std::io::Write;
-        use std::sync::atomic::Ordering;
-        let root = fake_runtime_root(tag);
-        write_selected_secret(&root, [0x48; 32]);
-        let onebot = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        onebot.set_nonblocking(true).unwrap();
-        let onebot_port = onebot.local_addr().unwrap().port();
-        let ob_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ob_reqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let ob_stopping = ob_stop.clone();
-        let ob_seen = ob_reqs.clone();
-        let ob_server = std::thread::spawn(move || {
-            while !ob_stopping.load(Ordering::SeqCst) {
-                if let Some((mut stream, req)) =
-                    fake_dsh_accept(&onebot, std::time::Duration::from_millis(20))
-                {
-                    ob_seen.lock().unwrap().push(req);
-                    let body = r#"{"status":"ok","retcode":0,"data":{"message_id":123}}"#;
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-            }
-        });
-        let cfg = serde_json::json!({
-            "consoleToken": "fixture-token",
-            "allow": {"groups": [42]},
-            "dsh": {"provider": "p1", "model": "m1"}
-        });
-        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
-        std::fs::write(
-            root.join("data/mode.json"),
-            serde_json::json!({"mode": mode}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("dependencies.json"),
-            serde_json::json!({
-                "dsh": format!("http://127.0.0.1:{dsh_port}"),
-                "model": "http://127.0.0.1:43202",
-                "onebot": format!("http://127.0.0.1:{onebot_port}")
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("data/personas.json"),
-            serde_json::json!({
-                "format": 1, "nextId": 2, "default": "p1", "overrides": {},
-                "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
-                    {"version": 1, "approved": true, "name": "Fixture", "core": "Speak plainly.", "failureLine": line}
-                ]}}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let context = RuntimeContext::from_root(&root).unwrap();
-        crate::session_map::bind(&context, "group:42", "sid-48", None).unwrap();
-        FailureLineFixture {
-            root,
-            context,
-            cfg,
-            ob_stop,
-            ob_reqs,
-            ob_server: Some(ob_server),
-        }
-    }
-
-    #[tokio::test]
-    async fn t48_chat_unsubmitted_dsh_deferral_suppresses_failure_line_until_terminal() {
-        let line = "A moment, please.";
-        for (case, unreachable_prompt, expect_wait_for_dsh, expect_send) in [
-            ("deferred-wait-for-dsh", true, true, false),
-            ("terminal-prompt-refused", false, false, true),
-        ] {
-            let dsh = FakeUnsubmittedDsh::start(unreachable_prompt);
-            let fx = setup_failure_line_fixture(&format!("t48-chat-{case}"), "chat", dsh.port, line);
-            let mut pipe = Pipeline::new_with_runtime(&fx.context, &fx.cfg, true).unwrap();
-            let result = pipe
-                .run_chat_turn(
-                    "group:42",
-                    "hello chat".into(),
-                    None,
-                    &fx.cfg,
-                    &["e1".into()],
-                    &[],
-                    "chat",
-                    false,
-                )
-                .await;
-            drop(pipe);
-            drop(dsh);
-            let (outbox, reqs) = fx.finish();
-
-            if expect_wait_for_dsh {
-                assert!(
-                    matches!(result, Ok(ChatTurnOutcome::WaitForDsh)),
-                    "{case}: expected WaitForDsh, got {result:?}"
-                );
-            } else {
-                assert!(result.is_err(), "{case}: expected terminal Err, got {result:?}");
-            }
-            let sent_count = reqs.len();
-            assert_eq!(
-                sent_count,
-                usize::from(expect_send),
-                "{case}: onebot failure-line send count"
-            );
-            assert_eq!(
-                outbox
-                    .iter()
-                    .filter(|r| r["k"] == "intent" && r["purpose"] == "persona-failure")
-                    .count(),
-                usize::from(expect_send),
-                "{case}: durable failure-line intent count"
-            );
-            if expect_send {
-                assert_eq!(reqs[0].path, "/send_group_msg");
-                let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
-                assert_eq!(body["message"], serde_json::json!([{"type": "text", "data": {"text": line}}]));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn t48_reserved_unsubmitted_dsh_retries_and_parking_suppress_failure_line_until_terminal() {
-        let line = "A moment, please.";
-        for (case, retries_remaining, unreachable_prompt, expect_parks, expect_send) in [
-            ("retryable-attempt", true, false, None, false),
-            ("parked-on-dsh-down", false, true, Some(true), false),
-            ("terminal-retries-exhausted", false, false, Some(false), true),
-        ] {
-            let dsh = FakeUnsubmittedDsh::start(unreachable_prompt);
-            let fx =
-                setup_failure_line_fixture(&format!("t48-reserved-{case}"), "reserved", dsh.port, line);
-            let authority = crate::reserved::authority_for_test(&fx.context, "group:42").unwrap();
-            let mut pipe = Pipeline::new_with_runtime(&fx.context, &fx.cfg, true).unwrap();
-            pipe.set_reserved_retry_budget(retries_remaining);
-            let result = pipe
-                .run_reserved_turn(
-                    "group:42",
-                    "hello reserved",
-                    &fx.cfg,
-                    &["e1".into()],
-                    &[],
-                    false,
-                    authority,
-                )
-                .await;
-            let parks = pipe.reserved_failure_parks();
-            let unsubmitted = pipe.dispatch_definitely_unsubmitted();
-            drop(pipe);
-            drop(dsh);
-            let (outbox, reqs) = fx.finish();
-
-            assert!(result.is_err(), "{case}: turn failed");
-            assert!(unsubmitted, "{case}: prompt must stay unsubmitted");
-            assert_eq!(parks, expect_parks, "{case}: reserved_failure_parks");
-            assert_eq!(
-                reqs.len(),
-                usize::from(expect_send),
-                "{case}: onebot failure-line send count"
-            );
-            assert_eq!(
-                outbox
-                    .iter()
-                    .filter(|r| r["k"] == "intent" && r["purpose"] == "persona-failure")
-                    .count(),
-                usize::from(expect_send),
-                "{case}: durable failure-line intent count"
-            );
-            if expect_send {
-                assert_eq!(reqs[0].path, "/send_group_msg");
-                let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
-                assert_eq!(body["message"], serde_json::json!([{"type": "text", "data": {"text": line}}]));
-            }
-        }
     }
 }

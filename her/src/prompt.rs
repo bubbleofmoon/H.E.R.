@@ -1197,7 +1197,7 @@ fn build_inner(
     out.push_str(&tail(reason, key, crate::wake::required_pre_sleep_ms(&cfg, key)));
     let recent = st["recentMessages"].as_array().cloned().unwrap_or_default();
     let carried = &recent[recent.len().saturating_sub(10)..];
-    crate::model_failure::remember_prompt(context, key, "dsh", &out, crate::model_failure::message_refs(&Value::Array(carried.to_vec())));
+    crate::model_failure::remember_prompt(context, key, "harness", &out, crate::model_failure::message_refs(&Value::Array(carried.to_vec())));
     // The memories this render carries, counted by the pipeline if and when this text is delivered.
     crate::model_failure::remember_prompt(context, key, "recall", &out, recalled.into_iter().map(Value::from).collect());
     out
@@ -1945,59 +1945,48 @@ fn after_sections() {
 #[cfg(not(test))]
 fn after_sections() {}
 
-/// A prepared DSH wake: its text, the ids of the memories its recall carries (counted only after DSH accepts
-/// it), the items each memory layer injected and lost to the budgets, and the empty layers it alerted.
-pub(crate) struct DshWake {
+#[cfg(test)]
+pub(crate) struct TestWake {
     pub text: String,
     pub recalled: Vec<i64>,
     pub layers: crate::briefing::Counts,
     pub cut: crate::briefing::Counts,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub alerted: Vec<crate::briefing::Layer>,
 }
 
-/// `prepare_dsh_wake_layered` as the prompt and the ids of the memories it carries.
+/// Test-only wake briefing fixture exercising `render_wake` + `briefing_delivery`.
 #[cfg(test)]
-pub(crate) fn prepare_dsh_wake(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_test_wake(
     context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, epoch: &str,
     reason: &str, rpc_id: &str, prebuilt: &str,
-) -> Result<(String, Vec<i64>), String> {
-    prepare_test_dsh_wake(context, cfg, key, sid, epoch, reason, rpc_id, prebuilt).map(|w| (w.text, w.recalled))
-}
-
-/// Direct renderer fixtures enter the same turn-scoped snapshot route as the live pipeline.
-#[cfg(test)]
-pub(crate) fn prepare_test_dsh_wake(
-    context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, epoch: &str,
-    reason: &str, rpc_id: &str, prebuilt: &str,
-) -> Result<DshWake, String> {
-    let turn = crate::turn_ledger::Recorder::begin_reserved2(context, key, "dsh", reason,
+) -> Result<TestWake, String> {
+    let turn = crate::turn_ledger::Recorder::begin_reserved2(context, key, "harness", reason,
         &crate::send_outbox::token_epoch(epoch), &[])?;
     let deadline = crate::turn_ledger::now_ms() + crate::wake::turn_budget(cfg).hard_cap_ms;
     crate::turn_ledger::append_record(context, &serde_json::json!({"k":"budget","turn":turn.id,"deadline":deadline}))?;
-    let wake = prepare_dsh_wake_layered(context, cfg, key, sid, epoch, reason, rpc_id, prebuilt, &turn.id);
-    turn.end(if wake.is_ok() { "completed" } else { "failed" }, "fixture render")?;
-    wake
+    let res = (|| -> Result<TestWake, String> {
+        let record = crate::session_map::context_record(context, key, sid, epoch)?;
+        let delivery = crate::briefing_delivery::plan(&record);
+        let wake = render_wake(context, cfg, key, epoch, reason, prebuilt, &delivery, true, &turn.id)?;
+        if !crate::session_map::update_context(context, key, sid, epoch, |record| {
+            wake.hold(record, &delivery, rpc_id);
+        })? {
+            return Err(WAKE_BRIEFING_CHANGED.into());
+        }
+        let alerted = crate::briefing::alert_empty(context, cfg, key, sid, epoch, delivery.generation, &wake.layers);
+        Ok(TestWake { text: wake.text, recalled: wake.recalled, layers: wake.layers, cut: wake.cut, alerted })
+    })();
+    turn.end(if res.is_ok() { "completed" } else { "failed" }, "fixture render")?;
+    res
 }
 
-/// Render at the DSH submission boundary, after resolving the actual session and epoch.
-/// Full/debug and CLI builders intentionally keep their historical self-contained contract.
-/// Briefing sections and recall are assembled by memory layer (`briefing.rs`). The caller counts the recalled ids
-/// (`record_recall_hits`) only after DSH accepts the submission.
-pub(crate) fn prepare_dsh_wake_layered(
-    context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, epoch: &str,
-    reason: &str, rpc_id: &str, prebuilt: &str, turn: &str,
-) -> Result<DshWake, String> {
-    let record = crate::session_map::context_record(context, key, sid, epoch)?;
-    let delivery = crate::briefing_delivery::plan(&record);
-    let wake = render_wake(context, cfg, key, epoch, reason, prebuilt, &delivery, true, turn)?;
-    if !crate::session_map::update_context(context, key, sid, epoch, |record| {
-        wake.hold(record, &delivery, rpc_id);
-    })? {
-        return Err(WAKE_BRIEFING_CHANGED.into());
-    }
-    let alerted = crate::briefing::alert_empty(context, cfg, key, sid, epoch, delivery.generation, &wake.layers);
-    Ok(DshWake { text: wake.text, recalled: wake.recalled, layers: wake.layers, cut: wake.cut, alerted })
+#[cfg(test)]
+pub(crate) fn deliver_test_wake(context: &RuntimeContext, key: &str, sid: &str, epoch: &str, rpc_id: &str, seq: i64) -> Result<(), String> {
+    crate::session_map::update_context(context, key, sid, epoch, |record| {
+        crate::briefing_delivery::delivered(record, rpc_id, seq);
+    })?;
+    Ok(())
 }
 
 /// The shared section render and its proposed delivery receipt. Each adapter commits the receipt in its own store.

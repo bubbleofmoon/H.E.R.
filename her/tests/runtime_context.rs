@@ -159,8 +159,8 @@ fn fake_dependency() -> (TcpListener, String) {
     (listener, format!("http://127.0.0.1:{}", address.port()))
 }
 
-fn write_dependencies(root: &Path, onebot: &str, dsh: &str, model: &str) {
-    crate::support::write_dependencies(root, dsh, model, onebot, None);
+fn write_dependencies(root: &Path, onebot: &str, model: &str) {
+    crate::support::write_dependencies(root, model, onebot, None);
 }
 
 fn start_console(root: &Path, port: u16, via_env_root: bool) -> ChildGuard {
@@ -350,9 +350,8 @@ fn assert_status_reads_fixture(port: u16) {
 fn isolated_runtime_starts_health_and_status_without_escaping_to_legacy_paths() {
     let root = fixture_root();
     let (onebot_listener, onebot_url) = fake_dependency();
-    let (dsh_listener, dsh_url) = fake_dependency();
     let (model_listener, model_url) = fake_dependency();
-    write_dependencies(&root, &onebot_url, &dsh_url, &model_url);
+    write_dependencies(&root, &onebot_url, &model_url);
     // Drain requests while the client is alive: killing it before accept/read can
     // reset queued sockets on Windows and discard the request bytes.
     let onebot = OneBotServer::start(onebot_listener);
@@ -373,7 +372,7 @@ fn isolated_runtime_starts_health_and_status_without_escaping_to_legacy_paths() 
     assert_eq!(health["runtime"]["mode"], "isolated");
     assert_eq!(
         health["runtime"]["dependencyNames"],
-        serde_json::json!(["dsh", "model", "onebot"]),
+        serde_json::json!(["model", "onebot"]),
         "health must expose safe dependency identities, never endpoint URLs"
     );
     assert_eq!(health["runtime"]["configLoaded"], true);
@@ -433,15 +432,13 @@ fn isolated_runtime_starts_health_and_status_without_escaping_to_legacy_paths() 
     assert!(diagnostic.contains("explicit non-zero console port"));
     assert!(!diagnostic.contains(CONSOLE_TOKEN));
     assert!(!diagnostic.contains(&root.to_string_lossy().to_string()));
-    for listener in [&dsh_listener, &model_listener] {
-        listener
-            .set_nonblocking(true)
-            .expect("inspect fake dependency activity");
-        assert!(
-            listener.accept().is_err(),
-            "health/status must not call the DSH or model dependency"
-        );
-    }
+    model_listener
+        .set_nonblocking(true)
+        .expect("inspect fake dependency activity");
+    assert!(
+        model_listener.accept().is_err(),
+        "health/status must not call the model dependency"
+    );
     // The only OneBot traffic is the startup sticker-library warm-up that the frozen JS bridge also
     // does (`bridge.js` "预热表情库"; Rust `console.rs` `serve_with_context`, ticket 20 ad600e35):
     // one `fetch_custom_face_detail` per console start, nothing else.
@@ -458,12 +455,7 @@ fn isolated_runtime_starts_health_and_status_without_escaping_to_legacy_paths() 
     );
 
     // Reject public dependency URLs before startup; an explicit isolated root must never fall back.
-    write_dependencies(
-        &root,
-        &onebot_url,
-        "https://production.example.invalid",
-        &model_url,
-    );
+    write_dependencies(&root, "https://production.example.invalid", &model_url);
     // Refusal children exit before binding. Their port is released, not held: a regressed child that
     // skipped the check must be able to bind and stay up, which require_exit_within reports.
     let bad_port = crate::support::ports::reserve().release();
@@ -524,9 +516,8 @@ fn isolated_status_rejects_data_directory_reparse_replacement() {
     fs::write(&outside_state, &outside_contents).expect("write outside synthetic sentinel");
 
     let (_onebot_listener, onebot_url) = fake_dependency();
-    let (_dsh_listener, dsh_url) = fake_dependency();
     let (_model_listener, model_url) = fake_dependency();
-    write_dependencies(&root, &onebot_url, &dsh_url, &model_url);
+    write_dependencies(&root, &onebot_url, &model_url);
 
     let (child, port) = crate::support::ports::start_console(Duration::from_secs(8), |port| {
         start_console(&root, port, false)

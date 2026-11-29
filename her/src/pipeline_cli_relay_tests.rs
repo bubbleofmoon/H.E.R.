@@ -51,7 +51,6 @@ async fn hf123_fix2_cli_unavailable_console_fails_closed_within_bound() {
         let onebot = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         onebot.set_nonblocking(true).unwrap();
         let (root, _) = isolated_fixture("hf123-fix2-console-down");
-        write_selected_secret(&root, [0x44; 32]);
         std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
         std::fs::write(
             root.join("dependencies.json"),
@@ -66,7 +65,7 @@ async fn hf123_fix2_cli_unavailable_console_fails_closed_within_bound() {
             .unwrap()
             .with_console_port(address.port());
         let cfg = context.load_config().unwrap();
-        let mut pipeline = Pipeline::new_with_runtime(&context, &cfg, true).unwrap();
+        let mut pipeline = Pipeline::new(&context, &cfg, true).unwrap();
         pipeline.begin_ledger_turn("group:42").unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -142,7 +141,6 @@ async fn hf123_fix1_cli_sentinel_checks_canonical_paths_and_known_secrets() {
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (root, _) = isolated_fixture("hf123-fix1-cli-sentinel");
-    write_selected_secret(&root, [0x44; 32]);
     std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
     std::fs::write(
         root.join("dependencies.json"),
@@ -157,7 +155,7 @@ async fn hf123_fix1_cli_sentinel_checks_canonical_paths_and_known_secrets() {
         .unwrap()
         .with_console_port(port);
     let cfg = context.load_config().unwrap();
-    let mut pipeline = Pipeline::new_with_runtime(&context, &cfg, true).unwrap();
+    let mut pipeline = Pipeline::new(&context, &cfg, true).unwrap();
     pipeline.secrets = vec!["opaque-fixture-value-Q7N4".into()];
     pipeline.begin_ledger_turn("group:42").unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -213,10 +211,9 @@ async fn hf123_fix1_cli_sentinel_checks_canonical_paths_and_known_secrets() {
 async fn hf123_cli_protocol_empty_initial_draft_keeps_fallback_but_silent_ends() {
     for (text, expected) in [("", None), ("[SILENT]", Some(0))] {
         let (root, context) = isolated_fixture("hf123-cli-empty");
-        write_selected_secret(&root, [0x44; 32]);
         std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
         let cfg = context.load_config().unwrap();
-        let mut pipeline = Pipeline::new_with_runtime(&context, &cfg, true).unwrap();
+        let mut pipeline = Pipeline::new(&context, &cfg, true).unwrap();
         pipeline.begin_ledger_turn("group:42").unwrap();
         let mut calls = 0;
         let result = pipeline
@@ -277,7 +274,6 @@ async fn hf123_cli_protocol_with_mute(
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = fake_runtime_root("hf123-cli-protocol");
-    write_selected_secret(&root, [0x44; 32]);
     let cfg = json!({"consoleToken":"fixture-token","allow":{"groups":[42]},
         "socialV2":{"sticker":{"enabled":false}}});
     std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
@@ -299,7 +295,7 @@ async fn hf123_cli_protocol_with_mute(
     let context = RuntimeContext::from_root(&root)
         .unwrap()
         .with_console_port(port);
-    let mut pipeline = Pipeline::new_with_runtime(&context, &cfg, true).unwrap();
+    let mut pipeline = Pipeline::new(&context, &cfg, true).unwrap();
     pipeline.begin_ledger_turn("group:42").unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -453,7 +449,6 @@ async fn t48_pinned_cli_failure_sends_only_while_the_turn_owns_delivery() {
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let root = fake_runtime_root(case);
-        write_selected_secret(&root, [0x48; 32]);
         let key = "group:42";
         let line = "A moment, please.";
         let cfg = json!({"consoleToken": "fixture-token", "allow": {"groups": [42]}});
@@ -469,8 +464,8 @@ async fn t48_pinned_cli_failure_sends_only_while_the_turn_owns_delivery() {
             ]}}
         }).to_string()).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
-        let mut pipeline = Pipeline::new_without_dsh(&context, &cfg, true).unwrap();
-        pipeline.begin_ledger_turn_as(key, "dsh", true).map_err(String::from).unwrap();
+        let mut pipeline = Pipeline::new(&context, &cfg, true).unwrap();
+        pipeline.begin_ledger_turn_as(key, "harness", true).map_err(String::from).unwrap();
         let turn = pipeline.cur_turn.clone().unwrap();
         let worker = std::thread::spawn(move || {
             let (mut stream, request) = fake_dsh_accept(&listener, Duration::from_secs(2))?;

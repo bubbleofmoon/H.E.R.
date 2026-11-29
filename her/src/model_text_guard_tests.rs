@@ -2,9 +2,9 @@ use super::*;
 
 // Issue #142: no text HER renders for a model names a harness, the model, its platform or developer,
 // shows the install layout, or calls her an AI. Every surface this crate can render in-process is
-// checked here: the DSH briefing and wake delta, the compatibility, reminder and text-only renders,
-// the MCP tool lists with their descriptions and schemas, the generated MCP server names and serve
-// arguments, the digest and slang learner prompts, and representative tool errors.
+// checked here: the compatibility, reminder and text-only renders,
+// the MCP tool lists with their descriptions and schemas, the auxiliary tool definitions,
+// the digest and slang learner prompts, and representative tool errors.
 
 // The #142 denied-term check every model-text check calls (#243); its own tests are in `model_text_policy`.
 use crate::model_text_policy::denied_terms;
@@ -141,29 +141,6 @@ fn no_model_visible_text_names_a_harness_the_model_its_maker_the_install_layout_
     let cfg = context.load_config().unwrap();
     let mut surfaces: Vec<(String, String)> = Vec::new();
 
-    // The live DSH route: the full briefing, then (after DSH accepted it) a wake delta. The message
-    // packet of each wake comes from the console route, served here twice.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let context = context.with_console_port(listener.local_addr().unwrap().port());
-    let (served, served_cfg) = (context.clone(), context.load_config().unwrap());
-    let server = std::thread::spawn(move || {
-        let startup = std::sync::Arc::new(std::sync::Mutex::new(true));
-        for _ in 0..2 {
-            let (stream, _) = listener.accept().unwrap();
-            handle_conn(stream, served_cfg.clone(), served.clone(), startup.clone());
-        }
-    });
-    let (briefing, _) = crate::prompt::prepare_dsh_wake(&context, &cfg, key, "sid-142", "epoch-142", "atMention", "rpc-142-1", "").unwrap();
-    crate::session_context::observe(&context, key, "sid-142", "epoch-142", &json!({
-        "type": "user/message", "seq": 1, "data": {"source": {"rpcId": "rpc-142-1"}},
-    })).unwrap();
-    let (delta, _) = crate::prompt::prepare_dsh_wake(&context, &cfg, key, "sid-142", "epoch-142", "atMention", "rpc-142-2", "").unwrap();
-    server.join().unwrap();
-    assert!(briefing.contains("以下各节是本代会话的当前完整简报") && briefing.contains("【人设】小鲸鱼"), "{briefing}");
-    assert!(delta.contains("【唤醒增量】") && delta.contains("【本次消息快照】"), "{delta}");
-    surfaces.push(("briefing".into(), briefing));
-    surfaces.push(("wake delta".into(), delta));
-
     // The compatibility, reminder and text-only renders.
     for reason in ["bootstrap", "replyCheck", "poke", "timeout", "proactiveCheck", "reminder:rem-none", "atMention"] {
         surfaces.push((format!("compatibility render {reason}"), crate::prompt::build_with_runtime(&context, key, reason, "小鲸鱼", "9001")));
@@ -175,13 +152,6 @@ fn no_model_visible_text_names_a_harness_the_model_its_maker_the_install_layout_
     // Tool definitions: every QQ, memory and settings tool, and the auxiliary servers' tools.
     surfaces.push(("tool list".into(), crate::mcp::tool_list(&cfg).to_string()));
     surfaces.push(("auxiliary tool list".into(), Value::Array(crate::aux_mcp::tool_list()).to_string()));
-
-    // The generated DSH MCP block: the server names and serve flags DSH can render into tool names.
-    let block = crate::dsh_mcp_config::render_block("/opt/her/her-cli", ("/opt/her/runtime", 3101));
-    let named: Vec<&str> = block.lines().map(str::trim_start)
-        .filter(|line| line.starts_with("serverName:") || line.starts_with("- '--mcp-")).collect();
-    assert_eq!(named.len(), 6, "three server names and three serve flags:\n{block}");
-    surfaces.push(("MCP server names and serve flags".into(), named.join("\n")));
 
     // The digest and slang learner prompts.
     surfaces.push(("digest prompt".into(), crate::digest::DIGEST_PROMPT.to_string()));

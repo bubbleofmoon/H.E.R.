@@ -7,9 +7,8 @@
 mod conversation;
 
 pub(crate) use conversation::{
-    apply_conversation, apply_switch_choice, canonical_conversation, conversation_admitted, conversation_value,
-    conversation_view, engine_choice, has_legacy_engine_choices, import_engine_choices, reset_conversation,
-    restore_switch_choice, CONVERSATION_ERROR,
+    apply_conversation, canonical_conversation, conversation_admitted, conversation_value,
+    conversation_view, reset_conversation, CONVERSATION_ERROR,
 };
 
 use super::{
@@ -1805,7 +1804,7 @@ fn request_id(at: i64) -> String {
 }
 
 /// The stored `config.json` as a JSON object (a leading UTF-8 BOM accepted), never the overlaid view.
-fn raw_config(context: &RuntimeContext) -> Result<Value, String> {
+pub(super) fn raw_config(context: &RuntimeContext) -> Result<Value, String> {
     let text = context.read_text(RuntimeArea::Config, CONFIG).map_err(|_| CONFIG_ERROR.to_string())?;
     serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
         .ok()

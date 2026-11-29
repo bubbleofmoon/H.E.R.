@@ -432,7 +432,7 @@ export const SimPromptTab: React.FC = () => {
           title={
             <span className="flex items-center gap-2">
               <FileText className="h-4 w-4 text-[var(--accent)]" />
-              <span>DSH 仿真预设提示词</span>
+              <span>仿真预设提示词</span>
               {promptAligned && promptData?.status && (
                 <Badge tone={promptData.status.installed ? 'success' : 'warn'}>
                   {promptData.status.installed ? '已安装' : '未安装'}

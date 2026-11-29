@@ -523,16 +523,9 @@ mod hf119 {
             crate::turn_recovery::SendState::Settled,
             "discarded content must not create a send-unresolved liability"
         );
-        let done = crate::dsh::PromptProbe::Turn(crate::dsh::TurnFacts {
-            rpc_id: "hf119-rpc".into(),
-            dsh_turn: 1,
-            text: String::new(),
-            tools: Vec::new(),
-            ended: Some(json!({"reason":{"kind":"completed"}})),
-        });
         assert!(matches!(
-            crate::turn_recovery::decide(recovered, Some(&done), &sends, Ok(())),
-            crate::turn_recovery::Verdict::Complete(_)
+            crate::turn_recovery::decide(recovered, &sends, Ok(())),
+            crate::turn_recovery::Verdict::Pause { .. }
         ));
         let batch_id = revised["batchId"].as_str().unwrap();
         let batch = crate::send_outbox::fold_batch(&outbox, batch_id).unwrap();

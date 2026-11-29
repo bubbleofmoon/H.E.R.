@@ -31,13 +31,13 @@ fn fixture_json(name: &str) -> Value {
         .expect("fixture is JSON")
 }
 
-/// Config in the isolated-runtime shape (`allow.private`, `dsh`) with the fixture pricing override.
+/// Config in the isolated-runtime shape (`allow.private`, `harness`) with the fixture pricing override.
 fn isolated_config() -> Value {
     json!({
         "consoleToken": CONSOLE_TOKEN,
         "ownerQQ": 7001,
         "allow": { "groups": ["7003"], "private": [OWNER] },
-        "dsh": { "baseUrl": "http://127.0.0.1:1", "provider": "fixture", "model": "fixture-model", "reasoningEffort": "high" },
+        "harness": { "baseUrl": "http://127.0.0.1:1", "provider": "fixture", "model": "fixture-model", "reasoningEffort": "high" },
         "pricing": fixture_json("pricing.json")
     })
 }
@@ -48,7 +48,7 @@ struct Console {
 }
 
 impl Console {
-    fn start(root: &Path, dsh_home: &Path) -> Self {
+    fn start(root: &Path, user_home: &Path) -> Self {
         let (child, port) = crate::support::ports::start_console(Duration::from_secs(8), |port| {
             let mut command = Command::new(env!("CARGO_BIN_EXE_her"));
             command
@@ -61,8 +61,7 @@ impl Console {
                 .env_remove("APPDATA")
                 .env_remove("LOCALAPPDATA")
                 .env_remove("HOME")
-                .env("DSH_HOME", dsh_home)
-                .env("USERPROFILE", dsh_home.join("synthetic-user-profile"))
+                .env("USERPROFILE", user_home.join("synthetic-user-profile"))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             hide(&mut command);
@@ -273,7 +272,7 @@ fn check_ledger_routes(console: &Console) {
 fn isolated_console_serves_the_js_ledger_outputs_for_the_fixture() {
     let root = crate::support::RuntimeRoot::new("ledger-oracle-isolated");
     let path = root.path();
-    for dir in ["config", "data", "user/dsh", "resources/roles"] {
+    for dir in ["config", "data", "resources/roles"] {
         fs::create_dir_all(path.join(dir)).expect("create runtime dir");
     }
     fs::write(
@@ -281,13 +280,7 @@ fn isolated_console_serves_the_js_ledger_outputs_for_the_fixture() {
         serde_json::to_vec_pretty(&isolated_config()).unwrap(),
     )
     .unwrap();
-    crate::support::write_dependencies(
-        path,
-        crate::support::CLOSED,
-        crate::support::CLOSED,
-        crate::support::CLOSED,
-        None,
-    );
+    crate::support::write_dependencies(path, crate::support::CLOSED, crate::support::CLOSED, None);
     fs::write(path.join("data/social-v2.json"), b"{}").unwrap();
     fs::copy(
         fixture_path("token-usage.jsonl"),
@@ -299,8 +292,8 @@ fn isolated_console_serves_the_js_ledger_outputs_for_the_fixture() {
         path.join("data/sessions.json"),
     )
     .unwrap();
-    let dsh_home = root.path().join("dsh-home");
-    fs::create_dir_all(&dsh_home).unwrap();
-    let console = Console::start(path, &dsh_home);
+    let user_home = root.path().join("user-home");
+    fs::create_dir_all(&user_home).unwrap();
+    let console = Console::start(path, &user_home);
     check_ledger_routes(&console);
 }

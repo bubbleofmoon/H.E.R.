@@ -588,13 +588,6 @@ fn write_raw_config(root: &FixtureRoot, config: &Value) {
     std::fs::write(root.0.join("config/config.json"), serde_json::to_vec_pretty(config).unwrap()).unwrap();
 }
 
-fn reply_of(result: Result<Value, (u16, String)>) -> (u16, Value) {
-    match result {
-        Ok(value) => (200, value),
-        Err((status, error)) => (status, json!({"ok": false, "error": error})),
-    }
-}
-
 /// F2 / Codex 1: a generated console token never reaches `config.json` through a later config
 /// write, nor an audit blob, nor `settings-get`; the memory console check compares with the
 /// configured token only (JS `cfg.consoleToken`, "" after generation).
@@ -608,7 +601,6 @@ fn ticket24_fix2_a_generated_token_stays_out_of_config_settings_and_audit() {
     let writes = [
         ("/api/social", json!({"triggerProbability": 0.25})),
         ("/api/socialV2/config", json!({"send": {"maxSendPerMinute": 7}})),
-        ("/api/session-models", json!({"key": GROUP, "model": "fixture-model-b"})),
         ("/api/roles/limit", json!({"maxInjectChars": 5000})),
         ("/api/slang/config", json!({"injectMax": 5})),
         ("/api/security", json!({"interceptNotify": false, "confirm": true})),
@@ -620,13 +612,6 @@ fn ticket24_fix2_a_generated_token_stays_out_of_config_settings_and_audit() {
         let text = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
         assert_eq!(raw_config(&root)["consoleToken"], "", "{path} wrote a console token into config.json");
         assert!(!text.contains(&generated), "{path} wrote the generated token into config.json");
-    }
-    for (name, result) in [
-        ("effort", handle_dsh_effort(&context, r#"{"reasoningEffort":"low"}"#)),
-        ("model-chain", handle_model_chain_post(&context, r#"{"chain":[{"provider":"p","model":"m"}]}"#)),
-    ] {
-        result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert_eq!(raw_config(&root)["consoleToken"], "", "{name} wrote a console token into config.json");
     }
     let (status, reply) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": [420042]}, "confirm": true})));
     assert_eq!(status, 200, "{reply}");
@@ -645,7 +630,7 @@ fn ticket24_fix2_a_generated_token_stays_out_of_config_settings_and_audit() {
     let log = std::fs::read_to_string(root.0.join("data/audit/audit.jsonl")).unwrap();
     assert!(!log.contains(&generated), "the audit log carries the generated token");
     let blobs = audit_blob_texts(&root);
-    assert!(blobs.len() >= 8, "every config change keeps a blob: {}", blobs.len());
+    assert!(blobs.len() >= 6, "every config change keeps a blob: {}", blobs.len());
     assert!(blobs.iter().all(|b| !b.contains(&generated)), "an audit blob carries the generated token");
     assert_eq!(admin_request(&context, "GET", "/api/whitelist", None).0, 200, "the console still authenticates with the file token");
     drop(root);
@@ -660,16 +645,9 @@ fn ticket24_fix2_every_config_writer_waits_for_the_gate_and_rereads_inside_it() 
     type Call = Box<dyn FnOnce(RuntimeContext) -> (u16, Value) + Send>;
     let post = |path: &'static str, body: Value| -> Call { Box::new(move |c: RuntimeContext| admin_request(&c, "POST", path, Some(&body))) };
     let writers: Vec<(&str, Call, fn(&Value) -> bool)> = vec![
-        ("session-models", post("/api/session-models", json!({"key": GROUP, "model": "gate-model"})), |c| c["sessions"][GROUP]["model"] == "gate-model"),
         ("roles-limit", post("/api/roles/limit", json!({"maxInjectChars": 5001})), |c| c["role"]["maxInjectChars"] == 5001),
         ("social-v1", post("/api/social", json!({"triggerProbability": 0.25})), |c| c["social"]["triggerProbability"].as_f64() == Some(0.25)),
         ("socialV2-config", post("/api/socialV2/config", json!({"send": {"maxSendPerMinute": 9}})), |c| c["socialV2"]["send"]["maxSendPerMinute"] == 9),
-        ("effort", Box::new(|c: RuntimeContext| reply_of(handle_dsh_effort(&c, r#"{"reasoningEffort":"low"}"#))), |c| c["dsh"]["reasoningEffort"] == "low"),
-        (
-            "model-chain",
-            Box::new(|c: RuntimeContext| reply_of(handle_model_chain_post(&c, r#"{"chain":[{"provider":"gate-p","model":"gate-chain-model"}]}"#))),
-            |c| c["dsh"]["model"] == "gate-chain-model",
-        ),
     ];
     for (name, call, landed) in writers {
         let held = acquire_social_state_gate(&context).unwrap();

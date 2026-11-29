@@ -132,10 +132,10 @@ impl Portable {
             );
         }
         let runtime = f.root.join("install/runtime");
-        for dir in ["config", "data", "resources", "user/dsh", "snow", "dsh"] {
+        for dir in ["config", "data", "resources", "snow"] {
             fs::create_dir_all(runtime.join(dir)).unwrap();
         }
-        let reservations: Vec<_> = (0..3)
+        let reservations: Vec<_> = (0..2)
             .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let ports: Vec<_> = reservations
@@ -155,13 +155,13 @@ impl Portable {
                 .unwrap()
                 .trim(),
         );
-        let mut config = json!({"consoleToken":"fixture-portable", "consolePort":ports[2],
+        let mut config = json!({"consoleToken":"fixture-portable", "consolePort":ports[1],
             "update":{"policy":"off"}, "snowluma":{"accessToken":"fixture-snow"},
             "backends":{"mcpRustBridge":true},"rollout":{"rustGroups":[]},
             "tasks":{"watchdog":{"enabled":true},"memory-digest":{"enabled":false},
             "memory-digest-check":{"enabled":false},"backup":{"enabled":false}}});
-        for (i, (folder, name)) in [("snow", "snowluma"), ("dsh", "dsh")].iter().enumerate() {
-            let dir = runtime.join(folder);
+        {
+            let dir = runtime.join("snow");
             fs::write(dir.join("index.mjs"), r#"
 import http from 'node:http';
 import fs from 'node:fs';
@@ -171,8 +171,7 @@ http.createServer((req,res)=>{
   fs.appendFileSync(new URL('./requests',import.meta.url),req.url+'\n');
   const control=JSON.parse(fs.readFileSync(new URL('../../controls.json',import.meta.url)));
   const packet=JSON.parse(body||'{}');
-  if(cfg.dsh)fs.appendFileSync(new URL('./packets.jsonl',import.meta.url),body+'\n');
-  if(!cfg.dsh && req.url.startsWith('/send_')){
+  if(req.url.startsWith('/send_')){
    fs.appendFileSync(new URL('./sends.jsonl',import.meta.url),JSON.stringify({packet,candidateExists:fs.existsSync(new URL('../../releases/v1.2.3',import.meta.url)),current:fs.realpathSync(new URL('../../current',import.meta.url)),rejected:control.rejectSend||false})+'\n');
    if(control.rejectSend==='lost'){res.destroy();return;}
    const code=control.rejectSend==='429'?429:control.rejectSend==='500'?500:200;
@@ -183,43 +182,41 @@ http.createServer((req,res)=>{
     const end=Date.now()+20000;const timer=setInterval(()=>{if(fs.existsSync(new URL('./send.resume',import.meta.url))||Date.now()>end){clearInterval(timer);reply()}},10);
    }else reply();return;
   }
-  const answer=cfg.dsh?{type:'server-response',rpcId:JSON.parse(body||'{}').rpcId,result:{ok:true,value:{}}}:{status:'ok',retcode:0,data:{online:!control.offline && !(control.unhealthyTag && fs.realpathSync(new URL('../../current',import.meta.url)).endsWith(control.unhealthyTag)),good:true}};
+  const answer={status:'ok',retcode:0,data:{online:!control.offline && !(control.unhealthyTag && fs.realpathSync(new URL('../../current',import.meta.url)).endsWith(control.unhealthyTag)),good:true}};
   setTimeout(()=>{const text=JSON.stringify(answer);res.writeHead(200,{'Content-Length':Buffer.byteLength(text),'Connection':'close'});res.end(text)},control.delayMs||0);
  });
 }).listen(cfg.port,'127.0.0.1');
 "#).unwrap();
             fs::write(
                 dir.join("fixture.json"),
-                json!({"dsh":i==1,"port":ports[i]}).to_string(),
+                json!({"port":ports[0]}).to_string(),
             )
             .unwrap();
-            config["dependencies"][name] =
+            config["dependencies"]["snowluma"] =
                 json!({"program":node,"script":dir.join("index.mjs"),"workingDirectory":dir});
         }
-        config["dependencies"]["dsh"]["registry"] = json!(format!("{}/", f.url));
         config["dependencies"]["snowluma"]["feedUrl"] = json!(format!("{}/feed", f.url));
         fs::write(runtime.join("config/config.json"), config.to_string()).unwrap();
         fs::write(runtime.join("data/social-v2.json"), "{}").unwrap();
         fs::write(
-            runtime.join("user/dsh/.credentials.yaml"),
-            "secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+            runtime.join("dependencies.json"),
+            json!({"onebot":format!("http://127.0.0.1:{}",ports[0]),"model":"http://127.0.0.1:1"})
+                .to_string(),
         )
         .unwrap();
-        fs::write(runtime.join("dependencies.json"), json!({"onebot":format!("http://127.0.0.1:{}",ports[0]),"dsh":format!("http://127.0.0.1:{}",ports[1]),"model":"http://127.0.0.1:1"}).to_string()).unwrap();
         let controls = f.root.join("install/controls.json");
         fs::write(&controls, "{}").unwrap();
         drop(reservations);
         let mut dependencies = Vec::new();
-        for folder in ["snow", "dsh"] {
-            let dir = runtime.join(folder);
+        {
+            let dir = runtime.join("snow");
             let child = hidden(&node)
                 .arg(dir.join("index.mjs"))
                 .current_dir(dir)
-                .env("DSH_HOME", runtime.join("user/dsh"))
                 .env("SNOWLUMA_HOOK_AUTOLOAD", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(fs::File::create(runtime.join(folder).join("stderr")).unwrap())
+                .stderr(fs::File::create(runtime.join("snow/stderr")).unwrap())
                 .spawn()
                 .unwrap();
             dependencies.push(Owned::new(child, &node));
@@ -374,12 +371,11 @@ http.createServer((req,res)=>{
         self.record_owners();
         assert!(
             out.status.success(),
-            "tag={tag} {out:?}; old={} states={} snow={} dsh={}",
+            "tag={tag} {out:?}; old={} states={} snow={}",
             fs::read_to_string(self.f.root.join("old-supervisor.err")).unwrap_or_default(),
             fs::read_to_string(self.runtime().join("data/lifecycle/dependencies.json"))
                 .unwrap_or_default(),
             fs::read_to_string(self.runtime().join("snow/stderr")).unwrap_or_default(),
-            fs::read_to_string(self.runtime().join("dsh/stderr")).unwrap_or_default()
         );
     }
     fn record_owners(&self) {
@@ -426,7 +422,7 @@ http.createServer((req,res)=>{
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 .unwrap_or(Value::Null);
-            if ["snowluma", "dsh"].iter().enumerate().all(|(i, name)| {
+            if ["snowluma"].iter().enumerate().all(|(i, name)| {
                 states[name]["state"] == "adopted"
                     && states[name]["healthySince"].is_number()
                     // A retained old checkpoint cannot prove the new supervisor adopted.
@@ -505,7 +501,6 @@ impl Drop for Portable {
                 "install/runtime/data/logs/rbridge-live.out.log",
                 "install/runtime/data/logs/rbridge-live.stderr.log",
                 "install/runtime/data/logs/rbridge-live.stdout.log",
-                "install/runtime/dsh/packets.jsonl",
             ] {
                 if let Ok(text) = fs::read_to_string(self.f.root.join(name)) {
                     cleanup_warning(format_args!(
@@ -945,7 +940,7 @@ fn auto_update_waits_for_the_turn_ledger_before_installing() {
     fixture.fault(json!({"pauseBeforeStart":["v1.2.3"]}));
     fs::remove_dir_all(fixture.image("v1.2.3", "her.exe").parent().unwrap()).unwrap();
     let ledger = fixture.runtime().join("data/turn-ledger.jsonl");
-    let begun = json!({"k":"begun","turn":"fixture-turn","key":"private:8808","backend":"dsh","t":1,"reason":"message","epoch":"fixture"});
+    let begun = json!({"k":"begun","turn":"fixture-turn","key":"private:8808","backend":"harness","t":1,"reason":"message","epoch":"fixture"});
     fs::write(&ledger, format!("{begun}\n")).unwrap();
     let path = fixture.runtime().join("config/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -978,7 +973,7 @@ fn auto_update_waits_for_the_turn_ledger_before_installing() {
         !fixture.image("v1.2.3", "her.exe").exists(),
         "unresolved turns defer updates"
     );
-    // A pipeline can have a terminal DSH ledger end while its final QQ send is still in flight.
+    // A pipeline can have a terminal turn ledger end while its final QQ send is still in flight.
     let activity = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1227,10 +1222,11 @@ fn private_update_reports_versions_before_install_and_refuses_other_sessions_and
     fixture.wait_for_handover("v1.2.3");
     fixture.assert_healthy("v1.2.3");
     fixture.assert_adopted();
-    let dsh = fs::read_to_string(fixture.runtime().join("dsh/packets.jsonl")).unwrap_or_default();
+    let turns =
+        fs::read_to_string(fixture.runtime().join("data/turn-ledger.jsonl")).unwrap_or_default();
     assert!(
-        !dsh.contains("session/prompt"),
-        "commands must not become model turns: {dsh}"
+        turns.is_empty(),
+        "commands must not become model turns: {turns}"
     );
 }
 
@@ -1497,10 +1493,11 @@ fn update_command_casing_and_alias_policies_never_bypass_the_interceptor() {
                 .iter()
                 .any(|send| update_text(send).contains("暂无可用更新"))
     });
-    let dsh = fs::read_to_string(fixture.runtime().join("dsh/packets.jsonl")).unwrap_or_default();
+    let turns =
+        fs::read_to_string(fixture.runtime().join("data/turn-ledger.jsonl")).unwrap_or_default();
     assert!(
-        !dsh.contains("session/prompt"),
-        "mixed-case commands must never reach the model: {dsh}"
+        turns.is_empty(),
+        "mixed-case commands must never reach the model: {turns}"
     );
     fixture.assert_link("current", "v0.0.0");
 }

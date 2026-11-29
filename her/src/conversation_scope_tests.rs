@@ -265,7 +265,7 @@ fn t186_cli_entry_waits_for_background_session_stops_within_its_limit() {
         crate::social_state::default_stopper(),
     )
     .expect("the admit applies again");
-    assert_eq!(reply["sessionStops"], "unfinished: check the retired sessions' tasks in DSH", "{reply}");
+    assert_eq!(reply["sessionStops"], "unfinished: check the retired sessions' tasks", "{reply}");
     drop(stuck);
     assert!(tracker.wait(std::time::Duration::from_secs(10)));
 }

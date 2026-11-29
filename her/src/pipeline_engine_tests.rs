@@ -9,11 +9,8 @@ struct SeamRuntime {
 }
 
 impl SeamRuntime {
-    fn new(tag: &str, mode: &str, dsh_login: bool, config: Value) -> Self {
+    fn new(tag: &str, mode: &str, _dsh_login: bool, config: Value) -> Self {
         let (root, _) = isolated_fixture(tag);
-        if dsh_login {
-            write_selected_secret(&root, [0x62; 32]);
-        }
         std::fs::write(root.join("data/mode.json"), json!({"mode": mode}).to_string()).unwrap();
         std::fs::write(root.join("config/config.json"), config.to_string()).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
@@ -34,9 +31,9 @@ impl SeamRuntime {
         self.context.load_config().unwrap()
     }
 
-    /// A DSH pipeline whose next admitted turn runs on `script`.
+    /// A pipeline whose next admitted turn runs on `script`.
     fn scripted(&self, script: &crate::turn_engine::Script) -> Pipeline {
-        let mut pipe = Pipeline::new_with_runtime(&self.context, &self.cfg(), true).unwrap();
+        let mut pipe = Pipeline::new(&self.context, &self.cfg(), true).unwrap();
         pipe.scripted = Some(script.clone());
         pipe
     }
@@ -164,8 +161,8 @@ async fn cli_pin_added_at_admission(expire: bool) {
     let queued = runtime.cfg();
     let key = "group:42";
     let token = crate::social_state::ensure_or_rotate(&runtime.context, key, false).unwrap();
-    let gate = crate::engine_switch::turn_gate(&runtime.context, key).await.unwrap();
-    let mut pipe = Pipeline::new_without_dsh(&runtime.context, &queued, true).unwrap();
+    let gate = crate::turn_engine::turn_gate(&runtime.context, key).await.unwrap();
+    let mut pipe = Pipeline::new(&runtime.context, &queued, true).unwrap();
     pipe.expect_dispatch_token(token);
     let route = SharedReserved2Route::default();
     *route.lock().unwrap() = Reserved2Route::PendingHarness;
@@ -197,7 +194,7 @@ async fn cli_pin_added_at_admission(expire: bool) {
         assert!(*route.lock().unwrap() == Reserved2Route::ExpiredBeforeAdmission);
         assert!(!runtime.ledger().iter().any(|r| r["k"] == "begun" || r["k"] == "wake_claim"));
         let gate = tokio::time::timeout(std::time::Duration::from_secs(1),
-            crate::engine_switch::turn_gate(&runtime.context, key)).await.expect("expired admission released its gate").unwrap();
+            crate::turn_engine::turn_gate(&runtime.context, key)).await.expect("expired admission released its gate").unwrap();
         drop(gate);
         return;
     }
@@ -211,22 +208,18 @@ async fn cli_pin_added_at_admission(expire: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seam_harness_turn_builds_and_runs_without_a_dsh_credential() {
     use std::io::Write as _;
-    let dsh = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    dsh.set_nonblocking(true).unwrap();
     let model = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     model.set_nonblocking(true).unwrap();
     let mut runtime = SeamRuntime::new(
         "seam-no-dsh",
         "closed-agent",
         false,
-        json!({"consoleToken":"fixture-token","ownerQQ":8808,
-            "conversationEngines":{"private:8808":"harness"},"harness":{"model":"fake-chat"}}),
+        json!({"consoleToken":"fixture-token","ownerQQ":8808,"harness":{"model":"fake-chat"}}),
     );
     std::fs::write(runtime.root.join("config/harness-api-key"), "synthetic-model-key-62").unwrap();
     std::fs::write(
         runtime.root.join("dependencies.json"),
         json!({
-            "dsh": format!("http://{}", dsh.local_addr().unwrap()),
             "model": format!("http://{}", model.local_addr().unwrap()),
             "onebot": "http://127.0.0.1:43203",
         })
@@ -235,9 +228,8 @@ async fn seam_harness_turn_builds_and_runs_without_a_dsh_credential() {
     .unwrap();
     runtime.reload();
     let cfg = runtime.cfg();
-    let mut pipe = Pipeline::new_without_dsh(&runtime.context, &cfg, true)
+    let mut pipe = Pipeline::new(&runtime.context, &cfg, true)
         .unwrap_or_else(|error| panic!("a pipeline without DSH must build without a DSH credential: {error}"));
-    assert!(!pipe.has_dsh(), "the pipeline holds no DSH login");
     let server = std::thread::spawn(move || {
         let (mut stream, request) = fake_dsh_accept(&model, std::time::Duration::from_secs(10))
             .expect("the harness turn reached the model");
@@ -260,11 +252,7 @@ async fn seam_harness_turn_builds_and_runs_without_a_dsh_credential() {
     let request = server.join().unwrap();
     assert!(result.is_ok(), "the harness turn must run without DSH: {result:?}");
     assert_eq!((&request["model"], &request["stream"]), (&json!("fake-chat"), &json!(true)));
-    assert!(!selected_credentials_path(&runtime.root).exists(), "the runtime has no DSH credential");
-    match dsh.accept() {
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == Some(10035) => {}
-        other => panic!("the harness turn contacted DSH: {other:?}"),
-    }
+    assert!(!runtime.root.join("user/dsh/.credentials.yaml").exists(), "the runtime has no DSH credential");
     let ledger = runtime.ledger();
     let begun = ledger.iter().find(|r| r["k"] == "begun").expect("a ledger turn");
     assert_eq!(begun["backend"], "harness");
@@ -379,7 +367,7 @@ async fn ticket164_harness_chat_turn_sends_the_acquired_image_with_the_voice_lab
         .unwrap();
         serde_json::from_str::<Value>(&request.body).unwrap()
     });
-    let mut pipe = Pipeline::new_without_dsh(&runtime.context, &cfg, true).unwrap();
+    let mut pipe = Pipeline::new(&runtime.context, &cfg, true).unwrap();
     let media = [json!({"kind":"image","file":"fixture-164.png"})];
     let result = pipe
         .run_chat_turn("private:8808", "hello harness media [语音]".into(), None, &cfg, &[], &media, "closed-agent", true)
@@ -406,46 +394,7 @@ async fn ticket164_harness_chat_turn_sends_the_acquired_image_with_the_voice_lab
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn seam_unbound_pipeline_asks_never_open_a_dsh_stream() {
-    // A session mapping makes `ensure_session` return without an RPC, so the stream open is the
-    // call that would reach DSH: it must refuse locally as well.
-    let dsh = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    dsh.set_nonblocking(true).unwrap();
-    let mut runtime = SeamRuntime::new("seam-unbound-ask", "closed-agent", false, SeamRuntime::scripted_config());
-    std::fs::write(
-        runtime.root.join("dependencies.json"),
-        json!({
-            "dsh": format!("http://{}", dsh.local_addr().unwrap()),
-            "model": "http://127.0.0.1:43204",
-            "onebot": "http://127.0.0.1:43203",
-        })
-        .to_string(),
-    )
-    .unwrap();
-    runtime.reload();
-    crate::session_map::bind(&runtime.context, "private:8808", "seam-session-62", None).unwrap();
-    let cfg = runtime.cfg();
-    let mut pipe = Pipeline::new_without_dsh(&runtime.context, &cfg, true).unwrap();
-    let reply = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        pipe.ask("private:8808", "hello seam unbound", 5),
-    )
-    .await;
-    match dsh.accept() {
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == Some(10035) => {}
-        other => panic!("the unbound ask contacted DSH: {other:?}"),
-    }
-    assert_eq!(
-        reply,
-        Ok(Err(crate::dsh_credential::UNBOUND.to_string())),
-        "an unbound pipeline refuses its ask locally"
-    );
-}
-
-/// #197: `pipeline.rs` keeps the turn code every engine shares; the DSH adapter's own code (DSH
-/// sessions and RPCs, model selection, the follow-stream collector, DSH cancellation and usage
-/// rows) lives in `pipeline/dsh_adapter.rs`, reached only through its registration points.
+/// #197: `pipeline.rs` keeps the turn code every engine shares; the DSH adapter is retired.
 #[test]
 fn dsh197_pipeline_rs_names_no_dsh_turn_code() {
     let source = include_str!("pipeline.rs");
@@ -455,12 +404,11 @@ fn dsh197_pipeline_rs_names_no_dsh_turn_code() {
         "\"session/cancel\"", "\"session/rename\"", "\"workspace/create\"", "\"workspace/rename\"",
         "\"agentPresets/list\"", "\"settings/describe\"", "stop_session_work", "archive_session",
         "probe_prompt", "dsh_profile::", "dsh_health::", ".relogin(", "rpc.call", "fn ensure_session",
-        "fn apply_model", "fn cancel_with_reason",
+        "fn apply_model",
         "fn turn_records(", "fn prompt_error_needs_probe(", "fn definite_refusal(", "fn preset_for(",
         "fn ensure_workspace(", "fn ensure_session(", "fn access_epoch(", "fn discard_created_session(",
         "fn require_preset(", "fn closed_preset(", "fn prepare_title(", "fn flush_title(",
-        "fn cancel_session(", "fn cancel(", "fn cancel_with_reason(", "fn cancel_reserved_epoch(",
-        "fn cancel_reserved2_cap(", "fn cancel_with_dispatch(",
+        "fn cancel_session(", "fn cancel(", "fn cancel_with_dispatch(",
         "fn note_session(", "fn has_dsh(", "fn abandon_attempt(", "fn abandon_attempt_for_test(",
         "fn session_policy(", "fn stale_policy(", "fn replace_session(", "fn failover_state(",
         "fn apply_model(", "fn ask_with_failover(", "fn ask_with_failover_with_deadline(",

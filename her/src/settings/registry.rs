@@ -3,7 +3,6 @@
 
 mod access;
 mod alerts;
-mod engine;
 mod media;
 mod memory;
 mod model;
@@ -30,7 +29,6 @@ pub(crate) use voice::{VOICE_AUTO_READBACK, VOICE_ENABLED, VOICE_MAX_BYTES, VOIC
 pub(crate) use alerts::{ALERT_HOURLY_CAP, ALERT_KEY_WINDOW, GATEWAY_SILENCE_WARN};
 pub(crate) use access::{INTERCEPT_NOTIFY, OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, SECURITY_GROUP};
 pub(super) use access::{ALLOW_GROUPS, ALLOW_PRIVATE, ROLLOUT_GROUPS};
-pub(crate) use engine::{CONVERSATION_ENGINE, ENGINE_DEFAULT};
 pub(crate) use memory::{material_item_limit,
     RELATED_TOP_K,
     AUTO_FLUSH_ENABLED,
@@ -61,7 +59,6 @@ const GROUPS: &[&[Setting]] = &[
     model::SETTINGS,
     prompt::SETTINGS,
     access::SETTINGS,
-    engine::SETTINGS,
     memory::SETTINGS,
     schedule::SETTINGS,
     secrets::SETTINGS,
@@ -80,7 +77,7 @@ pub(super) fn live_batch() -> impl Iterator<Item = &'static Setting> {
 /// Every setting kept per conversation, in the order the per-conversation page lists them. Each falls back to its
 /// global setting (`ConversationSetting::global`), which is in `registry()`.
 pub(crate) fn conversation_registry() -> impl Iterator<Item = &'static ConversationSetting> {
-    engine::CONVERSATION.iter().chain(model::CONVERSATION.iter())
+    model::CONVERSATION.iter()
 }
 
 /// The conversation-scoped setting with key `key`.

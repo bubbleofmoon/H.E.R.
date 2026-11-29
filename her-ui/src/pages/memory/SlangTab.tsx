@@ -69,8 +69,8 @@ function diffSlangConfig(
   const patch: Partial<SlangConfig> = {};
   if (draft.enabled !== saved.enabled) patch.enabled = draft.enabled;
   if (draft.autoResearch !== saved.autoResearch) patch.autoResearch = draft.autoResearch;
-  if (draft.learnerFallbackDsh !== saved.learnerFallbackDsh) {
-    patch.learnerFallbackDsh = draft.learnerFallbackDsh;
+  if (draft.learnerFallbackHarness !== saved.learnerFallbackHarness) {
+    patch.learnerFallbackHarness = draft.learnerFallbackHarness;
   }
   if (draft.extractMinMessages !== saved.extractMinMessages) {
     patch.extractMinMessages = draft.extractMinMessages;
@@ -222,10 +222,10 @@ export const SlangTab: React.FC = () => {
           merged.autoResearch = prev.autoResearch;
         }
         if (
-          prev.learnerFallbackDsh !== submittedPatch.learnerFallbackDsh &&
-          'learnerFallbackDsh' in submittedPatch
+          prev.learnerFallbackHarness !== submittedPatch.learnerFallbackHarness &&
+          'learnerFallbackHarness' in submittedPatch
         ) {
-          merged.learnerFallbackDsh = prev.learnerFallbackDsh;
+          merged.learnerFallbackHarness = prev.learnerFallbackHarness;
         }
         if (
           prev.extractMinMessages !== submittedPatch.extractMinMessages &&
@@ -1147,14 +1147,14 @@ export const SlangTab: React.FC = () => {
             </div>
 
             <div className="flex items-center justify-between rounded border border-[var(--border-hairline)] p-2.5">
-              <span>允许回退 DSH 后端</span>
+              <span>允许回退内置模型路由</span>
               <Switch
-                checked={configDraft.learnerFallbackDsh}
+                checked={configDraft.learnerFallbackHarness}
                 disabled={!writable}
                 onChange={(next) =>
-                  setConfigDraft((prev) => (prev ? { ...prev, learnerFallbackDsh: next } : prev))
+                  setConfigDraft((prev) => (prev ? { ...prev, learnerFallbackHarness: next } : prev))
                 }
-                label="允许回退 DSH"
+                label="允许回退内置模型路由"
               />
             </div>
 

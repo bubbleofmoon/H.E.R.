@@ -562,6 +562,25 @@ fn turn_is_live(context: &RuntimeContext, turn: &str) -> bool {
     matches!(turn_owner(context, turn), Err(error) if error == "runtime file is already locked")
 }
 
+/// Whether the harness store already holds any session generation for `conversation`.
+pub(crate) fn has_session(context: &RuntimeContext, conversation: &str) -> Result<bool, String> {
+    store::Store::has_session(context, conversation)
+}
+
+/// Distinct conversations recorded in the harness sessions table.
+pub(crate) fn conversations(context: &RuntimeContext) -> Result<Vec<String>, String> {
+    store::Store::conversations(context)
+}
+
+/// Whether `(conversation, generation)` already completed at least one wake briefing.
+pub(crate) fn has_briefing(
+    context: &RuntimeContext,
+    conversation: &str,
+    generation: &str,
+) -> Result<bool, String> {
+    store::Store::has_briefing(context, conversation, generation)
+}
+
 /// Reset has already revoked the generation. A live owner must settle its handler;
 /// paused/crashed work has no owner and can be resolved immediately.
 /// False leaves both storage and ledger finalization to the live owner.

@@ -554,7 +554,7 @@ fn recall_hits(conn: &rusqlite::Connection) -> i64 {
 fn a_wake_whose_snapshot_cannot_be_fetched_counts_no_recall_hit() {
     let (_root, context, _state, conn, cfg) = recall_wake_fixture("dsh recall snapshot failure");
     // No console port is known, so the wake's message packet cannot be fetched: nothing is delivered.
-    let error = crate::prompt::prepare_dsh_wake(&context, &cfg, RECALL_KEY, "sid-148", "epoch-148", "atMention", "rpc-148", "").unwrap_err();
+    let error = crate::prompt::prepare_test_wake(&context, &cfg, RECALL_KEY, "sid-148", "epoch-148", "atMention", "rpc-148", "").err().unwrap();
     assert!(error.contains("snapshot"), "{error}");
     assert_eq!(recall_hits(&conn), 0, "a wake that was never delivered used no memory");
 }
@@ -585,7 +585,8 @@ fn the_dsh_wake_delivers_the_recall_the_preview_shows_and_counts_a_hit_only_when
         let (stream, _) = listener.accept().unwrap();
         handle_conn(stream, served_cfg, served, startup);
     });
-    let (delivered, recalled) = crate::prompt::prepare_dsh_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-148", "").unwrap();
+    let w = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-148", "").unwrap();
+    let (delivered, recalled) = (w.text, w.recalled);
     server.join().unwrap();
     assert!(delivered.contains(preview.trim_end()), "the wake carries exactly the previewed recall:\n{delivered}");
     assert_eq!(recalled.len(), 1, "the ids of the one memory sent are returned");
@@ -609,15 +610,12 @@ fn a_session_generation_never_receives_the_same_recalled_memory_twice() {
             handle_conn(stream, served_cfg.clone(), served.clone(), startup.clone());
         }
     });
-    // DSH accepting a wake installs its briefing record (what `session_context::observe` does).
     let accept = |rpc: &str, seq: i64| {
-        crate::session_context::observe(&context, key, "sid-148", "epoch-148", &json!({
-            "type": "user/message", "seq": seq, "data": {"source": {"rpcId": rpc}},
-        })).unwrap();
+        crate::prompt::deliver_test_wake(&context, key, "sid-148", "epoch-148", rpc, seq).unwrap();
     };
     let wake = |rpc: &str| {
-        let (text, recalled) = crate::prompt::prepare_dsh_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", rpc, "").unwrap();
-        (text, recalled)
+        let w = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", rpc, "").unwrap();
+        (w.text, w.recalled)
     };
     let (_, unaccepted) = wake("rpc-1");
     assert_eq!(unaccepted.len(), 1, "relatedTopK is 1");
@@ -647,7 +645,7 @@ fn a_session_generation_never_receives_the_same_recalled_memory_twice() {
         let (stream, _) = listener.accept().unwrap();
         handle_conn(stream, served_cfg, served, startup);
     });
-    let (_, fresh) = crate::prompt::prepare_dsh_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-5", "").unwrap();
+    let fresh = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-5", "").unwrap().recalled;
     server.join().unwrap();
     assert_eq!(fresh.len(), 1, "a new generation recalls again");
 }
@@ -668,9 +666,7 @@ fn serve_wake_packets(context: &RuntimeContext, n: usize) -> (RuntimeContext, st
 }
 
 fn accept_wake(context: &RuntimeContext, rpc: &str, seq: i64) {
-    crate::session_context::observe(context, RECALL_KEY, "sid-148", "epoch-148", &json!({
-        "type": "user/message", "seq": seq, "data": {"source": {"rpcId": rpc}},
-    })).unwrap();
+    crate::prompt::deliver_test_wake(context, RECALL_KEY, "sid-148", "epoch-148", rpc, seq).unwrap();
 }
 
 #[test]
@@ -678,13 +674,14 @@ fn a_history_gap_refresh_within_a_generation_keeps_the_memories_already_carried(
     let (_root, context, _state, _conn, cfg) = recall_wake_fixture("dsh recall gap refresh");
     let key = RECALL_KEY;
     let (context, server) = serve_wake_packets(&context, 2);
-    let (_, first) = crate::prompt::prepare_dsh_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap();
+    let first = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap().recalled;
     accept_wake(&context, "rpc-1", 1);
     // A gap in the observed history demands a full briefing without starting a new generation.
     crate::session_map::update_context(&context, key, "sid-148", "epoch-148", |r| {
         crate::briefing_delivery::history_gap(r, 5);
     }).unwrap();
-    let (text, second) = crate::prompt::prepare_dsh_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-2", "").unwrap();
+    let w2 = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-2", "").unwrap();
+    let (text, second) = (w2.text, w2.recalled);
     server.join().unwrap();
     assert!(text.contains("以下各节是本代会话的当前完整简报"), "the refresh is a full briefing:\n{text}");
     assert_eq!(first.len(), 1);
@@ -701,7 +698,7 @@ fn the_console_preview_shows_what_the_next_wake_would_deliver_after_an_accepted_
     let before = crate::prompt::recall_block_with_runtime(&context, &cfg, st, key);
     assert!(which(&before).is_some(), "{before}");
     let (context, server) = serve_wake_packets(&context, 1);
-    let (delivered, _) = crate::prompt::prepare_dsh_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap();
+    let delivered = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap().text;
     server.join().unwrap();
     assert_eq!(which(&delivered), which(&before));
     // Prepared but not accepted: the preview is unchanged.
@@ -775,9 +772,9 @@ fn a_persona_switch_while_a_wake_is_prepared_never_installs_the_old_persona() {
     crate::prompt::AFTER_SECTIONS.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
         crate::persona::assign(&switcher, &json!({"default": clerk}), &crate::persona::open_authority).unwrap();
     })));
-    let error = crate::prompt::prepare_dsh_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap_err();
+    let error = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").err().unwrap();
     assert_eq!(error, crate::prompt::WAKE_BRIEFING_CHANGED, "a wake rendered with the old persona is never installed");
-    let (text, _) = crate::prompt::prepare_dsh_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap();
+    let text = crate::prompt::prepare_test_wake(&context, &cfg, key, "sid-148", "epoch-148", "atMention", "rpc-1", "").unwrap().text;
     server.join().unwrap();
     assert!(text.contains("以下各节是本代会话的当前完整简报"), "the retry is the new generation's full briefing:\n{text}");
     assert!(text.contains("【人设】会计\n你是会计助手，只讲数字。") && !text.contains("【人设】小鲸鱼"), "{text}");

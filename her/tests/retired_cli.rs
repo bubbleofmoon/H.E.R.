@@ -216,3 +216,45 @@ fn omitted_runtime_root_is_rejected_before_writing() {
         "missing runtime root must be rejected before any writes"
     );
 }
+
+#[test]
+fn dsh_mcp_config_and_dsh_profile_are_retired_before_runtime_access() {
+    let install = crate::install_root::development_root(
+        std::env::temp_dir().join(format!("her-retired-dsh-cli-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&install);
+    for args in [
+        vec![
+            "dsh-mcp-config",
+            "--patch-file",
+            "unused.yml",
+            "--console-port",
+            "43151",
+        ],
+        vec!["dsh-profile", "check", "--runtime-root", "unused-runtime"],
+    ] {
+        for bin in [env!("CARGO_BIN_EXE_her"), env!("CARGO_BIN_EXE_her-cli")] {
+            let mut command = Command::new(bin);
+            command
+                .args(&args)
+                .env("HER_INSTALL_ROOT", &install)
+                .env_remove("HER_RUNTIME_ROOT");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000);
+            }
+            let result = command.output().unwrap();
+            assert_eq!(result.status.code(), Some(2), "{bin} {args:?}");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains("unknown command"),
+                "{bin} {args:?}: {stderr}"
+            );
+        }
+    }
+    assert!(
+        !install.exists(),
+        "retired DSH commands must fail before creating any root"
+    );
+}

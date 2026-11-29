@@ -284,27 +284,6 @@ pub(crate) fn commit_page_config<T>(
     Ok(CommitOutcome { value, config_diff })
 }
 
-pub(crate) fn import_engine_choices(
-    context: &RuntimeContext,
-) -> Result<Option<ConfigDiff>, SocialError> {
-    if !crate::settings::has_legacy_engine_choices(context).map_err(SocialError::from_http)? {
-        return Ok(None);
-    }
-    let _gate = acquire_config_gate(context).map_err(SocialError::from_http)?;
-    let Some(config) =
-        crate::settings::import_engine_choices(context).map_err(SocialError::from_http)?
-    else {
-        return Ok(None);
-    };
-    write_selected_config_text(context, &config.to_string())
-        .map(Some)
-        .map_err(|_| {
-            SocialError::Unavailable(
-                "conversation engine import could not update config.json".to_string(),
-            )
-        })
-}
-
 pub(crate) fn refresh_default_wake_configs(context: &RuntimeContext) -> Result<(), SocialError> {
     if ConversationState::for_runtime(context)
         .read_document()
@@ -969,7 +948,6 @@ pub(crate) fn change_conversation_scope_waiting_with(
         "action": action,
         "confirm": true,
     });
-    let _ = import_engine_choices(context)?;
     let result = commit_conversation_scope_with(context, &body, tracker, stopper)
         .map(|outcome| outcome.value)
         .map_err(|err| SocialError::from_http(err.into_http()));
@@ -977,7 +955,7 @@ pub(crate) fn change_conversation_scope_waiting_with(
     result.map(|mut reply| {
         if !stopped {
             reply["sessionStops"] =
-                json!("unfinished: check the retired sessions' tasks in DSH");
+                json!("unfinished: check the retired sessions' tasks");
         }
         reply
     })
@@ -1558,7 +1536,7 @@ pub(crate) fn is_setting_writable(path: &str) -> bool {
             return false;
         }
     }
-    if p.starts_with("dsh.") || p.starts_with("snowluma.") {
+    if p.starts_with("snowluma.") {
         return false;
     }
     SETTINGS_WRITABLE.contains(&p)
@@ -2086,9 +2064,6 @@ mod tests {
                 } else {
                     Err("stopped".into())
                 }
-            }
-            fn sync_mode(&self, _context: &RuntimeContext, _cfg: &Value, _mode: &str) -> bool {
-                true
             }
         }
         let tracker = Arc::new(StopTracker::new());
