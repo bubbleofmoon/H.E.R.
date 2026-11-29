@@ -1590,14 +1590,33 @@ mod tests {
         journal.mark_processing(std::slice::from_ref(&input), 2).unwrap();
         let paused = Recorder::begin(&context, key, "dsh", "atMention", "earlier", &[], None).unwrap();
         paused.unknown("send-unresolved", "fixture").unwrap();
-        let mut pipe = crate::pipeline::Pipeline::new(&context, &cfg, true).unwrap();
-        pipe.note_turn("atMention", std::slice::from_ref(&input));
-        pipe.expect_dispatch_deadline(10);
         let clock_context = context.clone();
-        pipe.admission_clock = Some(Box::new(move || {
-            if turn_ledger::read_records(&clock_context).unwrap().iter().any(|r| r["k"] == "held") { 10 } else { 9 }
-        }));
-        let err = pipe.run_turn(&crate::onebot::Target::Group(42), "", "", &cfg).await.unwrap_err();
+        let engine = crate::turn_engine::TurnEngine::new(&context, &cfg, true)
+            .unwrap()
+            .with_admission_clock(std::sync::Arc::new(move || {
+                if turn_ledger::read_records(&clock_context).unwrap().iter().any(|r| r["k"] == "held") { 10 } else { 9 }
+            }));
+        let outcome = engine
+            .run(crate::turn_engine::TurnRequest {
+                key: key.into(),
+                reason: "atMention".into(),
+                inbound: vec![input.clone()],
+                prompt_refs: vec![],
+                cfg: cfg.clone(),
+                control: crate::turn_engine::TurnControl::default_harness(),
+                payload: crate::turn_engine::TurnPayload::Reserved2 {
+                    harness_prompt: String::new(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    dispatch_token: None,
+                    dispatch_deadline: Some(10),
+                    dispatch_wake: None,
+                    retries_remaining: None,
+                },
+                cli_provider: None,
+            })
+            .await;
+        let err = outcome.error_message().unwrap_or_default().to_string();
         assert!(err.contains("turnTimeout"), "{err}");
         // Lose the process after the durable expiry and before the hub marks the input handled.
         assert_eq!(journal.recover_interrupted(now()).unwrap(), vec![input.clone()]);

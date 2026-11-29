@@ -4103,7 +4103,7 @@ fn hotfix128_fix2_reserved2_debug_error_masks_escaped_breaks() {
                 rig.root.join("candidate-out.log")
             )
             .unwrap_or_default()
-            .contains("turn ended: Err(")),
+            .contains("turn ended: Failed {")),
             "reserved2 error did not finish"
         );
         for name in [

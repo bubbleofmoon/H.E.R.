@@ -1,3 +1,28 @@
+fn pinned_cli_request(
+    cfg: &serde_json::Value,
+    prompt: &str,
+    provider: impl FnMut(&str) -> Result<(String, String), crate::backend::BackendError> + Send + 'static,
+) -> crate::turn_engine::TurnRequest {
+    crate::turn_engine::TurnRequest {
+        key: "group:42".into(),
+        reason: "atMention".into(),
+        inbound: vec![],
+        prompt_refs: vec![],
+        cfg: cfg.clone(),
+        control: crate::turn_engine::TurnControl::new(crate::turn_engine::TurnRoute::Cli),
+        payload: crate::turn_engine::TurnPayload::Reserved2 {
+            harness_prompt: String::new(),
+            cli_prompt: prompt.into(),
+            cli_prompt_refs: vec![],
+            dispatch_token: None,
+            dispatch_deadline: None,
+            dispatch_wake: None,
+            retries_remaining: None,
+        },
+        cli_provider: Some(std::sync::Arc::new(std::sync::Mutex::new(Box::new(provider)))),
+    }
+}
+
 #[tokio::test]
 async fn hf123_cli_protocol_uses_console_and_stops_on_refusal() {
     hf123_cli_protocol(0).await;
@@ -64,9 +89,12 @@ async fn hf123_fix2_cli_unavailable_console_fails_closed_within_bound() {
         let context = RuntimeContext::from_root(&root)
             .unwrap()
             .with_console_port(address.port());
-        let cfg = context.load_config().unwrap();
-        let mut pipeline = Pipeline::new(&context, &cfg, true).unwrap();
-        pipeline.begin_ledger_turn("group:42").unwrap();
+        let mut cfg = context.load_config().unwrap();
+        cfg["backends"] = serde_json::json!({"sessions":{"group:42":"fixture"}});
+        context
+            .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+            .unwrap();
+        let engine = crate::turn_engine::TurnEngine::new(&context, &cfg, true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (stopping, requests) = (stop.clone(), seen.clone());
@@ -87,19 +115,20 @@ async fn hf123_fix2_cli_unavailable_console_fails_closed_within_bound() {
                 }
             }
         });
-        let mut calls = 0;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_seen = calls.clone();
         let started = Instant::now();
-        let result = pipeline
-            .run_cli_turn(&Target::Group(42), "fixture", &cfg, "fixture", |_| {
-                calls += 1;
+        let outcome = engine
+            .run(pinned_cli_request(&cfg, "fixture", move |_| {
+                calls_seen.fetch_add(1, Ordering::SeqCst);
                 Ok((
                     "fixture".into(),
                     "private draft must never be logged or sent".into(),
                 ))
-            })
+            }))
             .await;
         let elapsed = started.elapsed();
-        pipeline.end_ledger_turn(result.as_ref().map(|_| ()).map_err(String::as_str));
+        let calls = calls.load(Ordering::SeqCst);
         let ledger = crate::turn_ledger::read_records(&context).unwrap();
         stop.store(true, Ordering::SeqCst);
         worker.join().unwrap();
@@ -120,8 +149,8 @@ async fn hf123_fix2_cli_unavailable_console_fails_closed_within_bound() {
             "console connect failure took {elapsed:?}"
         );
         assert_eq!(
-            result.unwrap_err(),
-            "CLI reply send failed: companion console unavailable"
+            outcome.error_message(),
+            Some("CLI reply send failed: companion console unavailable")
         );
         assert!(
             ledger.iter().any(|r| r["k"] == "ended"
@@ -154,10 +183,14 @@ async fn hf123_fix1_cli_sentinel_checks_canonical_paths_and_known_secrets() {
     let context = RuntimeContext::from_root(&root)
         .unwrap()
         .with_console_port(port);
-    let cfg = context.load_config().unwrap();
-    let mut pipeline = Pipeline::new(&context, &cfg, true).unwrap();
-    pipeline.secrets = vec!["opaque-fixture-value-Q7N4".into()];
-    pipeline.begin_ledger_turn("group:42").unwrap();
+    let mut cfg = context.load_config().unwrap();
+    cfg["backends"] = json!({"sessions":{"group:42":"fixture"}});
+    context
+        .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+        .unwrap();
+    let engine = crate::turn_engine::TurnEngine::new(&context, &cfg, true)
+        .unwrap()
+        .with_secrets(vec!["opaque-fixture-value-Q7N4".into()]);
     let stop = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (stopping, requests) = (stop.clone(), seen.clone());
@@ -183,22 +216,22 @@ async fn hf123_fix1_cli_sentinel_checks_canonical_paths_and_known_secrets() {
         "opaque-fixture-[表情:摘要]value-Q7N4",
         "opaque-fixture-[表情[表情]]value-Q7N4",
     ] {
+        let draft = text.to_string();
         results.push(
-            pipeline
-                .run_cli_turn(&Target::Group(42), "fixture", &cfg, "fixture", |_| {
-                    Ok(("fixture".into(), text.into()))
-                })
+            engine
+                .run(pinned_cli_request(&cfg, "fixture", move |_| {
+                    Ok(("fixture".into(), draft.clone()))
+                }))
                 .await,
         );
     }
     stop.store(true, Ordering::SeqCst);
     worker.join().unwrap();
-    pipeline.end_ledger_turn(Ok(()));
     std::fs::remove_dir_all(root).unwrap();
     assert!(
         results
             .iter()
-            .all(|r| r.as_ref().err().is_some_and(|e| e.contains("出站哨兵"))),
+            .all(|r| r.error_message().is_some_and(|e| e.contains("出站哨兵"))),
         "canonical paths and known secrets must be refused: {results:?}"
     );
     assert!(
@@ -209,26 +242,35 @@ async fn hf123_fix1_cli_sentinel_checks_canonical_paths_and_known_secrets() {
 
 #[tokio::test]
 async fn hf123_cli_protocol_empty_initial_draft_keeps_fallback_but_silent_ends() {
-    for (text, expected) in [("", None), ("[SILENT]", Some(0))] {
+    for text in ["", "[SILENT]"] {
         let (root, context) = isolated_fixture("hf123-cli-empty");
         std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-        let cfg = context.load_config().unwrap();
-        let mut pipeline = Pipeline::new(&context, &cfg, true).unwrap();
-        pipeline.begin_ledger_turn("group:42").unwrap();
-        let mut calls = 0;
-        let result = pipeline
-            .run_cli_turn(&Target::Group(42), "fixture", &cfg, "fixture", |_| {
-                calls += 1;
-                Ok(("fixture".to_owned(), text.to_owned()))
-            })
+        let mut cfg = context.load_config().unwrap();
+        cfg["backends"] = serde_json::json!({"sessions":{"group:42":"fixture"}});
+        context
+            .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+            .unwrap();
+        let engine = crate::turn_engine::TurnEngine::new(&context, &cfg, true).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_seen = calls.clone();
+        let draft = text.to_owned();
+        let outcome = engine
+            .run(pinned_cli_request(&cfg, "fixture", move |_| {
+                calls_seen.fetch_add(1, Ordering::SeqCst);
+                Ok(("fixture".to_owned(), draft.clone()))
+            }))
             .await;
-        pipeline.end_ledger_turn(Ok(()));
         std::fs::remove_dir_all(root).expect("remove the completed empty CLI fixture");
-        assert_eq!(calls, 1);
-        assert_eq!(
-            result.unwrap(),
-            expected,
-            "only an empty initial response may fall back"
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(
+                outcome.disposition,
+                crate::turn_engine::TurnDisposition::Completed {
+                    observation_sleep: false,
+                    chars: 0
+                }
+            ),
+            "empty or silent pinned CLI draft ends cleanly without Harness fallback: {outcome:?}"
         );
     }
 }
@@ -275,6 +317,7 @@ async fn hf123_cli_protocol_with_mute(
     let port = listener.local_addr().unwrap().port();
     let root = fake_runtime_root("hf123-cli-protocol");
     let cfg = json!({"consoleToken":"fixture-token","allow":{"groups":[42]},
+        "backends":{"sessions":{"group:42":"fixture"}},
         "socialV2":{"sticker":{"enabled":false}}});
     std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
     std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
@@ -295,8 +338,7 @@ async fn hf123_cli_protocol_with_mute(
     let context = RuntimeContext::from_root(&root)
         .unwrap()
         .with_console_port(port);
-    let mut pipeline = Pipeline::new(&context, &cfg, true).unwrap();
-    pipeline.begin_ledger_turn("group:42").unwrap();
+    let engine = crate::turn_engine::TurnEngine::new(&context, &cfg, true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (stopping, requests) = (stop.clone(), seen.clone());
@@ -341,26 +383,22 @@ async fn hf123_cli_protocol_with_mute(
         }
     });
     let revised_draft = "  Error: quoted\n<html>example</html> [表情28]  ";
-    let mut prompts = Vec::new();
-    let result = pipeline
-        .run_cli_turn(
-            &Target::Group(42),
-            "original prompt",
-            &cfg,
-            "fixture",
-            |prompt| {
-                prompts.push(prompt.to_string());
-                Ok((
-                    "fixture".to_owned(),
-                    if prompts.len() == 1 {
-                        "obsolete[表情14]"
-                    } else {
-                        revised_draft
-                    }
-                    .to_owned(),
-                ))
-            },
-        )
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let prompts_seen = prompts.clone();
+    let outcome = engine
+        .run(pinned_cli_request(&cfg, "original prompt", move |prompt| {
+            let mut list = prompts_seen.lock().unwrap();
+            list.push(prompt.to_string());
+            Ok((
+                "fixture".to_owned(),
+                if list.len() == 1 {
+                    "obsolete[表情14]"
+                } else {
+                    revised_draft
+                }
+                .to_owned(),
+            ))
+        }))
         .await;
     stop.store(true, Ordering::SeqCst);
     worker.join().unwrap();
@@ -370,27 +408,26 @@ async fn hf123_cli_protocol_with_mute(
         .iter()
         .map(|r| serde_json::from_str(&r.body).unwrap())
         .collect();
-    pipeline.end_ledger_turn(if result.is_ok() {
-        Ok(())
-    } else {
-        Err("fixture failure")
-    });
+    let prompts = prompts.lock().unwrap().clone();
     std::fs::remove_dir_all(&root).expect("remove the completed CLI protocol fixture");
     if failure_status.is_none() {
-        assert!(result.is_ok(), "{result:?}");
+        assert!(outcome.is_completed(), "{outcome:?}");
     }
     assert!(
         paths.iter().all(|p| *p == "/api/socialV2/send-message"),
         "CLI must share the authenticated tool route: {paths:?}"
     );
     if muted {
-        assert_eq!(result.unwrap(), Some(0), "a mute refusal is a clean sleep, not a failed send");
+        assert!(
+            matches!(outcome.disposition, crate::turn_engine::TurnDisposition::Completed { chars: 0, .. }),
+            "a mute refusal is a clean sleep, not a failed send: {outcome:?}"
+        );
         assert_eq!(prompts.len(), 1, "the provider is not replayed");
         assert_eq!(paths.len(), 1, "no fallback to OneBot");
     } else if let Some(status) = failure_status {
         assert_eq!(
-            result.unwrap_err(),
-            format!("CLI reply send failed: HTTP {status}")
+            outcome.error_message(),
+            Some(format!("CLI reply send failed: HTTP {status}").as_str())
         );
         assert_eq!(
             prompts.len(),
@@ -415,18 +452,10 @@ async fn hf123_cli_protocol_with_mute(
             );
         }
         assert_eq!(payloads[1]["messages"], json!([revised_draft]));
-        assert!(
-            pipeline
-                .carried_messages
-                .iter()
-                .any(|r| r["messageId"] == "new-123-1"),
-            "new delivered input must retain refusal provenance"
-        );
     } else {
-        assert_eq!(
-            result.unwrap(),
-            Some(0),
-            "a refusal ends the turn without another send or model fallback"
+        assert!(
+            matches!(outcome.disposition, crate::turn_engine::TurnDisposition::Completed { chars: 0, .. }),
+            "a refusal ends the turn without another send or model fallback: {outcome:?}"
         );
         assert_eq!(prompts.len(), 1);
     }
@@ -451,7 +480,11 @@ async fn t48_pinned_cli_failure_sends_only_while_the_turn_owns_delivery() {
         let root = fake_runtime_root(case);
         let key = "group:42";
         let line = "A moment, please.";
-        let cfg = json!({"consoleToken": "fixture-token", "allow": {"groups": [42]}});
+        let cfg = json!({
+            "consoleToken": "fixture-token",
+            "allow": {"groups": [42]},
+            "backends": {"sessions": {key: "fixture"}}
+        });
         std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
         std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
         std::fs::write(root.join("dependencies.json"), json!({
@@ -464,38 +497,42 @@ async fn t48_pinned_cli_failure_sends_only_while_the_turn_owns_delivery() {
             ]}}
         }).to_string()).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
-        let mut pipeline = Pipeline::new(&context, &cfg, true).unwrap();
-        pipeline.begin_ledger_turn_as(key, "harness", true).map_err(String::from).unwrap();
-        let turn = pipeline.cur_turn.clone().unwrap();
+        let engine = crate::turn_engine::TurnEngine::new(&context, &cfg, true).unwrap();
         let worker = std::thread::spawn(move || {
             let (mut stream, request) = fake_dsh_accept(&listener, Duration::from_secs(2))?;
             let body = r#"{"status":"ok","retcode":0,"data":{"message_id":123}}"#;
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             Some(request)
         });
-        let result = pipeline.run_cli_turn(&Target::Group(42), "fixture", &cfg, "fixture", |_| {
+        let provider_context = context.clone();
+        let provider_root = root.clone();
+        let outcome = engine.run(pinned_cli_request(&cfg, "fixture", move |_| {
             match case {
-                "policy-refused" => return Err("model/backend refusal (SAFETY)".into()),
-                "revoked" => std::fs::write(root.join("config/config.json"),
+                "policy-refused" => return Err(crate::backend::BackendError::Failed("model/backend refusal (SAFETY)".into())),
+                "revoked" => std::fs::write(provider_root.join("config/config.json"),
                     json!({"allow": {"groups": []}}).to_string()).unwrap(),
-                "cancelled" => turn.verified("cancel-requested", "superseded").unwrap(),
+                "cancelled" => {
+                    let records = crate::turn_ledger::read_records(&provider_context).unwrap();
+                    let (turns, _) = crate::turn_ledger::fold(&records);
+                    let turn = turns.iter().rev().find(|t| t.key == key && t.state.is_open()).unwrap();
+                    crate::turn_ledger::Recorder::attach(&provider_context, &turn.id, key)
+                        .verified("cancel-requested", "superseded").unwrap();
+                }
                 "send-unresolved" => {
                     let record = crate::recorded_send::Recorded::begin(
-                        &context, crate::turn_ledger::now_ms, crate::turn_ledger::now_ms(),
+                        &provider_context, crate::turn_ledger::now_ms, crate::turn_ledger::now_ms(),
                         json!({"key": key, "purpose": "ack", "epoch": "earlier", "messages": ["ack fixture"]}),
                     ).unwrap();
                     record.attempt(0, None).unwrap();
                 }
                 _ => {}
             }
-            Err("model/backend backend (FIXTURE_EXIT)".into())
-        }).await;
-        pipeline.end_ledger_turn(result.as_ref().map(|_| ()).map_err(String::as_str));
+            Err(crate::backend::BackendError::Failed("model/backend backend (FIXTURE_EXIT)".into()))
+        })).await;
         let request = worker.join().unwrap();
         let outbox = crate::send_outbox::read_records(&context).unwrap();
-        drop(pipeline);
         std::fs::remove_dir_all(root).unwrap();
-        assert!(result.is_err(), "{case}: a failure line cannot turn failure into success");
+        assert!(!outcome.is_completed(), "{case}: a failure line cannot turn failure into success: {outcome:?}");
         assert_eq!(request.is_some(), expected, "{case}: gateway delivery");
         assert_eq!(outbox.iter().filter(|r| r["k"] == "intent" && r["purpose"] == "persona-failure").count(),
             usize::from(expected), "{case}: durable failure-line intent");

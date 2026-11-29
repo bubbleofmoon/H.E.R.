@@ -1128,7 +1128,8 @@ fn slang_for_model(entries: &[Value], max: Option<&Value>, view: &Value) -> Stri
     crate::slang::build_context(entries.as_array().unwrap(), max)
 }
 
-/// Build a full DSH prompt bound to the selected runtime.
+/// Build a full wake prompt bound to the selected runtime.
+#[cfg(test)]
 pub fn build_with_runtime(
     context: &RuntimeContext,
     key: &str,
@@ -1136,15 +1137,27 @@ pub fn build_with_runtime(
     self_name: &str,
     self_qq: &str,
 ) -> String {
-    build_with_runtime_and_recent(context, key, reason, self_name, self_qq, &[])
+    build_with_runtime_refs(context, key, reason, self_name, self_qq).0
 }
 
-/// Build a full DSH prompt with the live process's recent messages included.
+/// Build a full wake prompt and return its explicit message references without global side channels.
+pub fn build_with_runtime_refs(
+    context: &RuntimeContext,
+    key: &str,
+    reason: &str,
+    self_name: &str,
+    self_qq: &str,
+) -> (String, Vec<Value>) {
+    build_inner_with_refs(context, key, reason, self_name, self_qq, &[])
+}
+
+/// Build a full wake prompt with the live process's recent messages included.
 ///
 /// The selected social state can lag behind events received by the live Rust process. Merge the
-/// process-local event window explicitly so a freshly received message is visible to DSH before
+/// process-local event window explicitly so a freshly received message is visible before
 /// the selected state has persisted it. Existing callers retain the historical
 /// `build_with_runtime` behavior.
+#[cfg(test)]
 pub fn build_with_runtime_and_recent(
     context: &RuntimeContext,
     key: &str,
@@ -1153,17 +1166,17 @@ pub fn build_with_runtime_and_recent(
     self_qq: &str,
     runtime_recent: &[RuntimeRecentMessage],
 ) -> String {
-    build_inner(context, key, reason, self_name, self_qq, runtime_recent)
+    build_inner_with_refs(context, key, reason, self_name, self_qq, runtime_recent).0
 }
 
-fn build_inner(
+fn build_inner_with_refs(
     context: &RuntimeContext,
     key: &str,
     reason: &str,
     self_name: &str,
     self_qq: &str,
     runtime_recent: &[RuntimeRecentMessage],
-) -> String {
+) -> (String, Vec<Value>) {
     let persisted_st = conversation_for_runtime(context, key).to_value();
     let cfg = config_for_runtime(context);
     let st = state_with_runtime_recent(&persisted_st, runtime_recent);
@@ -1188,7 +1201,7 @@ fn build_inner(
     out.push_str(&wake_line(&st));
     out.push_str(&short_term_block_at(&conv, &cfg, now_ms(), false, &cfg));
     out.push_str(&recent_block(&st, &cfg));
-    let (recall, recalled) = recall_block_with_conversation(context, &cfg, &conv, key, &[], &keep_all, &cfg);
+    let (recall, _recalled) = recall_block_with_conversation(context, &cfg, &conv, key, &[], &keep_all, &cfg);
     out.push_str(&recall);
     out.push_str(&participation_block_conversation(&conv));
     out.push_str(&pre_sleep_line(&cfg, key));
@@ -1197,10 +1210,8 @@ fn build_inner(
     out.push_str(&tail(reason, key, crate::wake::required_pre_sleep_ms(&cfg, key)));
     let recent = st["recentMessages"].as_array().cloned().unwrap_or_default();
     let carried = &recent[recent.len().saturating_sub(10)..];
-    crate::model_failure::remember_prompt(context, key, "harness", &out, crate::model_failure::message_refs(&Value::Array(carried.to_vec())));
-    // The memories this render carries, counted by the pipeline if and when this text is delivered.
-    crate::model_failure::remember_prompt(context, key, "recall", &out, recalled.into_iter().map(Value::from).collect());
-    out
+    let refs = crate::model_failure::message_refs(&Value::Array(carried.to_vec()));
+    (out, refs)
 }
 
 #[cfg(test)]
@@ -1214,12 +1225,24 @@ pub fn build_text_only_with_runtime(
     self_name: &str,
     self_qq: &str,
 ) -> String {
-    build_text_only_inner(context, key, recent, self_name, self_qq, "")
+    build_text_only_inner(context, key, recent, self_name, self_qq, "").0
 }
 
 /// Ticket 33: the pinned-CLI prompt for one wake. A `reminder:<id>` wake carries the reminder content and asks for it
 /// to be said, since the CLI has no tools and its one reply is the delivery; other reasons get the plain prompt.
+#[cfg(test)]
 pub fn build_text_only_for_wake(context: &RuntimeContext, key: &str, reason: &str, self_name: &str, self_qq: &str) -> String {
+    build_text_only_inner(context, key, &[], self_name, self_qq, reason).0
+}
+
+/// Build the pinned-CLI wake prompt along with its explicit snapshot message references.
+pub fn build_text_only_for_wake_with_refs(
+    context: &RuntimeContext,
+    key: &str,
+    reason: &str,
+    self_name: &str,
+    self_qq: &str,
+) -> (String, Vec<Value>) {
     build_text_only_inner(context, key, &[], self_name, self_qq, reason)
 }
 
@@ -1230,7 +1253,7 @@ fn build_text_only_inner(
     self_name: &str,
     self_qq: &str,
     reason: &str,
-) -> String {
+) -> (String, Vec<Value>) {
     let conv = conversation_for_runtime(context, key);
     let st = conv.to_value();
     let cfg = config_for_runtime(context);
@@ -1289,8 +1312,7 @@ fn build_text_only_inner(
     }
     out.push_str("\n【输出要求】只输出回复正文或 [SILENT]。不要加「回复：」前缀，不要加引号，不要解释。");
     let refs = if recent.is_empty() { crate::model_failure::snapshot_refs(&out).unwrap_or_default() } else { Vec::new() };
-    crate::model_failure::remember_prompt(context, key, "cli", &out, refs);
-    out
+    (out, refs)
 }
 
 #[cfg(test)]

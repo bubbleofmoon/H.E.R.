@@ -1224,10 +1224,12 @@ async fn worker(
     mailbox: Option<std::sync::Arc<crate::harness::interactions::Mailbox>>,
 ) {
     use crate::gateway_health::{BoundedQueue, QUEUE_MAX};
-    use crate::pipeline::ChatTurnOutcome;
+    use crate::turn_engine::{
+        FailureAttribution, TurnControl, TurnDisposition, TurnEngine, TurnPayload, TurnRequest,
+    };
     const ADMISSION_RETRY_MS: i64 = 100;
     const ADMISSION_RETRY_CAP: u8 = 3;
-    let mut pipeline: Option<crate::pipeline::Pipeline> = None;
+    let mut engine: Option<TurnEngine> = None;
     let mut waiting: BoundedQueue<Job> = BoundedQueue::new(QUEUE_MAX);
     // Keep the job that hit a switch failure ahead of later jobs, even if the waiting queue fills.
     let mut switch_retry: Option<(i64, Job)> = None;
@@ -1283,20 +1285,19 @@ async fn worker(
             let _ = journal.mark_handled(job.inbound, now_ms()).await;
             continue;
         }
-        if pipeline.is_none() {
-            match crate::pipeline::Pipeline::new(&context, &cfg, true) {
-                Ok(mut p) => {
-                    p.owner_interactions = mailbox.clone();
-                    pipeline = Some(p);
+        if engine.is_none() {
+            match TurnEngine::new(&context, &cfg, true) {
+                Ok(e) => {
+                    engine = Some(e.with_owner_interactions(mailbox.clone()));
                 }
                 Err(error) => {
-                    println!("[chat] ❌ {key} 无法初始化回合管线：{error}");
+                    println!("[chat] ❌ {key} 无法初始化回合引擎：{error}");
                     let _ = journal.mark_handled(job.inbound, now_ms()).await;
                     continue;
                 }
             }
         }
-        let pipe = pipeline.as_mut().expect("pipeline set above");
+        let engine = engine.as_ref().expect("engine set above");
         // The same epoch check runs again right before the turn begins (after media downloads).
         let (check_context, check_key) = (context.clone(), key.clone());
         let epoch = Job {
@@ -1304,20 +1305,62 @@ async fn worker(
             mode: job.mode.clone(), owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
             admission_retries: 0,
         };
-        pipe.recheck_before_turn(Box::new(move || {
+        let before_turn: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
             let cfg = match check_context.load_config() {
                 Ok(cfg) => cfg,
                 Err(_) => return Some("读取配置失败，丢弃排队的指令".to_string()),
             };
             stale_job(&check_context, &cfg, &check_key, &epoch)
                 .map(|reason| if reason.is_empty() { "模式或权限已变化，丢弃排队的指令" } else { reason }.to_string())
-        }));
-        let result = pipe.run_chat_turn(&key, job.prompt.clone(), job.ack.clone(), &cfg, &job.inbound, &job.media, &job.mode, job.owner).await;
-        match result {
-            Ok(ChatTurnOutcome::Completed) => println!("[chat] {key} 回合完成"),
-            Err(error) => {
+        });
+        let outcome = engine
+            .run(TurnRequest {
+                key: key.clone(),
+                reason: "chat".into(),
+                inbound: job.inbound.clone(),
+                prompt_refs: Vec::new(),
+                cfg: cfg.clone(),
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Chat {
+                    prompt: job.prompt.clone(),
+                    mode: job.mode.clone(),
+                    media: job.media.clone(),
+                    ack: job.ack.clone(),
+                    before_turn: Some(before_turn),
+                },
+                #[cfg(test)]
+                cli_provider: None,
+            })
+            .await;
+        match outcome.disposition {
+            TurnDisposition::Completed { .. } => println!("[chat] {key} 回合完成"),
+            TurnDisposition::Held { blocking_turn } => {
+                println!("[chat] ❌ {key} 回合暂缓：存在未收尾回合 {blocking_turn}");
+            }
+            TurnDisposition::Cancelled { reason } => {
+                println!("[chat] {key} 回合已取消：{reason}");
+            }
+            TurnDisposition::Paused { reason, detail } => {
+                println!("[chat] ❌ {key} 回合暂停（{reason}）：{detail}");
+            }
+            TurnDisposition::ExpiredBeforeAdmission => {
+                println!("[chat] {key} 回合入场前超时");
+            }
+            TurnDisposition::Failed {
+                attribution,
+                owner_interaction_closed,
+                ..
+            } => {
+                let error = match &attribution {
+                    FailureAttribution::ModelReported { summary }
+                    | FailureAttribution::PolicyRefusal { summary } => summary.as_str(),
+                    FailureAttribution::BridgeFailure { message } => message.as_str(),
+                    FailureAttribution::AdmissionChanged => crate::turn_engine::ADMISSION_CHANGED,
+                };
                 println!("[chat] ❌ {key} 回合失败：{error}");
-                if error == crate::turn_engine::ADMISSION_CHANGED && job.admission_retries < ADMISSION_RETRY_CAP {
+                if matches!(attribution, FailureAttribution::AdmissionChanged)
+                    && job.admission_retries < ADMISSION_RETRY_CAP
+                {
                     if let Err(error) = journal.requeue_unsubmitted(job.inbound.clone(), now_ms()).await {
                         println!("[chat] ❌ {key} 事件状态写入失败：{error}");
                     }
@@ -1326,17 +1369,18 @@ async fn worker(
                     continue;
                 }
                 // Model errors, refusals and confirmed interaction closures already told the owner.
-                if crate::pipeline::take_model_error(&context, &key).is_none()
-                    && !pipe.owner_interaction_closed()
-                    && !error.contains(" 被拒：")
-                    && !crate::pipeline::is_cancellation_error(&error)
-                {
-                    crate::admin_alert::notify_notice(
-                        &context,
-                        &cfg,
-                        &format!("[{key}] 回合失败：{}", crate::activity::slice(&error, 300)),
-                        "turn-failure",
-                    );
+                if let FailureAttribution::BridgeFailure { message } = &attribution {
+                    if !owner_interaction_closed
+                        && !message.contains(" 被拒：")
+                        && !crate::pipeline::is_cancellation_error(message)
+                    {
+                        crate::admin_alert::notify_notice(
+                            &context,
+                            &cfg,
+                            &format!("[{key}] 回合失败：{}", crate::activity::slice(message, 300)),
+                            "turn-failure",
+                        );
+                    }
                 }
             }
         }

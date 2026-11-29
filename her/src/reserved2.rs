@@ -2,7 +2,7 @@
 use crate::{
     chat, inbound, inbound_text, pipeline, prompt,
     runtime::{RuntimeArea, RuntimeContext},
-    session, social_state,
+    session, social_state, turn_engine,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -91,58 +91,32 @@ fn sync_persisted_driver_deadline(
     }
 }
 
-struct DispatchResult {
-    result: Result<usize, String>,
-    unsubmitted: bool,
-}
-
-impl DispatchResult {
-    fn new(result: Result<usize, String>, unsubmitted: bool) -> Self {
-        Self { result, unsubmitted }
-    }
-}
-
 struct Active {
-    task: tokio::task::JoinHandle<DispatchResult>,
+    task: tokio::task::JoinHandle<turn_engine::TurnOutcome>,
     inbound: Vec<String>,
     reason: String,
     previous: Value,
     at: i64,
     token: String,
     mode_stamp: String,
-    /// The token the turn itself minted when it abandoned an attempt (collector timeout).
-    minted: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    /// Admission replaces the queued route with the one the wake actually runs.
-    route: pipeline::SharedReserved2Route,
-    admitted: pipeline::MintedEpoch,
+    control: turn_engine::TurnControl,
 }
 
 impl Active {
-    fn route(&self) -> pipeline::Reserved2Route {
-        *self.route.lock().unwrap_or_else(|p| p.into_inner())
+    fn route(&self) -> turn_engine::TurnRoute {
+        self.control.route()
     }
 
     fn uses_harness(&self) -> bool {
-        use pipeline::Reserved2Route::{ExpiredBeforeAdmission, Harness, PendingHarness};
-        matches!(self.route(), PendingHarness | Harness | ExpiredBeforeAdmission)
+        self.control.uses_harness()
     }
 
     fn preserve_harness_cap(&self) -> bool {
-        use pipeline::Reserved2Route::{Cli, ExpiredBeforeAdmission, Harness, PendingHarness};
-        let mut route = self.route.lock().unwrap_or_else(|p| p.into_inner());
-        match *route {
-            PendingHarness => {
-                *route = ExpiredBeforeAdmission;
-                true
-            }
-            Harness | ExpiredBeforeAdmission => true,
-            Cli => false,
-        }
+        self.control.preserve_harness_cap()
     }
 
     fn admitted_token(&self) -> String {
-        self.admitted.lock().unwrap_or_else(|p| p.into_inner()).clone()
-            .unwrap_or_else(|| self.token.clone())
+        self.control.admitted_token(&self.token)
     }
 }
 
@@ -418,7 +392,7 @@ impl Hub {
         }
     }
 
-    fn route_driver_event(&mut self, cfg: &Value, key: &str, event: session::WakeEvent) {
+    fn route_driver_event(&mut self, _cfg: &Value, key: &str, event: session::WakeEvent) {
         if event.reason != "turnTimeout" {
             if event.reason == "timeout" {
                 if let Some(deadline) = self
@@ -437,14 +411,13 @@ impl Hub {
             // The worker refuses an expired admission or settles the running harness's cap.
             return;
         }
-        let dispatch = self.active.get(key).map(|active| (active.token.as_str(), &active.minted));
-        let cancelled = pipeline::Pipeline::cancel_reserved2_cap(&self.context, cfg, key, dispatch);
+        let dispatch = self.active.get(key).map(|active| (active.token.as_str(), &active.control));
+        let cancelled = turn_engine::TurnEngine::cancel_reserved2_cap(&self.context, key, dispatch);
         match cancelled {
-            Ok(cancelled) => {
-                if let Some(token) = cancelled.token {
-                    self.tokens.insert(key.to_string(), token);
-                }
+            Ok(Some(token)) => {
+                self.tokens.insert(key.to_string(), token);
             }
+            Ok(None) => {}
             Err(error) => println!("[reserved2] {key} turn cap cancellation failed: {error}"),
         }
     }
@@ -453,23 +426,29 @@ impl Hub {
     /// invalidation/admission must use this observation, even across repeated rotations.
     fn observe_turn_epoch(&mut self, key: &str) -> Result<(Value, bool), String> {
         let active = self.active.get(key).filter(|a| a.mode_stamp == self.mode_stamp);
-        #[cfg(test)]
-        if active.is_some_and(|a| a.minted.try_lock().is_err()) {
-            if let Some(hook) = self.epoch_contended_hook.take() { let _ = hook.send(()); }
+        let recovered_owned = self.recovered.get(key).map(|(_, owned)| owned.as_str());
+        if let Some(active) = active {
+            let (doc, in_turn, published) = active.control.observe_epoch(
+                &self.context,
+                key,
+                &active.token,
+                recovered_owned,
+                &self.reset_stamp,
+                #[cfg(test)]
+                Some(&mut self.epoch_contended_hook),
+            )?;
+            if let Some(current) = published {
+                self.tokens.insert(key.to_string(), current);
+            }
+            return Ok((doc, in_turn));
         }
-        let minted = active.map(|a| a.minted.lock().unwrap_or_else(|p| p.into_inner()));
         let doc = self.state_doc()?;
         let current = doc
             .conversation(key)
             .and_then(|c| c.token().map(str::to_string))
             .unwrap_or_default();
         let valid = doc.reset_epoch() == self.reset_stamp && !current.is_empty();
-        let published = minted.as_ref().is_some_and(|m| m.as_deref() == Some(current.as_str()));
-        if valid && published {
-            self.tokens.insert(key.to_string(), current.clone());
-        }
-        let in_turn = valid && (active.is_some_and(|a| a.token == current || published)
-            || self.recovered.get(key).is_some_and(|(_, owned)| owned == &current));
+        let in_turn = valid && recovered_owned.is_some_and(|owned| owned == current);
         Ok((doc.into_value(), in_turn))
     }
 
@@ -884,20 +863,18 @@ impl Hub {
         if let Some(active) = harness.filter(|_| preempted) {
             // Invalidate only this turn. Its runner observes the change and remains
             // attached until any started handler has durably settled.
-            if let Err(error) = pipeline::revoke_reserved2_epoch(
-                &self.context, &key, &active.admitted_token(), Some(&active.minted),
-            ) {
+            if let Err(error) = active.control.revoke_epoch(&self.context, &key, &active.admitted_token()) {
                 println!("[reserved2] {key} preemption revocation failed: {error}");
             }
         } else if preempted {
-            let cancelled = pipeline::Pipeline::new(&self.context, &cfg, true)
-                .and_then(|mut control| control.cancel_with_reason(&key, "superseded"));
-            match cancelled {
-                Ok(cancelled) => {
-                    if let Some(token) = cancelled.token {
-                        self.tokens.insert(key.clone(), token);
-                    }
+            if let Some(active) = self.active.get(&key) {
+                active.control.cancel("superseded");
+            }
+            match turn_engine::TurnEngine::cancel_with_reason(&self.context, &key, "superseded") {
+                Ok(Some(token)) => {
+                    self.tokens.insert(key.clone(), token);
                 }
+                Ok(None) => {}
                 Err(error) => println!("[reserved2] {key} preemption cancellation failed: {error}"),
             }
         }
@@ -1099,7 +1076,7 @@ impl Hub {
             // Observe publication again before releasing the wake or replaying queued work.
             let (state, owned) = self.observe_turn_epoch(&key)?;
             let active = &self.active[&key];
-            if owned && active.route() == pipeline::Reserved2Route::ExpiredBeforeAdmission
+            if owned && active.route() == turn_engine::TurnRoute::ExpiredBeforeAdmission
                 && active.reason == "timeout" && active.previous["wakeConfig"]["sleepUntil"].is_string()
             {
                 // A wake refused at the gate never got to consume its durable timer claim.
@@ -1113,14 +1090,16 @@ impl Hub {
             let active = self.active.remove(&key).unwrap();
             let admitted_token = active.admitted_token();
             let route = active.route();
-            let uses_cli = route == pipeline::Reserved2Route::Cli;
-            let DispatchResult { result, unsubmitted } = match active.task.await {
+            let outcome = match active.task.await {
                 Ok(ended) => ended,
                 Err(error) => return Err(error.to_string()),
             };
-            println!("[reserved2] {key} turn ended: {result:?}");
-            // The pipeline already wrote the turn-error line and told the administrator when the turn ended in a model error.
-            let model_error = pipeline::take_model_error(&self.context, &key);
+            let uses_cli = route == turn_engine::TurnRoute::Cli || outcome.adapter == "cli";
+            println!("[reserved2] {key} turn ended: {:?}", outcome.disposition);
+            // TurnEngine already wrote the turn-error line and notified the administrator when ending in a model error.
+            let model_error = outcome.is_model_error();
+            let is_ok = outcome.is_completed();
+            let unsubmitted = outcome.is_unsubmitted();
             let token_res = social_state::token(&self.context, &key);
             let mode_res = social_state::mode_checked(&self.context);
             let current_token = token_res
@@ -1134,14 +1113,10 @@ impl Hub {
                 && self.mode_stamp == active.mode_stamp;
             let still_valid = in_scope && current_token == admitted_token;
             let owned_token = current_token == admitted_token
-                || active.minted.lock().unwrap_or_else(|p|p.into_inner()).as_deref() == Some(current_token.as_str());
+                || active.control.minted_token().as_deref() == Some(current_token.as_str());
             let owned_in_scope = in_scope && owned_token;
-            let completed_in_scope = result.is_ok() && owned_in_scope;
-            let clean_sleep = result.is_ok() && crate::turn_ledger::read_records(&self.context).ok().is_some_and(|records| {
-                let epoch = crate::send_outbox::token_epoch(&admitted_token);
-                crate::turn_ledger::fold(&records).0.iter().any(|t|t.key == key && t.begun_at >= active.at
-                    && t.epochs.contains(&epoch) && t.state == crate::turn_ledger::State::Completed && t.outcome_reason == "observationSleep")
-            });
+            let completed_in_scope = is_ok && owned_in_scope;
+            let clean_sleep = outcome.is_observation_sleep();
             if clean_sleep {
                 if completed_in_scope {
                     social_state::rearm_observation_sleep(&self.context, &cfg, &key, &current_token, now)?;
@@ -1158,13 +1133,9 @@ impl Hub {
                     }
                 }
             }
-            let held = still_valid
-                && result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|e| e.starts_with(pipeline::HELD_ERROR_PREFIX));
-            if still_valid && !held {
-                if let (Err(message), None) = (&result, &model_error) {
+            let held = still_valid && outcome.is_held();
+            if still_valid && !held && !is_ok && !model_error {
+                if let Some(message) = outcome.error_message() {
                     let shown = if crate::pipeline::configured_outbound_violation(&cfg, message, &[]).is_some() {
                         "（涉及敏感内容，已遮蔽）".to_string()
                     } else {
@@ -1173,29 +1144,30 @@ impl Hub {
                     crate::activity::append(&self.context, &format!("{key} agent 处理出错：{}", crate::activity::slice(&shown, 80)));
                 }
             }
-            let retry = still_valid && result.is_err() && unsubmitted && !held
-                && route != pipeline::Reserved2Route::ExpiredBeforeAdmission;
+            let expired_before_admission = route == turn_engine::TurnRoute::ExpiredBeforeAdmission
+                || matches!(outcome.disposition, turn_engine::TurnDisposition::ExpiredBeforeAdmission);
+            let retry = still_valid && !is_ok && unsubmitted && !held && !expired_before_admission;
             let is_reminder = active.reason == "wakeReminder";
             let had_inbound = !active.inbound.is_empty();
             let retry_exhausted = retry
                 && self.failures.get(&key).copied().unwrap_or(0) + 1 > MAX_WAKE_RETRIES;
             let retire_expired_timeout = active.reason == "timeout"
                 && active.previous["wakeConfig"]["sleepUntil"].is_string()
-                && (route == pipeline::Reserved2Route::ExpiredBeforeAdmission || retry_exhausted);
-            let dropped_unadmitted = (route == pipeline::Reserved2Route::ExpiredBeforeAdmission && !held)
+                && (expired_before_admission || retry_exhausted);
+            let dropped_unadmitted = (expired_before_admission && !held)
                 || retry_exhausted
                 || (held && had_inbound);
             let transient_read_drop = (token_res.is_err() || mode_res.is_err())
                 && self.mode_stamp == active.mode_stamp
                 && social_state::inbound_admitted(&cfg, &key)
-                && result.is_err()
+                && !is_ok
                 && unsubmitted;
             let needs_provisional_rearm = !is_reminder
                 && !retire_expired_timeout
                 && active.previous["wakeConfig"]["sleepRetired"] != true
                 && active.previous["wakeConfig"]["infinite"] == false
                 && (((still_valid
-                    || (owned_in_scope && route == pipeline::Reserved2Route::ExpiredBeforeAdmission))
+                    || (owned_in_scope && expired_before_admission))
                     && dropped_unadmitted)
                     || transient_read_drop);
             if needs_provisional_rearm {
@@ -1203,10 +1175,8 @@ impl Hub {
                     current_token.clone()
                 } else {
                     active
-                        .minted
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone()
+                        .control
+                        .minted_token()
                         .unwrap_or_else(|| admitted_token.clone())
                 };
                 self.rearm_pending.insert(
@@ -1261,9 +1231,9 @@ impl Hub {
                         .run(move |j| j.settle_events(&keys, "received", now))
                         .await?;
                 }
-            } else if result.is_ok() || (model_error.is_some() && !held) {
+            } else if is_ok || (model_error && !held) {
                 // Run the wake-reminder check at every turn end, a model error included.
-                if result.is_ok() {
+                if is_ok {
                     self.failures.remove(&key);
                 }
                 if (still_valid || completed_in_scope) && !clean_sleep {
@@ -1279,7 +1249,7 @@ impl Hub {
                     self.closing_seen.insert(key.clone(), stamp);
                     // A failed text-only CLI cannot configure its wake through MCP. Its failed
                     // ledger/input is settled: a closing reminder must not replay that prompt.
-                    if remind && !(result.is_err() && uses_cli) {
+                    if remind && !(!is_ok && uses_cli) {
                         self.closing_misses.insert(key.clone(), miss);
                         self.ready.push((key.clone(), "wakeReminder".into()));
                     } else {
@@ -1473,17 +1443,21 @@ impl Hub {
                     claimed = Some(claim.clone());
                     claim
                 };
-                let prompt = if reason == "wakeReminder" {
-                    prompt::build_reminder_with_runtime(&self.context, &key, nick, &self_id.to_string())
+                let (prompt, prompt_refs) = if reason == "wakeReminder" {
+                    (
+                        prompt::build_reminder_with_runtime(&self.context, &key, nick, &self_id.to_string()),
+                        Vec::new(),
+                    )
                 } else {
-                    prompt::build_with_runtime(&self.context, &key, &reason, nick, &self_id.to_string())
+                    prompt::build_with_runtime_refs(&self.context, &key, &reason, nick, &self_id.to_string())
                 };
-                let cli_prompt = prompt::build_text_only_for_wake(&self.context, &key, &reason, nick, &self_id.to_string());
-                let target = crate::parse_target(&key, &cfg).map_err(|e| e.to_string())?;
+                let (cli_prompt, cli_prompt_refs) =
+                    prompt::build_text_only_for_wake_with_refs(&self.context, &key, &reason, nick, &self_id.to_string());
+                let _ = crate::parse_target(&key, &cfg).map_err(|e| e.to_string())?;
                 self.record("logs/rbridge-live-wakes.jsonl", &json!({"ts":now,"key":key,"reason":reason,"shadow":false}))?;
-                Ok::<_, String>((previous, dispatch_token, prompt, cli_prompt, target))
+                Ok::<_, String>((previous, dispatch_token, prompt, prompt_refs, cli_prompt, cli_prompt_refs))
             }.await;
-            let (previous, dispatch_token, prompt, cli_prompt, target) = match prepared {
+            let (previous, dispatch_token, prompt, prompt_refs, cli_prompt, cli_prompt_refs) = match prepared {
                 Ok(prepared) => {
                     self.timeout_deadlines.remove(&key);
                     prepared
@@ -1606,7 +1580,8 @@ impl Hub {
             };
             // Reminders do not consume awaiting messages or grant a wake snapshot.
             if reason != "wakeReminder" { self.queued_messages.remove(&key); }
-            let (context, cfg2, reason2, keys2) = (self.context.clone(), cfg.clone(), reason.clone(), keys.clone());
+            let (context, cfg2, key2, reason2, keys2) =
+                (self.context.clone(), cfg.clone(), key.clone(), reason.clone(), keys.clone());
             println!("[her] 定时唤醒 {key}（{reason}）：执行 live 回合");
             let hard_cap_ms = crate::wake::turn_budget(&cfg).hard_cap_ms;
             let d = self.drivers.get_mut(&key).unwrap();
@@ -1621,40 +1596,52 @@ impl Hub {
             }
             let token = dispatch_token.clone();
             let wake_claim = json!({"wakeConfig":previous["wakeConfig"],"lastWakeReason":previous["lastWakeReason"]});
-            let minted = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let minted_shared = minted.clone();
             let queued_route = if pipeline::pinned_cli_backend(&cfg2, &key).is_some() {
-                pipeline::Reserved2Route::Cli
+                turn_engine::TurnRoute::Cli
             } else {
-                pipeline::Reserved2Route::PendingHarness
+                turn_engine::TurnRoute::PendingHarness
             };
-            let route = std::sync::Arc::new(std::sync::Mutex::new(queued_route));
-            let route_shared = route.clone();
-            let admitted = pipeline::MintedEpoch::default();
-            let admitted_shared = admitted.clone();
+            let control = turn_engine::TurnControl::new(queued_route);
+            let control_shared = control.clone();
             let retries_remaining = self.failures.get(&key).copied().unwrap_or_default() < MAX_WAKE_RETRIES;
             #[cfg(test)]
             let cap_clock = self.cap_clock.clone();
             let task = tokio::spawn(async move {
-                match pipeline::Pipeline::new(&context, &cfg2, true) {
-                    Err(error) => DispatchResult::new(Err(error), true),
-                    Ok(mut pipe) => {
+                match turn_engine::TurnEngine::new(&context, &cfg2, true) {
+                    Err(error) => turn_engine::TurnOutcome {
+                        disposition: turn_engine::TurnDisposition::Failed {
+                            attribution: turn_engine::FailureAttribution::BridgeFailure { message: error },
+                            unsubmitted: true,
+                            owner_interaction_closed: false,
+                        },
+                        adapter: if queued_route == turn_engine::TurnRoute::Cli { "cli" } else { "harness" },
+                        turn_id: None,
+                        admitted_token: None,
+                        end_kind: None,
+                    },
+                    Ok(engine) => {
                         #[cfg(test)]
-                        {
-                            pipe.cap_clock = cap_clock;
-                        }
-                        pipe.share_minted_epoch(minted_shared);
-                        pipe.share_reserved2_route(route_shared, admitted_shared);
-                        pipe.set_reserved2_retry_budget(retries_remaining);
-                        pipe.note_turn(&reason2, &keys2);
-                        pipe.expect_dispatch_token(dispatch_token);
-                        pipe.expect_dispatch_deadline(now.saturating_add(hard_cap_ms));
-                        if reason2 != "wakeReminder" { pipe.expect_dispatch_wake(now, wake_claim); }
-                        let result = pipe.run_turn(&target, &prompt, &cli_prompt, &cfg2).await;
-                        DispatchResult {
-                            result,
-                            unsubmitted: pipe.dispatch_definitely_unsubmitted(),
-                        }
+                        let engine = engine.with_cap_clock(cap_clock);
+                        let request = turn_engine::TurnRequest {
+                            key: key2,
+                            reason: reason2.clone(),
+                            inbound: keys2,
+                            prompt_refs,
+                            cfg: cfg2,
+                            control: control_shared,
+                            payload: turn_engine::TurnPayload::Reserved2 {
+                                harness_prompt: prompt,
+                                cli_prompt,
+                                cli_prompt_refs,
+                                dispatch_token: Some(dispatch_token),
+                                dispatch_deadline: Some(now.saturating_add(hard_cap_ms)),
+                                dispatch_wake: (reason2 != "wakeReminder").then_some((now, wake_claim)),
+                                retries_remaining: Some(retries_remaining),
+                            },
+                            #[cfg(test)]
+                            cli_provider: None,
+                        };
+                        engine.run(request).await
                     }
                 }
             });
@@ -1668,9 +1655,7 @@ impl Hub {
                     at: now,
                     token,
                     mode_stamp: self.mode_stamp.clone(),
-                    minted,
-                    route,
-                    admitted,
+                    control,
                 },
             );
         }
@@ -2011,9 +1996,9 @@ mod tests {
             let state = hub.state().unwrap();
             let (finish_turn, finished) = tokio::sync::oneshot::channel();
             hub.active.insert(key.into(), Active {
-                task:tokio::spawn(async move { let _ = finished.await; DispatchResult::new(Err("回合已取消".into()), false) }),inbound:vec![],reason:"atMention".into(),
+                task:tokio::spawn(async move { let _ = finished.await; turn_engine::TurnOutcome::test_cancelled("回合已取消") }),inbound:vec![],reason:"atMention".into(),
                 previous:state["conversations"][key].clone(),at:now-cap-14,token:"test-token".into(),
-                mode_stamp:hub.mode_stamp.clone(),minted:Default::default(),route: std::sync::Arc::new(std::sync::Mutex::new(pipeline::Reserved2Route::Cli)), admitted: Default::default(),
+                mode_stamp:hub.mode_stamp.clone(),control: turn_engine::TurnControl::new(turn_engine::TurnRoute::Cli),
             });
             let result = if ingress {
                 let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
@@ -2104,7 +2089,7 @@ mod tests {
 
     async fn start_harness_cap_wake(
         hub: &mut Hub,
-        configure: impl FnOnce(&mut pipeline::Pipeline),
+        configure: impl FnOnce(&mut turn_engine::TurnEngine),
     ) -> CancelHarnessCapFixture {
         let key = HARNESS_CAP_KEY;
         let cfg = hub.context.load_config().unwrap();
@@ -2113,27 +2098,36 @@ mod tests {
         let inbound = hub.awaiting.remove(key).unwrap();
         let now = crate::turn_ledger::now_ms();
         hub.journal.mark_processing(inbound.clone(), now).await.unwrap();
-        let route = pipeline::SharedReserved2Route::default();
-        *route.lock().unwrap() = pipeline::Reserved2Route::PendingHarness;
-        let (minted, admitted) = (pipeline::MintedEpoch::default(), pipeline::MintedEpoch::default());
-        let mut pipe = pipeline::Pipeline::new(&hub.context, &cfg, true).unwrap();
-        pipe.share_reserved2_route(route.clone(), admitted.clone());
-        pipe.share_minted_epoch(minted.clone());
-        pipe.expect_dispatch_token(token.clone());
-        pipe.expect_dispatch_deadline(now - 1);
-        // Admit before the base cap, then exercise the render/runner race on the real clock.
-        pipe.admission_clock = Some(Box::new(move || now - 2));
-        pipe.note_turn("atMention", &inbound);
-        configure(&mut pipe);
-        let task = tokio::spawn(async move {
-            let result = pipe.run_turn(&crate::onebot::Target::Group(420042), "cap fixture wake", "", &cfg).await;
-            DispatchResult::new(result, pipe.dispatch_definitely_unsubmitted())
-        });
+        let control = turn_engine::TurnControl::default_harness();
+        let control_shared = control.clone();
+        let mut engine = turn_engine::TurnEngine::new(&hub.context, &cfg, true)
+            .unwrap()
+            // Admit before the base cap, then exercise the render/runner race on the real clock.
+            .with_admission_clock(std::sync::Arc::new(move || now - 2));
+        configure(&mut engine);
+        let request = turn_engine::TurnRequest {
+            key: key.into(),
+            reason: "atMention".into(),
+            inbound: inbound.clone(),
+            prompt_refs: vec![],
+            cfg,
+            control: control_shared,
+            payload: turn_engine::TurnPayload::Reserved2 {
+                harness_prompt: "cap fixture wake".into(),
+                cli_prompt: String::new(),
+                cli_prompt_refs: vec![],
+                dispatch_token: Some(token.clone()),
+                dispatch_deadline: Some(now - 1),
+                dispatch_wake: None,
+                retries_remaining: None,
+            },
+            cli_provider: None,
+        };
+        let task = tokio::spawn(async move { engine.run(request).await });
         let abort = task.abort_handle();
         hub.active.insert(key.into(), Active {
             task, inbound, reason: "atMention".into(), previous, at: now, token,
-            mode_stamp: hub.mode_stamp.clone(), minted,
-            route, admitted,
+            mode_stamp: hub.mode_stamp.clone(), control,
         });
         CancelHarnessCapFixture(abort)
     }
@@ -2316,7 +2310,9 @@ mod tests {
         assert_eq!(read["messages"][0]["seq"], 1);
         set_harness_cap_engagement(&hub.context, Value::Null);
         let lock = social_state::acquire_gate(&hub.context).unwrap();
-        let error = pipeline::revoke_reserved2_epoch(&hub.context, key, &token, None).unwrap_err();
+        let error = turn_engine::TurnControl::default_harness()
+            .revoke_epoch(&hub.context, key, &token)
+            .unwrap_err();
         drop(lock);
         assert!(error.contains("busy"), "{error}");
         assert_eq!(social_state::token(&hub.context, key).unwrap().as_deref(), Some(token.as_str()));
@@ -2393,7 +2389,7 @@ mod tests {
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -2426,7 +2422,7 @@ mod tests {
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -2492,7 +2488,7 @@ mod tests {
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -2533,7 +2529,7 @@ mod tests {
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -2592,7 +2588,7 @@ mod tests {
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -2787,7 +2783,7 @@ mod tests {
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -2833,7 +2829,7 @@ mod tests {
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -2876,7 +2872,7 @@ mod tests {
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -3166,7 +3162,7 @@ mod tests {
             drop(console);
             wait_for_harness_cap_wake(&hub).await;
             assert!(
-                hub.active[key].route() != pipeline::Reserved2Route::ExpiredBeforeAdmission
+                hub.active[key].route() != turn_engine::TurnRoute::ExpiredBeforeAdmission
             );
 
             let social_path = root.0.join("data/social-v2.json");
@@ -3257,7 +3253,7 @@ mod tests {
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -3494,7 +3490,7 @@ mod tests {
 
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -3650,7 +3646,7 @@ mod tests {
             hub.pump_timers(&cfg, cap);
             harness_cap_http_response(snapshot, "503 Service Unavailable", "application/json", "{}").await;
             wait_for_harness_cap_wake(&hub).await;
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
 
             // Simulate process crash/restart BEFORE Hub::tick runs reserved2.rs:5557-5567.
             let records = crate::turn_ledger::read_records(&hub.context).unwrap();
@@ -3725,7 +3721,7 @@ mod tests {
             hub.pump_timers(&cfg, cap);
             harness_cap_http_response(snapshot, "503 Service Unavailable", "application/json", "{}").await;
             wait_for_harness_cap_wake(&hub).await;
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
 
             hub.tick("bot", 9001).await.unwrap();
             let state = hub.state().unwrap();
@@ -4078,12 +4074,12 @@ mod tests {
                 .unwrap();
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "timeout");
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::PendingHarness);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::PendingHarness);
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
 
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
@@ -4149,16 +4145,29 @@ mod tests {
                 Some(&due_iso),
             )
             .unwrap();
-            let mut pipe_no_route =
-                pipeline::Pipeline::new(&hub2.context, &cfg2, true).unwrap();
-            pipe_no_route.expect_dispatch_token(tok2.clone());
-            pipe_no_route.expect_dispatch_deadline(now2 - 1);
-            pipe_no_route.expect_dispatch_wake(now2, prev2);
-            pipe_no_route.note_turn("timeout", &[]);
-            let res_no_route = pipe_no_route
-                .run_turn(&crate::onebot::Target::Group(420042), "timeout", "", &cfg2)
+            let engine_no_route =
+                turn_engine::TurnEngine::new(&hub2.context, &cfg2, true).unwrap();
+            let res_no_route = engine_no_route
+                .run(turn_engine::TurnRequest {
+                    key: key.into(),
+                    reason: "timeout".into(),
+                    inbound: vec![],
+                    prompt_refs: vec![],
+                    cfg: cfg2.clone(),
+                    control: turn_engine::TurnControl::default_harness(),
+                    payload: turn_engine::TurnPayload::Reserved2 {
+                        harness_prompt: "timeout".into(),
+                        cli_prompt: String::new(),
+                        cli_prompt_refs: vec![],
+                        dispatch_token: Some(tok2.clone()),
+                        dispatch_deadline: Some(now2 - 1),
+                        dispatch_wake: Some((now2, prev2)),
+                        retries_remaining: None,
+                    },
+                    cli_provider: None,
+                })
                 .await;
-            assert!(res_no_route.is_err());
+            assert!(!res_no_route.is_completed());
             let wc_no_route = hub2.state().unwrap()["conversations"][key]["wakeConfig"].clone();
             assert!(
                 wc_no_route["sleepUntil"].is_null(),
@@ -4197,16 +4206,29 @@ mod tests {
             .unwrap();
             rec_paused.unknown("send-unresolved", "held fixture").unwrap();
 
-            let mut pipe_held =
-                pipeline::Pipeline::new(&hub2.context, &cfg2, true).unwrap();
-            pipe_held.expect_dispatch_token(tok_held);
-            pipe_held.expect_dispatch_deadline(now_held - 1);
-            pipe_held.expect_dispatch_wake(now_held, prev_held);
-            pipe_held.note_turn("timeout", &[]);
-            let res_held = pipe_held
-                .run_turn(&crate::onebot::Target::Group(420042), "timeout", "", &cfg2)
+            let engine_held =
+                turn_engine::TurnEngine::new(&hub2.context, &cfg2, true).unwrap();
+            let res_held = engine_held
+                .run(turn_engine::TurnRequest {
+                    key: key.into(),
+                    reason: "timeout".into(),
+                    inbound: vec![],
+                    prompt_refs: vec![],
+                    cfg: cfg2.clone(),
+                    control: turn_engine::TurnControl::default_harness(),
+                    payload: turn_engine::TurnPayload::Reserved2 {
+                        harness_prompt: "timeout".into(),
+                        cli_prompt: String::new(),
+                        cli_prompt_refs: vec![],
+                        dispatch_token: Some(tok_held),
+                        dispatch_deadline: Some(now_held - 1),
+                        dispatch_wake: Some((now_held, prev_held)),
+                        retries_remaining: None,
+                    },
+                    cli_provider: None,
+                })
                 .await;
-            assert!(res_held.is_err());
+            assert!(!res_held.is_completed());
             let wc_held = hub2.state().unwrap()["conversations"][key]["wakeConfig"].clone();
             assert!(
                 wc_held["sleepUntil"].is_null(),
@@ -4329,12 +4351,12 @@ mod tests {
                 .unwrap();
             hub.tick("bot", 9001).await.unwrap();
             assert_eq!(hub.active[key].reason, "timeout");
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::PendingHarness);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::PendingHarness);
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
 
             let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
             hub.pump_timers(&cfg, cap);
-            assert!(hub.active[key].route() == pipeline::Reserved2Route::ExpiredBeforeAdmission);
+            assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
 
             // Inject a write failure on social-v2.json when retire_reserved2_deadline commits.
             let social_path = root.0.join("data/social-v2.json");
@@ -4476,7 +4498,7 @@ mod tests {
     ) -> String {
         let (before_check, cap_poll) = tokio::sync::oneshot::channel();
         let _task = start_harness_cap_wake(hub, |pipe| {
-            pipe.harness_cap_poll_hook = Some(before_check);
+            pipe.set_harness_cap_poll_hook(before_check);
         }).await;
         let (snapshot, _) = harness_cap_request(console, "/api/socialV2/wake-snapshot").await;
         harness_cap_response(snapshot, "application/json", "null").await;
@@ -4623,7 +4645,7 @@ mod tests {
             let (_root, mut hub, console) = harness_cap_fixture("harness-cap-observation", Some(model.local_addr().unwrap())).await;
             let (before_check, cap_poll) = tokio::sync::oneshot::channel();
             let _task = start_harness_cap_wake(&mut hub, |pipe| {
-                pipe.harness_cap_poll_hook = Some(before_check);
+                pipe.set_harness_cap_poll_hook(before_check);
             }).await;
             let (snapshot, _) = harness_cap_request(&console, "/api/socialV2/wake-snapshot").await;
             harness_cap_response(snapshot, "application/json", "null").await;
@@ -4688,7 +4710,7 @@ mod tests {
 
             let (before_check, cap_poll) = tokio::sync::oneshot::channel();
             let _task = start_harness_cap_wake(&mut hub, |pipe| {
-                pipe.harness_cap_poll_hook = Some(before_check);
+                pipe.set_harness_cap_poll_hook(before_check);
             }).await;
             let (snapshot, _) = harness_cap_request(&console, "/api/socialV2/wake-snapshot").await;
             harness_cap_response(snapshot, "application/json", "null").await;
@@ -4755,22 +4777,34 @@ mod tests {
         let cap = hub.drivers[key].sched.cfg.turn_hard_cap_ms;
         let token = social_state::token(&hub.context, key).unwrap().unwrap();
         let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
-        let mut pipe = pipeline::Pipeline::new(&hub.context, &cfg, true).unwrap();
-        let route = std::sync::Arc::new(std::sync::Mutex::new(pipeline::Reserved2Route::Cli));
-        let minted = pipeline::MintedEpoch::default();
-        let admitted = pipeline::MintedEpoch::default();
-        pipe.share_reserved2_route(route.clone(), admitted.clone());
-        pipe.share_minted_epoch(minted.clone());
-        pipe.expect_dispatch_token(token.clone());
+        let engine = turn_engine::TurnEngine::new(&hub.context, &cfg, true).unwrap();
+        let control = turn_engine::TurnControl::new(turn_engine::TurnRoute::Cli);
         let previous = hub.state().unwrap()["conversations"][key].clone();
         hub.active.insert(key.into(), Active {
-            task: tokio::spawn(std::future::pending::<DispatchResult>()),
+            task: tokio::spawn(std::future::pending::<turn_engine::TurnOutcome>()),
             inbound: vec![], reason: "atMention".into(), previous,
             at: now - cap, token: token.clone(), mode_stamp: hub.mode_stamp.clone(),
-            minted, route, admitted,
+            control: control.clone(),
         });
-        let target = crate::onebot::Target::Group(420042);
-        let wake = pipe.run_turn(&target, "first harness wake", "unused CLI wake", &cfg);
+        let request = turn_engine::TurnRequest {
+            key: key.into(),
+            reason: "atMention".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg: cfg.clone(),
+            control,
+            payload: turn_engine::TurnPayload::Reserved2 {
+                harness_prompt: "first harness wake".into(),
+                cli_prompt: "unused CLI wake".into(),
+                cli_prompt_refs: vec![],
+                dispatch_token: Some(token.clone()),
+                dispatch_deadline: None,
+                dispatch_wake: None,
+                retries_remaining: None,
+            },
+            cli_provider: None,
+        };
+        let wake = engine.run(request);
         tokio::pin!(wake);
         tokio::select! { biased;
             result = &mut wake => {
@@ -4786,7 +4820,7 @@ mod tests {
         drop(gate);
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), &mut wake).await.unwrap();
 
-        assert_eq!(result.err().as_deref(), Some(STALE_WAKE),
+        assert_eq!(result.error_message(), Some(STALE_WAKE),
             "the cap must invalidate an unmapped wake before the gate opens");
         let current = social_state::token(&hub.context, key).unwrap().unwrap();
         assert_ne!(current, token);
@@ -4806,7 +4840,7 @@ mod tests {
         hub.ready.retain(|(ready, _)| ready == key);
         let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
         hub.tick("bot", 9001).await.unwrap();
-        assert!(hub.active[key].route() == pipeline::Reserved2Route::PendingHarness);
+        assert!(hub.active[key].route() == turn_engine::TurnRoute::PendingHarness);
         tokio::task::yield_now().await;
 
         let cap = hub.drivers[key].sched.turn_cap_at().unwrap();
@@ -4865,9 +4899,10 @@ mod tests {
             driver.sched.turn_started_at = Some(now - started_ago);
             driver.sched.prompt_running = true;
             hub.active.insert(key.into(), Active {
-                task:tokio::spawn(async { std::future::pending::<()>().await; DispatchResult::new(Err("cancelled".into()), false) }),
+                task:tokio::spawn(async { std::future::pending::<()>().await; turn_engine::TurnOutcome::test_cancelled("cancelled") }),
                 inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
-                at:now-started_ago,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),minted:Default::default(),route: std::sync::Arc::new(std::sync::Mutex::new(pipeline::Reserved2Route::Cli)), admitted: Default::default(),
+                at:now-started_ago,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
+                control: turn_engine::TurnControl::new(turn_engine::TurnRoute::Cli),
             });
             let result = hub.tick("bot",9001).await;
             let token = social_state::token(&hub.context, key).unwrap().unwrap();
@@ -4942,9 +4977,9 @@ mod tests {
         driver.sched.turn_started_at = Some(now - cap - 14);
         driver.sched.prompt_running = true;
         hub.active.insert(key.into(), Active {
-            task:tokio::spawn(async { DispatchResult::new(Ok(0), false) }),
+            task:tokio::spawn(async { turn_engine::TurnOutcome::test_ok(0) }),
             inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
-            at:now-cap-14,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),minted:Default::default(),route: Default::default(), admitted: Default::default(),
+            at:now-cap-14,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),control: turn_engine::TurnControl::default_harness(),
         });
         while !hub.active[key].task.is_finished() { tokio::task::yield_now().await; }
         let result = hub.tick("bot",9001).await;
@@ -4968,12 +5003,12 @@ mod tests {
             hub.ready.clear();
             let now = crate::now_ms() as i64;
             let state = hub.state().unwrap();
-            let minted: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
+            let control = turn_engine::TurnControl::default_harness();
             hub.active.insert(key.into(), Active {
-                task:tokio::spawn(async { std::future::pending::<()>().await; DispatchResult::new(Err("cancelled".into()), false) }),
+                task:tokio::spawn(async { std::future::pending::<()>().await; turn_engine::TurnOutcome::test_cancelled("cancelled") }),
                 inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
                 at:now,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
-                minted:minted.clone(),route: Default::default(), admitted: Default::default(),
+                control: control.clone(),
             });
             let driver = hub.drivers.get_mut(key).unwrap();
             driver.sched.turn_started_at = Some(now);
@@ -4984,7 +5019,7 @@ mod tests {
             hub.tokens.insert(key.into(), cap_token);
             // Then the collector abandons the attempt (own) or someone else rotates the token.
             let next = social_state::ensure_or_rotate(&hub.context, key, true).unwrap();
-            if own { *minted.lock().unwrap() = Some(next.clone()); }
+            if own { control.set_minted_token_for_test(Some(next.clone())); }
             hub.tick("bot",9001).await.unwrap();
             let retained = hub.drivers.contains_key(key) && hub.awaiting.contains_key(key)
                 && !hub.drivers[key].sched.pending.is_empty();
@@ -5014,10 +5049,10 @@ mod tests {
         let previous = hub.state().unwrap()["conversations"][key].clone();
         let (release, released) = tokio::sync::oneshot::channel();
         hub.active.insert(key.into(), Active {
-            task:tokio::spawn(async move { let _ = released.await; DispatchResult::new(Ok(1), false) }),
+            task:tokio::spawn(async move { let _ = released.await; turn_engine::TurnOutcome::test_ok(1) }),
             inbound:vec![],reason:"atMention".into(),previous:previous.clone(),at:now,
             token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
-            minted:Default::default(),route: std::sync::Arc::new(std::sync::Mutex::new(pipeline::Reserved2Route::Cli)), admitted: Default::default(),
+            control: turn_engine::TurnControl::new(turn_engine::TurnRoute::Cli),
         });
         hub.drivers.get_mut(key).unwrap().sched.prompt_running = true;
         let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
@@ -5033,8 +5068,8 @@ mod tests {
         // Test the scheduler completion boundary: isolated CLI processes cannot run on Linux.
         followup.task.abort();
         let _ = (&mut followup.task).await;
-        followup.task = tokio::spawn(async { DispatchResult::new(Ok(1), false) });
-        *followup.route.lock().unwrap() = pipeline::Reserved2Route::Cli;
+        followup.task = tokio::spawn(async { turn_engine::TurnOutcome::test_ok(1) });
+        followup.control.set_route(turn_engine::TurnRoute::Cli);
         while !followup.task.is_finished() { tokio::task::yield_now().await; }
         hub.active.insert(key.into(),followup);
         hub.tick("bot",9001).await.unwrap();
@@ -5058,13 +5093,13 @@ mod tests {
         hub.context.write_atomic(RuntimeArea::Config,"config.json",cfg.to_string().as_bytes()).unwrap();
         let now = crate::now_ms() as i64;
         let previous = hub.state().unwrap()["conversations"][key].clone();
-        let minted: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
+        let control = turn_engine::TurnControl::default_harness();
+        let control_worker = control.clone();
         let (snapshot, observed) = tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
         hub.tick_snapshot_hook = Some(snapshot);
         let (contended, contention) = std::sync::mpsc::channel();
         if capped { hub.epoch_contended_hook = Some(contended); }
-        let mut pipe = pipeline::Pipeline::new(&hub.context,&cfg,true).unwrap();
-        pipe.share_minted_epoch(minted.clone());
+        let engine = turn_engine::TurnEngine::new(&hub.context, &cfg, true).unwrap();
         let context = hub.context.clone();
         let task = tokio::spawn(async move {
             let done = observed.await.unwrap();
@@ -5072,21 +5107,21 @@ mod tests {
                 let mut snapshot_done = Some(done);
                 if capped {
                     let done = snapshot_done.take().unwrap();
-                    pipe.rotation_locked_hook = Some(Box::new(move || {
+                    engine.set_rotation_locked_hook(Box::new(move || {
                         // The tick saw T0. Hold publication across slow persistence until
                         // its real adoption path witnesses contention on this mutex.
                         done.send(()).unwrap();
                         contention.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
                     }));
                 }
-                pipe.test_rotate_turn_token(key).unwrap();
+                engine.test_rotate_turn_token(&control_worker, key).unwrap();
                 if reset {
                     let (status, reply) = console::admin_request(&context,"POST","/api/socialV2/reset",Some(&json!({})));
                     assert_eq!(status,200,"{reply}");
                 }
                 if let Some(done) = snapshot_done { done.send(()).unwrap(); }
             }).await.unwrap();
-            DispatchResult::new(Err("collector failed after the tick snapshot".into()), false)
+            turn_engine::TurnOutcome::test_err("collector failed after the tick snapshot", false)
         });
         // Ensure completion collection sees the finished collector, without timing sleeps.
         let collector = task.abort_handle();
@@ -5099,7 +5134,7 @@ mod tests {
         hub.active.insert(key.into(), Active {
             task,inbound:vec![],reason:"atMention".into(),previous,at:now,
             token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
-            minted:minted.clone(),route: Default::default(), admitted: Default::default(),
+            control,
         });
         let driver = hub.drivers.get_mut(key).unwrap();
         driver.sched.prompt_running = true;
@@ -5117,8 +5152,8 @@ mod tests {
             active.task.abort();
             let _ = (&mut active.task).await;
             // Finish the queued follow-up at the scheduler seam; no external backend is used.
-            active.task = tokio::spawn(async { DispatchResult::new(Ok(1), false) });
-            *active.route.lock().unwrap() = pipeline::Reserved2Route::Cli;
+            active.task = tokio::spawn(async { turn_engine::TurnOutcome::test_ok(1) });
+            active.control.set_route(turn_engine::TurnRoute::Cli);
             while !active.task.is_finished() { tokio::task::yield_now().await; }
         }
         if let Some(active) = followup { hub.active.insert(key.into(),active); }
@@ -5173,10 +5208,10 @@ mod tests {
                 "epoch":crate::send_outbox::token_epoch("test-token"),"inbound":[],"reason":"atMention","t":now})).unwrap();
             let (finish, finished) = tokio::sync::oneshot::channel();
             hub.active.insert(key.into(), Active {
-                task:tokio::spawn(async move { let _ = finished.await; DispatchResult::new(Ok(0), false) }),
+                task:tokio::spawn(async move { let _ = finished.await; turn_engine::TurnOutcome::test_ok(0) }),
                 inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),at:now,
                 token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
-                minted:Default::default(),route: Default::default(), admitted: Default::default(),
+                control: turn_engine::TurnControl::default_harness(),
             });
             hub.drivers.get_mut(key).unwrap().sched.prompt_running = true;
             let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
@@ -5269,10 +5304,10 @@ mod tests {
             "epoch":epoch,"inbound":[],"reason":"atMention","t":now})).unwrap();
         let (finish, finished) = tokio::sync::oneshot::channel();
         hub.active.insert(key.into(), Active {
-            task:tokio::spawn(async move { let _ = finished.await; DispatchResult::new(Ok(0), false) }),
+            task:tokio::spawn(async move { let _ = finished.await; turn_engine::TurnOutcome::test_ok(0) }),
             inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),at:now,
             token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
-            minted:Default::default(),route: Default::default(), admitted: Default::default(),
+            control: turn_engine::TurnControl::default_harness(),
         });
         hub.drivers.get_mut(key).unwrap().sched.prompt_running = true;
         // Batch claims are process-wide, even when fixtures have separate runtime roots.
@@ -5462,9 +5497,9 @@ mod tests {
         let state = hub.state().unwrap();
         let (finish, finished) = tokio::sync::oneshot::channel();
         hub.active.insert(key.into(), Active {
-            task:tokio::spawn(async move { let _ = finished.await; DispatchResult::new(Err("回合已取消".into()), false) }),
+            task:tokio::spawn(async move { let _ = finished.await; turn_engine::TurnOutcome::test_cancelled("回合已取消") }),
             inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
-            at:now,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),minted:Default::default(),route: Default::default(), admitted: Default::default(),
+            at:now,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),control: turn_engine::TurnControl::default_harness(),
         });
         hub.drivers.get_mut(key).unwrap().sched.turn_started_at = Some(now);
         let mut cfg = hub.context.load_config().unwrap();
@@ -5694,9 +5729,9 @@ mod tests {
         driver.apply(session::Input::ReplySent { at_ms: now - 5000, text: "first send".into() });
         let (release, wait) = tokio::sync::oneshot::channel();
         hub.active.insert(key.into(), Active {
-            task: tokio::spawn(async move { wait.await.unwrap(); DispatchResult::new(Ok(0), false) }),
+            task: tokio::spawn(async move { wait.await.unwrap(); turn_engine::TurnOutcome::test_ok(0) }),
             inbound: vec![], reason: "atMention".into(), previous: state["conversations"][key].clone(),
-            at: now - 3000, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(), minted: Default::default(), route: Default::default(), admitted: Default::default(),
+            at: now - 3000, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(), control: turn_engine::TurnControl::default_harness(),
         });
         driver.sched.turn_started_at = Some(now - 3000);
         hub.tick("bot", 9001).await.unwrap();

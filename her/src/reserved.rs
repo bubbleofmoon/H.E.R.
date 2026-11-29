@@ -9,8 +9,8 @@ use crate::{
         ReservedState as State,
     },
     inbound::SharedJournal,
-    pipeline::Pipeline,
     runtime::{RuntimeArea, RuntimeContext},
+    turn_engine::{TurnControl, TurnDisposition, TurnEngine, TurnOutcome, TurnPayload, TurnRequest, TurnRoute},
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -430,16 +430,14 @@ fn push_bounded(pending: &mut VecDeque<Job>, job: Job) -> Vec<Job> {
 }
 struct Active {
     job: Job,
-    task: tokio::task::JoinHandle<(Result<(), String>, bool)>,
-    minted: crate::pipeline::MintedEpoch,
+    task: tokio::task::JoinHandle<TurnOutcome>,
+    control: TurnControl,
 }
 impl Active {
     fn admitted_token(&self) -> String {
-        self.minted
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .unwrap_or_else(|| self.job.authority.token.clone())
+        self.control.minted_token().unwrap_or_else(|| {
+            self.control.admitted_token(&self.job.authority.token)
+        })
     }
 }
 pub struct Hub {
@@ -925,13 +923,10 @@ impl Hub {
                 self.journal.mark_handled(job.inbound, now()).await?;
             }
             retire_mode_state(&self.context)?;
-            let cfg = self.context.load_config().map_err(|e| e.to_string())?;
             let mut retained = BTreeMap::new();
             for (key, active) in std::mem::take(&mut self.active) {
                 let token = active.admitted_token();
-                let keep_attached = match Pipeline::new(&self.context, &cfg, true)
-                    .and_then(|p| p.cancel_reserved_epoch(&key, &token))
-                {
+                let keep_attached = match TurnEngine::cancel_reserved_epoch(&self.context, &key, &token) {
                     Ok(outcome) => outcome.open_harness,
                     Err(_) => true,
                 };
@@ -973,8 +968,10 @@ impl Hub {
             let admitted = active.admitted_token();
             let mut job = active.job;
             job.authority.token = admitted;
-            let (result, unsubmitted) = active.task.await.map_err(|e| e.to_string())?;
-            if result.is_err()
+            let outcome = active.task.await.map_err(|e| e.to_string())?;
+            let failed = !outcome.is_completed();
+            let unsubmitted = outcome.is_unsubmitted();
+            if failed
                 && unsubmitted
                 && job.authority.check(&self.context, &key).is_ok()
                 && job.attempt < 3
@@ -985,7 +982,7 @@ impl Hub {
                 self.pending.push_back(retry);
                 continue;
             }
-            self.settle_state(&key, &job, result.is_err())?;
+            self.settle_state(&key, &job, failed)?;
             self.journal.mark_handled(job.inbound, now()).await?;
         }
         let cfg = self.context.load_config().map_err(|e| e.to_string())?;
@@ -1214,29 +1211,48 @@ impl Hub {
             let ctx = context.clone();
             let cfg = cfg.clone();
             let work = job.clone();
-            let minted = crate::pipeline::MintedEpoch::default();
-            let minted_shared = minted.clone();
+            let control = TurnControl::new(TurnRoute::PendingHarness);
+            let task_control = control.clone();
             let task = tokio::spawn(async move {
-                let mut pipe = match Pipeline::new(&ctx, &cfg, true) {
-                    Ok(p) => p,
-                    Err(e) => return (Err(e), true),
+                let engine = match TurnEngine::new(&ctx, &cfg, true) {
+                    Ok(e) => e,
+                    Err(message) => {
+                        return TurnOutcome {
+                            disposition: TurnDisposition::Failed {
+                                attribution: crate::turn_engine::FailureAttribution::BridgeFailure { message },
+                                unsubmitted: true,
+                                owner_interaction_closed: false,
+                            },
+                            adapter: "harness",
+                            turn_id: None,
+                            admitted_token: None,
+                            end_kind: None,
+                        };
+                    }
                 };
-                pipe.share_minted_epoch(minted_shared);
-                pipe.set_reserved_retry_budget(work.attempt < 3);
-                let result = pipe
-                    .run_reserved_turn(
-                        &work.key,
-                        &work.prompt,
-                        &cfg,
-                        &work.inbound,
-                        &work.media,
-                        !work.summary.is_empty(),
-                        work.authority.clone(),
-                    )
-                    .await;
-                (result, pipe.dispatch_definitely_unsubmitted())
+                let silent = !work.summary.is_empty();
+                let reason = if silent { "reserved-summary" } else { "reserved" };
+                engine
+                    .run(TurnRequest {
+                        key: work.key.clone(),
+                        reason: reason.into(),
+                        inbound: work.inbound.clone(),
+                        prompt_refs: Vec::new(),
+                        cfg,
+                        control: task_control,
+                        payload: TurnPayload::Reserved {
+                            prompt: work.prompt.clone(),
+                            media: work.media.clone(),
+                            silent,
+                            authority: work.authority.clone(),
+                            retries_remaining: work.attempt < 3,
+                        },
+                        #[cfg(test)]
+                        cli_provider: None,
+                    })
+                    .await
             });
-            self.active.insert(job.key.clone(), Active { job, task, minted });
+            self.active.insert(job.key.clone(), Active { job, task, control });
         }
         Ok(())
     }
@@ -1512,7 +1528,7 @@ mod tests {
         )
         .unwrap();
         let task = tokio::spawn(std::future::pending());
-        hub.active.insert(key.into(), Active { job, task, minted: Default::default() });
+        hub.active.insert(key.into(), Active { job, task, control: crate::turn_engine::TurnControl::default_harness() });
 
         // Mode retirement happened, then new chat ingress replaced the mapping/epoch.
         context
@@ -1647,12 +1663,12 @@ mod tests {
         let job = hub.pending.pop_front().unwrap();
         // Simulate an automatic engine switch rotating the token during run_reserved_turn.
         let switched_token = crate::social_state::ensure_or_rotate(&context, key, true).unwrap();
-        let minted = crate::pipeline::MintedEpoch::default();
-        *minted.lock().unwrap() = Some(switched_token.clone());
+        let control = TurnControl::new(TurnRoute::PendingHarness);
+        control.set_minted_token_for_test(Some(switched_token.clone()));
         let old = Recorder::begin(
             &context, key, "dsh", "reserved", &crate::send_outbox::token_epoch(&switched_token), &[], None,
         ).unwrap();
-        hub.active.insert(key.into(), Active { job, task: tokio::spawn(std::future::pending()), minted });
+        hub.active.insert(key.into(), Active { job, task: tokio::spawn(std::future::pending()), control });
 
         context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"chat"}"#).unwrap();
         let chat_token = crate::social_state::ensure_or_rotate(&context, key, true).unwrap();
@@ -1692,8 +1708,8 @@ mod tests {
         let job = hub.pending.pop_front().unwrap();
         // Simulate switched DSH->harness token in active.minted as well as pure harness open turn.
         let active_token = crate::social_state::ensure_or_rotate(&context, key, true).unwrap();
-        let minted = crate::pipeline::MintedEpoch::default();
-        *minted.lock().unwrap() = Some(active_token.clone());
+        let control = TurnControl::new(TurnRoute::PendingHarness);
+        control.set_minted_token_for_test(Some(active_token.clone()));
         let rec = Recorder::begin(
             &context, key, "harness", "reserved", &crate::send_outbox::token_epoch(&active_token), &[], None,
         ).unwrap();
@@ -1701,9 +1717,18 @@ mod tests {
         let waiter = release.clone();
         let task = tokio::spawn(async move {
             waiter.notified().await;
-            (Ok(()), false)
+            TurnOutcome {
+                disposition: TurnDisposition::Completed {
+                    observation_sleep: false,
+                    chars: 0,
+                },
+                adapter: "harness",
+                turn_id: None,
+                admitted_token: None,
+                end_kind: Some("completed".into()),
+            }
         });
-        hub.active.insert(key.into(), Active { job, task, minted });
+        hub.active.insert(key.into(), Active { job, task, control });
 
         context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"chat"}"#).unwrap();
         hub.sync_mode().await.unwrap();

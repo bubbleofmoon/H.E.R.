@@ -31,11 +31,11 @@ impl SeamRuntime {
         self.context.load_config().unwrap()
     }
 
-    /// A pipeline whose next admitted turn runs on `script`.
-    fn scripted(&self, script: &crate::turn_engine::Script) -> Pipeline {
-        let mut pipe = Pipeline::new(&self.context, &self.cfg(), true).unwrap();
-        pipe.scripted = Some(script.clone());
-        pipe
+    /// A turn engine whose next admitted turn runs on `script`.
+    fn scripted(&self, script: &crate::turn_engine::Script) -> crate::turn_engine::TurnEngine {
+        crate::turn_engine::TurnEngine::new(&self.context, &self.cfg(), true)
+            .unwrap()
+            .with_scripted(script.clone())
     }
 
     fn ledger(&self) -> Vec<Value> {
@@ -99,11 +99,26 @@ impl Drop for SeamRuntime {
 async fn seam_chat_turn_runs_on_the_scripted_adapter() {
     let runtime = SeamRuntime::new("seam-chat", "chat", true, SeamRuntime::scripted_config());
     let script = crate::turn_engine::Script::answering("[SILENT]");
-    let mut pipe = runtime.scripted(&script);
-    let result = pipe
-        .run_chat_turn("group:42", "hello seam chat".into(), None, &runtime.cfg(), &[], &[], "chat", false)
+    let engine = runtime.scripted(&script);
+    let outcome = engine
+        .run(crate::turn_engine::TurnRequest {
+            key: "group:42".into(),
+            reason: "chat".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg: runtime.cfg(),
+            control: crate::turn_engine::TurnControl::default_harness(),
+            payload: crate::turn_engine::TurnPayload::Chat {
+                prompt: crate::chat::Prompt::from("hello seam chat"),
+                mode: "chat".into(),
+                media: vec![],
+                ack: None,
+                before_turn: None,
+            },
+            cli_provider: None,
+        })
         .await;
-    assert!(result.is_ok(), "the chat turn must run on the scripted adapter: {result:?}");
+    assert!(outcome.is_completed(), "the chat turn must run on the scripted adapter: {outcome:?}");
     runtime.assert_scripted_turn(&script, "group:42", "hello seam chat", "scripted");
 }
 
@@ -111,11 +126,26 @@ async fn seam_chat_turn_runs_on_the_scripted_adapter() {
 async fn seam_closed_agent_turn_runs_on_the_scripted_adapter() {
     let runtime = SeamRuntime::new("seam-closed", "closed-agent", true, SeamRuntime::scripted_config());
     let script = crate::turn_engine::Script::answering("[SILENT]");
-    let mut pipe = runtime.scripted(&script);
-    let result = pipe
-        .run_chat_turn("private:8808", "hello seam owner".into(), None, &runtime.cfg(), &[], &[], "closed-agent", true)
+    let engine = runtime.scripted(&script);
+    let outcome = engine
+        .run(crate::turn_engine::TurnRequest {
+            key: "private:8808".into(),
+            reason: "chat".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg: runtime.cfg(),
+            control: crate::turn_engine::TurnControl::default_harness(),
+            payload: crate::turn_engine::TurnPayload::Chat {
+                prompt: crate::chat::Prompt::from("hello seam owner"),
+                mode: "closed-agent".into(),
+                media: vec![],
+                ack: None,
+                before_turn: None,
+            },
+            cli_provider: None,
+        })
         .await;
-    assert!(result.is_ok(), "the closed-agent turn must run on the scripted adapter: {result:?}");
+    assert!(outcome.is_completed(), "the closed-agent turn must run on the scripted adapter: {outcome:?}");
     runtime.assert_scripted_turn(&script, "private:8808", "hello seam owner", "scripted");
 }
 
@@ -123,12 +153,27 @@ async fn seam_closed_agent_turn_runs_on_the_scripted_adapter() {
 async fn seam_reserved_turn_runs_on_the_scripted_adapter() {
     let runtime = SeamRuntime::new("seam-reserved", "reserved", true, SeamRuntime::scripted_config());
     let script = crate::turn_engine::Script::answering("[SILENT]");
-    let mut pipe = runtime.scripted(&script);
+    let engine = runtime.scripted(&script);
     let authority = crate::reserved::authority_for_test(&runtime.context, "group:42").unwrap();
-    let result = pipe
-        .run_reserved_turn("group:42", "hello seam reserved", &runtime.cfg(), &[], &[], true, authority)
+    let outcome = engine
+        .run(crate::turn_engine::TurnRequest {
+            key: "group:42".into(),
+            reason: "reserved".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg: runtime.cfg(),
+            control: crate::turn_engine::TurnControl::default_harness(),
+            payload: crate::turn_engine::TurnPayload::Reserved {
+                prompt: "hello seam reserved".into(),
+                media: vec![],
+                silent: false,
+                authority,
+                retries_remaining: true,
+            },
+            cli_provider: None,
+        })
         .await;
-    assert!(result.is_ok(), "the reserved turn must run on the scripted adapter: {result:?}");
+    assert!(outcome.is_completed(), "the reserved turn must run on the scripted adapter: {outcome:?}");
     runtime.assert_scripted_turn(&script, "group:42", "hello seam reserved", "scripted");
 }
 
@@ -136,11 +181,34 @@ async fn seam_reserved_turn_runs_on_the_scripted_adapter() {
 async fn seam_reserved2_turn_runs_on_the_scripted_adapter() {
     let runtime = SeamRuntime::new("seam-reserved2", "reserved2", true, SeamRuntime::scripted_config());
     let script = crate::turn_engine::Script::answering("[SILENT]");
-    let mut pipe = runtime.scripted(&script);
-    let result = pipe
-        .run_turn(&Target::Group(42), "hello seam reserved2", "cli fixture prompt", &runtime.cfg())
+    let engine = runtime.scripted(&script);
+    let outcome = engine
+        .run(crate::turn_engine::TurnRequest {
+            key: "group:42".into(),
+            reason: "reserved2".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg: runtime.cfg(),
+            control: crate::turn_engine::TurnControl::default_harness(),
+            payload: crate::turn_engine::TurnPayload::Reserved2 {
+                harness_prompt: "hello seam reserved2".into(),
+                cli_prompt: "cli fixture prompt".into(),
+                cli_prompt_refs: vec![],
+                dispatch_token: None,
+                dispatch_deadline: None,
+                dispatch_wake: None,
+                retries_remaining: None,
+            },
+            cli_provider: None,
+        })
         .await;
-    assert_eq!(result, Ok(8), "the reserved2 turn must run on the scripted adapter");
+    assert!(
+        matches!(
+            outcome.disposition,
+            crate::turn_engine::TurnDisposition::Completed { chars: 8, .. }
+        ),
+        "the reserved2 turn must run on the scripted adapter: {outcome:?}"
+    );
     runtime.assert_scripted_turn(&script, "group:42", "hello seam reserved2", "scripted");
 }
 
@@ -162,15 +230,27 @@ async fn cli_pin_added_at_admission(expire: bool) {
     let key = "group:42";
     let token = crate::social_state::ensure_or_rotate(&runtime.context, key, false).unwrap();
     let gate = crate::turn_engine::turn_gate(&runtime.context, key).await.unwrap();
-    let mut pipe = Pipeline::new(&runtime.context, &queued, true).unwrap();
-    pipe.expect_dispatch_token(token);
-    let route = SharedReserved2Route::default();
-    *route.lock().unwrap() = Reserved2Route::PendingHarness;
-    pipe.share_reserved2_route(route.clone(), MintedEpoch::default());
+    let engine = crate::turn_engine::TurnEngine::new(&runtime.context, &queued, true).unwrap();
+    let control = crate::turn_engine::TurnControl::default_harness();
     let deadline = crate::turn_ledger::now_ms() + 20;
-    if expire { pipe.expect_dispatch_deadline(deadline); }
-    let target = Target::Group(42);
-    let wake = pipe.run_turn(&target, "unused DSH wake", "fixture CLI wake", &queued);
+    let wake = engine.run(crate::turn_engine::TurnRequest {
+        key: key.into(),
+        reason: "reserved2".into(),
+        inbound: vec![],
+        prompt_refs: vec![],
+        cfg: queued,
+        control: control.clone(),
+        payload: crate::turn_engine::TurnPayload::Reserved2 {
+            harness_prompt: "unused DSH wake".into(),
+            cli_prompt: "fixture CLI wake".into(),
+            cli_prompt_refs: vec![],
+            dispatch_token: Some(token),
+            dispatch_deadline: expire.then_some(deadline),
+            dispatch_wake: None,
+            retries_remaining: None,
+        },
+        cli_provider: None,
+    });
     tokio::pin!(wake);
     tokio::select! { biased;
         result = &mut wake => panic!("the wake passed the held conversation gate: {result:?}"),
@@ -186,12 +266,12 @@ async fn cli_pin_added_at_admission(expire: bool) {
     }
     drop(gate);
 
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), &mut wake).await.unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), &mut wake).await.unwrap();
     let trials = std::fs::read_to_string(runtime.root.join("data/logs/opencode-trial.jsonl")).unwrap_or_default();
     if expire {
         assert!(trials.is_empty(), "an expired admission must not start the pinned CLI");
-        assert_eq!(result.unwrap_err(), RESERVED2_CAP_BEFORE_ADMISSION);
-        assert!(*route.lock().unwrap() == Reserved2Route::ExpiredBeforeAdmission);
+        assert!(matches!(outcome.disposition, crate::turn_engine::TurnDisposition::ExpiredBeforeAdmission), "{outcome:?}");
+        assert!(control.route() == crate::turn_engine::TurnRoute::ExpiredBeforeAdmission);
         assert!(!runtime.ledger().iter().any(|r| r["k"] == "begun" || r["k"] == "wake_claim"));
         let gate = tokio::time::timeout(std::time::Duration::from_secs(1),
             crate::turn_engine::turn_gate(&runtime.context, key)).await.expect("expired admission released its gate").unwrap();
@@ -200,9 +280,9 @@ async fn cli_pin_added_at_admission(expire: bool) {
     }
     assert!(trials.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .any(|row| row["key"] == key && row["backend"] == "missing-fixture-cli"),
-        "the wake must dispatch the CLI pin selected after the gate opens: {result:?}");
-    assert!(result.is_err(), "the fixture's CLI backend does not exist");
-    assert!(*route.lock().unwrap() == Reserved2Route::Cli, "hub settlement must use the admitted CLI route");
+        "the wake must dispatch the CLI pin selected after the gate opens: {outcome:?}");
+    assert!(!outcome.is_completed(), "the fixture's CLI backend does not exist: {outcome:?}");
+    assert!(control.route() == crate::turn_engine::TurnRoute::Cli, "hub settlement must use the admitted CLI route");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -228,8 +308,8 @@ async fn seam_harness_turn_builds_and_runs_without_a_dsh_credential() {
     .unwrap();
     runtime.reload();
     let cfg = runtime.cfg();
-    let mut pipe = Pipeline::new(&runtime.context, &cfg, true)
-        .unwrap_or_else(|error| panic!("a pipeline without DSH must build without a DSH credential: {error}"));
+    let engine = crate::turn_engine::TurnEngine::new(&runtime.context, &cfg, true)
+        .unwrap_or_else(|error| panic!("a turn engine without DSH must build without a DSH credential: {error}"));
     let server = std::thread::spawn(move || {
         let (mut stream, request) = fake_dsh_accept(&model, std::time::Duration::from_secs(10))
             .expect("the harness turn reached the model");
@@ -246,11 +326,26 @@ async fn seam_harness_turn_builds_and_runs_without_a_dsh_credential() {
         .unwrap();
         serde_json::from_str::<Value>(&request.body).unwrap()
     });
-    let result = pipe
-        .run_chat_turn("private:8808", "hello seam harness".into(), None, &cfg, &[], &[], "closed-agent", true)
+    let outcome = engine
+        .run(crate::turn_engine::TurnRequest {
+            key: "private:8808".into(),
+            reason: "chat".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg,
+            control: crate::turn_engine::TurnControl::default_harness(),
+            payload: crate::turn_engine::TurnPayload::Chat {
+                prompt: crate::chat::Prompt::from("hello seam harness"),
+                mode: "closed-agent".into(),
+                media: vec![],
+                ack: None,
+                before_turn: None,
+            },
+            cli_provider: None,
+        })
         .await;
     let request = server.join().unwrap();
-    assert!(result.is_ok(), "the harness turn must run without DSH: {result:?}");
+    assert!(outcome.is_completed(), "the harness turn must run without DSH: {outcome:?}");
     assert_eq!((&request["model"], &request["stream"]), (&json!("fake-chat"), &json!(true)));
     assert!(!runtime.root.join("user/dsh/.credentials.yaml").exists(), "the runtime has no DSH credential");
     let ledger = runtime.ledger();
@@ -367,15 +462,30 @@ async fn ticket164_harness_chat_turn_sends_the_acquired_image_with_the_voice_lab
         .unwrap();
         serde_json::from_str::<Value>(&request.body).unwrap()
     });
-    let mut pipe = Pipeline::new(&runtime.context, &cfg, true).unwrap();
-    let media = [json!({"kind":"image","file":"fixture-164.png"})];
-    let result = pipe
-        .run_chat_turn("private:8808", "hello harness media [语音]".into(), None, &cfg, &[], &media, "closed-agent", true)
+    let engine = crate::turn_engine::TurnEngine::new(&runtime.context, &cfg, true).unwrap();
+    let media = vec![json!({"kind":"image","file":"fixture-164.png"})];
+    let outcome = engine
+        .run(crate::turn_engine::TurnRequest {
+            key: "private:8808".into(),
+            reason: "chat".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg,
+            control: crate::turn_engine::TurnControl::default_harness(),
+            payload: crate::turn_engine::TurnPayload::Chat {
+                prompt: crate::chat::Prompt::from("hello harness media [语音]"),
+                mode: "closed-agent".into(),
+                media,
+                ack: None,
+                before_turn: None,
+            },
+            cli_provider: None,
+        })
         .await;
     let request = server.join().unwrap();
     drop(stop);
     let paths = gateway.join().unwrap();
-    assert!(result.is_ok(), "the harness turn must run: {result:?}");
+    assert!(outcome.is_completed(), "the harness turn must run: {outcome:?}");
     assert!(paths.iter().any(|path| path == "/get_image"), "the image came from the gateway: {paths:?}");
     let sent = request["messages"].as_array().unwrap().last().unwrap().clone();
     let content = sent["content"]
