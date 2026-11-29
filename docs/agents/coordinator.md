@@ -6,7 +6,7 @@ Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 core
 
 1. Pick ready open issues (`docs/agents/issue-tracker.md`), claim `in-progress`, cut `her/<n>-<slug>` from `origin/main` in `C:/her-wt/<n>`.
 2. Implement directly or via Antigravity subagents (`docs/agents/implementer-protocol.md`), test-first (`tdd` / `diagnosing-bugs`).
-3. Gate every diff with two-axis `code-review`: Standards (`CODING_STANDARDS.md` via `research` subagent) + Spec/Rust-contract (`scripts/codex-task.ps1 -Sandbox read-only`, or a separate `research` subagent with `Model: "pro"` when Codex hits quota/unavailability).
+3. Gate every diff with two-axis `code-review`: Standards (`CODING_STANDARDS.md` via `research` subagent) + Spec/Rust-contract (separate `research` subagent with `Model: "pro"`). Use Codex (`scripts/codex-task.ps1 -Model gpt-6.2-sol -Effort high -Sandbox read-only`) only for a second review or second opinion when needed.
 4. For `her-ui/` edits, run `npm --prefix her-ui run typecheck`, `npm --prefix her-ui run build` (persist `ui-build.log`), inline-style `git grep`, `python scripts/check-repo.py --eol-base origin/main`, and `python scripts/scan-public.py --root .`.
 5. Merge `origin/main` (`python -I scripts/merge-check.py` pre-commit), push cleanly, open PR via `scripts/gh-public.ps1` from the branch worktree (no `--base`/`--head`), wait via `scripts/ci-wait.py`, run required native/elevated checks via `scripts/cargo-slot.ps1`, merge, clean worktree and close issue.
 
@@ -14,9 +14,9 @@ Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 core
 
 - **Default coordinator & planner:** `Orchestrator (Neon)` (`Gemini 4 Neon` for planning/slicing; fast execution model for routine steps).
 - **Tiered planning & adversarial checks:**
-  - **Tier 1 (scoped):** Neon plans alone; Standards (`research`) + Spec (`codex-task.ps1 -Model gpt-6.2-sol -Effort high -Sandbox read-only`, else `research` `Model: "pro"`).
-  - **Tier 2 (cross-cutting/multi-module):** Neon gathers read-only grep inventory and drafts plan; adversarial red-team pass with a fresh `research` (`Model: "pro"`) reviewer and `codex-task.ps1` (`gpt-6.2-sol`, CI/UI/rollback/scope), returning `file:line` deltas only.
-  - **Tier 3 (greenfield/architecture forks):** blind planners (`gemini-4-neon-high`, independent subagent planners, and `codex-task.ps1` `gpt-6.2-sol` when quota allows) in parallel on identical prompt + inventory, writing separate files (`@coordinator DONE: <path>`), merged by Neon.
+  - **Tier 1 (scoped):** Neon plans alone; Standards (`research`) + Spec/Rust-contract (`research` `Model: "pro"`), with optional `codex-task.ps1 -Model gpt-6.2-sol -Effort high -Sandbox read-only` for a second review or second opinion when needed.
+  - **Tier 2 (cross-cutting/multi-module):** Neon gathers read-only grep inventory and drafts plan; adversarial red-team pass with a fresh `research` (`Model: "pro"`) reviewer (and optional `codex-task.ps1` `gpt-6.2-sol` for a second opinion when needed on CI/UI/rollback/scope), returning `file:line` deltas only.
+  - **Tier 3 (greenfield/architecture forks):** blind planners (`gemini-4-neon-high`, independent subagent planners, and optional `codex-task.ps1` `gpt-6.2-sol` for a second opinion when needed) in parallel on identical prompt + inventory, writing separate files (`@coordinator DONE: <path>`), merged by Neon.
 - **Deep single-model:** `Gemini 4 Neon (High/XHigh)` for deep backend bugs, UI architecture, or Rust concurrency/lifecycle.
 - **Review cap:** verify findings in code before requiring fixes; file non-blocking medium/low items as follow-up issues (new tickets).
 

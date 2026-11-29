@@ -973,7 +973,6 @@ fn count_read_conflicts() -> ReadConflictCount {
     ReadConflictCount(seen)
 }
 
-#[cfg(windows)]
 fn seeded_ledgers(label: &str) -> (FixtureRoot, RuntimeContext, String) {
     let (root, context) = seeded(label, "fixture-turns-lock-token-abcdefghij");
     let turn = crate::turn_ledger::Recorder::begin(&context, GROUP, "dsh", "atMention", "epoch", &[], None).unwrap();

@@ -975,6 +975,10 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
             }
             let max_tokens = ctx.max_tokens;
+            let delivered = match finalize_model_messages(self.context, delivered) {
+                Ok(finalized) => finalized,
+                Err(reason) => return abort(Failure::Failed(reason)),
+            };
             // #183: a capture the operator armed takes this request as `model_step` hands it to the
             // model client, which adds only the OpenAI wire framing.
             crate::upstream_capture::offer(self.context, crate::upstream_capture::Route::Harness, || {
@@ -1341,10 +1345,23 @@ fn filter_model_messages(
     context: &RuntimeContext,
     messages: Vec<ChatMessage>,
 ) -> Result<Vec<ChatMessage>, String> {
-    let cfg = crate::model_view::with_blacklist(context, &context.load_config()?);
+    let raw_cfg = context.load_config()?;
+    let cfg = crate::model_view::with_blacklist(context, &raw_cfg);
+    let blacklist_only = crate::model_view::with_blacklist(context, &serde_json::json!({}));
+    let tokens = crate::activity::known_session_tokens(context);
+    let mask = |text: &str| crate::activity::mask_session_tokens(text, &tokens);
     let mut result = Vec::new();
     for mut message in messages {
         if message.role == ChatRole::System {
+            let parts: Vec<_> = message
+                .content
+                .into_iter()
+                .map(|part| match part {
+                    ContentPart::Text(text) => ContentPart::Text(mask(&text)),
+                    other => other,
+                })
+                .collect();
+            message.content = parts.into();
             result.push(message);
             continue;
         }
@@ -1367,22 +1384,26 @@ fn filter_model_messages(
                         Some(PromptSource::Rendered { snapshot: true }) => {
                             crate::model_view::redact_snapshot(&text, &cfg).unwrap_or(text)
                         }
-                        Some(PromptSource::Rendered { snapshot: false }) => text,
+                        Some(PromptSource::Rendered { snapshot: false }) => {
+                            crate::model_view::strip_from_model_text(&text, &blacklist_only)
+                        }
                         None => crate::model_view::strip_text(&text, &cfg),
                     };
-                    ContentPart::Text(delivered)
+                    ContentPart::Text(mask(&delivered))
                 }
-                ContentPart::Text(text) => ContentPart::Text(crate::model_view::strip_from_model_text(&text, &cfg)),
+                ContentPart::Text(text) => ContentPart::Text(mask(&crate::model_view::strip_from_model_text(&text, &cfg))),
                 ContentPart::ReasoningContent(text) => ContentPart::ReasoningContent(
-                    crate::model_view::strip_from_model_text(&text, &cfg),
+                    mask(&crate::model_view::strip_from_model_text(&text, &cfg)),
                 ),
                 ContentPart::ToolCall(mut call) => {
-                    call.fn_arguments =
-                        crate::model_view::strip_model_chat_data(&call.fn_arguments, &cfg);
+                    call.fn_arguments = mask_json_strings(
+                        crate::model_view::strip_model_chat_data(&call.fn_arguments, &cfg),
+                        &tokens,
+                    );
                     if call.fn_name == interactions::ASK {
                         let filter = |value: &mut Value| {
                             if let Some(text) = value.as_str() {
-                                *value = Value::String(crate::model_view::strip_from_model_text(text, &cfg));
+                                *value = Value::String(mask(&crate::model_view::strip_from_model_text(text, &cfg)));
                             }
                         };
                         if let Some(question) = call.fn_arguments.get_mut("question") {
@@ -1396,7 +1417,71 @@ fn filter_model_messages(
                 }
                 ContentPart::ToolResponse(mut response) => {
                     response.content =
-                        filter_tool_text(&response.content, &cfg, response.fn_name.as_deref())?;
+                        mask(&filter_tool_text(&response.content, &cfg, response.fn_name.as_deref())?);
+                    ContentPart::ToolResponse(response)
+                }
+                other => other,
+            });
+        }
+        message.content = parts.into();
+        result.push(message);
+    }
+    Ok(result)
+}
+
+fn mask_json_strings(value: Value, tokens: &[String]) -> Value {
+    if tokens.is_empty() {
+        return value;
+    }
+    match value {
+        Value::String(s) => Value::String(crate::activity::mask_session_tokens(&s, tokens)),
+        Value::Array(items) => Value::Array(items.into_iter().map(|v| mask_json_strings(v, tokens)).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, mask_json_strings(v, tokens)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Apply final-copy session-token masking and `model_view` filtering AFTER `budget::fit`
+/// (`preview_tool_results` / `off_menu_as_text`), preserving `reserved` `role_prefix`.
+fn finalize_model_messages(
+    context: &RuntimeContext,
+    messages: Vec<ChatMessage>,
+) -> Result<Vec<ChatMessage>, String> {
+    let cfg = crate::model_view::with_blacklist(context, &context.load_config()?);
+    let tokens = crate::activity::known_session_tokens(context);
+    let mask = |text: &str| crate::activity::mask_session_tokens(text, &tokens);
+    let mut result = Vec::with_capacity(messages.len());
+    for mut message in messages {
+        let role = message.role.clone();
+        let mut parts = Vec::with_capacity(message.content.len());
+        for (index, part) in message.content.into_iter().enumerate() {
+            parts.push(match part {
+                ContentPart::Text(text) => {
+                    let filtered = if role == ChatRole::Assistant
+                        || (role == ChatRole::User && (index > 0 || text.starts_with('〔')))
+                    {
+                        crate::model_view::strip_from_model_text(&text, &cfg)
+                    } else {
+                        text
+                    };
+                    ContentPart::Text(mask(&filtered))
+                }
+                ContentPart::ReasoningContent(text) => ContentPart::ReasoningContent(mask(
+                    &crate::model_view::strip_from_model_text(&text, &cfg),
+                )),
+                ContentPart::ToolCall(mut call) => {
+                    call.fn_arguments = mask_json_strings(
+                        crate::model_view::strip_model_chat_data(&call.fn_arguments, &cfg),
+                        &tokens,
+                    );
+                    ContentPart::ToolCall(call)
+                }
+                ContentPart::ToolResponse(mut response) => {
+                    response.content = mask(&response.content);
                     ContentPart::ToolResponse(response)
                 }
                 other => other,
@@ -1678,7 +1763,7 @@ mod tests {
         for text in &texts {
             assert!(!crate::model_text_policy::denied_terms(text).contains(&"dsh".to_string()), "{text}");
         }
-        assert_eq!(texts, ["【别像客服】D鲸鱼SH\n\n【已隐藏】好", "【别像客服】D\n\nSH", "a【已隐藏】b"]);
+        assert_eq!(texts, ["【别像客服】D【已隐藏】SH【已隐藏】【已隐藏】好", "【别像客服】D\n\nSH", "a【已隐藏】b"]);
     }
 
     #[test]
@@ -1974,6 +2059,96 @@ mod tests {
                 .any(|p| matches!(p, ContentPart::Binary(_))),
             "tool images are separate parts and stay"
         );
+    }
+
+    #[test]
+    fn item13_blacklist_strips_rendered_without_snapshot_and_post_fit_masks_final_copy() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-item13-harness-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-token-13",
+            "socialV2": { "context": { "stripFromModelText": ["\n\n", "CFGSECRET"] } }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(
+            root.join("config/model-text-blacklist.json"),
+            r#"{"strip":["BLACKLISTED"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            r#"{"conversations":{"group:99":{"agentToken":"known-sess-tok-abcdef123456"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        // PromptSource::Rendered { snapshot: false } preserves "\n\n" in role_prefix while stripping blacklist terms.
+        let rendered_msg = bridge_user_message(
+            ChatMessage::user("role_prefix\n\nBLACKLISTED"),
+            &PromptSource::Rendered { snapshot: false },
+        );
+        let filtered = filter_model_messages(&context, vec![rendered_msg]).unwrap();
+        let text = filtered[0].content.joined_texts().unwrap_or_default();
+        assert_eq!(
+            text, "role_prefix\n\n【已隐藏】",
+            "PromptSource::Rendered without snapshot must preserve \\n\\n and strip blacklist: {text}"
+        );
+
+        // Post-fit final-copy filtering & masking after preview_tool_results + off_menu_as_text.
+        let off_menu_call = ToolCall {
+            call_id: "c1".into(),
+            fn_name: "legacy_tool".into(),
+            fn_arguments: json!({"token": "known-sess-tok-abcdef123456", "q": "CFGSECRET"}),
+            thought_signatures: None,
+        };
+        let long_result = json!({
+            "content": [{"type": "text", "text": format!("{} CFGSECRET known-sess-tok-abcdef123456", "a".repeat(200))}]
+        });
+        let post_fit = vec![
+            ChatMessage::system("sys known-sess-tok-abcdef123456"),
+            ChatMessage::assistant(vec![ContentPart::ToolCall(off_menu_call.clone())]),
+            tool_message(&off_menu_call, &long_result),
+        ];
+        let filtered_pre = filter_model_messages(&context, post_fit).unwrap();
+        let round_range = 1..3;
+        let (_, fitted) = budget::fit(
+            filtered_pre,
+            std::slice::from_ref(&round_range),
+            &[],
+            Limits { tool_result_chars: 80, ..Limits::from_config(&cfg) },
+            10_000,
+        );
+        let finalized = finalize_model_messages(&context, fitted).unwrap();
+        let joined: Vec<String> = finalized
+            .iter()
+            .map(|m| m.content.joined_texts().unwrap_or_default())
+            .collect();
+        for item in &joined {
+            assert!(
+                !item.contains("known-sess-tok-abcdef123456"),
+                "post-fit final copy leaked session token: {item}"
+            );
+            assert!(
+                !item.contains("CFGSECRET"),
+                "post-fit final copy leaked stripped term: {item}"
+            );
+        }
     }
 }
 

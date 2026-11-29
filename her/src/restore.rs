@@ -435,6 +435,10 @@ trait Control {
     fn after_snapshot(&mut self, _context: &RuntimeContext) -> Result<(), String> {
         Ok(())
     }
+    #[cfg(test)]
+    fn after_apply(&mut self, _context: &RuntimeContext) -> Result<(), String> {
+        Ok(())
+    }
     fn restart(&mut self, _context: &RuntimeContext) -> Result<(), String> {
         Ok(())
     }
@@ -695,6 +699,7 @@ const FORWARD_CONFIG: &str = "console-restore-recovery/forward-config";
 const ROLLBACK_CONFIG: &str = "console-restore-recovery/rollback-config";
 const ROLLBACK_ARCHIVE: &str = "console-restore-recovery/rollback-archive";
 const DESTINATION_TOKEN: &str = "console-restore-recovery/destination-token";
+const LIVE_LEDGER_SNAPSHOT: &str = "console-restore-recovery/live-ledger-snapshot";
 
 pub(crate) fn recovery_pending(context: &RuntimeContext) -> bool {
     !matches!(context.read_protected_data_file(RECOVERY_INTENT, 4096), Ok(None))
@@ -725,6 +730,7 @@ struct RecoveryIntent {
     rollback_config: [u8; 32],
     rollback_archive: [u8; 32],
     destination_token: [u8; 32],
+    live_ledger_snapshot: [u8; 32],
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -785,13 +791,22 @@ fn token_from_canonical_config(config: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn checked_recovery_bytes(context: &RuntimeContext, name: &str, digest: [u8; 32]) -> Result<Vec<u8>, String> {
-    let bytes = context.read_protected_data_file(name, 16 * 1024 * 1024)?
+fn checked_recovery_bytes_max(
+    context: &RuntimeContext,
+    name: &str,
+    digest: [u8; 32],
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let bytes = context.read_protected_data_file(name, max_bytes)?
         .ok_or_else(recovery_error)?;
     if !console_auth::digests_equal(&digest, &Sha256::digest(&bytes).into()) {
         return Err(recovery_error());
     }
     Ok(bytes)
+}
+
+fn checked_recovery_bytes(context: &RuntimeContext, name: &str, digest: [u8; 32]) -> Result<Vec<u8>, String> {
+    checked_recovery_bytes_max(context, name, digest, 16 * 1024 * 1024)
 }
 
 fn read_recovery_intent(context: &RuntimeContext, name: &str) -> Result<Option<RecoveryIntent>, String> {
@@ -819,7 +834,13 @@ fn set_restore_phase(context: &RuntimeContext, phase: RestorePhase) -> Result<()
 }
 
 fn clear_finished_recovery(context: &RuntimeContext) -> Result<(), String> {
-    for name in [FORWARD_CONFIG, ROLLBACK_CONFIG, ROLLBACK_ARCHIVE, DESTINATION_TOKEN] {
+    for name in [
+        FORWARD_CONFIG,
+        ROLLBACK_CONFIG,
+        ROLLBACK_ARCHIVE,
+        DESTINATION_TOKEN,
+        LIVE_LEDGER_SNAPSHOT,
+    ] {
         context.remove_protected_data_file(name)?;
     }
     context.remove_protected_data_file(RECOVERY_OUTCOME)
@@ -841,7 +862,10 @@ fn finish_recovery(context: &RuntimeContext, phase: RestorePhase) -> Result<(), 
 }
 
 fn stage_full_restore(
-    context: &RuntimeContext, forward: &Prepared, rollback: &Prepared,
+    context: &RuntimeContext,
+    forward: &Prepared,
+    rollback: &Prepared,
+    live_snapshot: &crate::turn_ledger::LiveSnapshot,
 ) -> Result<RestorePair, String> {
     protected_stash_dir(context)?;
     if read_recovery_intent(context, RECOVERY_OUTCOME)?.is_some() {
@@ -860,9 +884,15 @@ fn stage_full_restore(
     let original_file = context.read_protected_data_file(console_auth::TOKEN_FILE, 1024 * 1024)?;
     let captured = DestinationToken { configured: mode.is_some(), effective, original_file };
     let serialized = serde_json::to_vec(&captured).map_err(|_| recovery_error())?;
+    let snapshot_bytes = serde_json::to_vec(live_snapshot).map_err(|_| recovery_error())?;
     let archive = File::open(&rollback.zip).map_err(|_| recovery_error())?;
     let rollback_digest = hash_file(&archive)?;
-    for (name, bytes) in [(FORWARD_CONFIG, forward_config), (ROLLBACK_CONFIG, rollback_config), (DESTINATION_TOKEN, serialized.as_slice())] {
+    for (name, bytes) in [
+        (FORWARD_CONFIG, forward_config),
+        (ROLLBACK_CONFIG, rollback_config),
+        (DESTINATION_TOKEN, serialized.as_slice()),
+        (LIVE_LEDGER_SNAPSHOT, snapshot_bytes.as_slice()),
+    ] {
         context.write_atomic(RuntimeArea::Data, name, bytes)?;
     }
     let mut archive = File::open(&rollback.zip).map_err(|_| recovery_error())?;
@@ -873,6 +903,7 @@ fn stage_full_restore(
         rollback_config: Sha256::digest(rollback_config).into(),
         rollback_archive: rollback_digest,
         destination_token: Sha256::digest(&serialized).into(),
+        live_ledger_snapshot: Sha256::digest(&snapshot_bytes).into(),
     };
     let config = checked_recovery_bytes(context, FORWARD_CONFIG, intent.forward_config)?;
     let token = forward
@@ -883,12 +914,22 @@ fn stage_full_restore(
     Ok(RestorePair { token, config })
 }
 
-fn rollback_artifacts(context: &RuntimeContext) -> Result<(Prepared, RestorePair), String> {
+fn rollback_artifacts(
+    context: &RuntimeContext,
+) -> Result<(Prepared, RestorePair, crate::turn_ledger::LiveSnapshot), String> {
     let intent = read_recovery_intent(context, RECOVERY_INTENT)?.ok_or_else(recovery_error)?;
     checked_recovery_bytes(context, FORWARD_CONFIG, intent.forward_config)?;
     let config = checked_recovery_bytes(context, ROLLBACK_CONFIG, intent.rollback_config)?;
     let token_bytes = checked_recovery_bytes(context, DESTINATION_TOKEN, intent.destination_token)?;
     let token: DestinationToken = serde_json::from_slice(&token_bytes).map_err(|_| recovery_error())?;
+    let snapshot_bytes = checked_recovery_bytes_max(
+        context,
+        LIVE_LEDGER_SNAPSHOT,
+        intent.live_ledger_snapshot,
+        64 * 1024 * 1024,
+    )?;
+    let live_snapshot: crate::turn_ledger::LiveSnapshot =
+        serde_json::from_slice(&snapshot_bytes).map_err(|_| recovery_error())?;
     let archive = context.resolve_path(RuntimeArea::Data, ROLLBACK_ARCHIVE, PathIntent::ReadFile)?;
     let file = crate::guarded_fs::open_protected_file(&archive)
         .map_err(|_| recovery_error())?
@@ -907,7 +948,7 @@ fn rollback_artifacts(context: &RuntimeContext) -> Result<(Prepared, RestorePair
     {
         return Err(recovery_error());
     }
-    Ok((prepared, RestorePair { config, token: token.effective }))
+    Ok((prepared, RestorePair { config, token: token.effective }, live_snapshot))
 }
 
 enum FullPublication<'a> {
@@ -923,13 +964,14 @@ enum ReplaceMode<'a> {
         rollback: &'a mut Option<Prepared>,
     },
     Rollback {
-        pair: Option<&'a RestorePair>,
+        pair: Option<(&'a RestorePair, &'a crate::turn_ledger::LiveSnapshot)>,
     },
 }
 
 /// Quiesce owners/tasks and take the writer restore gate first, then take the scoped pre-restore
 /// snapshot (forward restore only), then acquire config/social-state, transport authority and the
-/// settings store in that order. Release the publication gates before reconciliation or restart.
+/// settings store in that order. Release the publication gates before restoring the live ledger
+/// snapshot, reconciliation or restart.
 fn stop_and_replace(
     context: &RuntimeContext,
     by: &str,
@@ -942,10 +984,12 @@ fn stop_and_replace(
         ReplaceMode::Rollback { pair } => pair.is_none(),
     };
     let stopped = quiesce(context, by, control)?;
-    let live_snapshot = if !memory_only {
-        Some(crate::turn_ledger::snapshot_live(context)?)
-    } else {
-        None
+    let live_snapshot = match &mode {
+        ReplaceMode::Forward { memory_only, .. } if !*memory_only => {
+            Some(crate::turn_ledger::snapshot_live(context)?)
+        }
+        ReplaceMode::Rollback { pair: Some((_, persisted)) } => Some((*persisted).clone()),
+        _ => None,
     };
     let rollback_pair = match mode {
         ReplaceMode::Forward {
@@ -974,7 +1018,7 @@ fn stop_and_replace(
                 None
             }
         }
-        ReplaceMode::Rollback { pair } => pair.map(FullPublication::Rollback),
+        ReplaceMode::Rollback { pair } => pair.map(|(pair, _)| FullPublication::Rollback(pair)),
     };
     if let Some(publication) = rollback_pair {
         let _config = crate::social_state::acquire_config_gate(context)
@@ -992,7 +1036,10 @@ fn stop_and_replace(
                         "confirmation is missing or the archive/replacement plan changed; preview again".into(),
                     ));
                 }
-                staged = stage_full_restore(context, prepared, rollback)
+                let live_snapshot = live_snapshot
+                    .as_ref()
+                    .expect("full restore snapshots live turn ledger");
+                staged = stage_full_restore(context, prepared, rollback, live_snapshot)
                     .map_err(|e| if recovery_pending(context) { Step::Failed(e) } else { Step::Refused(e) })?;
                 &staged
             }
@@ -1001,27 +1048,31 @@ fn stop_and_replace(
                 pair
             }
         };
-        let live_snapshot = live_snapshot
-            .as_ref()
-            .expect("full restore snapshots live turn ledger");
         control.publish_generation(context).map_err(|error| match error {
             GenerationWriteError::Unpublished(error) | GenerationWriteError::Published(error) => Step::Failed(error),
         })?;
         context.remove_protected_data_file(console_auth::DESKTOP_GRANTS_FILE)?;
         apply(context, prepared, false, control, Some(&authority))?;
-        crate::turn_ledger::restore_live_snapshot(
-            context,
-            live_snapshot,
-            prepared.files.contains_key("conversations.db"),
-        )?;
+        #[cfg(test)]
+        control.after_apply(context).map_err(Step::Failed)?;
         control.replace(context, RuntimeArea::Data, console_auth::TOKEN_FILE, &mut pair.token.as_bytes(), Some(&authority))?;
         control.replace(context, RuntimeArea::Config, "config.json", &mut pair.config.as_slice(), Some(&authority))?;
     } else {
         apply(context, prepared, true, control, None)?;
     }
     control.store_replaced(context);
-    if !memory_only && prepared.files.contains_key("conversations.db") {
-        reconcile_conversations(context)?;
+    if !memory_only {
+        let live_snapshot = live_snapshot
+            .as_ref()
+            .expect("full restore snapshots live turn ledger");
+        crate::turn_ledger::restore_live_snapshot(
+            context,
+            live_snapshot,
+            prepared.files.contains_key("conversations.db"),
+        )?;
+        if prepared.files.contains_key("conversations.db") {
+            reconcile_conversations(context)?;
+        }
     }
     drop(stopped);
     Ok(())
@@ -1356,12 +1407,12 @@ fn execute_with(
                             .or(read_recovery_intent(context, RECOVERY_OUTCOME)?)
                             .is_some_and(|intent| intent.phase.terminal());
                         if terminal || !recovery_pending(context) { return Err(recovery_error()); }
-                        let (rollback, pair) = rollback_artifacts(context)?;
+                        let (rollback, pair, live_snapshot) = rollback_artifacts(context)?;
                         stop_and_replace(
                             context,
                             by,
                             &rollback,
-                            ReplaceMode::Rollback { pair: Some(&pair) },
+                            ReplaceMode::Rollback { pair: Some((&pair, &live_snapshot)) },
                             control,
                         )
                         .map_err(Step::message)?;
@@ -1504,13 +1555,13 @@ fn recover_with(context: &RuntimeContext, control: &mut dyn Control) -> Result<V
         }
         return Ok(json!({"ok":true,"result":"cleanup-complete"}));
     }
-    let (rollback, pair) = rollback_artifacts(context)?;
+    let (rollback, pair, live_snapshot) = rollback_artifacts(context)?;
     control.preflight(context)?;
     stop_and_replace(
         context,
         by,
         &rollback,
-        ReplaceMode::Rollback { pair: Some(&pair) },
+        ReplaceMode::Rollback { pair: Some((&pair, &live_snapshot)) },
         control,
     )
     .map_err(Step::message)?;
@@ -1886,6 +1937,7 @@ mod tests {
         health_finished: Option<i64>,
         health_error: Option<String>,
         fail_rollback_stop: bool,
+        fail_after_apply: bool,
         leave_conversation_sidecars: bool,
         leave_settings_sidecars: bool,
         leave_settings_sidecars_on_publish: bool,
@@ -1966,6 +2018,12 @@ mod tests {
                         .map_err(|(status, _)| status),
                 );
             }
+        }
+        fn after_apply(&mut self, _context: &RuntimeContext) -> Result<(), String> {
+            if self.fail_after_apply {
+                return Err("fixture simulated crash right after apply".into());
+            }
+            Ok(())
         }
         fn alert(&mut self, _: &RuntimeContext, _: &Value, reason: &str) {
             self.alerts.push(reason.into());
@@ -3776,6 +3834,7 @@ mod tests {
         drop(conn);
 
         // Also test direct ReplaceMode::Rollback against a rollback archive with stale ledger + recovery-reported.json.
+        let live_snapshot = turn_ledger::snapshot_live(&context).unwrap();
         publish_recovery_intent(
             &context,
             &RecoveryIntent {
@@ -3785,6 +3844,7 @@ mod tests {
                 rollback_config: [0; 32],
                 rollback_archive: [0; 32],
                 destination_token: [0; 32],
+                live_ledger_snapshot: [0; 32],
             },
         )
         .unwrap();
@@ -3797,7 +3857,7 @@ mod tests {
             &context,
             "fixture-admin",
             &prepared,
-            ReplaceMode::Rollback { pair: Some(&pair) },
+            ReplaceMode::Rollback { pair: Some((&pair, &live_snapshot)) },
             &mut FakeControl::default(),
         )
         .is_ok());
@@ -3808,6 +3868,98 @@ mod tests {
         let conn = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
         let has_live_after: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM recovery_reported WHERE event_key='group:1|message:live-rollback')", [], |r| r.get(0)).unwrap();
         assert!(has_live_after, "direct rollback must preserve live recovery_reported");
+    }
+
+    #[test]
+    fn item15_interrupted_restore_after_apply_preserves_live_ledger_across_recover() {
+        use crate::turn_ledger::{self, Recorder};
+        let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+        let f = Fixture::new();
+        let context = f.context();
+        fs::remove_file(f.0.join("data/conversations.db")).unwrap();
+        let stale_turn = Recorder::begin(&context, "group:1", "harness", "atMention", "e-stale", &[], None).unwrap();
+        stale_turn.end("completed", "ok").unwrap();
+        assert!(turn_ledger::first_reported_in(&seen, &context, "group:1|message:archived-stale"));
+        let archive = f.backup();
+
+        {
+            let conn = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
+            conn.execute_batch("DELETE FROM turn_ledger_turns; DELETE FROM recovery_reported;").unwrap();
+        }
+        let live_turn = Recorder::begin(&context, "group:1", "harness", "atMention", "e-live", &[], None).unwrap();
+        live_turn.end("completed", "ok").unwrap();
+        assert!(turn_ledger::first_reported_in(&seen, &context, "group:1|message:live-authoritative"));
+
+        let prepared = Prepared::open(&context, &archive, false).unwrap();
+        let mut pre_restore_archive = None;
+        let mut previous_path = None;
+        let mut rollback = None;
+        let crash_res = stop_and_replace(
+            &context,
+            "fixture-admin",
+            &prepared,
+            ReplaceMode::Forward {
+                memory_only: false,
+                pre_restore_archive: &mut pre_restore_archive,
+                previous_path: &mut previous_path,
+                rollback: &mut rollback,
+            },
+            &mut FakeControl {
+                fail_after_apply: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(crash_res, Err(Step::Failed(_))), "expected simulated crash after apply");
+        assert!(recovery_pending(&context), "interrupted restore must leave recovery intent pending");
+
+        let recovered = recover_with(&context, &mut FakeControl::default()).unwrap();
+        assert_eq!(recovered["result"], "rolled-back");
+
+        let turns = turn_ledger::read_turns(&context).unwrap();
+        assert!(turns.iter().any(|t| t.id == live_turn.id), "live turn missing after --recover: {turns:?}");
+        assert!(!turns.iter().any(|t| t.id == stale_turn.id), "stale archive turn leaked after --recover: {turns:?}");
+        let conn = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
+        let has_live: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM recovery_reported WHERE event_key='group:1|message:live-authoritative')", [], |r| r.get(0))
+            .unwrap();
+        let has_stale: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM recovery_reported WHERE event_key='group:1|message:archived-stale')", [], |r| r.get(0))
+            .unwrap();
+        assert!(has_live && !has_stale, "--recover must restore live recovery_reported");
+        assert!(
+            !f.0.join("data/console-restore-recovery/live-ledger-snapshot").exists(),
+            "finished recovery must clean up live-ledger-snapshot"
+        );
+    }
+
+    #[test]
+    fn item16_restore_live_snapshot_releases_settings_restore_gate_before_sqlite_begin() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let f = Fixture::new();
+        let context = f.context();
+        let archive = f.backup();
+        let gate_free = std::sync::Arc::new(AtomicBool::new(false));
+        let gate_flag = gate_free.clone();
+        crate::turn_ledger::RESTORE_LIVE_SNAPSHOT_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |ctx| {
+                let acquired = crate::settings::restore_gate(ctx).is_ok();
+                gate_flag.store(acquired, Ordering::SeqCst);
+            }));
+        });
+        let plan = preview(&context, &archive, false).unwrap();
+        execute_with(
+            &context,
+            &archive,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut FakeControl::default(),
+        )
+        .unwrap();
+        assert!(
+            gate_free.load(Ordering::SeqCst),
+            "settings::restore_gate must be released before restore_live_snapshot waits on conversations.db"
+        );
     }
 
     include!("restore_settings_tests.rs");

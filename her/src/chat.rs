@@ -524,7 +524,13 @@ impl Prompt {
     pub(crate) fn render(&self, view: &Value) -> String {
         let redact = |text| crate::model_view::strip_from_model_text(text, view);
         let sender = self.sender.as_deref().map(|sender| format!("{}：", redact(sender)));
-        format!("{}{}{}{}", self.prefix, sender.as_deref().unwrap_or(""), redact(&self.text), self.suffix)
+        format!(
+            "{}{}{}{}",
+            redact(&self.prefix),
+            sender.as_deref().unwrap_or(""),
+            redact(&self.text),
+            redact(&self.suffix),
+        )
     }
 
     pub(crate) fn map_text(&mut self, map: impl Fn(&str) -> String) {
@@ -1947,5 +1953,26 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(report.error.as_deref().is_some_and(|e| e.contains("fixture stop")), "{report:?}");
         assert_eq!(kinds, ["intent", "cancelled"]);
+    }
+
+    #[test]
+    fn item13_prompt_render_strips_prefix_and_suffix() {
+        let view = serde_json::json!({"socialV2":{"context":{"stripFromModelText":["SECRET"]}}});
+        let rendered = build_prompt(
+            "prefix-SECRET",
+            false,
+            Some("sender-SECRET"),
+            "body-SECRET",
+            "\nsuffix-SECRET",
+        )
+        .render(&view);
+        assert!(
+            !rendered.contains("SECRET"),
+            "Prompt::render must strip prefix and suffix as well as sender and text: {rendered}"
+        );
+        assert_eq!(
+            rendered,
+            "prefix-【已隐藏】\n\nsender-【已隐藏】：body-【已隐藏】\nsuffix-【已隐藏】"
+        );
     }
 }

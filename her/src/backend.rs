@@ -47,6 +47,8 @@ pub enum BackendError {
     Config(String),
     /// 回合被取消或超时截停（进程树已清理）。
     Cancelled(String),
+    /// 取消/截停时进程树未能确认已停止，必须按未决暂停处理。
+    StopUnconfirmed(String),
 }
 
 impl BackendError {
@@ -55,12 +57,16 @@ impl BackendError {
             BackendError::Unavailable(m)
             | BackendError::Failed(m)
             | BackendError::Config(m)
-            | BackendError::Cancelled(m) => m,
+            | BackendError::Cancelled(m)
+            | BackendError::StopUnconfirmed(m) => m,
         }
     }
     /// 是否值得尝试下一个候选。
     pub fn retryable(&self) -> bool {
-        !matches!(self, BackendError::Config(_) | BackendError::Cancelled(_))
+        !matches!(
+            self,
+            BackendError::Config(_) | BackendError::Cancelled(_) | BackendError::StopUnconfirmed(_)
+        )
     }
 }
 
@@ -499,6 +505,7 @@ fn abort_and_join_cli<'scope>(
     let force_close_error = cleanup_error
         .as_ref()
         .and_then(|_| tree.force_close().err());
+    let stop_unconfirmed = cleanup_error.is_some() && force_close_error.is_some();
     let writer_error = writer.and_then(|writer| join_cli_writer(writer).err());
     let details = cleanup_error
         .into_iter()
@@ -508,6 +515,8 @@ fn abort_and_join_cli<'scope>(
         .collect::<Vec<_>>();
     if details.is_empty() {
         BackendError::Failed(reason)
+    } else if stop_unconfirmed {
+        BackendError::StopUnconfirmed(format!("{reason}; cleanup detail: {}", details.join("; ")))
     } else {
         BackendError::Failed(format!("{reason}; cleanup detail: {}", details.join("; ")))
     }
@@ -521,12 +530,18 @@ fn finish_cli_root_exit(
         Ok(()) => Ok(status),
         Err(error) => {
             let force_close = tree.force_close().err();
+            let stop_unconfirmed = force_close.is_some();
             let details = force_close
                 .map(|detail| format!("; force-close cleanup was not confirmed: {detail}"))
                 .unwrap_or_default();
-            Err(BackendError::Failed(format!(
+            let msg = format!(
                 "CLI root exited but the contained process tree could not be confirmed stopped: {error}{details}"
-            )))
+            );
+            if stop_unconfirmed {
+                Err(BackendError::StopUnconfirmed(msg))
+            } else {
+                Err(BackendError::Failed(msg))
+            }
         }
     }
 }
@@ -569,8 +584,10 @@ fn run_isolated_cli_with_cancel(
             }
         })?;
         if cancel.is_some_and(|c| *c.borrow()) {
-            let err = abort_and_join_cli(&mut tree, None, format!("{command_name} 已取消"));
-            return Err(BackendError::Cancelled(err.message().to_string()));
+            return Err(match abort_and_join_cli(&mut tree, None, format!("{command_name} 已取消")) {
+                stop @ BackendError::StopUnconfirmed(_) => stop,
+                other => BackendError::Cancelled(other.message().to_string()),
+            });
         }
         if Instant::now() >= deadline {
             return Err(abort_and_join_cli(
@@ -608,12 +625,14 @@ fn run_isolated_cli_with_cancel(
 
         loop {
             if cancel.is_some_and(|c| *c.borrow()) {
-                let err = abort_and_join_cli(
+                return Err(match abort_and_join_cli(
                     &mut tree,
                     writer.take(),
                     format!("{command_name} 已取消"),
-                );
-                return Err(BackendError::Cancelled(err.message().to_string()));
+                ) {
+                    stop @ BackendError::StopUnconfirmed(_) => stop,
+                    other => BackendError::Cancelled(other.message().to_string()),
+                });
             }
             if Instant::now() >= deadline {
                 return Err(abort_and_join_cli(
@@ -797,7 +816,7 @@ fn selected_dependency_url_with_snapshot(
                 || canonical_v == crate::runtime::model_openai_base_url(&canonical_d)
         });
     if !is_stale_default
-        && ["dsh", "onebot", "onebot_ws", "relay"]
+        && ["onebot", "onebot_ws", "relay"]
             .iter()
             .filter_map(|name| context.dependency_url(name))
             .any(|selected| value == selected)
@@ -1553,16 +1572,23 @@ mod tests {
     }
 
     #[test]
+    fn retired_dsh_dependency_url_is_not_in_cli_allowlist() {
+        let (_fixture, context) = cli_credential_fixture();
+        assert!(
+            !super::selected_dependency_url(&context, "http://127.0.0.1:2"),
+            "legacy dsh URL must not be accepted in CLI URL allowlist"
+        );
+    }
+
+    #[test]
     fn ticket443_r6_relay_collision_does_not_bypass_model_env_and_healthy_candidate_survives_stale_peer() {
         let (fixture, context) = cli_credential_fixture();
         let d_url = context.dependency_url("model").unwrap().to_string();
-        let dsh_url = context.dependency_url("dsh").unwrap().to_string();
         let onebot_url = context.dependency_url("onebot").unwrap().to_string();
         // Set relay URL equal to baseline model D, then override harness.apiBaseUrl to E != D.
         std::fs::write(
             fixture.0.join("dependencies.json"),
             serde_json::json!({
-                "dsh": dsh_url,
                 "model": d_url,
                 "onebot": onebot_url,
                 "relay": d_url,
@@ -3300,5 +3326,26 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn item10_decode_cli_exit_rejects_empty_stdout_and_preserves_exit0_prose() {
+        let empty = decode_cli_exit("   \n", "", false, "fixture-cli", Some(0)).unwrap_err();
+        assert!(
+            matches!(empty, BackendError::Failed(ref msg) if msg.contains("EMPTY_ANSWER")),
+            "empty stdout must return EMPTY_ANSWER failure, got {empty:?}"
+        );
+        let prose = decode_cli_exit("Error: quota exceeded\nThis is an example.", "", false, "fixture-cli", Some(0))
+            .expect("unstructured exit-0 prose quoting diagnostics must be preserved");
+        assert_eq!(prose, "Error: quota exceeded\nThis is an example.");
+        let typed = decode_cli_exit(
+            r#"{"type":"error","code":"QUOTA_EXCEEDED","message":"quota"}"#,
+            "",
+            false,
+            "fixture-cli",
+            Some(0),
+        )
+        .expect_err("exit-0 typed error payload must fail closed");
+        assert!(matches!(typed, BackendError::Failed(_)), "{typed:?}");
     }
 }

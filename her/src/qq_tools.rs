@@ -349,9 +349,9 @@ impl ApiCall {
 }
 
 #[derive(Debug)]
-struct ApiFailure {
-    message: String,
-    delivery_unknown: bool,
+pub(crate) struct ApiFailure {
+    pub(crate) message: String,
+    pub(crate) delivery_unknown: bool,
 }
 impl From<String> for ApiFailure {
     fn from(message: String) -> Self { Self { message, delivery_unknown: false } }
@@ -433,8 +433,8 @@ impl Api<'_> {
         })
     }
 
-    fn response(&self, call: ApiCall) -> Result<(u16, Value), String> {
-        let reply = self.request(call, false).map_err(|error| error.message)?;
+    fn response(&self, call: ApiCall, send: bool) -> Result<(u16, Value), ApiFailure> {
+        let reply = self.request(call, send)?;
         let body = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
         Ok((reply.status, body))
     }
@@ -597,9 +597,12 @@ fn put(map: &mut Map<String, Value>, key: &str, value: Option<&Value>) {
 /// Reserved2 CLI drafts share the authenticated QQ send endpoint.
 pub(crate) fn send_reserved2_reply(
     context: &RuntimeContext, key: &str, token: &str, text: &str,
-) -> Result<(u16, Value), String> {
-    Api { context, filter_reads: false }.response(ApiCall::post("/api/socialV2/send-message",
-        json!({"key":key,"messages":[text]})).token(token).timeout(300_000).connect_timeout(1000))
+) -> Result<(u16, Value), ApiFailure> {
+    Api { context, filter_reads: false }.response(
+        ApiCall::post("/api/socialV2/send-message", json!({"key":key,"messages":[text]}))
+            .token(token).timeout(300_000).connect_timeout(1000),
+        true,
+    )
 }
 
 // ----- tool execution -------------------------------------------------------------------------------------

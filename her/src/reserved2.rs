@@ -1615,7 +1615,9 @@ impl Hub {
             }
             let token = dispatch_token.clone();
             let wake_claim = json!({"wakeConfig":previous["wakeConfig"],"lastWakeReason":previous["lastWakeReason"]});
-            let queued_route = if pipeline::pinned_cli_backend(&cfg2, &key).is_some() {
+            let queued_route = if !turn_engine::stored_harness_override(&context, &key)
+                && pipeline::pinned_cli_backend(&cfg2, &key).is_some()
+            {
                 turn_engine::TurnRoute::Cli
             } else {
                 turn_engine::TurnRoute::PendingHarness

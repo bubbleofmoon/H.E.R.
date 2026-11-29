@@ -374,13 +374,7 @@ impl RuntimeContext {
             };
             dependencies.insert(name.to_string(), url.to_string());
         }
-        if let Some(value) = dependency_object.get("dsh") {
-            let url = value
-                .as_str()
-                .filter(|url| is_loopback_http_endpoint(url))
-                .ok_or("runtime dependencies must use local test endpoints")?;
-            dependencies.insert("dsh".to_string(), url.to_string());
-        }
+        // Tolerate an optional legacy "dsh" key in dependencies.json without validating or storing it.
         if let Some(value) = dependency_object.get("relay") {
             let endpoint = value.as_str().filter(|url| is_loopback_http_endpoint(url))
                 .ok_or("runtime relay dependency must use a local endpoint")?;
@@ -2505,7 +2499,7 @@ pub(crate) mod tests {
         assert_eq!(legacy_shape.dependency_url("onebot_ws"), None);
         assert_eq!(
             legacy_shape.health_metadata()["dependencyNames"],
-            json!(["dsh", "model", "onebot"])
+            json!(["model", "onebot"])
         );
 
         fs::write(
@@ -2521,7 +2515,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             with_websocket.health_metadata()["dependencyNames"],
-            json!(["dsh", "model", "onebot", "onebot_ws"])
+            json!(["model", "onebot", "onebot_ws"])
         );
         assert!(!with_websocket.health_metadata().to_string().contains("43104"));
 
@@ -2653,8 +2647,6 @@ pub(crate) mod tests {
             );
         }
         for (field, bad_url) in [
-            ("dsh", "https://api.example.com/v1"),
-            ("dsh", "http://127.0.0.1:43101/path"),
             ("onebot", "https://api.example.com/v1"),
             ("onebot", "http://127.0.0.1:43103/path"),
             ("relay", "https://api.example.com/v1"),
@@ -3315,13 +3307,15 @@ pub(crate) mod tests {
         assert_eq!(context.dependency_url("model"), Some("http://127.0.0.1:43102"));
         assert_eq!(context.dependency_url("onebot"), Some("http://127.0.0.1:43103"));
 
-        // Existing configs carrying a legacy optional "dsh" field still boot cleanly.
+        // Existing configs carrying a legacy optional "dsh" field still boot cleanly without validating or storing it.
         fs::write(
             root.join("dependencies.json"),
-            r#"{"dsh":"http://127.0.0.1:43101","model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+            r#"{"dsh":"legacy-unvalidated","model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
         )
         .unwrap();
-        assert!(RuntimeContext::from_root(&root).is_ok());
+        let legacy_ctx = RuntimeContext::from_root(&root)
+            .expect("legacy dsh field must be ignored without validation");
+        assert!(legacy_ctx.dependency_url("dsh").is_none());
         cleanup(&root);
     }
 }

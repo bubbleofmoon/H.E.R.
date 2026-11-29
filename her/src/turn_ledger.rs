@@ -22,6 +22,10 @@ const STORAGE_ERROR: &str = "turn ledger storage is unavailable";
 pub(crate) const REPORTED_MAX: usize = 500;
 
 pub fn now_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(now) = crate::console::test_clock::now() {
+        return now;
+    }
     crate::parity_clock::now_ms() as i64
 }
 
@@ -31,6 +35,14 @@ fn db_err(error: rusqlite::Error) -> String {
 
 fn open_write(context: &RuntimeContext) -> Result<Connection, String> {
     crate::harness::store::open_write_connection(context)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RESTORE_LIVE_SNAPSHOT_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&RuntimeContext)>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_MIGRATION_MISS_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn open_read_only_migrated(context: &RuntimeContext) -> Result<Option<Connection>, String> {
@@ -566,13 +578,34 @@ pub(crate) fn ensure_migrated_if_legacy(context: &RuntimeContext) -> Result<(), 
     Ok(())
 }
 
-/// Read raw JSONL records from a legacy unmigrated `turn-ledger.jsonl`.
-fn read_legacy_jsonl_records(context: &RuntimeContext) -> Result<Vec<Value>, String> {
-    let text = context
+enum ReadSource {
+    Sqlite(Connection),
+    LegacyJsonl(Vec<Value>),
+}
+
+/// Open SQLite v3 read-only when migrated, or read legacy `turn-ledger.jsonl`.
+/// If `open_read_only_if_migrated` returns `Ok(None)` and `turn-ledger.jsonl` is absent,
+/// re-check `open_read_only_if_migrated` once in case migration just committed and retired it.
+fn open_read_source(context: &RuntimeContext) -> Result<ReadSource, String> {
+    if let Some(conn) = open_read_only_migrated(context)? {
+        return Ok(ReadSource::Sqlite(conn));
+    }
+    #[cfg(test)]
+    if let Some(mut hook) = AFTER_MIGRATION_MISS_HOOK.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+    if let Some(text) = context
         .read_optional_text(RuntimeArea::Data, LEGACY_LEDGER_FILE)
         .map_err(str::to_string)?
-        .unwrap_or_default();
-    crate::runtime::parse_evidence_jsonl(&text, LEGACY_LEDGER_FILE, "回合账本行损坏")
+    {
+        let records =
+            crate::runtime::parse_evidence_jsonl(&text, LEGACY_LEDGER_FILE, "回合账本行损坏")?;
+        return Ok(ReadSource::LegacyJsonl(records));
+    }
+    if let Some(conn) = open_read_only_migrated(context)? {
+        return Ok(ReadSource::Sqlite(conn));
+    }
+    Ok(ReadSource::LegacyJsonl(Vec::new()))
 }
 
 fn load_turns_from_conn(conn: &Connection, filter_sql: Option<(&str, &dyn rusqlite::ToSql)>) -> Result<Vec<Turn>, String> {
@@ -786,29 +819,26 @@ fn load_replacements_from_conn(conn: &Connection) -> Result<Vec<Replacement>, St
 }
 
 pub(crate) fn read_turns(context: &RuntimeContext) -> Result<Vec<Turn>, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        return load_turns_from_conn(&conn, None);
+    match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => load_turns_from_conn(&conn, None),
+        ReadSource::LegacyJsonl(records) => Ok(fold(&records).0),
     }
-    let records = read_legacy_jsonl_records(context)?;
-    Ok(fold(&records).0)
 }
 
 pub(crate) fn read_turn(context: &RuntimeContext, id: &str) -> Result<Option<Turn>, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        return Ok(load_turns_from_conn(&conn, Some(("id=?1", &id)))?.into_iter().next());
+    match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => Ok(load_turns_from_conn(&conn, Some(("id=?1", &id)))?.into_iter().next()),
+        ReadSource::LegacyJsonl(records) => Ok(fold(&records).0.into_iter().find(|t| t.id == id)),
     }
-    let records = read_legacy_jsonl_records(context)?;
-    Ok(fold(&records).0.into_iter().find(|t| t.id == id))
 }
 
 pub(crate) fn read_turns_and_replacements(
     context: &RuntimeContext,
 ) -> Result<(Vec<Turn>, Vec<Replacement>), String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        return Ok((load_turns_from_conn(&conn, None)?, load_replacements_from_conn(&conn)?));
+    match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => Ok((load_turns_from_conn(&conn, None)?, load_replacements_from_conn(&conn)?)),
+        ReadSource::LegacyJsonl(records) => Ok(fold(&records)),
     }
-    let records = read_legacy_jsonl_records(context)?;
-    Ok(fold(&records))
 }
 
 /// Read distinct recent conversations and one page of turns for `/api/inspector/conversations`
@@ -821,7 +851,8 @@ pub(crate) fn inspector_conversations_and_page(
     limit: usize,
 ) -> Result<(Vec<String>, Vec<Turn>, bool), (u16, String)> {
     let unavailable = || (503, "turn ledger is unavailable".to_string());
-    if let Some(conn) = open_read_only_migrated(context).map_err(|_| unavailable())? {
+    let records = match open_read_source(context).map_err(|_| unavailable())? {
+        ReadSource::Sqlite(conn) => {
         let mut stmt = conn
             .prepare(
                 "SELECT key FROM (
@@ -934,10 +965,12 @@ pub(crate) fn inspector_conversations_and_page(
         let has_more = rows.len() > limit;
         rows.truncate(limit);
         return Ok((keys, rows, has_more));
-    }
+        }
+        ReadSource::LegacyJsonl(records) => records,
+    };
 
     // Legacy unmigrated fallback (read-only)
-    let turns = fold(&read_legacy_jsonl_records(context).map_err(|_| unavailable())?).0;
+    let turns = fold(&records).0;
     let mut seen = HashSet::new();
     let mut keys = Vec::new();
     let mut matching = Vec::new();
@@ -968,24 +1001,28 @@ pub(crate) fn inspector_conversations_and_page(
 }
 
 pub(crate) fn is_idle(context: &RuntimeContext) -> Result<bool, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        let busy: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM turn_ledger_turns
-                 WHERE state IN ('begun','attempted','running','paused')
-                    OR (reattaching=1 AND state NOT IN ('completed','failed','cancelled','abandoned','resumed','resolved')))",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        return Ok(!busy);
+    match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => {
+            let busy: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM turn_ledger_turns
+                     WHERE state IN ('begun','attempted','running','paused')
+                        OR (reattaching=1 AND state NOT IN ('completed','failed','cancelled','abandoned','resumed','resolved')))",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            Ok(!busy)
+        }
+        ReadSource::LegacyJsonl(records) => {
+            let (turns, _) = fold(&records);
+            Ok(!turns.iter().any(|turn| {
+                turn.state.is_open()
+                    || turn.state == State::Paused
+                    || (turn.reattaching && !turn.state.is_final())
+            }))
+        }
     }
-    let (turns, _) = fold(&read_legacy_jsonl_records(context)?);
-    Ok(!turns.iter().any(|turn| {
-        turn.state.is_open()
-            || turn.state == State::Paused
-            || (turn.reattaching && !turn.state.is_final())
-    }))
 }
 
 #[cfg(test)]
@@ -1038,37 +1075,39 @@ pub(crate) fn insert_restored_turn(
 
 #[cfg(test)]
 pub(crate) fn read_resets(context: &RuntimeContext) -> Result<Vec<ResetRecord>, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        let mut stmt = conn
-            .prepare("SELECT at, key, why, policy, mode FROM turn_ledger_resets ORDER BY seq ASC")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                let policy_raw: Option<String> = r.get(3)?;
-                Ok(ResetRecord {
-                    at: r.get(0)?,
-                    key: r.get(1)?,
-                    why: r.get(2)?,
-                    policy: policy_raw.and_then(|s| serde_json::from_str(&s).ok()),
-                    mode: r.get(4)?,
+    match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => {
+            let mut stmt = conn
+                .prepare("SELECT at, key, why, policy, mode FROM turn_ledger_resets ORDER BY seq ASC")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let policy_raw: Option<String> = r.get(3)?;
+                    Ok(ResetRecord {
+                        at: r.get(0)?,
+                        key: r.get(1)?,
+                        why: r.get(2)?,
+                        policy: policy_raw.and_then(|s| serde_json::from_str(&s).ok()),
+                        mode: r.get(4)?,
+                    })
                 })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            Ok(rows)
+        }
+        ReadSource::LegacyJsonl(records) => Ok(records
+            .into_iter()
+            .filter(|r| r.get("k").and_then(Value::as_str) == Some("reset"))
+            .map(|r| ResetRecord {
+                at: r.get("t").and_then(Value::as_i64).unwrap_or(0),
+                key: r.get("key").and_then(Value::as_str).unwrap_or_default().to_string(),
+                why: r.get("why").and_then(Value::as_str).map(str::to_string),
+                policy: r.get("policy").cloned(),
+                mode: r.get("mode").and_then(Value::as_str).map(str::to_string),
             })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        return Ok(rows);
+            .collect()),
     }
-    Ok(read_legacy_jsonl_records(context)?
-        .into_iter()
-        .filter(|r| r.get("k").and_then(Value::as_str) == Some("reset"))
-        .map(|r| ResetRecord {
-            at: r.get("t").and_then(Value::as_i64).unwrap_or(0),
-            key: r.get("key").and_then(Value::as_str).unwrap_or_default().to_string(),
-            why: r.get("why").and_then(Value::as_str).map(str::to_string),
-            policy: r.get("policy").cloned(),
-            mode: r.get("mode").and_then(Value::as_str).map(str::to_string),
-        })
-        .collect())
 }
 
 pub(crate) fn open_turn_for_epoch_since_reset(
@@ -1076,7 +1115,8 @@ pub(crate) fn open_turn_for_epoch_since_reset(
     key: &str,
     epoch: &str,
 ) -> Result<Option<String>, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
+    let records = match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => {
         let mut stmt = conn
             .prepare(
                 "SELECT seq, key, policy, mode FROM turn_ledger_resets
@@ -1109,8 +1149,9 @@ pub(crate) fn open_turn_for_epoch_since_reset(
             .rev()
             .find(|t| t.key == key && t.state.is_open() && t.epochs.iter().any(|e| e == epoch))
             .map(|t| t.id.clone()));
-    }
-    let records = read_legacy_jsonl_records(context)?;
+        }
+        ReadSource::LegacyJsonl(records) => records,
+    };
     let after_reset = records.iter().rposition(|r| is_reset_of(r, key)).map_or(0, |i| i + 1);
     let (turns, _) = fold(&records[after_reset..]);
     Ok(turns
@@ -1167,33 +1208,33 @@ pub fn is_reset_of(record: &Value, key: &str) -> bool {
 }
 
 pub fn reset_count(context: &RuntimeContext, key: &str) -> Result<usize, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        let mut stmt = conn
-            .prepare("SELECT key, policy, mode FROM turn_ledger_resets WHERE key=?1 OR key='*' OR key=?2")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![key, POLICY_RESET], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(db_err)?;
-        let mut count = 0usize;
-        for row in rows {
-            let (r_key, policy_raw, mode) = row.map_err(db_err)?;
-            let policy = policy_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            if is_reset_match(&r_key, policy.as_ref(), mode.as_deref(), key) {
-                count += 1;
+    let records = match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => {
+            let mut stmt = conn
+                .prepare("SELECT key, policy, mode FROM turn_ledger_resets WHERE key=?1 OR key='*' OR key=?2")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![key, POLICY_RESET], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            let mut count = 0usize;
+            for row in rows {
+                let (r_key, policy_raw, mode) = row.map_err(db_err)?;
+                let policy = policy_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                if is_reset_match(&r_key, policy.as_ref(), mode.as_deref(), key) {
+                    count += 1;
+                }
             }
+            return Ok(count);
         }
-        return Ok(count);
-    }
-    Ok(read_legacy_jsonl_records(context)?
-        .iter()
-        .filter(|r| is_reset_of(r, key))
-        .count())
+        ReadSource::LegacyJsonl(records) => records,
+    };
+    Ok(records.iter().filter(|r| is_reset_of(r, key)).count())
 }
 
 pub(crate) fn epoch_ended_since(
@@ -1201,43 +1242,45 @@ pub(crate) fn epoch_ended_since(
     turn_id: &str,
     key: &str,
 ) -> Result<bool, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        let Some(begun_order) = conn
-            .query_row(
-                "SELECT begun_order FROM turn_ledger_turns WHERE id=?1",
-                [turn_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(db_err)?
-        else {
-            return Ok(false);
-        };
-        let mut stmt = conn
-            .prepare(
-                "SELECT key, policy, mode FROM turn_ledger_resets
-                 WHERE seq > ?1 AND (key=?2 OR key='*' OR key=?3)",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![begun_order, key, POLICY_RESET], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(db_err)?;
-        for row in rows {
-            let (r_key, policy_raw, mode) = row.map_err(db_err)?;
-            let policy = policy_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            if is_reset_match(&r_key, policy.as_ref(), mode.as_deref(), key) {
-                return Ok(true);
+    let records = match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => {
+            let Some(begun_order) = conn
+                .query_row(
+                    "SELECT begun_order FROM turn_ledger_turns WHERE id=?1",
+                    [turn_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(db_err)?
+            else {
+                return Ok(false);
+            };
+            let mut stmt = conn
+                .prepare(
+                    "SELECT key, policy, mode FROM turn_ledger_resets
+                     WHERE seq > ?1 AND (key=?2 OR key='*' OR key=?3)",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![begun_order, key, POLICY_RESET], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let (r_key, policy_raw, mode) = row.map_err(db_err)?;
+                let policy = policy_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                if is_reset_match(&r_key, policy.as_ref(), mode.as_deref(), key) {
+                    return Ok(true);
+                }
             }
+            return Ok(false);
         }
-        return Ok(false);
-    }
-    let records = read_legacy_jsonl_records(context)?;
+        ReadSource::LegacyJsonl(records) => records,
+    };
     Ok(records
         .iter()
         .skip_while(|r| {
@@ -1248,18 +1291,20 @@ pub(crate) fn epoch_ended_since(
 }
 
 pub(crate) fn ledger_covers_at(context: &RuntimeContext, at_ms: i64) -> Result<bool, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        let min_at: Option<i64> = conn
-            .query_row(
-                "SELECT CAST(value AS INTEGER) FROM turn_ledger_meta WHERE key='min_record_at'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        return Ok(min_at.is_some_and(|first| first <= at_ms));
-    }
-    let records = read_legacy_jsonl_records(context)?;
+    let records = match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => {
+            let min_at: Option<i64> = conn
+                .query_row(
+                    "SELECT CAST(value AS INTEGER) FROM turn_ledger_meta WHERE key='min_record_at'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            return Ok(min_at.is_some_and(|first| first <= at_ms));
+        }
+        ReadSource::LegacyJsonl(records) => records,
+    };
     Ok(records
         .iter()
         .filter_map(|r| r.get("t").and_then(Value::as_i64))
@@ -1268,33 +1313,37 @@ pub(crate) fn ledger_covers_at(context: &RuntimeContext, at_ms: i64) -> Result<b
 }
 
 pub(crate) fn held_events_of(context: &RuntimeContext, key: &str) -> Result<Vec<String>, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        let mut stmt = conn
-            .prepare("SELECT event_key FROM turn_ledger_held WHERE conversation=?1 ORDER BY id ASC")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([key], |r| r.get(0))
-            .map_err(db_err)?
-            .collect::<Result<Vec<String>, _>>()
-            .map_err(db_err)?;
-        return Ok(rows);
+    match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => {
+            let mut stmt = conn
+                .prepare("SELECT event_key FROM turn_ledger_held WHERE conversation=?1 ORDER BY id ASC")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([key], |r| r.get(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(db_err)?;
+            Ok(rows)
+        }
+        ReadSource::LegacyJsonl(records) => Ok(held_events(&records, key)),
     }
-    Ok(held_events(&read_legacy_jsonl_records(context)?, key))
 }
 
 pub(crate) fn held_keys(context: &RuntimeContext) -> Result<Vec<String>, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT conversation FROM turn_ledger_held ORDER BY conversation ASC")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |r| r.get(0))
-            .map_err(db_err)?
-            .collect::<Result<Vec<String>, _>>()
-            .map_err(db_err)?;
-        return Ok(rows);
-    }
-    let records = read_legacy_jsonl_records(context)?;
+    let records = match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT conversation FROM turn_ledger_held ORDER BY conversation ASC")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(db_err)?;
+            return Ok(rows);
+        }
+        ReadSource::LegacyJsonl(records) => records,
+    };
     let mut keys: Vec<String> = records
         .iter()
         .filter(|r| r.get("k").and_then(Value::as_str) == Some("held"))
@@ -1310,16 +1359,18 @@ pub(crate) fn has_ended_hold(
     key: &str,
     event_key: &str,
 ) -> Result<bool, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        return conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM turn_ledger_ended_holds WHERE conversation=?1 AND event_key=?2)",
-                params![key, event_key],
-                |r| r.get(0),
-            )
-            .map_err(db_err);
-    }
-    let records = read_legacy_jsonl_records(context)?;
+    let records = match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => {
+            return conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM turn_ledger_ended_holds WHERE conversation=?1 AND event_key=?2)",
+                    params![key, event_key],
+                    |r| r.get(0),
+                )
+                .map_err(db_err);
+        }
+        ReadSource::LegacyJsonl(records) => records,
+    };
     Ok(records.iter().any(|r| {
         ended_hold(r)
             && r["key"] == key
@@ -1451,7 +1502,7 @@ pub(crate) fn first_reported_in(
 }
 
 /// Snapshot of authoritative live turn-ledger + `recovery_reported` state for `restore.rs`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LiveSnapshot {
     pub turns: Vec<Turn>,
     pub replacements: Vec<Replacement>,
@@ -1474,89 +1525,93 @@ impl LiveSnapshot {
     }
 }
 
-pub(crate) fn snapshot_live(context: &RuntimeContext) -> Result<LiveSnapshot, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        let turns = load_turns_from_conn(&conn, None)?;
-        let replacements = load_replacements_from_conn(&conn)?;
-        let mut resets = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare("SELECT seq, at, key, why, policy, mode FROM turn_ledger_resets ORDER BY seq ASC")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
-                .map_err(db_err)?;
-            for row in rows {
-                resets.push(row.map_err(db_err)?);
-            }
-        }
-        let mut held = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare("SELECT conversation, event_key, at FROM turn_ledger_held ORDER BY id ASC")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map_err(db_err)?;
-            for row in rows {
-                held.push(row.map_err(db_err)?);
-            }
-        }
-        let mut ended_holds = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare("SELECT conversation, event_key, at FROM turn_ledger_ended_holds")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map_err(db_err)?;
-            for row in rows {
-                ended_holds.push(row.map_err(db_err)?);
-            }
-        }
-        let mut reported = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare("SELECT event_key, reported_ms FROM recovery_reported ORDER BY reported_ms ASC, rowid ASC")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(db_err)?;
-            for row in rows {
-                reported.push(row.map_err(db_err)?);
-            }
-        }
-        let next_seq: i64 = conn
-            .query_row(
-                "SELECT CAST(value AS INTEGER) FROM turn_ledger_meta WHERE key='next_seq'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?
-            .unwrap_or(0);
-        let min_record_at: Option<i64> = conn
-            .query_row(
-                "SELECT CAST(value AS INTEGER) FROM turn_ledger_meta WHERE key='min_record_at'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
+fn snapshot_live_from_conn(conn: &Connection) -> Result<LiveSnapshot, String> {
+    let turns = load_turns_from_conn(conn, None)?;
+    let replacements = load_replacements_from_conn(conn)?;
+    let mut resets = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT seq, at, key, why, policy, mode FROM turn_ledger_resets ORDER BY seq ASC")
             .map_err(db_err)?;
-        return Ok(LiveSnapshot {
-            turns,
-            replacements,
-            resets,
-            held,
-            ended_holds,
-            reported,
-            next_seq,
-            min_record_at,
-        });
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .map_err(db_err)?;
+        for row in rows {
+            resets.push(row.map_err(db_err)?);
+        }
     }
+    let mut held = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT conversation, event_key, at FROM turn_ledger_held ORDER BY id ASC")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(db_err)?;
+        for row in rows {
+            held.push(row.map_err(db_err)?);
+        }
+    }
+    let mut ended_holds = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT conversation, event_key, at FROM turn_ledger_ended_holds")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(db_err)?;
+        for row in rows {
+            ended_holds.push(row.map_err(db_err)?);
+        }
+    }
+    let mut reported = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT event_key, reported_ms FROM recovery_reported ORDER BY reported_ms ASC, rowid ASC")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(db_err)?;
+        for row in rows {
+            reported.push(row.map_err(db_err)?);
+        }
+    }
+    let next_seq: i64 = conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM turn_ledger_meta WHERE key='next_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?
+        .unwrap_or(0);
+    let min_record_at: Option<i64> = conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM turn_ledger_meta WHERE key='min_record_at'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    Ok(LiveSnapshot {
+        turns,
+        replacements,
+        resets,
+        held,
+        ended_holds,
+        reported,
+        next_seq,
+        min_record_at,
+    })
+}
+
+pub(crate) fn snapshot_live(context: &RuntimeContext) -> Result<LiveSnapshot, String> {
+    let records = match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => return snapshot_live_from_conn(&conn),
+        ReadSource::LegacyJsonl(records) => records,
+    };
     // Pre-migration destination: capture any legacy turn-ledger.jsonl and recovery-reported.json.
     let mut snap = LiveSnapshot::default();
-    let records = read_legacy_jsonl_records(context)?;
     let mut seq = 0i64;
     for r in &records {
         if let Some(t) = r.get("t").and_then(Value::as_i64) {
@@ -1652,6 +1707,8 @@ pub(crate) fn snapshot_live(context: &RuntimeContext) -> Result<LiveSnapshot, St
                 snap.reported.push((event_key, (idx as i64) + 1));
             }
         }
+    } else if let Some(conn) = open_read_only_migrated(context)? {
+        return snapshot_live_from_conn(&conn);
     }
     Ok(snap)
 }
@@ -1663,6 +1720,10 @@ pub(crate) fn restore_live_snapshot(
     snapshot: &LiveSnapshot,
     archive_has_conversations: bool,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(mut hook) = RESTORE_LIVE_SNAPSHOT_HOOK.with(|h| h.borrow_mut().take()) {
+        hook(context);
+    }
     let mut extra_reported: Vec<String> = Vec::new();
     let reported_path = context.resolve_path(RuntimeArea::Data, LEGACY_REPORTED_FILE, PathIntent::ReadOptionalFile)?;
     let has_extracted_reported = std::fs::symlink_metadata(&reported_path).is_ok();
@@ -1930,7 +1991,7 @@ pub fn mint_id(prefix: &str) -> String {
     format!("{prefix}{}", &hex[..24])
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum State {
     Begun,
     Attempted,
@@ -1995,7 +2056,7 @@ impl State {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Attempt {
     pub rpc_id: String,
     pub session_id: String,
@@ -2005,7 +2066,7 @@ pub struct Attempt {
     pub layers: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Turn {
     pub id: String,
     pub key: String,
@@ -2113,7 +2174,7 @@ impl Turn {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Replacement {
     pub key: String,
     pub old_session: String,
@@ -2393,6 +2454,14 @@ impl Recorder {
 
     pub fn started(&self) -> Result<(), String> {
         self.put(json!({"k": "started"}))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn started_at(&self, at_ms: i64) -> Result<(), String> {
+        apply_json_record(
+            &self.context,
+            &json!({"k": "started", "turn": self.id, "t": at_ms}),
+        )
     }
 
     pub(crate) fn set_budget(&self, at: i64, deadline: i64, cap_ms: i64, ceiling: i64) -> Result<(), String> {
@@ -2791,23 +2860,26 @@ pub fn blocking_turn<'a>(turns: &'a [Turn], key: &str) -> Option<&'a Turn> {
 }
 
 pub(crate) fn blocking_turn_for(context: &RuntimeContext, key: &str) -> Result<Option<Turn>, String> {
-    if let Some(conn) = open_read_only_migrated(context)? {
-        let id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM turn_ledger_turns
-                 WHERE key=?1 AND state IN ('begun','attempted','running','paused')
-                 ORDER BY begun_order ASC LIMIT 1",
-                [key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        return match id {
-            Some(id) => Ok(load_turns_from_conn(&conn, Some(("id=?1", &id)))?.into_iter().next()),
-            None => Ok(None),
-        };
-    }
-    let (turns, _) = fold(&read_legacy_jsonl_records(context)?);
+    let records = match open_read_source(context)? {
+        ReadSource::Sqlite(conn) => {
+            let id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM turn_ledger_turns
+                     WHERE key=?1 AND state IN ('begun','attempted','running','paused')
+                     ORDER BY begun_order ASC LIMIT 1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            return match id {
+                Some(id) => Ok(load_turns_from_conn(&conn, Some(("id=?1", &id)))?.into_iter().next()),
+                None => Ok(None),
+            };
+        }
+        ReadSource::LegacyJsonl(records) => records,
+    };
+    let (turns, _) = fold(&records);
     Ok(blocking_turn(&turns, key).cloned())
 }
 
@@ -3218,5 +3290,51 @@ mod tests {
         assert_eq!(repl_count, 1);
         drop(conn);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn item17_read_only_rechecks_sqlite_when_migration_retires_legacy_files() {
+        let (root1, ctx1) = ledger_root("her-item17-race-turns-");
+        std::fs::write(
+            root1.join("data/turn-ledger.jsonl"),
+            format!(
+                "{}\n",
+                json!({"k":"begun","turn":"t-race-1","t":100,"key":"group:1","backend":"harness","mode":"reserved2","reason":"atMention","epoch":"e1","inbound":["group:1|message:1"]})
+            ),
+        )
+        .unwrap();
+        let hook_ctx1 = ctx1.clone();
+        AFTER_MIGRATION_MISS_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let _ = crate::harness::store::Store::open(&hook_ctx1).unwrap();
+            }));
+        });
+        let blocking = blocking_turn_for(&ctx1, "group:1").unwrap();
+        std::fs::remove_dir_all(&root1).unwrap();
+        assert_eq!(
+            blocking.as_ref().map(|t| t.id.as_str()),
+            Some("t-race-1"),
+            "blocking_turn_for must re-check SQLite v3 after concurrent migration retires turn-ledger.jsonl"
+        );
+
+        let (root2, ctx2) = ledger_root("her-item17-race-reported-");
+        std::fs::write(
+            root2.join("data/recovery-reported.json"),
+            r#"["group:1|message:race-1"]"#,
+        )
+        .unwrap();
+        let hook_ctx2 = ctx2.clone();
+        AFTER_MIGRATION_MISS_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let _ = crate::harness::store::Store::open(&hook_ctx2).unwrap();
+            }));
+        });
+        let snap = snapshot_live(&ctx2).unwrap();
+        std::fs::remove_dir_all(&root2).unwrap();
+        assert!(
+            snap.reported.iter().any(|(k, _)| k == "group:1|message:race-1"),
+            "snapshot_live must re-check SQLite v3 after concurrent migration retires recovery-reported.json: {:?}",
+            snap.reported
+        );
     }
 }

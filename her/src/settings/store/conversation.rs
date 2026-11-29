@@ -103,19 +103,27 @@ fn read_values(conn: &Connection) -> Result<Vec<Stored>, String> {
 /// does not keep, or a store that cannot be read. The caller then reads the global setting; a store problem never fails a
 /// turn. It never writes, migrates or creates the store, and takes no gate.
 pub(crate) fn conversation_value(context: &RuntimeContext, conversation: &str, key: &str) -> Option<Value> {
-    let setting = find_conversation(key)?;
+    let setting = find_conversation(key);
+    if setting.is_none() && key != "conversation.engine" {
+        return None;
+    }
     let conversation = canonical_conversation(conversation)?;
+    let stored_key = setting.map_or(key, |s| s.key);
     let text = read_store(context, |conn| {
         let Some(conn) = conn else { return Ok(None) };
         if schema_version_checked(conn)? < 2 {
             return Ok(None);
         }
-        Ok(stored_row_sqlite(conn, &conversation, setting.key)
+        Ok(stored_row_sqlite(conn, &conversation, stored_key)
             .map_err(InspectError::from_sqlite)?
             .map(|(text, _)| text))
     })
     .ok()??;
-    serde_json::from_str::<Value>(&text).ok().and_then(|value| setting.global.storable(&value))
+    let parsed = serde_json::from_str::<Value>(&text).ok()?;
+    match setting {
+        Some(setting) => setting.global.storable(&parsed),
+        None => parsed.as_str().map(|s| Value::String(s.to_string())),
+    }
 }
 
 fn stored_row_sqlite(

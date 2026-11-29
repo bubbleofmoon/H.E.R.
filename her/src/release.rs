@@ -484,12 +484,12 @@ fn approval_installation(context: &RuntimeContext) -> Result<InstallRoot, String
 /// Canonical lock acquisition hierarchy across release, turn, and configuration gates:
 ///
 /// 1. `runtime/data/locks/update-restore.lock` (`restore_gate`)
-/// 2. `locks/turn-update.lock`
-/// 3. `locks/release-check.lock` (`release_check_gate`)
+/// 2. `locks/turn-update.lock` (`turn_guard`)
+/// 3. `locks/release-check.lock` (`release_check_gate`) / `locks/engine-{key}.lock` (`turn_gate`, after `turn-update.lock`; never held with `release-check.lock`)
 /// 4. `locks/social-v2.lock` (`SOCIAL_STATE_GATE` / `social_state::acquire_config_gate` / `conversation_state::acquire`)
 ///
 /// Every caller across `release.rs`, `update.rs`, `handover.rs`, `dependency_upgrade.rs`,
-/// `engine_switch.rs`, `restore.rs`, `console.rs`, and `chat.rs` acquires locks strictly in
+/// `turn_engine.rs`, `restore.rs`, `console.rs`, and `chat.rs` acquires locks strictly in
 /// ascending order (`1 -> 2 -> 3 -> 4`) and never waits on a lower-numbered lock while holding
 /// a higher-numbered one. Callers already holding shared `(2) turn-update.lock` (such as
 /// `chat::handle_update_command` via `approve_authorized_under_turn_guard`) acquire `(3) -> (4)`

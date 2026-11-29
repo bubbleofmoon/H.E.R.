@@ -5737,15 +5737,15 @@ fn preset_routes_use_selected_sources_backups_and_user_copies() {
     )
     .expect("update A selected preset through HTTP");
     let write_a = expect_json(write_a, 200, "A selected preset update");
-    assert_eq!(write_a["synced"], true);
+    assert_eq!(write_a["synced"], false);
     assert_eq!(write_a["requiresRestart"], true);
     assert_eq!(write_a["chars"], updated_a.encode_utf16().count());
     assert_eq!(
-        fs::read_to_string(&installed_a).expect("read updated A installed copy"),
-        preset_yaml(&updated_a)
+        fs::read_to_string(&installed_a).expect("read untouched A installed copy"),
+        preset_yaml(&original_a)
     );
     assert_eq!(
-        fs::read_to_string(&installed_b).expect("read B installed copy after A update"),
+        fs::read_to_string(&installed_b).expect("read untouched B installed copy after A update"),
         preset_yaml(&original_b)
     );
 
@@ -5764,15 +5764,15 @@ fn preset_routes_use_selected_sources_backups_and_user_copies() {
     )
     .expect("update B selected preset through HTTP");
     let write_b = expect_json(write_b, 200, "B selected preset update");
-    assert_eq!(write_b["synced"], true);
+    assert_eq!(write_b["synced"], false);
     assert_eq!(write_b["requiresRestart"], true);
     assert_eq!(
-        fs::read_to_string(&installed_a).expect("read A installed copy after B update"),
-        preset_yaml(&updated_a)
+        fs::read_to_string(&installed_a).expect("read untouched A installed copy after B update"),
+        preset_yaml(&original_a)
     );
     assert_eq!(
-        fs::read_to_string(&installed_b).expect("read updated B installed copy"),
-        preset_yaml(&updated_b)
+        fs::read_to_string(&installed_b).expect("read untouched B installed copy after B update"),
+        preset_yaml(&original_b)
     );
 
     let updated_a_read = http_request(console_a.port, "GET", read_path, Some(token_a), None, None)
@@ -5835,12 +5835,12 @@ fn preset_routes_use_selected_sources_backups_and_user_copies() {
     let restore_a = expect_json(restore_a, 200, "A selected preset restore");
     assert_eq!(restore_a["restoredFrom"], backup_a);
     assert_eq!(
-        fs::read_to_string(&installed_a).expect("read restored A installed copy"),
+        fs::read_to_string(&installed_a).expect("read untouched A installed copy"),
         preset_yaml(&original_a)
     );
     assert_eq!(
-        fs::read_to_string(&installed_b).expect("read B installed copy after A restore"),
-        preset_yaml(&updated_b)
+        fs::read_to_string(&installed_b).expect("read untouched B installed copy after A restore"),
+        preset_yaml(&original_b)
     );
 
     let b_after_restore_a =
@@ -5861,7 +5861,7 @@ fn preset_routes_use_selected_sources_backups_and_user_copies() {
     let restore_b = expect_json(restore_b, 200, "B selected preset restore");
     assert_eq!(restore_b["restoredFrom"], backup_b);
     assert_eq!(
-        fs::read_to_string(&installed_b).expect("read restored B installed copy"),
+        fs::read_to_string(&installed_b).expect("read untouched B installed copy"),
         preset_yaml(&original_b)
     );
 

@@ -1944,6 +1944,64 @@ mod tests {
             assert!(cap >= told + 125_000 + 90_000, "preSleepWaitMs={value}: told {told} ms, cap {cap} ms");
         }
     }
+
+    #[test]
+    fn item13_render_wake_strips_live_identity_fallback() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"ok":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let (root, context) = runtime_fixture("wake-live-identity");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let context = context.with_console_port(port);
+        let cfg = serde_json::json!({
+            "consoleToken": "fixture-token",
+            "ownerQQ": 1,
+            "socialV2": {
+                "wake": {},
+                "context": { "stripFromModelText": ["SECRETBOT"] }
+            }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        let delivery = crate::briefing_delivery::plan(&serde_json::json!({}));
+        let wake = super::render_wake(
+            &context,
+            &cfg,
+            "group:1",
+            "fixture-agent-token",
+            "atMention",
+            "【你的身份】你是 SECRETBOT（12345）",
+            &delivery,
+            false,
+            "turn-1",
+        )
+        .unwrap();
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            !wake.text.contains("SECRETBOT"),
+            "render_wake live_identity fallback must pass through strip_from_model_text: {}",
+            wake.text
+        );
+        assert!(wake.text.contains("【你的身份】你是 【已隐藏】"));
+    }
 }
 
 /// `prepare_dsh_wake_layered`'s error when the session, epoch or briefing generation changed while the wake
@@ -2060,7 +2118,8 @@ pub(crate) fn render_wake(
     let saved_identity = identity_line(&nickname, identity["userId"].as_str().unwrap_or(""));
     let live_identity = if saved_identity.is_empty() {
         prebuilt.lines().find(|line|line.starts_with("【你的身份】"))
-            .map(|line|format!("{line}\n\n")).unwrap_or_default()
+            .map(|line| format!("{}\n\n", crate::model_view::strip_from_model_text(line, cfg)))
+            .unwrap_or_default()
     } else { saved_identity };
     let activity_at = st["lastIncomingAt"].as_i64().unwrap_or(0).max(st["lastAiReplyAt"].as_i64().unwrap_or(0));
     let slang = if cfg.pointer("/slang/enabled") != Some(&json!(false)) {

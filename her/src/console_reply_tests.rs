@@ -476,17 +476,6 @@ mod hf119 {
     fn hf119_superseded_partial_burst_is_settled_and_never_resumed_after_restart() {
         let (root, context, cfg, gateway) = send_fixture(HF94_KEY, 2);
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
-        let turn = crate::turn_ledger::Recorder::begin(
-            &context,
-            HF94_KEY,
-            "dsh",
-            "hf119",
-            &epoch,
-            &[],
-            None,
-        )
-        .unwrap();
-        turn.attempt("hf119-rpc", "hf119-session").unwrap();
         let (incoming, config) = (context.clone(), cfg.clone());
         let mut arrived = false;
         test_clock::install(HF94_T0, move |now| {
@@ -503,6 +492,17 @@ mod hf119 {
             }
         });
         let _clock = Hf94Clock;
+        let turn = crate::turn_ledger::Recorder::begin(
+            &context,
+            HF94_KEY,
+            "dsh",
+            "hf119",
+            &epoch,
+            &[],
+            None,
+        )
+        .unwrap();
+        turn.attempt("hf119-rpc", "hf119-session").unwrap();
         let (_, revised) = send(
             &context,
             &cfg,

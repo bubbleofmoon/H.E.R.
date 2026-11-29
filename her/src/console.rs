@@ -4268,22 +4268,14 @@ fn preset_source_relative(name: &str) -> String {
     format!("dsh/agent-presets/{name}/agent.cordis.yml")
 }
 
-fn preset_installed_relative(name: &str) -> String {
-    format!(".agent-presets/{name}/agent.cordis.yml")
-}
-
-fn preset_installed_exists(context: &RuntimeContext, name: &str) -> bool {
-    context
+fn preset_status_for(context: &RuntimeContext, name: &str) -> Value {
+    let installed = context
         .resolve_path(
-            RuntimeArea::DshUser,
-            &preset_installed_relative(name),
+            RuntimeArea::Resources,
+            &preset_source_relative(name),
             PathIntent::ReadFile,
         )
-        .is_ok()
-}
-
-fn preset_status_for(context: &RuntimeContext, name: &str) -> Value {
-    let installed = preset_installed_exists(context, name);
+        .is_ok();
     crate::preset_prompt::preset_status_with_installed(name, installed)
 }
 
@@ -4407,7 +4399,7 @@ fn handle_preset_post(context: &RuntimeContext, body: &str) -> Result<Value, (u1
             "unchanged": true,
             "chars": prefix.encode_utf16().count(),
             "warnings": crate::preset_prompt::preset_warnings(&prefix),
-            "synced": preset_installed_exists(context, name),
+            "synced": false,
             "requiresRestart": false,
             "status": preset_status_for(context, name),
         }));
@@ -4425,14 +4417,6 @@ fn handle_preset_post(context: &RuntimeContext, body: &str) -> Result<Value, (u1
         }
         return Err((500, format!("写入失败：{e}")));
     }
-    // 同步到安装副本：它和源文件内容一致，**不做仓库内备份** ——
-    // Skip backing up config snapshots outside the editable prompt workspace.
-    let installed = preset_installed_relative(name);
-    if preset_installed_exists(context, name) {
-        if let Ok(bytes) = context.read_file(RuntimeArea::Resources, &src) {
-            let _ = context.write_atomic(RuntimeArea::DshUser, &installed, &bytes);
-        }
-    }
     crate::safe_println!(
         "[console] {name} 预设提示词已保存（{} 字符）{}",
         raw_content.encode_utf16().count(),
@@ -4442,7 +4426,7 @@ fn handle_preset_post(context: &RuntimeContext, body: &str) -> Result<Value, (u1
         "ok": true,
         "chars": raw_content.encode_utf16().count(),
         "warnings": warnings,
-        "synced": preset_installed_exists(context, name),
+        "synced": false,
         "requiresRestart": true,
         "status": preset_status_for(context, name),
     }))
@@ -4490,12 +4474,6 @@ fn handle_preset_restore(context: &RuntimeContext, body: &str) -> Result<Value, 
     context
         .write_atomic(RuntimeArea::Resources, &src, restored.as_bytes())
         .map_err(|e| (500, format!("还原失败：{e}")))?;
-    let installed = preset_installed_relative(name);
-    if preset_installed_exists(context, name) {
-        if let Ok(bytes) = context.read_file(RuntimeArea::Resources, &src) {
-            let _ = context.write_atomic(RuntimeArea::DshUser, &installed, &bytes);
-        }
-    }
     crate::safe_println!("[console] {name} 预设提示词已从备份 {target} 恢复");
     Ok(json!({ "ok": true, "restoredFrom": target, "requiresRestart": true }))
 }
@@ -13843,12 +13821,9 @@ pub(super) mod tests {
 
     fn install_fixture_preset(root: &std::path::Path, content: &str) {
         let source = root.join("resources/dsh/agent-presets/qq-chat-v2/agent.cordis.yml");
-        let installed = root.join("user/dsh/.agent-presets/qq-chat-v2/agent.cordis.yml");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
         let yaml = fixture_preset_yaml(content);
         std::fs::write(source, &yaml).unwrap();
-        std::fs::write(installed, yaml).unwrap();
     }
 
     fn initialize_fixture_memory_database(context: &RuntimeContext) -> rusqlite::Connection {
@@ -18604,8 +18579,15 @@ pub(super) mod tests {
         let (write_b_status, write_b) = http_json(port_b, "POST", "/api/preset/sim-prompt", token_b, Some(&update_b));
         assert_eq!(write_a_status, 200, "A preset write should succeed: {write_a}");
         assert_eq!(write_b_status, 200, "B preset write should succeed: {write_b}");
-        assert_eq!(write_a["synced"], true);
-        assert_eq!(write_b["synced"], true);
+        assert_eq!(write_a["synced"], false);
+        assert_eq!(write_b["synced"], false);
+        for root in [&root_a.0, &root_b.0] {
+            let installed = root.join("user/dsh/.agent-presets/qq-chat-v2/agent.cordis.yml");
+            assert!(
+                !installed.exists(),
+                "POST /api/preset/sim-prompt must not write live DSH user files"
+            );
+        }
 
         let (backups_a_status, backups_a) = http_json(
             port_a, "GET", "/api/preset/sim-prompt/backups?preset=qq-chat-v2", token_a, None,
@@ -18640,9 +18622,11 @@ pub(super) mod tests {
             let source = root.join("resources/dsh/agent-presets/qq-chat-v2/agent.cordis.yml");
             let installed = root.join("user/dsh/.agent-presets/qq-chat-v2/agent.cordis.yml");
             let source_content = std::fs::read_to_string(source).unwrap();
-            let installed_content = std::fs::read_to_string(installed).unwrap();
             assert_eq!(crate::preset_prompt::extract_prefix(&source_content).unwrap(), expected);
-            assert_eq!(source_content, installed_content);
+            assert!(
+                !installed.exists(),
+                "restore must not write live DSH user files"
+            );
             assert!(root.join("data/preset-backups").is_dir());
         }
         server_a.join().unwrap();
