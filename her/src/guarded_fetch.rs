@@ -150,166 +150,63 @@ where
 
 // ----- address policy (JS isPrivateIp / resolveSafeAddresses) --------------------------------------------------------
 
-fn ipv4_text(num: u32) -> String {
-    format!(
-        "{}.{}.{}.{}",
-        num >> 24,
-        (num >> 16) & 255,
-        (num >> 8) & 255,
-        num & 255
-    )
+fn is_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 10
+        || a == 127
+        || a == 0
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 198 && (18..=19).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || a >= 224
 }
 
-fn is_hex_group(s: &str) -> bool {
-    (1..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+fn ipv4_from_segments(hi: u16, lo: u16) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::from(((hi as u32) << 16) | (lo as u32))
 }
 
-fn is_dotted(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn ipv4_from_last32(lower: &str) -> Option<String> {
-    let parts: Vec<&str> = lower.split(':').collect();
-    if parts.len() < 2 {
-        return None;
+fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = v6.segments();
+    if s[0] == 0x2002 {
+        return Some(ipv4_from_segments(s[1], s[2]));
     }
-    let last = parts[parts.len() - 1];
-    let second = parts[parts.len() - 2];
-    if is_dotted(last) {
-        return Some(last.to_string());
+    match s {
+        [0, 0, 0, 0, 0, 0xffff, hi, lo]
+        | [0, 0, 0, 0, 0xffff, 0, hi, lo]
+        | [0, 0, 0, 0, 0, 0, hi, lo]
+        | [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] => Some(ipv4_from_segments(hi, lo)),
+        _ => None,
     }
-    if is_hex_group(second) && is_hex_group(last) {
-        let num = (u32::from_str_radix(second, 16).ok()? << 16)
-            | u32::from_str_radix(last, 16).ok()?;
-        return Some(ipv4_text(num));
-    }
-    None
-}
-
-fn embedded_ipv4(h: &str) -> Option<String> {
-    let lower = h.to_ascii_lowercase();
-    if !lower.contains(':') {
-        return None;
-    }
-    let tail_start = lower
-        .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .map_or(0, |i| i + 1);
-    if is_dotted(&lower[tail_start..]) {
-        return Some(lower[tail_start..].to_string());
-    }
-    if let Some(rest) = lower.strip_prefix("::") {
-        let rest = rest.strip_prefix("ffff:").unwrap_or(rest);
-        if let Some((a, b)) = rest.split_once(':') {
-            if is_hex_group(a) && is_hex_group(b) {
-                let num =
-                    (u32::from_str_radix(a, 16).ok()? << 16) | u32::from_str_radix(b, 16).ok()?;
-                return Some(ipv4_text(num));
-            }
-        }
-        if let Some(embedded) = ipv4_from_last32(&lower) {
-            return Some(embedded);
-        }
-    }
-    if lower.starts_with("64:ff9b") {
-        if let Some(embedded) = ipv4_from_last32(&lower) {
-            return Some(embedded);
-        }
-    }
-    if let Some(rest) = lower.strip_prefix("64:ff9b:") {
-        let rest = rest.strip_prefix("::").unwrap_or(rest);
-        if is_dotted(rest) {
-            return Some(rest.to_string());
-        }
-        if let Some((a, b)) = rest.split_once(':') {
-            if is_hex_group(a) && is_hex_group(b) {
-                let num =
-                    (u32::from_str_radix(a, 16).ok()? << 16) | u32::from_str_radix(b, 16).ok()?;
-                return Some(ipv4_text(num));
-            }
-        }
-    }
-    None
-}
-
-fn canonical_ipv6(text: &str) -> Option<String> {
-    let url = Url::parse(&format!("http://[{text}]/")).ok()?;
-    let host = url.host_str()?;
-    Some(
-        host.trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string(),
-    )
 }
 
 /// JS `isPrivateIp`: anything that is not a valid public unicast literal is "private".
 pub fn is_private_ip(ip: &str) -> bool {
-    let lowered = ip.to_ascii_lowercase();
-    let stripped = lowered.strip_prefix('[').unwrap_or(&lowered);
+    let stripped = ip.strip_prefix('[').unwrap_or(ip);
     let h = stripped.strip_suffix(']').unwrap_or(stripped);
     if h.contains('%') {
         return true;
     }
-    if h.parse::<std::net::Ipv4Addr>().is_ok() {
-        let p: Vec<u32> = h.split('.').map(|s| s.parse().unwrap_or(0)).collect();
-        return p[0] == 10
-            || p[0] == 127
-            || p[0] == 0
-            || (p[0] == 169 && p[1] == 254)
-            || (p[0] == 172 && (16..=31).contains(&p[1]))
-            || (p[0] == 192 && p[1] == 168)
-            || (p[0] == 100 && (64..=127).contains(&p[1]))
-            || (p[0] == 198 && (18..=19).contains(&p[1]))
-            || (p[0] == 192 && p[1] == 0 && p[2] == 0)
-            || p[0] >= 224;
+    if let Ok(v4) = h.parse::<std::net::Ipv4Addr>() {
+        return is_private_ipv4(v4);
     }
-    if h.parse::<std::net::Ipv6Addr>().is_err() {
-        return true;
-    }
-    let Some(h) = canonical_ipv6(h) else {
+    let Ok(v6) = h.parse::<std::net::Ipv6Addr>() else {
         return true;
     };
-    let h = h.as_str();
-    if h == "::" || h == "::1" || h.starts_with("fc") || h.starts_with("fd") {
-        return true;
-    }
-    let b = h.as_bytes();
-    if b.len() >= 3
-        && b[0] == b'f'
-        && b[1] == b'e'
-        && matches!(b[2], b'8' | b'9' | b'a' | b'b' | b'c' | b'd' | b'e' | b'f')
+    let s = v6.segments();
+    if s == [0; 8]
+        || s == [0, 0, 0, 0, 0, 0, 0, 1]
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xff80) == 0xfe80
+        || (s[0] & 0xff00) == 0xff00
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+        || (s[0] == 0x2001 && matches!(s[1], 0x0db8 | 0x0002 | 0x0010 | 0x0020))
     {
         return true;
     }
-    if h.starts_with("64:ff9b:1:") {
-        return true;
-    }
-    if let Some(embedded) = embedded_ipv4(h) {
-        return is_private_ip(&embedded);
-    }
-    if h.starts_with("2001:db8")
-        || h.starts_with("2001:2:")
-        || h.starts_with("2001:10:")
-        || h.starts_with("2001:20:")
-    {
-        return true;
-    }
-    if let Some(rest) = h.strip_prefix("2002:") {
-        let mut groups = rest.splitn(3, ':');
-        if let (Some(a), Some(b), Some(_)) = (groups.next(), groups.next(), groups.next()) {
-            if is_hex_group(a) && is_hex_group(b) {
-                let num = (u32::from_str_radix(a, 16).unwrap_or(0) << 16)
-                    | u32::from_str_radix(b, 16).unwrap_or(0);
-                if is_private_ip(&ipv4_text(num)) {
-                    return true;
-                }
-            }
-        }
-    }
-    h.starts_with("ff")
+    embedded_ipv4(v6).is_some_and(is_private_ipv4)
 }
 
 pub fn ip_allowed(ip: IpAddr) -> bool {
@@ -708,7 +605,7 @@ pub(crate) fn build_curl_command(
         ));
     }
     if let Some(body) = &transfer.body {
-        config.push_str(&format!("data-binary = {}\n", config_quote(body)));
+        config.push_str(&format!("data-raw = {}\n", config_quote(body)));
     }
     Ok((command, config))
 }
@@ -1557,7 +1454,7 @@ mod tests {
         );
         assert!(config.contains("url = \"https://cdn.test/a.png?token=secret\""));
         assert!(config.contains("header = \"x-api-key: secret-key-value\""));
-        assert!(config.contains("data-binary = \"{\\\"q\\\":1}\""));
+        assert!(config.contains("data-raw = \"{\\\"q\\\":1}\""));
 
         let key = |name: &str| {
             if cfg!(windows) {
@@ -1590,5 +1487,47 @@ mod tests {
         let mut cursor = std::io::Cursor::new(huge);
         let end = read_response(&mut cursor, &mut |_| Flow::Continue, &mut |_| Flow::Continue);
         assert!(matches!(end, ReadEnd::Aborted(_)));
+    }
+
+    #[test]
+    fn is_private_ip_blocks_compressed_6to4_nat64_and_ipv4_compatible_addresses() {
+        for blocked in [
+            "2002:7f00::1",
+            "2002:a00::1",
+            "2002:c0a8::1",
+            "2002:a9fe::1",
+            "2002:ac10::1",
+            "2002::1",
+            "64:ff9b::1",
+            "64:ff9b::",
+            "::2",
+        ] {
+            assert!(is_private_ip(blocked), "{blocked} must be blocked as private");
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!ip_allowed(ip), "ip_allowed({blocked}) must be false");
+        }
+    }
+
+    #[test]
+    fn curl_command_uses_data_raw_for_at_prefixed_body() {
+        let url = Url::parse("https://api.test/search").unwrap();
+        let req = TransferRequest {
+            url: &url,
+            pin: "93.184.216.34".parse().unwrap(),
+            headers: Vec::new(),
+            body: Some("@/etc/passwd".into()),
+            budget: Duration::from_secs(5),
+            connect_timeout: None,
+            max_filesize: Some(1024),
+        };
+        let (_command, config) = build_curl_command(&req).unwrap();
+        assert!(
+            config.contains("data-raw = \"@/etc/passwd\""),
+            "expected data-raw in config: {config}"
+        );
+        assert!(
+            !config.contains("data-binary"),
+            "data-binary must never be emitted: {config}"
+        );
     }
 }

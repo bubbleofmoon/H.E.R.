@@ -53,11 +53,69 @@ function Invoke-Cleanup {
     $raw = $entry.Trim()
     if (-not $raw) { continue }
     try { $full = [IO.Path]::GetFullPath($raw.Replace('/', '\')).TrimEnd('\') } catch { Add-Content -LiteralPath $log -Value "refused (bad path): $raw"; continue }
-    $inside = $roots | Where-Object { $full.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) -and $full.Length -gt $_.Length }
-    if (-not $inside) { Add-Content -LiteralPath $log -Value "refused (outside C:\her-orch and C:\her-targets): $full"; continue }
-    if (-not (Test-Path -LiteralPath $full)) { Add-Content -LiteralPath $log -Value "absent: $full"; continue }
-    try { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop; Add-Content -LiteralPath $log -Value "deleted: $full" }
-    catch { Add-Content -LiteralPath $log -Value "failed: $full ($($_.Exception.Message))" }
+    $inside = @($roots | Where-Object { $full.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) -and $full.Length -gt $_.Length })
+    if ($inside.Count -eq 0) { Add-Content -LiteralPath $log -Value "refused (outside C:\her-orch and C:\her-targets): $full"; continue }
+    $reparse = $null
+    $part = $full
+    while ($part) {
+      $partItem = Get-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+      if ($partItem -and ($partItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        $reparse = $part
+        break
+      }
+      $part = Split-Path -Parent $part
+    }
+    if ($reparse) { Add-Content -LiteralPath $log -Value "refused (reparse point): $reparse"; continue }
+    $rootItem = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+    if (-not $rootItem) { Add-Content -LiteralPath $log -Value "absent: $full"; continue }
+    try {
+      if (-not $rootItem.PSIsContainer) {
+        Remove-Item -LiteralPath $full -Force -ErrorAction Stop
+        Add-Content -LiteralPath $log -Value "deleted: $full"
+        continue
+      }
+      $pending = New-Object 'Collections.Generic.Stack[string]'
+      $files = New-Object 'Collections.Generic.List[string]'
+      $directories = New-Object 'Collections.Generic.List[string]'
+      $pending.Push($full)
+      $reparseChild = $null
+      while ($pending.Count -gt 0 -and -not $reparseChild) {
+        $dir = $pending.Pop()
+        $dirItem = Get-Item -LiteralPath $dir -Force -ErrorAction Stop
+        if ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+          $reparseChild = $dir
+          break
+        }
+        $directories.Add($dir)
+        foreach ($child in Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) {
+          if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $reparseChild = $child.FullName
+            break
+          }
+          if ($child.PSIsContainer) { $pending.Push($child.FullName) }
+          else { $files.Add($child.FullName) }
+        }
+      }
+      if ($reparseChild) {
+        Add-Content -LiteralPath $log -Value "refused (reparse point): $reparseChild"
+        continue
+      }
+      foreach ($f in $files) {
+        Remove-Item -LiteralPath $f -Force -ErrorAction Stop
+      }
+      for ($i = $directories.Count - 1; $i -ge 0; $i--) {
+        $d = $directories[$i]
+        $dItem = Get-Item -LiteralPath $d -Force -ErrorAction Stop
+        if ($dItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+          throw "reparse point appeared during cleanup: $d"
+        }
+        if ($dItem.Attributes -band [IO.FileAttributes]::ReadOnly) {
+          $dItem.Attributes = $dItem.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+        }
+        [IO.Directory]::Delete($d, $false)
+      }
+      Add-Content -LiteralPath $log -Value "deleted: $full"
+    } catch { Add-Content -LiteralPath $log -Value "failed: $full ($($_.Exception.Message))" }
   }
 }
 

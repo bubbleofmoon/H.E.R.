@@ -21,7 +21,9 @@ SH = ROOT / 'scripts' / 'codex-task.sh'
 PS1 = ROOT / 'scripts' / 'codex-task.ps1'
 BASH = shutil.which('bash')
 PWSH = shutil.which('pwsh')
+POWERSHELL = shutil.which('powershell.exe') or shutil.which('powershell') or PWSH
 POSIX = sys.platform != 'win32'
+WINDOWS = sys.platform == 'win32'
 LIMIT = "ERROR: You've hit your usage limit. Try again later."
 
 FAKE = r'''#!/usr/bin/env bash
@@ -263,6 +265,139 @@ class Ps1Receipts(Receipts, unittest.TestCase):
         if add:
             cmd += ['-AddDir', ','.join(map(str, add))]
         return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+
+
+def install_windows_noop_codex(out):
+    """Install a minimal native Windows executable as codex.exe so codex-task.ps1 completes and runs Invoke-Cleanup."""
+    package = out / 'appdata' / 'npm' / 'node_modules' / '@openai' / 'codex' / 'node_modules' / '@openai' / \
+        'codex-win32-x64' / 'vendor' / 'x86_64-pc-windows-msvc' / 'bin'
+    package.mkdir(parents=True)
+    fake = package / 'codex.exe'
+    system_root = Path(os.environ.get('SystemRoot', r'C:\Windows'))
+    shutil.copyfile(system_root / 'System32' / 'hostname.exe', fake)
+    return {
+        'APPDATA': str(out / 'appdata'),
+        'USERPROFILE': str(out / 'home'),
+    }
+
+
+def rmdir_reparse(path):
+    """Remove an NTFS junction/reparse point directory itself without recursing into its target."""
+    if os.path.lexists(path):
+        subprocess.run(['cmd', '/c', 'rmdir', str(path)], check=False, capture_output=True)
+
+
+@unittest.skipUnless(WINDOWS and POWERSHELL, 'needs Windows PowerShell')
+class WinPs1CleanupTests(unittest.TestCase):
+    def make_junction_fixture(self):
+        outside = Path(tempfile.mkdtemp(prefix='codex-cleanup-outside-'))
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        canary = outside / 'canary.txt'
+        canary.write_text('keep\n', encoding='utf-8')
+
+        orch_root = Path(r'C:\her-orch')
+        had_orch = orch_root.exists()
+        orch_root.mkdir(parents=True, exist_ok=True)
+        if not had_orch:
+            self.addCleanup(lambda: orch_root.rmdir() if orch_root.exists() else None)
+
+        target_dir = Path(tempfile.mkdtemp(prefix='codex-cleanup-junction-test-', dir=str(orch_root)))
+        self.addCleanup(shutil.rmtree, target_dir, ignore_errors=True)
+        sub = target_dir / 'sub'
+        sub.mkdir()
+        (target_dir / 'inside.txt').write_text('temp\n', encoding='utf-8')
+        (sub / 'plain.txt').write_text('temp2\n', encoding='utf-8')
+        junction = sub / 'junc'
+        subprocess.run(
+            ['cmd', '/c', 'mklink', '/J', str(junction), str(outside)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        # LIFO: remove the junction itself before rmtree runs on target_dir.
+        self.addCleanup(rmdir_reparse, junction)
+        return target_dir, sub, junction, canary
+
+    def run_cleanup(self, out, entries):
+        prompt, work, env = prepare(out, 'report')
+        env.update(install_windows_noop_codex(out))
+        (out / 'case.cleanup.txt').write_text('\n'.join(map(str, entries)) + '\n', encoding='utf-8')
+        subprocess.run(
+            [
+                POWERSHELL,
+                '-NoProfile',
+                '-ExecutionPolicy',
+                'Bypass',
+                '-File',
+                str(PS1),
+                '-Name',
+                'case',
+                '-WorkDir',
+                str(work),
+                '-PromptFile',
+                str(prompt),
+                '-Sandbox',
+                'workspace-write',
+                '-TimeoutMinutes',
+                '1',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        return out / 'case.cleanup.log'
+
+    def test_workspace_write_cleanup_refuses_descendant_ntfs_junction_and_preserves_outside_canary(self):
+        out = Path(tempfile.mkdtemp(prefix='codex-task-win-test-'))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        target_dir, sub, junction, canary = self.make_junction_fixture()
+
+        log_path = self.run_cleanup(out, [target_dir])
+
+        self.assertTrue(canary.is_file(), 'cleanup deleted through NTFS junction into outside directory')
+        self.assertEqual(canary.read_text(encoding='utf-8'), 'keep\n')
+        self.assertTrue(log_path.is_file(), 'cleanup log was not written')
+        log_text = log_path.read_text(encoding='utf-8')
+        self.assertIn(f'refused (reparse point): {junction}', log_text)
+        self.assertTrue(os.path.lexists(junction), 'junction should not be removed when refused')
+        self.assertTrue(sub.exists(), 'ancestor of refused junction should remain')
+
+    def test_workspace_write_cleanup_refuses_listed_junction_and_ancestor_junction(self):
+        out = Path(tempfile.mkdtemp(prefix='codex-task-win-test-'))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        _, _, junction, canary = self.make_junction_fixture()
+        nested = junction / 'canary.txt'
+
+        log_path = self.run_cleanup(out, [junction, nested])
+
+        self.assertTrue(canary.is_file(), 'cleanup deleted outside canary via listed junction')
+        self.assertEqual(canary.read_text(encoding='utf-8'), 'keep\n')
+        log_text = log_path.read_text(encoding='utf-8')
+        self.assertIn(f'refused (reparse point): {junction}', log_text)
+        # Both listed entries (the junction itself and a path underneath it) hit the junction check.
+        self.assertGreaterEqual(log_text.count(f'refused (reparse point): {junction}'), 2)
+
+    def test_workspace_write_cleanup_deletes_plain_nested_tree(self):
+        out = Path(tempfile.mkdtemp(prefix='codex-task-win-test-'))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        orch_root = Path(r'C:\her-orch')
+        had_orch = orch_root.exists()
+        orch_root.mkdir(parents=True, exist_ok=True)
+        if not had_orch:
+            self.addCleanup(lambda: orch_root.rmdir() if orch_root.exists() else None)
+
+        plain_dir = Path(tempfile.mkdtemp(prefix='codex-cleanup-plain-test-', dir=str(orch_root)))
+        self.addCleanup(shutil.rmtree, plain_dir, ignore_errors=True)
+        nested = plain_dir / 'a' / 'b'
+        nested.mkdir(parents=True)
+        (plain_dir / 'root.txt').write_text('x\n', encoding='utf-8')
+        (nested / 'leaf.txt').write_text('y\n', encoding='utf-8')
+
+        log_path = self.run_cleanup(out, [plain_dir])
+
+        self.assertFalse(plain_dir.exists(), 'plain nested directory should be removed')
+        self.assertIn(f'deleted: {plain_dir}', log_path.read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':
