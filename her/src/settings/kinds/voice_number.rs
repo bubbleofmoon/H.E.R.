@@ -27,7 +27,7 @@ impl SettingKind for VoiceNumber {
     }
 
     fn read(&self, found: &Value) -> Option<Value> {
-        let number = crate::console::voice_config_number(found);
+        let number = crate::console::checked_voice_config_number(found)?;
         self.valid_lower_bound(number).then(|| crate::voice::json_number(number.min(self.max)))
     }
 
@@ -61,5 +61,19 @@ impl SettingKind for VoiceNumber {
         assert_eq!(setting.normalize(&json!(self.max + 0.001)), None);
         assert_eq!(setting.normalize(&json!("30")), None);
         assert_eq!(setting.read(&json!({})), self.default_value());
+        for invalid in [
+            Value::Null,
+            json!(true),
+            json!(false),
+            json!(""),
+            json!("   "),
+            json!("Infinity"),
+            json!("-Infinity"),
+            json!("NaN"),
+        ] {
+            let doc = super::document_at(setting.pointer, invalid.clone());
+            assert_eq!(setting.read(&doc), self.default_value(), "{}: {invalid}", setting.key);
+            assert_eq!(setting.kind.seed(&invalid), None, "{}: seed {invalid}", setting.key);
+        }
     }
 }

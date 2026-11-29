@@ -4178,13 +4178,29 @@ pub(crate) fn voice_config_number(value: &Value) -> f64 {
     agent::js_number(Some(value))
 }
 
+/// Checked numeric coercion for live voice settings and duration warnings: rejects `null`,
+/// booleans, empty/whitespace strings, non-scalar values, and non-finite numbers.
+pub(crate) fn checked_voice_config_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(_) => {
+            let number = voice_config_number(value);
+            number.is_finite().then_some(number)
+        }
+        Value::String(text) if !text.trim_matches(social_policy_js_trim_char).is_empty() => {
+            let number = voice_config_number(value);
+            number.is_finite().then_some(number)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn warn_configured_voice_duration(cfg: &Value) {
     static WARNED_SECONDS: std::sync::Mutex<Option<HashSet<u64>>> = std::sync::Mutex::new(None);
 
     let Some(raw) = crate::settings::VOICE_MAX_SECONDS.found_in(cfg) else { return };
-    let seconds = voice_config_number(raw);
+    let Some(seconds) = checked_voice_config_number(raw) else { return };
     let ceiling = crate::voice::QQ_MAX_SECONDS;
-    if seconds > ceiling {
+    if seconds.is_finite() && seconds > ceiling {
         let Ok(mut warned_seconds) = WARNED_SECONDS.try_lock() else { return };
         let first_warning = warned_seconds.get_or_insert_with(HashSet::new).insert(seconds.to_bits());
         drop(warned_seconds);
@@ -17458,7 +17474,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "self-image route stays guarded in isolated mode until ticket 20 opens it"]
     fn isolated_http_self_image_and_agent_token_use_selected_runtime() {
         use base64::Engine as _;
 
@@ -17468,8 +17483,15 @@ pub(super) mod tests {
         let agent_b = "fixture-image-agent-token-b";
         let (root_a, context_a) = fixture_runtime("票据 03 self image A", console_a);
         let (root_b, context_b) = fixture_runtime("票据 03 self image B", console_b);
-        let image_a = b"\x89PNG\r\nfixture-image-a";
-        let image_b = b"\x89PNG\r\nfixture-image-b";
+        let png_1x1 = |rgb: [u8; 3]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb(rgb)))
+                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .unwrap();
+            buf
+        };
+        let image_a = png_1x1([10, 20, 30]);
+        let image_b = png_1x1([200, 100, 50]);
         for (root, token, image) in [
             (&root_a.0, agent_a, image_a.as_slice()),
             (&root_b.0, agent_b, image_b.as_slice()),
@@ -17504,6 +17526,8 @@ pub(super) mod tests {
         let decoded_a = base64::engine::general_purpose::STANDARD
             .decode(response_a["image"]["data"].as_str().unwrap())
             .unwrap();
+        assert_eq!(image::guess_format(&decoded_a).unwrap(), image::ImageFormat::Png);
+        assert!(image::load_from_memory(&decoded_a).is_ok());
         assert_eq!(decoded_a, image_a);
 
         let (wrong_token_status, wrong_token) = http_json_with_agent(
@@ -17528,6 +17552,8 @@ pub(super) mod tests {
         let decoded_b = base64::engine::general_purpose::STANDARD
             .decode(response_b["image"]["data"].as_str().unwrap())
             .unwrap();
+        assert_eq!(image::guess_format(&decoded_b).unwrap(), image::ImageFormat::Png);
+        assert!(image::load_from_memory(&decoded_b).is_ok());
         assert_eq!(decoded_b, image_b);
         assert_ne!(decoded_a, decoded_b);
 

@@ -17,6 +17,17 @@ impl SettingKind for RouteList {
         Value::Null
     }
 
+    fn read(&self, found: &Value) -> Option<Value> {
+        if found.is_null() {
+            return None;
+        }
+        Some(self.normalize(found).unwrap_or_else(|| found.clone()))
+    }
+
+    fn seed(&self, found: &Value) -> Option<Value> {
+        self.normalize(found)
+    }
+
     fn refusal(&self, key: &str, value: &Value) -> String {
         parse_list(value).err().unwrap_or_else(|| format!("{key} is not a valid route list"))
     }

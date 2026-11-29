@@ -689,3 +689,42 @@ fn ticket443_harness_api_base_url_normalization_fallback_reset_and_undo() {
     assert_eq!(undo_reply["stored"], json!("https://api.example.com"));
     assert_eq!(stored_config(&root)["harness"]["apiBaseUrl"], json!("https://api.example.com"));
 }
+
+#[test]
+fn harness_route_list_view_fails_closed_and_redacts_invalid_non_null_routes() {
+    let (root, context) = settings_fixture("invalid route list view");
+    let credential = "fixture-invalid-route-tok";
+    std::fs::write(root.0.join("config/harness-api-key"), credential).unwrap();
+
+    // Case 1: invalid array element with leaked credential in extra field + invalid retry429.
+    let invalid_array = json!([
+        {"id": "first", "model": format!("m-{credential}"), "retry429": "bad", "extra": credential}
+    ]);
+    write_config(&root, |config| {
+        config["harness"] = json!({"model": "fallback", "routes": invalid_array.clone()});
+    });
+    let loaded = context.load_config().unwrap();
+    assert_ne!(
+        crate::settings::HARNESS_ROUTES.read(&loaded),
+        Value::Null,
+        "invalid non-null harness.routes must not read as null fallback"
+    );
+    let view = setting_view(&context, ROUTES_KEY);
+    assert_ne!(view["value"], Value::Null, "settings view must not show invalid routes as null: {view}");
+    assert_eq!(view["redacted"], json!(true), "{view}");
+    assert!(!view.to_string().contains(credential), "settings view must redact credentials: {view}");
+
+    // Case 2: invalid non-array object holding a credential in both key and value.
+    let invalid_obj = json!({format!("key-{credential}"): format!("val-{credential}")});
+    write_config(&root, |config| {
+        config["harness"]["routes"] = invalid_obj;
+    });
+    let view_obj = setting_view(&context, ROUTES_KEY);
+    assert_ne!(view_obj["value"], Value::Null, "invalid object routes must not read as null: {view_obj}");
+    assert_eq!(view_obj["redacted"], json!(true), "{view_obj}");
+    assert!(!view_obj.to_string().contains(credential), "object routes must redact credentials: {view_obj}");
+
+    // Seed must still reject invalid routes when another setting is saved.
+    assert_eq!(set_quiet(&context, json!(4500)).0, 200);
+    assert!(history_page(&context, "?setting=harness.routes").0.is_empty(), "invalid routes must not seed");
+}

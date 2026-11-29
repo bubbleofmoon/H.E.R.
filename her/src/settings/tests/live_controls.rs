@@ -152,3 +152,58 @@ fn settings_batch_gateway_silence_uses_the_live_threshold() {
     assert_eq!(health.snapshot(121_000)["silent"], false);
     assert_eq!(health.snapshot(121_001)["silent"], true);
 }
+
+#[test]
+fn voice_number_rejects_null_bool_empty_and_non_finite_values() {
+    const WORKER: &str = "HER_VOICE_INVALID_WARNING_TEST_WORKER";
+    if std::env::var_os(WORKER).is_some() {
+        let (root, context) = settings_fixture("voice invalid warning");
+        for raw in [
+            Value::Null,
+            json!(true),
+            json!(false),
+            json!(""),
+            json!("   "),
+            json!("Infinity"),
+            json!("-Infinity"),
+            json!("NaN"),
+        ] {
+            write_config(&root, |cfg| {
+                cfg["socialV2"]["voice"] = json!({
+                    "maxSeconds": raw,
+                    "maxPerMinute": raw,
+                    "maxPerHour": raw,
+                });
+            });
+            let loaded = context.load_config().unwrap();
+            assert_eq!(crate::settings::VOICE_MAX_SECONDS.read(&loaded), json!(60), "{raw}");
+            assert_eq!(crate::settings::VOICE_MAX_MINUTE.read(&loaded), json!(2), "{raw}");
+            assert_eq!(crate::settings::VOICE_MAX_HOUR.read(&loaded), json!(10), "{raw}");
+        }
+        // Invalid config values must not be seeded when another setting is stored.
+        assert_eq!(set_quiet(&context, json!(4500)).0, 200);
+        let entries = history_page(&context, "").0;
+        assert!(
+            !entries.iter().any(|row| row["setting"].as_str().is_some_and(|k| k.starts_with("socialV2.voice."))),
+            "invalid voice settings must not seed: {entries:?}"
+        );
+        return;
+    }
+
+    let output = crate::subprocess::command_without_console(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "console::tests::settings_tests::live_controls::voice_number_rejects_null_bool_empty_and_non_finite_values",
+            "--nocapture",
+        ])
+        .env(WORKER, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    let warnings: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.starts_with("[voice] socialV2.voice.maxSeconds="))
+        .collect();
+    assert!(warnings.is_empty(), "invalid inputs must not emit duration warnings: {warnings:?}");
+}
