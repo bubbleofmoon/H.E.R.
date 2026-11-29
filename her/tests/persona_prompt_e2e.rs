@@ -610,7 +610,7 @@ impl Rig {
         };
         let _ = conn.busy_timeout(Duration::from_millis(5000));
         conn.query_row(
-            "SELECT COUNT(*) FROM turn_ledger_turns WHERE state IN ('completed','failed','cancelled','abandoned','resumed','resolved')",
+            "SELECT COUNT(*) FROM turn_ledger_turns WHERE state IN ('completed','failed','cancelled','resumed','resolved') AND reason != 'wakeReminder'",
             [],
             |r| r.get::<_, i64>(0),
         )
@@ -1212,6 +1212,15 @@ fn a_session_reset_brings_the_initial_prompt_back_once_and_keeps_the_saved_text(
         after[1].text
     );
     assert!(after[1].text.contains("【引导唤醒】"));
+    assert_eventually(
+        LONG,
+        Duration::from_millis(50),
+        || {
+            rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["bootstrapSent"]
+                == json!(true)
+        },
+        || "bootstrap turn never settled bootstrapSent".to_string(),
+    );
 
     // ...and only that first wake.
     rig.restart_mention(3003, "再一句");

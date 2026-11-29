@@ -3516,9 +3516,9 @@ mod tests {
         )
         .unwrap();
         let (cmd, args) = if cfg!(windows) {
-            ("cmd".to_string(), vec!["/C".into(), "echo ok".into()])
+            ("cmd".to_string(), vec!["/C".into(), "findstr . >nul & echo ok".into()])
         } else {
-            ("sh".to_string(), vec!["-c".into(), "printf ok".into()])
+            ("sh".to_string(), vec!["-c".into(), "cat >/dev/null && printf ok".into()])
         };
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         std::thread::scope(|scope| {
