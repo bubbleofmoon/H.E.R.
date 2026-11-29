@@ -92,6 +92,7 @@ pub(crate) struct TurnDelivery {
     pub recorder: Option<crate::turn_ledger::Recorder>,
     pub briefing: Option<Value>,
     pub full_prompt: Option<String>,
+    pub full_instruction_spans: Vec<(usize, usize)>,
     pub prompt: Option<PromptSource>,
     pub recalled: Vec<i64>,
     pub reserved2_budget: Option<crate::pipeline::Reserved2Budget>,
@@ -102,7 +103,11 @@ pub(crate) struct TurnDelivery {
 /// How to produce a model copy of the first text part of a bridge user message.
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) enum PromptSource {
-    Rendered { snapshot: bool },
+    Rendered {
+        snapshot: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        instruction_spans: Vec<(usize, usize)>,
+    },
     Chat(crate::chat::Prompt),
 }
 
@@ -400,10 +405,24 @@ impl Harness {
         // the authority check so reset cannot mistake an admitted handler for crashed work.
         let owner = turn_owner(&self.context, &request.id)?;
         request.tools.check().map_err(String::from)?;
-        request.prompt = request.route.redact(&request.prompt);
-        request.profile = request.route.redact(&request.profile);
+        let route = &request.route;
+        request.prompt = match &mut delivery.prompt {
+            Some(PromptSource::Rendered { instruction_spans, .. }) => {
+                crate::model_view::transform_preserving_spans(
+                    &request.prompt,
+                    instruction_spans,
+                    |text| route.redact(text),
+                )
+            }
+            _ => route.redact(&request.prompt),
+        };
+        request.profile = route.redact(&request.profile);
         if let Some(full) = &mut delivery.full_prompt {
-            *full = request.route.redact(full);
+            *full = crate::model_view::transform_preserving_spans(
+                full,
+                &mut delivery.full_instruction_spans,
+                |text| route.redact(text),
+            );
         }
         // Media labels are text too; image data stays the bytes the pipeline normalized.
         for part in request.media.iter_mut() {
@@ -515,7 +534,9 @@ impl Harness {
                 assistant = None;
             }
             if let Status::Paused { reason, detail } = &result {
-                let _ = request.tools.pause(&request.id, reason, detail);
+                if let Err(err) = request.tools.pause(&request.id, reason, detail) {
+                    eprintln!("[harness] {} pause notification failed ({reason}): {err}", request.id);
+                }
             }
             if assistant.is_some() {
                 // Final text counts only after the runner accepts and persists completion.
@@ -964,7 +985,14 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 );
                 let mut with_full = self.messages.to_vec();
                 let user = user_message(full, &self.request.media);
-                with_full[current] = if let Some(source) = &self.delivery.prompt {
+                let full_source = self.delivery.prompt.as_ref().map(|source| match source {
+                    PromptSource::Rendered { snapshot, .. } => PromptSource::Rendered {
+                        snapshot: *snapshot,
+                        instruction_spans: self.delivery.full_instruction_spans.clone(),
+                    },
+                    PromptSource::Chat(chat) => PromptSource::Chat(chat.clone()),
+                });
+                with_full[current] = if let Some(source) = &full_source {
                     bridge_user_message(user, source)
                 } else {
                     user
@@ -1381,10 +1409,15 @@ fn filter_model_messages(
                 ContentPart::Text(text) if message.role == ChatRole::User && index == 0 => {
                     let delivered = match &source {
                         Some(PromptSource::Chat(prompt)) => prompt.render(&cfg),
-                        Some(PromptSource::Rendered { snapshot: true }) => {
-                            crate::model_view::redact_snapshot(&text, &cfg).unwrap_or(text)
+                        Some(PromptSource::Rendered { snapshot: true, instruction_spans }) => {
+                            crate::model_view::redact_snapshot_with_instructions(
+                                &text,
+                                &cfg,
+                                instruction_spans,
+                            )
+                            .unwrap_or_else(|| crate::model_view::strip_from_model_text(&text, &cfg))
                         }
-                        Some(PromptSource::Rendered { snapshot: false }) => {
+                        Some(PromptSource::Rendered { snapshot: false, .. }) => {
                             crate::model_view::strip_from_model_text(&text, &blacklist_only)
                         }
                         None => crate::model_view::strip_text(&text, &cfg),
@@ -1754,7 +1787,10 @@ mod tests {
                 ChatMessage::user("【别像客服】D鲸鱼SH\n\n鲸鱼好"),
                 &PromptSource::Chat(crate::chat::build_prompt("【别像客服】D鲸鱼SH", false, None, "鲸鱼好", "")),
             ),
-            bridge_user_message(ChatMessage::user("【别像客服】D\n\nSH"), &PromptSource::Rendered { snapshot: false }),
+            bridge_user_message(
+                ChatMessage::user("【别像客服】D\n\nSH"),
+                &PromptSource::Rendered { snapshot: false, instruction_spans: Vec::new() },
+            ),
             ChatMessage::assistant("a鲸鱼b"),
         ];
         let delivered = filter_model_messages(&context, sent).unwrap();
@@ -2101,7 +2137,7 @@ mod tests {
         // PromptSource::Rendered { snapshot: false } preserves "\n\n" in role_prefix while stripping blacklist terms.
         let rendered_msg = bridge_user_message(
             ChatMessage::user("role_prefix\n\nBLACKLISTED"),
-            &PromptSource::Rendered { snapshot: false },
+            &PromptSource::Rendered { snapshot: false, instruction_spans: Vec::new() },
         );
         let filtered = filter_model_messages(&context, vec![rendered_msg]).unwrap();
         let text = filtered[0].content.joined_texts().unwrap_or_default();
@@ -2149,6 +2185,105 @@ mod tests {
                 "post-fit final copy leaked stripped term: {item}"
             );
         }
+    }
+
+    #[test]
+    fn rendered_snapshot_true_redacts_non_object_fallback() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-469-snap-fallback-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-token-469",
+            "socialV2": { "context": { "stripFromModelText": ["CFGSECRET"] } }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let msg = bridge_user_message(
+            ChatMessage::user("header CFGSECRET\n【本次消息快照】\n12345 CFGSECRET"),
+            &PromptSource::Rendered { snapshot: true, instruction_spans: Vec::new() },
+        );
+        let filtered = filter_model_messages(&context, vec![msg]).unwrap();
+        let text = filtered[0].content.joined_texts().unwrap_or_default();
+        assert!(
+            !text.contains("CFGSECRET"),
+            "non-object snapshot fallback must still redact text: {text}"
+        );
+    }
+
+    #[test]
+    fn delta_and_full_instruction_spans_survive_token_and_credential_transforms() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-469-span-shift-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-token-469s",
+            "socialV2": { "context": { "stripFromModelText": ["不能"] } }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+
+        let tok = "abcdef01abcdef01abcdef01abcdef01abcdef01abcdef01";
+        let cred = "fixture-secret-credential-469";
+        let instr = crate::prompt::BRIEFING_RETRIEVAL_TEXT;
+        let prefix = format!("tok={tok} key={cred}\n");
+        let start = prefix.len();
+        let end = start + instr.len();
+        let raw = format!("{prefix}{instr}\n【本次消息快照】\n{{\"messages\":[{{\"seq\":1,\"text\":\"不能msg\"}}]}}");
+        let mut spans = vec![(start, end)];
+
+        let masked = crate::model_view::transform_preserving_spans(&raw, &mut spans, |text| {
+            crate::activity::mask_session_tokens(text, &[tok.to_string()])
+        });
+        let redacted = crate::model_view::transform_preserving_spans(&masked, &mut spans, |text| {
+            routes::redact_credentials(text, &[cred.to_string()])
+        });
+
+        let msg = bridge_user_message(
+            ChatMessage::user(&redacted),
+            &PromptSource::Rendered {
+                snapshot: true,
+                instruction_spans: spans,
+            },
+        );
+        let delivered = filter_model_messages(&context, vec![msg]).unwrap();
+        let out = delivered[0].content.joined_texts().unwrap_or_default();
+        assert!(out.contains(instr), "remapped retrieval instruction must survive: {out}");
+        assert!(!out.contains("不能msg"), "chat packet must still strip 不能: {out}");
+        assert!(!out.contains(tok) && !out.contains(cred), "tokens and credentials must be masked: {out}");
     }
 }
 

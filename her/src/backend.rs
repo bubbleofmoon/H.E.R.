@@ -198,8 +198,10 @@ impl CliBackend {
         // ① 缓冲区写满会阻塞子进程；② `wait_with_output` 没有超时，
         //    CLI 后端是 agent（会自己跑工具循环），实测长提示词下能跑 19 分钟。
         // 文件 + try_wait 轮询能同时解决这两件事。
+        static CLI_STAMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = CLI_STAMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stamp = format!(
-            "{}-{}",
+            "{}-{}-{seq}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -312,7 +314,17 @@ fn decode_cli_output(
         return Err(failure);
     }
     if !success {
-        return Err(Failure::classify("", stderr));
+        let stderr_failure = Failure::classify("", stderr);
+        if stderr.trim().is_empty() {
+            return Err(Failure::classify("", stdout));
+        }
+        if stderr_failure.class == "backend" && stderr_failure.code == "BACKEND_ERROR" {
+            let stdout_failure = Failure::classify("", stdout);
+            if stdout_failure.class == "refusal" {
+                return Err(stdout_failure);
+            }
+        }
+        return Err(stderr_failure);
     }
     if stdout.trim().is_empty() {
         return Err(Failure::new("empty-response", "EMPTY_ANSWER"));
@@ -320,10 +332,14 @@ fn decode_cli_output(
     let answer = match parsed.as_ref() {
         Some(value) if value.is_object() => cli_json_answer(value, structured)
             .ok_or_else(|| Failure::new("backend", "INVALID_RESULT"))?,
-        _ if structured || events.is_some() => {
+        _ if structured => {
             return Err(Failure::new("backend", "INVALID_RESULT"));
         }
-        _ => stdout.to_owned(),
+        _ => match events.as_ref() {
+            Some(events) => cli_events_answer(events, structured)
+                .ok_or_else(|| Failure::new("backend", "INVALID_RESULT"))?,
+            None => stdout.to_owned(),
+        },
     };
     if answer.trim().is_empty() {
         return Err(Failure::new("empty-response", "EMPTY_ANSWER"));
@@ -385,6 +401,83 @@ fn cli_events(stdout: &str) -> Option<Vec<Value>> {
         })
         .collect::<Option<_>>()?;
     (events.len() > 1).then_some(events)
+}
+
+fn cli_events_answer(events: &[Value], structured: bool) -> Option<String> {
+    if let Some(result_text) = events
+        .iter()
+        .rev()
+        .filter(|event| event["type"] == "result")
+        .find_map(|event| cli_json_answer(event, structured))
+        .filter(|text| !text.trim().is_empty())
+    {
+        return Some(result_text);
+    }
+    let mut collected = String::new();
+    let mut saw_text_field = false;
+    let mut push_text = |text: &str| {
+        saw_text_field = true;
+        collected.push_str(text);
+    };
+    for event in events {
+        match event["type"].as_str() {
+            Some("assistant") => {
+                if let Some(content) = event.pointer("/message/content") {
+                    match content {
+                        Value::String(text) => push_text(text),
+                        Value::Array(parts) => {
+                            for part in parts {
+                                let part_type = part["type"].as_str();
+                                if matches!(part_type, None | Some("text")) {
+                                    if let Some(text) = part["text"].as_str() {
+                                        push_text(text);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(text) = cli_json_answer(event, structured)
+                    .or_else(|| event["content"].as_str().map(str::to_owned))
+                {
+                    push_text(&text);
+                }
+            }
+            Some("text") => {
+                if let Some(text) = event
+                    .pointer("/part/text")
+                    .and_then(Value::as_str)
+                    .or_else(|| event["text"].as_str())
+                    .or_else(|| event.pointer("/delta/text").and_then(Value::as_str))
+                {
+                    push_text(text);
+                }
+            }
+            Some("stream_event") => {
+                let delta_type = event.pointer("/event/delta/type").and_then(Value::as_str);
+                if matches!(delta_type, None | Some("text_delta")) {
+                    if let Some(text) = event.pointer("/event/delta/text").and_then(Value::as_str) {
+                        push_text(text);
+                    }
+                }
+                if event.pointer("/event/content_block/type").and_then(Value::as_str) == Some("text") {
+                    if let Some(text) = event
+                        .pointer("/event/content_block/text")
+                        .and_then(Value::as_str)
+                    {
+                        push_text(text);
+                    }
+                }
+            }
+            Some("result") => {
+                if let Some(text) = cli_json_answer(event, structured) {
+                    push_text(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_text_field.then_some(collected)
 }
 
 pub(crate) fn json_output_failure(value: &Value) -> Option<crate::model_failure::Failure> {
@@ -3347,5 +3440,114 @@ mod tests {
         )
         .expect_err("exit-0 typed error payload must fail closed");
         assert!(matches!(typed, BackendError::Failed(_)), "{typed:?}");
+    }
+
+    #[test]
+    fn cli_nonzero_stdout_classifies_refusal_and_empty_stderr_while_preserving_upstream_disconnected() {
+        for (stdout, stderr, expected_class, expected_code) in [
+            ("The prompt could not be submitted: Prohibited Use Policy CHAT_SECRET", "", "refusal", "MODEL_REFUSAL"),
+            ("I cannot assist with that request CHAT_SECRET", "process exited with status 1", "refusal", "MODEL_REFUSAL"),
+            ("Error: quota exhausted CHAT_SECRET", "   ", "quota", "QUOTA_EXCEEDED"),
+            ("Error: quota exhausted in an answer example", "upstream disconnected CHAT_SECRET", "backend", "BACKEND_ERROR"),
+        ] {
+            let err = decode_cli_exit(stdout, stderr, false, "fixture-cli", Some(1)).unwrap_err();
+            let failure = crate::model_failure::Failure::classify("", err.message());
+            assert_eq!(
+                (failure.class, failure.code.as_str()),
+                (expected_class, expected_code),
+                "stdout={stdout:?} stderr={stderr:?} -> {}",
+                err.message()
+            );
+            assert!(!err.message().contains("CHAT_SECRET"));
+        }
+    }
+
+    #[test]
+    fn cli_events_stream_extracts_assistant_answer_and_rejects_empty_streams() {
+        let claude_stream = concat!(
+            r#"{"type":"system","subtype":"init"}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","text":"internal"},{"type":"text","text":"hello "}]}}"#, "\n",
+            r#"{"type":"result","result":"hello world"}"#, "\n"
+        );
+        assert_eq!(
+            decode_cli_exit(claude_stream, "", false, "fixture-cli", Some(0)).unwrap(),
+            "hello world"
+        );
+
+        let opencode_stream = concat!(
+            r#"{"type":"step_start"}"#, "\n",
+            r#"{"type":"reasoning","text":"skip me"}"#, "\n",
+            r#"{"type":"text","part":{"text":"part one "}}"#, "\n",
+            r#"{"type":"text","part":{"text":"part two"}}"#, "\n",
+            r#"{"type":"step_finish"}"#, "\n"
+        );
+        assert_eq!(
+            decode_cli_exit(opencode_stream, "", false, "fixture-cli", Some(0)).unwrap(),
+            "part one part two"
+        );
+
+        let delta_stream = concat!(
+            r#"{"type":"start"}"#, "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","text":"hidden"}}}"#, "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"streamed reply"}}}"#, "\n"
+        );
+        assert_eq!(
+            decode_cli_exit(delta_stream, "", false, "fixture-cli", Some(0)).unwrap(),
+            "streamed reply"
+        );
+
+        let no_answer_stream = "{\"type\":\"start\"}\n{\"type\":\"step_finish\"}\n";
+        let invalid = decode_cli_exit(no_answer_stream, "", false, "fixture-cli", Some(0)).unwrap_err();
+        assert!(invalid.message().contains("INVALID_RESULT"), "{invalid:?}");
+
+        let empty_answer_stream = "{\"type\":\"start\"}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"   \"}]}}\n";
+        let empty = decode_cli_exit(empty_answer_stream, "", false, "fixture-cli", Some(0)).unwrap_err();
+        assert!(empty.message().contains("EMPTY_ANSWER"), "{empty:?}");
+    }
+
+    #[test]
+    fn cli_concurrent_same_ms_invocations_do_not_collide_on_output_files() {
+        let (root, context) = backend_test_context("concurrent-stamp");
+        std::fs::create_dir_all(root.0.join("data/logs")).unwrap();
+        std::fs::create_dir_all(root.0.join("user/dsh")).unwrap();
+        std::fs::write(
+            root.0.join("user/dsh/.credentials.yaml"),
+            "OPENCODE_GO_API_KEY: fixture-aaaaaaaaaaaaaaaaaa\n",
+        )
+        .unwrap();
+        let (cmd, args) = if cfg!(windows) {
+            ("cmd".to_string(), vec!["/C".into(), "findstr . >nul & echo ok".into()])
+        } else {
+            ("sh".to_string(), vec!["-c".into(), "cat >/dev/null && printf ok".into()])
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let barrier = barrier.clone();
+                let backend = CliBackend {
+                    id: "concurrent-cli".into(),
+                    cmd: cmd.clone(),
+                    args: args.clone(),
+                    env: vec![("OPENAI_API_KEY".into(), "fixture-cli-process-key".into())],
+                    context: context.clone(),
+                };
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    backend.ask_with_cancel(
+                        &BackendRequest {
+                            key: "group:1".into(),
+                            prompt: "hi".into(),
+                            timeout_s: 15,
+                        },
+                        None,
+                    )
+                }));
+            }
+            for handle in handles {
+                let reply = handle.join().unwrap().expect("concurrent same-ms CLI invocations must not collide");
+                assert_eq!(reply.text.trim(), "ok");
+            }
+        });
     }
 }

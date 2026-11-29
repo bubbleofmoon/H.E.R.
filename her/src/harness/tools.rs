@@ -44,11 +44,11 @@ impl From<CheckError> for String {
 
 impl Tools {
     /// Match console authority, including its reserved2 default for an absent mode.
-    pub(crate) fn current_mode(context: &RuntimeContext) -> &'static str {
-        crate::social_state::mode_checked(context)
-            .ok()
-            .and_then(|mode| crate::social_state::normalize_mode(&mode))
-            .unwrap_or_default()
+    pub(crate) fn current_mode(context: &RuntimeContext) -> Result<String, String> {
+        let raw = crate::social_state::mode_checked(context).map_err(|e| e.to_string())?;
+        Ok(crate::social_state::normalize_mode(&raw)
+            .map(str::to_string)
+            .unwrap_or_default())
     }
 
     /// Capture the tools of a turn the pipeline admitted under `mode`. Refused: a mode the harness
@@ -200,13 +200,14 @@ impl Tools {
         let Some(authority) = &self.authority else {
             return Err(error("tool authority is unavailable"));
         };
-        let current = match authority
-            .check()
-            .map_err(String::from)
-            .and_then(|_| authority.context.load_config().map_err(str::to_string))
-        {
-            Ok(cfg) => cfg,
-            Err(_) => return Err(error("tool authority changed")),
+        let current = match authority.check() {
+            Ok(()) => authority.context.load_config().map_err(|reason| {
+                error(&format!("tool runtime state is unavailable: {reason}"))
+            })?,
+            Err(CheckError::Unavailable(reason)) => {
+                return Err(error(&format!("tool runtime state is unavailable: {reason}")));
+            }
+            Err(CheckError::Revoked(_)) => return Err(error("tool authority changed")),
         };
         if !definitions(&current, authority.profile, &authority.conversation)
             .iter()
@@ -308,7 +309,8 @@ impl Authority {
             .context
             .load_config()
             .map_err(|reason| CheckError::Unavailable(reason.into()))?;
-        let mode = Tools::current_mode(&self.context);
+        let mode_owned = Tools::current_mode(&self.context).map_err(CheckError::Unavailable)?;
+        let mode = mode_owned.as_str();
         let allowed = if mode == "reserved2" {
             crate::social_state::inbound_admitted(&cfg, &self.conversation)
                 && cfg.pointer("/socialV2/enabled") != Some(&json!(false))
@@ -938,7 +940,7 @@ mod tests {
         std::fs::write(fixture.root.join("data/mode.json"), "not json").unwrap();
         assert_eq!(
             refused("chat", GROUP_KEY),
-            "harness conversation authority changed",
+            "runtime mode is invalid",
             "an unreadable mode never widens the menu"
         );
         std::fs::remove_file(fixture.root.join("data/mode.json")).unwrap();
@@ -1232,5 +1234,28 @@ mod tests {
         for profile in [Profile::Digest, Profile::SlangLearner] {
             assert_eq!(profile.prompt_key(), None, "{profile:?}");
         }
+    }
+
+    #[test]
+    fn unreadable_mode_returns_unavailable_instead_of_revoked() {
+        let fixture = Fixture::new("mode-unavailable", "reserved2");
+        let tools = fixture.capture("reserved2", GROUP_KEY).unwrap();
+        std::fs::write(fixture.root.join("data/mode.json"), "{corrupt").unwrap();
+        assert!(
+            matches!(tools.check(), Err(CheckError::Unavailable(_))),
+            "corrupt mode.json must yield CheckError::Unavailable, not Revoked"
+        );
+        assert!(
+            matches!(tools.model_tools(), Err(CheckError::Unavailable(_))),
+            "model_tools must also surface CheckError::Unavailable on corrupt mode.json"
+        );
+        let prep_err = tools
+            .prepare(&call("memory_index", json!({"key": GROUP_KEY, "token": "t"})))
+            .unwrap_err();
+        let prep_text = prep_err["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            prep_text.contains("unavailable"),
+            "Tools::prepare must report unavailable instead of changed on corrupt mode.json: {prep_text}"
+        );
     }
 }

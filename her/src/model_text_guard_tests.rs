@@ -79,6 +79,131 @@ fn qq_get_prompt_hides_secrets_in_the_config_sections_it_copies() {
     assert!(!prompt.to_string().contains("fixture-send-value-142") && !prompt.to_string().contains("fixture-wake-value-142"), "{prompt}");
 }
 
+#[test]
+fn prompt_and_memory_apply_blacklist_for_model_callers_while_keeping_console_ui_raw() {
+    let (root, context) = fixture_runtime("prompt-model-vs-ui", "fixture-console-token-469p");
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "social-v2.json",
+            json!({
+                "conversations": {
+                    "group:101": {
+                        "agentToken": "agent-tok-469",
+                        "activeTopics": [{"text": "BLACKLISTED topic", "lastMentionAt": 1000}],
+                        "memberImpressions": {"BLACKLISTED member": {"traits": ["BLACKLISTED trait"], "interactionCount": 1}}
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "stickers.json",
+            json!([{"id": "st1", "desc": "BLACKLISTED sticker", "tags": ["BLACKLISTED tag"], "useCount": 1}])
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "slang.json",
+            json!([{"content": "BLACKLISTED slang", "meaning": "BLACKLISTED meaning", "status": "confirmed", "count": 1}])
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    context
+        .write_atomic(RuntimeArea::Config, "model-text-blacklist.json", br#"{"strip":["BLACKLISTED"]}"#)
+        .unwrap();
+    let mut cfg = context.load_config().unwrap();
+    cfg["allow"]["groups"] = json!([101]);
+    cfg["socialV2"]["tools"] = json!({"getPrompt": true, "memory": true});
+    context
+        .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+        .unwrap();
+
+    // Console UI view (no x-agent-token) retains raw text.
+    let ui_prompt = super::super::handle_prompt(&context, &cfg, "group:101");
+    assert!(ui_prompt["memory"].as_str().unwrap().contains("BLACKLISTED"));
+    assert!(ui_prompt["stickers"]["context"].as_str().unwrap().contains("BLACKLISTED"));
+    assert!(ui_prompt["slang"]["block"].as_str().unwrap().contains("BLACKLISTED"));
+
+    // Model HTTP endpoint (with x-agent-token) filters via with_blacklist.
+    let req = super::super::Request {
+        method: "GET".into(),
+        path: "/api/socialV2/prompt".into(),
+        query: HashMap::from([("key".to_string(), "group:101".to_string())]),
+        headers: HashMap::from([
+            ("x-console-token".to_string(), "fixture-console-token-469p".to_string()),
+            ("x-agent-token".to_string(), "agent-tok-469".to_string()),
+        ]),
+        body: String::new(),
+        body_too_large: false,
+    };
+    let (status, _, body) = super::super::route_test(&req, &cfg, &context);
+    assert_eq!(status, 200, "{body}");
+    let model_prompt: Value = serde_json::from_str(&body).unwrap();
+    assert!(!model_prompt["memory"].as_str().unwrap().contains("BLACKLISTED"), "{model_prompt}");
+    assert!(!model_prompt["stickers"]["context"].as_str().unwrap().contains("BLACKLISTED"), "{model_prompt}");
+    assert!(!model_prompt["slang"]["block"].as_str().unwrap().contains("BLACKLISTED"), "{model_prompt}");
+
+    // Review item #3: currentWakeConfig, slang.entries, /memory raw, and /memory-append content.
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "social-v2.json",
+            json!({
+                "conversations": {
+                    "group:101": {
+                        "agentToken": "agent-tok-469",
+                        "wakeConfig": {"triggers": {"keywords": ["BLACKLISTED kw"], "dropNames": ["BLACKLISTED drop"]}},
+                        "activeTopics": [{"text": "BLACKLISTED topic", "lastMentionAt": 1000}],
+                        "memberImpressions": {"BLACKLISTED member": {"traits": ["BLACKLISTED trait"], "interactionCount": 1}}
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let (_, _, body2) = super::super::route_test(&req, &cfg, &context);
+    let model_prompt2: Value = serde_json::from_str(&body2).unwrap();
+    assert!(!model_prompt2["currentWakeConfig"].to_string().contains("BLACKLISTED"), "currentWakeConfig leaked: {model_prompt2}");
+    assert!(!model_prompt2["slang"]["entries"].to_string().contains("BLACKLISTED"), "slang.entries leaked: {model_prompt2}");
+
+    let mem_req = super::super::Request {
+        method: "GET".into(),
+        path: "/api/socialV2/memory".into(),
+        query: HashMap::from([("key".to_string(), "group:101".to_string())]),
+        headers: req.headers.clone(),
+        body: String::new(),
+        body_too_large: false,
+    };
+    let (mem_status, _, mem_body) = super::super::route_test(&mem_req, &cfg, &context);
+    assert_eq!(mem_status, 200, "{mem_body}");
+    let mem_val: Value = serde_json::from_str(&mem_body).unwrap();
+    assert!(!mem_val["raw"].to_string().contains("BLACKLISTED"), "memory raw leaked: {mem_val}");
+
+    let append_req = super::super::Request {
+        method: "POST".into(),
+        path: "/api/socialV2/memory-append".into(),
+        query: HashMap::new(),
+        headers: req.headers,
+        body: json!({"key": "group:101", "token": "agent-tok-469", "category": "activeTopic", "content": "BLACKLISTED appended"}).to_string(),
+        body_too_large: false,
+    };
+    let (app_status, _, app_body) = super::super::route_test(&append_req, &cfg, &context);
+    assert_eq!(app_status, 200, "{app_body}");
+    let app_val: Value = serde_json::from_str(&app_body).unwrap();
+    assert!(!app_val["content"].as_str().unwrap().contains("BLACKLISTED"), "memory-append content leaked: {app_val}");
+    let _ = root;
+}
+
 /// Every name resolves to one public address (the policy refuses private ones).
 fn public_resolver(_host: &str) -> Result<Vec<std::net::IpAddr>, String> {
     Ok(vec!["93.184.216.34".parse().unwrap()])

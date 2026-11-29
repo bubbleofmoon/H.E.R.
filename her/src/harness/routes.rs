@@ -985,11 +985,10 @@ impl RouteStep for OneShotStep {
                     };
                 }
                 Ok(Err(error)) => {
-                    let (miss, _) = classify_genai_error(&error, ctx.credentials);
-                    let class = miss.class();
+                    let (miss, summary) = classify_genai_error(&error, ctx.credentials);
                     return StepResult::Missed {
                         miss,
-                        summary: class.into(),
+                        summary,
                         response_usage: None,
                         tokens_charged: 0,
                         request_bytes,
@@ -1005,6 +1004,20 @@ impl RouteStep for OneShotStep {
                 return StepResult::Missed {
                     miss: Miss::Failed { class: "refusal" },
                     summary: crate::model_failure::Failure::new("refusal", "MODEL_REFUSAL").summary(),
+                    response_usage: Some(Some(usage)),
+                    tokens_charged: 0,
+                    request_bytes,
+                    message_refs: Vec::new(),
+                    observe_health: true,
+                };
+            }
+            if !matches!(
+                response.stop_reason,
+                Some(StopReason::Completed(_) | StopReason::ToolCall(_))
+            ) {
+                return StepResult::Missed {
+                    miss: Miss::Failed { class: "backend" },
+                    summary: crate::model_failure::Failure::new("backend", "UNSAFE_FINISH_REASON").summary(),
                     response_usage: Some(Some(usage)),
                     tokens_charged: 0,
                     request_bytes,
@@ -1212,17 +1225,24 @@ impl ChainExecutor {
         );
     }
 
-    fn record_route_miss<S: RouteStep>(
+    async fn observe_health(&self, route_idx: usize, seen: Seen) {
+        if !self.cfg.observe_health {
+            return;
+        }
+        let route = self.cfg.route.clone();
+        let context = self.cfg.context.clone();
+        let _ = tokio::task::spawn_blocking(move || route.observe(&context, route_idx, seen)).await;
+    }
+
+    async fn record_route_miss<S: RouteStep>(
         &self,
         adapter: &mut S,
         class: &'static str,
         observe_health: bool,
         failure: RouteFailure,
     ) {
-        if self.cfg.observe_health && observe_health {
-            self.cfg
-                .route
-                .observe(&self.cfg.context, self.route_idx, Seen::Failed { class });
+        if observe_health {
+            self.observe_health(self.route_idx, Seen::Failed { class }).await;
         }
         adapter.on_route_failure(failure);
     }
@@ -1297,9 +1317,7 @@ impl ChainExecutor {
                         return Err(ChainError::Cancelled);
                     }
                     self.step += 1;
-                    if self.cfg.observe_health {
-                        self.cfg.route.observe(&self.cfg.context, self.route_idx, Seen::Answered);
-                    }
+                    self.observe_health(self.route_idx, Seen::Answered).await;
                     if self.cfg.complete_on_answer {
                         self.mark_completed();
                     }
@@ -1380,7 +1398,8 @@ impl ChainExecutor {
                                     model_call: self.step + 1,
                                     message_refs,
                                 },
-                            );
+                            )
+                            .await;
                             self.record_event(
                                 route,
                                 event_tag,
@@ -1412,7 +1431,8 @@ impl ChainExecutor {
                                     model_call: self.step + 1,
                                     message_refs,
                                 },
-                            );
+                            )
+                            .await;
                             self.record_event(
                                 route,
                                 event_tag,
