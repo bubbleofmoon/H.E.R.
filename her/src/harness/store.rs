@@ -987,13 +987,9 @@ fn append(
 /// HER's completed harness replies in `conversation` after position `after` = (created ms, event
 /// sequence), in that order: (created_ms, seq, text). No database means none. Never creates or migrates storage.
 pub(crate) fn assistant_texts(context: &RuntimeContext, conversation: &str, after: (i64, i64)) -> Result<Vec<(i64, i64, String)>, String> {
-    let path = context.resolve_path(RuntimeArea::Data, DB, PathIntent::ReadOptionalFile).map_err(|_| STORAGE_ERROR)?;
-    if !path.exists() {
+    let Some(conn) = Store::open_read_only(context)? else {
         return Ok(Vec::new());
-    }
-    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)
-        .map_err(|_| STORAGE_ERROR)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| STORAGE_ERROR)?;
+    };
     let mut stmt = conn.prepare("SELECT e.created_ms, e.seq, e.payload FROM events e JOIN turns t ON e.turn_id = t.id
         WHERE t.conversation = ?1 AND t.state = 'completed' AND e.kind = 'assistant'
         AND (e.created_ms > ?2 OR (e.created_ms = ?2 AND e.seq > ?3)) ORDER BY e.created_ms, e.seq")
@@ -1135,13 +1131,9 @@ fn inspector_usage(
 /// (`harness::rotation`). An older attempt never stands in for a newest one without reported usage. No database,
 /// session or answered attempt means `None`. Never creates or migrates storage.
 pub(crate) fn last_call(context: &RuntimeContext, conversation: &str, generation: &str) -> Result<Option<super::rotation::LastCall>, String> {
-    let path = context.resolve_path(RuntimeArea::Data, DB, PathIntent::ReadOptionalFile).map_err(|_| STORAGE_ERROR)?;
-    if !path.exists() {
+    let Some(conn) = Store::open_read_only(context)? else {
         return Ok(None);
-    }
-    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)
-        .map_err(|_| STORAGE_ERROR)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| STORAGE_ERROR)?;
+    };
     let row: Option<(String, String, String)> = conn
         .query_row(
             "SELECT a.model, a.response, e.payload FROM events e JOIN sessions s ON e.session_id = s.id JOIN model_attempts a ON e.attempt_id = a.id
@@ -1527,5 +1519,29 @@ mod tests {
         conn.execute_batch("PRAGMA user_version=4;").unwrap();
         drop(conn);
         assert!(Store::open(&context).is_err(), "user_version > 3 must fail closed");
+    }
+
+    #[test]
+    fn assistant_texts_and_last_call_open_read_only_and_check_version_and_sidecars() {
+        let root = std::env::temp_dir().join(format!(
+            "her-store-ro-{}",
+            crate::turn_ledger::mint_id("")
+        ));
+        let fixture = runtime_fixture(root, &json!({"consoleToken": "fixture-console"}), &json!({
+            "model": "http://127.0.0.1:2",
+            "onebot": "http://127.0.0.1:3",
+        }));
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        assert!(assistant_texts(&context, "group:1", (0, 0)).unwrap().is_empty());
+        assert_eq!(last_call(&context, "group:1", "g1").unwrap(), None);
+        assert!(!fixture.0.join("data/conversations.db").exists(), "read-only queries must never create conversations.db");
+
+        let store = Store::open(&context).unwrap();
+        drop(store);
+        let conn = Connection::open(fixture.0.join("data/conversations.db")).unwrap();
+        conn.execute_batch("PRAGMA user_version=99;").unwrap();
+        drop(conn);
+        assert!(assistant_texts(&context, "group:1", (0, 0)).is_err(), "assistant_texts must fail closed on unsupported user_version");
+        assert!(last_call(&context, "group:1", "g1").is_err(), "last_call must fail closed on unsupported user_version");
     }
 }

@@ -1478,63 +1478,134 @@ impl TurnEngine {
         if let Err(error) = self.rotate_turn_token(active) {
             eprintln!("[turn] 暂停回合时换令牌失败：{error}");
         }
-        active.turn_final = true;
         if let Some(turn) = &active.recorder {
-            let _ = turn.unknown(reason, detail);
+            if let Err(error) = turn.unknown(reason, detail) {
+                eprintln!("[turn] 暂停回合写账本失败 ({reason})：{error}");
+                return;
+            }
+        }
+        active.turn_final = true;
+    }
+
+    fn finalize_cancellation(
+        &self,
+        active: &mut ActiveTurn,
+        recorder: &crate::turn_ledger::Recorder,
+        outcome: &str,
+        reason: &str,
+    ) {
+        let mut persisted = true;
+        if let Err(error) = recorder.verified("cancel-requested", reason) {
+            eprintln!("[turn] 取消核验写账本失败 ({reason})：{error}");
+            persisted = false;
+        }
+        if let Err(error) = recorder.end_cancellation(outcome, reason) {
+            eprintln!("[turn] 取消终态写账本失败 ({outcome}/{reason})：{error}");
+            persisted = false;
+        }
+        if persisted {
+            active.turn_final = true;
         }
     }
 
     fn check_authority(&self, active: &ActiveTurn) -> Result<Value, String> {
-        if active.mode == "reserved2" {
-            let cfg = self.context.load_config().map_err(str::to_string)?;
+        self.check_authority_status(active)
+            .map_err(AuthorityCheckError::into_message)
+    }
+
+    fn check_authority_status(&self, active: &ActiveTurn) -> Result<Value, AuthorityCheckError> {
+        self.check_authority_probe(&active.probe())
+    }
+
+    fn check_authority_probe(&self, probe: &TurnProbe) -> Result<Value, AuthorityCheckError> {
+        if probe.mode == "reserved2" {
+            let cfg = self
+                .context
+                .load_config()
+                .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
             let doc = ConversationState::for_runtime(&self.context)
                 .read_document()
-                .map_err(|(_, e)| e)?;
+                .map_err(|(_, e)| AuthorityCheckError::Unavailable(e))?;
+            let current_mode = crate::harness::Tools::current_mode(&self.context)
+                .map_err(AuthorityCheckError::Unavailable)?;
             let conv_token = doc
-                .conversation(&active.key)
+                .conversation(&probe.key)
                 .and_then(|c| c.token().map(str::to_string));
-            if crate::harness::Tools::current_mode(&self.context) != "reserved2"
-                || !crate::social_state::inbound_admitted(&cfg, &active.key)
+            if current_mode != "reserved2"
+                || !crate::social_state::inbound_admitted(&cfg, &probe.key)
                 || cfg.pointer("/socialV2/enabled") == Some(&serde_json::json!(false))
                 || doc.paused()
-                || conv_token.as_deref() != Some(active.turn_token.as_str())
+                || conv_token.as_deref() != Some(probe.turn_token.as_str())
             {
-                return Err("mode, permission or turn generation changed".into());
+                return Err(AuthorityCheckError::Revoked(
+                    "mode, permission or turn generation changed".into(),
+                ));
             }
             return Ok(doc.into_value());
         }
-        let cfg = self.context.load_config().map_err(str::to_string)?;
-        if let Some(authority) = active.reserved_authority.as_ref() {
-            authority.check_generation(&self.context, &active.key)?;
-            if crate::social_state::role_state(&self.context)?["mode"] == "silent"
-                && !crate::chat::is_owner_key(&cfg, &active.key)
-            {
-                return Err("静默模式已启用".into());
+        let cfg = self
+            .context
+            .load_config()
+            .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
+        let raw_mode = crate::social_state::mode_checked(&self.context)
+            .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
+        let mode = crate::social_state::normalize_mode(&raw_mode).unwrap_or_default();
+        if let Some(authority) = probe.reserved_authority.as_ref() {
+            if mode != "reserved" {
+                return Err(AuthorityCheckError::Revoked("模式已变化".to_string()));
             }
-        } else if crate::social_state::mode(&self.context) != active.mode {
-            return Err("模式已变化".to_string());
+            authority
+                .check_generation(&self.context, &probe.key)
+                .map_err(AuthorityCheckError::Revoked)?;
+            let role = crate::social_state::role_state(&self.context)
+                .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
+            if role["mode"] == "silent" && !crate::chat::is_owner_key(&cfg, &probe.key) {
+                return Err(AuthorityCheckError::Revoked("静默模式已启用".into()));
+            }
+        } else if mode != probe.mode {
+            return Err(AuthorityCheckError::Revoked("模式已变化".to_string()));
         }
-        let mode = crate::social_state::mode(&self.context);
-        if !crate::chat::allowed_in_mode(&cfg, &mode, &active.key) {
-            return Err("会话或白名单已变化".to_string());
+        if !crate::chat::allowed_in_mode(&cfg, mode, &probe.key) {
+            return Err(AuthorityCheckError::Revoked("会话或白名单已变化".to_string()));
         }
-        match crate::social_state::token(&self.context, &active.key) {
+        match crate::social_state::token(&self.context, &probe.key) {
             Ok(Some(token))
-                if crate::send_outbox::token_epoch(&token) == active.turn_epoch =>
+                if crate::send_outbox::token_epoch(&token) == probe.turn_epoch =>
             {
                 Ok(Value::Null)
             }
-            Ok(_) => Err("会话令牌已变化（重置、取消或被替代）".to_string()),
-            Err(error) => Err(error.to_string()),
+            Ok(_) => Err(AuthorityCheckError::Revoked(
+                "会话令牌已变化（重置、取消或被替代）".to_string(),
+            )),
+            Err(error) => Err(AuthorityCheckError::Unavailable(error.to_string())),
         }
     }
 
     fn check_turn_cap(&self, active: &ActiveTurn) -> Result<bool, String> {
-        let state = self.check_authority(active)?;
+        self.check_turn_cap_probe(&active.probe())
+            .map_err(AuthorityCheckError::into_message)
+    }
+
+    fn check_turn_cap_probe(&self, probe: &TurnProbe) -> Result<bool, AuthorityCheckError> {
+        let state = self.check_authority_probe(probe)?;
         let now = self.now_ms();
-        Ok(active
+        Ok(probe
             .reserved2_budget
-            .is_some_and(|budget| budget.expired_at(now, &state["conversations"][&active.key])))
+            .is_some_and(|budget| budget.expired_at(now, &state["conversations"][&probe.key])))
+    }
+
+    async fn check_turn_cap_blocking(
+        &self,
+        active: &ActiveTurn,
+    ) -> Result<bool, AuthorityCheckError> {
+        let engine = self.clone();
+        let probe = active.probe();
+        match tokio::task::spawn_blocking(move || engine.check_turn_cap_probe(&probe)).await {
+            Ok(result) => result,
+            Err(error) => Err(AuthorityCheckError::Unavailable(format!(
+                "authority poll join error: {error}"
+            ))),
+        }
     }
 
     fn admission_expired(&self, active: &ActiveTurn) -> bool {
@@ -1586,7 +1657,11 @@ impl TurnEngine {
                             &[],
                         )?;
                         rec.wake_claim(&claim)?;
-                        rec.verified("expired-before-admission", "turnTimeout")?;
+                        if let Err(err) = rec.verified("expired-before-admission", "turnTimeout") {
+                            eprintln!(
+                                "[turn] expired timeout verified ledger checkpoint failed: {err}"
+                            );
+                        }
                         rec.end("cancelled", "turnTimeout")
                     })();
                     if let Err(fallback_error) = fallback {
@@ -1681,8 +1756,8 @@ impl TurnEngine {
         crate::model_failure::notify(&self.context, cfg, &active.key, backend, provider, model, failure);
     }
 
-    fn turn_has_send_batch(&self, active: &ActiveTurn) -> bool {
-        if active.recorder.is_none() {
+    fn turn_has_send_batch(&self, probe: &TurnProbe) -> bool {
+        if probe.recorder.is_none() {
             return false;
         }
         let Ok(records) = crate::send_outbox::read_records(&self.context) else {
@@ -1691,23 +1766,21 @@ impl TurnEngine {
         records.iter().any(|r| {
             r.get("k").and_then(|v| v.as_str()) == Some("intent")
                 && r.get("purpose").and_then(|v| v.as_str()) != Some("ack")
-                && r.get("key").and_then(|v| v.as_str()) == Some(active.key.as_str())
+                && r.get("key").and_then(|v| v.as_str()) == Some(probe.key.as_str())
                 && r.get("epoch")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|e| active.turn_epochs.iter().any(|x| x == e))
-                && r.get("t").and_then(|v| v.as_i64()).unwrap_or(0) >= active.turn_began
+                    .is_some_and(|e| probe.turn_epochs.iter().any(|x| x == e))
+                && r.get("t").and_then(|v| v.as_i64()).unwrap_or(0) >= probe.turn_began
         })
     }
 
-    fn send_persona_failure_line(
+    async fn send_persona_failure_line(
         &self,
         active: &mut ActiveTurn,
         attribution: Option<&FailureAttribution>,
     ) {
-        let Some(turn) = active.recorder.clone() else {
-            return;
-        };
-        if !self.live
+        if active.recorder.is_none()
+            || !self.live
             || active.turn_final
             || active.mode == "closed-agent"
             || active.reason == "wakeReminder"
@@ -1717,34 +1790,62 @@ impl TurnEngine {
         {
             return;
         }
-        let key = active.key.clone();
-        let configured_line = || crate::persona::failure_line(&self.context, &key);
-        let Some(line) = configured_line() else {
-            return;
-        };
-        if self.turn_has_send_batch(active) {
-            return;
-        }
         if active.unsubmitted {
             match active.mode.as_str() {
                 "reserved2" | "reserved" if active.retries_remaining == Some(true) => return,
                 _ => {}
             }
         }
+        let engine = self.clone();
+        let probe = active.probe();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::recorded_send::off_worker(|| engine.send_persona_failure_line_probe(&probe))
+        })
+        .await
+        .unwrap_or_else(|err| {
+            eprintln!("[turn] persona failure send task failed: {err}");
+            crate::chat::SendReport::default()
+        });
+        if report.unknown {
+            self.pause_unknown(
+                active,
+                "send-unresolved",
+                "persona failure line delivery is unverified",
+            );
+        }
+    }
+
+    fn send_persona_failure_line_probe(&self, probe: &TurnProbe) -> crate::chat::SendReport {
+        let Some(turn) = probe.recorder.as_ref() else {
+            return crate::chat::SendReport::default();
+        };
+        let key = &probe.key;
+        let configured_line = || crate::persona::failure_line(&self.context, key);
+        let Some(line) = configured_line() else {
+            return crate::chat::SendReport::default();
+        };
+        if self.turn_has_send_batch(probe) {
+            return crate::chat::SendReport::default();
+        }
         let guard = || {
             let cfg = self.context.load_config().map_err(str::to_string)?;
-            if active.mode == "reserved2" {
-                if !crate::social_state::inbound_admitted(&cfg, &key) {
+            if probe.mode == "reserved2" {
+                if !crate::social_state::inbound_admitted(&cfg, key) {
                     return Err("conversation access changed".into());
                 }
-                if active.reserved2_budget.is_some() && self.check_turn_cap(active)? {
+                if probe.reserved2_budget.is_some()
+                    && self
+                        .check_turn_cap_probe(probe)
+                        .map_err(AuthorityCheckError::into_message)?
+                {
                     return Err("turn budget expired".into());
                 }
-                crate::console::send_guard(&self.context, &cfg, &key, &active.turn_epoch)
+                crate::console::send_guard(&self.context, &cfg, key, &probe.turn_epoch)
                     .map_err(|(_, reason)| reason)?;
             } else {
-                self.check_authority(active)?;
-                if crate::social_state::silent_blocks_send(&self.context, &cfg, &key)
+                self.check_authority_probe(probe)
+                    .map_err(AuthorityCheckError::into_message)?;
+                if crate::social_state::silent_blocks_send(&self.context, &cfg, key)
                     .map_err(|error| error.message().to_string())?
                 {
                     return Err("silent mode".into());
@@ -1763,50 +1864,69 @@ impl TurnEngine {
             let records = crate::send_outbox::read_records(&self.context)?;
             if crate::send_outbox::blocks_persona_failure(
                 &records,
-                &key,
-                &active.turn_epochs,
-                active.turn_began,
+                key,
+                &probe.turn_epochs,
+                probe.turn_began,
             ) {
                 return Err("conversation already replied or has an unresolved send".into());
             }
             let mut secrets = self.secrets.clone();
-            secrets.push(active.turn_token.clone());
+            secrets.push(probe.turn_token.clone());
             if crate::pipeline::configured_outbound_violation(&cfg, &line, &secrets).is_some() {
                 return Err("persona failure line blocked by outbound policy".into());
             }
             Ok(())
         };
-        let report = crate::chat::send_recorded(
+        crate::chat::send_recorded(
             &self.context,
             &self.ob,
-            &key,
-            &active.turn_epoch,
+            key,
+            &probe.turn_epoch,
             crate::send_outbox::PERSONA_FAILURE_SEND,
             &line,
             0,
             &guard,
-        );
-        if report.unknown {
-            self.pause_unknown(
-                active,
-                "send-unresolved",
-                "persona failure line delivery is unverified",
-            );
-        }
+        )
     }
 
-    fn send_chat_text(&self, active: &ActiveTurn, purpose: &str, text: &str) -> crate::chat::SendReport {
-        crate::recorded_send::off_worker(|| self.send_chat_text_inline(active, purpose, text))
+    async fn send_chat_text(
+        &self,
+        active: &ActiveTurn,
+        purpose: &str,
+        text: &str,
+    ) -> crate::chat::SendReport {
+        let engine = self.clone();
+        let probe = active.probe();
+        let purpose = purpose.to_string();
+        let text = text.to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::recorded_send::off_worker(|| engine.send_chat_text_probe(&probe, &purpose, &text))
+        })
+        .await
+        .unwrap_or_else(|err| crate::chat::SendReport {
+            error: Some(format!("send worker failed: {err}")),
+            ..Default::default()
+        })
     }
 
+    #[cfg(test)]
     fn send_chat_text_inline(
         &self,
         active: &ActiveTurn,
         purpose: &str,
         text: &str,
     ) -> crate::chat::SendReport {
-        let key = &active.key;
-        let reserved = active
+        self.send_chat_text_probe(&active.probe(), purpose, text)
+    }
+
+    fn send_chat_text_probe(
+        &self,
+        probe: &TurnProbe,
+        purpose: &str,
+        text: &str,
+    ) -> crate::chat::SendReport {
+        let key = &probe.key;
+        let reserved = probe
             .reserved_authority
             .as_ref()
             .is_some_and(|a| a.social());
@@ -1836,18 +1956,29 @@ impl TurnEngine {
                     &self.context,
                     &self.ob,
                     key,
-                    &active.turn_epoch,
+                    &probe.turn_epoch,
                     purpose,
                     part,
                     0,
-                    &|| self.check_authority(active).map(|_| ()),
+                    &|| {
+                        self.check_authority_probe(probe)
+                            .map(|_| ())
+                            .map_err(AuthorityCheckError::into_message)
+                    },
                 );
                 total.parts += report.parts;
                 total.confirmed += report.confirmed;
                 total.delivery_unknown |= report.delivery_unknown;
                 total.unknown |= report.unknown;
+                let stop_on_error = report.unknown
+                    || report.error.as_deref().is_some_and(|e| {
+                        e.starts_with("发送已取消：") || e.starts_with("发送意图未能持久记录")
+                    });
                 if let Some(e) = report.error {
                     total.error = Some(e);
+                }
+                if stop_on_error {
+                    break;
                 }
             }
             if total.error.is_none() && total.confirmed > 0 {
@@ -1872,11 +2003,15 @@ impl TurnEngine {
                 &self.context,
                 &self.ob,
                 key,
-                &active.turn_epoch,
+                &probe.turn_epoch,
                 purpose,
                 text,
                 crate::chat::send_delay_ms(&cfg),
-                &|| self.check_authority(active).map(|_| ()),
+                &|| {
+                    self.check_authority_probe(probe)
+                        .map(|_| ())
+                        .map_err(AuthorityCheckError::into_message)
+                },
             )
         };
         if let Some(error) = &report.error {
@@ -1986,17 +2121,17 @@ impl TurnEngine {
         );
     }
 
-    fn deliver_chat_or_reserved_reply(
+    async fn deliver_chat_or_reserved_reply(
         &self,
         active: &mut ActiveTurn,
         cfg: &Value,
         end_kind: &str,
         text: &str,
         send_tool_ok: bool,
-    ) -> bool {
+    ) -> DeliveryOutcome {
         let key = &active.key.clone();
         if active.silent {
-            return false;
+            return DeliveryOutcome::Ok;
         }
         let reply_cfg = self.context.load_config().unwrap_or_else(|_| cfg.clone());
         let audit = crate::pipeline::outbound_guard_enabled(&reply_cfg)
@@ -2024,9 +2159,13 @@ impl TurnEngine {
             }
             crate::chat::Reply::Stopped => {
                 println!("[chat] {key} 回合被中止");
-                if self.send_chat_text(active, "reply", "⏹️ 已停止").unknown {
+                let report = self.send_chat_text(active, "reply", "⏹️ 已停止").await;
+                if report.unknown {
                     self.pause_unknown(active, "send-unresolved", "reply delivery is unverified");
-                    return true;
+                    return DeliveryOutcome::PausedUnknown("reply delivery is unverified".into());
+                }
+                if let Some(error) = report.error {
+                    return DeliveryOutcome::Failed(error);
                 }
             }
             crate::chat::Reply::Send(plain) => {
@@ -2044,18 +2183,24 @@ impl TurnEngine {
                     println!("[chat] {key} 处于静默状态，截停在途回复");
                 } else {
                     self.log_reply_activity(active, &plain);
-                    if self.send_chat_text(active, "reply", &plain).unknown {
+                    let report = self.send_chat_text(active, "reply", &plain).await;
+                    if report.unknown {
                         self.pause_unknown(
                             active,
                             "send-unresolved",
                             "reply delivery is unverified",
                         );
-                        return true;
+                        return DeliveryOutcome::PausedUnknown(
+                            "reply delivery is unverified".into(),
+                        );
+                    }
+                    if let Some(error) = report.error {
+                        return DeliveryOutcome::Failed(error);
                     }
                 }
             }
         }
-        false
+        DeliveryOutcome::Ok
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2172,9 +2317,7 @@ impl TurnEngine {
                     total_ms: begun.elapsed().as_millis() as i64,
                 },
             );
-            let _ = recorder.verified("cancel-requested", &reason);
-            let _ = recorder.end_cancellation("cancelled", &reason);
-            active.turn_final = true;
+            self.finalize_cancellation(active, &recorder, "cancelled", &reason);
             return TurnOutcome::cancelled(
                 "cli",
                 Some(recorder.id),
@@ -2234,12 +2377,19 @@ impl TurnEngine {
                     capped = true;
                 }
             } else {
-                match self.check_turn_cap(active) {
+                match self.check_turn_cap_blocking(active).await {
                     Ok(false) => {}
                     Ok(true) => {
                         self.revoke_harness_cap(active);
                         active.control.cancel("turnTimeout");
                         capped = true;
+                    }
+                    Err(err) if err.is_unavailable() => {
+                        eprintln!(
+                            "[turn] {} authority check temporarily unavailable: {}",
+                            key,
+                            err.into_message()
+                        );
                     }
                     Err(_) => {
                         active.control.cancel("turnInvalidated");
@@ -2281,9 +2431,7 @@ impl TurnEngine {
                         .cancel_reason()
                         .unwrap_or_else(|| "cancelled".into())
                 };
-                let _ = recorder.verified("cancel-requested", &reason);
-                let _ = recorder.end_cancellation("cancelled", &reason);
-                active.turn_final = true;
+                self.finalize_cancellation(active, &recorder, "cancelled", &reason);
                 return TurnOutcome::cancelled(
                     "cli",
                     Some(recorder.id),
@@ -2366,12 +2514,20 @@ impl TurnEngine {
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        match self.check_turn_cap(active) {
+                        match self.check_turn_cap_blocking(active).await {
                             Ok(false) => continue,
                             Ok(true) => {
                                 self.revoke_harness_cap(active);
                                 active.control.cancel("turnTimeout");
                                 capped = true;
+                            }
+                            Err(err) if err.is_unavailable() => {
+                                eprintln!(
+                                    "[turn] {} authority poll temporarily unavailable: {}",
+                                    key,
+                                    err.into_message()
+                                );
+                                continue;
                             }
                             Err(_) => {
                                 active.control.cancel("turnInvalidated");
@@ -2464,9 +2620,7 @@ impl TurnEngine {
                         .cancel_reason()
                         .unwrap_or_else(|| "cancelled".into())
                 };
-                let _ = recorder.verified("cancel-requested", &reason);
-                let _ = recorder.end_cancellation("cancelled", &reason);
-                active.turn_final = true;
+                self.finalize_cancellation(active, &recorder, "cancelled", &reason);
                 return TurnOutcome::cancelled(
                     "cli",
                     Some(recorder.id),
@@ -2539,7 +2693,7 @@ impl TurnEngine {
                     );
                     let attr = active.last_attribution.clone().unwrap();
                     if failure.code != "EMPTY_ANSWER" {
-                        self.send_persona_failure_line(active, Some(&attr));
+                        self.send_persona_failure_line(active, Some(&attr)).await;
                     }
                     self.record_facts(
                         &key,
@@ -2964,7 +3118,13 @@ impl TurnEngine {
                 active
                     .chat_prompt
                     .clone()
-                    .map_or(crate::harness::PromptSource::Rendered { snapshot: false }, crate::harness::PromptSource::Chat),
+                    .map_or(
+                        crate::harness::PromptSource::Rendered {
+                            snapshot: false,
+                            instruction_spans: Vec::new(),
+                        },
+                        crate::harness::PromptSource::Chat,
+                    ),
             ),
             #[cfg(test)]
             cap_clock: self.cap_clock.clone(),
@@ -3033,8 +3193,14 @@ impl TurnEngine {
                 );
                 delivery.briefing = Some(record);
                 delivery.full_prompt = wake.full_text;
+                let spans = if delivery.full_prompt.is_some() {
+                    wake.full_instruction_spans
+                } else {
+                    wake.instruction_spans
+                };
                 delivery.prompt = Some(crate::harness::PromptSource::Rendered {
                     snapshot: wake.has_snapshot,
+                    instruction_spans: spans,
                 });
                 delivery.recalled = wake.recalled;
                 Ok::<_, String>((wake.text, Some(layers)))
@@ -3201,7 +3367,36 @@ impl TurnEngine {
 
         let started = std::time::Instant::now();
         if let Some(ack) = active.ack.take() {
-            self.send_chat_text(active, "ack", &ack);
+            let report = self.send_chat_text(active, "ack", &ack).await;
+            if report.unknown {
+                let detail = "ack delivery is unverified".to_string();
+                turn.cancel();
+                let _ = turn.wait().await;
+                self.pause_unknown(active, "send-unresolved", &detail);
+                return TurnOutcome {
+                    disposition: TurnDisposition::Paused {
+                        reason: "send-unresolved".into(),
+                        detail,
+                    },
+                    adapter: "harness",
+                    turn_id: Some(recorder.id),
+                    admitted_token: Some(active.turn_token.clone()),
+                    end_kind: None,
+                };
+            }
+            if let Some(error) = report.error {
+                let detail = format!("ack send failed: {error}");
+                turn.cancel();
+                let _ = turn.wait().await;
+                self.finish_turn(active, "failed", &detail);
+                return TurnOutcome::bridge_failure(
+                    "harness",
+                    Some(recorder.id),
+                    Some(active.turn_token.clone()),
+                    false,
+                    detail,
+                );
+            }
         }
 
         let mut cancel_rx = active.control.subscribe_cancel();
@@ -3240,7 +3435,7 @@ impl TurnEngine {
                                 let _ = wait.await;
                             }
                         }
-                        match self.check_turn_cap(active) {
+                        match self.check_turn_cap_blocking(active).await {
                             Ok(false) => continue,
                             Ok(true) => {
                                 if crate::social_state::observation_wait_turn(&self.context, &key)
@@ -3255,6 +3450,14 @@ impl TurnEngine {
                                 capped = true;
                             }
                             Err(_) if turn.deadline_revoked() => continue,
+                            Err(err) if err.is_unavailable() => {
+                                eprintln!(
+                                    "[turn] {} authority poll temporarily unavailable: {}",
+                                    key,
+                                    err.into_message()
+                                );
+                                continue;
+                            }
                             Err(_) => invalidated = true,
                         }
                         turn.cancel();
@@ -3298,17 +3501,13 @@ impl TurnEngine {
         self.record_facts(&key, Some(&recorder.id), &facts);
 
         let result = if let Some(reason) = settled_cap {
-            active.turn_final = true;
             let observation = reason == "observationSleep";
             let outcome = if observation {
                 "completed"
             } else {
                 "cancelled"
             };
-            let _ = recorder.verified("cancel-requested", reason);
-            if recorder.end_cancellation(outcome, reason).is_err() {
-                eprintln!("[turn] simulation cap terminal write failed; recovery required");
-            }
+            self.finalize_cancellation(active, &recorder, outcome, reason);
             if observation {
                 return TurnOutcome {
                     disposition: TurnDisposition::Completed {
@@ -3384,7 +3583,7 @@ impl TurnEngine {
             && !invalidated
         {
             let attr = active.last_attribution.clone();
-            self.send_persona_failure_line(active, attr.as_ref());
+            self.send_persona_failure_line(active, attr.as_ref()).await;
         }
 
         let text = match result {
@@ -3482,17 +3681,33 @@ impl TurnEngine {
             };
         }
 
-        if self.deliver_chat_or_reserved_reply(active, cfg, "completed", &text, sent_tool_reply) {
-            return TurnOutcome {
-                disposition: TurnDisposition::Paused {
-                    reason: "send-unresolved".into(),
-                    detail: "reply delivery is unverified".into(),
-                },
-                adapter: "harness",
-                turn_id: Some(recorder.id),
-                admitted_token: Some(active.turn_token.clone()),
-                end_kind: None,
-            };
+        match self
+            .deliver_chat_or_reserved_reply(active, cfg, "completed", &text, sent_tool_reply)
+            .await
+        {
+            DeliveryOutcome::Ok => {}
+            DeliveryOutcome::PausedUnknown(detail) => {
+                return TurnOutcome {
+                    disposition: TurnDisposition::Paused {
+                        reason: "send-unresolved".into(),
+                        detail,
+                    },
+                    adapter: "harness",
+                    turn_id: Some(recorder.id),
+                    admitted_token: Some(active.turn_token.clone()),
+                    end_kind: None,
+                };
+            }
+            DeliveryOutcome::Failed(error) => {
+                self.finish_turn(active, "failed", &error);
+                return TurnOutcome::bridge_failure(
+                    "harness",
+                    Some(recorder.id),
+                    Some(active.turn_token.clone()),
+                    false,
+                    error,
+                );
+            }
         }
         let observation_sleep = self.finish_turn(active, "completed", "ok");
         TurnOutcome {
@@ -3567,7 +3782,32 @@ impl TurnEngine {
             .push((active.key.clone(), prompt.to_string()));
         if !active.control.is_cancelled() {
             if let Some(ack) = active.ack.take() {
-                self.send_chat_text(active, "ack", &ack);
+                let report = self.send_chat_text(active, "ack", &ack).await;
+                if report.unknown {
+                    let detail = "ack delivery is unverified".to_string();
+                    self.pause_unknown(active, "send-unresolved", &detail);
+                    return TurnOutcome {
+                        disposition: TurnDisposition::Paused {
+                            reason: "send-unresolved".into(),
+                            detail,
+                        },
+                        adapter: "scripted",
+                        turn_id: Some(recorder.id),
+                        admitted_token: Some(active.turn_token.clone()),
+                        end_kind: None,
+                    };
+                }
+                if let Some(error) = report.error {
+                    let detail = format!("ack send failed: {error}");
+                    self.finish_turn(active, "failed", &detail);
+                    return TurnOutcome::bridge_failure(
+                        "scripted",
+                        Some(recorder.id),
+                        Some(active.turn_token.clone()),
+                        false,
+                        detail,
+                    );
+                }
             }
             if let Some(tx_slot) = &turn.started_tx {
                 if let Some(tx) = tx_slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -3606,12 +3846,20 @@ impl TurnEngine {
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(25)) => {
-                        match self.check_turn_cap(active) {
+                        match self.check_turn_cap_blocking(active).await {
                             Ok(false) => continue,
                             Ok(true) => {
                                 self.revoke_harness_cap(active);
                                 capped = true;
                                 break;
+                            }
+                            Err(err) if err.is_unavailable() => {
+                                eprintln!(
+                                    "[turn] {} scripted authority poll temporarily unavailable: {}",
+                                    active.key,
+                                    err.into_message()
+                                );
+                                continue;
                             }
                             Err(_) => {
                                 invalidated = true;
@@ -3676,9 +3924,7 @@ impl TurnEngine {
                     total_ms,
                 };
                 self.record_facts(&active.key, Some(&recorder.id), &facts);
-                active.turn_final = true;
-                let _ = recorder.verified("cancel-requested", "observationSleep");
-                let _ = recorder.end_cancellation("completed", "observationSleep");
+                self.finalize_cancellation(active, &recorder, "completed", "observationSleep");
                 return TurnOutcome {
                     disposition: TurnDisposition::Completed {
                         observation_sleep: true,
@@ -3724,9 +3970,7 @@ impl TurnEngine {
                     .cancel_reason()
                     .unwrap_or_else(|| "cancelled".into())
             };
-            let _ = recorder.verified("cancel-requested", &reason);
-            let _ = recorder.end_cancellation("cancelled", &reason);
-            active.turn_final = true;
+            self.finalize_cancellation(active, &recorder, "cancelled", &reason);
             return TurnOutcome::cancelled(
                 "scripted",
                 Some(recorder.id),
@@ -3750,9 +3994,7 @@ impl TurnEngine {
                     total_ms,
                 };
                 self.record_facts(&active.key, Some(&recorder.id), &facts);
-                active.turn_final = true;
-                let _ = recorder.verified("cancel-requested", "observationSleep");
-                let _ = recorder.end_cancellation("completed", "observationSleep");
+                self.finalize_cancellation(active, &recorder, "completed", "observationSleep");
                 TurnOutcome {
                     disposition: TurnDisposition::Completed {
                         observation_sleep: true,
@@ -3810,7 +4052,7 @@ impl TurnEngine {
                     let classified = crate::model_failure::Failure::classify("", &message);
                     if let Some(attr) = active.last_attribution.clone() {
                         if route_chain_exhausted {
-                            self.send_persona_failure_line(active, Some(&attr));
+                            self.send_persona_failure_line(active, Some(&attr)).await;
                         }
                         attr
                     } else if message.starts_with("model/backend ")
@@ -3834,7 +4076,7 @@ impl TurnEngine {
                         );
                         let attr = active.last_attribution.clone().unwrap();
                         if route_chain_exhausted {
-                            self.send_persona_failure_line(active, Some(&attr));
+                            self.send_persona_failure_line(active, Some(&attr)).await;
                         }
                         attr
                     } else {
@@ -3891,17 +4133,33 @@ impl TurnEngine {
                         end_kind: Some(end_kind.into()),
                     };
                 }
-                if self.deliver_chat_or_reserved_reply(active, cfg, end_kind, &text, send_tool_ok) {
-                    return TurnOutcome {
-                        disposition: TurnDisposition::Paused {
-                            reason: "send-unresolved".into(),
-                            detail: "reply delivery is unverified".into(),
-                        },
-                        adapter: "scripted",
-                        turn_id: Some(recorder.id),
-                        admitted_token: Some(active.turn_token.clone()),
-                        end_kind: None,
-                    };
+                match self
+                    .deliver_chat_or_reserved_reply(active, cfg, end_kind, &text, send_tool_ok)
+                    .await
+                {
+                    DeliveryOutcome::Ok => {}
+                    DeliveryOutcome::PausedUnknown(detail) => {
+                        return TurnOutcome {
+                            disposition: TurnDisposition::Paused {
+                                reason: "send-unresolved".into(),
+                                detail,
+                            },
+                            adapter: "scripted",
+                            turn_id: Some(recorder.id),
+                            admitted_token: Some(active.turn_token.clone()),
+                            end_kind: None,
+                        };
+                    }
+                    DeliveryOutcome::Failed(error) => {
+                        self.finish_turn(active, "failed", &error);
+                        return TurnOutcome::bridge_failure(
+                            "scripted",
+                            Some(recorder.id),
+                            Some(active.turn_token.clone()),
+                            false,
+                            error,
+                        );
+                    }
                 }
                 let observation_sleep = self.finish_turn(active, "completed", "ok");
                 TurnOutcome {
@@ -3934,6 +4192,42 @@ impl From<String> for LedgerAdmissionError {
     fn from(error: String) -> Self {
         Self::Failed(error)
     }
+}
+
+enum AuthorityCheckError {
+    Revoked(String),
+    Unavailable(String),
+}
+
+impl AuthorityCheckError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Revoked(msg) | Self::Unavailable(msg) => msg,
+        }
+    }
+
+    fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+}
+
+enum DeliveryOutcome {
+    Ok,
+    PausedUnknown(String),
+    Failed(String),
+}
+
+#[derive(Clone)]
+struct TurnProbe {
+    key: String,
+    mode: String,
+    turn_began: i64,
+    turn_token: String,
+    turn_epoch: String,
+    turn_epochs: Vec<String>,
+    reserved_authority: Option<crate::reserved::Authority>,
+    reserved2_budget: Option<Reserved2Budget>,
+    recorder: Option<crate::turn_ledger::Recorder>,
 }
 
 struct ActiveTurn {
@@ -4018,6 +4312,20 @@ impl ActiveTurn {
         self.turn_token = token;
         if let Some(turn) = &self.recorder {
             let _ = turn.epoch(&self.turn_epoch);
+        }
+    }
+
+    fn probe(&self) -> TurnProbe {
+        TurnProbe {
+            key: self.key.clone(),
+            mode: self.mode.clone(),
+            turn_began: self.turn_began,
+            turn_token: self.turn_token.clone(),
+            turn_epoch: self.turn_epoch.clone(),
+            turn_epochs: self.turn_epochs.clone(),
+            reserved_authority: self.reserved_authority.clone(),
+            reserved2_budget: self.reserved2_budget,
+            recorder: self.recorder.clone(),
         }
     }
 }
@@ -5413,7 +5721,8 @@ mod tests {
             "EMPTY_ANSWER must suppress persona failureLine: {outbox:?}"
         );
 
-        // Exit-0 plaintext diagnostic must fail decode_cli_exit and never hit the QQ send endpoint.
+        // Exit-0 JSON error envelopes must fail decode_cli_exit and never hit the QQ send endpoint
+        // (while unstructured exit-0 plaintext prose is preserved).
         let send_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits_flag = send_hits.clone();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -5922,6 +6231,332 @@ mod tests {
                 .error_message()
                 .is_some_and(|m| m.contains("出站哨兵")),
             "pinned CLI outbound sentinel must block active.turn_token: {outcome_tok:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_report_propagation_for_ack_reply_and_multipart_inline() {
+        use std::io::{Read, Write};
+
+        enum OneBotMode {
+            RejectAll,
+            DropFirst,
+        }
+        fn spawn_onebot(mode: OneBotMode) -> (u16, Arc<Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let bodies_ref = bodies.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            bodies_ref.lock().unwrap().push(req.clone());
+                            match mode {
+                                OneBotMode::RejectAll => {
+                                    let body = r#"{"status":"failed","retcode":1400,"wording":"rejected"}"#;
+                                    let _ = write!(
+                                        stream,
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                }
+                                OneBotMode::DropFirst => {
+                                    if req.contains("get_group_msg_history") {
+                                        let body = r#"{"status":"ok","retcode":0,"data":{"messages":[]}}"#;
+                                        let _ = write!(
+                                            stream,
+                                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                            body.len()
+                                        );
+                                    } else {
+                                        drop(stream);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                        Err(_) => break,
+                    }
+                }
+            });
+            (port, bodies, stop, handle)
+        }
+
+        // 1) ack drop (unknown) -> Paused(send-unresolved)
+        {
+            let (port, _, stop, srv) = spawn_onebot(OneBotMode::DropFirst);
+            let fix = EngineFixture::new("ack-unknown", "chat", json!({"consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]}}));
+            std::fs::write(fix.root.join("dependencies.json"), json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string()).unwrap();
+            let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+            let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap()
+                .with_scripted(Script::sequence(vec![ScriptTurn::answering("[SILENT]")]));
+            let outcome = engine.run(TurnRequest {
+                key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
+                cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
+                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: Some("thinking".into()), before_turn: None },
+                cli_provider: None,
+            }).await;
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            srv.join().unwrap();
+            assert!(matches!(outcome.disposition, TurnDisposition::Paused { ref reason, .. } if reason == "send-unresolved"), "ack unknown must pause: {outcome:?}");
+        }
+
+        // 2) ack definite error -> Failed (not Completed)
+        {
+            let (port, _, stop, srv) = spawn_onebot(OneBotMode::RejectAll);
+            let fix = EngineFixture::new("ack-error", "chat", json!({"consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]}}));
+            std::fs::write(fix.root.join("dependencies.json"), json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string()).unwrap();
+            let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+            let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap()
+                .with_scripted(Script::sequence(vec![ScriptTurn::answering("[SILENT]")]));
+            let outcome = engine.run(TurnRequest {
+                key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
+                cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
+                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: Some("thinking".into()), before_turn: None },
+                cli_provider: None,
+            }).await;
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            srv.join().unwrap();
+            assert!(matches!(outcome.disposition, TurnDisposition::Failed { .. }), "ack error must fail turn: {outcome:?}");
+        }
+
+        // 3) deliver_chat_or_reserved_reply definite error -> Failed (not Completed)
+        {
+            let (port, _, stop, srv) = spawn_onebot(OneBotMode::RejectAll);
+            let fix = EngineFixture::new("reply-error", "chat", json!({"consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]}}));
+            std::fs::write(fix.root.join("dependencies.json"), json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string()).unwrap();
+            let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+            let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap()
+                .with_scripted(Script::sequence(vec![ScriptTurn::answering("reply text")]));
+            let outcome = engine.run(TurnRequest {
+                key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
+                cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
+                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: None, before_turn: None },
+                cli_provider: None,
+            }).await;
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            srv.join().unwrap();
+            assert!(matches!(outcome.disposition, TurnDisposition::Failed { .. }), "reply error must fail turn: {outcome:?}");
+        }
+
+        // 4) send_chat_text_inline multi-part reserved burst stops on first unknown part
+        {
+            let (port, bodies, stop, srv) = spawn_onebot(OneBotMode::DropFirst);
+            let fix = EngineFixture::new("burst-stop-unknown", "reserved", json!({
+                "consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]},
+                "social": {"burstEnabled": true, "burstIntervalMinMs": 1, "burstIntervalMaxMs": 1, "longGapProbability": 0.0}
+            }));
+            std::fs::write(fix.root.join("dependencies.json"), json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string()).unwrap();
+            let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+            let authority = crate::reserved::authority_for_test(&ctx, "group:42").unwrap();
+            let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap();
+            let payload = TurnPayload::Reserved {
+                prompt: "hi".into(),
+                media: vec![],
+                silent: false,
+                authority: authority.clone(),
+                retries_remaining: false,
+            };
+            let mut active = ActiveTurn::new("group:42", "reserved", &ctx.load_config().unwrap(), &payload, TurnControl::default_harness());
+            active.turn_token = authority.token.clone();
+            active.turn_epoch = crate::send_outbox::token_epoch(&authority.token);
+            active.reserved_authority = Some(authority);
+            let report = engine.send_chat_text_inline(&active, "reply", "first_part second_part");
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            srv.join().unwrap();
+            assert!(report.unknown, "first part drop must be unknown: {report:?}");
+            let sent_bodies: Vec<_> = bodies.lock().unwrap().iter().filter(|r| r.contains("send_group_msg")).cloned().collect();
+            assert_eq!(sent_bodies.len(), 1, "remaining burst parts must not be sent after unknown: {sent_bodies:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_authority_unavailable_during_poll_does_not_cancel_turn() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        let _ = stream.read(&mut buf);
+                        std::thread::sleep(Duration::from_millis(350));
+                        let c1 = json!({"id":"fake","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]}).to_string();
+                        let c2 = json!({"id":"fake","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).to_string();
+                        let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let fix = EngineFixture::new("transient-poll", "chat", json!({
+            "consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]},
+            "harness": {"model": "fake-m"}
+        }));
+        std::fs::write(fix.root.join("dependencies.json"), json!({"model": format!("http://127.0.0.1:{port}"), "onebot": "http://127.0.0.1:1"}).to_string()).unwrap();
+        std::fs::write(fix.root.join("config/harness-api-key"), "synthetic-api-key-474").unwrap();
+        let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+        let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap();
+
+        let corrupt_root = fix.root.clone();
+        let tamper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            std::fs::write(corrupt_root.join("data/mode.json"), "{corrupt").unwrap();
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            std::fs::write(corrupt_root.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
+        });
+
+        let outcome = engine.run(TurnRequest {
+            key: "group:42".into(),
+            reason: "chat".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg: ctx.load_config().unwrap(),
+            control: TurnControl::default_harness(),
+            payload: TurnPayload::Chat {
+                prompt: crate::chat::Prompt::from("hi"),
+                mode: "chat".into(),
+                media: vec![],
+                ack: None,
+                before_turn: None,
+            },
+            cli_provider: None,
+        }).await;
+        tamper.await.unwrap();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Completed { .. }),
+            "transient mode.json error during poll must not cancel turn: {outcome:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_chat_text_and_persona_failure_offload_blocking_send_on_current_thread_runtime() {
+        let fix = EngineFixture::new("offload-current-thread", "chat", json!({"consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]}}));
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+        let payload = TurnPayload::Chat {
+            prompt: crate::chat::Prompt::from("hi"),
+            mode: "chat".into(),
+            media: vec![],
+            ack: None,
+            before_turn: None,
+        };
+        let active = ActiveTurn::new("group:42", "chat", &fix.cfg(), &payload, TurnControl::default_harness());
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            let _chain_guard = crate::recorded_send::send_chain();
+            let _ = held_tx.send(());
+            std::thread::sleep(Duration::from_millis(250));
+        });
+        held_rx.recv().unwrap();
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_ref = ticks.clone();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let ticker = tokio::spawn(async move {
+            while done_rx.try_recv().is_err() {
+                ticks_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let _ = engine.send_chat_text(&active, "reply", "blocked behind send_chain").await;
+        let _ = done_tx.send(());
+        ticker.await.unwrap();
+        releaser.join().unwrap();
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "send_chat_text blocked current_thread tokio reactor (ticks={})",
+            ticks.load(std::sync::atomic::Ordering::SeqCst)
+        );
+
+        let mut active2 = ActiveTurn::new("group:42", "chat", &fix.cfg(), &payload, TurnControl::default_harness());
+        let recorder = crate::turn_ledger::Recorder::begin_reserved2(&fix.context, "group:42", "harness", "chat", "ep1", &[]).unwrap();
+        active2.recorder = Some(recorder);
+        active2.turn_final = false;
+        active2.unsubmitted = false;
+        std::fs::write(
+            fix.root.join("data/personas.json"),
+            json!({
+                "format": 1, "nextId": 2, "default": "p1", "overrides": {},
+                "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
+                    {"version": 1, "approved": true, "name": "Fixture", "core": "Speak.", "failureLine": "offline fallback"}
+                ]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (held_tx2, held_rx2) = std::sync::mpsc::channel();
+        let releaser2 = std::thread::spawn(move || {
+            let _chain_guard = crate::recorded_send::send_chain();
+            let _ = held_tx2.send(());
+            std::thread::sleep(Duration::from_millis(250));
+        });
+        held_rx2.recv().unwrap();
+
+        let ticks2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks2_ref = ticks2.clone();
+        let (done_tx2, mut done_rx2) = tokio::sync::oneshot::channel::<()>();
+        let ticker2 = tokio::spawn(async move {
+            while done_rx2.try_recv().is_err() {
+                ticks2_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        engine.send_persona_failure_line(&mut active2, None).await;
+        let _ = done_tx2.send(());
+        ticker2.await.unwrap();
+        releaser2.join().unwrap();
+        assert!(
+            ticks2.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "send_persona_failure_line blocked current_thread tokio reactor (ticks={})",
+            ticks2.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn ledger_pause_persistence_failure_does_not_mark_turn_final() {
+        let fix = EngineFixture::new("pause-persist-fail", "reserved2", json!({"consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]}}));
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+        let payload = TurnPayload::Reserved2 {
+            harness_prompt: "hi".into(),
+            cli_prompt: "hi".into(),
+            cli_prompt_refs: vec![],
+            dispatch_token: None,
+            dispatch_deadline: None,
+            dispatch_wake: None,
+            retries_remaining: Some(false),
+        };
+        let mut active = ActiveTurn::new("group:42", "atMention", &fix.cfg(), &payload, TurnControl::default_harness());
+        let recorder = crate::turn_ledger::Recorder::begin_reserved2(&fix.context, "group:42", "harness", "atMention", "ep1", &[]).unwrap();
+        active.recorder = Some(recorder);
+        active.turn_final = false;
+        // Corrupt conversations.db so turn.unknown fails.
+        std::fs::write(fix.root.join("data/conversations.db"), b"not sqlite").unwrap();
+        engine.pause_unknown(&mut active, "send-unresolved", "detail");
+        assert!(
+            !active.turn_final,
+            "pause_unknown must not set turn_final=true when ledger persistence fails"
         );
     }
 }

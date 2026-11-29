@@ -1,6 +1,9 @@
 //! #7: a turn's candidate chain on scripted loopback model fixtures; no real model service is contacted.
+use super::routes::{Cancellation, ChainConfig, ChainExecutor, Miss, OneShotStep, RouteStep, StepContext, StepResult};
 use super::*;
 use serde_json::json;
+use std::future::Future;
+use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -1131,4 +1134,159 @@ async fn ticket443_r5_for_specs_refuses_credential_in_route_model() {
         .err()
         .unwrap_or_default();
     assert_eq!(db_err, "harness route model contains a credential");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn oneshot_step_preserves_structured_error_summary_and_rejects_stop_reason_length() {
+    let rig = rig("oneshot-474", json!({"model": "model-a"}), None).await;
+    let listener = rig.model.clone();
+    let length_body = json!({
+        "id": "fake-len",
+        "object": "chat.completion",
+        "model": "fake",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "truncated output"},
+            "finish_reason": "length"
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10}
+    })
+    .to_string();
+    let length_reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{length_body}",
+        length_body.len()
+    );
+    let server = tokio::spawn(async move {
+        for reply in [status_with_code(429, "", None), length_reply] {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = read_http_request(&mut socket).await;
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let route = ModelRoute::for_conversation(&rig.context, &rig.cfg, "group:42").unwrap();
+    let mut step = OneShotStep {
+        context: rig.context.clone(),
+        system: String::new(),
+        input: "hello".into(),
+        shortened_by_bound: false,
+        last_model: None,
+    };
+
+    let ctx1 = StepContext {
+        route_idx: 0,
+        route: &route.routes[0],
+        credentials: &route.credentials,
+        attempt_index: 0,
+        repeats: 0,
+        remaining: Duration::from_secs(5),
+        max_tokens: 128,
+    };
+    match step.step(ctx1).await {
+        StepResult::Missed { summary, .. } => {
+            let classified = crate::model_failure::Failure::classify("", &summary);
+            assert_eq!(classified.class, "quota");
+            assert_eq!(classified.code, "429", "structured 429 code must be preserved in summary: {summary}");
+        }
+        other => panic!("expected Missed on 429, got {}", match other {
+            StepResult::Answered { .. } => "Answered",
+            StepResult::Missed { .. } => "Missed",
+            StepResult::Abort { .. } => "Abort",
+        }),
+    }
+
+    let ctx2 = StepContext {
+        route_idx: 0,
+        route: &route.routes[0],
+        credentials: &route.credentials,
+        attempt_index: 1,
+        repeats: 0,
+        remaining: Duration::from_secs(5),
+        max_tokens: 128,
+    };
+    match step.step(ctx2).await {
+        StepResult::Missed { miss, summary, .. } => {
+            assert!(matches!(miss, Miss::Failed { class: "backend" }));
+            assert!(summary.contains("UNSAFE_FINISH_REASON"), "StopReason::Length must fail closed: {summary}");
+        }
+        _ => panic!("StopReason::Length must be rejected as Missed"),
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn chain_executor_offloads_route_health_observe_on_current_thread_runtime() {
+    let rig = rig("observe-offload", json!({"model": "model-a"}), None).await;
+    let route = ModelRoute::for_conversation(&rig.context, &rig.cfg, "group:42").unwrap();
+    let lock_gate = rig.context.open_locked_file(crate::runtime::RuntimeArea::Data, "locks/route-health.lock").unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        drop(lock_gate);
+    });
+
+    struct ImmediateOk;
+    impl RouteStep for ImmediateOk {
+        type Output = String;
+        fn step<'a>(&'a mut self, _ctx: StepContext<'a>) -> Pin<Box<dyn Future<Output = StepResult<String>> + Send + 'a>> {
+            Box::pin(async move {
+                StepResult::Answered {
+                    value: "ok".into(),
+                    response_usage: None,
+                    tokens_charged: 0,
+                }
+            })
+        }
+    }
+
+    let cfg = ChainConfig {
+        context: rig.context.clone(),
+        route,
+        key: "group:42".into(),
+        generation: String::new(),
+        usage_job: crate::harness::usage::DIGEST,
+        track_steps: false,
+        observe_health: true,
+        use_failover_memory: false,
+        record_events: false,
+        record_usage: false,
+        allow_retries: false,
+        retry_empty: false,
+        allow_stream_retry: false,
+        complete_on_answer: true,
+        fail_action: "the request ends",
+        deadline_error: "timeout",
+        retry_unit: Duration::from_millis(10),
+        max_steps: 1,
+        max_tokens: None,
+        job_max_tokens: 128,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+    };
+    let mut exec = ChainExecutor::new(cfg);
+    let mut step = ImmediateOk;
+    let mut cancel = Cancellation::none();
+
+    let ticker_ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ticks_ref = ticker_ticks.clone();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let ticker = tokio::spawn(async move {
+        while done_rx.try_recv().is_err() {
+            ticks_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let res = exec.next_answer(&mut step, &mut cancel).await;
+    let _ = done_tx.send(());
+    ticker.await.unwrap();
+    releaser.join().unwrap();
+    assert!(res.is_ok());
+    assert!(
+        ticker_ticks.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+        "route_health::observe blocked current_thread tokio reactor instead of offloading to spawn_blocking (ticks={})",
+        ticker_ticks.load(std::sync::atomic::Ordering::SeqCst)
+    );
 }

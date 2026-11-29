@@ -58,7 +58,7 @@ fn is_command(plain: &str, owner: bool) -> bool {
 }
 
 fn line(view: &Value, seq: Option<i64>, speaker: &str, text: &str) -> String {
-    let (speaker, text) = (crate::model_view::strip_text(speaker, view), crate::model_view::strip_text(text, view));
+    let (speaker, text) = (crate::model_view::strip_from_model_text(speaker, view), crate::model_view::strip_from_model_text(text, view));
     match seq { Some(seq) => format!("#{seq} {speaker}：{text}"), None => format!("{speaker}：{text}") }
 }
 

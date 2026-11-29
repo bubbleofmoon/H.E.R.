@@ -179,13 +179,32 @@ pub(crate) fn view(context: &RuntimeContext, conversation: &str) -> Result<Value
 /// The briefing's `【名字唤醒】` rule section: which persona names wake her in `key`, which she turned
 /// off and how to change them; empty in private chats (the section is for group conversations) and when her
 /// persona declares no names.
+#[cfg(test)]
 pub(crate) fn briefing_line(context: &RuntimeContext, key: &str, conversation: &Value) -> String {
+    let cfg = context.load_config_document().unwrap_or_default();
+    let view = crate::model_view::with_blacklist(context, &cfg);
+    briefing_line_for_model(context, key, conversation, &view)
+}
+
+pub(crate) fn briefing_line_for_model(
+    context: &RuntimeContext,
+    key: &str,
+    conversation: &Value,
+    view: &Value,
+) -> String {
     let names = crate::persona::wake_names(context, key);
     if names.is_empty() || key.starts_with("private:") {
         return String::new();
     }
     let dropped = strings(&conversation["wakeConfig"]["triggers"]["dropNames"]);
     let (off, on): (Vec<String>, Vec<String>) = names.into_iter().partition(|name| listed(&dropped, name));
+    let strip = |list: Vec<String>| -> Vec<String> {
+        list.into_iter()
+            .map(|name| crate::model_view::strip_from_model_text(&name, view))
+            .collect()
+    };
+    let on = strip(on);
+    let off = strip(off);
     let on = if on.is_empty() { "（都已关闭）".to_string() } else { on.join("、") };
     let off = if off.is_empty() { String::new() } else { format!("你已关闭：{}。", off.join("、")) };
     format!("【名字唤醒】群里有人说到这些名字会唤醒你（来自当前人设）：{on}。{off}想关掉某个名字，就用 qq_set_wake_config 把要关掉的名字完整写进 triggers.dropNames（空列表全部恢复）；triggers.keywords 是你自己另加的唤醒词。每次改动都会记下来，管理员可以撤销。\n\n")
@@ -432,5 +451,23 @@ mod tests {
             super::undo(&mut room, "group:1", 1, 2).unwrap();
             assert_eq!(room["conversations"]["group:1"]["wakeConfig"]["triggers"][list].as_array().map(Vec::len), Some(max), "{list}: exactly the limit fits");
         }
+    }
+
+    #[test]
+    fn briefing_line_strips_model_text_terms() {
+        let (root, context) = fixture("strip", &library());
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"consoleToken":"fixture-token","ownerQQ":1,"socialV2":{"wake":{},"context":{"stripFromModelText":["小鲸鱼"]}}}"#,
+        )
+        .unwrap();
+        let line = super::briefing_line(
+            &context,
+            "group:1",
+            &json!({"wakeConfig": {"triggers": {"dropNames": ["小鲸鱼"]}}}),
+        );
+        let _ = std::fs::remove_dir_all(root);
+        assert!(!line.contains("小鲸鱼"), "briefing_line must filter names and dropNames: {line}");
+        assert!(line.contains("【已隐藏】"), "{line}");
     }
 }

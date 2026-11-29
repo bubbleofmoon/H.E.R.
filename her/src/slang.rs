@@ -465,6 +465,15 @@ pub fn confirmed_list(entries: &[Value], max: Option<&Value>) -> Vec<Value> {
 
 /// `buildSlangContext`：拼成给提示词用的一段文本。
 pub fn build_context(entries: &[Value], max: Option<&Value>) -> String {
+    build_context_with(entries, max, None)
+}
+
+/// Model-bound variant: escapes and defuses CQ tags first, then applies `strip_from_model_text`.
+pub fn build_context_for_model(entries: &[Value], max: Option<&Value>, view: &Value) -> String {
+    build_context_with(entries, max, Some(view))
+}
+
+fn build_context_with(entries: &[Value], max: Option<&Value>, view: Option<&Value>) -> String {
     let limit = clamp_inject_max(max);
     let mut picked: Vec<&Value> = entries
         .iter()
@@ -483,7 +492,13 @@ pub fn build_context(entries: &[Value], max: Option<&Value>) -> String {
     if picked.is_empty() {
         return String::new();
     }
-    let clean = |v: Option<&Value>| escape_learner_text(&defuse_cq(&js_string(v)));
+    let clean = |v: Option<&Value>| {
+        let transformed = escape_learner_text(&defuse_cq(&js_string(v)));
+        match view {
+            Some(cfg) => crate::model_view::strip_from_model_text(&transformed, cfg),
+            None => transformed,
+        }
+    };
     let lines: Vec<String> = picked
         .iter()
         .map(|e| {

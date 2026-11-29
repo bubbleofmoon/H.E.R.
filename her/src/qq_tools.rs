@@ -607,13 +607,29 @@ pub(crate) fn send_reserved2_reply(
 
 // ----- tool execution -------------------------------------------------------------------------------------
 
-fn data_text(api: &Api<'_>, data: Value) -> ToolOutcome {
+fn model_delivery_cfg(api: &Api<'_>) -> Result<Option<Value>, ToolOutcome> {
     if !api.filter_reads {
-        return ToolOutcome::text(serialize_model_data(&data));
+        return Ok(None);
     }
-    match config(api.context) {
-        Ok(cfg) => ToolOutcome::text(serialize_model_data(&crate::model_view::strip_chat_with_runtime(api.context, &data, &cfg))),
-        Err(error) => ToolOutcome::error(error),
+    config(api.context)
+        .map(|cfg| Some(crate::model_view::with_blacklist(api.context, &cfg)))
+        .map_err(ToolOutcome::error)
+}
+
+fn filter_model_text(text: String, delivery_cfg: Option<&Value>) -> String {
+    match delivery_cfg {
+        Some(cfg) => crate::model_view::strip_from_model_text(&text, cfg),
+        None => text,
+    }
+}
+
+fn data_text(api: &Api<'_>, data: Value) -> ToolOutcome {
+    match model_delivery_cfg(api) {
+        Ok(Some(delivery_cfg)) => {
+            ToolOutcome::text(serialize_model_data(&crate::model_view::strip_model_chat_data(&data, &delivery_cfg)))
+        }
+        Ok(None) => ToolOutcome::text(serialize_model_data(&data)),
+        Err(outcome) => outcome,
     }
 }
 
@@ -904,7 +920,13 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
                 call = call.token(token);
             }
             match api.call(call) {
-                Ok(data) => images_message_outcome(&message_id, &data),
+                Ok(data) => {
+                    let delivery_cfg = match model_delivery_cfg(&api) {
+                        Ok(cfg) => cfg,
+                        Err(outcome) => return outcome,
+                    };
+                    images_message_outcome(&message_id, &data, delivery_cfg.as_ref())
+                }
                 Err(e) => fail("获取图片失败：", e),
             }
         }
@@ -923,13 +945,21 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
             let q = query_string(&[("key", key.to_string()), ("stickerId", sticker_id.to_string())]);
             match api.call(with_token(ApiCall::get(format!("/api/socialV2/sticker-image?{q}")).timeout(180_000))) {
                 Ok(data) => {
-                    let image_content = image_content(&data);
+                    let delivery_cfg = match model_delivery_cfg(&api) {
+                        Ok(cfg) => cfg,
+                        Err(outcome) => return outcome,
+                    };
+                    let image_content = image_content_with_cfg(&data, delivery_cfg.as_ref());
                     if image_content.is_empty() {
-                        return ToolOutcome::error(format!("该表情暂无可展示图片：{}", error_text(data.get("error"), "未知")));
+                        let reason = filter_model_text(error_text(data.get("error"), "未知"), delivery_cfg.as_ref());
+                        return ToolOutcome::error(format!("该表情暂无可展示图片：{reason}"));
                     };
                     let sticker = data.get("sticker");
                     let id = sticker.and_then(|s| s.get("id")).filter(|v| truthy(Some(v))).map(js_text).unwrap_or_else(|| sticker_id.to_string());
-                    let desc = sticker.and_then(|s| s.get("desc")).filter(|v| truthy(Some(v))).map(js_text);
+                    let desc = sticker
+                        .and_then(|s| s.get("desc"))
+                        .filter(|v| truthy(Some(v)))
+                        .map(|v| filter_model_text(js_text(v), delivery_cfg.as_ref()));
                     let note = desc.map(|d| format!("（备注：{d}）")).unwrap_or_default();
                     ToolOutcome {
                         content: std::iter::once(json!({"type": "text", "text": format!("表情 {id}{note} 的图片内容：")})).chain(image_content).collect(),
@@ -1011,14 +1041,11 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
 }
 
 fn result(api: &Api<'_>, call: ApiCall, prefix: &str) -> ToolOutcome {
-    let model_read = call.method == "GET" || call.path == "/api/socialV2/wait" || call.path == "/api/socialV2/sticker-list"
-        || matches!(call.path.as_str(), "/api/send/group" | "/api/send/private" | "/api/send/reply");
     let send = matches!(call.path.as_str(), "/api/send/group" | "/api/send/private" | "/api/send/reply"
         | "/api/socialV2/send-message" | "/api/socialV2/send-burst" | "/api/socialV2/send-poke"
         | "/api/socialV2/send-sticker" | "/api/socialV2/send-voice");
     match api.call_classified(call, send) {
-        Ok(data) if model_read || data["reviseRequired"] == true => data_text(api, data),
-        Ok(data) => ToolOutcome::text(serialize_model_data(&data)),
+        Ok(data) => data_text(api, data),
         Err(e) => {
             let mut outcome = fail(prefix, e.message);
             outcome.delivery_unknown = e.delivery_unknown;
@@ -1043,12 +1070,16 @@ fn strip_null_members(value: Value) -> Value {
 }
 
 fn image_content(data: &Value) -> Vec<Value> {
+    image_content_with_cfg(data, None)
+}
+
+fn image_content_with_cfg(data: &Value, delivery_cfg: Option<&Value>) -> Vec<Value> {
     let images = data.get("images").and_then(Value::as_array).cloned()
         .unwrap_or_else(|| data.get("image").cloned().into_iter().collect());
     let mut content = Vec::new();
     for img in images {
         if let Some(text) = img.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            content.push(json!({"type": "text", "text": text}));
+            content.push(json!({"type": "text", "text": filter_model_text(text.to_string(), delivery_cfg)}));
         }
         if img.get("data").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
             && img.get("mimeType").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
@@ -1073,10 +1104,14 @@ pub(crate) fn self_image_outcome(data: &Value) -> ToolOutcome {
     }
 }
 
-fn images_message_outcome(message_id: &str, data: &Value) -> ToolOutcome {
+fn images_message_outcome(message_id: &str, data: &Value, delivery_cfg: Option<&Value>) -> ToolOutcome {
     let images = data.get("images").and_then(Value::as_array).cloned().unwrap_or_default();
     if images.is_empty() {
-        let note = data.get("note").filter(|v| truthy(Some(v))).map(js_text).unwrap_or_else(|| "未找到".to_string());
+        let note = data
+            .get("note")
+            .filter(|v| truthy(Some(v)))
+            .map(|v| filter_model_text(js_text(v), delivery_cfg))
+            .unwrap_or_else(|| "未找到".to_string());
         return ToolOutcome::text(format!("消息 {message_id} 不含可提取的图片或表情：{note}"));
     }
     let mut content = Vec::new();
@@ -1084,7 +1119,10 @@ fn images_message_outcome(message_id: &str, data: &Value) -> ToolOutcome {
     for img in &images {
         let label = if img.get("kind").and_then(Value::as_str) == Some("face") { "表情" } else { "图片" };
         let index = img.get("index").filter(|v| !v.is_null()).map(js_text).unwrap_or_default();
-        let text = img.get("text").filter(|v| truthy(Some(v))).map(js_text);
+        let text = img
+            .get("text")
+            .filter(|v| truthy(Some(v)))
+            .map(|v| filter_model_text(js_text(v), delivery_cfg));
         let data_ok = truthy(img.get("data")) && truthy(img.get("mimeType"));
         if data_ok {
             let extra = text.map(|t| format!(" {t}")).unwrap_or_default();
@@ -1106,6 +1144,10 @@ fn forward_msg(api: &Api<'_>, key: &str, token: &str, id: &str) -> ToolOutcome {
     let data = match api.call(ApiCall::get(format!("/api/socialV2/forward-message?{q}")).token(token).timeout(120_000)) {
         Ok(d) => d,
         Err(e) => return fail("读取合并转发出错：", e),
+    };
+    let delivery_cfg = match model_delivery_cfg(api) {
+        Ok(cfg) => cfg,
+        Err(outcome) => return outcome,
     };
     let outcome = data_text(api, data.clone());
     if outcome.is_error { return outcome; }
@@ -1146,7 +1188,10 @@ fn forward_msg(api: &Api<'_>, key: &str, token: &str, id: &str) -> ToolOutcome {
             Ok(media) => {
                 for img in media.get("images").and_then(Value::as_array).cloned().unwrap_or_default() {
                     let index = img.get("index").filter(|v| !v.is_null()).map(|v| format!(" {}", js_text(v))).unwrap_or_default();
-                    let text = img.get("text").filter(|v| truthy(Some(v))).map(js_text);
+                    let text = img
+                        .get("text")
+                        .filter(|v| truthy(Some(v)))
+                        .map(|v| filter_model_text(js_text(v), delivery_cfg.as_ref()));
                     if truthy(img.get("data")) && truthy(img.get("mimeType")) {
                         content.push(json!({"type": "image", "mimeType": img["mimeType"], "data": img["data"]}));
                         image_texts.push(format!("[转发内图片{index}{}]", text.map(|t| format!(" {t}")).unwrap_or_default()));
@@ -1155,7 +1200,10 @@ fn forward_msg(api: &Api<'_>, key: &str, token: &str, id: &str) -> ToolOutcome {
                     }
                 }
             }
-            Err(e) => image_texts.push(format!("[转发内图片拉取出错：{e}]")),
+            Err(e) => {
+                let err = filter_model_text(e, delivery_cfg.as_ref());
+                image_texts.push(format!("[转发内图片拉取出错：{err}]"));
+            }
         }
     }
     if !image_texts.is_empty() {
@@ -1391,5 +1439,129 @@ mod tests {
         assert!(!not_committed.delivery_unknown, "connect refusal is not committed");
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn qq_tools_filters_sticker_images_forward_media_and_chat_post_responses() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for body in [
+                json!({
+                    "ok": true,
+                    "sticker": {"id": "s1", "desc": "SECRET-sticker-desc"},
+                    "image": {"mimeType": "image/png", "data": "AA==", "text": "SECRET-sticker-img"}
+                })
+                .to_string(),
+                json!({"ok": true, "images": [], "note": "SECRET-empty-note"}).to_string(),
+                json!({
+                    "ok": true,
+                    "images": [{"kind": "image", "index": 1, "mimeType": "image/png", "data": "AA==", "text": "SECRET-msg-img"}]
+                })
+                .to_string(),
+                json!({
+                    "ok": true,
+                    "messages": [{"seq": 1, "text": "SECRET-fwd-msg", "media": [{"kind": "image", "url": "https://example.test/a.png"}]}]
+                })
+                .to_string(),
+                json!({
+                    "ok": true,
+                    "images": [{"index": 1, "mimeType": "image/png", "data": "AA==", "text": "SECRET-fwd-img"}]
+                })
+                .to_string(),
+                json!({
+                    "ok": true,
+                    "key": "group:1",
+                    "category": "activeTopic",
+                    "content": "SECRET-topic",
+                    "memory": "SECRET-memory"
+                })
+                .to_string(),
+                json!({
+                    "ok": true,
+                    "sticker": {"id": "s1", "desc": "SECRET-desc", "localNote": "SECRET-local", "tags": ["SECRET-tag"]}
+                })
+                .to_string(),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-469-qq-tools-")),
+        );
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({
+                "consoleToken": "tok-469",
+                "socialV2": {
+                    "context": {"stripFromModelText": ["SECRET"]},
+                    "tools": {
+                        "getStickerImage": true,
+                        "getImages": true,
+                        "getForwardMsg": true,
+                        "memory": true,
+                        "stickerNote": true
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+
+        let context = RuntimeContext::from_root(&root).unwrap().with_console_port(port);
+
+        let sticker = call_tool("qq_get_sticker_image", &json!({"key":"group:1","token":"t","stickerId":"s1"}), &context);
+        let img_empty = call_tool("qq_get_message_images", &json!({"key":"group:1","token":"t","messageId":"m1"}), &context);
+        let img_ok = call_tool("qq_get_message_images", &json!({"key":"group:1","token":"t","messageId":"m2"}), &context);
+        let fwd = call_tool("qq_get_forward_msg", &json!({"key":"group:1","token":"t","id":"f1"}), &context);
+        let mem_post = call_tool("qq_memory_append", &json!({"key":"group:1","token":"t","category":"activeTopic","content":"x"}), &context);
+        let sticker_post = call_tool("qq_sticker_note", &json!({"key":"group:1","token":"t","stickerId":"s1","note":"x"}), &context);
+
+        server.join().unwrap();
+
+        for (label, outcome) in [
+            ("qq_get_sticker_image", sticker),
+            ("images_message_outcome empty", img_empty),
+            ("images_message_outcome ok", img_ok),
+            ("qq_get_forward_msg", fwd),
+            ("qq_memory_append", mem_post),
+            ("qq_sticker_note", sticker_post),
+        ] {
+            let texts: String = outcome
+                .content
+                .iter()
+                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!texts.contains("SECRET"), "{label} leaked SECRET: {texts}");
+        }
     }
 }

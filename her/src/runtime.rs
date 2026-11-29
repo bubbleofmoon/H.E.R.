@@ -1324,7 +1324,9 @@ pub(crate) fn resolve_contained_path(
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && is_final && intent == PathIntent::CreateDirectory => {
-                fs::create_dir(&candidate).map_err(|e| runtime_io_error("directory/create", &e))?;
+                fs::create_dir(&candidate).or_else(|create_error| {
+                    if create_error.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(create_error) }
+                }).map_err(|e| runtime_io_error("directory/create", &e))?;
                 let metadata = fs::symlink_metadata(&candidate).map_err(|e| runtime_io_error("parent/metadata", &e))?;
                 if is_link(&metadata) || !metadata.is_dir() {
                     return Err("runtime path policy rejected class=path".into());

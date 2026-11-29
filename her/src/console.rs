@@ -1115,7 +1115,13 @@ fn role_inject_max(context: &RuntimeContext) -> usize {
 /// 这是最大的一个读端点（17 个顶层字段）。能复用的都复用
 /// （身份行 / 表情上下文 / 短期记忆 / 参与度），不重写一遍文案 ——
 /// 文案一旦两份，改一边忘另一边就是必然。
+#[cfg(test)]
 fn handle_prompt(context: &RuntimeContext, cfg: &Value, key: &str) -> Value {
+    handle_prompt_for(context, cfg, key, false)
+}
+
+fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model: bool) -> Value {
+    let model_view = for_model.then(|| crate::model_view::with_blacklist(context, cfg));
     let doc = ConversationState::for_runtime(context)
         .read_optional_document()
         .unwrap_or_else(|_| SocialDocument::empty());
@@ -1138,6 +1144,10 @@ fn handle_prompt(context: &RuntimeContext, cfg: &Value, key: &str) -> Value {
         std::env::var("HER_SELF_NICK").unwrap_or_else(|_| text("nickname")),
         std::env::var("HER_SELF_QQ").unwrap_or_else(|_| text("userId")),
     );
+    let nick = match &model_view {
+        Some(view) => crate::model_view::strip_from_model_text(&nick, view),
+        None => nick,
+    };
     let none_if_empty = |text: String| if text.is_empty() { Value::Null } else { json!(text) };
     let mode = current_mode_for(context).ok();
     let role_hint = if mode.as_deref().is_none_or(|mode| mode == "reserved2") {
@@ -1152,8 +1162,11 @@ fn handle_prompt(context: &RuntimeContext, cfg: &Value, key: &str) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let (sticker_enabled, _include, total, sticker_context, strategy) =
-        crate::prompt::sticker_parts_with_runtime(context, cfg);
+    let (sticker_enabled, _include, total, sticker_context, strategy) = if for_model {
+        crate::prompt::sticker_parts_for_model(context, cfg)
+    } else {
+        crate::prompt::sticker_parts_with_runtime(context, cfg)
+    };
     let enabled_tools: Vec<Value> = crate::mcp::discovered_tools(cfg, mode.as_deref(), Some(key))
         .into_iter()
         .map(|mut tool| tool["name"].take())
@@ -1177,6 +1190,17 @@ fn handle_prompt(context: &RuntimeContext, cfg: &Value, key: &str) -> Value {
 
     let slang_entries = crate::slang::load_entries_for_runtime(context);
     let slang_max = cfg.get("slang").and_then(|v| v.get("injectMax"));
+
+    let memory = if let Some(view) = &model_view {
+        crate::prompt::memory_formatted_with_view(&conv, cfg, view)
+    } else {
+        crate::prompt::memory_formatted_conversation(&conv, cfg)
+    };
+    let slang_block = if let Some(view) = &model_view {
+        crate::slang::build_context_for_model(&slang_entries, slang_max, view)
+    } else {
+        crate::slang::build_context(&slang_entries, slang_max)
+    };
 
     json!({
         "ok": true,
@@ -1202,12 +1226,12 @@ fn handle_prompt(context: &RuntimeContext, cfg: &Value, key: &str) -> Value {
         "recentCount": st.get("recentMessages").and_then(|r| r.as_array()).map(|a| a.len()).unwrap_or(0),
         "currentWakeConfig": wc,
         "wakeSafety": wake_safety,
-        "memory": crate::prompt::memory_formatted_conversation(&conv, cfg),
+        "memory": memory,
         "participation": crate::prompt::participation_block_conversation(&conv).trim_end(),
         "slang": {
             "enabled": cfg.get("slang").and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(true),
             "entries": crate::slang::confirmed_list(&slang_entries, slang_max),
-            "block": crate::slang::build_context(&slang_entries, slang_max),
+            "block": slang_block,
         },
         "stickers": {
             "enabled": sticker_enabled,
@@ -2495,7 +2519,11 @@ fn handle_memory(
     if category == "activeTopic" || category == "pendingThought" {
         filtered.clear_impressions();
     }
-    let formatted = crate::prompt::memory_formatted_conversation(&filtered, cfg);
+    let formatted = if agent_token.is_some() {
+        crate::prompt::memory_formatted_for_model(context, &filtered, cfg)
+    } else {
+        crate::prompt::memory_formatted_conversation(&filtered, cfg)
+    };
 
     Ok(json!({
         "ok": true,
@@ -2654,7 +2682,11 @@ fn handle_memory_append(
             "key": key,
             "category": category,
             "content": content,
-            "memory": crate::prompt::memory_formatted_conversation(conv, cfg),
+            "memory": if agent_token.is_some() {
+                crate::prompt::memory_formatted_for_model(context, conv, cfg)
+            } else {
+                crate::prompt::memory_formatted_conversation(conv, cfg)
+            },
         }))
     })
 }
@@ -2700,7 +2732,16 @@ fn handle_memory_update(
             now_ms(),
             &crate::social_mem::ImpressionPolicy::from_cfg(cfg),
         )?;
-        Ok(json!({ "ok": true, "key": key, "category": category, "memory": crate::prompt::memory_formatted_conversation(conv, cfg) }))
+        Ok(json!({
+            "ok": true,
+            "key": key,
+            "category": category,
+            "memory": if agent_token.is_some() {
+                crate::prompt::memory_formatted_for_model(context, conv, cfg)
+            } else {
+                crate::prompt::memory_formatted_conversation(conv, cfg)
+            },
+        }))
     })
 }
 
@@ -2730,7 +2771,16 @@ fn handle_memory_remove(
             return Err((400, "此记忆类别需要提供 content 定位待删条目".to_string()));
         }
         crate::social_mem::remove_memory(conv, &category, &content, &target);
-        Ok(json!({ "ok": true, "key": key, "category": category, "memory": crate::prompt::memory_formatted_conversation(conv, cfg) }))
+        Ok(json!({
+            "ok": true,
+            "key": key,
+            "category": category,
+            "memory": if agent_token.is_some() {
+                crate::prompt::memory_formatted_for_model(context, conv, cfg)
+            } else {
+                crate::prompt::memory_formatted_conversation(conv, cfg)
+            },
+        }))
     })
 }
 
@@ -2753,7 +2803,11 @@ fn handle_memory_clear(
             "ok": true,
             "key": key,
             "category": if category.is_empty() { "all".to_string() } else { category },
-            "memory": crate::prompt::memory_formatted_conversation(conv, cfg),
+            "memory": if agent_token.is_some() {
+                crate::prompt::memory_formatted_for_model(context, conv, cfg)
+            } else {
+                crate::prompt::memory_formatted_conversation(conv, cfg)
+            },
         }))
     })
 }
@@ -9193,11 +9247,12 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             }
             // qq_get_prompt: an agent caller must hold this conversation's current token, be
             // inside the allowed sessions and have the tool enabled (selected runtime).
+            let agent_token = req.headers.get("x-agent-token").map(String::as_str);
             if let Err((code, message)) = social_projection_request_state(
                 context,
                 cfg,
                 &key,
-                req.headers.get("x-agent-token").map(String::as_str),
+                agent_token,
                 "getPrompt",
                 "qq_get_prompt",
             ) {
@@ -9210,7 +9265,7 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             (
                 200,
                 "application/json; charset=utf-8".to_string(),
-                handle_prompt(context, cfg, &key).to_string(),
+                handle_prompt_for(context, cfg, &key, agent_token.is_some()).to_string(),
             )
         }
         ("GET", "/api/social") => match crate::reserved::view(context, cfg) {

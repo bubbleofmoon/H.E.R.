@@ -139,14 +139,62 @@ pub fn strip_text(text: &str, cfg: &Value) -> String {
     redact_snapshot(text, cfg).unwrap_or_else(|| strip_from_model_text(text, cfg))
 }
 
-/// Filter only the JSON packet within a rendered wake, preserving its surrounding instructions.
+/// Filter only the JSON packet within a rendered wake, redacting surrounding prose too.
 pub(crate) fn redact_snapshot(text: &str, cfg: &Value) -> Option<String> {
+    redact_snapshot_with_instructions(text, cfg, &[])
+}
+
+/// Filter a rendered wake snapshot (`Value::Object` required), redacting surrounding prose
+/// outside validated static `instruction_spans` and filtering `&packet[consumed..]`.
+pub(crate) fn redact_snapshot_with_instructions(
+    text: &str,
+    cfg: &Value,
+    instruction_spans: &[(usize, usize)],
+) -> Option<String> {
     const HEADER: &str = "【本次消息快照】\n";
     let (before, packet) = text.rsplit_once(HEADER)?;
     let mut values = serde_json::Deserializer::from_str(packet).into_iter::<Value>();
     let value = values.next()?.ok()?;
+    if !value.is_object() {
+        return None;
+    }
     let consumed = values.byte_offset();
-    Some(format!("{before}{HEADER}{}{}", strip_model_chat_data(&value, cfg), &packet[consumed..]))
+    let redacted_before = if instruction_spans.is_empty() {
+        strip_from_model_text(before, cfg)
+    } else {
+        let mut cursor = 0usize;
+        let valid = instruction_spans.iter().all(|&(start, end)| {
+            let ok = start >= cursor
+                && start <= end
+                && end <= before.len()
+                && before.is_char_boundary(start)
+                && before.is_char_boundary(end);
+            cursor = end;
+            ok
+        });
+        if !valid {
+            strip_from_model_text(before, cfg)
+        } else {
+            let mut out = String::with_capacity(before.len());
+            let mut pos = 0usize;
+            for &(start, end) in instruction_spans {
+                if pos < start {
+                    out.push_str(&strip_from_model_text(&before[pos..start], cfg));
+                }
+                out.push_str(&before[start..end]);
+                pos = end;
+            }
+            if pos < before.len() {
+                out.push_str(&strip_from_model_text(&before[pos..], cfg));
+            }
+            out
+        }
+    };
+    Some(format!(
+        "{redacted_before}{HEADER}{}{}",
+        strip_model_chat_data(&value, cfg),
+        strip_from_model_text(&packet[consumed..], cfg)
+    ))
 }
 
 pub fn strip_chat_with_runtime(context: &crate::runtime::RuntimeContext, data: &Value, cfg: &Value) -> Value {
@@ -164,7 +212,7 @@ pub fn strip_from_model_text(text: &str, cfg: &Value) -> String {
     };
     static ATOMS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let atoms = ATOMS.get_or_init(|| regex::Regex::new(
-        r"【已隐藏】|【会话令牌】[^\r\n]*|\[CQ:[^\]\r\n]*\]|\[(?:图片[0-9]*|语音|视频|媒体|卡片消息|表情[^\]\r\n]*|文件[^\]\r\n]*|转发消息[^\]\r\n]*)\]"
+        r"【已隐藏】|【会话令牌】|\[(?:图片[0-9]*|语音|视频|媒体|卡片消息|表情(?:#?[0-9]+)?|转发消息)\]|\[CQ:(?:at,qq=[0-9]+|reply,id=-?[0-9]+)\]|\[(?:CQ:|表情:|文件|转发消息)"
     ).unwrap());
     for item in items.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
         if current.contains(item) {
@@ -214,12 +262,17 @@ pub fn strip_model_chat_data(data: &Value, cfg: &Value) -> Value {
                 ("text" | "plain" | "tail" | "sender" | "nickname" | "card" | "ownerLabel"
                     | "raw_message" | "message" | "messages" | "content" | "subject" | "query" | "q"
                     | "formatted" | "block" | "meaning" | "usage" | "example"
-                    | "pendingQuestion" | "motivation", Value::String(text)) => {
+                    | "pendingQuestion" | "motivation"
+                    | "memory" | "desc" | "localNote" | "risk" | "context", Value::String(text)) => {
                     Value::String(strip_from_model_text(text, cfg))
                 }
-                ("terms" | "messages" | "keywords" | "pendingQuestions" | "traits", Value::Array(items)) => Value::Array(items.iter().map(|v| match v {
+                ("terms" | "messages" | "keywords" | "pendingQuestions" | "traits"
+                    | "tags" | "dropNames", Value::Array(items)) => Value::Array(items.iter().map(|v| match v {
                     Value::String(text) => Value::String(strip_from_model_text(text, cfg)),
                     _ => strip_model_chat_data(v, cfg),
+                }).collect()),
+                ("memberImpressions", Value::Object(members)) => Value::Object(members.iter().map(|(member, entry)| {
+                    (strip_from_model_text(member, cfg), strip_model_chat_data(entry, cfg))
                 }).collect()),
                 ("wakeConfig" | "currentWakeConfig", _) => {
                     crate::wake::without_wake_bookkeeping(strip_model_chat_data(value, cfg))
@@ -515,7 +568,7 @@ mod tests {
     fn snapshot_redaction_preserves_the_prompt_and_structural_fields() {
         let cfg = strip_cfg(&["鲸鱼"]);
         let packet = "前D鲸鱼SH\n【本次消息快照】\n{\"messages\":[{\"seq\":1,\"text\":\"D鲸鱼SH 鲸鱼好\"}]}后D鲸鱼SH";
-        let expected = "前D鲸鱼SH\n【本次消息快照】\n{\"messages\":[{\"seq\":1,\"text\":\"D【已隐藏】SH 【已隐藏】好\"}]}后D鲸鱼SH";
+        let expected = "前D【已隐藏】SH\n【本次消息快照】\n{\"messages\":[{\"seq\":1,\"text\":\"D【已隐藏】SH 【已隐藏】好\"}]}后D【已隐藏】SH";
         assert_eq!(redact_snapshot(packet, &cfg).as_deref(), Some(expected));
     }
 
@@ -536,13 +589,13 @@ mod tests {
         assert_eq!(out["messages"][0]["seq"], 82);
         assert_eq!(out["messages"][0]["messageId"], "bad-id");
         assert_eq!(out["messages"][0]["sender"], "【已隐藏】昵称");
-        assert_eq!(out["messages"][0]["text"], "【已隐藏】【已隐藏】【已隐藏】【已隐藏】【已隐藏】 [CQ:image,file=bad.png] [图片] [语音] [视频] [表情14] [文件bad.png]");
+        assert_eq!(out["messages"][0]["text"], "【已隐藏】【已隐藏】【已隐藏】【已隐藏】【已隐藏】 [CQ:image,file=【已隐藏】.png] [图片] [语音] [视频] [表情14] [文件【已隐藏】.png]");
         assert_eq!(out["messages"][0]["reply"], json!({"nickname":"【已隐藏】人","text":"【已隐藏】【已隐藏】原话"}));
         assert_eq!(out["messages"][0]["media"], data["messages"][0]["media"]);
         assert_eq!(data["messages"][0]["sender"], "奸昵称");
         let encoded = serialize_model_data(&out);
         let _: Value = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(strip_from_model_text("【会话令牌】bad-token\n奸bad", &cfg), "【会话令牌】bad-token\n【已隐藏】【已隐藏】");
+        assert_eq!(strip_from_model_text("【会话令牌】bad-token\n奸bad", &cfg), "【会话令牌】【已隐藏】-token\n【已隐藏】【已隐藏】");
     }
 
     #[test]
@@ -579,5 +632,70 @@ mod tests {
         let data = compact_model_data(&json!({"recent": [message.clone()], "newMessages": [message]}));
         assert!(!data.to_string().contains("完整正文"), "{data}");
         assert!(data.to_string().contains("textTruncated"));
+    }
+
+    #[test]
+    fn redact_snapshot_requires_object_and_filters_surrounding_text() {
+        let cfg = strip_cfg(&["SECRET"]);
+        let packet = "前SECRET\n【本次消息快照】\n{\"key\":\"group:SECRET\",\"messages\":[{\"seq\":1,\"text\":\"SECRET msg\"}]}后SECRET";
+        let redacted = redact_snapshot(packet, &cfg).expect("object snapshot");
+        assert!(!redacted.contains("SECRET msg") && !redacted.contains("前SECRET") && !redacted.contains("后SECRET"), "{redacted}");
+        assert!(redacted.contains("\"key\":\"group:SECRET\""), "structural key kept: {redacted}");
+        assert!(redacted.contains("前【已隐藏】") && redacted.contains("后【已隐藏】"), "{redacted}");
+
+        for primitive in [
+            "pre\n【本次消息快照】\n123 SECRET",
+            "pre\n【本次消息快照】\n\"ok\" SECRET",
+            "pre\n【本次消息快照】\ntrue SECRET",
+            "pre\n【本次消息快照】\nnull SECRET",
+            "pre\n【本次消息快照】\n[\"SECRET\"] SECRET",
+        ] {
+            assert_eq!(redact_snapshot(primitive, &cfg), None, "non-object JSON must be rejected: {primitive}");
+            assert!(!strip_text(primitive, &cfg).contains("SECRET"), "fallback must filter all text: {primitive}");
+        }
+    }
+
+    #[test]
+    fn atoms_never_skip_free_text_chat_payloads() {
+        let cfg = strip_cfg(&["SECRET", "["]);
+        let input = "【已隐藏】 [图片] [图片2] [语音] [视频] [媒体] [卡片消息] [表情14] [CQ:at,qq=123] [CQ:image,file=SECRET.png] [CQ:text,text=SECRET] [表情:SECRET] [文件 SECRET.pdf] [转发消息 SECRET] 【会话令牌】SECRET";
+        let out = strip_from_model_text(input, &cfg);
+        assert!(!out.contains("SECRET"), "free-text payloads must never bypass filtering: {out}");
+        assert!(out.starts_with("【已隐藏】 [图片] [图片2] [语音] [视频] [媒体] [卡片消息] [表情14] [CQ:at,qq=123]"), "{out}");
+        assert!(out.contains("[CQ:image,file=【已隐藏】.png]"), "{out}");
+        assert!(out.contains("[CQ:text,text=【已隐藏】]"), "{out}");
+        assert!(out.contains("[表情:【已隐藏】]"), "{out}");
+        assert!(out.contains("[文件 【已隐藏】.pdf]"), "{out}");
+        assert!(out.contains("[转发消息 【已隐藏】]"), "{out}");
+        assert!(out.contains("【会话令牌】【已隐藏】"), "{out}");
+    }
+
+    #[test]
+    fn strip_model_chat_data_filters_expanded_fields() {
+        let cfg = strip_cfg(&["SECRET"]);
+        let data = json!({
+            "memory": "SECRET mem",
+            "desc": "SECRET desc",
+            "localNote": "SECRET note",
+            "risk": "SECRET risk",
+            "context": "SECRET ctx",
+            "tags": ["ok", "SECRET tag"],
+            "wakeConfig": {"triggers": {"dropNames": ["SECRET name"]}},
+            "memberImpressions": {
+                "SECRET member": {"traits": ["SECRET trait"], "interactionCount": 3}
+            },
+            "token": "SECRET-tok"
+        });
+        let out = strip_model_chat_data(&data, &cfg);
+        assert_eq!(out["memory"], "【已隐藏】 mem");
+        assert_eq!(out["desc"], "【已隐藏】 desc");
+        assert_eq!(out["localNote"], "【已隐藏】 note");
+        assert_eq!(out["risk"], "【已隐藏】 risk");
+        assert_eq!(out["context"], "【已隐藏】 ctx");
+        assert_eq!(out["tags"], json!(["ok", "【已隐藏】 tag"]));
+        assert_eq!(out["wakeConfig"]["triggers"]["dropNames"], json!(["【已隐藏】 name"]));
+        assert!(out["memberImpressions"].get("SECRET member").is_none(), "{out}");
+        assert_eq!(out["memberImpressions"]["【已隐藏】 member"]["traits"], json!(["【已隐藏】 trait"]));
+        assert_eq!(out["token"], "SECRET-tok");
     }
 }
