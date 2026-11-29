@@ -146,11 +146,25 @@ export async function withFixture(cli, action) {
         selfId: 401, inbound: [], onebotResponder: uiOnebotResponder,
       },
     });
-    feed = createServer((_request, response) => {
+    let feedUrl;
+    feed = createServer((request, response) => {
       response.writeHead(200, { 'content-type': 'application/json' });
+      if (request.url?.startsWith('/snowluma')) {
+        response.end(JSON.stringify([{
+          tag_name: 'v2.4.2',
+          draft: false,
+          prerelease: false,
+          assets: [{
+            name: 'SnowLuma-v2.4.2-win-x64.zip',
+            browser_download_url: `${feedUrl}/SnowLuma-v2.4.2-win-x64.zip`,
+            digest: `sha256:${'a'.repeat(64)}`,
+          }],
+        }]));
+        return;
+      }
       response.end(JSON.stringify([]));
     });
-    const feedUrl = `http://127.0.0.1:${await listen(feed)}`;
+    feedUrl = `http://127.0.0.1:${await listen(feed)}`;
     const write = (file, value) => fs.writeFile(path.join(root, file), JSON.stringify(value));
     const config = baseConfig(world, {
       consoleToken: CONSOLE_TOKEN,
@@ -158,7 +172,7 @@ export async function withFixture(cli, action) {
       snowluma: { httpUrl: world.onebot, wsUrl: world.onebotWs },
       socialV2: { ...baseSocial(), sticker: { enabled: true }, voice: { enabled: true, dir: 'audio' } },
       update: { policy: 'notify', feedUrl },
-      dependencies: { snowluma: { feedUrl } },
+      dependencies: { snowluma: { feedUrl: `${feedUrl}/snowluma`, version: '2.4.1' } },
       harness: { routes: [{ id: 'first', model: 'fixture' }, { id: 'second', model: 'fixture' }] },
       backup: { dir: path.join(workspace, 'backups') },
       time: { zone: 'UTC' },
