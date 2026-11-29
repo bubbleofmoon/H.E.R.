@@ -200,13 +200,14 @@ impl Tools {
         let Some(authority) = &self.authority else {
             return Err(error("tool authority is unavailable"));
         };
-        let current = match authority
-            .check()
-            .map_err(String::from)
-            .and_then(|_| authority.context.load_config().map_err(str::to_string))
-        {
-            Ok(cfg) => cfg,
-            Err(_) => return Err(error("tool authority changed")),
+        let current = match authority.check() {
+            Ok(()) => authority.context.load_config().map_err(|reason| {
+                error(&format!("tool runtime state is unavailable: {reason}"))
+            })?,
+            Err(CheckError::Unavailable(reason)) => {
+                return Err(error(&format!("tool runtime state is unavailable: {reason}")));
+            }
+            Err(CheckError::Revoked(_)) => return Err(error("tool authority changed")),
         };
         if !definitions(&current, authority.profile, &authority.conversation)
             .iter()
@@ -1247,6 +1248,14 @@ mod tests {
         assert!(
             matches!(tools.model_tools(), Err(CheckError::Unavailable(_))),
             "model_tools must also surface CheckError::Unavailable on corrupt mode.json"
+        );
+        let prep_err = tools
+            .prepare(&call("memory_index", json!({"key": GROUP_KEY, "token": "t"})))
+            .unwrap_err();
+        let prep_text = prep_err["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            prep_text.contains("unavailable"),
+            "Tools::prepare must report unavailable instead of changed on corrupt mode.json: {prep_text}"
         );
     }
 }

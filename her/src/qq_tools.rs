@@ -623,12 +623,16 @@ fn filter_model_text(text: String, delivery_cfg: Option<&Value>) -> String {
     }
 }
 
+fn data_text_with_cfg(data: Value, delivery_cfg: Option<&Value>) -> ToolOutcome {
+    match delivery_cfg {
+        Some(cfg) => ToolOutcome::text(serialize_model_data(&crate::model_view::strip_model_chat_data(&data, cfg))),
+        None => ToolOutcome::text(serialize_model_data(&data)),
+    }
+}
+
 fn data_text(api: &Api<'_>, data: Value) -> ToolOutcome {
     match model_delivery_cfg(api) {
-        Ok(Some(delivery_cfg)) => {
-            ToolOutcome::text(serialize_model_data(&crate::model_view::strip_model_chat_data(&data, &delivery_cfg)))
-        }
-        Ok(None) => ToolOutcome::text(serialize_model_data(&data)),
+        Ok(delivery_cfg) => data_text_with_cfg(data, delivery_cfg.as_ref()),
         Err(outcome) => outcome,
     }
 }
@@ -1047,7 +1051,14 @@ fn result(api: &Api<'_>, call: ApiCall, prefix: &str) -> ToolOutcome {
     match api.call_classified(call, send) {
         Ok(data) => data_text(api, data),
         Err(e) => {
-            let mut outcome = fail(prefix, e.message);
+            let message = match model_delivery_cfg(api) {
+                Ok(cfg) => filter_model_text(e.message, cfg.as_ref()),
+                Err(mut outcome) => {
+                    outcome.delivery_unknown = e.delivery_unknown;
+                    return outcome;
+                }
+            };
+            let mut outcome = fail(prefix, message);
             outcome.delivery_unknown = e.delivery_unknown;
             outcome
         }
@@ -1149,7 +1160,7 @@ fn forward_msg(api: &Api<'_>, key: &str, token: &str, id: &str) -> ToolOutcome {
         Ok(cfg) => cfg,
         Err(outcome) => return outcome,
     };
-    let outcome = data_text(api, data.clone());
+    let outcome = data_text_with_cfg(data.clone(), delivery_cfg.as_ref());
     if outcome.is_error { return outcome; }
     let mut content = outcome.content;
     let cfg = config(api.context).unwrap_or(Value::Null);
@@ -1563,5 +1574,69 @@ mod tests {
                 .join("\n");
             assert!(!texts.contains("SECRET"), "{label} leaked SECRET: {texts}");
         }
+    }
+
+    #[test]
+    fn qq_tools_filters_result_error_messages() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"error":"SECRET-console-err"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-469-qq-err-")),
+        );
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({
+                "consoleToken": "tok-469-err",
+                "socialV2": {
+                    "context": {"stripFromModelText": ["SECRET"]},
+                    "tools": {"memory": true}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+
+        let context = RuntimeContext::from_root(&root).unwrap().with_console_port(port);
+        let outcome = call_tool(
+            "qq_memory_append",
+            &json!({"key":"group:1","token":"t","category":"activeTopic","content":"x"}),
+            &context,
+        );
+        server.join().unwrap();
+        assert!(outcome.is_error);
+        let err_text = outcome.content[0]["text"].as_str().unwrap();
+        assert!(!err_text.contains("SECRET"), "result Err(e) leaked stripped term: {err_text}");
     }
 }

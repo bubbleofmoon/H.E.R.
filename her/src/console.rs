@@ -1162,8 +1162,8 @@ fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let (sticker_enabled, _include, total, sticker_context, strategy) = if for_model {
-        crate::prompt::sticker_parts_for_model(context, cfg)
+    let (sticker_enabled, _include, total, sticker_context, strategy) = if let Some(view) = &model_view {
+        crate::prompt::sticker_parts_with_view(context, cfg, view)
     } else {
         crate::prompt::sticker_parts_with_runtime(context, cfg)
     };
@@ -1202,6 +1202,20 @@ fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model
         crate::slang::build_context(&slang_entries, slang_max)
     };
 
+    let current_wake_config = if let Some(view) = &model_view {
+        crate::model_view::strip_model_chat_data(&wc, view)
+    } else {
+        wc
+    };
+    let slang_entries_val = {
+        let entries = Value::Array(crate::slang::confirmed_list(&slang_entries, slang_max));
+        if let Some(view) = &model_view {
+            crate::model_view::strip_model_chat_data(&entries, view)
+        } else {
+            entries
+        }
+    };
+
     json!({
         "ok": true,
         "key": key,
@@ -1224,13 +1238,13 @@ fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model
         },
         "unreadCount": conv.unread_count(),
         "recentCount": st.get("recentMessages").and_then(|r| r.as_array()).map(|a| a.len()).unwrap_or(0),
-        "currentWakeConfig": wc,
+        "currentWakeConfig": current_wake_config,
         "wakeSafety": wake_safety,
         "memory": memory,
         "participation": crate::prompt::participation_block_conversation(&conv).trim_end(),
         "slang": {
             "enabled": cfg.get("slang").and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(true),
-            "entries": crate::slang::confirmed_list(&slang_entries, slang_max),
+            "entries": slang_entries_val,
             "block": slang_block,
         },
         "stickers": {
@@ -2519,10 +2533,21 @@ fn handle_memory(
     if category == "activeTopic" || category == "pendingThought" {
         filtered.clear_impressions();
     }
-    let formatted = if agent_token.is_some() {
-        crate::prompt::memory_formatted_for_model(context, &filtered, cfg)
+    let model_view = agent_token.map(|_| crate::model_view::with_blacklist(context, cfg));
+    let formatted = if let Some(view) = &model_view {
+        crate::prompt::memory_formatted_with_view(&filtered, cfg, view)
     } else {
         crate::prompt::memory_formatted_conversation(&filtered, cfg)
+    };
+    let raw = json!({
+        "activeTopics": topics,
+        "pendingThoughts": thoughts,
+        "memberImpressions": impressions,
+    });
+    let raw = if let Some(view) = &model_view {
+        crate::model_view::strip_model_chat_data(&raw, view)
+    } else {
+        raw
     };
 
     Ok(json!({
@@ -2530,11 +2555,7 @@ fn handle_memory(
         "key": key,
         "category": category,
         "formatted": formatted,
-        "raw": {
-            "activeTopics": topics,
-            "pendingThoughts": thoughts,
-            "memberImpressions": impressions,
-        },
+        "raw": raw,
     }))
 }
 
@@ -2677,16 +2698,24 @@ fn handle_memory_append(
             return Err((400, "新增人物观感条目时，须在附加字段中写明目标成员称呼".to_string()));
         }
         crate::social_mem::append_memory(conv, &category, &content, &parsed, tokens, now_ms(), &crate::social_mem::ImpressionPolicy::from_cfg(cfg));
+        let model_view = agent_token.map(|_| crate::model_view::with_blacklist(context, cfg));
+        let (out_content, out_memory) = if let Some(view) = &model_view {
+            (
+                crate::model_view::strip_from_model_text(&content, view),
+                crate::prompt::memory_formatted_with_view(conv, cfg, view),
+            )
+        } else {
+            (
+                content,
+                crate::prompt::memory_formatted_conversation(conv, cfg),
+            )
+        };
         Ok(json!({
             "ok": true,
             "key": key,
             "category": category,
-            "content": content,
-            "memory": if agent_token.is_some() {
-                crate::prompt::memory_formatted_for_model(context, conv, cfg)
-            } else {
-                crate::prompt::memory_formatted_conversation(conv, cfg)
-            },
+            "content": out_content,
+            "memory": out_memory,
         }))
     })
 }

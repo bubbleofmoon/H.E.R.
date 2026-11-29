@@ -151,6 +151,56 @@ fn prompt_and_memory_apply_blacklist_for_model_callers_while_keeping_console_ui_
     assert!(!model_prompt["memory"].as_str().unwrap().contains("BLACKLISTED"), "{model_prompt}");
     assert!(!model_prompt["stickers"]["context"].as_str().unwrap().contains("BLACKLISTED"), "{model_prompt}");
     assert!(!model_prompt["slang"]["block"].as_str().unwrap().contains("BLACKLISTED"), "{model_prompt}");
+
+    // Review item #3: currentWakeConfig, slang.entries, /memory raw, and /memory-append content.
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "social-v2.json",
+            json!({
+                "conversations": {
+                    "group:101": {
+                        "agentToken": "agent-tok-469",
+                        "wakeConfig": {"triggers": {"keywords": ["BLACKLISTED kw"], "dropNames": ["BLACKLISTED drop"]}},
+                        "activeTopics": [{"text": "BLACKLISTED topic", "lastMentionAt": 1000}],
+                        "memberImpressions": {"BLACKLISTED member": {"traits": ["BLACKLISTED trait"], "interactionCount": 1}}
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let (_, _, body2) = super::super::route_test(&req, &cfg, &context);
+    let model_prompt2: Value = serde_json::from_str(&body2).unwrap();
+    assert!(!model_prompt2["currentWakeConfig"].to_string().contains("BLACKLISTED"), "currentWakeConfig leaked: {model_prompt2}");
+    assert!(!model_prompt2["slang"]["entries"].to_string().contains("BLACKLISTED"), "slang.entries leaked: {model_prompt2}");
+
+    let mem_req = super::super::Request {
+        method: "GET".into(),
+        path: "/api/socialV2/memory".into(),
+        query: HashMap::from([("key".to_string(), "group:101".to_string())]),
+        headers: req.headers.clone(),
+        body: String::new(),
+        body_too_large: false,
+    };
+    let (mem_status, _, mem_body) = super::super::route_test(&mem_req, &cfg, &context);
+    assert_eq!(mem_status, 200, "{mem_body}");
+    let mem_val: Value = serde_json::from_str(&mem_body).unwrap();
+    assert!(!mem_val["raw"].to_string().contains("BLACKLISTED"), "memory raw leaked: {mem_val}");
+
+    let append_req = super::super::Request {
+        method: "POST".into(),
+        path: "/api/socialV2/memory-append".into(),
+        query: HashMap::new(),
+        headers: req.headers,
+        body: json!({"key": "group:101", "token": "agent-tok-469", "category": "activeTopic", "content": "BLACKLISTED appended"}).to_string(),
+        body_too_large: false,
+    };
+    let (app_status, _, app_body) = super::super::route_test(&append_req, &cfg, &context);
+    assert_eq!(app_status, 200, "{app_body}");
+    let app_val: Value = serde_json::from_str(&app_body).unwrap();
+    assert!(!app_val["content"].as_str().unwrap().contains("BLACKLISTED"), "memory-append content leaked: {app_val}");
     let _ = root;
 }
 

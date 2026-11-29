@@ -92,6 +92,7 @@ pub(crate) struct TurnDelivery {
     pub recorder: Option<crate::turn_ledger::Recorder>,
     pub briefing: Option<Value>,
     pub full_prompt: Option<String>,
+    pub full_instruction_spans: Vec<(usize, usize)>,
     pub prompt: Option<PromptSource>,
     pub recalled: Vec<i64>,
     pub reserved2_budget: Option<crate::pipeline::Reserved2Budget>,
@@ -404,10 +405,24 @@ impl Harness {
         // the authority check so reset cannot mistake an admitted handler for crashed work.
         let owner = turn_owner(&self.context, &request.id)?;
         request.tools.check().map_err(String::from)?;
-        request.prompt = request.route.redact(&request.prompt);
-        request.profile = request.route.redact(&request.profile);
+        let route = &request.route;
+        request.prompt = match &mut delivery.prompt {
+            Some(PromptSource::Rendered { instruction_spans, .. }) => {
+                crate::model_view::transform_preserving_spans(
+                    &request.prompt,
+                    instruction_spans,
+                    |text| route.redact(text),
+                )
+            }
+            _ => route.redact(&request.prompt),
+        };
+        request.profile = route.redact(&request.profile);
         if let Some(full) = &mut delivery.full_prompt {
-            *full = request.route.redact(full);
+            *full = crate::model_view::transform_preserving_spans(
+                full,
+                &mut delivery.full_instruction_spans,
+                |text| route.redact(text),
+            );
         }
         // Media labels are text too; image data stays the bytes the pipeline normalized.
         for part in request.media.iter_mut() {
@@ -970,7 +985,14 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 );
                 let mut with_full = self.messages.to_vec();
                 let user = user_message(full, &self.request.media);
-                with_full[current] = if let Some(source) = &self.delivery.prompt {
+                let full_source = self.delivery.prompt.as_ref().map(|source| match source {
+                    PromptSource::Rendered { snapshot, .. } => PromptSource::Rendered {
+                        snapshot: *snapshot,
+                        instruction_spans: self.delivery.full_instruction_spans.clone(),
+                    },
+                    PromptSource::Chat(chat) => PromptSource::Chat(chat.clone()),
+                });
+                with_full[current] = if let Some(source) = &full_source {
                     bridge_user_message(user, source)
                 } else {
                     user
@@ -2203,6 +2225,65 @@ mod tests {
             !text.contains("CFGSECRET"),
             "non-object snapshot fallback must still redact text: {text}"
         );
+    }
+
+    #[test]
+    fn delta_and_full_instruction_spans_survive_token_and_credential_transforms() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-469-span-shift-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-token-469s",
+            "socialV2": { "context": { "stripFromModelText": ["不能"] } }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+
+        let tok = "abcdef01abcdef01abcdef01abcdef01abcdef01abcdef01";
+        let cred = "fixture-secret-credential-469";
+        let instr = crate::prompt::BRIEFING_RETRIEVAL_TEXT;
+        let prefix = format!("tok={tok} key={cred}\n");
+        let start = prefix.len();
+        let end = start + instr.len();
+        let raw = format!("{prefix}{instr}\n【本次消息快照】\n{{\"messages\":[{{\"seq\":1,\"text\":\"不能msg\"}}]}}");
+        let mut spans = vec![(start, end)];
+
+        let masked = crate::model_view::transform_preserving_spans(&raw, &mut spans, |text| {
+            crate::activity::mask_session_tokens(text, &[tok.to_string()])
+        });
+        let redacted = crate::model_view::transform_preserving_spans(&masked, &mut spans, |text| {
+            routes::redact_credentials(text, &[cred.to_string()])
+        });
+
+        let msg = bridge_user_message(
+            ChatMessage::user(&redacted),
+            &PromptSource::Rendered {
+                snapshot: true,
+                instruction_spans: spans,
+            },
+        );
+        let delivered = filter_model_messages(&context, vec![msg]).unwrap();
+        let out = delivered[0].content.joined_texts().unwrap_or_default();
+        assert!(out.contains(instr), "remapped retrieval instruction must survive: {out}");
+        assert!(!out.contains("不能msg"), "chat packet must still strip 不能: {out}");
+        assert!(!out.contains(tok) && !out.contains(cred), "tokens and credentials must be masked: {out}");
     }
 }
 
