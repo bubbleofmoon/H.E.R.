@@ -8,9 +8,9 @@ pub(crate) mod reserved2;
 use crate::{
     activity, chat, closed_agent, dependency, dependency_watch,
     gateway_health, group_mute, harness, history_log, inbound, ledger, lifecycle, local_time,
-    onebot, parity_clock, persona_command, pipeline, pricing, recovery_log,
+    onebot, parity_clock, persona_command, pricing, recovery_log,
     release, reserved, run_record, runtime, session, session_map, slang_learn, snowluma_heal,
-    social_state, turn_recovery, wake, watchdog,
+    social_state, turn_engine, turn_recovery, wake, watchdog,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -758,22 +758,22 @@ fn acquire_single_instance(context: &runtime::RuntimeContext) -> Option<lifecycl
     }
 }
 
-/// Initialize the live pipeline before publishing a heartbeat. A missing or corrupt candidate
-/// session map, selected DSH credential, or dependency is a startup failure; the process must
+/// Initialize the live turn engine before publishing a heartbeat. A missing or corrupt candidate
+/// session map or dependency is a startup failure; the process must
 /// not claim that it has taken over a session when it cannot answer it.
 fn prepare_live_pipeline(
     context: &runtime::RuntimeContext,
     cfg: &Value,
     live_mode: bool,
     live_groups: &[String],
-) -> Result<Option<pipeline::Pipeline>, String> {
+) -> Result<Option<turn_engine::TurnEngine>, String> {
     if !live_mode || live_groups.is_empty() {
         return Ok(None);
     }
-    match pipeline::Pipeline::new(context, cfg, true) {
-        Ok(pipeline) => {
+    match turn_engine::TurnEngine::new(context, cfg, true) {
+        Ok(engine) => {
             println!("[her] LIVE 模式：会真的建会话并发送 QQ 消息");
-            Ok(Some(pipeline))
+            Ok(Some(engine))
         }
         Err(error) => Err(format!(
             "isolated live pipeline initialization failed; refusing to publish a live heartbeat: {error}"
@@ -781,7 +781,7 @@ fn prepare_live_pipeline(
     }
 }
 
-type LiveStartup = (Vec<String>, Option<pipeline::Pipeline>);
+type LiveStartup = (Vec<String>, Option<turn_engine::TurnEngine>);
 
 fn prepare_live_startup(
     context: &runtime::RuntimeContext,

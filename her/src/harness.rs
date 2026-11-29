@@ -95,6 +95,8 @@ pub(crate) struct TurnDelivery {
     pub prompt: Option<PromptSource>,
     pub recalled: Vec<i64>,
     pub reserved2_budget: Option<crate::pipeline::Reserved2Budget>,
+    #[cfg(test)]
+    pub cap_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
 }
 
 /// How to produce a model copy of the first text part of a bridge user message.
@@ -117,11 +119,22 @@ fn bridge_user_message(mut message: ChatMessage, source: &PromptSource) -> ChatM
 
 impl TurnDelivery {
     fn check_deadline(
-        budget: Option<crate::pipeline::Reserved2Budget>, context: &RuntimeContext, key: &str,
+        &self,
+        context: &RuntimeContext,
+        key: &str,
     ) -> Result<(), String> {
-        if let Some(budget) = budget {
+        if let Some(budget) = self.reserved2_budget {
             let state = context.read_social_state()?;
-            if budget.expired(&state["conversations"][key]) {
+            #[cfg(test)]
+            let now = self
+                .cap_clock
+                .as_ref()
+                .map_or_else(crate::turn_ledger::now_ms, |c| {
+                    c.load(std::sync::atomic::Ordering::Acquire)
+                });
+            #[cfg(not(test))]
+            let now = crate::turn_ledger::now_ms();
+            if budget.expired_at(now, &state["conversations"][key]) {
                 return Err(DEADLINE_EXCEEDED.into());
             }
         }
@@ -246,6 +259,7 @@ struct Progress {
     failures: Vec<RouteFailure>,
     route_chain_exhausted: bool,
     owner_interaction_closed: bool,
+    deadline_revoked: bool,
 }
 
 impl From<String> for Failure {
@@ -294,6 +308,10 @@ impl Turn {
 
     pub(crate) fn owner_interaction_closed(&self) -> bool {
         self.progress.lock().unwrap_or_else(|p| p.into_inner()).owner_interaction_closed
+    }
+
+    pub(crate) fn deadline_revoked(&self) -> bool {
+        self.progress.lock().unwrap_or_else(|p| p.into_inner()).deadline_revoked
     }
 
     pub fn sent_tool_reply(&self) -> bool {
@@ -454,6 +472,7 @@ impl Harness {
                 cancelled,
                 &request.tools,
                 &deadline_generation,
+                Some(&progress_for_task),
             ).await;
             let mut result = match outcome {
                 Err(Failure::Uncertain(detail)) => Status::Paused {
@@ -468,7 +487,7 @@ impl Harness {
                 Err(Failure::Failed(reason)) => interrupted.unwrap_or(Status::Failed(reason)),
                 Ok(event) => match interrupted {
                     Some(status) => status,
-                    None => match TurnDelivery::check_deadline(delivery.reserved2_budget, &context, &request.conversation) {
+                    None => match delivery.check_deadline(&context, &request.conversation) {
                         Err(reason) => Status::Failed(reason),
                         Ok(()) => {
                             let Event::Assistant { text, .. } = &event;
@@ -521,6 +540,7 @@ async fn settle_turn<T>(
     mut cancelled: watch::Receiver<bool>,
     tools: &Tools,
     deadline_generation: &std::sync::OnceLock<String>,
+    progress: Option<&Arc<std::sync::Mutex<Progress>>>,
 ) -> (Result<T, Failure>, Option<Status>) {
     tokio::pin!(execution);
     let interrupted = tokio::select! { biased;
@@ -537,6 +557,11 @@ async fn settle_turn<T>(
     // Keep ownership of the handler and result writer. A dispatched blocking handler
     // must settle under revoked authority.
     let _ = cancel.send(true);
+    if matches!(interrupted, Status::Failed(_)) {
+        if let Some(progress) = progress {
+            progress.lock().unwrap_or_else(|p| p.into_inner()).deadline_revoked = true;
+        }
+    }
     let revoked = tools.revoke();
     if matches!(interrupted, Status::Failed(_)) {
         if let Ok(Some(generation)) = &revoked {
@@ -732,7 +757,7 @@ async fn tool_loop(
             // Revocation may precede the pipeline's cancellation notification. It ends
             // the turn, rather than becoming a refusal with a new durable tool intent.
             check_bound(request, &cancelled, deadline)?;
-            TurnDelivery::check_deadline(delivery.reserved2_budget, context, &request.conversation)?;
+            delivery.check_deadline(context, &request.conversation)?;
             let run = store.tool_start(&request.id, &attempt, &call)?;
             crate::prompt::record_recall_hits(context, std::mem::take(recalled));
             // Once a validated handler is scheduled, its effects may escape even if
@@ -773,13 +798,21 @@ async fn tool_loop(
                     let invocation = call.clone();
                     let cancel = cancelled.clone();
                     let budget = delivery.reserved2_budget;
+                    #[cfg(test)]
+                    let cap_clock = delivery.cap_clock.clone();
                     let context = context.clone();
                     let key = request.conversation.clone();
                     tokio::task::spawn_blocking(move || {
                         if *cancel.borrow() || tokio::time::Instant::now() >= deadline {
                             return (tools::error("tool dispatch cancelled or expired"), None);
                         }
-                        if let Err(reason) = TurnDelivery::check_deadline(budget, &context, &key) {
+                        let check_delivery = TurnDelivery {
+                            reserved2_budget: budget,
+                            #[cfg(test)]
+                            cap_clock,
+                            ..Default::default()
+                        };
+                        if let Err(reason) = check_delivery.check_deadline(&context, &key) {
                             return (tools::error("tool dispatch cancelled or expired"), Some(reason.into()));
                         }
                         (tools.dispatch(&invocation, &args), None)
@@ -956,7 +989,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             if let Err(failure) = check_bound(self.request, self.cancelled, self.deadline) {
                 return abort(failure);
             }
-            if let Err(reason) = TurnDelivery::check_deadline(self.delivery.reserved2_budget, self.context, &self.request.conversation) {
+            if let Err(reason) = self.delivery.check_deadline(self.context, &self.request.conversation) {
                 return abort(Failure::Failed(reason));
             }
             if ctx.attempt_index == 0 {

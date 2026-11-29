@@ -45,17 +45,22 @@ pub enum BackendError {
     Failed(String),
     /// 配置错（写错了 backend id）——不该换，直接报。
     Config(String),
+    /// 回合被取消或超时截停（进程树已清理）。
+    Cancelled(String),
 }
 
 impl BackendError {
     pub fn message(&self) -> &str {
         match self {
-            BackendError::Unavailable(m) | BackendError::Failed(m) | BackendError::Config(m) => m,
+            BackendError::Unavailable(m)
+            | BackendError::Failed(m)
+            | BackendError::Config(m)
+            | BackendError::Cancelled(m) => m,
         }
     }
     /// 是否值得尝试下一个候选。
     pub fn retryable(&self) -> bool {
-        !matches!(self, BackendError::Config(_))
+        !matches!(self, BackendError::Config(_) | BackendError::Cancelled(_))
     }
 }
 
@@ -159,6 +164,19 @@ impl Backend for CliBackend {
         })
     }
     fn ask(&self, req: &BackendRequest) -> Result<BackendReply, BackendError> {
+        self.ask_with_cancel(req, None)
+    }
+}
+
+impl CliBackend {
+    pub(crate) fn ask_with_cancel(
+        &self,
+        req: &BackendRequest,
+        cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<BackendReply, BackendError> {
+        if cancel.is_some_and(|c| *c.borrow()) {
+            return Err(BackendError::Cancelled(format!("{} 已取消", self.cmd)));
+        }
         let exe = resolve_command(&self.cmd).ok_or_else(|| {
             BackendError::Unavailable(format!("命令 {} 不在 PATH 里", self.cmd))
         })?;
@@ -220,7 +238,7 @@ impl Backend for CliBackend {
             cmd.env(k, v);
         }
         let credentials = configure_cli_model_with_snapshot(&mut cmd, &self.cmd, &self.args, model_snapshot)?;
-        let status = run_isolated_cli(cmd, &req.prompt, req.timeout_s, &self.cmd)?;
+        let status = run_isolated_cli_with_cancel(cmd, &req.prompt, req.timeout_s, &self.cmd, cancel)?;
         // 进程已退出，从临时文件读结果
         let (stdout_text, stderr_text) = output_files.read_texts()?;
         let clean = |text: &str| {
@@ -513,16 +531,30 @@ fn finish_cli_root_exit(
     }
 }
 
+#[cfg(test)]
 fn run_isolated_cli(
     command: Command,
     prompt: &str,
     timeout_s: u64,
     command_name: &str,
 ) -> Result<ExitStatus, BackendError> {
+    run_isolated_cli_with_cancel(command, prompt, timeout_s, command_name, None)
+}
+
+fn run_isolated_cli_with_cancel(
+    command: Command,
+    prompt: &str,
+    timeout_s: u64,
+    command_name: &str,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<ExitStatus, BackendError> {
     use crate::process_tree::{ProcessTree, SpawnError};
     use std::io::Write as _;
     use std::time::{Duration, Instant};
 
+    if cancel.is_some_and(|c| *c.borrow()) {
+        return Err(BackendError::Cancelled(format!("{command_name} 已取消")));
+    }
     let timeout = Duration::from_secs(timeout_s.clamp(5, 3600));
     let deadline = Instant::now()
         .checked_add(timeout)
@@ -536,6 +568,10 @@ fn run_isolated_cli(
                 BackendError::Failed(format!("启动隔离 {command_name} 失败：{error}"))
             }
         })?;
+        if cancel.is_some_and(|c| *c.borrow()) {
+            let err = abort_and_join_cli(&mut tree, None, format!("{command_name} 已取消"));
+            return Err(BackendError::Cancelled(err.message().to_string()));
+        }
         if Instant::now() >= deadline {
             return Err(abort_and_join_cli(
                 &mut tree,
@@ -571,6 +607,14 @@ fn run_isolated_cli(
         };
 
         loop {
+            if cancel.is_some_and(|c| *c.borrow()) {
+                let err = abort_and_join_cli(
+                    &mut tree,
+                    writer.take(),
+                    format!("{command_name} 已取消"),
+                );
+                return Err(BackendError::Cancelled(err.message().to_string()));
+            }
             if Instant::now() >= deadline {
                 return Err(abort_and_join_cli(
                     &mut tree,
@@ -1099,10 +1143,42 @@ fn configure_cli_model(command: &mut Command, context: &RuntimeContext) -> Resul
     )
 }
 
+/// Run the configured CLI backend `id` with optional cancellation signal.
+pub(crate) fn run_cli_by_id_with_cancel(
+    context: &RuntimeContext,
+    cfg: &Value,
+    id: &str,
+    key: &str,
+    prompt: &str,
+    timeout_s: u64,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<(String, String), BackendError> {
+    if cancel.is_some_and(|c| *c.borrow()) {
+        return Err(BackendError::Cancelled(format!("后端 {id} 已取消")));
+    }
+    let entries = build_backend_entries(context, cfg)?;
+    let target = entries
+        .into_iter()
+        .find(|entry| entry.id() == id)
+        .ok_or_else(|| BackendError::Config(format!("backends 里没有 id={id} 的后端")))?;
+    let target = match target {
+        BackendEntry::Ready(b) => b,
+        BackendEntry::InvalidCli { error, .. } => return Err(error),
+    };
+    if !target.available() {
+        return Err(BackendError::Unavailable(format!("后端 {id} 不可用")));
+    }
+    let req = BackendRequest {
+        key: key.to_string(),
+        prompt: prompt.to_string(),
+        timeout_s,
+    };
+    target
+        .ask_with_cancel(&req, cancel)
+        .map(|r| (id.to_string(), r.text))
+}
+
 /// 按 id 跑指定的 CLI 后端（会话级后端覆盖用）。
-///
-/// 和 `cli_fallback` 的区别：那个按配置顺序挨个试，这个只要一个 id。
-/// 找不到 / 不可用 / 跑失败都回 Err，调用方据此回落到 DSH 候选链。
 pub fn cli_fallback_by_id_with_runtime(
     context: &RuntimeContext,
     cfg: &Value,
@@ -1111,29 +1187,7 @@ pub fn cli_fallback_by_id_with_runtime(
     prompt: &str,
     timeout_s: u64,
 ) -> Result<(String, String), String> {
-    let entries = build_backend_entries(context, cfg).map_err(|e| e.message().to_string())?;
-    let target = entries
-        .into_iter()
-        .find(|entry| entry.id() == id)
-        .ok_or_else(|| format!("backends 里没有 id={id} 的后端"))?;
-    let target = match target {
-        BackendEntry::Ready(b) => b,
-        BackendEntry::InvalidCli { error, .. } => return Err(error.message().to_string()),
-    };
-    if target.kind() != "cli" {
-        return Err(format!("后端 {id} 的 kind={} 不是 cli", target.kind()));
-    }
-    if !target.available() {
-        return Err(format!("后端 {id} 不可用"));
-    }
-    let req = BackendRequest {
-        key: key.to_string(),
-        prompt: prompt.to_string(),
-        timeout_s,
-    };
-    target
-        .ask(&req)
-        .map(|r| (id.to_string(), r.text))
+    run_cli_by_id_with_cancel(context, cfg, id, key, prompt, timeout_s, None)
         .map_err(|e| e.message().to_string())
 }
 
@@ -1205,7 +1259,7 @@ pub fn command_in_path(cmd: &str) -> bool {
 }
 
 enum BackendEntry {
-    Ready(Box<dyn Backend>),
+    Ready(Box<CliBackend>),
     InvalidCli { id: String, error: BackendError },
 }
 
@@ -1262,114 +1316,6 @@ fn build_backend_entries(
         }
     }
     Ok(entries)
-}
-
-/// 后端注册表：按配置顺序组成候选链。
-pub struct Registry {
-    pub chain: Vec<Box<dyn Backend>>,
-}
-
-impl Registry {
-    /// 从 `config.json` 的 `backends` 段构建。
-    ///
-    /// 配置形态（两种都支持，保持向后兼容）：
-    ///   "backends": {"list": [{"id": "...", "kind": "cli", "cmd": "..."}]}
-    ///   "backends": [{"id": "...", ...}]
-    pub fn from_config_with_runtime(
-        context: &RuntimeContext,
-        cfg: &Value,
-    ) -> Result<Self, BackendError> {
-        let mut chain: Vec<Box<dyn Backend>> = Vec::new();
-        for entry in build_backend_entries(context, cfg)? {
-            match entry {
-                BackendEntry::Ready(b) => chain.push(b),
-                BackendEntry::InvalidCli { error, .. } => return Err(error),
-            }
-        }
-        Ok(Self { chain })
-    }
-
-    pub fn ids(&self) -> Vec<String> {
-        self.chain.iter().map(|b| b.id().to_string()).collect()
-    }
-
-    pub fn describe(&self) -> Value {
-        Value::Array(self.chain.iter().map(|b| b.describe()).collect())
-    }
-}
-
-fn cli_fallback_refusal(cfg: &Value) -> Option<String> {
-    if cfg.pointer("/backends/failoverFallback") == Some(&Value::Bool(true)) {
-        None
-    } else {
-        Some("CLI 兜底未启用（需显式配置 backends.failoverFallback = true）".into())
-    }
-}
-
-#[cfg(test)]
-/// 按 `backends` 配置依次试 CLI 后端。
-pub fn cli_fallback_with_runtime(
-    context: &RuntimeContext,
-    cfg: &Value,
-    key: &str,
-    prompt: &str,
-    timeout_s: u64,
-) -> Result<(String, String), String> {
-    cli_fallback_with_runtime_reporting(context, cfg, key, prompt, timeout_s, |_, _| {})
-}
-
-/// Report each failed CLI candidate before its identity is lost in aggregation.
-pub fn cli_fallback_with_runtime_reporting(
-    context: &RuntimeContext,
-    cfg: &Value,
-    key: &str,
-    prompt: &str,
-    timeout_s: u64,
-    mut report: impl FnMut(&str, &str),
-) -> Result<(String, String), String> {
-    // Opt-in only (ticket 25, user decision): a CLI backend may run on another account, so fallback
-    // never starts one unless `backends.failoverFallback` is true.
-    if let Some(refusal) = cli_fallback_refusal(cfg) {
-        return Err(refusal);
-    }
-    let entries = build_backend_entries(context, cfg).map_err(|e| e.message().to_string())?;
-    let mut notes: Vec<String> = Vec::new();
-    for entry in entries {
-        let b = match entry {
-            BackendEntry::Ready(b) => b,
-            BackendEntry::InvalidCli { id, error } => {
-                report(&id, error.message());
-                notes.push(format!("{id}：{}", error.message()));
-                continue;
-            }
-        };
-        if b.kind() != "cli" {
-            continue;
-        }
-        if !b.available() {
-            report(b.id(), "CLI backend unavailable");
-            notes.push(format!("{} 不可用", b.id()));
-            continue;
-        }
-        let id = b.id().to_string();
-        let req = BackendRequest {
-            key: key.to_string(),
-            prompt: prompt.to_string(),
-            timeout_s,
-        };
-        match b.ask(&req) {
-            Ok(r) => return Ok((id, r.text)),
-            Err(e) => {
-                report(&id, e.message());
-                notes.push(format!("{}：{}", id, e.message()));
-            }
-        }
-    }
-    Err(if notes.is_empty() {
-        "没有配置任何 CLI 后端".to_string()
-    } else {
-        notes.join("；")
-    })
 }
 #[cfg(test)]
 mod tests {
@@ -1691,24 +1637,6 @@ mod tests {
                 ]
             }
         });
-        let mut reported = Vec::new();
-        let fallback_res = cli_fallback_with_runtime_reporting(
-            &ctx,
-            &cfg,
-            "group:1",
-            "hi",
-            5,
-            |id, err| reported.push((id.to_string(), err.to_string())),
-        );
-        assert_eq!(
-            fallback_res.as_ref().map(|(id, text)| (id.as_str(), text.trim())),
-            Ok(("good-cli", "healthy-r6-ok")),
-            "stale first candidate must not block healthy candidate: {fallback_res:?}"
-        );
-        assert!(
-            reported.iter().any(|(id, _)| id == "stale-cli"),
-            "stale candidate failure must still be reported: {reported:?}"
-        );
         let by_id_good = cli_fallback_by_id_with_runtime(&ctx, &cfg, "good-cli", "group:1", "hi", 5);
         assert_eq!(
             by_id_good.as_ref().map(|(id, text)| (id.as_str(), text.trim())),
@@ -2084,31 +2012,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_defaults_to_empty_when_unconfigured() {
+    fn backend_entries_default_to_empty_when_unconfigured() {
         let (_root, context) = backend_test_context("default-empty");
         let cfg = json!({});
-        let reg = Registry::from_config_with_runtime(&context, &cfg).unwrap();
-        assert!(reg.ids().is_empty());
+        let entries = build_backend_entries(&context, &cfg).unwrap();
+        assert!(entries.is_empty());
     }
 
     #[test]
-    fn registry_parses_object_and_array_forms() {
+    fn backend_entries_parse_object_and_array_forms() {
         let (_root, context) = backend_test_context("obj-arr");
         let obj = json!({"backends": {"default": "oc", "list": [
             {"id": "oc", "kind": "cli", "cmd": "opencode", "args": ["run"]}
         ]}});
-        let reg = Registry::from_config_with_runtime(&context, &obj).unwrap();
-        assert_eq!(reg.ids(), vec!["oc".to_string()]);
+        let ids: Vec<_> = build_backend_entries(&context, &obj)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id().to_string())
+            .collect();
+        assert_eq!(ids, vec!["oc".to_string()]);
 
         let arr = json!({"backends": [{"id": "a", "kind": "cli", "cmd": "x"}]});
-        assert_eq!(Registry::from_config_with_runtime(&context, &arr).unwrap().ids(), vec!["a".to_string()]);
+        let arr_ids: Vec<_> = build_backend_entries(&context, &arr)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id().to_string())
+            .collect();
+        assert_eq!(arr_ids, vec!["a".to_string()]);
     }
 
     #[test]
     fn unknown_kind_is_config_error_and_not_retryable() {
         let (_root, context) = backend_test_context("unknown-kind");
         let cfg = json!({"backends": [{"id": "x", "kind": "quantum"}]});
-        let err = Registry::from_config_with_runtime(&context, &cfg).err().expect("应该报配置错");
+        let err = build_backend_entries(&context, &cfg)
+            .err()
+            .expect("应该报配置错");
         assert!(!err.retryable(), "配置错不该被 failover 吞掉");
     }
 
@@ -2116,8 +2055,13 @@ mod tests {
     fn cli_backend_requires_cmd() {
         let (_root, context) = backend_test_context("requires-cmd");
         let cfg = json!({"backends": [{"id": "x", "kind": "cli"}]});
-        let err = Registry::from_config_with_runtime(&context, &cfg).err().expect("应该报缺少 cmd");
-        assert!(err.message().contains("缺少 cmd"));
+        let entries = build_backend_entries(&context, &cfg).unwrap();
+        match &entries[0] {
+            BackendEntry::InvalidCli { error, .. } => {
+                assert!(error.message().contains("缺少 cmd"));
+            }
+            BackendEntry::Ready(_) => panic!("应该报缺少 cmd"),
+        }
     }
 
     #[test]
@@ -2137,17 +2081,13 @@ mod tests {
     }
 
     #[test]
-    fn dsh_failed_fallback_runs_no_cli_backend_unless_enabled() {
-        let (_root, context) = backend_test_context("failover-fallback");
-        // The backend's command does not exist, so nothing can run; the error shows whether the backend was consulted.
-        let mut cfg = json!({"backends": {"list": [{"id": "oc", "kind": "cli", "cmd": "definitely-not-a-real-command-xyz"}]}});
-        let off = cli_fallback_with_runtime(&context, &cfg, "group:1", "hi", 10).unwrap_err();
-        assert!(off.contains("failoverFallback") && !off.contains("oc"), "off by default, backend not consulted: {off}");
-        cfg["backends"]["failoverFallback"] = json!(false);
-        assert!(cli_fallback_with_runtime(&context, &cfg, "group:1", "hi", 10).unwrap_err().contains("failoverFallback"));
-        cfg["backends"]["failoverFallback"] = json!(true);
-        let on = cli_fallback_with_runtime(&context, &cfg, "group:1", "hi", 10).unwrap_err();
-        assert!(!on.contains("failoverFallback") && on.contains("oc"), "enabled: the configured backend is consulted: {on}");
+    fn pinned_cli_by_id_rejects_unconfigured_or_missing_backend() {
+        let (_root, context) = backend_test_context("pinned-by-id");
+        let cfg = json!({"backends": {"list": [{"id": "oc", "kind": "cli", "cmd": "definitely-not-a-real-command-xyz"}]}});
+        let missing = cli_fallback_by_id_with_runtime(&context, &cfg, "missing", "group:1", "hi", 10).unwrap_err();
+        assert!(missing.contains("没有 id=missing"));
+        let unavailable = cli_fallback_by_id_with_runtime(&context, &cfg, "oc", "group:1", "hi", 10).unwrap_err();
+        assert!(unavailable.contains("不可用"));
     }
 
     #[test]

@@ -83,7 +83,7 @@ pub(crate) const OWNER: Setting = Setting {
     secret: false,
 };
 
-/// Read per blocked reply by `pipeline::Pipeline::alert_blocked_reply`.
+/// Read per blocked reply by `turn_engine::TurnEngine`.
 pub(crate) const INTERCEPT_NOTIFY: Setting = Setting {
     key: "security.interceptNotify",
     pointer: "/security/interceptNotify",
