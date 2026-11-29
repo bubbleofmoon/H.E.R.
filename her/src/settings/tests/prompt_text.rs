@@ -47,16 +47,14 @@ fn prompt_text_edit_is_live_on_the_next_wake_as_a_section_replacement() {
             handle_conn(stream, served_cfg.clone(), served.clone(), startup.clone());
         }
     });
-    let (briefing, _) = crate::prompt::prepare_dsh_wake(&context, &context.load_config().unwrap(), key, "sid-140", "epoch-140",
-        "atMention", "rpc-140-1", "").unwrap();
+    let briefing = crate::prompt::prepare_test_wake(&context, &context.load_config().unwrap(), key, "sid-140", "epoch-140",
+        "atMention", "rpc-140-1", "").unwrap().text;
     assert!(briefing.contains("【简报节 behaviour】\n【在群里怎么说话】"), "{briefing}");
-    crate::session_context::observe(&context, key, "sid-140", "epoch-140", &json!({
-        "type": "user/message", "seq": 1, "data": {"source": {"rpcId": "rpc-140-1"}},
-    })).unwrap();
+    crate::prompt::deliver_test_wake(&context, key, "sid-140", "epoch-140", "rpc-140-1", 1).unwrap();
     let edited = "【别像客服】改过的规则 140";
     crate::settings::apply(&context, "prompt.notAClerk", &json!(edited), "administrator", "console").unwrap();
-    let (delta, _) = crate::prompt::prepare_dsh_wake(&context, &context.load_config().unwrap(), key, "sid-140", "epoch-140",
-        "atMention", "rpc-140-2", "").unwrap();
+    let delta = crate::prompt::prepare_test_wake(&context, &context.load_config().unwrap(), key, "sid-140", "epoch-140",
+        "atMention", "rpc-140-2", "").unwrap().text;
     server.join().unwrap();
     assert!(delta.contains("【唤醒增量】"), "{delta}");
     assert!(delta.contains(&format!("【替换简报节 behaviour】完整替换旧节：\n{edited}\n\n【在群里怎么说话】")), "{delta}");

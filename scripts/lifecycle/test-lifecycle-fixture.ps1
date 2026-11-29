@@ -116,7 +116,7 @@ function Stop-FixtureResident([int]$Port, [string]$Program, [string]$Script) {
 
 try {
   if ($RunLevelHighest) { $env:USERNAME = $callerIdentity.Name.Split('\')[-1] }
-  foreach ($dir in @('runtime\config','runtime\data','runtime\resources','runtime\user\dsh','her\target\release','snow','dsh')) {
+  foreach ($dir in @('runtime\config','runtime\data','runtime\resources','her\target\release','snow')) {
     New-Item -ItemType Directory -Path (Join-Path $FixtureRoot $dir) -Force | Out-Null
   }
   Copy-Item -LiteralPath $Candidate -Destination $target
@@ -127,24 +127,19 @@ try {
   Copy-Item -LiteralPath (Join-Path $source 'scripts\lifecycle\lifecycle-window-observer.ps1') -Destination $FixtureRoot
   Copy-Item -LiteralPath (Join-Path $source 'scripts\lifecycle\fixture-paths.ps1') -Destination $FixtureRoot
   $snowDirectory = Join-Path $FixtureRoot 'snow'
-  $dshDirectory = Join-Path $FixtureRoot 'dsh'
   $snowExe = Join-Path $snowDirectory 'node.exe'
   $snowScript = Join-Path $snowDirectory 'index.mjs'
-  $dshScript = Join-Path $dshDirectory 'bin.mjs'
   Copy-Item -LiteralPath $NodePath -Destination $snowExe
   Copy-Item -LiteralPath (Join-Path $source 'scripts\lifecycle\lifecycle-fake-resident.mjs') -Destination $snowScript
-  Copy-Item -LiteralPath (Join-Path $source 'scripts\lifecycle\lifecycle-fake-resident.mjs') -Destination $dshScript
-  $listeners = @(1..3 | ForEach-Object { $item = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $item.Start(); $item })
-  $port = $listeners[0].LocalEndpoint.Port; $snowPort = $listeners[1].LocalEndpoint.Port; $dshPort = $listeners[2].LocalEndpoint.Port
+  $listeners = @(1..2 | ForEach-Object { $item = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $item.Start(); $item })
+  $port = $listeners[0].LocalEndpoint.Port; $snowPort = $listeners[1].LocalEndpoint.Port
   $listeners | ForEach-Object { $_.Stop() }
-  if (@($port,$snowPort,$dshPort | Where-Object { $_ -in @(3000,3001,3080,3100,5099) }).Count -gt 0) { throw 'Fixture ports overlap a reserved production port.' }
+  if (@($port,$snowPort | Where-Object { $_ -in @(3000,3001,3080,3100,5099) }).Count -gt 0) { throw 'Fixture ports overlap a reserved production port.' }
   @{ role='onebot'; port=$snowPort } | ConvertTo-Json | ForEach-Object { [IO.File]::WriteAllText((Join-Path $snowDirectory 'fixture-resident.json'), $_, [Text.UTF8Encoding]::new($false)) }
-  @{ role='dsh'; port=$dshPort } | ConvertTo-Json | ForEach-Object { [IO.File]::WriteAllText((Join-Path $dshDirectory 'fixture-resident.json'), $_, [Text.UTF8Encoding]::new($false)) }
-  [IO.File]::WriteAllText((Join-Path $runtime 'user\dsh\.credentials.yaml'), "secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`nrecords:`n  client-connection/browser-session:`n    kind: grant`n    payload:`n      version: 1`n      secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`n", [Text.UTF8Encoding]::new($false))
   @{ consoleToken='fixture-token-27'; consolePort=$port; ownerQQ=1; allow=@{groups=@(1);private=@()}; backends=@{mcpRustBridge=$true}; rollout=@{rustGroups=@('group:1')};
-     tasks=@{installRoot=$FixtureRoot;nodePath=$NodePath;'start-all'=@{snowLumaDirectory=$snowDirectory;dshScript=$dshScript;dshWorkingDirectory=$dshDirectory}} } |
+     tasks=@{installRoot=$FixtureRoot;nodePath=$NodePath;'start-all'=@{snowLumaDirectory=$snowDirectory}} } |
     ConvertTo-Json -Depth 8 | ForEach-Object { [IO.File]::WriteAllText((Join-Path $runtime 'config\config.json'), $_, [Text.UTF8Encoding]::new($false)) }
-  @{dsh="http://127.0.0.1:$dshPort";model="http://127.0.0.1:$dshPort";onebot="http://127.0.0.1:$snowPort";onebot_ws="ws://127.0.0.1:$snowPort"} | ConvertTo-Json |
+  @{model="http://127.0.0.1:$port";onebot="http://127.0.0.1:$snowPort";onebot_ws="ws://127.0.0.1:$snowPort"} | ConvertTo-Json |
     ForEach-Object { [IO.File]::WriteAllText((Join-Path $runtime 'dependencies.json'), $_, [Text.UTF8Encoding]::new($false)) }
   '{}' | ForEach-Object { [IO.File]::WriteAllText((Join-Path $runtime 'data\social-v2.json'), $_, [Text.UTF8Encoding]::new($false)) }
   [void](Invoke-Bridge @('lifecycle','set','stopped','--confirm','--runtime-root',$runtime,'--by','fixture'))
@@ -205,7 +200,7 @@ try {
   [void](Invoke-Bridge @('lifecycle','set','running','--runtime-root',$runtime,'--by','fixture'))
   Wait-For { (Get-Status).owners.console.state -ceq 'held' } 'console starts after running'
   Wait-For { (Get-Status).owners.live.state -ceq 'held' } 'live owner starts for fixture group'
-  Wait-For { @(Get-NetTCPConnection -State Listen -LocalPort $dshPort -ErrorAction SilentlyContinue).Count -eq 1 } 'synthetic DSH starts'
+  Wait-For { @(Get-NetTCPConnection -State Listen -LocalPort $snowPort -ErrorAction SilentlyContinue).Count -eq 1 } 'synthetic SnowLuma starts'
   if ($DigestSupportRoot) {
     $curlDirectory = Join-Path $FixtureRoot 'fake-curl'
     [void][IO.Directory]::CreateDirectory($curlDirectory)
@@ -223,17 +218,17 @@ try {
     Wait-For { @((Invoke-Bridge @('tasks','runs','--runtime-root',$runtime) | ConvertFrom-Json).runs | Where-Object { $_.taskId -eq 'watchdog' -and $_.requestId -eq 'release-proof-manual' -and $_.source -eq 'manual' -and $_.state -eq 'succeeded' }).Count -gt 0 } 'manual watchdog success'
   }
   Start-Sleep -Seconds 3 # allow the supervisor to observe the healthy listener before fault injection
-  $oldDsh = @(Get-NetTCPConnection -State Listen -LocalPort $dshPort -ErrorAction Stop)[0].OwningProcess
-  Stop-FixtureResident $dshPort $NodePath $dshScript
+  $oldSnow = @(Get-NetTCPConnection -State Listen -LocalPort $snowPort -ErrorAction Stop)[0].OwningProcess
+  Stop-FixtureResident $snowPort $snowExe $snowScript
   Wait-For {
-    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $dshPort -ErrorAction SilentlyContinue)
-    $listeners.Count -eq 1 -and $listeners[0].OwningProcess -ne $oldDsh
-  } 'synthetic DSH recovers after failure' 90
+    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $snowPort -ErrorAction SilentlyContinue)
+    $listeners.Count -eq 1 -and $listeners[0].OwningProcess -ne $oldSnow
+  } 'synthetic SnowLuma recovers after failure' 90
   if ($DigestSupportRoot) {
     $runs = Invoke-Bridge @('tasks','runs','--runtime-root',$runtime) | ConvertFrom-Json
     $dependencyState = Get-Content -LiteralPath (Join-Path $runtime 'data/lifecycle/dependencies.json') -Raw | ConvertFrom-Json
-    $replacementDsh = @(Get-NetTCPConnection -State Listen -LocalPort $dshPort -ErrorAction Stop)[0].OwningProcess
-    if ($dependencyState.dsh.state -ne 'started' -or $dependencyState.dsh.identity.pid -ne $replacementDsh -or $replacementDsh -eq $oldDsh) { throw 'No successful native dependency recovery was recorded.' }
+    $replacementSnow = @(Get-NetTCPConnection -State Listen -LocalPort $snowPort -ErrorAction Stop)[0].OwningProcess
+    if ($dependencyState.snowluma.state -ne 'started' -or $dependencyState.snowluma.identity.pid -ne $replacementSnow -or $replacementSnow -eq $oldSnow) { throw 'No successful native dependency recovery was recorded.' }
     Write-Utf8Json (Join-Path $FixtureRoot 'dependency-state.json') $dependencyState 10
     Write-Utf8Json (Join-Path $FixtureRoot 'task-runs.json') $runs 15
     $chains = Get-Content (Join-Path $FixtureRoot 'chains.json') -Raw | ConvertFrom-Json
@@ -249,7 +244,7 @@ try {
   [IO.File]::WriteAllText($observerDone, 'done')
   if (-not $observer.WaitForExit(15000)) { throw 'Window observer did not finish.' }
   if ($observer.ExitCode -ne 0) { throw 'A fixture window or foreground owner was observed, or window sampling failed.' }
-  Write-Host "PASS synthetic Task Scheduler, live owner, DSH recovery and sampled windows: $taskName ($FixtureRoot)"
+  Write-Host "PASS synthetic Task Scheduler, live owner, SnowLuma recovery and sampled windows: $taskName ($FixtureRoot)"
 } finally {
   if ($observer -and -not $observer.HasExited) {
     [IO.File]::WriteAllText($observerDone, 'done')
@@ -267,8 +262,6 @@ try {
       Stop-VerifiedOwner $last.owners.live
       Stop-VerifiedOwner $last.owners.supervisor
     } catch { Write-Warning "Fixture cleanup could not verify an owner: $($_.Exception.Message)" }
-    try { if ($dshPort -and $dshScript) { Stop-FixtureResident $dshPort $NodePath $dshScript } }
-    catch { Write-Warning "Fixture cleanup could not verify DSH: $($_.Exception.Message)" }
     try { if ($snowPort -and $snowScript) { Stop-FixtureResident $snowPort $snowExe $snowScript } }
     catch { Write-Warning "Fixture cleanup could not verify OneBot: $($_.Exception.Message)" }
   }

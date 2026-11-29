@@ -51,7 +51,6 @@ const SETTINGS_SOURCES: &[(&str, &str)] = &[
     ("settings/registry.rs", include_str!("../registry.rs")),
     ("settings/registry/access.rs", include_str!("../registry/access.rs")),
     ("settings/registry/alerts.rs", include_str!("../registry/alerts.rs")),
-    ("settings/registry/engine.rs", include_str!("../registry/engine.rs")),
     ("settings/registry/media.rs", include_str!("../registry/media.rs")),
     ("settings/registry/memory.rs", include_str!("../registry/memory.rs")),
     ("settings/registry/model.rs", include_str!("../registry/model.rs")),

@@ -1924,6 +1924,7 @@ mod tests {
 
 /// 写入规则：只留下账本里还没有、或序号更新的采样与基线（重放、重连、恢复不会重复记账）。
 /// 同一批内部也按同一规则去重。返回应当追加的记录（保持输入顺序）。
+#[cfg(test)]
 pub fn plan_appends(existing: &Ledger, candidates: &[Value]) -> Vec<Value> {
     let mut sample_seq: HashMap<(String, i64, i64, i64), i64> =
         existing.samples.iter().map(|(k, s)| (k.clone(), s.seq)).collect();
@@ -1980,48 +1981,6 @@ pub fn plan_appends(existing: &Ledger, candidates: &[Value]) -> Vec<Value> {
         }
     }
     out
-}
-
-/// 把快照里的历史采样与 `tokenUsage` 基线转成账本行（字段与 `turn_records` / JS `appendLine` 一致）。
-/// `key` 为空时不写 key 字段（与 JS 的 undefined 一致）。
-pub fn harvest_candidates(
-    key: Option<&str>,
-    sid: &str,
-    harvest: &crate::dsh::UsageHarvest,
-    now: i64,
-) -> Vec<Value> {
-    fn row(mut v: Value, key: Option<&str>, model: &Option<String>, provider: &Option<String>) -> Value {
-        if let Some(obj) = v.as_object_mut() {
-            if let Some(k) = key {
-                obj.insert("key".into(), json!(k));
-            }
-            if let Some(m) = model {
-                obj.insert("model".into(), json!(m));
-            }
-            if let Some(p) = provider {
-                obj.insert("provider".into(), json!(p));
-            }
-        }
-        v
-    }
-    let mut rows = Vec::new();
-    for s in &harvest.samples {
-        rows.push(row(
-            json!({"k": "turn", "t": s.t, "sid": sid, "seq": s.seq, "turn": s.turn, "step": s.step, "retry": s.retry, "b": s.usage}),
-            key,
-            &s.model,
-            &s.provider,
-        ));
-    }
-    if let Some(base) = &harvest.base {
-        rows.push(row(
-            json!({"k": "base", "t": now, "sid": sid, "seq": base.as_of_seq, "b": base.usage}),
-            key,
-            &base.model,
-            &base.provider,
-        ));
-    }
-    rows
 }
 
 /// Pure attribution aggregate across DSH-comparable samples (`/api/usage/attribution`).
@@ -2483,11 +2442,6 @@ pub fn compact_jsonl(
 ) -> CompactionPlan {
     let ledger = Ledger::load_all_from_sources(None, Some(raw), sessions_json);
     ledger.compact_plan(table, keep_samples, at)
-}
-
-/// 读取运行时账本、按 `plan_appends` 过滤后追加到 Rust 自己的账本。返回实际写入的行数。
-pub fn append_planned(context: &RuntimeContext, candidates: &[Value]) -> Result<usize, String> {
-    LedgerStorage::append_planned(context, candidates)
 }
 
 #[cfg(test)]

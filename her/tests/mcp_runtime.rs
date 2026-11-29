@@ -301,7 +301,6 @@ fn write_fixture(
     .expect("write selected state fixture");
 
     let dependencies = json!({
-        "dsh": "http://127.0.0.1:1",
         "model": "http://127.0.0.1:2",
         "onebot": onebot_url
     });

@@ -2,7 +2,7 @@
 
 Record the candidate tag, Windows version, WebView2 Runtime version, installing
 account, date and results in the release evidence. Use a disposable installation
-and fake SnowLuma/DSH dependencies first. Production checks belong to the approved
+and fake SnowLuma dependencies first. Production checks belong to the approved
 release procedure.
 
 For every app launch or reopen in a disposable installation, use
@@ -80,7 +80,7 @@ so the UI opens. Flag contracts: `docs/agents/windows-lifecycle.md`.
   trial failure (current unchanged), post-switch failure (rollback within the
   two-minute health deadline and a recorded administrator alert), and three
   unhealthy starts within ten minutes (fallback). Require identical SnowLuma and
-  DSH PID/start/image across both success and rollback. Check pruning keeps the
+  Require identical SnowLuma PID/start/image across both success and rollback. Check pruning keeps the
   newest three releases plus protected current/last-good if they are older.
 - Close the HER window. Confirm it disappears, the tray remains, the supervisor
   and bot continue running, and the console remains reachable. Use **Open** to

@@ -2,10 +2,10 @@
 //! one value per conversation in `conversation_settings`, keyed by the conversation's canonical key (`group:<id>` or
 //! `private:<id>`, as `initial_prompts::canonical_key` writes it); its audit rows carry that key as their `scope`.
 //!
-//! The values live in the store only. Upgrade imports the legacy engine map once. A conversation's value resolves
-//! as its stored value, else its global setting's
-//! value (`ConversationSetting::global`, read on the loader's document: stored, then `config.json`, then the default).
-//! A conversation key never becomes part of a JSON pointer, and a row whose conversation is not canonical is skipped.
+//! The values live in the store only. A conversation's value resolves as its stored value, else
+//! its global setting's value (`ConversationSetting::global`, read on the loader's document:
+//! stored, then `config.json`, then the default). A conversation key never becomes part of a JSON
+//! pointer, and a row whose conversation is not canonical is skipped.
 //!
 //! A store of version 1 holds no conversation value; the first write that keeps one migrates it inside its own
 //! transaction (`store::migrate`). Only admitted conversations (`conversation_admitted`) get a value, and a write that
@@ -19,94 +19,9 @@ use super::{
     CONFIG_ERROR, NOT_UNDOABLE_ERROR, OLD_VALUE_REFUSED_ERROR, SEED_ACTOR, STORAGE_ERROR,
 };
 use crate::runtime::RuntimeContext;
-use crate::settings::{conversation_registry, find_conversation, registry, ConversationSetting, Setting, OWNER};
+use crate::settings::{conversation_registry, find_conversation, ConversationSetting, Setting, OWNER};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
-
-pub(crate) fn has_legacy_engine_choices(context: &RuntimeContext) -> Result<bool, (u16, String)> {
-    Ok(raw_config(context).map_err(|error| (503, error))?.get("conversationEngines").is_some())
-}
-
-/// Caller holds the configuration gate. An existing scope's audit history is a receipt,
-/// including when a later access change cleared the imported choice. Return the fresh
-/// configuration without the legacy map for the console's configuration writer.
-pub(crate) fn import_engine_choices(context: &RuntimeContext) -> Result<Option<Value>, (u16, String)> {
-    use crate::settings::CONVERSATION_ENGINE;
-
-    let read = || raw_config(context).map_err(|error| (503, error));
-    let document = read()?;
-    let Some(old) = document.get("conversationEngines") else { return Ok(None) };
-    let choices = old.as_object().ok_or((503, "conversationEngines must be an object".into()))?;
-    if !choices.is_empty() {
-        let (skipped, _) = write_store_with(context, false, &[], true, |conn, _| {
-            let (effective, configured) = held_configuration(conn, context)?
-                .ok_or((503, CONFIG_ERROR.to_string()))?;
-            let mut skipped = 0;
-            for (key, value) in choices {
-                if !is_canonical(key) || !admitted_held(&effective, &configured, key) {
-                    continue;
-                }
-                let changed: bool = conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM settings_audit WHERE scope=?1 AND key=?2)",
-                    params![key, CONVERSATION_ENGINE.key],
-                    |row| row.get(0),
-                ).map_err(|_| (503, STORAGE_ERROR.to_string()))?;
-                if changed || stored_row(conn, key, CONVERSATION_ENGINE.key)?.is_some() {
-                    continue;
-                }
-                let Some(value) = CONVERSATION_ENGINE.normalize(value) else {
-                    record_change(conn, &CONVERSATION_ENGINE, key, None, None, SEED_ACTOR, "migration")?;
-                    skipped += 1;
-                    continue; // The migration audit records this invalid choice.
-                };
-                record_change(conn, &CONVERSATION_ENGINE, key, None, Some(&value.to_string()), SEED_ACTOR, "migration")?;
-            }
-            Ok(skipped)
-        })?;
-        if skipped != 0 {
-            crate::safe_println!("[settings] legacy engine import skipped {skipped} invalid choices; see settings history");
-        }
-    }
-    // Read after the settings write-back. A crash before this replacement leaves the audit receipts.
-    let mut fresh = read()?;
-    fresh.as_object_mut().expect("raw config is an object").remove("conversationEngines");
-    Ok(Some(fresh))
-}
-
-/// The scoped choice and global default from one settings snapshot. The caller supplies
-/// the loader's document for the registry's ordinary config and default fallback.
-pub(crate) fn engine_choice(
-    context: &RuntimeContext,
-    cfg: &Value,
-    key: &str,
-    inherit_default: bool,
-) -> Result<Value, String> {
-    use crate::settings::{CONVERSATION_ENGINE, ENGINE_DEFAULT};
-    let fallback =
-        || if inherit_default { ENGINE_DEFAULT.read(cfg) } else { Value::String("dsh".into()) };
-    read_store(context, |conn| {
-        let Some(conn) = conn else { return Ok(fallback()) };
-        let scoped = if schema_version_checked(conn)? >= 2 {
-            stored_row_sqlite(conn, key, CONVERSATION_ENGINE.key)
-                .map_err(InspectError::from_sqlite)?
-        } else {
-            None
-        };
-        if let Some((text, _)) = scoped {
-            return serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|value| CONVERSATION_ENGINE.normalize(&value))
-                .ok_or_else(|| InspectError::Fatal("stored conversation engine is invalid".into()));
-        }
-        if !inherit_default {
-            return Ok(fallback());
-        }
-        Ok(read_stored_values_checked(conn)?
-            .into_iter()
-            .find(|(setting, _)| setting.key == ENGINE_DEFAULT.key)
-            .map_or_else(fallback, |(_, value)| value))
-    })
-}
 
 /// The refusal of a conversation that is not `group:<id>` or `private:<id>`.
 pub(crate) const CONVERSATION_ERROR: &str = "conversation must be group:<id> or private:<id>";
@@ -339,63 +254,18 @@ fn store(
     actor: &str,
     source: &str,
 ) -> Result<Applied, (u16, String)> {
-    store_with_rollback(context, setting, conversation, value, actor, source).map(|(applied, _)| applied)
-}
-
-pub(crate) struct SwitchRollback {
-    audit_id: i64,
-    previous: Option<String>,
-}
-
-pub(crate) fn apply_switch_choice(
-    context: &RuntimeContext, conversation: &str, value: &Value,
-) -> Result<(Applied, Option<SwitchRollback>), (u16, String)> {
-    let setting = conversation_setting(context, conversation, crate::settings::CONVERSATION_ENGINE.key)?;
-    let value = setting.normalize(value).ok_or_else(|| (400, setting.refusal(value)))?;
-    store_with_rollback(context, setting, conversation, value, "administrator", "console")
-}
-
-fn store_with_rollback(
-    context: &RuntimeContext,
-    setting: &'static ConversationSetting,
-    conversation: &str,
-    value: Value,
-    actor: &str,
-    source: &str,
-) -> Result<(Applied, Option<SwitchRollback>), (u16, String)> {
     let text = value.to_string();
-    let ((applied, rollback), mirror_error) = write_store_with(context, false, &[], true, |conn, _| {
+    let (applied, mirror_error) = write_store_with(context, false, &[], true, |conn, _| {
         let old = stored_row(conn, conversation, setting.key)?;
         if let Some((old_text, revision)) = &old {
             if *old_text == text {
-                return Ok((Applied { value, revision: *revision, changed: false, mirror_error: None }, None));
+                return Ok(Applied { value, revision: *revision, changed: false, mirror_error: None });
             }
         }
-        let previous = old.as_ref().map(|(text, _)| text.clone());
         let revision = record_change(conn, setting, conversation, old, Some(&text), actor, source)?;
-        let rollback = SwitchRollback { audit_id: conn.last_insert_rowid(), previous };
-        Ok((Applied { value, revision, changed: true, mirror_error: None }, Some(rollback)))
+        Ok(Applied { value, revision, changed: true, mirror_error: None })
     })?;
-    Ok((Applied { mirror_error, ..applied }, rollback))
-}
-
-/// Caller holds the configuration gate. A newer scoped audit wins over this failed request.
-pub(crate) fn restore_switch_choice(
-    context: &RuntimeContext, conversation: &str, rollback: SwitchRollback,
-) -> Result<(), (u16, String)> {
-    let setting = &crate::settings::CONVERSATION_ENGINE;
-    write_store_with(context, true, &[], false, |conn, _| {
-        let latest: Option<i64> = conn.query_row(
-            "SELECT MAX(id) FROM settings_audit WHERE scope=?1 AND key=?2",
-            params![conversation, setting.key], |row| row.get(0),
-        ).map_err(|_| (503, STORAGE_ERROR.to_string()))?;
-        if latest != Some(rollback.audit_id) {
-            return Ok(());
-        }
-        let old = stored_row(conn, conversation, setting.key)?;
-        record_change(conn, setting, conversation, old, rollback.previous.as_deref(), SEED_ACTOR, "switch-rollback")?;
-        Ok(())
-    }).map(|_| ())
+    Ok(Applied { mirror_error, ..applied })
 }
 
 /// Undoes a conversation's history entry for `store::undo`, in its transaction, with the global rules for that
@@ -462,7 +332,7 @@ fn held_configuration(conn: &Connection, context: &RuntimeContext) -> Result<Opt
     let file = raw_config(context).map_err(|_| (503, CONFIG_ERROR.to_string()))?;
     let held = read_stored_values_checked(conn)
         .map_err(|error| (503, error.into_message()))?;
-    let access: Vec<(&'static Setting, Option<Value>)> = registry()
+    let access: Vec<(&'static Setting, Option<Value>)> = crate::settings::registry()
         .filter(|setting| setting.access())
         .map(|setting| {
             let value = held

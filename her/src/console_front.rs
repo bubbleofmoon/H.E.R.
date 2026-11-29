@@ -608,11 +608,6 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
     ),
     (
         "GET",
-        "/api/model-chain",
-        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
-    ),
-    (
-        "GET",
         "/api/voice/list",
         RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
     ),
@@ -624,11 +619,6 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
     (
         "GET",
         "/api/tokens/turns",
-        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
-    ),
-    (
-        "POST",
-        "/api/session-models",
         RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
     ),
     (
@@ -715,22 +705,12 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
     ),
     (
         "GET",
-        "/api/session-models",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "GET",
         "/api/roles",
         RoutePolicy::console_or_agent(KeyPreflight::None),
     ),
     (
         "GET",
         "/api/roles/content",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "GET",
-        "/api/presets",
         RoutePolicy::console_or_agent(KeyPreflight::None),
     ),
     (
@@ -2594,7 +2574,7 @@ mod tests {
             );
         }
         assert!(!is_bounded_json_request("GET", "/api/settings"));
-        assert!(!is_bounded_json_request("POST", "/api/session-models"));
+        assert!(!is_bounded_json_request("POST", "/api/social"));
     }
 
     #[test]
@@ -3103,9 +3083,9 @@ mod tests {
 
         let models_resp = admin_call(
             "POST",
-            "/api/session-models",
+            "/api/slang/extract",
             HashMap::new(),
-            r#"{"key":"group:999999","chain":[]}"#,
+            r#"{"key":"group:999999"}"#,
             None,
         );
         assert_eq!(models_resp.status, 403);

@@ -4,19 +4,20 @@ use super::*;
 
 const OVERLAY_MODEL: &str = "overlay-model";
 
-/// A selected runtime whose stored config has `dsh.model` "fixture-model", `ownerQQ` 7001 and
+/// A selected runtime whose stored config has `harness.model` "fixture-model", `ownerQQ` 7001 and
 /// `role.maxInjectChars` 7000.
 fn overlay_fixture(label: &str) -> (FixtureRoot, RuntimeContext) {
     let (root, context) = fixture_runtime(label, "fixture-config-overlay-token-abcdefghij");
     let path = root.0.join("config/config.json");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["harness"] = json!({"model": "fixture-model"});
     config["role"] = json!({"maxInjectChars": 7000});
     std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     (root, context)
 }
 
 fn with_overlay_model<T>(run: impl FnOnce() -> T) -> T {
-    crate::runtime::with_config_overlay("/dsh/model", json!(OVERLAY_MODEL), run)
+    crate::runtime::with_config_overlay("/harness/model", json!(OVERLAY_MODEL), run)
 }
 
 #[test]
@@ -25,15 +26,15 @@ fn config_overlay_reaches_the_loader_and_never_the_stored_file() {
     let path = root.0.join("config/config.json");
     let stored = std::fs::read(&path).unwrap();
     with_overlay_model(|| {
-        assert_eq!(context.load_config().unwrap()["dsh"]["model"], OVERLAY_MODEL, "load_config");
-        assert_eq!(context.load_config_document().unwrap()["dsh"]["model"], OVERLAY_MODEL, "load_config_document");
+        assert_eq!(context.load_config().unwrap()["harness"]["model"], OVERLAY_MODEL, "load_config");
+        assert_eq!(context.load_config_document().unwrap()["harness"]["model"], OVERLAY_MODEL, "load_config_document");
         assert_eq!(
-            raw_config_for_write(&context).unwrap()["dsh"]["model"],
+            raw_config_for_write(&context).unwrap()["harness"]["model"],
             "fixture-model",
             "writers modify the stored file, never the overlaid view"
         );
     });
-    assert_eq!(context.load_config().unwrap()["dsh"]["model"], "fixture-model", "the overlay ends with its scope");
+    assert_eq!(context.load_config().unwrap()["harness"]["model"], "fixture-model", "the overlay ends with its scope");
     assert_eq!(std::fs::read(&path).unwrap(), stored, "reading never writes the stored file");
 }
 
@@ -43,7 +44,7 @@ fn config_loader_reports_unavailable_invalid_and_bom_prefixed_files() {
     let path = root.0.join("config/config.json");
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
-    assert_eq!(context.load_config_document().unwrap()["dsh"]["model"], "fixture-model", "a leading BOM is accepted");
+    assert_eq!(context.load_config_document().unwrap()["harness"]["model"], "fixture-model", "a leading BOM is accepted");
     std::fs::write(&path, "[1]").unwrap();
     assert_eq!(context.load_config_document(), Ok(json!([1])), "the document is not normalized");
     assert_eq!(context.load_config(), Err("runtime config is invalid"), "load_config still refuses a non-object");
@@ -78,7 +79,7 @@ fn config_stamp_changes_with_the_stored_file() {
 fn config_overlay_reaches_the_qq_tool_server() {
     let (_root, context) = overlay_fixture("config overlay qq tools");
     with_overlay_model(|| {
-        assert_eq!(crate::qq_tools::config(&context).unwrap()["dsh"]["model"], OVERLAY_MODEL);
+        assert_eq!(crate::qq_tools::config(&context).unwrap()["harness"]["model"], OVERLAY_MODEL);
     });
 }
 
@@ -86,7 +87,7 @@ fn config_overlay_reaches_the_qq_tool_server() {
 fn config_overlay_reaches_the_auxiliary_tool_server() {
     let (_root, context) = overlay_fixture("config overlay aux tools");
     with_overlay_model(|| {
-        assert_eq!(crate::aux_mcp::read_config(&context)["dsh"]["model"], OVERLAY_MODEL);
+        assert_eq!(crate::aux_mcp::read_config(&context)["harness"]["model"], OVERLAY_MODEL);
     });
 }
 
@@ -94,7 +95,7 @@ fn config_overlay_reaches_the_auxiliary_tool_server() {
 fn config_overlay_reaches_the_memory_tool_server() {
     let (_root, context) = overlay_fixture("config overlay memory tools");
     with_overlay_model(|| {
-        assert_eq!(crate::mcp::served_config(&context)["dsh"]["model"], OVERLAY_MODEL);
+        assert_eq!(crate::mcp::served_config(&context)["harness"]["model"], OVERLAY_MODEL);
     });
 }
 
@@ -102,7 +103,7 @@ fn config_overlay_reaches_the_memory_tool_server() {
 fn config_overlay_reaches_the_prompt_config() {
     let (_root, context) = overlay_fixture("config overlay prompt");
     with_overlay_model(|| {
-        assert_eq!(crate::prompt::config_for_runtime(&context)["dsh"]["model"], OVERLAY_MODEL);
+        assert_eq!(crate::prompt::config_for_runtime(&context)["harness"]["model"], OVERLAY_MODEL);
     });
 }
 
@@ -125,12 +126,16 @@ fn role_inject_limit_reads_a_bom_prefixed_config() {
 }
 
 #[test]
-fn config_overlay_reaches_the_session_models_view() {
-    let (_root, context) = overlay_fixture("config overlay session models");
-    with_overlay_model(|| {
-        let (status, body) = admin_request(&context, "GET", "/api/session-models", None);
+fn config_overlay_reaches_the_social_v2_config_view() {
+    let (root, context) = overlay_fixture("config overlay social v2 config");
+    let path = root.0.join("config/config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["socialV2"] = json!({"autoReplyCheckMs": 30000});
+    std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    crate::runtime::with_config_overlay("/socialV2/autoReplyCheckMs", json!(9876), || {
+        let (status, body) = admin_request(&context, "GET", "/api/socialV2/config", None);
         assert_eq!(status, 200, "{body}");
-        assert_eq!(body["global"]["model"], OVERLAY_MODEL);
+        assert_eq!(body["config"]["autoReplyCheckMs"], 9876);
     });
 }
 
@@ -156,6 +161,6 @@ fn config_overlay_reaches_backup_settings_and_the_archive_keeps_the_stored_file(
     with_overlay_model(|| {
         let (bytes, config) = crate::backup::snapshot_config(&context).unwrap();
         assert_eq!(bytes, stored, "the archive keeps config.json as stored");
-        assert_eq!(config["dsh"]["model"], OVERLAY_MODEL, "the snapshot settings come through the overlay");
+        assert_eq!(config["harness"]["model"], OVERLAY_MODEL, "the snapshot settings come through the overlay");
     });
 }

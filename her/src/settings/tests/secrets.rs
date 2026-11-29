@@ -178,8 +178,6 @@ fn ticket219_core_model_view_preserves_credential_boundaries() {
     let visible = crate::prompt_text::model_text(&context, &cfg, setting.key);
     assert_eq!(visible, "fixture-cli-REMOVEcredential");
     assert!(!visible.contains(CLI_KEY), "delivery exposed a credential in prompt text");
-    let handover = crate::engine_switch::safe_text(&context, &cfg, "before fixture-cli-REMOVEcredential after", 100);
-    assert_eq!(handover.as_deref(), Some("before fixture-cli-【已隐藏】credential after"));
 }
 
 #[test]

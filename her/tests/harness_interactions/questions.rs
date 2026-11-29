@@ -69,7 +69,6 @@ fn owner_answer_resumes_the_same_tool_call_without_a_second_user_turn() {
         rig.console("GET", "/api/pending", None),
         (200, json!({"pending":[]}))
     );
-    assert!(rig.dsh.calls("$events/result").is_empty());
 }
 
 #[test]

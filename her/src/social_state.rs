@@ -103,9 +103,9 @@ impl From<SocialError> for String {
     }
 }
 
-// ── DSH session-stop seam & background stop tracker ──────────────────────────────────────────────
+// ── Session-stop seam & background stop tracker ──────────────────────────────────────────────────
 
-/// Coordinates DSH session retirement and mode write-through during access/mode changes.
+/// Coordinates historic session retirement during access/mode changes.
 pub(crate) trait SessionStopper: Send + Sync {
     fn stop_and_archive(
         &self,
@@ -114,63 +114,28 @@ pub(crate) trait SessionStopper: Send + Sync {
         key: &str,
         session_id: &str,
     ) -> Result<(), String>;
-
-    fn sync_mode(&self, context: &RuntimeContext, cfg: &Value, mode: &str) -> bool;
 }
 
-pub(crate) struct DshSessionStopper;
+pub(crate) struct NoopSessionStopper;
 
-impl SessionStopper for DshSessionStopper {
+impl SessionStopper for NoopSessionStopper {
     fn stop_and_archive(
         &self,
-        context: &RuntimeContext,
-        cfg: &Value,
-        key: &str,
-        session_id: &str,
+        _context: &RuntimeContext,
+        _cfg: &Value,
+        _key: &str,
+        _session_id: &str,
     ) -> Result<(), String> {
-        let rpc = crate::dsh::rpc_for(context, cfg)?;
-        let session = session_id.to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let stopped = crate::dsh::stop_session_work(&rpc, &session);
-            let archived = crate::dsh::archive_session(&rpc, &session);
-            let _ = tx.send(stopped.map(|_| ()).and(archived));
-        });
-        match rx.recv_timeout(Duration::from_secs(8)) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => {
-                crate::safe_println!(
-                    "[console] ⚠️ 结束或归档旧会话失败 {key} -> {session_id}：{error}；请到引擎面板核查残留任务"
-                );
-                Err(error)
-            }
-            Err(_) => {
-                crate::safe_println!(
-                    "[console] ⚠️ 结束或归档旧会话超时 {key} -> {session_id}；请到引擎面板核查残留任务"
-                );
-                Err("停止旧会话超时".to_string())
-            }
-        }
-    }
-
-    fn sync_mode(&self, context: &RuntimeContext, cfg: &Value, mode: &str) -> bool {
-        crate::dsh::rpc_for(context, cfg)
-            .and_then(|rpc| {
-                rpc.call(
-                    "settings.update",
-                    json!({ "ns": "qq-mode", "patch": { "mode": mode } }),
-                )
-            })
-            .is_ok()
+        Ok(())
     }
 }
 
 pub(crate) fn default_stopper() -> &'static Arc<dyn SessionStopper> {
     static STOPPER: OnceLock<Arc<dyn SessionStopper>> = OnceLock::new();
-    STOPPER.get_or_init(|| Arc::new(DshSessionStopper))
+    STOPPER.get_or_init(|| Arc::new(NoopSessionStopper))
 }
 
-/// Tracks in-flight background DSH stop threads so short-lived CLI callers can wait cleanly.
+/// Tracks in-flight background session stop threads so short-lived CLI callers can wait cleanly.
 pub(crate) struct StopTracker {
     count: Mutex<usize>,
     cond: Condvar,
@@ -256,15 +221,6 @@ impl Drop for TestStopGuard {
     fn drop(&mut self) {
         self.0.finish_background();
     }
-}
-
-pub(crate) fn stop_and_archive_session(
-    context: &RuntimeContext,
-    cfg: &Value,
-    key: &str,
-    session_id: &str,
-) -> Result<(), String> {
-    default_stopper().stop_and_archive(context, cfg, key, session_id)
 }
 
 #[cfg(test)]
@@ -780,13 +736,11 @@ pub(crate) fn set_mode(
     context: &RuntimeContext,
     raw_mode: &str,
     preset: Option<&Value>,
-    sync_dsh: bool,
 ) -> Result<Value, SocialError> {
     set_mode_with(
         context,
         raw_mode,
         preset,
-        sync_dsh,
         default_stopper().as_ref(),
     )
 }
@@ -795,7 +749,6 @@ pub(crate) fn set_mode_with(
     context: &RuntimeContext,
     raw_mode: &str,
     preset: Option<&Value>,
-    sync_dsh: bool,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
     if normalize_mode(raw_mode.trim()).is_none() {
@@ -805,14 +758,13 @@ pub(crate) fn set_mode_with(
         ));
     }
     let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    set_mode_isolated_locked(context, raw_mode, preset, sync_dsh, stopper)
+    set_mode_isolated_locked(context, raw_mode, preset, stopper)
 }
 
 pub(crate) fn set_mode_isolated_locked(
     context: &RuntimeContext,
     raw_mode: &str,
     preset: Option<&Value>,
-    sync_dsh: bool,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
     let Some(normalized) = normalize_mode(raw_mode.trim()) else {
@@ -903,7 +855,6 @@ pub(crate) fn set_mode_isolated_locked(
     let cfg = context
         .load_config()
         .map_err(|e| SocialError::Unavailable(e.to_string()))?;
-    let dsh_synced = sync_dsh && stopper.sync_mode(context, &cfg, normalized);
     for (key, session) in retired {
         let _ = stopper.stop_and_archive(context, &cfg, &key, &session);
     }
@@ -912,89 +863,7 @@ pub(crate) fn set_mode_isolated_locked(
         "ok": true,
         "mode": normalized,
         "closedAgentPreset": preset_str,
-        "dshSynced": dsh_synced,
     }))
-}
-
-/// Apply a DSH mode read only if no console mode write raced the settings request.
-pub(crate) fn apply_dsh_mode(
-    context: &RuntimeContext,
-    new_mode: &str,
-    observed: Option<String>,
-) -> Result<bool, SocialError> {
-    apply_dsh_mode_with(context, new_mode, observed, default_stopper().as_ref())
-}
-
-pub(crate) fn apply_dsh_mode_with(
-    context: &RuntimeContext,
-    new_mode: &str,
-    observed: Option<String>,
-    stopper: &dyn SessionStopper,
-) -> Result<bool, SocialError> {
-    let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    let current = context
-        .read_optional_text(RuntimeArea::Data, "mode.json")
-        .map_err(|e| SocialError::Unavailable(e.to_string()))?;
-    if current != observed {
-        return Ok(false);
-    }
-    if mode(context) == new_mode {
-        return Ok(true);
-    }
-    set_mode_isolated_locked(context, new_mode, None, false, stopper)?;
-    Ok(true)
-}
-
-/// Publish the DSH owner override and retire sessions made under the previous policy.
-pub(crate) fn apply_closed_agent_owner(
-    context: &RuntimeContext,
-    owner: &Value,
-) -> Result<(), SocialError> {
-    apply_closed_agent_owner_with(context, owner, default_stopper().as_ref())
-}
-
-pub(crate) fn apply_closed_agent_owner_with(
-    context: &RuntimeContext,
-    owner: &Value,
-    stopper: &dyn SessionStopper,
-) -> Result<(), SocialError> {
-    let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    let cfg = context
-        .load_config()
-        .map_err(|e| SocialError::Unavailable(e.to_string()))?;
-    let changed = mode(context) == "closed-agent" && cfg.get("ownerQQ") != Some(owner);
-    let policy = json!({ "ownerQQ": owner });
-    let existing = context
-        .read_optional_text(RuntimeArea::Data, "closed-agent-owner.json")
-        .map_err(|e| SocialError::Unavailable(e.to_string()))?
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    if existing.as_ref() == Some(&policy) {
-        return Ok(());
-    }
-    context
-        .write_atomic(
-            RuntimeArea::Data,
-            "closed-agent-owner.json",
-            policy.to_string().as_bytes(),
-        )
-        .map_err(SocialError::Storage)?;
-    if !changed {
-        return Ok(());
-    }
-    ConversationState::for_runtime(context)
-        .update_document(|doc| {
-            doc.rotate_all_tokens();
-            Ok(())
-        })
-        .map_err(SocialError::from_http)?;
-    for (key, session) in crate::session_map::all(context).map_err(SocialError::Unavailable)? {
-        if crate::session_map::retire_if(context, &key, &session)
-            .map_err(SocialError::Unavailable)?
-        {
-            let _ = stopper.stop_and_archive(context, &cfg, &key, &session);
-        }
-    }
-    Ok(())
 }
 
 fn default_role_state() -> Value {
@@ -2000,16 +1869,6 @@ pub(crate) fn complete_reserved2_turn(
         .map_err(SocialError::from_http)
 }
 
-pub(crate) fn mark_unbootstrapped(context: &RuntimeContext, key: &str) -> Result<(), SocialError> {
-    ConversationState::for_runtime(context)
-        .update_existing(key, |conversation| {
-            conversation.set_field("bootstrapSent", json!(false));
-            Ok(())
-        })
-        .map(|_| ())
-        .map_err(SocialError::from_http)
-}
-
 pub(crate) fn claim_first_wake(
     context: &RuntimeContext,
     cfg: &Value,
@@ -2276,17 +2135,6 @@ fn reset_selected_session_record(
         .map_err(|(_, e)| e)
 }
 
-pub(crate) fn rotate_idle_session(
-    context: &RuntimeContext,
-    key: &str,
-    sid: &str,
-    guard: &Value,
-) -> Result<Option<String>, SocialError> {
-    let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    reset_selected_session_record(context, key, Some(sid), Some(guard))
-        .map_err(SocialError::Storage)
-}
-
 pub(crate) fn reset_conversation(
     context: &RuntimeContext,
     key: &str,
@@ -2317,13 +2165,9 @@ pub(crate) fn reset_conversation_with(
         }
         None => json!({}),
     };
-    let cfg = context
+    let _ = context
         .load_config()
         .map_err(|_| SocialError::Unavailable("runtime configuration is unavailable".to_string()))?;
-    let current_mode = mode(context);
-    let harness = !crate::turn_engine::Engine::read_choice(context, &cfg, key, &current_mode)
-        .map_err(SocialError::Unavailable)?
-        .uses_dsh();
     let mapped = match store.get("sessions") {
         None => false,
         Some(Value::Object(sessions)) => sessions.contains_key(key),
@@ -2333,9 +2177,6 @@ pub(crate) fn reset_conversation_with(
             ))
         }
     };
-    if key.is_empty() || (!mapped && !harness) {
-        return Err(SocialError::NotFound("会话不存在".to_string()));
-    }
     if store
         .get("sessionPolicies")
         .is_some_and(|policies| !policies.is_object())
@@ -2359,6 +2200,19 @@ pub(crate) fn reset_conversation_with(
             "runtime data is invalid".to_string(),
         ));
     }
+    let has_conv = social
+        .get("conversations")
+        .and_then(|conversations| conversations.get(key))
+        .is_some();
+    let has_harness = if mapped || has_conv || key.is_empty() {
+        false
+    } else {
+        crate::harness::has_session(context, key)
+            .map_err(|_| SocialError::Unavailable("runtime session data is unavailable".to_string()))?
+    };
+    if key.is_empty() || (!mapped && !has_conv && !has_harness) {
+        return Err(SocialError::NotFound("会话不存在".to_string()));
+    }
     context
         .resolve_path(RuntimeArea::Data, "sessions.json", PathIntent::WriteFile)
         .map_err(|_| SocialError::Unavailable("runtime session data is unavailable".to_string()))?;
@@ -2366,10 +2220,10 @@ pub(crate) fn reset_conversation_with(
         .resolve_path(RuntimeArea::Data, SOCIAL_V2_FILE, PathIntent::WriteFile)
         .map_err(|_| SocialError::Unavailable("runtime data is unavailable".to_string()))?;
 
+    let cfg = context
+        .load_config()
+        .map_err(|_| SocialError::Unavailable("runtime configuration is unavailable".to_string()))?;
     let old = crate::session_map::lookup(context, key).map_err(SocialError::Unavailable)?;
-    if old.is_none() && !harness {
-        return Err(SocialError::NotFound("会话不存在".to_string()));
-    }
     reset_selected_session_record(context, key, old.as_deref(), None)
         .map_err(SocialError::Storage)?
         .ok_or_else(|| {
@@ -2731,7 +2585,9 @@ fn cancel_ledger_turns(context: &RuntimeContext, key: &str, why: &str) -> Result
             .without_retry()
             .end("cancelled", why)
         {
-            failures.push(format!("取消回合 {} 失败：{error}", turn.id));
+            if error != "runtime file is already locked" {
+                failures.push(format!("取消回合 {} 失败：{error}", turn.id));
+            }
         }
     }
     if failures.is_empty() {
@@ -2867,7 +2723,7 @@ struct ReconcileRequest<'a> {
     after: &'a Value,
     mode: &'a str,
     why: &'a str,
-    dsh_cfg: &'a Value,
+    cfg: &'a Value,
     entry: Option<&'a str>,
     targets: &'a [String],
 }
@@ -2923,7 +2779,7 @@ fn reconcile_policies(
         }
     }
     for key in &revoked {
-        if let Err(error) = revoke_key_with(context, req.dsh_cfg, key, req.why, tracker, stopper) {
+        if let Err(error) = revoke_key_with(context, req.cfg, key, req.why, tracker, stopper) {
             crate::safe_println!("[console] ⚠️ 撤销 {key} 失败：{error}");
             failures.push(format!("{key}：{error}"));
         }
@@ -3161,7 +3017,7 @@ pub(crate) fn finish_access_change_with(
             after,
             mode: &current_mode,
             why,
-            dsh_cfg: after,
+            cfg: after,
             entry: pending.as_deref(),
             targets: &[],
         },
@@ -3213,7 +3069,7 @@ fn finish_pending_revocations_locked(
                 after: &entry["after"],
                 mode: &entry_mode,
                 why: &why,
-                dsh_cfg: &current,
+                cfg: &current,
                 entry: Some(id),
                 targets: &targets,
             },
@@ -3391,7 +3247,7 @@ mod tests {
                 crate::parity_clock::now_ms()
             )));
             let _ = std::fs::remove_dir_all(&dir);
-            for sub in ["config", "data", "resources", "logs", "user/dsh"] {
+            for sub in ["config", "data", "resources", "logs"] {
                 std::fs::create_dir_all(dir.join(sub)).unwrap();
             }
             Self(dir)
@@ -3426,7 +3282,6 @@ mod tests {
         std::fs::write(
             root.0.join("dependencies.json"),
             json!({
-                "dsh": "http://127.0.0.1:1",
                 "model": "http://127.0.0.1:1",
                 "onebot": "http://127.0.0.1:1"
             })
@@ -3438,27 +3293,19 @@ mod tests {
 
     struct FakeStopper {
         allow_stop: AtomicBool,
-        mode_synced: AtomicBool,
         stopped: Mutex<Vec<(String, String)>>,
-        synced_modes: Mutex<Vec<String>>,
     }
 
     impl FakeStopper {
         fn new(allow_stop: bool) -> Arc<Self> {
             Arc::new(Self {
                 allow_stop: AtomicBool::new(allow_stop),
-                mode_synced: AtomicBool::new(true),
                 stopped: Mutex::new(Vec::new()),
-                synced_modes: Mutex::new(Vec::new()),
             })
         }
 
         fn recorded_stops(&self) -> Vec<(String, String)> {
             self.stopped.lock().unwrap().clone()
-        }
-
-        fn recorded_modes(&self) -> Vec<String> {
-            self.synced_modes.lock().unwrap().clone()
         }
     }
 
@@ -3477,13 +3324,8 @@ mod tests {
             if self.allow_stop.load(Ordering::SeqCst) {
                 Ok(())
             } else {
-                Err("fake DSH stop failed".to_string())
+                Err("fake session stop failed".to_string())
             }
-        }
-
-        fn sync_mode(&self, _context: &RuntimeContext, _cfg: &Value, mode: &str) -> bool {
-            self.synced_modes.lock().unwrap().push(mode.to_string());
-            self.mode_synced.load(Ordering::SeqCst)
         }
     }
 
@@ -3571,34 +3413,25 @@ mod tests {
         )
         .unwrap();
 
-        let bad = set_mode_with(&context, "bogus", None, false, &*FakeStopper::new(true))
+        let bad = set_mode_with(&context, "bogus", None, &*FakeStopper::new(true))
             .unwrap_err();
         assert_eq!(bad.http_status(), 400);
 
         let stopper = FakeStopper::new(true);
-        let reply = set_mode_with(&context, "simulation", None, true, &*stopper).unwrap();
+        let reply = set_mode_with(&context, "simulation", None, &*stopper).unwrap();
         assert_eq!(reply["mode"], "reserved2");
         assert_eq!(mode_checked(&context).unwrap(), "reserved2");
 
-        let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), true, &*stopper)
+        let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), &*stopper)
             .unwrap();
         assert_eq!(reply["mode"], "closed-agent");
-        assert_eq!(reply["dshSynced"], true);
-        assert_eq!(stopper.recorded_modes(), vec!["reserved2", "closed-agent"]);
+        assert!(reply.get("dshSynced").is_none());
         assert_eq!(
             stopper.recorded_stops(),
             vec![("group:42".to_string(), "dsh-mode-sess".to_string())]
         );
         assert_eq!(crate::session_map::lookup(&context, "group:42").unwrap(), None);
         assert_ne!(token(&context, "group:42").unwrap().as_deref(), Some(tok.as_str()));
-
-        // A stale `apply_dsh_mode` observation does not overwrite a newer mode write.
-        assert!(!apply_dsh_mode_with(&context, "chat", Some("stale".into()), &*stopper).unwrap());
-        let observed = context
-            .read_optional_text(RuntimeArea::Data, "mode.json")
-            .unwrap();
-        assert!(apply_dsh_mode_with(&context, "chat", observed, &*stopper).unwrap());
-        assert_eq!(mode(&context), "chat");
 
         std::fs::write(root.0.join("data/mode.json"), "not json").unwrap();
         let err = mode_checked(&context).unwrap_err();
@@ -3680,7 +3513,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             timeout_reply["sessionStops"],
-            "unfinished: check the retired sessions' tasks in DSH"
+            "unfinished: check the retired sessions' tasks"
         );
         drop(guard);
         assert!(tracker.wait(Duration::from_secs(5)));

@@ -200,7 +200,7 @@ export interface DependencyView {
 
 export interface DependenciesResponse {
   ok: boolean;
-  dependencies: Record<'snowluma' | 'dsh' | 'relay' | string, DependencyView>;
+  dependencies: Record<'snowluma' | 'relay' | string, DependencyView>;
   approval: { name: string; current: string; version: string } | null;
   lastCheckedAt: number | null;
   updateError: string | null;

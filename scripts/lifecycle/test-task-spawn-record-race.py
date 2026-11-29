@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-spawn-record-') as tmp:
     (root/'config/config.json').write_text(json.dumps({'consoleToken':'fixture-token','consolePort':port,
         'tasks':{'nodePath':str(fake),'installRoot':str(root/'install')}}))
     (root/'data/social-v2.json').write_text('{}')
-    (root/'dependencies.json').write_text('{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
+    (root/'dependencies.json').write_text('{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
     source=base/'barrier.c'; source.write_text(r'''
 #define _GNU_SOURCE
 #include <dlfcn.h>

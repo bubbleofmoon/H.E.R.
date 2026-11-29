@@ -602,10 +602,6 @@ impl Recorder {
         append_record_inner(&self.context, &record, self.retry)
     }
 
-    pub fn session(&self, session_id: &str) -> Result<(), String> {
-        self.put(json!({"k": "session", "sessionId": session_id}))
-    }
-
     pub fn started(&self) -> Result<(),String> { self.put(json!({"k":"started"})) }
 
     pub fn wake_claim(&self, claim: &Value) -> Result<(), String> {
@@ -632,16 +628,9 @@ impl Recorder {
         self.put(json!({"k": "accepted", "rpcId": rpc_id}))
     }
 
-    pub fn dsh_turn(&self, rpc_id: &str, dsh_turn: i64) -> Result<(), String> {
-        self.put(json!({"k": "dsh_turn", "rpcId": rpc_id, "dshTurn": dsh_turn}))
-    }
-
+    #[cfg(test)]
     pub fn tools(&self, tools: Vec<Value>) -> Result<(), String> {
         self.put(json!({"k": "tools", "tools": tools}))
-    }
-
-    pub fn reattach(&self) -> Result<(), String> {
-        self.put(json!({"k": "reattach"}))
     }
 
     /// Serialize completion observation, cancellation intent and terminal settlement. Never
@@ -734,12 +723,14 @@ impl Recorder {
     }
 
     /// Reserve a genuine completion before collector bookkeeping; classification may release it.
+    #[cfg(test)]
     pub fn observe_completion(&self, rpc_id: &str) -> Result<(), String> {
         self.claim("completion-observed", "DSH completed", Some(rpc_id))
     }
 
     /// Rejection/failover invalidates only this attempt's claim. A cap whose confirmed-stop
     /// decision was deferred by that claim can now settle without another scheduler tick.
+    #[cfg(test)]
     pub fn release_completion(&self, rpc_id: &str) -> Result<(), String> {
         let _gate = self.finalization_gate()?;
         let deadline = self.conflict_deadline();
@@ -796,23 +787,6 @@ impl Recorder {
     pub fn notified(&self, resolved: bool) -> Result<(), String> {
         self.put(json!({"k": if resolved { "resolution_notified" } else { "pause_notified" }}))
     }
-}
-
-/// Record that a conversation's DSH session was replaced.
-pub fn record_replacement(
-    context: &RuntimeContext,
-    key: &str,
-    old_session: &str,
-    new_session: &str,
-    reason: &str,
-) -> Result<(), String> {
-    append_record(
-        context,
-        &json!({
-            "k": "replaced", "t": now_ms(), "key": key,
-            "oldSession": old_session, "newSession": new_session, "reason": reason,
-        }),
-    )
 }
 
 /// Terminal admission expiry owns the held inbound even though no turn began for it.

@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-session-reset-') as tmp:
     for name in ('config','data','resources'): (root/name).mkdir()
     (root/'config/config.json').write_text('{"consoleToken":"fixture-token"}')
     (root/'data/social-v2.json').write_text('{}')
-    (root/'dependencies.json').write_text('{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
+    (root/'dependencies.json').write_text('{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
     original={'sessions':{'group:1':'session'},'sessionPolicies':{'group:1':'policy'},
               'workspaceId':'workspace','extra':{'nested':[1,{'kept':True}]}}
     state=root/'data/sessions.json'; state.write_text(json.dumps(original))

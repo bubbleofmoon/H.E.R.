@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-watchdog-result-') as tmp:
     (root/'config/config.json').write_text(json.dumps({'consoleToken':'fixture-token','consolePort':port,
         'backends':{'mcpRustBridge':True},'rollout':{'rustGroups':groups}}))
     (root/'data/social-v2.json').write_text('{}')
-    (root/'dependencies.json').write_text('{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
+    (root/'dependencies.json').write_text('{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
     process = subprocess.Popen([exe,'supervise','--runtime-root',str(root)],stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL,start_new_session=True)
     try:

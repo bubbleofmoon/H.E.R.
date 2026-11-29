@@ -1,9 +1,7 @@
 import { apiRequest } from './client';
 import {
-  fetchPresetsOptional,
   fetchSendOutbox,
   fetchStatusDetail,
-  PresetOption,
   saveMode,
   saveRoleMode,
   saveSocialV2Activity as setSocialV2Activity,
@@ -12,14 +10,13 @@ import {
 } from './run';
 
 export {
-  fetchPresetsOptional,
   fetchSendOutbox,
   fetchStatusDetail,
   saveMode,
   saveRoleMode,
   setSocialV2Activity,
 };
-export type { PresetOption, SendOutboxBatch, StatusDetail };
+export type { SendOutboxBatch, StatusDetail };
 
 export interface SocialV2FeedbackEntry {
   id: string;
@@ -106,22 +103,6 @@ export interface DetailedModelsResponse {
   healthError?: string | null;
   storeError?: string | null;
   conversations: ConversationRouteBinding[];
-}
-
-export interface LegacyModelChainResponse {
-  ok?: boolean;
-  key?: string | null;
-  chain: {
-    provider?: string;
-    model?: string;
-    effort?: string | null;
-    source?: string;
-  }[];
-  global?: {
-    provider?: string;
-    model?: string;
-    reasoningEffort?: string | null;
-  };
 }
 
 export interface TokenSeriesBucket {
@@ -380,13 +361,6 @@ export async function clearToolLog(): Promise<{ ok?: boolean }> {
 
 export async function fetchDetailedModelRoutes(): Promise<DetailedModelsResponse> {
   return apiRequest('/api/settings/models');
-}
-
-export async function fetchLegacyModelChain(
-  conversationKey?: string,
-): Promise<LegacyModelChainResponse> {
-  const query = conversationKey ? `?key=${encodeURIComponent(conversationKey)}` : '';
-  return apiRequest(`/api/model-chain${query}`);
 }
 
 export async function fetchTokenSeries(

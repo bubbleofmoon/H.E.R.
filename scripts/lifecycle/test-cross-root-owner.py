@@ -46,13 +46,12 @@ with tempfile.TemporaryDirectory(prefix='ticket27-source-owner-') as tmp:
         for name in ('one','two','other'):
             root=base/name
             group='group:2' if name=='other' else 'group:1'
-            for directory in ('config','data','resources','user/dsh'): (root/directory).mkdir(parents=True,exist_ok=True)
+            for directory in ('config','data','resources'): (root/directory).mkdir(parents=True,exist_ok=True)
             (root/'config/config.json').write_text(json.dumps({'consoleToken':'fixture-token','ownerQQ':1,
                 'allow':{'groups':[1,2],'private':[]},'backends':{'mcpRustBridge':False},
                 'rollout':{'rustGroups':[group]}}))
             (root/'data/social-v2.json').write_text('{}')
-            (root/'user/dsh/.credentials.yaml').write_text('secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"\n')
-            (root/'dependencies.json').write_text(json.dumps({'dsh':endpoint,'model':endpoint,'onebot':endpoint,'onebot_ws':ws}))
+            (root/'dependencies.json').write_text(json.dumps({'model':endpoint,'onebot':endpoint,'onebot_ws':ws}))
             out=open(root/'output.txt','w+'); output_files.append(out)
             process=subprocess.Popen([exe,'--live','--live-groups',group,'--console-port',str(port),
                                       '--runtime-root',str(root)],stdout=out,stderr=out,start_new_session=True)

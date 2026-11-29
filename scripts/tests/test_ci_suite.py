@@ -52,26 +52,11 @@ exit 0
 LIST_HEADER = '# Known red for the fake run.\n'
 
 
-class DshContract(unittest.TestCase):
-    def test_stage_refuses_mismatched_dsh_integrity(self):
-        spec = importlib.util.spec_from_file_location('dsh_contract', ROOT / 'scripts/ci/dsh-contract.py')
-        contract = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(contract)
-        version = '0.2.1-rc.2'
-        location = 'node_modules/@deepseek-ai/dsh'
-
-        def fake_npm(*args, cwd, **kwargs):
-            (cwd / 'package-lock.json').write_text(json.dumps({'packages': {location: {
-                'version': version,
-                'resolved': f'https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-{version}.tgz',
-                'integrity': 'sha512-' + 'A' * 86 + '==',
-            }}}), encoding='utf-8')
-
-        integrity = contract.read_pins()[version]
-        with tempfile.TemporaryDirectory() as temp, patch.object(contract.subprocess, 'run', side_effect=fake_npm):
-            root = Path(temp).resolve()
-            with self.assertRaisesRegex(RuntimeError, 'npm lock integrity does not match the pinned DSH integrity'):
-                contract.stage(root, root / 'node', root / 'npm', version, integrity)
+class DshContractRetired(unittest.TestCase):
+    def test_dsh_contract_script_and_target_are_retired(self):
+        self.assertFalse((ROOT / 'scripts/ci/dsh-contract.py').exists())
+        self.assertFalse((ROOT / 'her/dsh-contract-versions.txt').exists())
+        self.assertNotIn('dsh_contract', (ROOT / 'scripts/ci/run-tests.py').read_text(encoding='utf-8'))
 
 
 class KnownRedList(unittest.TestCase):

@@ -1,4 +1,4 @@
-//! One synthetic QQ packet for the DSH, CLI and harness delivery boundaries.
+//! One synthetic QQ packet for the CLI and harness delivery boundaries.
 pub const MATCH: &str = "不要";
 pub const CHAT: &str = "不要消息 [引用 不要人：不要原话] [图片] [CQ:at,qq=123]";
 pub const SENDER: &str = "不要昵称";

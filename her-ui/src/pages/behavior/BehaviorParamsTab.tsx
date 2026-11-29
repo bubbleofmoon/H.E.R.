@@ -2,10 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, Sliders } from 'lucide-react';
 import { SettingItemView } from '../../api/client';
 import {
-  fetchPresetsOptional,
   fetchSocialV2Activity,
   fetchStatusDetail,
-  PresetOption,
   resetSocialV2,
   saveMode,
   saveRoleMode,
@@ -48,8 +46,6 @@ export const BehaviorParamsTab: React.FC = () => {
     useConsole();
 
   const [statusDetail, setStatusDetail] = useState<StatusDetail | null>(null);
-  const [presets, setPresets] = useState<PresetOption[]>([]);
-  const [presetsAvailable, setPresetsAvailable] = useState(false);
   const [socialPaused, setSocialPaused] = useState<boolean | null>(null);
   const [loadingRuntime, setLoadingRuntime] = useState(true);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
@@ -78,9 +74,8 @@ export const BehaviorParamsTab: React.FC = () => {
       const seq = ++loadSeqRef.current;
       setLoadingRuntime(true);
       try {
-        const [statusRes, presetsRes, activityRes] = await Promise.allSettled([
+        const [statusRes, activityRes] = await Promise.allSettled([
           fetchStatusDetail(),
-          fetchPresetsOptional(),
           fetchSocialV2Activity(),
         ]);
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -106,13 +101,6 @@ export const BehaviorParamsTab: React.FC = () => {
           }
         } else {
           errors.push(`状态读取失败：${formatErrorMessage(statusRes.reason)}`);
-        }
-
-        if (presetsRes.status === 'fulfilled') {
-          setPresetsAvailable(presetsRes.value.available);
-          setPresets(presetsRes.value.presets);
-        } else {
-          errors.push(`预设列表读取失败：${formatErrorMessage(presetsRes.reason)}`);
         }
 
         if (activityRes.status === 'fulfilled') {
@@ -157,12 +145,7 @@ export const BehaviorParamsTab: React.FC = () => {
       const preset = modeDraft === 'closed-agent' ? presetDraft.trim() : undefined;
       const res = await saveMode(modeDraft, preset);
       if (!mountedRef.current) return;
-      pushToast(
-        res.dshSynced === false
-          ? `运行模式已切换为 ${res.mode}（DSH 尚未就绪，稍后同步）`
-          : `运行模式已切换为 ${res.mode}`,
-        res.dshSynced === false ? 'warn' : 'success',
-      );
+      pushToast(`运行模式已切换为 ${res.mode}`, 'success');
       await Promise.all([loadRuntimeState({ preserveDrafts: false }), refreshLiveData()]);
     } catch (err) {
       if (mountedRef.current) {
@@ -200,7 +183,6 @@ export const BehaviorParamsTab: React.FC = () => {
       'media',
       'voice',
       'stickers',
-      'turn engine',
       'alerts',
     ]);
     return settings
@@ -386,11 +368,6 @@ export const BehaviorParamsTab: React.FC = () => {
               <span className="text-xs font-semibold text-[var(--text-primary)]">运行模式</span>
               <div className="flex items-center gap-1.5">
                 <Badge tone="accent">{displayedModeNormalized || '—'}</Badge>
-                {statusDetail?.dshReady !== undefined && (
-                  <Badge tone={statusDetail.dshReady ? 'success' : 'warn'}>
-                    {statusDetail.dshReady ? 'DSH 就绪' : 'DSH 未就绪'}
-                  </Badge>
-                )}
               </div>
             </div>
 
@@ -417,31 +394,14 @@ export const BehaviorParamsTab: React.FC = () => {
                   <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
                     closed-agent 预设
                   </label>
-                  {presetsAvailable && presets.length > 0 ? (
-                    <select
-                      aria-label="选择 closed-agent 预设"
-                      value={presetDraft}
-                      disabled={savingMode || statusDetail === null}
-                      onChange={(e) => setPresetDraft(e.target.value)}
-                      className={INPUT_CLASS}
-                    >
-                      <option value="">（默认预设）</option>
-                      {presets.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.id} ({p.trust})
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      value={presetDraft}
-                      disabled={savingMode || statusDetail === null}
-                      onChange={(e) => setPresetDraft(e.target.value)}
-                      placeholder="输入预设 ID（可选）"
-                      className={INPUT_CLASS}
-                    />
-                  )}
+                  <input
+                    type="text"
+                    value={presetDraft}
+                    disabled={savingMode || statusDetail === null}
+                    onChange={(e) => setPresetDraft(e.target.value)}
+                    placeholder="输入预设 ID（可选）"
+                    className={INPUT_CLASS}
+                  />
                 </div>
               )}
 
@@ -615,10 +575,10 @@ export const BehaviorParamsTab: React.FC = () => {
             <Sliders className="h-4 w-4 text-[var(--text-muted)]" />
             <div>
               <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                高级参数（主动发言、回合引擎与告警）
+                高级参数（主动发言与告警）
               </h2>
               <p className="text-xs text-[var(--text-muted)]">
-                包含 proactive.*、turn engine 与 alerts 组共 {advancedSettings.length} 项设置
+                包含 proactive.* 与 alerts 组共 {advancedSettings.length} 项设置
               </p>
             </div>
           </div>

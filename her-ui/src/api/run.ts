@@ -1,4 +1,4 @@
-import { ApiRequestError, apiRequest } from './client';
+import { apiRequest } from './client';
 
 export interface SnowlumaHealth {
   connected: boolean;
@@ -23,13 +23,7 @@ export interface StatusDetail {
   allowPrivate?: string[];
   socialV2Paused: boolean;
   activity: string;
-  dshReady: boolean;
   snowluma?: SnowlumaHealth;
-}
-
-export interface PresetOption {
-  id: string;
-  trust: string;
 }
 
 export interface PendingQuestionOption {
@@ -326,7 +320,6 @@ export interface ConversationSettingsListResponse {
   conversations: {
     conversation: string;
     admitted: boolean;
-    engineToday: string;
     settings: Record<string, { stored: unknown; value: unknown }>;
   }[];
 }
@@ -360,25 +353,10 @@ export async function fetchStatusDetail(): Promise<StatusDetail> {
   return apiRequest<StatusDetail>('/api/status', { method: 'GET' });
 }
 
-export async function fetchPresetsOptional(): Promise<{
-  available: boolean;
-  presets: PresetOption[];
-}> {
-  try {
-    const res = await apiRequest<{ presets?: PresetOption[] }>('/api/presets', { method: 'GET' });
-    return { available: true, presets: Array.isArray(res.presets) ? res.presets : [] };
-  } catch (err) {
-    if (err instanceof ApiRequestError && (err.status === 500 || err.status === 503)) {
-      return { available: false, presets: [] };
-    }
-    throw err;
-  }
-}
-
 export async function saveMode(
   mode: string,
   closedAgentPreset?: string,
-): Promise<{ ok: boolean; mode: string; closedAgentPreset?: string; dshSynced?: boolean }> {
+): Promise<{ ok: boolean; mode: string; closedAgentPreset?: string }> {
   const body =
     mode === 'closed-agent'
       ? { mode, closedAgentPreset: closedAgentPreset ?? '' }
@@ -660,7 +638,7 @@ export async function fetchModelRoutes(): Promise<ModelRoutesResponse> {
 
 export async function setConversationSetting(
   conversation: string,
-  setting: 'conversation.engine' | 'conversation.route',
+  setting: 'conversation.route',
   value: unknown,
 ): Promise<{ ok: boolean; mirrorError?: string }> {
   return apiRequest('/api/settings/conversation/set', {
@@ -671,20 +649,10 @@ export async function setConversationSetting(
 
 export async function resetConversationSetting(
   conversation: string,
-  setting: 'conversation.engine' | 'conversation.route',
+  setting: 'conversation.route',
 ): Promise<{ ok: boolean; mirrorError?: string }> {
   return apiRequest('/api/settings/conversation/reset', {
     method: 'POST',
     body: { conversation, setting },
-  });
-}
-
-export async function switchConversationEngine(
-  conversation: string,
-  engine: 'dsh' | 'harness',
-): Promise<{ ok: boolean; mirrorError?: string }> {
-  return apiRequest('/api/settings/conversation/switch', {
-    method: 'POST',
-    body: { conversation, engine },
   });
 }

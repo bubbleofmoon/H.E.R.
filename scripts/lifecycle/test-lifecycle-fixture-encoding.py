@@ -14,9 +14,9 @@ $runtime=Join-Path $Root 'runtime'
 [IO.Directory]::CreateDirectory((Join-Path $runtime 'config')) | Out-Null
 [IO.Directory]::CreateDirectory((Join-Path $runtime 'data')) | Out-Null
 $port=41234
-$snowPort=41235; $dshPort=41236
+$snowPort=41235
 $FixtureRoot=$Root; $NodePath=Join-Path $Root 'node.exe'
-$snowDirectory=Join-Path $Root 'snow'; $dshDirectory=Join-Path $Root 'dsh'; $dshScript=Join-Path $dshDirectory 'bin.mjs'
+$snowDirectory=Join-Path $Root 'snow'
 function Set-Content {
  [CmdletBinding()] param([Parameter(ValueFromPipeline=$true)]$Value,[string]$LiteralPath,[string]$Encoding)
  process { [IO.File]::WriteAllText($LiteralPath,[string]$Value,[Text.UTF8Encoding]::new($true)) }

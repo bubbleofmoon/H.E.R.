@@ -6,21 +6,14 @@
 #[path = "../src/install_root.rs"]
 mod install_root;
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SESSION_KEY: &str = "private:7001";
@@ -156,194 +149,7 @@ fn acl_read_ids(db: &Path) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fake DSH: answers agentPresets/list only for a cookie signed with this root's secret.
-// ---------------------------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct DshObservation {
-    request_line: String,
-    cookie_valid: bool,
-}
-
-struct FakeDsh {
-    base_url: String,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Result<Vec<DshObservation>, String>>>,
-}
-
-impl FakeDsh {
-    fn start(secret: Vec<u8>, preset_id: &str) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake DSH loopback");
-        listener
-            .set_nonblocking(true)
-            .expect("set fake DSH listener nonblocking");
-        let authority = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let base_url = format!("http://{authority}");
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let preset_id = preset_id.to_string();
-        let worker = thread::spawn(move || {
-            let mut observations = Vec::new();
-            while !worker_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => observations.push(serve_fake_dsh_request(
-                        stream, &authority, &secret, &preset_id,
-                    )?),
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            || error.raw_os_error() == Some(10035) =>
-                    {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => return Err(format!("accept fake DSH request failed: {error}")),
-                }
-            }
-            Ok(observations)
-        });
-        Self {
-            base_url,
-            stop,
-            worker: Some(worker),
-        }
-    }
-
-    fn finish(mut self) -> Vec<DshObservation> {
-        self.stop.store(true, Ordering::Relaxed);
-        self.worker
-            .take()
-            .expect("fake DSH worker is present")
-            .join()
-            .expect("fake DSH worker must not panic")
-            .expect("fake DSH worker must not fail")
-    }
-}
-
-impl Drop for FakeDsh {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-fn serve_fake_dsh_request(
-    stream: TcpStream,
-    authority: &str,
-    secret: &[u8],
-    preset_id: &str,
-) -> Result<DshObservation, String> {
-    stream
-        .set_nonblocking(false)
-        .map_err(|_| "set fake DSH stream blocking".to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .map_err(|_| "set fake DSH request timeout".to_string())?;
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    reader
-        .read_line(&mut request_line)
-        .map_err(|_| "read fake DSH request line".to_string())?;
-    let mut cookie = String::new();
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader
-            .read_line(&mut line)
-            .map_err(|_| "read fake DSH headers".to_string())?
-            == 0
-        {
-            return Err("fake DSH request ended before headers".to_string());
-        }
-        if line == "\r\n" {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim().to_ascii_lowercase();
-            if name == "content-length" {
-                content_length = value.trim().parse().unwrap_or(0);
-            } else if name == "cookie" {
-                cookie = value.trim().to_string();
-            }
-        }
-    }
-    let mut body = vec![0; content_length];
-    reader
-        .read_exact(&mut body)
-        .map_err(|_| "read fake DSH request body".to_string())?;
-    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let cookie_valid = verify_dsh_cookie(authority, &cookie, secret);
-    let request_line = request_line.trim().to_string();
-    let valid_call = cookie_valid
-        && request_line.starts_with("POST /api/agentPresets/list ")
-        && request.get("method").and_then(Value::as_str) == Some("agentPresets/list");
-    let (status, response_body) = if valid_call {
-        (
-            "200 OK",
-            json!({
-                "type": "server-response",
-                "rpcId": request.get("rpcId").cloned().unwrap_or(Value::Null),
-                "result": { "ok": true, "value": { "presets": [{ "id": preset_id, "trust": "fixture" }] } }
-            })
-            .to_string(),
-        )
-    } else {
-        ("401 Unauthorized", String::new())
-    };
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
-        response_body.len()
-    );
-    reader
-        .get_mut()
-        .write_all(response.as_bytes())
-        .map_err(|_| "write fake DSH response".to_string())?;
-    Ok(DshObservation {
-        request_line,
-        cookie_valid,
-    })
-}
-
-fn verify_dsh_cookie(authority: &str, cookie: &str, secret: &[u8]) -> bool {
-    let Some((name, value)) = cookie.split_once('=') else {
-        return false;
-    };
-    let expected_name = format!(
-        "dsh-auth-{}",
-        URL_SAFE_NO_PAD.encode(Sha256::digest(authority.as_bytes()))
-    );
-    if name != expected_name {
-        return false;
-    }
-    let pieces: Vec<&str> = value.split('.').collect();
-    if pieces.len() != 3 || pieces[0] != "v1" {
-        return false;
-    }
-    let Ok(signature) = URL_SAFE_NO_PAD.decode(pieces[2]) else {
-        return false;
-    };
-    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
-        return false;
-    };
-    mac.update(pieces[1].as_bytes());
-    if mac.verify_slice(&signature).is_err() {
-        return false;
-    }
-    URL_SAFE_NO_PAD
-        .decode(pieces[1])
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-        .and_then(|claims| {
-            claims
-                .get("authority")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .as_deref()
-        == Some(authority)
-}
-
-/// A loopback listener that must never be contacted (ambient/legacy configuration decoys).
+// Legacy sentinel listeners: tests verify isolated runtimes never contact legacy URLs.
 struct Sentinel {
     url: String,
     listener: TcpListener,
@@ -388,10 +194,8 @@ fn prepare_root(
     root: &Path,
     marker: &'static str,
     port: u16,
-    selected_dsh_url: &str,
     legacy_dsh_url: &str,
     legacy_onebot_url: &str,
-    secret: &[u8],
     ledger_tokens: (i64, i64),
     dsh_usage_tokens: i64,
 ) -> RootFixture {
@@ -428,7 +232,6 @@ fn prepare_root(
     write_json(
         &root.join("dependencies.json"),
         &json!({
-            "dsh": selected_dsh_url,
             "model": "http://127.0.0.1:1",
             "onebot": "http://127.0.0.1:1"
         }),
@@ -484,11 +287,6 @@ fn prepare_root(
         &root.join("user/dsh/.dshw-usage.json"),
         &json!({ "events": [{ "ts": now, "tokens": dsh_usage_tokens, "cost": 0.5 }] }),
     );
-    fs::write(
-        root.join("user/dsh/.credentials.yaml"),
-        format!("secret: {}\n", URL_SAFE_NO_PAD.encode(secret)),
-    )
-    .expect("write selected DSH credential fixture");
     let connection =
         rusqlite::Connection::open(root.join("data/memory.db")).expect("create selected memory DB");
     connection
@@ -506,15 +304,10 @@ fn prepare_root(
 }
 
 /// Ambient decoys that a process must ignore once a runtime root is selected.
-fn prepare_ambient_decoy(dir: &Path, legacy_secret: &[u8]) {
+fn prepare_ambient_decoy(dir: &Path) {
     let checked = crate::install_root::development_root(dir);
     let dir = checked.as_path();
     fs::create_dir_all(dir.join("profile")).expect("create ambient decoy profile");
-    fs::write(
-        dir.join(".credentials.yaml"),
-        format!("secret: {}\n", URL_SAFE_NO_PAD.encode(legacy_secret)),
-    )
-    .expect("write ambient DSH credential decoy");
     write_json(
         &dir.join(".dshw-usage.json"),
         &json!({ "events": [{ "ts": now_ms(), "tokens": 987_654, "cost": 99.0 }] }),
@@ -795,14 +588,9 @@ impl Drop for McpProcess {
 fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
     let workspace = FixtureWorkspace::new();
     let ambient = workspace.path("ambient decoy home");
-    let legacy_secret = [0x31u8; 32];
-    prepare_ambient_decoy(&ambient, &legacy_secret);
+    prepare_ambient_decoy(&ambient);
     let ambient_before = snapshot_tree(&ambient);
 
-    let secret_a = [0x2au8; 32];
-    let secret_b = [0x6bu8; 32];
-    let dsh_a = FakeDsh::start(secret_a.to_vec(), "selected-preset-alpha");
-    let dsh_b = FakeDsh::start(secret_b.to_vec(), "selected-preset-beta");
     let legacy_dsh = Sentinel::start();
     let legacy_onebot = Sentinel::start();
     let (port_a, port_b) = reserve_distinct_ports();
@@ -810,10 +598,8 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         &workspace.path("运行根 A"),
         "alpha",
         port_a,
-        &dsh_a.base_url,
         &legacy_dsh.url,
         &legacy_onebot.url,
-        &secret_a,
         (10, 11),
         1_000,
     );
@@ -821,10 +607,8 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         &workspace.path("运行根 B"),
         "beta",
         port_b,
-        &dsh_b.base_url,
         &legacy_dsh.url,
         &legacy_onebot.url,
-        &secret_b,
         (3, 4),
         200,
     );
@@ -844,9 +628,9 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
     let saved_a = call(
         &a,
         "POST",
-        "/api/session-models",
+        "/api/settings/set",
         false,
-        Some(&json!({ "key": SESSION_KEY, "model": "alpha-session-model" })),
+        Some(&json!({ "setting": "harness.model", "value": "alpha-session-model" })),
         200,
     );
     assert_eq!(saved_a["ok"], true);
@@ -855,24 +639,16 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
     call(
         &b,
         "POST",
-        "/api/session-models",
+        "/api/settings/set",
         false,
-        Some(&json!({ "key": SESSION_KEY, "model": "beta-session-model" })),
+        Some(&json!({ "setting": "harness.model", "value": "beta-session-model" })),
         200,
     );
     mcp_a.ok_tool(&a, "memory_write", json!({ "content": "alphaonlyfact" }));
-    let models_b = call(&b, "GET", "/api/session-models", false, None, 200);
-    let models_a = call(&a, "GET", "/api/session-models", false, None, 200);
-    assert_eq!(
-        models_a["sessions"][SESSION_KEY]["model"],
-        "alpha-session-model"
-    );
-    assert_eq!(
-        models_b["sessions"][SESSION_KEY]["model"],
-        "beta-session-model"
-    );
-    assert_eq!(models_a["global"]["model"], "alpha-global-model");
-    assert_eq!(models_b["global"]["model"], "beta-global-model");
+    let models_b = call(&b, "GET", "/api/settings/models", false, None, 200);
+    let models_a = call(&a, "GET", "/api/settings/models", false, None, 200);
+    assert_eq!(models_a["routes"][0]["model"], "alpha-session-model");
+    assert_eq!(models_b["routes"][0]["model"], "beta-session-model");
 
     // 2. Memory written over MCP is visible to the same root's console HTTP only.
     let search_b = call(
@@ -1007,13 +783,7 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
     let recent_a = mcp_a.ok_tool(&a, "qq_get_recent_messages", json!({ "limit": 3 }));
     assert!(recent_a.contains("alpha-recent-message-3") && !recent_a.contains("beta"));
 
-    // 6. DSH-backed presets use each root's dependency URL and selected credentials.
-    let presets_b = call(&b, "GET", "/api/presets", false, None, 200);
-    let presets_a = call(&a, "GET", "/api/presets", false, None, 200);
-    assert_eq!(presets_a["presets"][0]["id"], "selected-preset-alpha");
-    assert_eq!(presets_b["presets"][0]["id"], "selected-preset-beta");
-
-    // 7. Usage views read each root's ledger, session map and selected DSH usage file.
+    // 6. Usage views read each root's ledger, session map and selected historic DSH usage file.
     let usage_b = call(
         &b,
         "GET",
@@ -1137,10 +907,7 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         [(&a, "alpha", "beta", true), (&b, "beta", "alpha", false)]
     {
         let config = read_json(&fixture.root.join("config/config.json"));
-        assert_eq!(
-            config["sessions"][SESSION_KEY]["model"],
-            format!("{own}-session-model")
-        );
+        assert_eq!(config["harness"]["model"], format!("{own}-session-model"));
         assert_eq!(config["socialV2"]["send"]["burstEnabled"], burst);
         assert!(!config
             .to_string()
@@ -1170,19 +937,4 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
     assert!(memory_contents(&ambient.join("memory-override.db")).is_empty());
     legacy_dsh.assert_untouched();
     legacy_onebot.assert_untouched();
-    for (dsh, marker) in [(dsh_a, "alpha"), (dsh_b, "beta")] {
-        let observations = dsh.finish();
-        assert_eq!(
-            observations.len(),
-            1,
-            "{marker} DSH requests: {observations:?}"
-        );
-        assert!(
-            observations[0].cookie_valid,
-            "{marker} DSH cookie must use selected secret"
-        );
-        assert!(observations[0]
-            .request_line
-            .starts_with("POST /api/agentPresets/list "));
-    }
 }

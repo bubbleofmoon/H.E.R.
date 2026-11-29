@@ -64,14 +64,14 @@ fn ticket24_safe_undo_refuses_to_overwrite_a_later_change() {
     let token = "fixture-ticket24-undo-token-abcdefghij";
     let (root, context) = fixture_runtime("票据24 safe undo", token);
     let (port, server) = start_http_fixture(context.clone(), 2);
-    for model in ["first-model", "second-model"] {
-        let body = json!({"key": "private:7001", "provider": "fixture", "model": model}).to_string();
-        let (status, reply) = http_json(port, "POST", "/api/session-models", token, Some(&body));
+    for prob in [0.25, 0.5] {
+        let body = json!({"triggerProbability": prob}).to_string();
+        let (status, reply) = http_json(port, "POST", "/api/social", token, Some(&body));
         assert_eq!(status, 200, "{reply}");
     }
     server.join().unwrap();
     let log = std::fs::read_to_string(root.0.join("data/audit/audit.jsonl")).unwrap();
-    let entries: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|e: &Value| e["path"] == "/api/session-models").collect();
+    let entries: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|e: &Value| e["path"] == "/api/social").collect();
     assert_eq!(entries.len(), 2);
     let after_second = std::fs::read(root.0.join("config/config.json")).unwrap();
     // Undoing the first change would silently drop the second one.
@@ -81,7 +81,7 @@ fn ticket24_safe_undo_refuses_to_overwrite_a_later_change() {
     // Undoing the latest change is safe, and then the earlier one is too.
     audit_undo(&context, &json!({"id": entries[1]["id"]}).to_string()).unwrap();
     let config: Value = serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap()).unwrap();
-    assert_eq!(config["sessions"]["private:7001"]["model"], "first-model");
+    assert_eq!(config["social"]["triggerProbability"], 0.25);
     audit_undo(&context, &json!({"id": entries[0]["id"]}).to_string()).unwrap();
     let config: Value = serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap()).unwrap();
     assert!(config.get("sessions").is_none(), "{config}");

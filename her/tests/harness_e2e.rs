@@ -11,413 +11,8 @@ mod owner_approvals;
 #[path = "harness_interactions/questions.rs"]
 mod owner_questions;
 
-const SWITCH_PATH: &str = "/api/settings/conversation/switch";
-
-fn switching_rig(name: &str, model: &FakeModel) -> Rig {
-    let mut rig = switching_fixture(name, model, json!({}));
-    rig.start();
-    rig
-}
-
-fn switching_fixture(name: &str, model: &FakeModel, mut config: Value) -> Rig {
-    config
-        .as_object_mut()
-        .unwrap()
-        .entry("harness")
-        .or_insert_with(|| json!({"model":"fake-chat"}));
-    let mut rig = Rig::new(
-        name,
-        Seed {
-            config,
-            ..Seed::default()
-        },
-    );
-    fs::write(
-        rig.root.join("config/harness-api-key"),
-        "synthetic-model-key-67",
-    )
-    .unwrap();
-    let path = rig.root.join("dependencies.json");
-    let mut deps: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    deps["model"] = json!(model.base);
-    fs::write(path, deps.to_string()).unwrap();
-    rig.console.kill().unwrap();
-    rig.console.wait().unwrap();
-    rig.console = spawn_console(&rig.root, rig.console_port);
-    console_fixture::wait_for_console(
-        &mut rig.console,
-        &mut rig.console_port,
-        &rig.root,
-        CONSOLE_TOKEN,
-        Duration::from_secs(20),
-        |port| spawn_console(&rig.root, port),
-    );
-    rig
-}
-
-#[test]
-fn engine_switch_replays_a_conversation_in_both_directions_once() {
-    let model = FakeModel::start(vec![
-        "We chose blue.",
-        "answer through the new route",
-        "We agreed on blue curtains.",
-    ]);
-    let rig = switching_rig("engine-switch-round-trip", &model);
-    let original = group_event(
-        11801,
-        1001,
-        "tester",
-        "",
-        vec![text_seg("choose a color for the curtains")],
-    );
-    rig.push(original.clone());
-    rig.wait_texts(GROUP_KEY, 2);
-    assert!(wait_for(LONG, || handled_rows(&rig, GROUP_KEY) == 1));
-    let old = rig.wait_prompts(1)[0].session.clone();
-    let token = rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"].clone();
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation":GROUP_KEY,"engine":"harness"})),
-    );
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        rig.dsh.calls("workspace/archiveSession").len(),
-        1,
-        "the old session must be archived"
-    );
-    assert!(rig.data_json("sessions.json")["sessions"][GROUP_KEY].is_null());
-    assert_ne!(
-        rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"],
-        token
-    );
-
-    rig.push(original);
-    says(&rig, GROUP_KEY, 1001, "tester", "what did we decide?");
-    assert_eq!(
-        rig.wait_texts(GROUP_KEY, 4),
-        [ACK, "synthetic reply", ACK, "answer through the new route"]
-    );
-    assert_eq!(
-        rig.dsh.prompts().len(),
-        1,
-        "the old route must not answer again"
-    );
-    {
-        let requests = lock(&model.requests);
-        assert_eq!(requests.len(), 2, "one summary and one new turn");
-        assert_ne!(requests[0]["stream"], true);
-        assert!(requests[0]["messages"]
-            .to_string()
-            .contains("choose a color for the curtains"));
-        assert!(
-            requests[1]["messages"]
-                .to_string()
-                .contains("【之前聊天的摘要】"),
-            "the first destination turn must carry a marked summary"
-        );
-        assert!(requests[1]["messages"]
-            .to_string()
-            .contains("We chose blue."));
-    }
-
-    assert!(wait_for(LONG, || handled_rows(&rig, GROUP_KEY) == 2));
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation":GROUP_KEY,"engine":"dsh"})),
-    );
-    assert_eq!(status, 200, "{body}");
-    says(&rig, GROUP_KEY, 1001, "tester", "please continue");
-    assert_eq!(
-        rig.wait_texts(GROUP_KEY, 6),
-        [
-            ACK,
-            "synthetic reply",
-            ACK,
-            "answer through the new route",
-            ACK,
-            "synthetic reply"
-        ]
-    );
-    let prompts = rig.wait_prompts(2);
-    assert_ne!(
-        prompts[1].session, old,
-        "the return must create a fresh session"
-    );
-    assert!(prompts[1].text.contains("【之前聊天的摘要】"));
-    assert!(
-        prompts[1].text.contains("We agreed on blue curtains."),
-        "the return prompt must carry the reverse handover"
-    );
-    assert_eq!(
-        lock(&model.requests).len(),
-        3,
-        "the old route must stop after the return"
-    );
-}
-
-#[test]
-fn engine_switch_round1_malformed_legacy_map_fails_turns_without_parking() {
-    let mut rig = Rig::new(
-        "engine-switch-bad-legacy-map",
-        Seed {
-            config: json!({"conversationEngines": []}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "first affected conversation",
-    );
-    assert!(
-        wait_for(LONG, || rig.texts_to(OWNER_KEY).iter().any(|text| {
-            text.contains(&format!(
-                "[{GROUP_KEY}] 回合失败：conversationEngines must be an object"
-            ))
-        })),
-        "the import refusal must produce a turn-failure owner notice"
-    );
-    assert!(wait_for(LONG, || handled_rows(&rig, GROUP_KEY) == 1));
-
-    says(
-        &rig,
-        OWNER_KEY,
-        OWNER,
-        "tester",
-        "second affected conversation",
-    );
-    assert!(
-        wait_for(LONG, || handled_rows(&rig, OWNER_KEY) == 1),
-        "another conversation must settle its failed inbound without parking"
-    );
-    assert!(rig.dsh.prompts().is_empty());
-
-    let path = rig.root.join("config/config.json");
-    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    config
-        .as_object_mut()
-        .unwrap()
-        .remove("conversationEngines");
-    let staged = path.with_extension("tmp");
-    fs::write(&staged, config.to_string()).unwrap();
-    fs::rename(staged, path).unwrap();
-    says(
-        &rig,
-        OWNER_KEY,
-        OWNER,
-        "tester",
-        "continue after the config repair",
-    );
-    assert!(wait_for(LONG, || handled_rows(&rig, OWNER_KEY) == 2));
-    let prompts = rig.wait_prompts(1);
-    assert_eq!(prompts.len(), 1);
-    assert!(prompts[0].text.contains("continue after the config repair"));
-}
-
-#[test]
-fn engine_switch_round1_console_archive_failure_preserves_the_rollback_summary() {
-    let model = FakeModel::start(vec!["Saved context for the source after rollback."]);
-    let rig = switching_rig("engine-switch-archive-rollback", &model);
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "settle the original DSH turn",
-    );
-    rig.wait_texts(GROUP_KEY, 2);
-    assert!(wait_for(LONG, || handled_rows(&rig, GROUP_KEY) == 1));
-    let old = rig.wait_prompts(1)[0].session.clone();
-    lock(&rig.dsh.inner).archive_failures = 1;
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation":GROUP_KEY,"engine":"harness"})),
-    );
-    assert_eq!(
-        status, 503,
-        "the archive failure must refuse the console switch: {body}"
-    );
-    let state = rig.data_json("social-v2.json");
-    let conversation = &state["conversations"][GROUP_KEY];
-    assert_eq!(
-        conversation["engineHandover"]["pending"]["archive_started"],
-        true
-    );
-
-    // The failed console request restored the previous DSH preference.
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "continue on DSH after rollback",
-    );
-    assert_eq!(rig.wait_texts(GROUP_KEY, 4)[3], "synthetic reply");
-    let prompts = rig.wait_prompts(2);
-    assert_ne!(
-        prompts[1].session, old,
-        "the ambiguous archive must retire the captured session"
-    );
-    assert!(
-        prompts[1]
-            .text
-            .contains("【之前聊天的摘要】\nSaved context for the source after rollback."),
-        "the fresh DSH prompt must carry the marked rollback summary"
-    );
-    assert_eq!(rig.dsh.calls("workspace/archiveSession").len(), 1);
-    assert_eq!(lock(&model.requests).len(), 1);
-}
-
-#[test]
-fn engine_switch_drains_an_active_turn_and_serializes_same_conversation_requests() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let entered = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(AtomicBool::new(false));
-    let model = FakeModel::script(vec![
-        ModelReply::Active {
-            text: "held answer".into(),
-            started: entered.clone(),
-            release: release.clone(),
-        },
-        ModelReply::Text("turn settled".into()),
-    ]);
-    let rig = switching_rig("engine-switch-drain", &model);
-    assert_eq!(
-        rig.console(
-            "POST",
-            SWITCH_PATH,
-            Some(&json!({"conversation":GROUP_KEY,"engine":"harness"}))
-        )
-        .0,
-        200
-    );
-    says(&rig, GROUP_KEY, 1001, "tester", "hold this turn");
-    assert!(
-        wait_for(LONG, || entered.load(Ordering::SeqCst)),
-        "fake streamed the first delta"
-    );
-    let port = rig.console_port;
-    let (before_release, results) = thread::scope(|scope| {
-        let (complete, responses) = std::sync::mpsc::channel();
-        for _ in 0..2 {
-            let complete = complete.clone();
-            scope.spawn(move || {
-                let reply = http_call(
-                    port,
-                    "POST",
-                    SWITCH_PATH,
-                    &[("x-console-token", CONSOLE_TOKEN)],
-                    Some(&json!({"conversation":GROUP_KEY,"engine":"dsh"})),
-                );
-                let _ = complete.send(reply);
-            });
-        }
-        drop(complete);
-        let before_release = responses.recv_timeout(Duration::from_millis(300)).ok();
-        release.store(true, Ordering::SeqCst);
-        (before_release, responses.into_iter().collect::<Vec<_>>())
-    });
-    assert!(
-        before_release.is_none(),
-        "the switch must wait for the admitted turn to finish"
-    );
-    assert_eq!(rig.wait_texts(GROUP_KEY, 2), [ACK, "held answer"]);
-    assert_eq!(results.len(), 2);
-    assert!(
-        results
-            .iter()
-            .all(|result| result.as_ref().is_some_and(|(status, _)| *status == 200)),
-        "{results:?}"
-    );
-    assert_eq!(
-        lock(&model.requests).len(),
-        2,
-        "two callers must commit one handover"
-    );
-}
-
-#[test]
-fn engine_switch_console_quota_preserves_the_source_generation() {
-    let model = FakeModel::script(vec![
-        ModelReply::Error {
-            status: 429,
-            message: "quota exhausted".into(),
-        },
-        ModelReply::Error {
-            status: 429,
-            message: "quota exhausted".into(),
-        },
-    ]);
-    let rig = switching_rig("engine-switch-quota", &model);
-    says(&rig, GROUP_KEY, 1001, "tester", "a source turn");
-    rig.wait_texts(GROUP_KEY, 2);
-    assert!(wait_for(LONG, || handled_rows(&rig, GROUP_KEY) == 1));
-    let sid = rig.wait_prompts(1)[0].session.clone();
-    let token = rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"].clone();
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation":GROUP_KEY,"engine":"harness"})),
-    );
-    assert_eq!(status, 503, "quota must refuse cutover");
-    assert_eq!(
-        body["error"], "conversation handover summary failed (quota)",
-        "{body}"
-    );
-    assert_eq!(
-        rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"],
-        token
-    );
-    assert!(rig.dsh.calls("workspace/archiveSession").is_empty());
-    assert_eq!(rig.texts_to(GROUP_KEY), [ACK, "synthetic reply"]);
-    let (status, settings) = rig.console("GET", "/api/settings/conversations", None);
-    assert_eq!(status, 200, "{settings}");
-    let row = settings["conversations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["conversation"] == GROUP_KEY)
-        .unwrap();
-    assert!(
-        row["settings"]["conversation.engine"]["stored"].is_null(),
-        "a failed switch must restore inheritance"
-    );
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "answer me after the quota refusal",
-    );
-    assert_eq!(
-        rig.wait_texts(GROUP_KEY, 4)[3],
-        "synthetic reply",
-        "the next inbound must get a source reply"
-    );
-    assert_eq!(rig.wait_prompts(2)[1].session, sid);
-    assert_eq!(
-        lock(&model.requests).len(),
-        2,
-        "only the initial summary request and its retry must reach the model"
-    );
-}
-
 #[cfg(feature = "parity-clock")]
-fn switch_retry_rig(name: &str, model: &FakeModel) -> (Rig, PathBuf) {
-    let mut rig = switching_fixture(name, model, json!({}));
-    let advance = rig.root.join("switch-clock-advance");
-    rig.start_with_clock(Some(&advance));
-    (rig, advance)
-}
-
-#[cfg(feature = "parity-clock")]
-fn advance_switch_clock(path: &Path, ms: i64) {
+fn advance_clock(path: &Path, ms: i64) {
     let next = fs::read_to_string(path)
         .ok()
         .and_then(|text| text.parse::<i64>().ok())
@@ -426,860 +21,6 @@ fn advance_switch_clock(path: &Path, ms: i64) {
     let staged = path.with_extension("tmp");
     fs::write(&staged, next.to_string()).unwrap();
     fs::rename(staged, path).unwrap();
-}
-
-fn retry_file() -> String {
-    format!("locks/engine-{}-retry.json", GROUP_KEY.replace(':', "-"))
-}
-
-#[cfg(feature = "parity-clock")]
-#[test]
-fn engine_switch_quota_preserves_the_source_generation() {
-    let model = FakeModel::script(vec![
-        ModelReply::Error {
-            status: 429,
-            message: "private provider detail".into(),
-        },
-        ModelReply::Error {
-            status: 429,
-            message: "private provider detail".into(),
-        },
-        ModelReply::Text("Group handover.".into()),
-        ModelReply::Text("destination answer".into()),
-    ]);
-    let (rig, advance) = switch_retry_rig("engine-switch-inbound-quota", &model);
-    says(&rig, GROUP_KEY, 1001, "tester", "source before the switch");
-    rig.wait_texts(GROUP_KEY, 2);
-    let sid = rig.wait_prompts(1)[0].session.clone();
-    let token = rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"].clone();
-    let set_scope =
-        json!({"conversation":GROUP_KEY,"setting":"conversation.engine","value":"harness"});
-    assert_eq!(
-        rig.console("POST", "/api/settings/conversation/set", Some(&set_scope))
-            .0,
-        200
-    );
-
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "answer the inbound that hits quota",
-    );
-    assert!(
-        wait_for(LONG, || rig.texts_to(GROUP_KEY).len() >= 4),
-        "a quota failure must answer the triggering inbound on the source"
-    );
-    assert_eq!(
-        rig.texts_to(GROUP_KEY)[3],
-        "synthetic reply",
-        "a quota failure must answer the triggering inbound on the source"
-    );
-    says(
-        &rig,
-        OWNER_KEY,
-        OWNER,
-        "tester",
-        "a separate conversation can still turn",
-    );
-    assert!(wait_for(LONG, || rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|text| text == "synthetic reply")));
-    assert!(
-        !rig.data_json(&retry_file()).is_null(),
-        "another conversation must leave the switch backoff in place"
-    );
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "follow up while the switch is cooling down",
-    );
-    assert!(wait_for(LONG, || rig.texts_to(GROUP_KEY).len() >= 6));
-    assert_eq!(
-        lock(&model.requests).len(),
-        2,
-        "the follow-up must not start a new summary inside the backoff"
-    );
-    assert_eq!(rig.texts_to(GROUP_KEY)[5], "synthetic reply");
-    assert!(
-        rig.dsh
-            .prompts()
-            .iter()
-            .filter(|prompt| prompt.session == sid)
-            .count()
-            == 3
-    );
-    assert_eq!(
-        rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"],
-        token
-    );
-    assert!(rig.dsh.calls("workspace/archiveSession").is_empty());
-    assert!(
-        wait_for(LONG, || rig.texts_to(OWNER_KEY).iter().any(|text| {
-            text == &format!("[{GROUP_KEY}] 会话引擎切换失败（engine-switch-prepare）")
-        })),
-        "the failed summary must offer a content-free owner notice"
-    );
-
-    advance_switch_clock(&advance, 5_000);
-    assert!(
-        !wait_for(Duration::from_millis(750), || lock(&model.requests).len()
-            > 2),
-        "clearing the cooldown must leave the next switch attempt to a new inbound"
-    );
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "a new inbound after the backoff",
-    );
-    assert_eq!(rig.wait_texts(GROUP_KEY, 8)[7], "destination answer");
-    assert_eq!(lock(&model.requests).len(), 4);
-}
-
-#[cfg(feature = "parity-clock")]
-fn failing_archive_rig(name: &str, model: &FakeModel, failures: usize) -> (Rig, PathBuf) {
-    let (rig, advance) = switch_retry_rig(name, model);
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "settle before staging the archive",
-    );
-    rig.wait_texts(GROUP_KEY, 2);
-    assert!(wait_for(LONG, || handled_rows(&rig, GROUP_KEY) == 1));
-    lock(&rig.dsh.inner).archive_failures = failures;
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/settings/set",
-            Some(&json!({"setting":"engine.default","value":"harness"}))
-        )
-        .0,
-        200
-    );
-    says(&rig, GROUP_KEY, 1001, "tester", "trigger the staged switch");
-    (rig, advance)
-}
-
-#[cfg(feature = "parity-clock")]
-fn wait_for_archive_failure(rig: &Rig, attempt: usize, previous_deadline: i64) -> Value {
-    let mut retry = Value::Null;
-    assert!(
-        wait_for(LONG, || {
-            retry = rig.data_json(&retry_file());
-            rig.dsh.calls("workspace/archiveSession").len() == attempt
-                && retry["retry_at_ms"]
-                    .as_i64()
-                    .is_some_and(|at| at > previous_deadline)
-        }),
-        "archive attempt {attempt} must publish its next deadline"
-    );
-    retry
-}
-
-#[cfg(feature = "parity-clock")]
-#[test]
-fn engine_switch_parks_the_unsubmitted_inbound_after_archive_error() {
-    let model = FakeModel::start(vec!["A saved handover."]);
-    let (rig, _) = failing_archive_rig("engine-switch-park-safety", &model, 1);
-    wait_for_archive_failure(&rig, 1, 0);
-    let received = || {
-        rusqlite::Connection::open_with_flags(
-            rig.root.join("data/inbound.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .and_then(|db| {
-            db.query_row(
-                "SELECT count(*) FROM inbound_events WHERE conversation=?1 AND stage='received'",
-                [GROUP_KEY],
-                |row| row.get::<_, i64>(0),
-            )
-        })
-        .unwrap_or(0)
-    };
-    assert!(wait_for(LONG, || received() == 1 || rig.dsh.prompts().len() > 1));
-    assert_eq!(
-        received(),
-        1,
-        "an ambiguous archive must leave the head inbound replayable without submitting it"
-    );
-    assert_eq!(rig.dsh.prompts().len(), 1);
-    assert_eq!(rig.texts_to(GROUP_KEY).len(), 2);
-    assert!(
-        rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["engineHandover"]["pending"]
-            ["archive_started"]
-            == true
-    );
-}
-
-#[cfg(feature = "parity-clock")]
-#[test]
-fn engine_switch_parked_archive_attempts_double_to_the_cap() {
-    let model = FakeModel::start(vec![
-        "A saved handover.",
-        "answer the parked inbound",
-        "answer the later inbound",
-    ]);
-    let delays = [
-        5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000, 600_000, 600_000,
-    ];
-    let (rig, advance) = failing_archive_rig("engine-switch-park-clock", &model, delays.len());
-    let mut previous_deadline = 0;
-    for (index, delay) in delays.into_iter().enumerate() {
-        let attempts = index + 1;
-        let retry = wait_for_archive_failure(&rig, attempts, previous_deadline);
-        previous_deadline = retry["retry_at_ms"].as_i64().unwrap();
-        assert_eq!(
-            retry["delay_ms"], delay,
-            "parked archive attempts must double to the ten-minute cap"
-        );
-        assert_eq!(rig.dsh.prompts().len(), 1);
-        if attempts == 1 {
-            says(
-                &rig,
-                GROUP_KEY,
-                1001,
-                "tester",
-                "queue a later inbound behind the parked one",
-            );
-        }
-        if attempts == 2 || attempts == delays.len() {
-            advance_switch_clock(&advance, delay - 4_000);
-            assert!(
-                !wait_for(Duration::from_millis(750), || rig
-                    .dsh
-                    .calls("workspace/archiveSession")
-                    .len()
-                    > attempts),
-                "the parked inbound must wait until its next deadline"
-            );
-            advance_switch_clock(&advance, 4_000);
-        } else {
-            advance_switch_clock(&advance, delay);
-        }
-    }
-    assert_eq!(
-        rig.wait_texts(GROUP_KEY, 6),
-        [
-            ACK,
-            "synthetic reply",
-            ACK,
-            "answer the parked inbound",
-            ACK,
-            "answer the later inbound"
-        ]
-    );
-    assert_eq!(
-        rig.dsh.calls("workspace/archiveSession").len(),
-        delays.len() + 1
-    );
-    assert_eq!(
-        lock(&model.requests)
-            .iter()
-            .filter(|req| req["stream"] != true)
-            .count(),
-        1
-    );
-}
-
-#[cfg(feature = "parity-clock")]
-#[test]
-fn engine_switch_offers_only_one_owner_notice_per_episode() {
-    let model = FakeModel::start(vec!["A saved handover."]);
-    let (rig, advance) = failing_archive_rig("engine-switch-park-notice", &model, 3);
-    let first = wait_for_archive_failure(&rig, 1, 0);
-    let notices = || {
-        rig.texts_to(OWNER_KEY)
-            .into_iter()
-            .filter(|text| text.contains("engine-switch-"))
-            .collect::<Vec<_>>()
-    };
-    assert!(
-        wait_for(LONG, || !notices().is_empty()),
-        "the failed archive must offer an owner notice"
-    );
-    assert_eq!(
-        notices(),
-        [format!(
-            "[{GROUP_KEY}] 会话引擎切换失败（engine-switch-pending）"
-        )],
-        "the owner's notice must contain only the conversation and failure class"
-    );
-    advance_switch_clock(&advance, 61_000);
-    wait_for_archive_failure(&rig, 2, first["retry_at_ms"].as_i64().unwrap());
-    assert!(
-        !wait_for(Duration::from_secs(1), || notices().len() > 1),
-        "a repeated failure must not offer another owner notice after the limiter window"
-    );
-}
-
-#[test]
-fn engine_switch_access_revocation_wins_while_the_summary_is_in_flight() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let release = Arc::new(AtomicBool::new(false));
-    let model = FakeModel::script(vec![ModelReply::Delayed {
-        text: "a private handover".into(),
-        release: release.clone(),
-    }]);
-    let rig = switching_rig("engine-switch-access", &model);
-    let set_scope = json!({"conversation":GROUP_KEY,"setting":"conversation.engine","value":"dsh"});
-    assert_eq!(
-        rig.console("POST", "/api/settings/conversation/set", Some(&set_scope))
-            .0,
-        200
-    );
-    let set_route =
-        json!({"conversation":GROUP_KEY,"setting":"conversation.route","value":"fixture-route"});
-    assert_eq!(
-        rig.console("POST", "/api/settings/conversation/set", Some(&set_route))
-            .0,
-        200
-    );
-    says(&rig, GROUP_KEY, 1001, "tester", "ordinary source input");
-    rig.wait_texts(GROUP_KEY, 2);
-    assert!(wait_for(LONG, || handled_rows(&rig, GROUP_KEY) == 1));
-    let (seen, revoked, reply) = thread::scope(|scope| {
-        let rig = &rig;
-        let switch = scope.spawn(|| {
-            rig.console(
-                "POST",
-                SWITCH_PATH,
-                Some(&json!({"conversation":GROUP_KEY,"engine":"harness"})),
-            )
-        });
-        let seen = wait_for(LONG, || !lock(&model.requests).is_empty());
-        let revoked = rig.console(
-            "POST",
-            "/api/settings/set",
-            Some(&json!({"setting":"allow.groups","value":[],"confirm":true})),
-        );
-        release.store(true, Ordering::SeqCst);
-        (seen, revoked, switch.join().unwrap())
-    });
-    assert!(seen, "the summarizer must hold a pending switch");
-    assert_eq!(revoked.0, 200, "{revoked:?}");
-    assert_eq!(
-        reply.0, 409,
-        "a revoked conversation must reject the switch"
-    );
-    assert_eq!(
-        reply.1["error"], "conversation is no longer admitted",
-        "the switch must recheck access after summarizing"
-    );
-    let state = rig.data_json("social-v2.json");
-    assert!(
-        state["conversations"][GROUP_KEY]["engineHandover"].is_null(),
-        "the revoked epoch must never receive the summary"
-    );
-    let (status, settings) = rig.console("GET", "/api/settings/conversations", None);
-    assert_eq!(status, 200, "{settings}");
-    assert!(
-        !settings["conversations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["conversation"] == GROUP_KEY),
-        "rollback must leave the access clear in place"
-    );
-}
-
-#[test]
-fn engine_switch_recovers_a_staged_summary_after_the_old_mapping_was_retired() {
-    let model = FakeModel::start(vec!["resumed response"]);
-    let mut rig = switching_rig("engine-switch-crash", &model);
-    let (sid, old_token) = seed_pending_switch(&mut rig, false, true);
-    let pending = rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["engineHandover"]
-        ["pending"]
-        .clone();
-    fs::write(rig.root.join("data").join(retry_file()), json!({
-        "episode": { "from":pending["from"], "to":pending["to"], "epoch":pending["epoch"], "mode_stamp":pending["mode_stamp"] },
-        "delay_ms":600_000, "retry_at_ms":now_ms() + 600_000,
-    }).to_string()).unwrap();
-    let mut sessions = rig.data_json("sessions.json");
-    sessions["sessions"]
-        .as_object_mut()
-        .unwrap()
-        .remove(GROUP_KEY);
-    fs::write(rig.root.join("data/sessions.json"), sessions.to_string()).unwrap();
-
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation":GROUP_KEY,"engine":"harness"})),
-    );
-    assert_eq!(status, 200, "{body}");
-    let state = rig.data_json("social-v2.json");
-    assert_eq!(
-        state["conversations"][GROUP_KEY]["engineHandover"]["summary"],
-        "Saved before the interruption.",
-        "cutover must replay the saved summary"
-    );
-    assert_ne!(state["conversations"][GROUP_KEY]["agentToken"], old_token);
-    assert!(state["conversations"][GROUP_KEY]["engineHandover"]["pending"].is_null());
-    assert!(
-        lock(&model.requests).is_empty(),
-        "resume must reuse the staged summary"
-    );
-    let archives = rig.dsh.calls("workspace/archiveSession");
-    assert_eq!(
-        archives.len(),
-        1,
-        "recovery must retry the captured archive"
-    );
-    assert_eq!(
-        archives[0]
-            .pointer("/request/sessionId")
-            .and_then(Value::as_str),
-        Some(sid.as_str())
-    );
-    assert!(
-        !rig.root.join("data").join(retry_file()).exists(),
-        "publishing a switch must reset its retry state"
-    );
-}
-
-fn seed_pending_switch(rig: &mut Rig, stale: bool, archive_started: bool) -> (String, Value) {
-    says(
-        rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "source before interrupted switch",
-    );
-    rig.wait_texts(GROUP_KEY, 2);
-    assert!(wait_for(LONG, || {
-        rig.ledger()
-            .iter()
-            .any(|row| row["k"] == "ended" && row["outcome"] == "completed")
-    }));
-    let sid = rig.wait_prompts(1)[0].session.clone();
-    let generation = rig
-        .ledger()
-        .into_iter()
-        .find(|row| row["k"] == "begun")
-        .unwrap()["epoch"]
-        .clone();
-    stop_bridge(rig);
-    let stamp = if stale {
-        "an obsolete mode stamp".to_string()
-    } else {
-        fs::read_to_string(rig.root.join("data/mode.json")).unwrap()
-    };
-    let mut state = rig.data_json("social-v2.json");
-    let old_token = state["conversations"][GROUP_KEY]["agentToken"].clone();
-    state["conversations"][GROUP_KEY]["engineHandover"]["pending"] = json!({
-        "from":"dsh", "to":"harness", "epoch":generation, "mode_stamp":stamp,
-        "session":sid, "summary":"Saved before the interruption.", "archive_started":archive_started,
-    });
-    fs::write(rig.root.join("data/social-v2.json"), state.to_string()).unwrap();
-    (sid, old_token)
-}
-
-#[test]
-fn engine_switch_stale_pending_requeues_the_triggering_inbound() {
-    let model = FakeModel::start(vec![]);
-    let mut rig = switching_rig("engine-switch-stale", &model);
-    let (sid, _) = seed_pending_switch(&mut rig, true, false);
-    rig.start();
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "answer while clearing a stale switch",
-    );
-    assert!(
-        wait_for(LONG, || rig.texts_to(GROUP_KEY).len() == 4),
-        "stale cleanup must requeue the triggering inbound"
-    );
-    assert_eq!(rig.texts_to(GROUP_KEY)[3], "synthetic reply");
-    assert_eq!(rig.wait_prompts(2)[1].session, sid);
-    assert!(
-        rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["engineHandover"]["pending"]
-            .is_null()
-    );
-    assert!(lock(&model.requests).is_empty());
-}
-
-#[test]
-fn engine_switch_abandons_pending_when_owner_returns_to_source() {
-    let model = FakeModel::start(vec![]);
-    let mut rig = switching_rig("engine-switch-superseded", &model);
-    let (sid, token) = seed_pending_switch(&mut rig, false, false);
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation":GROUP_KEY,"engine":"dsh"})),
-    );
-    assert_eq!(
-        status, 200,
-        "returning to the source must clear the staged switch: {body}"
-    );
-    assert!(
-        rig.dsh.calls("workspace/archiveSession").is_empty(),
-        "a superseded switch must not archive the source"
-    );
-    let state = rig.data_json("social-v2.json");
-    assert_eq!(state["conversations"][GROUP_KEY]["agentToken"], token);
-    assert!(state["conversations"][GROUP_KEY]["engineHandover"]["pending"].is_null());
-    rig.start();
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "continue the source session",
-    );
-    assert_eq!(rig.wait_texts(GROUP_KEY, 4)[3], "synthetic reply");
-    assert_eq!(rig.wait_prompts(2)[1].session, sid);
-    assert!(lock(&model.requests).is_empty());
-}
-
-#[test]
-fn engine_switch_upgrade_prefers_live_dsh_after_legacy_flip() {
-    let model = FakeModel::start(vec!["earlier harness answer", "unexpected upgrade summary"]);
-    let mut rig = switching_fixture(
-        "engine-switch-upgrade",
-        &model,
-        json!({"engineDefault":"harness"}),
-    );
-    rig.start();
-    says(&rig, GROUP_KEY, 1001, "tester", "earlier harness history");
-    assert_eq!(rig.wait_texts(GROUP_KEY, 2)[1], "earlier harness answer");
-    assert!(wait_for(LONG, || {
-        rig.ledger()
-            .iter()
-            .any(|row| row["k"] == "ended" && row["outcome"] == "completed")
-    }));
-    stop_bridge(&mut rig);
-    let token = rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"].clone();
-
-    // The old config-only switch left both the harness history and a live DSH mapping in this epoch.
-    let sid = rig.dsh.rpc("session/create", &json!({})).unwrap()["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    fs::write(
-        rig.root.join("data/sessions.json"),
-        json!({"sessions":{GROUP_KEY:&sid}}).to_string(),
-    )
-    .unwrap();
-    let config_path = rig.root.join("config/config.json");
-    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["conversationEngines"] = json!({GROUP_KEY:"dsh"});
-    fs::write(config_path, config.to_string()).unwrap();
-
-    rig.start();
-    says(&rig, GROUP_KEY, 1001, "tester", "continue after upgrade");
-    assert_eq!(rig.wait_texts(GROUP_KEY, 4)[3], "synthetic reply");
-    assert_eq!(
-        rig.wait_prompts(1)[0].session,
-        sid,
-        "upgrade must keep the live DSH mapping"
-    );
-    assert!(rig.dsh.calls("workspace/archiveSession").is_empty());
-    assert_eq!(
-        rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"],
-        token
-    );
-    assert_eq!(lock(&model.requests).len(), 1);
-}
-
-#[test]
-fn engine_switch_default_moves_unscoped_conversations_on_their_next_inbound() {
-    const OTHER: &str = "private:7707";
-    let model = FakeModel::script(vec![
-        ModelReply::Text("Group handover.".into()),
-        ModelReply::Text("group answer after its switch".into()),
-        ModelReply::Text("Private handover.".into()),
-        ModelReply::Text("private answer after its switch".into()),
-    ]);
-    let rig = switching_rig("engine-switch-default", &model);
-    let set_scope = json!({"conversation":OWNER_KEY,"setting":"conversation.engine","value":"dsh"});
-    assert_eq!(
-        rig.console("POST", "/api/settings/conversation/set", Some(&set_scope))
-            .0,
-        200
-    );
-    for (key, user, text) in [
-        (GROUP_KEY, 1001, "group source fact"),
-        (OTHER, STRANGER, "private source fact"),
-        (OWNER_KEY, OWNER, "pinned source fact"),
-    ] {
-        says(&rig, key, user, "tester", text);
-        rig.wait_texts(key, 2);
-    }
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/settings/set",
-            Some(&json!({"setting":"engine.default","value":"harness"}))
-        )
-        .0,
-        200
-    );
-    assert!(
-        lock(&model.requests).is_empty(),
-        "changing the default must wait for each inbound"
-    );
-    assert!(rig.dsh.calls("workspace/archiveSession").is_empty());
-
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "the group's first inbound after selecting the default",
-    );
-    assert_eq!(
-        rig.wait_texts(GROUP_KEY, 4)[3],
-        "group answer after its switch"
-    );
-    assert_eq!(rig.texts_to(OTHER).len(), 2);
-    assert_eq!(rig.dsh.calls("workspace/archiveSession").len(), 1);
-
-    says(
-        &rig,
-        OTHER,
-        STRANGER,
-        "tester",
-        "private inbound after the group switched",
-    );
-    assert_eq!(
-        rig.wait_texts(OTHER, 4)[3],
-        "private answer after its switch"
-    );
-    says(
-        &rig,
-        OWNER_KEY,
-        OWNER,
-        "tester",
-        "pinned conversation stays on its choice",
-    );
-    assert_eq!(rig.wait_texts(OWNER_KEY, 4)[3], "synthetic reply");
-    assert_eq!(rig.dsh.calls("workspace/archiveSession").len(), 2);
-    let requests = lock(&model.requests);
-    assert_eq!(requests.len(), 4);
-    for (index, fact, other) in [
-        (0, "group source fact", "private source fact"),
-        (2, "private source fact", "group source fact"),
-    ] {
-        let input = requests[index]["messages"].to_string();
-        assert_ne!(requests[index]["stream"], true);
-        assert!(
-            input.contains(fact) && !input.contains(other),
-            "each unscoped conversation needs its own summary"
-        );
-    }
-}
-
-#[test]
-fn engine_switch_admits_the_destination_with_the_current_model_route() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let release = Arc::new(AtomicBool::new(false));
-    let model = FakeModel::script(vec![
-        ModelReply::Delayed {
-            text: "Saved handover.".into(),
-            release: release.clone(),
-        },
-        ModelReply::Text("global route answer".into()),
-        ModelReply::Text("scoped route answer".into()),
-        ModelReply::Text("configured order answer".into()),
-    ]);
-    let mut rig = switching_fixture(
-        "engine-switch-model-route",
-        &model,
-        json!({
-            "harness": {"routes": [
-                {"id":"a","model":"fixture-route-a"},
-                {"id":"b","model":"fixture-route-b"},
-                {"id":"c","model":"fixture-route-c"}
-            ]},
-            "memory": {"digest": {"model":"fixture-summary"}}
-        }),
-    );
-    rig.start();
-    says(&rig, GROUP_KEY, 1001, "tester", "a fact for the handover");
-    rig.wait_texts(GROUP_KEY, 2);
-    assert!(wait_for(LONG, || handled_rows(&rig, GROUP_KEY) == 1));
-    let choice =
-        json!({"conversation":GROUP_KEY,"setting":"conversation.engine","value":"harness"});
-    assert_eq!(
-        rig.console("POST", "/api/settings/conversation/set", Some(&choice))
-            .0,
-        200
-    );
-    says(&rig, GROUP_KEY, 1001, "tester", "switch on this inbound");
-    let summarizing = wait_for(LONG, || !lock(&model.requests).is_empty());
-    let global = json!({"setting":"harness.firstRoute","value":"b"});
-    let changed = rig.console("POST", "/api/settings/set", Some(&global));
-    release.store(true, Ordering::SeqCst);
-    assert!(
-        summarizing,
-        "the inbound must be held at switch preparation"
-    );
-    assert_eq!(changed.0, 200, "{changed:?}");
-    assert_eq!(rig.wait_texts(GROUP_KEY, 4)[3], "global route answer");
-    {
-        let requests = lock(&model.requests);
-        assert_eq!(
-            requests[0]["model"], "fixture-summary",
-            "the switch summary uses the one-shot digest model"
-        );
-        assert_eq!(
-            requests[1]["model"], "fixture-route-b",
-            "the destination must read the global route after switch preparation"
-        );
-    }
-
-    let scoped = json!({"conversation":GROUP_KEY,"setting":"conversation.route","value":"c"});
-    assert_eq!(
-        rig.console("POST", "/api/settings/conversation/set", Some(&scoped))
-            .0,
-        200
-    );
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "use the scoped model route",
-    );
-    assert_eq!(rig.wait_texts(GROUP_KEY, 6)[5], "scoped route answer");
-    assert_eq!(lock(&model.requests)[2]["model"], "fixture-route-c");
-
-    let reset = json!({"conversation":GROUP_KEY,"setting":"conversation.route"});
-    assert_eq!(
-        rig.console("POST", "/api/settings/conversation/reset", Some(&reset))
-            .0,
-        200
-    );
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "use the configured model order",
-    );
-    assert_eq!(rig.wait_texts(GROUP_KEY, 8)[7], "configured order answer");
-    assert_eq!(
-        lock(&model.requests)[3]["model"],
-        "fixture-route-a",
-        "a stored null restores the configured order"
-    );
-    assert_eq!(
-        rig.dsh.calls("workspace/archiveSession").len(),
-        1,
-        "route changes do not switch engines"
-    );
-}
-
-#[test]
-fn engine_switch_filters_large_and_old_history_before_the_summary_request() {
-    let model = FakeModel::start(vec!["Useful recent details."]);
-    let rig = switching_rig("engine-switch-history", &model);
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "source text beyond the history limit",
-    );
-    rig.wait_texts(GROUP_KEY, 2);
-    assert!(wait_for(LONG, || handled_rows(&rig, GROUP_KEY) == 1));
-    let sid = rig.wait_prompts(1)[0].session.clone();
-    {
-        let mut world = lock(&rig.dsh.inner);
-        let session = world.sessions.get_mut(&sid).unwrap();
-        let mut fact = |text: &str| {
-            event(
-                session,
-                "user/message",
-                json!({"content":[{"type":"text","text":text}]}),
-            )
-        };
-        for i in 0..64 {
-            fact(&format!("recent event {i}"));
-        }
-        fact(&format!(
-            "obsolete briefing prefix {} newest user suffix",
-            "界".repeat(2_001)
-        ));
-        fact("safe before ＤＳＨ and D\u{200b}SH safe after");
-        fact("newest benign source fact");
-    }
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation":GROUP_KEY,"engine":"harness"})),
-    );
-    assert_eq!(status, 200, "{body}");
-    let requests = lock(&model.requests);
-    let input = requests[0]["messages"].to_string();
-    assert!(input.contains("newest benign source fact"));
-    assert!(
-        !input.contains("source text beyond the history limit"),
-        "the old history must stay outside the request"
-    );
-    assert!(
-        input.contains("newest user suffix"),
-        "an oversized DSH user row must keep its end"
-    );
-    assert!(
-        !input.contains("obsolete briefing prefix"),
-        "clipping must drop the briefing prefix"
-    );
-    assert!(
-        input.contains("safe before") && input.contains("safe after"),
-        "denied terms must leave the rest of the row intact"
-    );
-    assert!(
-        !input.contains("ＤＳＨ") && !input.contains("D\u{200b}SH"),
-        "vendor names must stay outside the request"
-    );
-}
-
-#[test]
-fn engine_switch_preserves_neighbors_of_an_inline_denied_phrase() {
-    let model = FakeModel::start(vec!["Useful recent details."]);
-    let rig = switching_rig("engine-switch-inline-phrase", &model);
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "source before the inline phrase",
-    );
-    rig.wait_texts(GROUP_KEY, 2);
-    let sid = rig.wait_prompts(1)[0].session.clone();
-    {
-        let mut world = lock(&rig.dsh.inner);
-        let session = world.sessions.get_mut(&sid).unwrap();
-        event(
-            session,
-            "user/message",
-            json!({"content":[{"type":"text","text":"想保留模型两边的文字"}]}),
-        );
-    }
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation":GROUP_KEY,"engine":"harness"})),
-    );
-    assert_eq!(status, 200, "{body}");
-    let requests = lock(&model.requests);
-    let input = requests[0]["messages"].to_string();
-    assert!(
-        input.contains("想保留 两边的文字"),
-        "an inline denied phrase must keep adjacent text"
-    );
 }
 
 #[test]
@@ -1326,7 +67,7 @@ fn harness_rig(name: &str, model: &FakeModel) -> Rig {
     let rig = Rig::new(
         name,
         Seed {
-            config: json!({"conversationEngines": {GROUP_KEY: "harness"}, "harness": {"model": "fake-chat"}}),
+            config: json!({"harness": {"model": "fake-chat"}}),
             ..Seed::default()
         },
     );
@@ -1338,7 +79,6 @@ fn harness_rig(name: &str, model: &FakeModel) -> Rig {
     let path = rig.root.join("dependencies.json");
     let mut deps: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     deps["model"] = json!(model.base);
-    // Keep the selected DSH pointed at the recording fake, including login calls.
     fs::write(path, deps.to_string()).unwrap();
     rig
 }
@@ -1372,14 +112,6 @@ fn restart_gap_notice_keys(text: &str) -> Option<Vec<&str>> {
 fn harness_group_chat_streams_one_reply_through_the_guarded_outbox_without_dsh() {
     let model = FakeModel::start(vec!["harness reply ✓"]);
     let mut rig = harness_rig("harness-roundtrip", &model);
-    let deps: Value =
-        serde_json::from_slice(&fs::read(rig.root.join("dependencies.json")).unwrap()).unwrap();
-    let cfg: Value =
-        serde_json::from_slice(&fs::read(rig.root.join("config/config.json")).unwrap()).unwrap();
-    assert_eq!(
-        deps["dsh"], cfg["dsh"]["baseUrl"],
-        "no-DSH witness must be the DSH selected by this runtime"
-    );
     rig.start();
     rig.push(group_event(
         67001,
@@ -1427,25 +159,6 @@ fn harness_group_chat_streams_one_reply_through_the_guarded_outbox_without_dsh()
     ] {
         assert!(!tools.iter().any(|t| t["function"]["name"] == forbidden));
     }
-    assert!(rig.dsh.prompts().is_empty());
-    assert!(rig.dsh.calls("session/create").is_empty());
-    assert!(rig.dsh.calls("workspace/create").is_empty());
-    let unexpected: Vec<_> = lock(&rig.dsh.requests)
-        .iter()
-        .filter(|r| {
-            // Runtime-wide health and the admin interaction subscription remain shared with DSH.
-            r["body"]["method"] != "settings/describe" && r["body"]["endpoint"] != "$events"
-        })
-        .cloned()
-        .collect();
-    assert!(
-        unexpected.is_empty(),
-        "harness conversation called DSH (including login): {unexpected:?}"
-    );
-    assert!(
-        rig.dsh.calls("agentPresets/list").is_empty(),
-        "harness must not relogin"
-    );
     assert!(rig.data_json("sessions.json")["sessions"][GROUP_KEY].is_null());
     let intents: Vec<_> = rig
         .data_lines("send-outbox.jsonl")
@@ -1573,7 +286,6 @@ fn harness_conversation_facts_and_history_survive_a_bridge_and_console_restart()
         &after["events"].as_array().unwrap()[..before["events"].as_array().unwrap().len()],
         before["events"].as_array().unwrap().as_slice()
     );
-    assert!(rig.dsh.prompts().is_empty());
 }
 
 const MODEL_KEY: &str = "synthetic-model-key-67";
@@ -1698,7 +410,6 @@ fn provider_error_bodies_cannot_leak_the_model_key_or_trigger_a_dsh_fallback() {
     assert_eq!(rig.texts_to(GROUP_KEY), vec![ACK.to_string()]);
     assert_eq!(lock(&model.requests).len(), 1);
     assert_eq!(*lock(&model.authorizations), vec![true]);
-    assert!(rig.dsh.prompts().is_empty());
     assert_model_key_is_private(&rig);
     assert_eq!(conversation_facts(&rig)["attempts"][0]["state"], "failed");
 }
@@ -1747,7 +458,6 @@ fn revoking_a_harness_conversation_cancels_the_model_wait_and_fences_late_output
         .data_lines("send-outbox.jsonl")
         .iter()
         .any(|r| r["k"] == "intent" && r["purpose"] == "reply"));
-    assert!(rig.dsh.prompts().is_empty());
 }
 
 fn stop_bridge(rig: &mut Rig) {
@@ -2290,8 +1000,6 @@ fn owner_qq_tool_sends_once_with_durable_intent_before_effect_and_result_before_
             .count(),
         1
     );
-    assert!(rig.dsh.prompts().is_empty());
-    assert!(rig.dsh.calls("agentPresets/list").is_empty());
 }
 
 fn set_harness_config(rig: &Rig, harness: Value, timeout_secs: u64) {
@@ -2604,7 +1312,6 @@ fn auxiliary_her_tools_are_offered_and_dispatched_in_process() {
     assert_eq!(results[1]["isError"], true); // existing private-IP fetch policy
     assert_ne!(results[2]["isError"], true);
     assert!(results[2].to_string().contains("reachable"));
-    assert!(rig.dsh.prompts().is_empty());
 }
 
 #[test]
@@ -3967,7 +2674,6 @@ fn hotfix81_harness_failures_are_failed_turns_with_content_free_owner_alerts() {
                 .any(|m| m["messageId"] == "81801"));
             assert!(!records[0].to_string().contains("CHAT_SECRET"));
         }
-        assert!(rig.dsh.prompts().is_empty());
     }
 }
 
@@ -4444,18 +3150,20 @@ fn nonzero_cli_private_output_stays_out_of_trial_logs_errors_and_owner_alerts() 
                 .contains(private));
         }
         assert!(rig.texts_to(GROUP_KEY).iter().all(|s| s == ACK));
-        assert!(rig.dsh.prompts().is_empty());
     }
 }
 
 #[cfg(windows)]
 #[test]
-fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_dsh() {
+fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_harness() {
+    let model = FakeModel::script(vec![ModelReply::Text("harness chat reply".into())]);
     let mut rig = Rig::new(
         "cli-pin-ignored-chat",
         Seed {
             mode: "chat",
-            config: json!({"backends":{"sessions":{GROUP_KEY:"private-output-cli"},"list":[{
+            config: json!({
+                "harness": {"model": "fake-chat"},
+                "backends":{"sessions":{GROUP_KEY:"private-output-cli"},"list":[{
                 "id":"private-output-cli","env":{"OPENAI_API_KEY":"fixture-local-cli-key"}, "kind":"cli","cmd":"powershell.exe",
                 "args":["-NoProfile","-NonInteractive","-Command",
                     "$null = [Console]::In.ReadToEnd(); [IO.File]::WriteAllText((Join-Path $env:HER_RUNTIME_ROOT 'data/cli-private-probe.txt'), '7'); [Console]::Out.WriteLine('CHAT_SECRET synthetic-nickname token-fixture'); [Console]::Error.WriteLine('CHAT_SECRET synthetic-nickname token-fixture'); exit 7"]
@@ -4463,6 +3171,15 @@ fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_dsh() {
             ..Seed::default()
         },
     );
+    fs::write(
+        rig.root.join("config/harness-api-key"),
+        "synthetic-model-key-67",
+    )
+    .unwrap();
+    let deps_path = rig.root.join("dependencies.json");
+    let mut deps: Value = serde_json::from_slice(&fs::read(&deps_path).unwrap()).unwrap();
+    deps["model"] = json!(model.base);
+    fs::write(deps_path, deps.to_string()).unwrap();
     rig.start();
     rig.push(group_event(
         81806,
@@ -4478,8 +3195,8 @@ fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_dsh() {
     assert!(
         rig.ledger()
             .iter()
-            .any(|r| r["k"] == "begun" && r["backend"] == "dsh"),
-        "chat mode must run the turn on DSH: {:?}",
+            .any(|r| r["k"] == "begun" && r["backend"] == "harness"),
+        "chat mode must run the turn on harness: {:?}",
         rig.ledger()
     );
     assert!(
@@ -4488,8 +3205,10 @@ fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_dsh() {
     );
     assert!(rig.data_lines("logs/opencode-trial.jsonl").is_empty());
     assert!(
-        !rig.dsh.prompts().is_empty(),
-        "DSH must answer the chat turn"
+        rig.texts_to(GROUP_KEY)
+            .iter()
+            .any(|t| t == "harness chat reply"),
+        "harness must answer the chat turn"
     );
 }
 
@@ -5454,7 +4173,7 @@ fn slang_rig(name: &str, model: &FakeModel) -> Rig {
     let rig = Rig::new(
         name,
         Seed {
-            config: json!({"conversationEngines": {GROUP_KEY: "harness"}, "harness": {"model": "fake-chat"},
+            config: json!({"harness": {"model": "fake-chat"},
                 "slang": {"enabled": true, "learnerBackend": "dsh", "extractMinMessages": 1, "extractCooldownMs": 0, "autoResearch": false}}),
             ..Seed::default()
         },
@@ -5544,7 +4263,6 @@ fn one_shot_job_slang_learning_learns_once_on_the_first_route_without_tools() {
         LEGACY_SESSION,
         "the old learner session file stays as it was"
     );
-    assert!(rig.dsh.prompts().is_empty(), "slang learning reached DSH");
     thread::sleep(Duration::from_millis(300));
     assert_eq!(lock(&model.requests).len(), 1, "one batch is learned once");
 }
@@ -5623,19 +4341,14 @@ fn one_shot_job_slang_learning_failures_change_nothing_and_only_alert_the_owner(
         (Some("harness"), Some("refusal"))
     );
     assert!(!refusals[0].to_string().contains("CHAT_SECRET_SLANG"));
-    assert!(rig.dsh.prompts().is_empty(), "slang learning reached DSH");
     assert_eq!(
         fs::read_to_string(rig.root.join("data/slang-session.json")).unwrap(),
         LEGACY_SESSION
     );
 }
 
-fn reserved2_fixture(name: &str, model: &FakeModel, engine: &str) -> Rig {
-    reserved2_fixture_with_config(
-        name,
-        model,
-        json!({"conversationEngines":{GROUP_KEY:engine}}),
-    )
+fn reserved2_fixture(name: &str, model: &FakeModel) -> Rig {
+    reserved2_fixture_with_config(name, model, json!({}))
 }
 
 fn reserved2_fixture_with_config(name: &str, model: &FakeModel, mut config: Value) -> Rig {
@@ -5760,7 +4473,7 @@ fn reserved2_current_prompt(request: &Value) -> &str {
 #[test]
 fn reserved2_replay_preserves_briefing_instructions_and_marks_chat_packet_spans() {
     let model = FakeModel::start(vec!["first internal answer", "second internal answer"]);
-    let mut rig = reserved2_fixture("model-copy-replay", &model, "harness");
+    let mut rig = reserved2_fixture("model-copy-replay", &model);
     let state_path = rig.root.join("data/social-v2.json");
     let mut state = rig.data_json("social-v2.json");
     let seeded = json!({"seq":1,"messageId":model_copy::ID,"userId":"1002",
@@ -6011,7 +4724,7 @@ fn refusal_replays_two_waits_and_unread_at_the_failed_model_call() {
         .collect();
     replies.push(ModelReply::Refusal);
     let model = FakeModel::script(replies);
-    let mut rig = reserved2_fixture("refusal-wait-history", &model, "harness");
+    let mut rig = reserved2_fixture("refusal-wait-history", &model);
     rig.start();
     reserved2_push_mention(&rig, 4701, "WAKE_SECRET");
     let mut expected = Vec::new();
@@ -6131,7 +4844,7 @@ fn refusal_model_call_index_counts_retry_and_failover() {
         ModelReply::Refusal,
         ModelReply::Refusal,
     ]);
-    let mut rig = reserved2_fixture("refusal-retry-failover", &model, "harness");
+    let mut rig = reserved2_fixture("refusal-retry-failover", &model);
     set_harness_config(
         &rig,
         json!({
@@ -6253,138 +4966,114 @@ fn refusal_model_call_index_counts_retry_and_failover() {
 #[test]
 fn ticket159_reserved2_parity_first_delta_urgent_silence_and_sleep() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let mut sequences = Vec::new();
-    for engine in ["dsh", "harness"] {
-        let release = Arc::new(AtomicBool::new(false));
-        let model = FakeModel::script(vec![
-            ModelReply::ToolCalls(vec![reserved2_send(), reserved2_sleep()]),
-            ModelReply::Delayed {
-                text: "private deliberation".into(),
-                release: release.clone(),
-            },
-            ModelReply::ToolCalls(vec![reserved2_sleep()]),
-            ModelReply::Text("private deliberation after the urgent wake".into()),
-        ]);
-        let mut rig = reserved2_fixture(&format!("ticket159-parity-{engine}"), &model, engine);
-        *lock(&rig.dsh.loop_fixture) =
-            Some((rig.root.clone(), rig.console_port, rig.gateway.clone()));
-        let prompts_file = rig.root.join("data/initial-prompts.json");
-        let operator = |text| {
-            fs::write(
-                &prompts_file,
-                json!({GROUP_KEY:{"text":text,"createdAt":1,"updatedAt":1}}).to_string(),
-            )
-            .unwrap();
-        };
-        operator("first operator background");
-        rig.start();
-        rig.push(group_event(
-            15901,
-            1001,
-            "tester",
-            "",
-            vec![text_seg("first wake fixture")],
-        ));
-        assert_eq!(rig.wait_texts(GROUP_KEY, 1), ["simulation fixture reply"]);
-        assert!(
-            wait_for(LONG, || if engine == "dsh" {
-                rig.root.join("first-turn-waiting").exists()
-            } else {
-                lock(&model.requests).len() >= 2
-            }),
-            "first send must settle before the urgent arrival"
-        );
-        // The same admitted turn remains running while the urgent event passes through the hub.
-        assert_eq!(reserved2_group_ends(&rig), 0);
-        let before = rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["lastUnreadSeq"]
-            .as_i64()
-            .unwrap();
-        operator("second operator background");
-        reserved2_push_mention(&rig, 15902, "urgent followup fixture");
-        assert!(
-            wait_for(LONG, || rig.data_json("social-v2.json")["conversations"]
-                [GROUP_KEY]["lastUnreadSeq"]
-                .as_i64()
-                .is_some_and(|seq| seq > before)),
-            "the urgent event was not recorded"
-        );
-        fs::write(rig.root.join("allow-first-turn-end"), "").unwrap();
-        release.store(true, Ordering::SeqCst);
-        assert!(
-            wait_for(LONG, || reserved2_group_ends(&rig) == 2),
-            "the urgent wake must finish once"
-        );
-        let (first, second) = if engine == "dsh" {
-            let prompts = rig.dsh.prompts();
-            assert_eq!(prompts.len(), 2);
-            (prompts[0].text.clone(), prompts[1].text.clone())
-        } else {
-            assert!(rig.dsh.prompts().is_empty());
-            let requests = lock(&model.requests);
-            assert_eq!(requests.len(), 4);
-            (
-                reserved2_current_prompt(&requests[0]).to_owned(),
-                reserved2_current_prompt(&requests[2]).to_owned(),
-            )
-        };
-        let prefix = format!("{GROUP_KEY} [reserved2] 对话端本回合直接输出的这段文本并未外发（仅作内部草稿归档备查）：");
-        let read_internal = || {
-            let activity =
-                fs::read_to_string(rig.root.join("data/qq-activity.log")).unwrap_or_default();
-            activity
-                .lines()
-                .filter_map(|line| line.split_once(&prefix).map(|(_, text)| text.to_owned()))
-                .collect::<Vec<_>>()
-        };
-        let expected = [
-            "private deliberation",
-            "private deliberation after the urgent wake",
-        ];
-        assert!(
-            wait_for(LONG, || read_internal() == expected),
-            "the bridge must observe both nonempty internal outputs from {engine}: {:?}",
-            read_internal()
-        );
-        assert!(first.contains("【简报 revision=") && first.contains("first operator background"));
-        assert!(
-            second.contains("【唤醒增量】") && second.contains("【替换简报节 operator】"),
-            "the urgent wake must replace only the edited briefing section: {second}"
-        );
-        assert!(
-            second.contains("second operator background")
-                && second.contains("urgent followup fixture")
-        );
-        if engine == "harness" {
-            assert!(
-                !first.contains("【会话令牌】"),
-                "the wire briefing must use implicit session binding"
-            );
-            let text = format!("{first} {second}").to_ascii_lowercase();
-            assert!(
-                ["harness", "openai", "dsh", "fake-chat"]
-                    .iter()
-                    .all(|term| !text.contains(*term)),
-                "the model-visible briefing must use provider-neutral text"
-            );
-        }
-        let state = rig.data_json("social-v2.json");
-        assert_eq!(
-            state["conversations"][GROUP_KEY]["wakeConfig"]["infinite"],
-            true
-        );
-        let outbox = reserved2_group_outbox(&rig);
-        assert_eq!(
-            outbox.iter().filter(|kind| **kind == "confirmed").count(),
-            1,
-            "only the scripted tool send may confirm delivery"
-        );
-        sequences.push((outbox, rig.texts_to(GROUP_KEY)));
-    }
-    assert_eq!(
-        sequences[0], sequences[1],
-        "both paths must produce the same group outbox and delivery"
+    let release = Arc::new(AtomicBool::new(false));
+    let model = FakeModel::script(vec![
+        ModelReply::ToolCalls(vec![reserved2_send(), reserved2_sleep()]),
+        ModelReply::Delayed {
+            text: "private deliberation".into(),
+            release: release.clone(),
+        },
+        ModelReply::ToolCalls(vec![reserved2_sleep()]),
+        ModelReply::Text("private deliberation after the urgent wake".into()),
+    ]);
+    let mut rig = reserved2_fixture("ticket159-parity-harness", &model);
+    let prompts_file = rig.root.join("data/initial-prompts.json");
+    let operator = |text| {
+        fs::write(
+            &prompts_file,
+            json!({GROUP_KEY:{"text":text,"createdAt":1,"updatedAt":1}}).to_string(),
+        )
+        .unwrap();
+    };
+    operator("first operator background");
+    rig.start();
+    rig.push(group_event(
+        15901,
+        1001,
+        "tester",
+        "",
+        vec![text_seg("first wake fixture")],
+    ));
+    assert_eq!(rig.wait_texts(GROUP_KEY, 1), ["simulation fixture reply"]);
+    assert!(
+        wait_for(LONG, || lock(&model.requests).len() >= 2),
+        "first send must settle before the urgent arrival"
     );
-    assert_eq!(sequences[1].1, ["simulation fixture reply"]);
+    // The same admitted turn remains running while the urgent event passes through the hub.
+    assert_eq!(reserved2_group_ends(&rig), 0);
+    let before = rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["lastUnreadSeq"]
+        .as_i64()
+        .unwrap();
+    operator("second operator background");
+    reserved2_push_mention(&rig, 15902, "urgent followup fixture");
+    assert!(
+        wait_for(LONG, || rig.data_json("social-v2.json")["conversations"]
+            [GROUP_KEY]["lastUnreadSeq"]
+            .as_i64()
+            .is_some_and(|seq| seq > before)),
+        "the urgent event was not recorded"
+    );
+    release.store(true, Ordering::SeqCst);
+    assert!(
+        wait_for(LONG, || reserved2_group_ends(&rig) == 2),
+        "the urgent wake must finish once"
+    );
+    let requests = lock(&model.requests);
+    assert_eq!(requests.len(), 4);
+    let first = reserved2_current_prompt(&requests[0]).to_owned();
+    let second = reserved2_current_prompt(&requests[2]).to_owned();
+    drop(requests);
+    let prefix = format!(
+        "{GROUP_KEY} [reserved2] 对话端本回合直接输出的这段文本并未外发（仅作内部草稿归档备查）："
+    );
+    let read_internal = || {
+        let activity =
+            fs::read_to_string(rig.root.join("data/qq-activity.log")).unwrap_or_default();
+        activity
+            .lines()
+            .filter_map(|line| line.split_once(&prefix).map(|(_, text)| text.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        "private deliberation",
+        "private deliberation after the urgent wake",
+    ];
+    assert!(
+        wait_for(LONG, || read_internal() == expected),
+        "the bridge must observe both nonempty internal outputs from harness: {:?}",
+        read_internal()
+    );
+    assert!(first.contains("【简报 revision=") && first.contains("first operator background"));
+    assert!(
+        second.contains("【唤醒增量】") && second.contains("【替换简报节 operator】"),
+        "the urgent wake must replace only the edited briefing section: {second}"
+    );
+    assert!(
+        second.contains("second operator background") && second.contains("urgent followup fixture")
+    );
+    assert!(
+        !first.contains("【会话令牌】"),
+        "the wire briefing must use implicit session binding"
+    );
+    let text = format!("{first} {second}").to_ascii_lowercase();
+    assert!(
+        ["harness", "openai", "dsh", "fake-chat"]
+            .iter()
+            .all(|term| !text.contains(*term)),
+        "the model-visible briefing must use provider-neutral text"
+    );
+    let state = rig.data_json("social-v2.json");
+    assert_eq!(
+        state["conversations"][GROUP_KEY]["wakeConfig"]["infinite"],
+        true
+    );
+    let outbox = reserved2_group_outbox(&rig);
+    assert_eq!(
+        outbox.iter().filter(|kind| **kind == "confirmed").count(),
+        1,
+        "only the scripted tool send may confirm delivery"
+    );
+    assert_eq!(rig.texts_to(GROUP_KEY), ["simulation fixture reply"]);
 }
 
 #[test]
@@ -6409,7 +5098,7 @@ fn ticket159_reserved2_restart_keeps_the_confirmed_tool_send_once() {
         ]),
         ModelReply::Text("done".into()),
     ]);
-    let mut rig = reserved2_fixture("ticket159-restart", &model, "harness");
+    let mut rig = reserved2_fixture("ticket159-restart", &model);
     rig.start();
     reserved2_push_mention(&rig, 15911, "restart after confirm");
     rig.wait_texts(GROUP_KEY, 1);
@@ -6470,7 +5159,6 @@ fn ticket159_reserved2_restart_keeps_the_confirmed_tool_send_once() {
             .count(),
         2
     );
-    assert!(rig.dsh.prompts().is_empty());
 }
 
 #[test]
@@ -6495,7 +5183,7 @@ fn ticket297_reserved2_finite_sleep_schedules_next_wake_after_restart() {
         ]),
         ModelReply::Text("second wake done".into()),
     ]);
-    let mut rig = reserved2_fixture("ticket297-finite-sleep", &model, "harness");
+    let mut rig = reserved2_fixture("ticket297-finite-sleep", &model);
     let cfg_path = rig.root.join("config/config.json");
     let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
     cfg["socialV2"]["wake"]["recommendedSleepMinMs"] = json!(250);
@@ -6563,7 +5251,6 @@ fn ticket297_reserved2_finite_sleep_schedules_next_wake_after_restart() {
             .count(),
         2
     );
-    assert!(rig.dsh.prompts().is_empty());
 
     let records = rig.ledger();
     let begun: Vec<_> = records
@@ -6611,184 +5298,6 @@ fn ticket297_reserved2_finite_sleep_schedules_next_wake_after_restart() {
     );
 }
 
-#[test]
-fn ticket159_reserved2_cli_pin_requires_a_scoped_harness_choice() {
-    let model = FakeModel::start(vec!["private deliberation", "unexpected second request"]);
-    let mut rig = reserved2_fixture_with_config(
-        "ticket159-cli-pin",
-        &model,
-        json!({
-            "engineDefault":"harness",
-            "backends":{"sessions":{GROUP_KEY:"missing-fixture-cli"}}
-        }),
-    );
-    rig.start();
-    reserved2_push_mention(&rig, 15951, "choose the pinned route");
-    assert!(wait_for(LONG, || reserved2_group_ends(&rig) == 1));
-    assert!(
-        rig.data_lines("logs/opencode-trial.jsonl")
-            .iter()
-            .any(|row| row["backend"] == "missing-fixture-cli"),
-        "an inherited harness default must still invoke the pinned CLI route"
-    );
-    assert!(
-        lock(&model.requests).is_empty(),
-        "the inherited choice must not invoke the harness"
-    );
-    assert!(
-        rig.dsh.prompts().is_empty(),
-        "a failed pinned CLI must not replay through DSH"
-    );
-
-    let scope = json!({"conversation":GROUP_KEY,"setting":"conversation.engine","value":"harness"});
-    assert_eq!(
-        rig.console("POST", "/api/settings/conversation/set", Some(&scope))
-            .0,
-        200
-    );
-    reserved2_push_mention(&rig, 15952, "choose the scoped route");
-    assert!(wait_for(LONG, || reserved2_group_ends(&rig) == 2));
-    assert_eq!(
-        lock(&model.requests).len(),
-        1,
-        "the stored conversation choice must invoke the harness"
-    );
-    assert_eq!(
-        rig.data_lines("logs/opencode-trial.jsonl").len(),
-        1,
-        "the harness wake must skip the pinned CLI"
-    );
-    assert!(rig
-        .ledger()
-        .iter()
-        .any(|row| row["k"] == "begun" && row["key"] == GROUP_KEY && row["backend"] == "harness"));
-}
-
-#[test]
-fn ticket159_reserved2_switch_publishes_the_destination_for_the_waiting_wake() {
-    let model = FakeModel::start(vec![
-        "Marked handover from the source.",
-        "private deliberation",
-    ]);
-    let mut rig = reserved2_fixture("ticket159-switch", &model, "dsh");
-    rig.start();
-    reserved2_push_mention(&rig, 15921, "source turn");
-    assert!(wait_for(LONG, || reserved2_group_ends(&rig) == 1));
-    let old = rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"].clone();
-    let scope = json!({"conversation":GROUP_KEY,"setting":"conversation.engine","value":"harness"});
-    assert_eq!(
-        rig.console("POST", "/api/settings/conversation/set", Some(&scope))
-            .0,
-        200
-    );
-    reserved2_push_mention(&rig, 15922, "destination wake");
-    assert!(
-        wait_for(LONG, || lock(&model.requests)
-            .iter()
-            .any(|request| request["stream"] == true)),
-        "the waiting wake must use the token published by its own handover"
-    );
-    assert!(wait_for(LONG, || reserved2_group_ends(&rig) == 2));
-    let requests = lock(&model.requests);
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1]["messages"]
-        .to_string()
-        .contains("【之前聊天的摘要】"));
-    assert!(reserved2_current_prompt(&requests[1]).contains("【简报 revision="));
-    assert_eq!(rig.dsh.calls("workspace/archiveSession").len(), 1);
-    assert_ne!(
-        rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"],
-        old
-    );
-    assert!(rig
-        .ledger()
-        .iter()
-        .any(|record| record["k"] == "begun" && record["backend"] == "harness"));
-    assert!(rig.texts_to(GROUP_KEY).is_empty());
-    drop(requests);
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation":GROUP_KEY,"engine":"harness"})),
-    );
-    assert_eq!(
-        status, 200,
-        "the administrator can explicitly apply the selection in reserved2: {body}"
-    );
-}
-
-#[test]
-fn ticket159_reserved2_switch_rechecks_the_owners_explicit_private_allow() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let release = Arc::new(AtomicBool::new(false));
-    let model = FakeModel::script(vec![ModelReply::Delayed {
-        text: "Saved private handover.".into(),
-        release: release.clone(),
-    }]);
-    let mut rig = reserved2_fixture_with_config(
-        "ticket159-owner-switch-acl",
-        &model,
-        json!({
-            "allowAllWhenEmpty":true
-        }),
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "private source history");
-    let session = rig.wait_prompts(1)[0].session.clone();
-    assert!(wait_for(LONG, || {
-        let ledger = rig.ledger();
-        ledger.iter().any(|start| {
-            start["k"] == "begun"
-                && start["key"] == OWNER_KEY
-                && ledger
-                    .iter()
-                    .any(|end| end["k"] == "ended" && end["turn"] == start["turn"])
-        })
-    }));
-    stop_bridge(&mut rig);
-    let token = rig.data_json("social-v2.json")["conversations"][OWNER_KEY]["agentToken"].clone();
-    let config_path = rig.root.join("config/config.json");
-    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["allow"]["private"] = json!([]);
-    let (seen, changed, (status, body)) = thread::scope(|scope| {
-        let rig = &rig;
-        let switch = scope.spawn(|| {
-            rig.console(
-                "POST",
-                SWITCH_PATH,
-                Some(&json!({
-                    "conversation":OWNER_KEY, "engine":"harness",
-                })),
-            )
-        });
-        let seen = wait_for(LONG, || !lock(&model.requests).is_empty());
-        // Change the file without access reconciliation so the handover recheck is what stops publication.
-        let tmp = config_path.with_extension("pending");
-        let changed =
-            fs::write(&tmp, config.to_string()).and_then(|()| fs::rename(tmp, &config_path));
-        release.store(true, Ordering::SeqCst);
-        (seen, changed, switch.join().unwrap())
-    });
-    changed.unwrap();
-    assert!(
-        seen,
-        "the switch must reach summarization before the private allow entry is removed"
-    );
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (409, Some("conversation is no longer admitted")),
-        "the handover must refuse when the owner's explicit private allow entry disappears"
-    );
-    assert!(rig.dsh.calls("workspace/archiveSession").is_empty());
-    assert_eq!(
-        rig.data_json("sessions.json")["sessions"][OWNER_KEY],
-        session
-    );
-    let state = rig.data_json("social-v2.json");
-    assert_eq!(state["conversations"][OWNER_KEY]["agentToken"], token);
-    assert!(state["conversations"][OWNER_KEY]["engineHandover"]["pending"].is_null());
-}
-
 #[cfg(feature = "parity-clock")]
 #[test]
 fn ticket159_reserved2_model_start_and_captured_budget_are_used() {
@@ -6797,7 +5306,7 @@ fn ticket159_reserved2_model_start_and_captured_budget_are_used() {
         text: "late private deliberation".into(),
         release,
     }]);
-    let mut rig = reserved2_fixture("ticket159-budget", &model, "harness");
+    let mut rig = reserved2_fixture("ticket159-budget", &model);
     let advance = rig.root.join("clock-advance");
     rig.start_with_clock(Some(&advance));
     reserved2_push_mention(&rig, 15931, "wait for the captured cap");
@@ -6818,7 +5327,7 @@ fn ticket159_reserved2_model_start_and_captured_budget_are_used() {
     );
     let budget = rows.iter().find(|r| r["k"] == "budget").unwrap();
     let cap = budget["capMs"].as_i64().unwrap();
-    advance_switch_clock(&advance, cap + 1000);
+    advance_clock(&advance, cap + 1000);
     assert!(
         wait_for(LONG, || reserved2_group_ends(&rig) == 1),
         "the captured cap must cancel a pending model request"
@@ -6827,7 +5336,6 @@ fn ticket159_reserved2_model_start_and_captured_budget_are_used() {
     assert!(timing
         .iter()
         .any(|r| r["turnId"] == begun["turn"] && r["cancelReason"] == "harnessDeadline"));
-    assert!(rig.dsh.calls("session/cancel").is_empty());
     assert!(rig.texts_to(GROUP_KEY).is_empty());
 }
 
@@ -6844,7 +5352,7 @@ fn ticket159_reserved2_thinking_begins_after_checkpoint_preparation() {
         },
         ModelReply::Text("private deliberation".into()),
     ]);
-    let mut rig = reserved2_fixture("ticket159-thinking", &model, "harness");
+    let mut rig = reserved2_fixture("ticket159-thinking", &model);
     rig.start();
     reserved2_push_mention(&rig, 15941, "first turn to create history");
     assert!(wait_for(LONG, || reserved2_group_ends(&rig) == 1));
@@ -6904,10 +5412,9 @@ fn ticket159_reserved2_thinking_begins_after_checkpoint_preparation() {
     );
 }
 
-fn reserved_v1_fixture(name: &str, model: &FakeModel, engine: &str) -> Rig {
+fn reserved_v1_fixture(name: &str, model: &FakeModel) -> Rig {
     let config = json!({
         "ackMessage": "",
-        "conversationEngines": {GROUP_KEY: engine, OWNER_KEY: engine},
         "harness": {"model": "fake-chat", "summaries": false},
         "social": {
             "triggerProbability": 0, "proactiveEnabled": false, "activeDurationEnabled": false,
@@ -6950,209 +5457,44 @@ fn reserved_v1_fixture(name: &str, model: &FakeModel, engine: &str) -> Rig {
 
 #[test]
 fn ticket172_reserved_harness_parity_burst_silence_flush_and_mode_prompt() {
-    let mut outcomes = Vec::new();
-    for engine in ["dsh", "harness"] {
-        let model = FakeModel::start(vec![
-            "第一句 hello world 第二句",
-            "[SILENT]",
-            "flush silent summary",
-            "owner private ok",
-        ]);
-        let mut rig = reserved_v1_fixture(&format!("t172-resv1-{engine}"), &model, engine);
-        let cfg_path = rig.root.join("config/config.json");
-        let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
-        cfg["socialV2"]["context"]["stripFromModelText"] = json!(["SECRET172"]);
-        fs::write(&cfg_path, cfg.to_string()).unwrap();
-        fs::write(
-            rig.root.join("data/personas.json"),
-            json!({
-                "format": 1, "nextId": 2, "default": "p1", "overrides": {},
-                "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
-                    {"version": 1, "approved": true, "name": "Fixture172", "core": "PERSONA_CORE_172 SECRET172"}
-                ]}}
-            }).to_string(),
-        ).unwrap();
-        assert_eq!(
-            rig.console(
-                "POST",
-                "/api/settings/set",
-                Some(&json!({"setting":"prompt.mode.chat","value":"CHAT_MODE_PROMPT_172"}))
-            )
-            .0,
-            200
-        );
-        assert_eq!(
-            rig.console(
-                "POST",
-                "/api/settings/set",
-                Some(
-                    &json!({"setting":"prompt.mode.ownerPrivate","value":"OWNER_MODE_PROMPT_172"})
-                )
-            )
-            .0,
-            200
-        );
-        rig.start();
-
-        says(
-            &rig,
-            GROUP_KEY,
-            1001,
-            "tester",
-            "watching-only172 SECRET172",
-        );
-        assert!(wait_for(LONG, || rig.console("GET", "/api/social", None).1
-            ["pendingSummaries"][GROUP_KEY]
-            == 1));
-        assert!(rig.texts_to(GROUP_KEY).is_empty());
-
-        says(&rig, GROUP_KEY, 1001, "tester", "@9001 #SPLIT15# SECRET172");
-        assert_eq!(
-            rig.wait_texts(GROUP_KEY, 3),
-            ["第一句", "hello world", "第二句"]
-        );
-        assert!(wait_for(LONG, || rig
-            .data_lines("send-outbox.jsonl")
-            .iter()
-            .filter(|r| r["k"] == "confirmed")
-            .count()
-            == 3));
-
-        says(&rig, GROUP_KEY, 1001, "tester", "#SILENT#");
-        if engine == "dsh" {
-            rig.wait_prompts(2);
-        } else {
-            assert!(
-                wait_for(LONG, || lock(&model.requests).len() >= 2),
-                "silent turn never reached fake model"
-            );
-        }
-        thread::sleep(Duration::from_millis(600));
-        assert_eq!(
-            rig.texts_to(GROUP_KEY).len(),
-            3,
-            "silent marker must not be sent"
-        );
-
-        assert_eq!(
-            rig.console(
-                "POST",
-                "/api/social/flush",
-                Some(&json!({"key": GROUP_KEY}))
-            ),
-            (200, json!({"ok": true}))
-        );
-        assert!(wait_for(LONG, || rig.console("GET", "/api/social", None).1
-            ["pendingSummaries"]
-            == json!({})));
-        thread::sleep(Duration::from_millis(600));
-        assert_eq!(
-            rig.texts_to(GROUP_KEY).len(),
-            3,
-            "summary flush must remain silent"
-        );
-
-        let group_outbox: Vec<Value> = rig
-            .data_lines("send-outbox.jsonl")
-            .into_iter()
-            .filter(|r| r["key"] == GROUP_KEY && r["k"] == "confirmed")
-            .map(|r| r["messages"].clone())
-            .collect();
-        let last_ai = rig.data_json("social-v1.json")["conversations"][GROUP_KEY]["lastAiReplyAt"]
-            .as_i64()
-            .unwrap_or(0);
-        assert!(
-            last_ai > 0,
-            "{engine}: lastAiReplyAt must advance after burst"
-        );
-
-        if engine == "harness" {
-            says(&rig, OWNER_KEY, OWNER, "owner", "owner-check172");
-            assert_eq!(rig.wait_texts(OWNER_KEY, 1), ["owner private ok"]);
-            assert!(
-                rig.dsh.prompts().is_empty(),
-                "harness reserved must not prompt DSH"
-            );
-            assert!(rig.dsh.calls("session/create").is_empty());
-            assert!(rig.dsh.calls("workspace/create").is_empty());
-            assert!(rig.dsh.calls("agentPresets/list").is_empty());
-
-            let requests = lock(&model.requests);
-            assert_eq!(
-                requests.len(),
-                4,
-                "expected 4 harness model requests: {requests:?}"
-            );
-            let sys0 = requests[0]["messages"][0]["content"].as_str().unwrap_or("");
-            assert!(
-                sys0.contains("CHAT_MODE_PROMPT_172"),
-                "group system prompt must carry prompt.mode.chat: {sys0}"
-            );
-            let tools0 = requests[0]["tools"].as_array().unwrap();
-            assert!(tools0
-                .iter()
-                .any(|t| t["function"]["name"] == "memory_index"));
-            assert!(!tools0
-                .iter()
-                .any(|t| t["function"]["name"] == "qq_send_group_message"));
-            assert!(!tools0.iter().any(|t| t["function"]["name"] == "memory_acl"));
-
-            let user0 = requests[0]["messages"]
-                .as_array()
-                .and_then(|a| a.last())
-                .unwrap()["content"]
-                .as_str()
-                .unwrap_or("");
-            assert!(
-                user0.contains("PERSONA_CORE_172 SECRET172"),
-                "role_prefix must not be stripped: {user0}"
-            );
-            assert!(
-                user0.contains("watching-only172 【已隐藏】"),
-                "recent body must strip SECRET172: {user0}"
-            );
-            assert!(
-                !user0.contains("#SPLIT15# SECRET172"),
-                "current body must strip SECRET172: {user0}"
-            );
-
-            let sys3 = requests[3]["messages"][0]["content"].as_str().unwrap_or("");
-            assert!(
-                sys3.contains("OWNER_MODE_PROMPT_172"),
-                "owner system prompt must carry prompt.mode.ownerPrivate: {sys3}"
-            );
-            let tools3 = requests[3]["tools"].as_array().unwrap();
-            assert!(tools3.iter().any(|t| t["function"]["name"] == "memory_acl"));
-            assert!(tools3
-                .iter()
-                .any(|t| t["function"]["name"] == "settings_get"));
-            drop(requests);
-
-            let ledger = rig.ledger();
-            assert!(ledger.iter().any(|r| r["k"] == "begun"
-                && r["backend"] == "harness"
-                && r["reason"] == "reserved"));
-            assert!(ledger.iter().any(|r| r["k"] == "begun"
-                && r["backend"] == "harness"
-                && r["reason"] == "reserved-summary"));
-        }
-
-        outcomes.push((rig.texts_to(GROUP_KEY), group_outbox));
-    }
-    assert_eq!(
-        outcomes[0], outcomes[1],
-        "DSH and harness reserved turns must produce identical group output and outbox"
-    );
-}
-
-#[test]
-fn ticket172_reserved_harness_engine_switch_round_trip() {
     let model = FakeModel::start(vec![
-        "Earlier group chat context.",
-        "switched route reply",
-        "Later group chat context.",
+        "第一句 hello world 第二句",
+        "[SILENT]",
+        "flush silent summary",
+        "owner private ok",
     ]);
-    let mut rig = reserved_v1_fixture("t172-resv1-switch", &model, "dsh");
+    let mut rig = reserved_v1_fixture("t172-resv1-harness", &model);
+    let cfg_path = rig.root.join("config/config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["SECRET172"]);
+    fs::write(&cfg_path, cfg.to_string()).unwrap();
+    fs::write(
+        rig.root.join("data/personas.json"),
+        json!({
+            "format": 1, "nextId": 2, "default": "p1", "overrides": {},
+            "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
+                {"version": 1, "approved": true, "name": "Fixture172", "core": "PERSONA_CORE_172 SECRET172"}
+            ]}}
+        }).to_string(),
+    ).unwrap();
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/settings/set",
+            Some(&json!({"setting":"prompt.mode.chat","value":"CHAT_MODE_PROMPT_172"}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/settings/set",
+            Some(&json!({"setting":"prompt.mode.ownerPrivate","value":"OWNER_MODE_PROMPT_172"}))
+        )
+        .0,
+        200
+    );
     rig.start();
 
     says(
@@ -7160,84 +5502,124 @@ fn ticket172_reserved_harness_engine_switch_round_trip() {
         GROUP_KEY,
         1001,
         "tester",
-        "@9001 first dsh reserved turn",
+        "watching-only172 SECRET172",
     );
-    assert_eq!(rig.wait_texts(GROUP_KEY, 1), ["synthetic reply"]);
-    assert!(wait_for(LONG, || rig
-        .ledger()
-        .iter()
-        .any(|r| r["k"] == "ended" && r["outcome"] == "completed")));
-    let old_sid = rig.wait_prompts(1)[0].session.clone();
-    let old_token =
-        rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"].clone();
+    assert!(wait_for(LONG, || rig.console("GET", "/api/social", None).1
+        ["pendingSummaries"][GROUP_KEY]
+        == 1));
+    assert!(rig.texts_to(GROUP_KEY).is_empty());
 
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation": GROUP_KEY, "engine": "harness"})),
-    );
-    assert_eq!(
-        status, 200,
-        "switch to harness in reserved mode must succeed: {body}"
-    );
-    assert_eq!(rig.dsh.calls("workspace/archiveSession").len(), 1);
-    assert!(rig.data_json("sessions.json")["sessions"][GROUP_KEY].is_null());
-    assert_ne!(
-        rig.data_json("social-v2.json")["conversations"][GROUP_KEY]["agentToken"],
-        old_token
-    );
-
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "@9001 second harness reserved turn",
-    );
-    assert_eq!(
-        rig.wait_texts(GROUP_KEY, 2),
-        ["synthetic reply", "switched route reply"]
-    );
-    assert_eq!(
-        rig.dsh.prompts().len(),
-        1,
-        "DSH must not run after switch to harness"
-    );
-    {
-        let requests = lock(&model.requests);
-        assert_eq!(requests.len(), 2);
-        assert!(requests[1]["messages"]
-            .to_string()
-            .contains("【之前聊天的摘要】"));
-        assert!(requests[1]["messages"]
-            .to_string()
-            .contains("Earlier group chat context."));
-    }
-
-    let (status, body) = rig.console(
-        "POST",
-        SWITCH_PATH,
-        Some(&json!({"conversation": GROUP_KEY, "engine": "dsh"})),
-    );
-    assert_eq!(
-        status, 200,
-        "switch back to dsh in reserved mode must succeed: {body}"
-    );
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "@9001 third dsh reserved turn",
-    );
+    says(&rig, GROUP_KEY, 1001, "tester", "@9001 #SPLIT15# SECRET172");
     assert_eq!(
         rig.wait_texts(GROUP_KEY, 3),
-        ["synthetic reply", "switched route reply", "synthetic reply"]
+        ["第一句", "hello world", "第二句"]
     );
-    let prompts = rig.wait_prompts(2);
-    assert_ne!(prompts[1].session, old_sid);
-    assert!(prompts[1].text.contains("【之前聊天的摘要】"));
-    assert!(prompts[1].text.contains("Later group chat context."));
+    assert!(wait_for(LONG, || rig
+        .data_lines("send-outbox.jsonl")
+        .iter()
+        .filter(|r| r["k"] == "confirmed")
+        .count()
+        == 3));
+
+    says(&rig, GROUP_KEY, 1001, "tester", "#SILENT#");
+    assert!(
+        wait_for(LONG, || lock(&model.requests).len() >= 2),
+        "silent turn never reached fake model"
+    );
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        rig.texts_to(GROUP_KEY).len(),
+        3,
+        "silent marker must not be sent"
+    );
+
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/social/flush",
+            Some(&json!({"key": GROUP_KEY}))
+        ),
+        (200, json!({"ok": true}))
+    );
+    assert!(wait_for(LONG, || rig.console("GET", "/api/social", None).1
+        ["pendingSummaries"]
+        == json!({})));
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        rig.texts_to(GROUP_KEY).len(),
+        3,
+        "summary flush must remain silent"
+    );
+
+    let last_ai = rig.data_json("social-v1.json")["conversations"][GROUP_KEY]["lastAiReplyAt"]
+        .as_i64()
+        .unwrap_or(0);
+    assert!(
+        last_ai > 0,
+        "harness: lastAiReplyAt must advance after burst"
+    );
+
+    says(&rig, OWNER_KEY, OWNER, "owner", "owner-check172");
+    assert_eq!(rig.wait_texts(OWNER_KEY, 1), ["owner private ok"]);
+
+    let requests = lock(&model.requests);
+    assert_eq!(
+        requests.len(),
+        4,
+        "expected 4 harness model requests: {requests:?}"
+    );
+    let sys0 = requests[0]["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(
+        sys0.contains("CHAT_MODE_PROMPT_172"),
+        "group system prompt must carry prompt.mode.chat: {sys0}"
+    );
+    let tools0 = requests[0]["tools"].as_array().unwrap();
+    assert!(tools0
+        .iter()
+        .any(|t| t["function"]["name"] == "memory_index"));
+    assert!(!tools0
+        .iter()
+        .any(|t| t["function"]["name"] == "qq_send_group_message"));
+    assert!(!tools0.iter().any(|t| t["function"]["name"] == "memory_acl"));
+
+    let user0 = requests[0]["messages"]
+        .as_array()
+        .and_then(|a| a.last())
+        .unwrap()["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        user0.contains("PERSONA_CORE_172 SECRET172"),
+        "role_prefix must not be stripped: {user0}"
+    );
+    assert!(
+        user0.contains("watching-only172 【已隐藏】"),
+        "recent body must strip SECRET172: {user0}"
+    );
+    assert!(
+        !user0.contains("#SPLIT15# SECRET172"),
+        "current body must strip SECRET172: {user0}"
+    );
+
+    let sys3 = requests[3]["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(
+        sys3.contains("OWNER_MODE_PROMPT_172"),
+        "owner system prompt must carry prompt.mode.ownerPrivate: {sys3}"
+    );
+    let tools3 = requests[3]["tools"].as_array().unwrap();
+    assert!(tools3.iter().any(|t| t["function"]["name"] == "memory_acl"));
+    assert!(tools3
+        .iter()
+        .any(|t| t["function"]["name"] == "settings_get"));
+    drop(requests);
+
+    let ledger = rig.ledger();
+    assert!(ledger
+        .iter()
+        .any(|r| r["k"] == "begun" && r["backend"] == "harness" && r["reason"] == "reserved"));
+    assert!(ledger.iter().any(|r| r["k"] == "begun"
+        && r["backend"] == "harness"
+        && r["reason"] == "reserved-summary"));
 }
 
 #[test]
@@ -7249,7 +5631,7 @@ fn ticket172_r2_mode_exit_waits_for_live_reserved_harness_turn_and_keeps_next_ch
         ModelReply::Text("held reserved answer".into()),
         ModelReply::Text("chat after exit".into()),
     ]);
-    let mut rig = reserved_v1_fixture("t172-r2-mode-exit", &model, "harness");
+    let mut rig = reserved_v1_fixture("t172-r2-mode-exit", &model);
     let entered_hook = entered.clone();
     let release_hook = release.clone();
     lock(&rig.gateway).before_send = Some(Arc::new(move |body| {

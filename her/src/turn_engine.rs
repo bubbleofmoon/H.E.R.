@@ -5,60 +5,93 @@
 //! the prompt, streams the turn, stops when the turn is cancelled and reports the turn's facts
 //! (`Facts`), from which the pipeline writes the turn timing record.
 //!
-//! Adapters: DSH (`Adapter::Dsh`: DSH sessions, model failover and the follow-stream collector in
-//! `pipeline/dsh_adapter.rs`), the harness (`Adapter::Harness`, `harness.rs`) and, in tests, the
-//! scripted adapter (`Script`). `pipeline.rs` still sets up the DSH client (`Rpc`) and the other
-//! DSH fields in `Pipeline::build` until #13 removes DSH. Retiring DSH deletes `Engine::Dsh`,
-//! `Adapter::Dsh`, the `pipeline::dsh_adapter` module, its registration points in `pipeline.rs`
-//! and that setup.
+//! Adapters: the harness (`Adapter::Harness`, `harness.rs`) and, in tests, the scripted adapter
+//! (`Script`).
 
-use crate::runtime::RuntimeContext;
+use crate::conversation_state::ConversationState;
+use crate::runtime::{RuntimeArea, RuntimeContext};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fs::File;
+use std::time::Duration;
 
-/// The turn engine selected by the scoped setting, reserved2 CLI pin and global default.
+const BUSY: &str = "runtime file is already locked";
+const HANDOVER_FIELD: &str = "engineHandover";
+pub(crate) type TurnGates = (Option<File>, File);
+
+fn try_gate(context: &RuntimeContext, key: &str) -> Result<File, String> {
+    let key = crate::settings::canonical_conversation(key)
+        .filter(|canonical| canonical == key)
+        .ok_or("invalid conversation key")?;
+    context.open_locked_file(RuntimeArea::Data, &format!("locks/engine-{}.lock", key.replace(':', "-")))
+}
+
+pub(crate) async fn turn_gate(context: &RuntimeContext, key: &str) -> Result<File, String> {
+    loop {
+        match try_gate(context, key) {
+            Err(error) if error == BUSY => tokio::time::sleep(Duration::from_millis(25)).await,
+            result => return result,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct HistoricHandover {
+    engine: Option<String>,
+    epoch: Option<String>,
+    summary: Option<String>,
+}
+
+/// Read-only reader for any pre-retirement `engineHandover` summary of this destination generation.
+pub(crate) fn handover_summary(
+    context: &RuntimeContext,
+    key: &str,
+    generation: &str,
+) -> Result<Option<String>, String> {
+    let conversation = ConversationState::for_runtime(context)
+        .read(key)
+        .map_err(|(_, error)| error)?;
+    let Some(value) = conversation.as_ref().and_then(|c| c.field(HANDOVER_FIELD)) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let record: HistoricHandover =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid conversation handover")?;
+    Ok(record
+        .summary
+        .filter(|_| record.engine.as_deref() == Some("harness") && record.epoch.as_deref() == Some(generation)))
+}
+
+/// The turn engine (`Harness`).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
-    Dsh,
     Harness,
 }
 
 impl Engine {
-    pub fn selected(context: &RuntimeContext, cfg: &Value, conversation: &str, mode: &str) -> Result<Self, String> {
-        if cfg.get("conversationEngines").is_some() {
-            crate::config_tx::import_engine_choices(context)?;
-        }
-        Self::read_choice(context, cfg, conversation, mode)
+    pub fn selected(_context: &RuntimeContext, _cfg: &Value, _conversation: &str, _mode: &str) -> Result<Self, String> {
+        Ok(Self::Harness)
     }
 
-    pub(crate) fn read_choice(context: &RuntimeContext, cfg: &Value, conversation: &str, mode: &str) -> Result<Self, String> {
-        let inherit_default = mode != "reserved2" || crate::pipeline::pinned_cli_backend(cfg, conversation).is_none();
-        Self::parse(&crate::settings::engine_choice(context, cfg, conversation, inherit_default)?)
-    }
-
+    #[cfg(test)]
     pub(crate) fn parse(value: &Value) -> Result<Self, String> {
         match value.as_str() {
-            Some("dsh") => Ok(Self::Dsh),
             Some("harness") => Ok(Self::Harness),
             _ => Err("unknown conversation engine selection".into()),
         }
     }
 
     pub(crate) fn supports(self, mode: &str) -> bool {
-        self == Self::Dsh || matches!(mode, "chat" | "closed-agent" | "reserved" | "reserved2")
+        let Self::Harness = self;
+        matches!(mode, "chat" | "closed-agent" | "reserved" | "reserved2")
     }
 
     pub fn id(self) -> &'static str {
-        match self {
-            Self::Dsh => "dsh",
-            Self::Harness => "harness",
-        }
-    }
-
-    /// Its turns need DSH: the outage queue, the login, a session mapping and DSH presets.
-    pub fn uses_dsh(self) -> bool {
-        matches!(self, Self::Dsh)
+        let Self::Harness = self;
+        "harness"
     }
 }
 
@@ -71,7 +104,6 @@ pub(crate) const ADMISSION_CHANGED: &str = "turn engine changed before admission
 /// The adapter that runs one admitted turn.
 #[derive(Clone)]
 pub(crate) enum Adapter {
-    Dsh,
     Harness,
     #[cfg(test)]
     Scripted(Script),
@@ -81,7 +113,6 @@ impl Adapter {
     /// The adapter of the engine selected for `conversation`.
     pub(crate) fn for_engine(engine: Engine) -> Self {
         match engine {
-            Engine::Dsh => Self::Dsh,
             Engine::Harness => Self::Harness,
         }
     }
@@ -89,7 +120,6 @@ impl Adapter {
     /// The turn ledger's `backend` of its turns.
     pub(crate) fn id(&self) -> &'static str {
         match self {
-            Self::Dsh => Engine::Dsh.id(),
             Self::Harness => Engine::Harness.id(),
             #[cfg(test)]
             Self::Scripted(_) => "scripted",
@@ -100,13 +130,9 @@ impl Adapter {
     pub(crate) fn supports(&self, mode: &str) -> bool {
         match self {
             Self::Harness => Engine::Harness.supports(mode),
-            _ => true,
+            #[cfg(test)]
+            Self::Scripted(_) => true,
         }
-    }
-
-    /// Its turns need DSH (`Engine::uses_dsh`).
-    pub(crate) fn uses_dsh(&self) -> bool {
-        matches!(self, Self::Dsh)
     }
 }
 
@@ -231,24 +257,19 @@ mod tests {
     #[test]
     fn seam_engine_selection_and_adapter_capabilities() {
         assert_eq!(Engine::parse(&json!("harness")), Ok(Engine::Harness));
-        assert_eq!(Engine::parse(&json!("dsh")), Ok(Engine::Dsh));
+        assert!(Engine::parse(&json!("dsh")).is_err(), "retired DSH selection fails closed");
         assert!(Engine::parse(&json!("other")).is_err(), "unknown selections fail closed");
-        assert!(Engine::Dsh.uses_dsh() && !Engine::Harness.uses_dsh(), "only DSH turns need DSH");
         let harness = Adapter::for_engine(Engine::Harness);
-        let dsh = Adapter::for_engine(Engine::Dsh);
-        assert_eq!((dsh.id(), harness.id()), ("dsh", "harness"));
+        assert_eq!(harness.id(), "harness");
         for mode in ["chat", "closed-agent", "reserved", "reserved2"] {
-            assert!(dsh.supports(mode), "DSH runs {mode}");
             assert!(harness.supports(mode), "the harness runs {mode}");
         }
         assert!(
             !harness.supports("simulation") && !harness.supports("") && !harness.supports("Chat"),
             "unknown or unnormalized mode spellings are refused"
         );
-        assert!(dsh.uses_dsh() && !harness.uses_dsh(), "only the DSH adapter needs DSH");
         let scripted = Adapter::Scripted(Script::answering("ok"));
         assert_eq!(scripted.id(), "scripted");
-        assert!(!scripted.uses_dsh(), "the scripted adapter never touches DSH");
         assert!(
             ["chat", "closed-agent", "reserved", "reserved2"].iter().all(|mode| scripted.supports(mode)),
             "the scripted adapter runs every mode"
@@ -256,12 +277,12 @@ mod tests {
     }
 
     #[test]
-    fn seam_dsh_facts_keep_the_collector_timing_record() {
+    fn seam_timing_record_keeps_fields_and_order() {
         let facts = Facts {
             ok: true,
             end_kind: Some("completed".into()),
             cancel_reason: None,
-            attempt: "rpc-1".into(),
+            attempt: "harness:turn-1".into(),
             model: Some("first/model-a".into()),
             attempts: 2,
             prompt_chars: 12,
@@ -271,15 +292,15 @@ mod tests {
         };
         assert_eq!(
             facts.timing_record("group:42", Some("turn-1"), 1700).to_string(),
-            r#"{"ts":1700,"key":"group:42","ok":true,"endKind":"completed","cancelled":false,"cancelReason":null,"turnId":"turn-1","attemptRpcId":"rpc-1","model":"first/model-a","attempts":2,"promptChars":12,"cliMs":1,"sessMs":2,"modelMs":3,"openMs":4,"acceptMs":5,"turnMs":6,"totalMs":21}"#,
-            "the DSH record keeps its fields and their order"
+            r#"{"ts":1700,"key":"group:42","ok":true,"endKind":"completed","cancelled":false,"cancelReason":null,"turnId":"turn-1","attemptRpcId":"harness:turn-1","model":"first/model-a","attempts":2,"promptChars":12,"cliMs":1,"sessMs":2,"modelMs":3,"openMs":4,"acceptMs":5,"turnMs":6,"totalMs":21}"#,
+            "the timing record keeps its fields and their order"
         );
-        let cancelled = Facts { ok: false, end_kind: None, cancel_reason: Some("collectorTimeout"), ..facts };
+        let cancelled = Facts { ok: false, end_kind: None, cancel_reason: Some("harnessCancelled"), ..facts };
         let record = cancelled.timing_record("group:42", None, 1701);
         assert_eq!(
             (record["cancelled"].clone(), record["cancelReason"].clone(), record["endKind"].clone(), record["turnId"].clone()),
-            (json!(true), json!("collectorTimeout"), Value::Null, Value::Null),
-            "a cancelled DSH turn without a ledger turn"
+            (json!(true), json!("harnessCancelled"), Value::Null, Value::Null),
+            "a cancelled turn without a ledger turn"
         );
     }
 
@@ -318,6 +339,41 @@ mod tests {
         assert_eq!(
             (record["cancelled"].clone(), record["cancelReason"].clone()),
             (json!(true), json!("harnessCancelled"))
+        );
+    }
+
+    #[test]
+    fn dsh_retired_engine_is_harness_only() {
+        assert!(
+            Engine::parse(&json!("dsh")).is_err(),
+            "retired DSH engine selection must not parse as Engine::Dsh"
+        );
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-13-engine-{}", crate::turn_ledger::mint_id(""))),
+        );
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({"consoleToken": "synthetic-engine-token", "engine": {"default": "dsh"}});
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        assert_eq!(
+            Engine::selected(&context, &cfg, "group:1", "chat"),
+            Ok(Engine::Harness),
+            "retired DSH must resolve every conversation to Harness"
         );
     }
 }

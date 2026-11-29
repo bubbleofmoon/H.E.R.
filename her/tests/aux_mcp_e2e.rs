@@ -188,45 +188,10 @@ fn host_server_enumerates_the_frozen_status_tool() {
     assert_eq!(mcp.finish(), Some(0));
 }
 
-// ----- DSH profile entries (`her dsh-mcp-config`) -------------------------------------------------------
-
-fn dsh_config(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_her"))
-        .arg("dsh-mcp-config")
-        .args(args)
-        .output()
-        .expect("run dsh-mcp-config");
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        String::from_utf8_lossy(&out.stderr).trim().to_string(),
-    )
-}
-
-const EXE: &str = "/opt/qq bot/it's her";
-#[cfg(windows)]
-const RUNTIME_ARG: &str = "C:/her-fixture/runtime";
-#[cfg(not(windows))]
-const RUNTIME_ARG: &str = "/opt/her-fixture/runtime";
-const PORT_ARG: &str = "31999";
-
-fn expected_block() -> String {
-    let command = "'/opt/qq bot/it''s her'";
-    let entry = |id: &str, server: &str, arg: &str, extra: &str| {
-        format!(
-        "- insert:\n    - id: {id}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: {server}\n        transport: stdio\n        command: {command}\n        args:\n          - '{arg}'\n          - '--runtime-root'\n          - '{RUNTIME_ARG}'\n          - '--console-port'\n          - '{PORT_ARG}'\n{extra}"
-    )
-    };
-    format!(
-        "# === qq-bridge MCP BEGIN ===\n# 由 her dsh-mcp-config 自动管理，运行时会整段覆盖，请勿手动修改此区块。\n{}{}{}# === qq-bridge MCP END ===\n",
-        entry("mcp-snowluma", "snowluma", "--mcp-serve", "        toolCallTimeoutMs: 725000\n"),
-        entry("mcp-snowluma-host", "snowluma-host", "--mcp-host-serve", ""),
-        entry("mcp-web-search-safe", "web-search-safe", "--mcp-web-search-serve", ""),
-    )
-}
+// ----- Selected MCP servers (`--mcp-serve`, `--mcp-host-serve`, `--mcp-web-search-serve`) ------------
 
 #[test]
-fn generated_runtime_entries_start_all_three_selected_servers() {
+fn selected_mcp_servers_start_and_answer_stdio_requests() {
     let root = temp_root("generated runtime it's selected");
     let (gateway, _) = fake_gateway(vec![Reply::Body(
         200,
@@ -237,57 +202,23 @@ fn generated_runtime_entries_start_all_three_selected_servers() {
         &gateway,
         json!({"socialV2":{"tools":{"getPrompt":false}}}),
     );
-    let file = root.0.join("cordis.patch.yml");
     let console = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = console.local_addr().unwrap().port().to_string();
-    let (code, _, error) = dsh_config(&[
-        "--patch-file",
-        file.to_str().unwrap(),
-        "--bridge-exe",
-        env!("CARGO_BIN_EXE_her"),
-        "--runtime-root",
-        root.0.to_str().unwrap(),
-        "--console-port",
-        &port,
-    ]);
-    assert_eq!(code, 0, "{error}");
-    let text = fs::read_to_string(&file).unwrap();
-    let scalar = |s: &str| {
-        s.trim()
-            .strip_prefix('\'')
-            .unwrap()
-            .strip_suffix('\'')
-            .unwrap()
-            .replace("''", "'")
-    };
     let mut names = Vec::new();
-    for entry in text.split("- insert:\n").skip(1) {
-        let server = entry
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("serverName: "))
-            .unwrap();
+    for (server, arg) in [
+        ("snowluma", "--mcp-serve"),
+        ("snowluma-host", "--mcp-host-serve"),
+        ("web-search-safe", "--mcp-web-search-serve"),
+    ] {
         names.push(server.to_string());
-        let exe = scalar(
-            entry
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("command: "))
-                .unwrap(),
-        );
-        let args: Vec<String> = entry
-            .lines()
-            .filter_map(|l| l.strip_prefix("          - "))
-            .map(scalar)
-            .collect();
-        assert_eq!(
-            &args[1..],
-            &[
-                "--runtime-root",
-                root.0.to_str().unwrap(),
-                "--console-port",
-                &port
-            ]
-        );
-        let mut command = Command::new(exe);
+        let args = vec![
+            arg.to_string(),
+            "--runtime-root".to_string(),
+            root.0.to_str().unwrap().to_string(),
+            "--console-port".to_string(),
+            port.clone(),
+        ];
+        let mut command = Command::new(env!("CARGO_BIN_EXE_her"));
         command
             .args(&args)
             .env_remove("HER_RUNTIME_ROOT")
@@ -399,179 +330,6 @@ fn generated_runtime_entries_start_all_three_selected_servers() {
         assert_eq!(mcp.finish(), Some(0));
     }
     assert_eq!(names, ["snowluma", "snowluma-host", "web-search-safe"]);
-}
-
-#[test]
-fn dsh_config_refuses_incomplete_or_invalid_runtime_selection_before_writing() {
-    let root = temp_root("dsh-runtime-options");
-    let file = root.0.join("cordis.patch.yml");
-    for options in [
-        vec![],
-        vec!["--runtime-root", root.0.to_str().unwrap()],
-        vec!["--console-port", "3100"],
-        vec!["--runtime-root", "relative", "--console-port", "3100"],
-        vec![
-            "--runtime-root",
-            root.0.to_str().unwrap(),
-            "--console-port",
-            "0",
-        ],
-        vec![
-            "--runtime-root",
-            root.0.to_str().unwrap(),
-            "--console-port",
-            "65536",
-        ],
-    ] {
-        let mut args = vec!["--patch-file", file.to_str().unwrap()];
-        args.extend(options);
-        assert_eq!(dsh_config(&args).0, 2, "{args:?}");
-        assert!(!file.exists(), "invalid selection wrote a profile");
-    }
-}
-#[test]
-fn dsh_config_installs_all_three_servers_pointing_at_the_bridge_and_is_idempotent() {
-    let root = temp_root("dsh-config");
-    let file = root.0.join("profiles/web/cordis.patch.yml");
-    let file = file.to_str().unwrap();
-    assert_eq!(
-        dsh_config(&[
-            "--patch-file",
-            file,
-            "--bridge-exe",
-            EXE,
-            "--runtime-root",
-            RUNTIME_ARG,
-            "--console-port",
-            PORT_ARG
-        ])
-        .1,
-        "written"
-    );
-    assert_eq!(fs::read_to_string(file).unwrap(), expected_block());
-    assert_eq!(
-        dsh_config(&[
-            "--patch-file",
-            file,
-            "--bridge-exe",
-            EXE,
-            "--runtime-root",
-            RUNTIME_ARG,
-            "--console-port",
-            PORT_ARG
-        ])
-        .1,
-        "unchanged"
-    );
-    assert_eq!(
-        dsh_config(&[
-            "--patch-file",
-            file,
-            "--bridge-exe",
-            EXE,
-            "--runtime-root",
-            RUNTIME_ARG,
-            "--console-port",
-            PORT_ARG,
-            "--check"
-        ]),
-        (0, "unchanged".into(), String::new())
-    );
-    let backups = fs::read_dir(root.0.join("profiles/web"))
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains(".bak-")
-        })
-        .count();
-    assert_eq!(
-        backups, 0,
-        "an unchanged file must not be rewritten or backed up"
-    );
-    // another bridge path: --check reports the difference without touching the file
-    assert_eq!(
-        dsh_config(&[
-            "--patch-file",
-            file,
-            "--bridge-exe",
-            "/elsewhere/her",
-            "--runtime-root",
-            RUNTIME_ARG,
-            "--console-port",
-            PORT_ARG,
-            "--check"
-        ])
-        .0,
-        1
-    );
-    assert_eq!(fs::read_to_string(file).unwrap(), expected_block());
-}
-
-#[test]
-fn dsh_config_replaces_only_its_block_keeps_the_rest_and_backs_up() {
-    let root = temp_root("dsh-config-keep");
-    let file = root.0.join("cordis.patch.yml");
-    let before = "\u{feff}# user comment\r\n- insert:\r\n    - id: other-plugin\r\n      name: x\r\n# === qq-bridge MCP BEGIN ===\n- insert:\n    - id: mcp-snowluma-host\n      config:\n        command: 'node'\n# === qq-bridge MCP END ===\n# tail\r\n";
-    fs::write(&file, before).unwrap();
-    assert_eq!(
-        dsh_config(&[
-            "--patch-file",
-            file.to_str().unwrap(),
-            "--bridge-exe",
-            EXE,
-            "--runtime-root",
-            RUNTIME_ARG,
-            "--console-port",
-            PORT_ARG
-        ])
-        .1,
-        "written"
-    );
-    let after = fs::read_to_string(&file).unwrap();
-    assert_eq!(after, format!("# user comment\r\n- insert:\r\n    - id: other-plugin\r\n      name: x\r\n{}# tail\r\n", expected_block()));
-    let backup = fs::read_dir(&root.0)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.to_string_lossy().contains(".bak-"))
-        .expect("a backup of the original");
-    assert_eq!(fs::read_to_string(backup).unwrap(), before);
-}
-
-#[test]
-fn dsh_config_refuses_unowned_managed_ids_and_broken_markers_without_writing() {
-    let root = temp_root("dsh-config-refuse");
-    let file = root.0.join("cordis.patch.yml");
-    for original in [
-        "- insert:\n    - id: mcp-web-search-safe\n      config:\n        command: node\n",
-        "# === qq-bridge MCP BEGIN ===\n",
-        "# === qq-bridge MCP END ===\n# === qq-bridge MCP BEGIN ===\n",
-        "# === qq-bridge MCP BEGIN ===\n# === qq-bridge MCP END ===\n- insert:\n    - id: 'mcp-snowluma'\n",
-    ] {
-        fs::write(&file, original).unwrap();
-        let (code, _, stderr) = dsh_config(&["--patch-file", file.to_str().unwrap(), "--bridge-exe", EXE, "--runtime-root", RUNTIME_ARG, "--console-port", PORT_ARG]);
-        assert_eq!(code, 2, "{original:?}: {stderr}");
-        assert!(stderr.contains("nothing was changed"), "{stderr}");
-        assert_eq!(fs::read_to_string(&file).unwrap(), original);
-    }
-    assert_eq!(
-        dsh_config(&[
-            "--bridge-exe",
-            EXE,
-            "--runtime-root",
-            RUNTIME_ARG,
-            "--console-port",
-            PORT_ARG
-        ])
-        .0,
-        2
-    );
-    assert_eq!(
-        dsh_config(&["--patch-file", file.to_str().unwrap(), "--bogus"]).0,
-        2
-    );
 }
 
 // ----- snowluma_status against a started loopback gateway ---------------------------------------------------

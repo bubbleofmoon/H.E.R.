@@ -2,7 +2,6 @@
 mod install_root;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -5055,96 +5054,6 @@ fn install_dsh_preset_decoy(dsh_home: &Path, marker: &str) -> PathBuf {
     path
 }
 
-struct DshObservation {
-    request_line: String,
-    rpc_method: Option<String>,
-    cookie_valid: bool,
-}
-
-struct FakeDsh {
-    base_url: String,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Result<Vec<DshObservation>, String>>>,
-}
-
-impl FakeDsh {
-    fn start(secret: Vec<u8>, preset_id: &str) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake DSH loopback");
-        listener
-            .set_nonblocking(true)
-            .expect("set fake DSH listener nonblocking");
-        let address = listener.local_addr().expect("read fake DSH address");
-        let authority = format!("127.0.0.1:{}", address.port());
-        let base_url = format!("http://{authority}");
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let preset_id = preset_id.to_string();
-        let worker = thread::spawn(move || {
-            let mut observations = Vec::new();
-            while !worker_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => observations.push(serve_fake_dsh_request(
-                        stream, &authority, &secret, &preset_id,
-                    )?),
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            || error.raw_os_error() == Some(10035) =>
-                    {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "accept fake DSH request failed: {error} (raw_os_error={:?})",
-                            error.raw_os_error()
-                        ));
-                    }
-                }
-            }
-            Ok(observations)
-        });
-        Self {
-            base_url,
-            stop,
-            worker: Some(worker),
-        }
-    }
-
-    fn finish(mut self) -> Result<Vec<DshObservation>, String> {
-        self.stop_and_join()
-    }
-
-    fn stop_and_join(&mut self) -> Result<Vec<DshObservation>, String> {
-        self.stop.store(true, Ordering::Relaxed);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let Some(worker) = self.worker.as_ref() else {
-                return Err("fake DSH worker was already joined".to_string());
-            };
-            if worker.is_finished() {
-                return self
-                    .worker
-                    .take()
-                    .expect("finished fake DSH worker is present")
-                    .join()
-                    .map_err(|_| "fake DSH worker panicked".to_string())?;
-            }
-            if Instant::now() >= deadline {
-                // The worker has stop set and accepted-socket reads are timed, so detach only
-                // after the test's bounded cleanup window rather than blocking forever.
-                self.worker.take();
-                return Err("fake DSH worker did not stop before cleanup deadline".to_string());
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-impl Drop for FakeDsh {
-    fn drop(&mut self) {
-        let _ = self.stop_and_join();
-    }
-}
-
 #[derive(Debug)]
 struct StickerOneBotObservation {
     method: String,
@@ -5345,144 +5254,6 @@ fn serve_fake_sticker_onebot_request(
         authorization,
         body,
     })
-}
-
-fn serve_fake_dsh_request(
-    stream: TcpStream,
-    authority: &str,
-    secret: &[u8],
-    preset_id: &str,
-) -> Result<DshObservation, String> {
-    stream
-        .set_nonblocking(false)
-        .map_err(|_| "set fake DSH stream blocking".to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .map_err(|_| "set fake DSH request timeout".to_string())?;
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    reader
-        .read_line(&mut request_line)
-        .map_err(|_| "read fake DSH request line".to_string())?;
-    let mut headers = std::collections::HashMap::new();
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|_| "read fake DSH headers".to_string())?;
-        if read == 0 {
-            return Err("fake DSH request ended before headers".to_string());
-        }
-        if line == "\r\n" {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim().to_ascii_lowercase();
-            let value = value.trim().to_string();
-            if name == "content-length" {
-                content_length = value.parse().unwrap_or(0);
-            }
-            headers.insert(name, value);
-        }
-    }
-    let mut body = vec![0; content_length];
-    reader
-        .read_exact(&mut body)
-        .map_err(|_| "read fake DSH request body".to_string())?;
-    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let rpc_method = request
-        .get("method")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let cookie_valid = headers
-        .get("cookie")
-        .map(|cookie| verify_dsh_cookie(authority, cookie, secret))
-        .unwrap_or(false);
-    let request_line = request_line.trim().to_string();
-    let valid_call = cookie_valid
-        && request_line.starts_with("POST /api/agentPresets/list ")
-        && request.get("type").and_then(Value::as_str) == Some("client-request")
-        && rpc_method.as_deref() == Some("agentPresets/list");
-    let status = if valid_call {
-        "200 OK"
-    } else {
-        "401 Unauthorized"
-    };
-    let response_body = if valid_call {
-        json!({
-            "type": "server-response",
-            "rpcId": request.get("rpcId").cloned().unwrap_or(Value::Null),
-            "result": {
-                "ok": true,
-                "value": { "presets": [{ "id": preset_id, "trust": "fixture" }] }
-            }
-        })
-        .to_string()
-    } else {
-        String::new()
-    };
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
-        response_body.len()
-    );
-    reader
-        .get_mut()
-        .write_all(response.as_bytes())
-        .map_err(|_| "write fake DSH response".to_string())?;
-    Ok(DshObservation {
-        request_line,
-        rpc_method,
-        cookie_valid,
-    })
-}
-
-fn verify_dsh_cookie(authority: &str, cookie: &str, secret: &[u8]) -> bool {
-    let Some((name, value)) = cookie.split_once('=') else {
-        return false;
-    };
-    let expected_name = format!(
-        "dsh-auth-{}",
-        URL_SAFE_NO_PAD.encode(Sha256::digest(authority.as_bytes()))
-    );
-    if name != expected_name {
-        return false;
-    }
-    let mut pieces = value.split('.');
-    if pieces.next() != Some("v1") {
-        return false;
-    }
-    let Some(payload) = pieces.next() else {
-        return false;
-    };
-    let Some(signature) = pieces.next() else {
-        return false;
-    };
-    if pieces.next().is_some() {
-        return false;
-    }
-    let Ok(signature) = URL_SAFE_NO_PAD.decode(signature) else {
-        return false;
-    };
-    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
-        return false;
-    };
-    mac.update(payload.as_bytes());
-    if mac.verify_slice(&signature).is_err() {
-        return false;
-    }
-    URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-        .and_then(|claims| {
-            claims
-                .get("authority")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .as_deref()
-        == Some(authority)
 }
 
 #[test]
@@ -5887,7 +5658,7 @@ fn memory_write_search_forget_and_index_stay_in_each_live_console_root() {
 }
 
 #[test]
-fn preset_routes_use_selected_dsh_credentials_sources_backups_and_user_copies() {
+fn preset_routes_use_selected_sources_backups_and_user_copies() {
     let workspace = FixtureWorkspace::new("presets");
     let root_a = workspace.root("console A");
     let root_b = workspace.root("console B");
@@ -5895,33 +5666,24 @@ fn preset_routes_use_selected_dsh_credentials_sources_backups_and_user_copies() 
     let token_b = "public-preset-console-token-b";
     let agent_a = "public-preset-agent-token-a";
     let agent_b = "public-preset-agent-token-b";
-    let selected_secret_a = [0x2a; 32];
-    let selected_secret_b = [0x6b; 32];
-    let legacy_secret_a = [0x31; 32];
-    let legacy_secret_b = [0x72; 32];
-
-    let selected_dsh_a = FakeDsh::start(selected_secret_a.to_vec(), "selected-preset-a");
-    let selected_dsh_b = FakeDsh::start(selected_secret_b.to_vec(), "selected-preset-b");
-    let legacy_dsh_a = FakeDsh::start(legacy_secret_a.to_vec(), "legacy-preset-a");
-    let legacy_dsh_b = FakeDsh::start(legacy_secret_b.to_vec(), "legacy-preset-b");
 
     let dsh_home_a = prepare_runtime_root(
         &root_a,
         token_a,
         agent_a,
-        &selected_dsh_a.base_url,
-        &legacy_dsh_a.base_url,
-        Some(&selected_secret_a),
-        Some(&legacy_secret_a),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        None,
+        None,
     );
     let dsh_home_b = prepare_runtime_root(
         &root_b,
         token_b,
         agent_b,
-        &selected_dsh_b.base_url,
-        &legacy_dsh_b.base_url,
-        Some(&selected_secret_b),
-        Some(&legacy_secret_b),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        None,
+        None,
     );
 
     let original_a = valid_preset_content("preset-owner-A");
@@ -5941,71 +5703,6 @@ fn preset_routes_use_selected_dsh_credentials_sources_backups_and_user_copies() 
     let console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
     let console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
     assert_ne!(console_a.port, console_b.port);
-
-    let wrong_token = http_request(
-        console_a.port,
-        "GET",
-        "/api/presets",
-        Some(token_b),
-        None,
-        None,
-    )
-    .expect("reject B token at console A");
-    expect_json(wrong_token, 401, "cross-console token");
-
-    for (process, token, expected_id) in [
-        (&console_a, token_a, "selected-preset-a"),
-        (&console_b, token_b, "selected-preset-b"),
-    ] {
-        let response = http_request(process.port, "GET", "/api/presets", Some(token), None, None)
-            .expect("list presets through selected fake DSH");
-        let response = expect_json(response, 200, "selected DSH preset list");
-        assert_eq!(response["presets"][0]["id"], expected_id);
-        assert_eq!(response["presets"][0]["trust"], "fixture");
-    }
-
-    fs::remove_file(root_a.join("user/dsh/.credentials.yaml"))
-        .expect("remove only selected A DSH credentials");
-    let missing_credentials = http_request(
-        console_a.port,
-        "GET",
-        "/api/presets",
-        Some(token_a),
-        None,
-        None,
-    )
-    .expect("request presets with selected A credentials missing");
-    let missing_credentials = expect_json(
-        missing_credentials,
-        500,
-        "missing selected A DSH credentials",
-    );
-    assert!(!missing_credentials
-        .to_string()
-        .contains(&dsh_home_a.to_string_lossy().to_string()));
-    assert!(!missing_credentials
-        .to_string()
-        .contains(&root_a.to_string_lossy().to_string()));
-
-    fs::write(
-        root_a.join("user/dsh/.credentials.yaml"),
-        "secret: not-a-valid-signing-key\n",
-    )
-    .expect("write malformed selected A DSH credentials");
-    let malformed_credentials = http_request(
-        console_a.port,
-        "GET",
-        "/api/presets",
-        Some(token_a),
-        None,
-        None,
-    )
-    .expect("request presets with malformed selected A credentials");
-    expect_json(
-        malformed_credentials,
-        500,
-        "malformed selected A DSH credentials",
-    );
 
     let invalid_preset = http_request(
         console_a.port,
@@ -6218,37 +5915,6 @@ fn preset_routes_use_selected_dsh_credentials_sources_backups_and_user_copies() 
     assert_eq!(
         expect_json(final_b, 200, "B after selected A source errors")["content"],
         original_b
-    );
-
-    let selected_requests_a = selected_dsh_a.finish().expect("join selected DSH A");
-    let selected_requests_b = selected_dsh_b.finish().expect("join selected DSH B");
-    let legacy_requests_a = legacy_dsh_a.finish().expect("join fallback DSH A");
-    let legacy_requests_b = legacy_dsh_b.finish().expect("join fallback DSH B");
-    for (requests, expected_path) in [
-        (&selected_requests_a, "/api/agentPresets/list"),
-        (&selected_requests_b, "/api/agentPresets/list"),
-    ] {
-        assert_eq!(
-            requests.len(),
-            1,
-            "each selected DSH should receive one list call"
-        );
-        assert!(
-            requests[0].cookie_valid,
-            "selected credentials must sign the fake RPC"
-        );
-        assert_eq!(requests[0].rpc_method.as_deref(), Some("agentPresets/list"));
-        assert!(requests[0]
-            .request_line
-            .starts_with(&format!("POST {expected_path} ")));
-    }
-    assert!(
-        legacy_requests_a.is_empty(),
-        "A must not use the legacy DSH endpoint"
-    );
-    assert!(
-        legacy_requests_b.is_empty(),
-        "B must not use the legacy DSH endpoint"
     );
 }
 

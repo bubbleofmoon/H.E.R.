@@ -440,11 +440,16 @@ pub fn delete(context: &RuntimeContext, body: &Value, authority: Authority<'_>) 
 
 pub fn assign(context: &RuntimeContext, body: &Value, authority: Authority<'_>) -> Result<Value, Failure> {
     let (target, wanted) = assignment(body)?;
-    let keys: Vec<String> = crate::session_map::all(context)
+    let mut keys: Vec<String> = crate::session_map::all(context)
         .map_err(|error| (503, error))?
         .into_iter()
         .map(|(key, _)| key)
         .collect();
+    for key in crate::harness::conversations(context).map_err(|error| (503, error))? {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
     // Every conversation whose persona changed, plus any whose earlier re-brief failed, is due:
     // `rebriefDue` {key: stamp} survives a failed or interrupted re-brief, so any later assignment
     // (repeating the same one included) re-runs it.
@@ -508,9 +513,24 @@ pub fn assign(context: &RuntimeContext, body: &Value, authority: Authority<'_>) 
 /// compaction does (`briefing_delivery::next_generation`): its next wake carries a full briefing;
 /// memory and history stay. Without a mapped session the next wake starts a fresh one anyway.
 pub(crate) fn rebrief(context: &RuntimeContext, key: &str) -> Result<bool, String> {
-    let Some(sid) = crate::session_map::lookup(context, key)? else { return Ok(false) };
-    let Some(epoch) = crate::conversation_state::read_agent_token(context, key)? else { return Ok(false) };
-    crate::session_map::update_context(context, key, &sid, &epoch, crate::briefing_delivery::next_generation)
+    let Some(epoch) = crate::conversation_state::read_agent_token(context, key)? else {
+        return Ok(false);
+    };
+    if let Some(sid) = crate::session_map::lookup(context, key)? {
+        return crate::session_map::update_context(
+            context,
+            key,
+            &sid,
+            &epoch,
+            crate::briefing_delivery::next_generation,
+        );
+    }
+    let _social = crate::conversation_state::acquire(context).map_err(|(_, e)| e)?;
+    if crate::conversation_state::read_agent_token(context, key)?.as_deref() != Some(epoch.as_str())
+    {
+        return Ok(false);
+    }
+    crate::harness::has_briefing(context, key, &crate::send_outbox::token_epoch(&epoch))
 }
 
 /// `{default: id|null}` or `{conversation: key, persona: id|null}`.

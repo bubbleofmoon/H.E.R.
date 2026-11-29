@@ -135,10 +135,6 @@ pub fn with_blacklist(context: &crate::runtime::RuntimeContext, cfg: &Value) -> 
     result
 }
 
-pub fn strip_text_with_runtime(context: &crate::runtime::RuntimeContext, text: &str, cfg: &Value) -> String {
-    strip_text(text, &with_blacklist(context, cfg))
-}
-
 pub fn strip_text(text: &str, cfg: &Value) -> String {
     redact_snapshot(text, cfg).unwrap_or_else(|| strip_from_model_text(text, cfg))
 }

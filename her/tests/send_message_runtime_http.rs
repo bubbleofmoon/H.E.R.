@@ -113,13 +113,7 @@ fn fixture_root(
     )
     .expect("write selected state");
     fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).expect("write selected mode");
-    crate::support::write_dependencies(
-        &root,
-        crate::support::CLOSED,
-        "http://127.0.0.1:2",
-        onebot_url,
-        None,
-    );
+    crate::support::write_dependencies(&root, "http://127.0.0.1:2", onebot_url, None);
     FixtureRoot(root)
 }
 

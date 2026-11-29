@@ -11,13 +11,11 @@ import {
 } from 'lucide-react';
 import {
   PendingItem,
-  PresetOption,
   StatusDetail,
   TokenSeriesResponse,
   TokenSummaryResponse,
   fetchInboundGaps,
   fetchPendingDetailed,
-  fetchPresetsOptional,
   fetchStatusDetail,
   fetchTokenSeries24h,
   fetchTokenSummary,
@@ -56,8 +54,6 @@ export const OverviewPage: React.FC = () => {
   const [partialError, setPartialError] = useState<string | null>(null);
   const [status, setStatus] = useState<StatusDetail | null>(null);
   const [pending, setPending] = useState<PendingItem[]>([]);
-  const [presets, setPresets] = useState<PresetOption[]>([]);
-  const [presetsAvailable, setPresetsAvailable] = useState(false);
   const [series24h, setSeries24h] = useState<TokenSeriesResponse | null>(null);
   const [tokenSummary, setTokenSummary] = useState<TokenSummaryResponse | null>(null);
   const [pausedTurnCount, setPausedTurnCount] = useState(0);
@@ -83,11 +79,10 @@ export const OverviewPage: React.FC = () => {
     const seq = ++loadSeqRef.current;
     if (!quiet) setLoading(true);
 
-    const [statusRes, pendingRes, presetsRes, seriesRes, summaryRes, turnsRes, gapsRes] =
+    const [statusRes, pendingRes, seriesRes, summaryRes, turnsRes, gapsRes] =
       await Promise.allSettled([
         fetchStatusDetail(),
         fetchPendingDetailed(),
-        fetchPresetsOptional(),
         fetchTokenSeries24h(),
         fetchTokenSummary(),
         fetchTurns(),
@@ -114,13 +109,6 @@ export const OverviewPage: React.FC = () => {
       setPending(pendingRes.value.pending);
     } else {
       failedSources.push('待处理队列');
-    }
-
-    if (presetsRes.status === 'fulfilled') {
-      setPresetsAvailable(presetsRes.value.available);
-      setPresets(presetsRes.value.presets);
-    } else {
-      failedSources.push('代理预设');
     }
 
     if (seriesRes.status === 'fulfilled') {
@@ -308,9 +296,6 @@ export const OverviewPage: React.FC = () => {
             <Badge tone={status?.snowluma?.connected ? 'success' : 'warn'}>
               {status?.snowluma?.connected ? 'QQ 网关已连接' : 'QQ 网关未知/断开'}
             </Badge>
-            <Badge tone={status?.dshReady ? 'success' : 'neutral'}>
-              {status?.dshReady ? 'DSH 就绪' : 'DSH 待机'}
-            </Badge>
           </div>
           <div className="mt-2 truncate text-[11px] text-[var(--text-secondary)]">
             {status?.snowluma?.hint ||
@@ -431,7 +416,7 @@ export const OverviewPage: React.FC = () => {
 
                   {item.status === 'outcome-unknown' ? (
                     <div className="rounded border border-rose-300 bg-[var(--danger-soft)]/50 p-2.5 text-[11px] text-[var(--danger)] dark:border-rose-900">
-                      回执结果不明：请先在 DSH 核对实际执行结果，或点击上方「检视会话」进入恢复与队列重置会话；此时无法直接通过回复批准或拒绝来结算。
+                      回执结果不明：请先核对实际执行结果，或点击上方「检视会话」进入恢复与队列重置会话；此时无法直接通过回复批准或拒绝来结算。
                     </div>
                   ) : (
                     <>
@@ -571,34 +556,16 @@ export const OverviewPage: React.FC = () => {
               {modeDraft === 'closed-agent' && (
                 <label className="block space-y-1">
                   <span className="text-[var(--text-secondary)]">管理员代理预设</span>
-                  {presetsAvailable && presets.length > 0 ? (
-                    <select
-                      value={presetDraft}
-                      onChange={(e) => {
-                        modeTouchedRef.current = true;
-                        setPresetDraft(e.target.value);
-                      }}
-                      className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    >
-                      <option value="">（默认预设）</option>
-                      {presets.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.id} ({p.trust})
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      value={presetDraft}
-                      onChange={(e) => {
-                        modeTouchedRef.current = true;
-                        setPresetDraft(e.target.value);
-                      }}
-                      placeholder="可选预设 ID（DSH 未连时手动输入）"
-                      className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    />
-                  )}
+                  <input
+                    type="text"
+                    value={presetDraft}
+                    onChange={(e) => {
+                      modeTouchedRef.current = true;
+                      setPresetDraft(e.target.value);
+                    }}
+                    placeholder="可选预设 ID"
+                    className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  />
                 </label>
               )}
 

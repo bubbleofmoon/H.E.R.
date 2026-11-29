@@ -1,29 +1,17 @@
-// Disposable DSH process boundary: generated MCP children and the actual digest entry.
+// Disposable bridge process boundary: generated MCP children and the actual digest entry.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
-import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { developmentRoot } from '../fixture-paths.mjs';
 
-const [exe, runtime, root, support, port] = process.argv.slice(2);
+const [exe, runtime, root, _support, port] = process.argv.slice(2);
 developmentRoot(runtime, exe);
 developmentRoot(root, exe);
 
-const require = createRequire(path.join(support, 'package.json'));
-const yaml = require('js-yaml');
 const children = new Set();
-const run = (program, args, env = process.env) => new Promise((resolve, reject) => {
-  const child = spawn(program, args, { windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  children.add(child);
-  let out = '', err = '';
-  child.stdout.on('data', b => out += b); child.stderr.on('data', b => err += b);
-  const timer = setTimeout(() => { child.kill(); reject(Error('fixture child timeout')); }, 30000);
-  child.on('error', reject);
-  child.on('close', code => { clearTimeout(timer); children.delete(child); code === 0 ? resolve(out) : reject(Error(`child exit ${code}: ${err}`)); });
-});
 let prompts = 0;
 const server = http.createServer((req, res) => {
   const chunks = [];
@@ -31,7 +19,7 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     if (req.url === '/api/status' || req.url === '/get_login_info') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(req.url === '/api/status' ? { mode: 'chat', dshReady: true } : { status: 'ok', retcode: 0, data: { user_id: 1, nickname: 'synthetic' } }));
+      res.end(JSON.stringify(req.url === '/api/status' ? { mode: 'chat' } : { status: 'ok', retcode: 0, data: { user_id: 1, nickname: 'synthetic' } }));
       return;
     }
     if (req.url === '/fixture-web') {
@@ -52,14 +40,15 @@ const server = http.createServer((req, res) => {
 await new Promise(r => server.listen(process.argv.includes('--fake-console') ? Number(port) : 0, '127.0.0.1', r));
 const endpoint = `http://127.0.0.1:${server.address().port}`;
 if (process.argv.includes('--fake-console')) {
-  fs.writeFileSync(path.join(runtime, 'dependencies.json'), JSON.stringify({ dsh: endpoint, model: endpoint, onebot: endpoint, onebot_ws: endpoint.replace('http:', 'ws:') }));
+  fs.writeFileSync(path.join(runtime, 'dependencies.json'), JSON.stringify({ model: endpoint, onebot: endpoint, onebot_ws: endpoint.replace('http:', 'ws:') }));
 }
 const mcp = [];
 try {
-  const profile = path.join(root, 'generated-mcp.yml');
-  await run(exe, ['dsh-mcp-config', '--patch-file', profile, '--bridge-exe', exe, '--runtime-root', runtime, '--console-port', port]);
-  const entries = yaml.load(profile ? fs.readFileSync(profile, 'utf8') : '').flatMap(row => row.insert);
-  assert.equal(entries.length, 3);
+  const entries = [
+    { config: { serverName: 'snowluma', command: exe, args: ['--mcp-serve', '--runtime-root', runtime, '--console-port', port] } },
+    { config: { serverName: 'snowluma-host', command: exe, args: ['--mcp-host-serve', '--runtime-root', runtime, '--console-port', port] } },
+    { config: { serverName: 'web-search-safe', command: exe, args: ['--mcp-web-search-serve', '--runtime-root', runtime, '--console-port', port] } },
+  ];
   for (const { config } of entries) {
     const env = { ...process.env, PATH: path.join(root, 'fake-curl') + path.delimiter + process.env.PATH,
       RELPROOF_CURL_URL: endpoint + '/fixture-web' };
@@ -77,7 +66,7 @@ try {
       const answer = await Promise.race([lines.next(), new Promise((_, reject) => { timer = setTimeout(() => reject(Error(`MCP response timeout: ${config.serverName}/${method}; ${diagnostics}`)), 20000); })]).finally(() => clearTimeout(timer));
       assert(!answer.done); const row = JSON.parse(answer.value); assert.equal(row.id, id); assert(!row.error, JSON.stringify(row)); return row.result;
     };
-    await request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fake-dsh-release', version: '1' } });
+    await request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fake-mcp-release', version: '1' } });
     const list = await request('tools/list', {}); assert(list.tools.length > 0);
     const name = { snowluma: 'qq_status', 'snowluma-host': 'snowluma_status', 'web-search-safe': 'web_fetch' }[config.serverName];
     const answer = await request('tools/call', { name, arguments: name === 'web_fetch' ? { url: 'http://93.184.215.14/' } : {} });
@@ -88,7 +77,7 @@ try {
     mcp.push(config.serverName);
   }
   const selected = path.join(root, 'digest-runtime');
-  for (const dir of ['config', 'data', 'resources', 'user/dsh']) fs.mkdirSync(path.join(selected, dir), { recursive: true });
+  for (const dir of ['config', 'data', 'resources']) fs.mkdirSync(path.join(selected, dir), { recursive: true });
   const reservation = http.createServer();
   await new Promise(r => reservation.listen(0, '127.0.0.1', r));
   const digestPort = reservation.address().port;
@@ -98,8 +87,7 @@ try {
     memory: { autoFlush: { enabled: true } }, harness: { model: 'synthetic-digest-model' }, tasks: { nodePath: path.join(selected, 'missing-node') } }));
   fs.writeFileSync(path.join(selected, 'config/harness-api-key'), 'synthetic-digest-key');
   fs.writeFileSync(path.join(selected, 'data/social-v2.json'), JSON.stringify({ conversations: { 'group:7': { agentToken: 'synthetic', recentMessages: [{ seq: 1, sender: 'synthetic', userId: '5', text: 'synthetic digest evidence', isSelf: false }] } } }));
-  fs.writeFileSync(path.join(selected, 'dependencies.json'), JSON.stringify({ dsh: endpoint, model: endpoint, onebot: endpoint }));
-  fs.copyFileSync(path.join(runtime, 'user/dsh/.credentials.yaml'), path.join(selected, 'user/dsh/.credentials.yaml'));
+  fs.writeFileSync(path.join(selected, 'dependencies.json'), JSON.stringify({ model: endpoint, onebot: endpoint }));
   const consoleChild = spawn(exe, ['--console-serve', '--console-port', String(digestPort), '--runtime-root', selected],
     { windowsHide: true, stdio: 'ignore' });
   children.add(consoleChild);

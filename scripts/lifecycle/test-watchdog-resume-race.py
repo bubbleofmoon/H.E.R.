@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-watchdog-resume-') as tmp:
     for root in (runtime,other):
         for name in ('config','data/logs','resources'): (root/name).mkdir(parents=True,exist_ok=True)
         (root/'data/social-v2.json').write_text('{}')
-        (root/'dependencies.json').write_text('{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
+        (root/'dependencies.json').write_text('{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
     with socket.socket() as sock:

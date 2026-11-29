@@ -1224,10 +1224,7 @@ fn build_backend_entries(
 ) -> Result<Vec<BackendEntry>, BackendError> {
     let list = configured_backends(cfg);
     if list.is_empty() {
-        return Ok(vec![BackendEntry::Ready(Box::new(DshBackend {
-            id: "dsh".into(),
-            model: String::new(),
-        }))]);
+        return Ok(Vec::new());
     }
     let has_cli = list
         .iter()
@@ -1248,10 +1245,6 @@ fn build_backend_entries(
         }
         let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("cli");
         match kind {
-            "dsh" => entries.push(BackendEntry::Ready(Box::new(DshBackend {
-                id,
-                model: item.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            }))),
             "cli" => match CliBackend::from_config_with_snapshot(
                 context,
                 model_snapshot.as_ref(),
@@ -1263,7 +1256,7 @@ fn build_backend_entries(
             },
             other => {
                 return Err(BackendError::Config(format!(
-                    "后端 {id} 的 kind={other} 不支持（只认 dsh / cli）"
+                    "后端 {id} 的 kind={other} 不支持（只认 cli）"
                 )))
             }
         }
@@ -1280,9 +1273,8 @@ impl Registry {
     /// 从 `config.json` 的 `backends` 段构建。
     ///
     /// 配置形态（两种都支持，保持向后兼容）：
-    ///   "backends": {"default": "dsh", "list": [{"id": "...", "kind": "cli", "cmd": "..."}]}
+    ///   "backends": {"list": [{"id": "...", "kind": "cli", "cmd": "..."}]}
     ///   "backends": [{"id": "...", ...}]
-    /// 没配时回落到单元素 ["dsh"]。
     pub fn from_config_with_runtime(
         context: &RuntimeContext,
         cfg: &Value,
@@ -1306,47 +1298,16 @@ impl Registry {
     }
 }
 
-/// DSH 后端：真正的实现在 `pipeline` 里（RPC + WS 事件流）。
-/// 这里只做一层薄适配，避免在抽象层里重写一遍传输逻辑。
-pub struct DshBackend {
-    pub id: String,
-    pub model: String,
-}
-
-impl Backend for DshBackend {
-    fn id(&self) -> &str {
-        &self.id
-    }
-    fn kind(&self) -> &'static str {
-        "dsh"
-    }
-    fn available(&self) -> bool {
-        // DSH 是本地服务，真正的可达性检查在 pipeline 里；这里不当瓶颈。
-        true
-    }
-    fn describe(&self) -> Value {
-        json!({
-            "id": self.id,
-            "kind": "dsh",
-            "model": self.model,
-            "available": true,
-        })
-    }
-    fn ask(&self, _req: &BackendRequest) -> Result<BackendReply, BackendError> {
-        // 需要在 async 运行时里跑 RPC；trait 保持同步签名，所以这里明确拒绝，
-        // 由调用方（pipeline::ask_with_failover）直接走 DSH 原生通道。
-        Err(BackendError::Config(
-            "DSH 后端请在 pipeline 里直连，不要经由同步 trait".into(),
-        ))
+fn cli_fallback_refusal(cfg: &Value) -> Option<String> {
+    if cfg.pointer("/backends/failoverFallback") == Some(&Value::Bool(true)) {
+        None
+    } else {
+        Some("CLI 兜底未启用（需显式配置 backends.failoverFallback = true）".into())
     }
 }
 
 #[cfg(test)]
-/// DSH 全挂之后，按 `backends` 配置依次试 CLI 后端。
-///
-/// **同步**函数，故意不写成 async：`Backend::ask` 本来就是"等子进程跑完"，
-/// 但这条路径本来就是"DSH 全挂了"的兜底，阻塞一小会儿比给整个 Registry
-/// 加 Send 约束划算。正常回合走不到这里。
+/// 按 `backends` 配置依次试 CLI 后端。
 pub fn cli_fallback_with_runtime(
     context: &RuntimeContext,
     cfg: &Value,
@@ -1366,9 +1327,9 @@ pub fn cli_fallback_with_runtime_reporting(
     timeout_s: u64,
     mut report: impl FnMut(&str, &str),
 ) -> Result<(String, String), String> {
-    // Opt-in only (ticket 25, user decision): a CLI backend may run on another account, so the DSH-failed fallback
+    // Opt-in only (ticket 25, user decision): a CLI backend may run on another account, so fallback
     // never starts one unless `backends.failoverFallback` is true.
-    if let Some(refusal) = crate::failover::cli_fallback_refusal(cfg) {
+    if let Some(refusal) = cli_fallback_refusal(cfg) {
         return Err(refusal);
     }
     let entries = build_backend_entries(context, cfg).map_err(|e| e.message().to_string())?;
@@ -1383,7 +1344,7 @@ pub fn cli_fallback_with_runtime_reporting(
             }
         };
         if b.kind() != "cli" {
-            continue; // dsh 候选上面已经试过了
+            continue;
         }
         if !b.available() {
             report(b.id(), "CLI backend unavailable");
@@ -2123,22 +2084,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_defaults_to_dsh() {
-        let (_root, context) = backend_test_context("default-dsh");
+    fn registry_defaults_to_empty_when_unconfigured() {
+        let (_root, context) = backend_test_context("default-empty");
         let cfg = json!({});
         let reg = Registry::from_config_with_runtime(&context, &cfg).unwrap();
-        assert_eq!(reg.ids(), vec!["dsh".to_string()]);
+        assert!(reg.ids().is_empty());
     }
 
     #[test]
     fn registry_parses_object_and_array_forms() {
         let (_root, context) = backend_test_context("obj-arr");
         let obj = json!({"backends": {"default": "oc", "list": [
-            {"id": "oc", "kind": "cli", "cmd": "opencode", "args": ["run"]},
-            {"id": "dsh", "kind": "dsh", "model": "deepseek-flash"}
+            {"id": "oc", "kind": "cli", "cmd": "opencode", "args": ["run"]}
         ]}});
         let reg = Registry::from_config_with_runtime(&context, &obj).unwrap();
-        assert_eq!(reg.ids(), vec!["oc".to_string(), "dsh".to_string()]);
+        assert_eq!(reg.ids(), vec!["oc".to_string()]);
 
         let arr = json!({"backends": [{"id": "a", "kind": "cli", "cmd": "x"}]});
         assert_eq!(Registry::from_config_with_runtime(&context, &arr).unwrap().ids(), vec!["a".to_string()]);

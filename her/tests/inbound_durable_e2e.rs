@@ -76,18 +76,7 @@ fn write_fixture(root: &Path, ws_url: &str, onebot_url: &str, owner: Option<i64>
         .to_string(),
     )
     .expect("write selected social state");
-    fs::write(
-        root.join("user/dsh/.credentials.yaml"),
-        "secret: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
-    )
-    .expect("write synthetic DSH credential");
-    crate::support::write_dependencies(
-        root,
-        "http://127.0.0.1:9",
-        "http://127.0.0.1:9",
-        onebot_url,
-        Some(ws_url),
-    );
+    crate::support::write_dependencies(root, "http://127.0.0.1:9", onebot_url, Some(ws_url));
 }
 
 /// 假网关 WebSocket 的脚本步骤。每个连接按顺序执行一组步骤，最后关闭连接以触发 her 重连。

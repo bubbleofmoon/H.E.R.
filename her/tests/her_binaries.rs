@@ -156,7 +156,11 @@ fn desktop_logon_uses_a_per_user_hidden_gui_command_and_preserves_other_entries(
     )
     .unwrap();
     std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
-    std::fs::write(root.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}"#).unwrap();
+    std::fs::write(
+        root.join("dependencies.json"),
+        r#"{"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}"#,
+    )
+    .unwrap();
     let store = root.join("data/desktop-run.json");
     std::fs::write(&store, r#"{"OtherApp":"keep this startup entry"}"#).unwrap();
     let mut previous = None;
@@ -254,7 +258,11 @@ fn desktop_logon_rejects_commands_over_260_utf16_units_before_writing() {
     )
     .unwrap();
     std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
-    std::fs::write(root.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}"#).unwrap();
+    std::fs::write(
+        root.join("dependencies.json"),
+        r#"{"model":"http://127.0.0.1:2","onebot":"http://127.0.0.1:3"}"#,
+    )
+    .unwrap();
     let store = root.join("data/desktop-run.json");
     let original = r#"{"OtherApp":"keep","HERDesktop":"previous"}"#;
     for limit in [261, 260] {

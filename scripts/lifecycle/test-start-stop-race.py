@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-start-stop-') as tmp:
     (root/'config/config.json').write_text(json.dumps({'consoleToken':'fixture-token','consolePort':port,
         'backends':{'mcpRustBridge':True},'rollout':{'rustGroups':[]}}))
     (root/'data/social-v2.json').write_text('{}')
-    (root/'dependencies.json').write_text('{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
+    (root/'dependencies.json').write_text('{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
     # The gate is held the way a real console holds it: the OS lock plus an owner marker naming a live
     # her process (a console on another synthetic root). A bare lock is an unidentifiable owner, which
     # stop refuses by design.
@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-start-stop-') as tmp:
         sock.bind(('127.0.0.1',0)); other_port=sock.getsockname()[1]
     (other/'config/config.json').write_text(json.dumps({'consoleToken':'fixture-token','consolePort':other_port}))
     (other/'data/social-v2.json').write_text('{}')
-    (other/'dependencies.json').write_text('{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
+    (other/'dependencies.json').write_text('{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
     holder=starter=stopper=gate=None
     notify=-1
     def kill_group(process):

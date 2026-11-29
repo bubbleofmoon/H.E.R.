@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{compact_jsonl, now_ms, plan_appends, Ledger};
+use super::{compact_jsonl, now_ms, Ledger};
 #[cfg(test)]
 use super::{order_merged, read_rows};
 use crate::pricing::PriceTable;
@@ -56,17 +56,6 @@ impl LedgerStorage {
     #[cfg(test)]
     pub(crate) fn append_record_to_durable(path: &str, record: &Value) -> Result<(), String> {
         append_record_at(Path::new(path), record, true, None)
-    }
-
-    /// Read the merged runtime ledger, filter `candidates` via pure `plan_appends`, and append
-    /// only new records.
-    pub fn append_planned(context: &RuntimeContext, candidates: &[Value]) -> Result<usize, String> {
-        let existing = Self::load_all_for_runtime(context)?;
-        let fresh = plan_appends(&existing, candidates);
-        for row in &fresh {
-            Self::append_record_for_runtime(context, row)?;
-        }
-        Ok(fresh.len())
     }
 
     /// Load a single file into a `Ledger` (test helper).

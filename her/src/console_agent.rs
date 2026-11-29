@@ -1652,19 +1652,13 @@ pub(super) fn route(caller: &front::VerifiedCaller, req: &Request) -> Option<(u1
 /// administrator fields (owner, allow-lists, activity).
 pub(super) fn finish_status(caller: &front::VerifiedCaller, mut payload: Value) -> Value {
     let context = &caller.context;
-    let cfg = &caller.config;
     let mode = current_mode_for(context).unwrap_or_else(|_| "reserved2".to_string());
     let role = read_role_state(context).unwrap_or_else(|_| json!({}));
     let role_name = role.get("role").cloned().unwrap_or(Value::Null);
     let role_mode = role.get("mode").cloned().unwrap_or_else(|| json!("active"));
     if caller.is_agent() {
-        // JS checkDsh uses settings.describe success, not socket reachability or credentials alone.
-        let dsh_ready = dsh_rpc_for(context, cfg)
-            .and_then(|rpc| rpc.call("settings/describe", json!({})))
-            .is_ok();
         return json!({
             "mode": mode, "role": role_name, "roleMode": role_mode,
-            "dshReady": dsh_ready,
             "socialV2Paused": payload.get("socialV2Paused").cloned().unwrap_or(json!(false)),
         });
     }
@@ -1673,13 +1667,7 @@ pub(super) fn finish_status(caller: &front::VerifiedCaller, mut payload: Value) 
     payload["roleMode"] = role_mode;
     // Administrator-only: the summary carries other conversations' text.
     payload["activity"] = json!(crate::activity::tail(context, 100));
-    // JS `dshReady` and `snowlumaHealthSnapshot()`: the live bridge's own view, published beside its heartbeat. Without a
-    // fresh snapshot (no live bridge is running) nothing is known: not ready (JS starts `dshReady` false until the first
-    // check passes) and an unknown gateway. The administrator status never calls DSH itself.
-    let (dsh_ready, snowluma) = crate::dsh_health::published_status(context)
-        .unwrap_or_else(|| (false, crate::gateway_health::unknown_json()));
-    payload["dshReady"] = json!(dsh_ready);
-    payload["snowluma"] = snowluma;
+    payload["snowluma"] = crate::gateway_health::published_status(context);
     payload
 }
 

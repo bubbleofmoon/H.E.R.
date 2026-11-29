@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-restart-') as tmp:
     (root / 'config/config.json').write_text(json.dumps({'consoleToken':'fixture-token','consolePort':port,
         'backends':{'mcpRustBridge':True},'rollout':{'rustGroups':[]}}))
     (root / 'data/social-v2.json').write_text('{}')
-    (root / 'dependencies.json').write_text('{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
+    (root / 'dependencies.json').write_text('{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
     def request(method, path, body=None, extra=None):
         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
         headers = {'x-console-token':'fixture-token','Content-Type':'application/json','Origin':f'http://127.0.0.1:{port}'}

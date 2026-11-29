@@ -233,7 +233,7 @@ export interface SlangConfig {
   inferenceThresholds: number[];
   injectMax: number;
   autoResearch: boolean;
-  learnerFallbackDsh: boolean;
+  learnerFallbackHarness: boolean;
 }
 
 export interface SlangListResponse {
