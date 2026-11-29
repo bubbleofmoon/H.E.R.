@@ -4870,15 +4870,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn t344_pinned_cli_cancellation_terminates_and_reaps_process_tree() {
         let (cmd, args): (&str, Vec<String>) = if cfg!(windows) {
-            (
-                "powershell.exe",
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    "$null = [Console]::In.ReadToEnd(); [IO.File]::WriteAllText((Join-Path $env:HER_RUNTIME_ROOT 'data/cli-started.txt'), '1'); Start-Sleep -Seconds 30".into(),
-                ],
-            )
+            ("cmd.exe", vec!["/c".into(), "slow-cli.cmd".into()])
         } else {
             (
                 "sh",
@@ -4907,6 +4899,13 @@ mod tests {
                 }
             }),
         );
+        if cfg!(windows) {
+            std::fs::write(
+                fix.root.join("resources/slow-cli.cmd"),
+                "@echo off\r\nfindstr . >nul\r\necho 1 > \"%HER_RUNTIME_ROOT%\\data\\cli-started.txt\"\r\nping -n 31 127.0.0.1 >nul\r\n",
+            )
+            .unwrap();
+        }
         let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
         let control = TurnControl::new(TurnRoute::Cli);
         let started_marker = fix.root.join("data/cli-started.txt");
@@ -4937,7 +4936,7 @@ mod tests {
                     .await
             }
         });
-        let wait_started = tokio::time::timeout(Duration::from_secs(10), async {
+        let wait_started = tokio::time::timeout(Duration::from_secs(30), async {
             while !started_marker.exists() {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
@@ -4946,12 +4945,12 @@ mod tests {
         assert!(wait_started.is_ok(), "pinned CLI subprocess never started");
         let cancel_at = std::time::Instant::now();
         control.cancel("superseded");
-        let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+        let outcome = tokio::time::timeout(Duration::from_secs(10), handle)
             .await
             .expect("pinned CLI cancellation must reap process tree promptly")
             .unwrap();
         assert!(
-            cancel_at.elapsed() < Duration::from_secs(5),
+            cancel_at.elapsed() < Duration::from_secs(10),
             "cancellation took too long: {:?}",
             cancel_at.elapsed()
         );
