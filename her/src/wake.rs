@@ -274,11 +274,15 @@ impl WakeScheduler {
         };
         let old_deadline = self.pending_wake_at;
         let out = reason.map(|r| self.schedule_wake(r, now)).unwrap_or(Outcome::Skipped("no trigger"));
-        if self.pending_wake_at.is_some() && reason.is_some_and(|r|urgent || !is_timer_reason(r)) {
+        let skipped_trigger = reason.is_some() && matches!(out, Outcome::Skipped(_));
+        if !skipped_trigger && self.pending_wake_at.is_some() && reason.is_some_and(|r| urgent || !is_timer_reason(r)) {
             self.message_wake_first_at.get_or_insert(now);
         }
-        if self.pending_wake_at.is_some() && self.message_wake_first_at.is_some()
-            && !matches!(out, Outcome::Buffered | Outcome::Preempt { .. }) {
+        if !skipped_trigger
+            && self.pending_wake_at.is_some()
+            && self.message_wake_first_at.is_some()
+            && !matches!(out, Outcome::Buffered | Outcome::Preempt { .. })
+        {
             self.message_wake_urgent |= urgent;
             let first = self.message_wake_first_at.unwrap();
             let at = if self.message_wake_urgent { now }
@@ -580,15 +584,20 @@ impl WakeScheduler {
                     _ => {}
                 },
                 "replyCheck" => {
-                    self.schedule_reply_check(now, recent_self);
-                    timer_count += 1;
+                    if matches!(self.schedule_reply_check(now, recent_self), Outcome::Armed) {
+                        timer_count += 1;
+                    }
                 }
                 "proactiveCheck" => {
                     // Discard stale proactive opportunities accumulated while busy.
                 }
                 _ => {
-                    self.schedule_wake(&item.reason, now);
-                    timer_count += 1;
+                    if matches!(
+                        self.schedule_wake(&item.reason, now),
+                        Outcome::Armed | Outcome::RateLimited { .. } | Outcome::FireNow(_)
+                    ) {
+                        timer_count += 1;
+                    }
                 }
             }
         }
@@ -1858,5 +1867,44 @@ mod tests {
         assert_eq!(s.incoming(Some("anyMessage"), t1, false, false), Outcome::Armed);
         assert_eq!(s.message_wake_first_at, Some(t1));
         assert_eq!(s.pending_wake_at, Some(t1 + 3_000));
+    }
+
+    #[test]
+    fn replay_pending_counts_only_armed_or_immediate_timers() {
+        let mut paused = sched();
+        paused.paused = true;
+        paused.pending.push_back(PendingWake { reason: "timeout".into(), seq: 0 });
+        paused.pending.push_back(PendingWake { reason: "replyCheck".into(), seq: 0 });
+        paused.pending.push_back(PendingWake { reason: "reminder:rem-1".into(), seq: 0 });
+        assert_eq!(paused.replay_pending(1_000, &[], &[]), ReplayOutcome::Timers { count: 0 });
+
+        let mut both = sched();
+        both.wc.infinite = false;
+        both.wc.sleep_until = Some("2026-10-21T05:00:00.000Z".into());
+        let now = parse_iso_ms("2026-10-21T04:00:00.000Z").unwrap();
+        both.pending.push_back(PendingWake { reason: "timeout".into(), seq: 0 });
+        both.pending.push_back(PendingWake { reason: "replyCheck".into(), seq: 0 });
+        // `timeout` arms `sleep_at`, so `replyCheck` returns `AlreadyArmed` and must not count.
+        assert_eq!(both.replay_pending(now, &[], &[]), ReplayOutcome::Timers { count: 1 });
+        assert!(both.sleep_at.is_some());
+        assert_eq!(both.reply_check_at, None);
+    }
+
+    #[test]
+    fn incoming_skipped_trigger_while_paused_does_not_mutate_armed_wake() {
+        let mut s = sched();
+        s.cfg.reply_wake_quiet_ms = Some(3_000);
+        let t0 = 1_000_000;
+        assert_eq!(s.incoming(Some("anyMessage"), t0, false, false), Outcome::Armed);
+        assert_eq!(s.message_wake_first_at, Some(t0));
+        assert_eq!(s.pending_wake_at, Some(t0 + 3_000));
+        assert!(!s.message_wake_urgent);
+
+        s.paused = true;
+        let t1 = t0 + 1_000;
+        assert_eq!(s.incoming(Some("atMention"), t1, false, true), Outcome::Skipped("已暂停"));
+        assert_eq!(s.message_wake_first_at, Some(t0));
+        assert_eq!(s.pending_wake_at, Some(t0 + 3_000));
+        assert!(!s.message_wake_urgent);
     }
 }

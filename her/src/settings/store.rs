@@ -1172,12 +1172,36 @@ pub(crate) fn redact_route_array(value: &mut Value, credentials: Option<&[String
                 let mut redacted = false;
                 if let Some(routes) = value.as_array_mut() {
                     for route in routes {
-                        for field in ["id", "model"] {
-                            let Some(slot) = route.get_mut(field) else { continue };
-                            if slot.as_str().is_some_and(|text| text != "[REDACTED]") {
-                                *slot = json!("[REDACTED]");
-                                redacted = true;
+                        if let Some(fields) = route.as_object_mut() {
+                            let old = std::mem::take(fields);
+                            for (name, mut val) in old {
+                                match name.as_str() {
+                                    "id" | "model" => {
+                                        if val.as_str().is_some_and(|text| text != "[REDACTED]") {
+                                            val = json!("[REDACTED]");
+                                            redacted = true;
+                                        }
+                                        fields.insert(name, val);
+                                    }
+                                    "reasoningEffort" | "maxOutputTokens" | "retry429" => {
+                                        fields.insert(name, val);
+                                    }
+                                    _ => {
+                                        if redact_unknown_route_value(&mut val) {
+                                            redacted = true;
+                                        }
+                                        let safe_name = if name == "[REDACTED]" {
+                                            name
+                                        } else {
+                                            redacted = true;
+                                            "[REDACTED]".to_string()
+                                        };
+                                        fields.insert(safe_name, val);
+                                    }
+                                }
                             }
+                        } else if redact_unknown_route_value(route) {
+                            redacted = true;
                         }
                     }
                 }
@@ -4111,5 +4135,29 @@ mod tests {
         assert!(is_transient_acl_error("private ACL settings.db-shm: CreateFileW failed (Win32 error 303)"));
         assert!(!is_transient_acl_error("private ACL settings.db: reparse points are refused"));
         assert!(!is_transient_acl_error("private ACL settings.db: unexpected entry type"));
+    }
+
+    #[test]
+    fn redact_route_array_without_credentials_redacts_extra_unknown_keys() {
+        use super::redact_route_array;
+        use serde_json::json;
+        let mut value = json!([{
+            "id": "primary",
+            "model": "gpt-test",
+            "reasoningEffort": "high",
+            "maxOutputTokens": 2048,
+            "retry429": true,
+            "extraSecretKey": "sk-leaked-in-extra-field"
+        }]);
+        assert!(redact_route_array(&mut value, None));
+        let route = value[0].as_object().unwrap();
+        assert_eq!(route.get("id"), Some(&json!("[REDACTED]")));
+        assert_eq!(route.get("model"), Some(&json!("[REDACTED]")));
+        assert_eq!(route.get("reasoningEffort"), Some(&json!("high")));
+        assert_eq!(route.get("maxOutputTokens"), Some(&json!(2048)));
+        assert_eq!(route.get("retry429"), Some(&json!(true)));
+        assert!(!route.contains_key("extraSecretKey"));
+        assert_eq!(route.get("[REDACTED]"), Some(&json!("[REDACTED]")));
+        assert!(!value.to_string().contains("sk-leaked-in-extra-field"));
     }
 }

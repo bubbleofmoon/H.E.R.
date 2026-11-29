@@ -1,16 +1,16 @@
 //! Transactional configuration, live-setting, access-revocation, and audit-diff commits.
 //!
-//! Lock order (outermost to innermost, matching `restore.rs`):
-//! 1. `locks/console-credential.lock` (full restore & offline password CLI)
+//! Lock order (outermost to innermost, matching `restore.rs:373-378`):
+//! 1. `locks/console-credential.lock` (`console_auth::credential_mutation_gate` — full restore,
+//!    offline password CLI, `/api/console/token` rotation)
 //! 2. `locks/restore-writers.lock` (shared, taken by `memory_actions` before entering `config_tx`
 //!    for chat settings writes; exclusive during `restore`)
-//! 3. `console_auth::credential_mutation_gate` (for `/api/console/token` rotation)
-//! 4. `closed_agent::lock` (`locks/closed-agent.lock`, for access changes and audit undo)
-//! 5. `config_gate` (`locks/social-v2.lock`, via `conversation_state::acquire_config_gate` or
+//! 3. `closed_agent::lock` (`locks/closed-agent.lock`, for access changes and audit undo)
+//! 4. `config_gate` (`locks/social-v2.lock`, via `conversation_state::acquire_config_gate` or
 //!    `social_state::acquire_gate`)
-//! 6. `locks/authority.lock` (`RuntimeContext::authority_gate`, held across `store_gate` during
+//! 5. `locks/authority.lock` (`RuntimeContext::authority_gate`, held across `store_gate` during
 //!    `settings::undo` and around `config.json` / authority file writes)
-//! 7. `store_gate` (`locks/settings-store.lock`, acquired inside `settings::*` writes and released
+//! 6. `store_gate` (`locks/settings-store.lock`, acquired inside `settings::*` writes and released
 //!    before post-commit `config.json` publication or `social-v2.json` wake reconciliation)
 
 use crate::conversation_state::{ConversationState, Gate};
