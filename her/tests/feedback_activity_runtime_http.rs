@@ -95,13 +95,7 @@ fn fixture(label: &str, onebot_url: &str, social_extra: Value, extra: Value) -> 
     }});
     fs::write(root.p("data/social-v2.json"), state.to_string()).unwrap();
     fs::write(root.p("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
-    crate::support::write_dependencies(
-        &root.0,
-        "http://127.0.0.1:1",
-        "http://127.0.0.1:2",
-        onebot_url,
-        None,
-    );
+    crate::support::write_dependencies(&root.0, "http://127.0.0.1:2", onebot_url, None);
     install_legacy_decoy(&root);
     let mut root = root;
     root.1 = Some(legacy_snapshot(&root));

@@ -49,11 +49,6 @@ pub(crate) enum FetchPolicy {
     /// is loopback; no credentials or fragment. A public initial URL can never redirect to loopback,
     /// private IPs, or plain HTTP.
     ReleaseHttpsOrLoopbackFixture,
-    /// Managed npm registry (`dependencies.dsh.registry`): HTTP or HTTPS without credentials.
-    /// Loopback fixtures are permitted when the initial URL is loopback; non-loopback hosts must
-    /// resolve exclusively to public IP addresses (no `.localhost`/`.local` or private IPs), and a
-    /// non-loopback origin may never redirect to loopback or private IPs.
-    RegistryHttpOrHttps,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -452,13 +447,11 @@ pub(crate) fn validate_url_syntax(raw: &str, policy: FetchPolicy) -> Result<Url,
     if has_empty_authority(trimmed) {
         return Err(match policy {
             FetchPolicy::ReleaseHttpsOrLoopbackFixture => "release URL is invalid".to_string(),
-            FetchPolicy::RegistryHttpOrHttps => "dependencies.dsh.registry is invalid".to_string(),
             FetchPolicy::PublicHttpOrHttps => "URL 无效".to_string(),
         });
     }
     let url = Url::parse(trimmed).map_err(|_| match policy {
         FetchPolicy::ReleaseHttpsOrLoopbackFixture => "release URL is invalid".to_string(),
-        FetchPolicy::RegistryHttpOrHttps => "dependencies.dsh.registry is invalid".to_string(),
         FetchPolicy::PublicHttpOrHttps => "URL 无效".to_string(),
     })?;
     match policy {
@@ -496,29 +489,6 @@ pub(crate) fn validate_url_syntax(raw: &str, policy: FetchPolicy) -> Result<Url,
                 return Err("release URL cannot target a private or local address".to_string());
             }
         }
-        FetchPolicy::RegistryHttpOrHttps => {
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-            {
-                return Err(
-                    "dependencies.dsh.registry must be an http(s) URL without credentials"
-                        .to_string(),
-                );
-            }
-            let host = url
-                .host_str()
-                .filter(|h| !h.is_empty())
-                .ok_or_else(|| "dependencies.dsh.registry is invalid".to_string())?;
-            let h = normalize_host(host);
-            let loopback = is_loopback_host_str(&h);
-            if !loopback && (is_local_name(&h) || (h.parse::<IpAddr>().is_ok() && is_private_ip(&h))) {
-                return Err(
-                    "dependencies.dsh.registry cannot target a private or local address"
-                        .to_string(),
-                );
-            }
-        }
     }
     Ok(url)
 }
@@ -545,10 +515,7 @@ pub(crate) fn validate_and_resolve_with(
     let h = normalize_host(host);
     let is_loopback = is_loopback_host_str(&h);
 
-    if matches!(
-        policy,
-        FetchPolicy::ReleaseHttpsOrLoopbackFixture | FetchPolicy::RegistryHttpOrHttps
-    ) && is_loopback
+    if policy == FetchPolicy::ReleaseHttpsOrLoopbackFixture && is_loopback
     {
         if initial_is_loopback == Some(false) {
             return Err("redirect to loopback address is refused".to_string());

@@ -32,7 +32,6 @@ import {
   retryInboundGaps,
   saveInitialPrompt,
   setConversationSetting,
-  switchConversationEngine,
   undoSetting,
   updateLightMemory,
   wakeConversation,
@@ -84,8 +83,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const [routes, setRoutes] = useState<ModelRoutesResponse['routes']>([]);
   const [savedRoute, setSavedRoute] = useState<string>('');
   const [draftRoute, setDraftRoute] = useState<string>('');
-  const [savedEngine, setSavedEngine] = useState<'dsh' | 'harness'>('dsh');
-  const [draftEngine, setDraftEngine] = useState<'dsh' | 'harness'>('dsh');
   const [admitted, setAdmitted] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyEntries, setHistoryEntries] = useState<SettingsHistoryEntry[]>([]);
@@ -93,22 +90,20 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
-  const editGenRef = useRef({ prompt: 0, persona: 0, route: 0, engine: 0 });
-  const hasLoadedRef = useRef({ prompt: false, persona: false, route: false, engine: false });
-  const savedRef = useRef({ prompt: '', persona: '', route: '', engine: 'dsh' as 'dsh' | 'harness' });
-  const draftRef = useRef({ prompt: '', persona: '', route: '', engine: 'dsh' as 'dsh' | 'harness' });
+  const editGenRef = useRef({ prompt: 0, persona: 0, route: 0 });
+  const hasLoadedRef = useRef({ prompt: false, persona: false, route: false });
+  const savedRef = useRef({ prompt: '', persona: '', route: '' });
+  const draftRef = useRef({ prompt: '', persona: '', route: '' });
 
   savedRef.current = {
     prompt: initialPromptSaved,
     persona: savedPersona,
     route: savedRoute,
-    engine: savedEngine,
   };
   draftRef.current = {
     prompt: initialPromptDraft,
     persona: draftPersona,
     route: draftRoute,
-    engine: draftEngine,
   };
 
   useEffect(() => {
@@ -138,8 +133,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
   const loadAll = useCallback(
     async (opts?: {
-      forceSync?: ('prompt' | 'persona' | 'route' | 'engine')[];
-      expectedGen?: Partial<Record<'prompt' | 'persona' | 'route' | 'engine', number>>;
+      forceSync?: ('prompt' | 'persona' | 'route')[];
+      expectedGen?: Partial<Record<'prompt' | 'persona' | 'route', number>>;
     }) => {
       const seq = ++loadSeqRef.current;
       const startGen = { ...editGenRef.current };
@@ -301,21 +296,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
           (c) => c.conversation === conversationKey,
         );
         setAdmitted(Boolean(row?.admitted));
-        const engVal =
-          typeof row?.settings?.['conversation.engine']?.value === 'string'
-            ? row.settings['conversation.engine'].value
-            : row?.engineToday || 'dsh';
-        const normalized: 'dsh' | 'harness' = engVal === 'harness' ? 'harness' : 'dsh';
-        const prevSaved = savedRef.current.engine;
-        const wasLoaded = hasLoadedRef.current.engine;
-        hasLoadedRef.current.engine = true;
-        setSavedEngine(normalized);
-        if (
-          editGenRef.current.engine === (expectedGen?.engine ?? startGen.engine) &&
-          (force.has('engine') || (!wasLoaded ? editGenRef.current.engine === 0 : draftRef.current.engine === prevSaved))
-        ) {
-          setDraftEngine(normalized);
-        }
       } else {
         warnings.push('单会话设置');
       }
@@ -333,8 +313,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const promptDirty = initialPromptDraft !== initialPromptSaved;
   const personaDirty = draftPersona !== savedPersona;
   const routeDirty = draftRoute !== savedRoute;
-  const engineDirty = draftEngine !== savedEngine;
-  const hasAnyDirty = promptDirty || personaDirty || routeDirty || engineDirty;
+  const hasAnyDirty = promptDirty || personaDirty || routeDirty;
   const hasMemoryDraft =
     memInput.trim().length > 0 || memTargetInput.trim().length > 0 || editingMemory !== null;
 
@@ -348,7 +327,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     const saveStartGen = { ...editGenRef.current };
     setBusy(true);
     let wroteAny = false;
-    const forceSync: ('prompt' | 'persona' | 'route' | 'engine')[] = [];
+    const forceSync: ('prompt' | 'persona' | 'route')[] = [];
     const errors: string[] = [];
 
     if (promptDirty) {
@@ -402,19 +381,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       }
     }
 
-    if (engineDirty) {
-      try {
-        await setConversationSetting(conversationKey, 'conversation.engine', draftEngine);
-        wroteAny = true;
-        if (editGenRef.current.engine === saveStartGen.engine) {
-          forceSync.push('engine');
-          if (mountedRef.current) setSavedEngine(draftEngine);
-        }
-      } catch (err) {
-        errors.push(`回合引擎：${err instanceof Error ? err.message : '保存失败'}`);
-      }
-    }
-
     if (errors.length > 0) {
       pushToast(`部分或全部更改保存失败：${errors.join('；')}`, 'danger');
     } else if (wroteAny) {
@@ -437,7 +403,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     setInitialPromptDraft(initialPromptSaved);
     setDraftPersona(savedPersona);
     setDraftRoute(savedRoute);
-    setDraftEngine(savedEngine);
   };
 
   const handleWakeNow = async () => {
@@ -684,62 +649,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     }
   };
 
-  const handleImmediateEngineSwitch = () => {
-    openConfirm({
-      title: `立即将 ${conversationKey} 切换为 ${draftEngine}？`,
-      description: '将等待当前回合结算并迁移会话代次；若当前有长时间排空回合可能返回 409。',
-      confirmLabel: '立即切换',
-      danger: false,
-      onConfirm: async () => {
-        const actionStartGen = { ...editGenRef.current };
-        setBusy(true);
-        try {
-          await switchConversationEngine(conversationKey, draftEngine);
-          pushToast(`已立即切换至 ${draftEngine}`, 'success');
-          if (mountedRef.current && editGenRef.current.engine === actionStartGen.engine) {
-            setSavedEngine(draftEngine);
-          }
-          const safeForceSync = (['engine'] as const).filter(
-            (f) => editGenRef.current[f] === actionStartGen[f],
-          );
-          window.dispatchEvent(new CustomEvent('her-scope-updated', { detail: {} }));
-          await loadAll({ forceSync: safeForceSync, expectedGen: actionStartGen });
-        } catch (err) {
-          pushToast(err instanceof Error ? err.message : '立即切换引擎失败', 'danger');
-        } finally {
-          if (mountedRef.current) setBusy(false);
-        }
-      },
-    });
-  };
-
-  const handleResetEngine = () => {
-    openConfirm({
-      title: `重置 ${conversationKey} 的回合引擎为注册表默认？`,
-      description: '将清除单会话引擎覆盖配置（注意：注册表默认值可能不同于当前全局模式配置）。',
-      confirmLabel: '确认重置',
-      danger: false,
-      onConfirm: async () => {
-        const actionStartGen = { ...editGenRef.current };
-        setBusy(true);
-        try {
-          await resetConversationSetting(conversationKey, 'conversation.engine');
-          pushToast('已重置单会话回合引擎设置', 'success');
-          const safeForceSync = (['engine'] as const).filter(
-            (f) => editGenRef.current[f] === actionStartGen[f],
-          );
-          window.dispatchEvent(new CustomEvent('her-scope-updated', { detail: {} }));
-          await loadAll({ forceSync: safeForceSync, expectedGen: actionStartGen });
-          if (historyOpen) void loadHistory();
-        } catch (err) {
-          pushToast(err instanceof Error ? err.message : '重置回合引擎失败', 'danger');
-        } finally {
-          if (mountedRef.current) setBusy(false);
-        }
-      },
-    });
-  };
-
   const handleUndoSettingEntry = (entry: SettingsHistoryEntry) => {
     openConfirm({
       title: `撤销配置变更 ${entry.setting}？`,
@@ -755,12 +664,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
             res.mirrorError ? `已撤销（回写警告：${res.mirrorError}）` : '已撤销该配置变更',
             res.mirrorError ? 'warn' : 'success',
           );
-          const candidateSync: ('route' | 'engine')[] =
-            entry.setting === 'conversation.route'
-              ? ['route']
-              : entry.setting === 'conversation.engine'
-                ? ['engine']
-                : [];
+          const candidateSync: ('route')[] =
+            entry.setting === 'conversation.route' ? ['route'] : [];
           const safeForceSync = candidateSync.filter(
             (f) => editGenRef.current[f] === actionStartGen[f],
           );
@@ -1185,7 +1090,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                 </Button>
               </div>
               <div className="font-mono text-[11px] text-[var(--text-secondary)] break-all">
-                {sessionId || '当前无 DSH 映射或由 Harness 托管'}
+                {sessionId || '当前无历史会话映射（由 Harness 托管）'}
               </div>
             </Card>
 
@@ -1357,42 +1262,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                   ))}
                 </select>
               </label>
-
-              <div className="space-y-1.5">
-                <label className="block space-y-1">
-                  <span className="font-medium text-[var(--text-primary)]">单会话回合引擎</span>
-                  <select
-                    value={draftEngine}
-                    onChange={(e) => {
-                      editGenRef.current.engine += 1;
-                      setDraftEngine(e.target.value === 'harness' ? 'harness' : 'dsh');
-                    }}
-                    disabled={!admitted}
-                    className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
-                  >
-                    <option value="dsh">dsh</option>
-                    <option value="harness">harness</option>
-                  </select>
-                </label>
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={!admitted || busy}
-                    onClick={handleImmediateEngineSwitch}
-                  >
-                    立即切换回合引擎（等待排空）
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={!admitted || busy}
-                    onClick={handleResetEngine}
-                  >
-                    重置为默认
-                  </Button>
-                </div>
-              </div>
             </div>
 
             <Card className="p-3 space-y-2">

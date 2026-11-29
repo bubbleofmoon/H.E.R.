@@ -1,4 +1,4 @@
-// Disposable loopback-only DSH/OneBot stand-in for the Windows lifecycle fixture.
+// Disposable loopback-only OneBot stand-in for the Windows lifecycle fixture.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const config = JSON.parse(fs.readFileSync(path.join(directory, 'fixture-resident.json'), 'utf8'));
-if (!['dsh', 'onebot'].includes(config.role) || !Number.isInteger(config.port) || config.port < 1 || config.port > 65535) {
+if (config.role !== 'onebot' || !Number.isInteger(config.port) || config.port < 1 || config.port > 65535) {
   throw new Error('invalid fixture resident configuration');
 }
 const server = http.createServer((request, response) => {

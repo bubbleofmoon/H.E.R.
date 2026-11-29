@@ -6,7 +6,7 @@ import net from 'node:net';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { startFakeWorld, writeCredentials, secretsInText, redactedLogHasNoSecrets, groupLeaks } from './fake-world.mjs';
+import { startFakeWorld, secretsInText, redactedLogHasNoSecrets, groupLeaks } from './fake-world.mjs';
 import crypto from 'node:crypto';
 import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 export const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -98,8 +98,9 @@ export function onebotResponder(action, params) {
 function scenarioFor(extra = {}) {
   return {
     onebotTokens: extra.onebotTokens,
+    onebotUpgradeFault: extra.onebotUpgradeFault,
     selfId: 401, selfNickname: '测试机器人', inbound: extra.inbound ?? [], inboundDelayMs: extra.inboundDelayMs ?? 600,
-    dsh: { sessionId: 's1', workspaceId: 'w1', workspaceCreated: extra.workspaceCreated, uniqueSessions: extra.uniqueSessions === true, settings: extra.settings ?? {namespaces:[]}, turnEvents: extra.turnEvents ?? [], turnEventsForPrompt: extra.turnEventsForPrompt, presets: [{ id: 'qq-chat', isDefault: true }, { id: 'qq-chat-v2', isDefault: false }], provider: 'p', model: 'm', faults: extra.dshFaults },
+    model: { faults: extra.modelFaults ?? [], replyForPrompt: extra.replyForPrompt },
     onebotResponder: extra.responder ?? onebotResponder,
     onebotFaults: extra.onebotFaults,
   };
@@ -184,28 +185,28 @@ export async function startRustSide(runRoot, exePath, opts = {}) {
   developmentRoot(path.join(runRoot, 'rust-root'), exePath);
   fs.rmSync(runRoot, { recursive: true, force: true });
   const root = path.join(runRoot, 'rust-root');
-  for (const dir of ['config', 'data', 'resources/roles', 'user/dsh']) fs.mkdirSync(path.join(root, dir), { recursive: true });
+  for (const dir of ['config', 'data', 'resources/roles']) fs.mkdirSync(path.join(root, dir), { recursive: true });
   const home = path.join(runRoot, 'rust-home');
   fs.mkdirSync(home, { recursive: true });
-  const world = await startFakeWorld({ scenario: scenarioFor(opts), dshHome: path.join(root, 'user', 'dsh') });
-  writeCredentials(path.join(root, 'user', 'dsh'));
-  if (opts.startDshDown) await world.dshDown();
+  const world = await startFakeWorld({ scenario: scenarioFor(opts) });
+  if (opts.onebotUpgradeFault) world.setOnebotUpgradeFault(opts.onebotUpgradeFault);
   const consolePort = await freePort();
   const config = baseConfig(world, opts.config ?? {});
   Object.assign(config, {
     consoleToken: CONSOLE_TOKEN, consolePort,
-    dsh: { baseUrl: world.dsh, provider: 'p', model: 'm', reasoningEffort: 'medium', fallbacks: [], ...(opts.dsh ?? {}) },
+    harness: { apiBaseUrl: world.model, model: 'm', ...(opts.harness ?? {}) },
     snowluma: { accessToken: 'parity-onebot-token', httpUrl: world.onebot, wsUrl: world.onebotWs },
     rollout: { enabled: false, rustGroups: [] },
   });
   opts.configure?.(config, world, root);
   fs.writeFileSync(path.join(root, 'config', 'config.json'), JSON.stringify(config, null, 2));
+  fs.writeFileSync(path.join(root, 'config', 'harness-api-key'), 'fixture-harness-key');
   fs.writeFileSync(path.join(root, 'data', 'mode.json'), JSON.stringify({ mode: opts.mode ?? 'reserved2' }));
   fs.writeFileSync(path.join(root, 'data', 'social-v2.json'), JSON.stringify(opts.state ?? { conversations: {} }));
-  fs.writeFileSync(path.join(root, 'dependencies.json'), JSON.stringify({ dsh: world.dsh, model: world.model, onebot: world.onebot, onebot_ws: world.onebotWs }));
+  fs.writeFileSync(path.join(root, 'dependencies.json'), JSON.stringify({ model: world.model, onebot: world.onebot, onebot_ws: world.onebotWs }));
   opts.seed?.(root, world);
   const env = {
-    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, DSH_HOME: path.join(root, 'user', 'dsh'),
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home,
     APPDATA: path.join(home, 'Roaming'), LOCALAPPDATA: path.join(home, 'Local'), TZ: 'UTC', TEMP: path.join(home, 'tmp'), TMP: path.join(home, 'tmp'), ...(opts.env ?? {}),
   };
   if (opts.clock) Object.assign(env, { HER_PARITY_EPOCH_MS: String(opts.clock), HER_PARITY_RANDOM_SEED: '1' });
@@ -287,9 +288,9 @@ export function writeState(side, state) {
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- failure / recovery helpers (ticket 25) --------------------------------------------------
-// Opt-in `startRustSide` options: `dshFaults` and `onebotFaults` (fault scripts, see
-// fake-world.mjs), `dsh` (merged over the side's `dsh` config: provider, model, reasoningEffort, fallbacks).
-// The side's world exposes dshDown/dshUp, rotateSecret, recordedSelects, closeOnebotSockets, ...
+// Opt-in `startRustSide` options: `modelFaults` and `onebotFaults` (fault scripts, see
+// fake-world.mjs), `harness` (merged over the side's `harness` config: apiBaseUrl, model, routes).
+// The side's world exposes addModelFault/clearModelFaults, closeOnebotSockets, ...
 
 /** Secrets/paths in what the side printed (stdout/stderr) plus optional files/directories (its redacted logs). */
 export function scanSideForSecrets(side, { files = [], extra = [] } = {}) {
@@ -307,8 +308,8 @@ export function privateTextsTo(side, userId = OWNER) {
     .map((e) => (typeof e.params.message === 'string' ? e.params.message : Array.isArray(e.params.message) ? e.params.message.map((seg) => seg?.data?.text ?? '').join('') : ''));
 }
 
-/** DSH RPCs seen for `endpoint`, optionally only those with a valid cookie. */
-export const dshCalls = (side, endpoint, { validOnly = false } = {}) => side.world.log.filter((e) => e.side === 'dsh' && e.kind === 'rpc' && e.endpoint === endpoint && (!validOnly || e.cookieValid));
+/** Model requests seen, optionally filtered to a specific model name. */
+export const modelCalls = (side, model = null) => side.world.log.filter((e) => e.side === 'model' && e.kind === 'request' && (model === null || e.model === model));
 
 /** Polls `predicate` until true (no fixed sleeps in tests); resolves true, or false after `timeoutMs`. */
 export async function waitFor(predicate, { timeoutMs = 15_000, stepMs = 50 } = {}) {

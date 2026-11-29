@@ -60,7 +60,7 @@ fn prepare_runtime_root(
 ) -> PathBuf {
     let checked = crate::install_root::development_root(root);
     let root = checked.as_path();
-    for relative in ["config", "data", "resources/roles", "user/dsh"] {
+    for relative in ["config", "data", "resources/roles"] {
         fs::create_dir_all(root.join(relative)).expect("create selected runtime directory");
     }
 
@@ -84,7 +84,7 @@ fn prepare_runtime_root(
         "allow": { "groups": [], "private": [OWNER_ID.to_string()] },
         "configMarker": format!("{marker}-top-level-config"),
         "socialV2": social_config,
-        "dsh": {
+        "harness": {
             "baseUrl": "http://127.0.0.1:1",
             "provider": "fixture",
             "model": "fixture-model",
@@ -92,7 +92,6 @@ fn prepare_runtime_root(
         }
     });
     let dependencies = json!({
-        "dsh": "http://127.0.0.1:1",
         "model": "http://127.0.0.1:1",
         "onebot": "http://127.0.0.1:1"
     });
@@ -142,11 +141,11 @@ fn prepare_runtime_root(
     fs::write(root.join("data/mode.json"), br#"{"mode":"reserved2"}"#)
         .expect("write selected reserved2 mode");
 
-    let dsh_home = root.join("synthetic-ambient-dsh-home");
-    fs::create_dir_all(&dsh_home).expect("create synthetic ambient DSH home");
-    fs::create_dir_all(dsh_home.join("synthetic-user-profile"))
+    let profile_root = root.join("synthetic-ambient-profile");
+    fs::create_dir_all(&profile_root).expect("create synthetic ambient profile");
+    fs::create_dir_all(profile_root.join("synthetic-user-profile"))
         .expect("create synthetic user profile");
-    dsh_home
+    profile_root
 }
 
 fn reserve_distinct_ports() -> (u16, u16) {
@@ -179,7 +178,7 @@ struct ConsoleProcess {
 }
 
 impl ConsoleProcess {
-    fn start(root: &Path, port: u16, dsh_home: &Path) -> Self {
+    fn start(root: &Path, port: u16, profile_root: &Path) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_her"));
         command
             .arg("--console-serve")
@@ -191,8 +190,7 @@ impl ConsoleProcess {
             .env_remove("APPDATA")
             .env_remove("LOCALAPPDATA")
             .env_remove("HOME")
-            .env("DSH_HOME", dsh_home)
-            .env("USERPROFILE", dsh_home.join("synthetic-user-profile"))
+            .env("USERPROFILE", profile_root.join("synthetic-user-profile"))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         hide_process_window(&mut command);

@@ -1128,7 +1128,8 @@ fn slang_for_model(entries: &[Value], max: Option<&Value>, view: &Value) -> Stri
     crate::slang::build_context(entries.as_array().unwrap(), max)
 }
 
-/// Build a full DSH prompt bound to the selected runtime.
+/// Build a full wake prompt bound to the selected runtime.
+#[cfg(test)]
 pub fn build_with_runtime(
     context: &RuntimeContext,
     key: &str,
@@ -1136,15 +1137,27 @@ pub fn build_with_runtime(
     self_name: &str,
     self_qq: &str,
 ) -> String {
-    build_with_runtime_and_recent(context, key, reason, self_name, self_qq, &[])
+    build_with_runtime_refs(context, key, reason, self_name, self_qq).0
 }
 
-/// Build a full DSH prompt with the live process's recent messages included.
+/// Build a full wake prompt and return its explicit message references without global side channels.
+pub fn build_with_runtime_refs(
+    context: &RuntimeContext,
+    key: &str,
+    reason: &str,
+    self_name: &str,
+    self_qq: &str,
+) -> (String, Vec<Value>) {
+    build_inner_with_refs(context, key, reason, self_name, self_qq, &[])
+}
+
+/// Build a full wake prompt with the live process's recent messages included.
 ///
 /// The selected social state can lag behind events received by the live Rust process. Merge the
-/// process-local event window explicitly so a freshly received message is visible to DSH before
+/// process-local event window explicitly so a freshly received message is visible before
 /// the selected state has persisted it. Existing callers retain the historical
 /// `build_with_runtime` behavior.
+#[cfg(test)]
 pub fn build_with_runtime_and_recent(
     context: &RuntimeContext,
     key: &str,
@@ -1153,17 +1166,17 @@ pub fn build_with_runtime_and_recent(
     self_qq: &str,
     runtime_recent: &[RuntimeRecentMessage],
 ) -> String {
-    build_inner(context, key, reason, self_name, self_qq, runtime_recent)
+    build_inner_with_refs(context, key, reason, self_name, self_qq, runtime_recent).0
 }
 
-fn build_inner(
+fn build_inner_with_refs(
     context: &RuntimeContext,
     key: &str,
     reason: &str,
     self_name: &str,
     self_qq: &str,
     runtime_recent: &[RuntimeRecentMessage],
-) -> String {
+) -> (String, Vec<Value>) {
     let persisted_st = conversation_for_runtime(context, key).to_value();
     let cfg = config_for_runtime(context);
     let st = state_with_runtime_recent(&persisted_st, runtime_recent);
@@ -1188,7 +1201,7 @@ fn build_inner(
     out.push_str(&wake_line(&st));
     out.push_str(&short_term_block_at(&conv, &cfg, now_ms(), false, &cfg));
     out.push_str(&recent_block(&st, &cfg));
-    let (recall, recalled) = recall_block_with_conversation(context, &cfg, &conv, key, &[], &keep_all, &cfg);
+    let (recall, _recalled) = recall_block_with_conversation(context, &cfg, &conv, key, &[], &keep_all, &cfg);
     out.push_str(&recall);
     out.push_str(&participation_block_conversation(&conv));
     out.push_str(&pre_sleep_line(&cfg, key));
@@ -1197,10 +1210,8 @@ fn build_inner(
     out.push_str(&tail(reason, key, crate::wake::required_pre_sleep_ms(&cfg, key)));
     let recent = st["recentMessages"].as_array().cloned().unwrap_or_default();
     let carried = &recent[recent.len().saturating_sub(10)..];
-    crate::model_failure::remember_prompt(context, key, "dsh", &out, crate::model_failure::message_refs(&Value::Array(carried.to_vec())));
-    // The memories this render carries, counted by the pipeline if and when this text is delivered.
-    crate::model_failure::remember_prompt(context, key, "recall", &out, recalled.into_iter().map(Value::from).collect());
-    out
+    let refs = crate::model_failure::message_refs(&Value::Array(carried.to_vec()));
+    (out, refs)
 }
 
 #[cfg(test)]
@@ -1214,12 +1225,24 @@ pub fn build_text_only_with_runtime(
     self_name: &str,
     self_qq: &str,
 ) -> String {
-    build_text_only_inner(context, key, recent, self_name, self_qq, "")
+    build_text_only_inner(context, key, recent, self_name, self_qq, "").0
 }
 
 /// Ticket 33: the pinned-CLI prompt for one wake. A `reminder:<id>` wake carries the reminder content and asks for it
 /// to be said, since the CLI has no tools and its one reply is the delivery; other reasons get the plain prompt.
+#[cfg(test)]
 pub fn build_text_only_for_wake(context: &RuntimeContext, key: &str, reason: &str, self_name: &str, self_qq: &str) -> String {
+    build_text_only_inner(context, key, &[], self_name, self_qq, reason).0
+}
+
+/// Build the pinned-CLI wake prompt along with its explicit snapshot message references.
+pub fn build_text_only_for_wake_with_refs(
+    context: &RuntimeContext,
+    key: &str,
+    reason: &str,
+    self_name: &str,
+    self_qq: &str,
+) -> (String, Vec<Value>) {
     build_text_only_inner(context, key, &[], self_name, self_qq, reason)
 }
 
@@ -1230,7 +1253,7 @@ fn build_text_only_inner(
     self_name: &str,
     self_qq: &str,
     reason: &str,
-) -> String {
+) -> (String, Vec<Value>) {
     let conv = conversation_for_runtime(context, key);
     let st = conv.to_value();
     let cfg = config_for_runtime(context);
@@ -1289,8 +1312,7 @@ fn build_text_only_inner(
     }
     out.push_str("\n【输出要求】只输出回复正文或 [SILENT]。不要加「回复：」前缀，不要加引号，不要解释。");
     let refs = if recent.is_empty() { crate::model_failure::snapshot_refs(&out).unwrap_or_default() } else { Vec::new() };
-    crate::model_failure::remember_prompt(context, key, "cli", &out, refs);
-    out
+    (out, refs)
 }
 
 #[cfg(test)]
@@ -1922,6 +1944,64 @@ mod tests {
             assert!(cap >= told + 125_000 + 90_000, "preSleepWaitMs={value}: told {told} ms, cap {cap} ms");
         }
     }
+
+    #[test]
+    fn item13_render_wake_strips_live_identity_fallback() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"ok":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let (root, context) = runtime_fixture("wake-live-identity");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let context = context.with_console_port(port);
+        let cfg = serde_json::json!({
+            "consoleToken": "fixture-token",
+            "ownerQQ": 1,
+            "socialV2": {
+                "wake": {},
+                "context": { "stripFromModelText": ["SECRETBOT"] }
+            }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        let delivery = crate::briefing_delivery::plan(&serde_json::json!({}));
+        let wake = super::render_wake(
+            &context,
+            &cfg,
+            "group:1",
+            "fixture-agent-token",
+            "atMention",
+            "【你的身份】你是 SECRETBOT（12345）",
+            &delivery,
+            false,
+            "turn-1",
+        )
+        .unwrap();
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            !wake.text.contains("SECRETBOT"),
+            "render_wake live_identity fallback must pass through strip_from_model_text: {}",
+            wake.text
+        );
+        assert!(wake.text.contains("【你的身份】你是 【已隐藏】"));
+    }
 }
 
 /// `prepare_dsh_wake_layered`'s error when the session, epoch or briefing generation changed while the wake
@@ -1945,59 +2025,50 @@ fn after_sections() {
 #[cfg(not(test))]
 fn after_sections() {}
 
-/// A prepared DSH wake: its text, the ids of the memories its recall carries (counted only after DSH accepts
-/// it), the items each memory layer injected and lost to the budgets, and the empty layers it alerted.
-pub(crate) struct DshWake {
+#[cfg(test)]
+pub(crate) struct TestWake {
     pub text: String,
     pub recalled: Vec<i64>,
     pub layers: crate::briefing::Counts,
     pub cut: crate::briefing::Counts,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub alerted: Vec<crate::briefing::Layer>,
 }
 
-/// `prepare_dsh_wake_layered` as the prompt and the ids of the memories it carries.
+/// Test-only wake briefing fixture exercising `render_wake` + `briefing_delivery`.
 #[cfg(test)]
-pub(crate) fn prepare_dsh_wake(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_test_wake(
     context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, epoch: &str,
     reason: &str, rpc_id: &str, prebuilt: &str,
-) -> Result<(String, Vec<i64>), String> {
-    prepare_test_dsh_wake(context, cfg, key, sid, epoch, reason, rpc_id, prebuilt).map(|w| (w.text, w.recalled))
-}
-
-/// Direct renderer fixtures enter the same turn-scoped snapshot route as the live pipeline.
-#[cfg(test)]
-pub(crate) fn prepare_test_dsh_wake(
-    context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, epoch: &str,
-    reason: &str, rpc_id: &str, prebuilt: &str,
-) -> Result<DshWake, String> {
-    let turn = crate::turn_ledger::Recorder::begin_reserved2(context, key, "dsh", reason,
+) -> Result<TestWake, String> {
+    let turn = crate::turn_ledger::Recorder::begin_reserved2(context, key, "harness", reason,
         &crate::send_outbox::token_epoch(epoch), &[])?;
-    let deadline = crate::turn_ledger::now_ms() + crate::wake::turn_budget(cfg).hard_cap_ms;
-    crate::turn_ledger::append_record(context, &serde_json::json!({"k":"budget","turn":turn.id,"deadline":deadline}))?;
-    let wake = prepare_dsh_wake_layered(context, cfg, key, sid, epoch, reason, rpc_id, prebuilt, &turn.id);
-    turn.end(if wake.is_ok() { "completed" } else { "failed" }, "fixture render")?;
-    wake
+    let now = crate::turn_ledger::now_ms();
+    let budget = crate::wake::turn_budget(cfg);
+    let deadline = now + budget.hard_cap_ms;
+    turn.set_budget(now, deadline, budget.hard_cap_ms, deadline)?;
+    let res = (|| -> Result<TestWake, String> {
+        let record = crate::session_map::context_record(context, key, sid, epoch)?;
+        let delivery = crate::briefing_delivery::plan(&record);
+        let wake = render_wake(context, cfg, key, epoch, reason, prebuilt, &delivery, true, &turn.id)?;
+        if !crate::session_map::update_context(context, key, sid, epoch, |record| {
+            wake.hold(record, &delivery, rpc_id);
+        })? {
+            return Err(WAKE_BRIEFING_CHANGED.into());
+        }
+        let alerted = crate::briefing::alert_empty(context, cfg, key, sid, epoch, delivery.generation, &wake.layers);
+        Ok(TestWake { text: wake.text, recalled: wake.recalled, layers: wake.layers, cut: wake.cut, alerted })
+    })();
+    turn.end(if res.is_ok() { "completed" } else { "failed" }, "fixture render")?;
+    res
 }
 
-/// Render at the DSH submission boundary, after resolving the actual session and epoch.
-/// Full/debug and CLI builders intentionally keep their historical self-contained contract.
-/// Briefing sections and recall are assembled by memory layer (`briefing.rs`). The caller counts the recalled ids
-/// (`record_recall_hits`) only after DSH accepts the submission.
-pub(crate) fn prepare_dsh_wake_layered(
-    context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, epoch: &str,
-    reason: &str, rpc_id: &str, prebuilt: &str, turn: &str,
-) -> Result<DshWake, String> {
-    let record = crate::session_map::context_record(context, key, sid, epoch)?;
-    let delivery = crate::briefing_delivery::plan(&record);
-    let wake = render_wake(context, cfg, key, epoch, reason, prebuilt, &delivery, true, turn)?;
-    if !crate::session_map::update_context(context, key, sid, epoch, |record| {
-        wake.hold(record, &delivery, rpc_id);
-    })? {
-        return Err(WAKE_BRIEFING_CHANGED.into());
-    }
-    let alerted = crate::briefing::alert_empty(context, cfg, key, sid, epoch, delivery.generation, &wake.layers);
-    Ok(DshWake { text: wake.text, recalled: wake.recalled, layers: wake.layers, cut: wake.cut, alerted })
+#[cfg(test)]
+pub(crate) fn deliver_test_wake(context: &RuntimeContext, key: &str, sid: &str, epoch: &str, rpc_id: &str, seq: i64) -> Result<(), String> {
+    crate::session_map::update_context(context, key, sid, epoch, |record| {
+        crate::briefing_delivery::delivered(record, rpc_id, seq);
+    })?;
+    Ok(())
 }
 
 /// The shared section render and its proposed delivery receipt. Each adapter commits the receipt in its own store.
@@ -2047,7 +2118,8 @@ pub(crate) fn render_wake(
     let saved_identity = identity_line(&nickname, identity["userId"].as_str().unwrap_or(""));
     let live_identity = if saved_identity.is_empty() {
         prebuilt.lines().find(|line|line.starts_with("【你的身份】"))
-            .map(|line|format!("{line}\n\n")).unwrap_or_default()
+            .map(|line| format!("{}\n\n", crate::model_view::strip_from_model_text(line, cfg)))
+            .unwrap_or_default()
     } else { saved_identity };
     let activity_at = st["lastIncomingAt"].as_i64().unwrap_or(0).max(st["lastAiReplyAt"].as_i64().unwrap_or(0));
     let slang = if cfg.pointer("/slang/enabled") != Some(&json!(false)) {

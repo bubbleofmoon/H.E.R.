@@ -5,8 +5,106 @@
 //! whether the bridge has already warned about it. `snapshot` is the read-only view the administrator status shows;
 //! `report` is the edge trigger (one warning when it turns degraded, one notice when it recovers).
 
+use crate::runtime::{RuntimeArea, RuntimeContext};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
+
+pub const QUEUE_MAX: usize = 50;
+pub const PROBE_INTERVAL_MS: u64 = 5000;
+/// The published file is older than this when the live bridge is not running; the console then reports it unknown.
+pub const SNAPSHOT_FRESH_MS: i64 = 60_000;
+pub const HEALTH_FILE: &str = "dependency-health.json";
+
+/// Bounded per-conversation queue: at most `cap` entries, dropping the oldest when full.
+#[derive(Debug)]
+pub struct BoundedQueue<T> {
+    cap: usize,
+    items: VecDeque<T>,
+}
+
+impl<T> BoundedQueue<T> {
+    pub fn new(cap: usize) -> Self {
+        Self { cap: cap.max(1), items: VecDeque::new() }
+    }
+
+    /// Append `item`; returns the oldest entry when the queue was full and had to drop it.
+    pub fn push_back(&mut self, item: T) -> Option<T> {
+        let dropped = if self.items.len() >= self.cap { self.items.pop_front() } else { None };
+        self.items.push_back(item);
+        dropped
+    }
+
+    /// Put `item` back at the head; drops the newest when over the cap.
+    pub fn push_front(&mut self, item: T) -> Option<T> {
+        self.items.push_front(item);
+        if self.items.len() > self.cap {
+            self.items.pop_back()
+        } else {
+            None
+        }
+    }
+
+    pub fn pop_front(&mut self) -> Option<T> {
+        self.items.pop_front()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn published_snapshot() -> Value {
+    json!({
+        "ts": wall_ms(),
+        "pid": std::process::id(),
+        "snowluma": snapshot_json(crate::parity_clock::now_ms()),
+    })
+}
+
+/// Publish the SnowLuma health snapshot for the console process (best effort).
+pub fn publish(context: &RuntimeContext) {
+    if !crate::recovery_log::enabled(context) {
+        return;
+    }
+    if let Err(error) = context.write_atomic(
+        RuntimeArea::Data,
+        HEALTH_FILE,
+        published_snapshot().to_string().as_bytes(),
+    ) {
+        eprintln!("[health] 写健康快照失败：{error}");
+    }
+}
+
+/// What the administrator status reports from the live bridge: the SnowLuma snapshot read from
+/// `dependency-health.json`, or `unknown_json()` when no fresh snapshot exists.
+pub fn published_status(context: &RuntimeContext) -> Value {
+    let now = wall_ms();
+    let Some(v) = context
+        .read_optional_text(RuntimeArea::Data, HEALTH_FILE)
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return unknown_json();
+    };
+    if now - v.get("ts").and_then(Value::as_i64).unwrap_or(0) > SNAPSHOT_FRESH_MS {
+        return unknown_json();
+    }
+    v.get("snowluma").cloned().unwrap_or_else(unknown_json)
+}
 
 #[derive(Debug, Clone)]
 pub struct GatewayHealth {
@@ -172,5 +270,18 @@ mod tests {
         assert_eq!(h.silence_warn_ms, 60_000, "never below 60 s");
         assert_eq!(h.snapshot(62_000)["silent"], true);
         assert_eq!(h.snapshot(30_000)["silent"], false);
+    }
+
+    #[test]
+    fn the_queue_holds_fifty_and_drops_the_oldest() {
+        let mut q = BoundedQueue::new(QUEUE_MAX);
+        for i in 0..QUEUE_MAX {
+            assert_eq!(q.push_back(i), None);
+        }
+        assert_eq!(q.push_back(QUEUE_MAX), Some(0), "the oldest is dropped");
+        assert_eq!(q.len(), QUEUE_MAX);
+        assert_eq!(q.pop_front(), Some(1));
+        assert_eq!(q.push_front(1), None, "a replay that failed again keeps its place");
+        assert_eq!(q.pop_front(), Some(1));
     }
 }

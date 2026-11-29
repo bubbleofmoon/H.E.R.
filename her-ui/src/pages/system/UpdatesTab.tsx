@@ -394,7 +394,7 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
               外部依赖版本管理
             </span>
           }
-          subtitle="查看与升级 snowluma / dsh / relay 锁定版本"
+          subtitle="查看与升级 snowluma / relay 锁定版本"
           actions={
             <Button
               size="sm"

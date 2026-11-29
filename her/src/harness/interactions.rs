@@ -603,7 +603,7 @@ mod tests {
         ).unwrap();
         let turn = super::super::settle_turn(
             wait_for_reply(&lease, reply, None, &mut interaction_cancelled),
-            Some(deadline), &cancel, cancelled, &tools, &generation,
+            Some(deadline), &cancel, cancelled, &tools, &generation, None,
         );
         tokio::pin!(turn);
         assert!(futures_util::poll!(&mut turn).is_pending());

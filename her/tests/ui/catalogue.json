@@ -1,7 +1,7 @@
 {
   "inventory": {
     "overview": 4,
-    "conversations": 18,
+    "conversations": 17,
     "persona": 21,
     "memory": 28,
     "behavior": 11,
@@ -11,7 +11,7 @@
     "system": 16,
     "security": 11,
     "audit": 8,
-    "legacy": 9,
+    "legacy": 5,
     "auth": 2
   },
   "functions": {
@@ -970,14 +970,6 @@
         "conversations.settings-set"
       ]
     },
-    "conversation-engine": {
-      "label": "切换会话引擎",
-      "area": "conversations",
-      "section": "conversation-settings",
-      "sources": [
-        "conversations.engine-switch"
-      ]
-    },
     "conversation-reset": {
       "label": "重置会话设置",
       "area": "conversations",
@@ -1258,41 +1250,6 @@
       "section": "social-v1",
       "sources": [
         "legacy.v1-phase"
-      ]
-    },
-    "dsh-model": {
-      "label": "查看 DSH 模型",
-      "area": "legacy",
-      "section": "dsh",
-      "sources": [
-        "legacy.dsh-model"
-      ]
-    },
-    "dsh-effort": {
-      "label": "设置 DSH 思考强度",
-      "area": "legacy",
-      "section": "dsh",
-      "sources": [
-        "legacy.dsh-effort"
-      ]
-    },
-    "dsh-notify": {
-      "label": "通知 DSH",
-      "area": "legacy",
-      "section": "dsh",
-      "sources": [
-        "legacy.dsh-notify"
-      ]
-    },
-    "dsh-reference": {
-      "label": "查看 DSH 工具参考",
-      "area": "legacy",
-      "section": "dsh",
-      "sources": [
-        "legacy.dsh-reference"
-      ],
-      "readOnlySources": [
-        "legacy.dsh-reference"
       ]
     },
     "login-password": {

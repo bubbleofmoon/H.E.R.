@@ -14,11 +14,11 @@ with tempfile.TemporaryDirectory(prefix='ticket27-fake-residents-') as tmp:
     base = Path(tmp)
     processes = []
     try:
-        for role in ('onebot', 'dsh'):
+        for role in ('onebot',):
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
             folder = base / role; folder.mkdir()
-            script = folder / ('index.mjs' if role == 'onebot' else 'bin.mjs')
+            script = folder / 'index.mjs'
             script.write_bytes(source.read_bytes())
             (folder / 'fixture-resident.json').write_text(json.dumps({'role': role, 'port': port}))
             child = subprocess.Popen(['node', str(script)], stdout=subprocess.DEVNULL,
@@ -33,14 +33,13 @@ with tempfile.TemporaryDirectory(prefix='ticket27-fake-residents-') as tmp:
                     if response.status == 200: break
                 except OSError: time.sleep(.05)
             else: raise AssertionError(f'{role} fake did not start')
-            if role == 'onebot':
-                assert body['status'] == 'ok' and body['retcode'] == 0
-                with socket.create_connection(('127.0.0.1', port), timeout=2) as conn:
-                    conn.sendall(b'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n')
-                    assert b'101 Switching Protocols' in conn.recv(4096)
+            assert body['status'] == 'ok' and body['retcode'] == 0
+            with socket.create_connection(('127.0.0.1', port), timeout=2) as conn:
+                conn.sendall(b'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n')
+                assert b'101 Switching Protocols' in conn.recv(4096)
     finally:
         for process in processes:
             process.terminate()
             try: process.wait(timeout=5)
             except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=5)
-print('synthetic DSH and OneBot HTTP/WebSocket residents start on selected loopback ports')
+print('synthetic OneBot HTTP/WebSocket resident starts on selected loopback port')

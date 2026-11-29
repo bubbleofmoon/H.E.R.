@@ -132,10 +132,10 @@ impl Portable {
             );
         }
         let runtime = f.root.join("install/runtime");
-        for dir in ["config", "data", "resources", "user/dsh", "snow", "dsh"] {
+        for dir in ["config", "data", "resources", "snow"] {
             fs::create_dir_all(runtime.join(dir)).unwrap();
         }
-        let reservations: Vec<_> = (0..3)
+        let reservations: Vec<_> = (0..2)
             .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let ports: Vec<_> = reservations
@@ -155,13 +155,13 @@ impl Portable {
                 .unwrap()
                 .trim(),
         );
-        let mut config = json!({"consoleToken":"fixture-portable", "consolePort":ports[2],
+        let mut config = json!({"consoleToken":"fixture-portable", "consolePort":ports[1],
             "update":{"policy":"off"}, "snowluma":{"accessToken":"fixture-snow"},
             "backends":{"mcpRustBridge":true},"rollout":{"rustGroups":[]},
             "tasks":{"watchdog":{"enabled":true},"memory-digest":{"enabled":false},
             "memory-digest-check":{"enabled":false},"backup":{"enabled":false}}});
-        for (i, (folder, name)) in [("snow", "snowluma"), ("dsh", "dsh")].iter().enumerate() {
-            let dir = runtime.join(folder);
+        {
+            let dir = runtime.join("snow");
             fs::write(dir.join("index.mjs"), r#"
 import http from 'node:http';
 import fs from 'node:fs';
@@ -171,8 +171,7 @@ http.createServer((req,res)=>{
   fs.appendFileSync(new URL('./requests',import.meta.url),req.url+'\n');
   const control=JSON.parse(fs.readFileSync(new URL('../../controls.json',import.meta.url)));
   const packet=JSON.parse(body||'{}');
-  if(cfg.dsh)fs.appendFileSync(new URL('./packets.jsonl',import.meta.url),body+'\n');
-  if(!cfg.dsh && req.url.startsWith('/send_')){
+  if(req.url.startsWith('/send_')){
    fs.appendFileSync(new URL('./sends.jsonl',import.meta.url),JSON.stringify({packet,candidateExists:fs.existsSync(new URL('../../releases/v1.2.3',import.meta.url)),current:fs.realpathSync(new URL('../../current',import.meta.url)),rejected:control.rejectSend||false})+'\n');
    if(control.rejectSend==='lost'){res.destroy();return;}
    const code=control.rejectSend==='429'?429:control.rejectSend==='500'?500:200;
@@ -183,43 +182,41 @@ http.createServer((req,res)=>{
     const end=Date.now()+20000;const timer=setInterval(()=>{if(fs.existsSync(new URL('./send.resume',import.meta.url))||Date.now()>end){clearInterval(timer);reply()}},10);
    }else reply();return;
   }
-  const answer=cfg.dsh?{type:'server-response',rpcId:JSON.parse(body||'{}').rpcId,result:{ok:true,value:{}}}:{status:'ok',retcode:0,data:{online:!control.offline && !(control.unhealthyTag && fs.realpathSync(new URL('../../current',import.meta.url)).endsWith(control.unhealthyTag)),good:true}};
+  const answer={status:'ok',retcode:0,data:{online:!control.offline && !(control.unhealthyTag && fs.realpathSync(new URL('../../current',import.meta.url)).endsWith(control.unhealthyTag)),good:true}};
   setTimeout(()=>{const text=JSON.stringify(answer);res.writeHead(200,{'Content-Length':Buffer.byteLength(text),'Connection':'close'});res.end(text)},control.delayMs||0);
  });
 }).listen(cfg.port,'127.0.0.1');
 "#).unwrap();
             fs::write(
                 dir.join("fixture.json"),
-                json!({"dsh":i==1,"port":ports[i]}).to_string(),
+                json!({"port":ports[0]}).to_string(),
             )
             .unwrap();
-            config["dependencies"][name] =
+            config["dependencies"]["snowluma"] =
                 json!({"program":node,"script":dir.join("index.mjs"),"workingDirectory":dir});
         }
-        config["dependencies"]["dsh"]["registry"] = json!(format!("{}/", f.url));
         config["dependencies"]["snowluma"]["feedUrl"] = json!(format!("{}/feed", f.url));
         fs::write(runtime.join("config/config.json"), config.to_string()).unwrap();
         fs::write(runtime.join("data/social-v2.json"), "{}").unwrap();
         fs::write(
-            runtime.join("user/dsh/.credentials.yaml"),
-            "secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+            runtime.join("dependencies.json"),
+            json!({"onebot":format!("http://127.0.0.1:{}",ports[0]),"model":"http://127.0.0.1:1"})
+                .to_string(),
         )
         .unwrap();
-        fs::write(runtime.join("dependencies.json"), json!({"onebot":format!("http://127.0.0.1:{}",ports[0]),"dsh":format!("http://127.0.0.1:{}",ports[1]),"model":"http://127.0.0.1:1"}).to_string()).unwrap();
         let controls = f.root.join("install/controls.json");
         fs::write(&controls, "{}").unwrap();
         drop(reservations);
         let mut dependencies = Vec::new();
-        for folder in ["snow", "dsh"] {
-            let dir = runtime.join(folder);
+        {
+            let dir = runtime.join("snow");
             let child = hidden(&node)
                 .arg(dir.join("index.mjs"))
                 .current_dir(dir)
-                .env("DSH_HOME", runtime.join("user/dsh"))
                 .env("SNOWLUMA_HOOK_AUTOLOAD", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(fs::File::create(runtime.join(folder).join("stderr")).unwrap())
+                .stderr(fs::File::create(runtime.join("snow/stderr")).unwrap())
                 .spawn()
                 .unwrap();
             dependencies.push(Owned::new(child, &node));
@@ -374,12 +371,11 @@ http.createServer((req,res)=>{
         self.record_owners();
         assert!(
             out.status.success(),
-            "tag={tag} {out:?}; old={} states={} snow={} dsh={}",
+            "tag={tag} {out:?}; old={} states={} snow={}",
             fs::read_to_string(self.f.root.join("old-supervisor.err")).unwrap_or_default(),
             fs::read_to_string(self.runtime().join("data/lifecycle/dependencies.json"))
                 .unwrap_or_default(),
             fs::read_to_string(self.runtime().join("snow/stderr")).unwrap_or_default(),
-            fs::read_to_string(self.runtime().join("dsh/stderr")).unwrap_or_default()
         );
     }
     fn record_owners(&self) {
@@ -426,7 +422,7 @@ http.createServer((req,res)=>{
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 .unwrap_or(Value::Null);
-            if ["snowluma", "dsh"].iter().enumerate().all(|(i, name)| {
+            if ["snowluma"].iter().enumerate().all(|(i, name)| {
                 states[name]["state"] == "adopted"
                     && states[name]["healthySince"].is_number()
                     // A retained old checkpoint cannot prove the new supervisor adopted.
@@ -505,7 +501,6 @@ impl Drop for Portable {
                 "install/runtime/data/logs/rbridge-live.out.log",
                 "install/runtime/data/logs/rbridge-live.stderr.log",
                 "install/runtime/data/logs/rbridge-live.stdout.log",
-                "install/runtime/dsh/packets.jsonl",
             ] {
                 if let Ok(text) = fs::read_to_string(self.f.root.join(name)) {
                     cleanup_warning(format_args!(
@@ -939,14 +934,59 @@ fn supervisor_install_keeps_the_delivered_lost_current_alert() {
     );
 }
 
+fn open_v3_ledger_db(runtime: &Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(runtime.join("data/conversations.db")).unwrap();
+    db.busy_timeout(Duration::from_millis(5000)).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation TEXT NOT NULL, UNIQUE(conversation,generation));
+         CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), conversation TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT NOT NULL DEFAULT '');
+         CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn ON turns(conversation) WHERE state='running';
+         CREATE TABLE IF NOT EXISTS model_attempts (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id), model TEXT NOT NULL, endpoint TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, response TEXT);
+         CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT REFERENCES model_attempts(id), kind TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS tool_runs (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT NOT NULL REFERENCES model_attempts(id), call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT, UNIQUE(attempt_id,call_id));
+         CREATE TABLE IF NOT EXISTS turn_ledger_turns (id TEXT PRIMARY KEY, begun_order INTEGER NOT NULL, key TEXT NOT NULL, backend TEXT NOT NULL, reserved2 INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', wake_claim TEXT, budget TEXT, epoch TEXT NOT NULL DEFAULT '', epochs TEXT NOT NULL DEFAULT '[]', session_id TEXT NOT NULL DEFAULT '', inbound TEXT NOT NULL DEFAULT '[]', begun_at INTEGER NOT NULL, started_at INTEGER, resumed_from TEXT, tools TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL, outcome_reason TEXT NOT NULL DEFAULT '', pause_reason TEXT NOT NULL DEFAULT '', pause_detail TEXT NOT NULL DEFAULT '', paused_at INTEGER, last_pause_reason TEXT NOT NULL DEFAULT '', pause_notified INTEGER NOT NULL DEFAULT 0, resolution_notified INTEGER NOT NULL DEFAULT 0, notification_intent INTEGER NOT NULL DEFAULT 0, resolution TEXT, resolution_by TEXT NOT NULL DEFAULT '', resolution_applied INTEGER NOT NULL DEFAULT 0, ended_at INTEGER, reattaching INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS turn_ledger_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE, rpc_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, accepted INTEGER NOT NULL DEFAULT 0, dsh_turn INTEGER, layers TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE, at INTEGER NOT NULL, verdict TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', rpc_id TEXT, outcome TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_replacements (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, old_session TEXT NOT NULL, new_session TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL, at INTEGER NOT NULL, key TEXT NOT NULL, why TEXT, policy TEXT, mode TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_held (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_ended_holds (conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (conversation, event_key));
+         CREATE TABLE IF NOT EXISTS recovery_reported (event_key TEXT PRIMARY KEY, reported_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT OR IGNORE INTO turn_ledger_meta(key, value) VALUES('legacy_migrated', '1');
+         PRAGMA user_version=3;",
+    )
+    .unwrap();
+    db
+}
+
+fn turn_count(runtime: &Path) -> usize {
+    let db_path = runtime.join("data/conversations.db");
+    let Ok(db) =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return 0;
+    };
+    db.query_row("SELECT COUNT(*) FROM turn_ledger_turns", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .unwrap_or(0) as usize
+}
+
 #[test]
 fn auto_update_waits_for_the_turn_ledger_before_installing() {
     let fixture = Portable::new();
     fixture.fault(json!({"pauseBeforeStart":["v1.2.3"]}));
     fs::remove_dir_all(fixture.image("v1.2.3", "her.exe").parent().unwrap()).unwrap();
-    let ledger = fixture.runtime().join("data/turn-ledger.jsonl");
-    let begun = json!({"k":"begun","turn":"fixture-turn","key":"private:8808","backend":"dsh","t":1,"reason":"message","epoch":"fixture"});
-    fs::write(&ledger, format!("{begun}\n")).unwrap();
+    let db = open_v3_ledger_db(&fixture.runtime());
+    db.execute(
+        "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, reason, epoch, epochs, inbound, begun_at, state)
+         VALUES('fixture-turn', 1, 'private:8808', 'harness', 'message', 'fixture', '[\"fixture\"]', '[]', 1, 'begun')",
+        [],
+    )
+    .unwrap();
     let path = fixture.runtime().join("config/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     config["consoleToken"] = "fixture-release-token".into();
@@ -958,27 +998,52 @@ fn auto_update_waits_for_the_turn_ledger_before_installing() {
             .1
             .contains("v1.2.3")
     });
-    for record in [
-        json!({"k":"attempt","turn":"fixture-turn","rpcId":"fixture-rpc","sessionId":"fixture-session","t":2}),
-        json!({"k":"accepted","turn":"fixture-turn","rpcId":"fixture-rpc","t":3}),
-        json!({"k":"unknown","turn":"fixture-turn","reason":"fixture pause","t":4}),
-    ] {
+    for step in ["attempt", "accepted", "unknown"] {
         thread::sleep(Duration::from_millis(1200));
         assert!(
             !fixture.image("v1.2.3", "her.exe").exists(),
             "busy turns must defer even staging"
         );
         fixture.assert_link("current", "v0.0.0");
-        let mut file = fs::OpenOptions::new().append(true).open(&ledger).unwrap();
-        writeln!(file, "{record}").unwrap();
-        file.sync_all().unwrap();
+        match step {
+            "attempt" => {
+                db.execute(
+                    "INSERT INTO turn_ledger_attempts(turn_id, rpc_id, session_id, at, accepted)
+                     VALUES('fixture-turn', 'fixture-rpc', 'fixture-session', 2, 0)",
+                    [],
+                )
+                .unwrap();
+                db.execute(
+                    "UPDATE turn_ledger_turns SET session_id='fixture-session', state='attempted' WHERE id='fixture-turn'",
+                    [],
+                ).unwrap();
+            }
+            "accepted" => {
+                db.execute(
+                    "UPDATE turn_ledger_attempts SET accepted=1 WHERE turn_id='fixture-turn' AND rpc_id='fixture-rpc'",
+                    [],
+                ).unwrap();
+                db.execute(
+                    "UPDATE turn_ledger_turns SET state='running' WHERE id='fixture-turn'",
+                    [],
+                )
+                .unwrap();
+            }
+            "unknown" => {
+                db.execute(
+                    "UPDATE turn_ledger_turns SET state='paused', paused_at=4, pause_reason='fixture pause', last_pause_reason='fixture pause' WHERE id='fixture-turn'",
+                    [],
+                ).unwrap();
+            }
+            _ => unreachable!(),
+        }
     }
     thread::sleep(Duration::from_millis(1200));
     assert!(
         !fixture.image("v1.2.3", "her.exe").exists(),
         "unresolved turns defer updates"
     );
-    // A pipeline can have a terminal DSH ledger end while its final QQ send is still in flight.
+    // A pipeline can have a terminal turn ledger end while its final QQ send is still in flight.
     let activity = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -987,14 +1052,12 @@ fn auto_update_waits_for_the_turn_ledger_before_installing() {
         .open(fixture.runtime().join("data/locks/turn-update.lock"))
         .unwrap();
     activity.try_lock_shared().unwrap();
-    let mut file = fs::OpenOptions::new().append(true).open(&ledger).unwrap();
-    writeln!(
-        file,
-        "{}",
-        json!({"k":"ended","turn":"fixture-turn","outcome":"completed","reason":"ok","t":5})
+    db.execute(
+        "UPDATE turn_ledger_turns SET state='completed', outcome_reason='ok', ended_at=5, pause_reason='', pause_detail='' WHERE id='fixture-turn'",
+        [],
     )
     .unwrap();
-    file.sync_all().unwrap();
+    drop(db);
     thread::sleep(Duration::from_millis(1500));
     assert!(
         !fixture.image("v1.2.3", "her.exe").exists(),
@@ -1227,11 +1290,8 @@ fn private_update_reports_versions_before_install_and_refuses_other_sessions_and
     fixture.wait_for_handover("v1.2.3");
     fixture.assert_healthy("v1.2.3");
     fixture.assert_adopted();
-    let dsh = fs::read_to_string(fixture.runtime().join("dsh/packets.jsonl")).unwrap_or_default();
-    assert!(
-        !dsh.contains("session/prompt"),
-        "commands must not become model turns: {dsh}"
-    );
+    let turns = turn_count(&fixture.runtime());
+    assert_eq!(turns, 0, "commands must not become model turns: {turns}");
 }
 
 #[test]
@@ -1362,20 +1422,17 @@ fn auto_update_rechecks_a_turn_paused_during_trial_before_retirement() {
         .open(fixture.runtime().join("data/locks/turn-update.lock"))
         .unwrap();
     activity.try_lock_shared().unwrap();
-    let ledger = fixture.runtime().join("data/turn-ledger.jsonl");
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&ledger)
-        .unwrap();
-    for record in [
-        json!({"k":"begun","turn":"during-trial","key":"private:8808","t":1}),
-        json!({"k":"attempt","turn":"during-trial","rpcId":"trial-rpc","t":2}),
-        json!({"k":"unknown","turn":"during-trial","reason":"remote execution uncertain","t":3}),
-    ] {
-        writeln!(file, "{record}").unwrap();
-    }
-    file.sync_all().unwrap();
+    let db = open_v3_ledger_db(&fixture.runtime());
+    db.execute(
+        "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, begun_at, state, paused_at, pause_reason, last_pause_reason)
+         VALUES('during-trial', 1, 'private:8808', 'harness', 1, 'paused', 3, 'remote execution uncertain', 'remote execution uncertain')",
+        [],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO turn_ledger_attempts(turn_id, rpc_id, at) VALUES('during-trial', 'trial-rpc', 2)",
+        [],
+    ).unwrap();
+    drop(db);
     drop(activity);
     fs::write(fixture.barrier("v1.2.3", "trial", "resume"), "continue").unwrap();
     let state = || {
@@ -1497,10 +1554,10 @@ fn update_command_casing_and_alias_policies_never_bypass_the_interceptor() {
                 .iter()
                 .any(|send| update_text(send).contains("暂无可用更新"))
     });
-    let dsh = fs::read_to_string(fixture.runtime().join("dsh/packets.jsonl")).unwrap_or_default();
-    assert!(
-        !dsh.contains("session/prompt"),
-        "mixed-case commands must never reach the model: {dsh}"
+    let turns = turn_count(&fixture.runtime());
+    assert_eq!(
+        turns, 0,
+        "mixed-case commands must never reach the model: {turns}"
     );
     fixture.assert_link("current", "v0.0.0");
 }

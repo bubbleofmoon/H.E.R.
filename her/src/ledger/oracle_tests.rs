@@ -116,12 +116,6 @@ const TIME_SKIP: &[&str] = &["generatedAt", "nowTier"];
 
 /// 仅比较多重集合的数组字段（会话出现次序、模型集合、走势桶内的 QQ key 集合）。
 const UNORDERED: &[&str] = &[".sessionIds", ".models", ".keys"];
-/// 写入重放的比较口径：`estimated` 不比较。JS 对历史采样（快照里的 usage 没有 model）按兜底价标为估算，
-/// Rust 历史采样回落到快照里的最近模型选择（见 `dsh::harvest_of_snapshot`），单价相同但不再标估算；
-/// 这是有意的归属改进，由 writer 测试末尾的断言单独确认 Rust 侧没有估算标记。
-const WRITER_SKIP: &[&str] = &["generatedAt", "nowTier", "estimated"];
-/// 写入重放里逐轮明细的口径：历史轮次在 Rust 侧带快照选择的 model/provider，JS 历史轮次没有（undefined，JSON 中省略）。
-const WRITER_CONV_SKIP: &[&str] = &["generatedAt", "nowTier", "estimated", ".model", ".provider"];
 
 #[test]
 fn oracle_main_summary_matches_js() {
@@ -170,99 +164,6 @@ fn oracle_evict_summary_series_and_stats_match_js() {
     assert_matches("summary", &actual, &s.expected["summary"], TIME_SKIP);
     let at = s.expected["series24"]["generatedAt"].as_i64().unwrap();
     assert_matches("series24", &ledger.series(&table, 24, 4, Some(at)), &s.expected["series24"], &[]);
-    let stats = ledger.stats(&table, s.expected["stats"]["maxLines"].as_u64().unwrap() as usize);
-    assert_matches("stats", &stats, &s.expected["stats"], &["file", "lastIngestAt", "lastCompactedAt"]);
-}
-
-/// 写入侧重放：把 JS 实际收到的 DSH 事件流（`events.json`，由 make-fixtures.mjs 从 bridge.js 同款接线录下）
-/// 逐条喂给 Rust 的折叠与写入规则（`UsageFold` / `harvest_of_snapshot` / `plan_appends`），
-/// 每写一批就重载账本，最终结果必须与 JS 账本的输出逐值一致。
-#[test]
-fn writer_replay_of_the_dsh_stream_reproduces_the_js_ledger() {
-    use crate::dsh::{harvest_of_snapshot, UsageFold, UsageHarvest};
-    use std::collections::HashMap;
-
-    let s = scenario("main");
-    let pricing: Value = serde_json::from_str(s.pricing).unwrap();
-    let table = crate::pricing::resolve(Some(&pricing));
-    let ops: Vec<Value> =
-        serde_json::from_str(include_str!("../../tests/fixtures/token-ledger/main/events.json")).expect("events.json parses");
-    let preseed = include_str!("../../tests/fixtures/token-ledger/main/preseed.jsonl");
-    let now = s.expected["series24"]["generatedAt"].as_i64().expect("pinned clock");
-
-    // 活会话表：key -> sessionId（sessions.json）。未在表里的会话沿用历史记录里的 key（JS keyOf 的回落）。
-    let sessions: Value = serde_json::from_str(s.sessions).unwrap();
-    let mut live: HashMap<String, String> = HashMap::new();
-    for (key, sid) in sessions["sessions"].as_object().unwrap() {
-        live.insert(sid.as_str().unwrap().to_string(), key.clone());
-    }
-    let mut remembered: HashMap<String, String> = HashMap::new();
-    for line in preseed.lines().filter(|l| !l.is_empty()) {
-        let v: Value = serde_json::from_str(line).unwrap();
-        if let (Some(sid), Some(key)) = (v["sid"].as_str(), v["key"].as_str()) {
-            remembered.insert(sid.to_string(), key.to_string());
-        }
-    }
-
-    let mut text = preseed.to_string();
-    let mut ledger = Ledger::load_all_from_sources(Some(&text), None, Some(s.sessions));
-    let mut folds: HashMap<String, UsageFold> = HashMap::new();
-    for op in &ops {
-        let sid = op["sid"].as_str().unwrap().to_string();
-        let key = live.get(&sid).cloned().or_else(|| remembered.get(&sid).cloned());
-        let rows: Vec<Value> = match op["op"].as_str().unwrap() {
-            "event" => {
-                let fold = folds.entry(sid.clone()).or_insert_with(|| UsageFold::new(None, None));
-                match fold.observe(&op["event"], now) {
-                    Some(sample) => crate::ledger::harvest_candidates(
-                        key.as_deref(),
-                        &sid,
-                        &UsageHarvest { samples: vec![sample], base: None },
-                        now,
-                    ),
-                    None => Vec::new(),
-                }
-            }
-            "snapshot" => {
-                let snap = &op["snapshot"];
-                let selection = &snap["projections"]["values"]["modelSelection"];
-                let last = selection.get("lastUsed").filter(|v| !v.is_null()).or_else(|| selection.get("pending"));
-                let model = last.and_then(|x| x["model"].as_str()).map(str::to_string);
-                let provider = last.and_then(|x| x["provider"].as_str()).map(str::to_string);
-                folds
-                    .entry(sid.clone())
-                    .or_insert_with(|| UsageFold::new(None, None))
-                    .seed_selection(model, provider);
-                crate::ledger::harvest_candidates(key.as_deref(), &sid, &harvest_of_snapshot(snap, now), now)
-            }
-            other => panic!("unknown replay op {other}"),
-        };
-        for row in crate::ledger::plan_appends(&ledger, &rows) {
-            text.push_str(&format!("{row}\n"));
-            if let (Some(k), Some(sid)) = (row["key"].as_str(), row["sid"].as_str()) {
-                remembered.insert(sid.to_string(), k.to_string());
-            }
-        }
-        ledger = Ledger::load_all_from_sources(Some(&text), None, Some(s.sessions));
-    }
-
-    let actual = ledger.summary(&table, 20);
-    assert_matches("summary", &actual, &s.expected["summary"], WRITER_SKIP);
-    // 历史采样归属到快照的模型选择（已知模型）：该会话不应被标为估算。
-    let private = actual["conversations"].as_array().unwrap().iter().find(|c| c["key"] == "private:7001").unwrap();
-    assert_eq!(private["estimated"], false, "history samples are attributed to the snapshot selection");
-    for (key, hours, buckets) in [("series24", 24, 4), ("series48", 48, 12), ("series1", 1, 12)] {
-        let at = s.expected[key]["generatedAt"].as_i64().unwrap();
-        assert_matches(key, &ledger.series(&table, hours, buckets, Some(at)), &s.expected[key], WRITER_SKIP);
-    }
-    for (key, expected) in s.expected["conversation"].as_object().unwrap() {
-        match (ledger.conversation(&table, key, 50), expected.is_null()) {
-            (None, true) => {}
-            (Some(actual), false) => assert_matches(&format!("conversation[{key}]"), &actual, expected, WRITER_CONV_SKIP),
-            (actual, _) => panic!("conversation presence differs for {key}: rust={actual:?}"),
-        }
-    }
-    assert_matches("recent", &Value::Array(ledger.recent(10, &table)), &s.expected["recent"], WRITER_SKIP);
     let stats = ledger.stats(&table, s.expected["stats"]["maxLines"].as_u64().unwrap() as usize);
     assert_matches("stats", &stats, &s.expected["stats"], &["file", "lastIngestAt", "lastCompactedAt"]);
 }

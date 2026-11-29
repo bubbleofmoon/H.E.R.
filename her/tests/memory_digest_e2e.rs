@@ -1,6 +1,5 @@
 //! Memory digest jobs through the real console, with a synthetic runtime and a loopback model relay.
 mod support;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
@@ -155,14 +154,9 @@ impl Rig {
         std::fs::write(root.join("data/social-v2.json"), social.to_string()).unwrap();
         std::fs::write(
             root.join("dependencies.json"),
-            json!({"dsh":"http://127.0.0.1:1",
+            json!({
             "model":format!("http://127.0.0.1:{}", model.port),"onebot":"http://127.0.0.1:1"})
             .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("user/dsh/.credentials.yaml"),
-            format!("secret: {}\n", URL_SAFE_NO_PAD.encode([37; 32])),
         )
         .unwrap();
         let db = rusqlite::Connection::open(root.join("data/memory.db")).unwrap();
@@ -198,8 +192,6 @@ impl Rig {
                 "--runtime-root",
             ])
             .arg(self.root.path())
-            .env("DSH_HOME", self.root.join("ambient-decoy"))
-            .env("DSH_LAUNCH_TOKEN", "ambient_fake_launch_token")
             .env("MEMORY_DB_PATH", self.root.join("must-not-create.db"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -591,7 +583,7 @@ fn each_job_reloads_the_selected_config_and_model_endpoint() {
     std::fs::write(&path, cfg.to_string()).unwrap();
     std::fs::write(
         rig.root.join("dependencies.json"),
-        json!({"dsh":"http://127.0.0.1:1",
+        json!({
         "model":format!("http://127.0.0.1:{}", current.port),"onebot":"http://127.0.0.1:1"})
         .to_string(),
     )

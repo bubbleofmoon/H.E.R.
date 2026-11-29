@@ -296,47 +296,18 @@ export const walks = {
       const drawer = inspectorDrawer(page);
       await switchTab(drawer, '单会话设置');
       const routeSelect = drawer.locator('label', { hasText: '单会话模型路由' }).locator('select');
-      const engineSelect = drawer.locator('label', { hasText: '单会话回合引擎' }).locator('select');
       await usable(routeSelect);
-      await usable(engineSelect);
       await routeSelect.locator('option[value="second"]').waitFor({ state: 'attached', timeout: 8000 });
-      await page.waitForFunction(
-        el => el.value === 'dsh',
-        await engineSelect.elementHandle(),
-        { timeout: 8000 },
-      );
       assert.equal(await routeSelect.locator('option[value="second"]').count(), 1);
       assert.equal(await routeSelect.inputValue(), '');
-      assert.equal(await engineSelect.inputValue(), 'dsh');
     },
     'settings-set': async ({ page }) => {
       const drawer = inspectorDrawer(page);
       await drawer.locator('label', { hasText: '单会话模型路由' }).locator('select').selectOption('second');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/set');
     },
-    'engine-switch': async ({ page }) => {
-      // Switch GROUP2_KEY rather than GROUP_KEY so GROUP_KEY keeps fixture-paused-turn reserved for Audit.
-      await page.locator('table tbody tr').filter({ hasText: GROUP2_KEY }).first().click();
-      const drawer = inspectorDrawer(page);
-      await usable(drawer);
-      await switchTab(drawer, '单会话设置');
-      await drawer.locator('label', { hasText: '单会话回合引擎' }).locator('select').selectOption('harness');
-      await clickConfirm(page, drawer.getByRole('button', { name: '立即切换回合引擎（等待排空）' }),
-        'POST', '/api/settings/conversation/switch', 200, /确认|切换/,
-        req => assert.equal(req.postDataJSON().conversation, GROUP2_KEY));
-    },
     'settings-reset': async ({ page }) => {
       const drawer = inspectorDrawer(page);
-      await switchTab(drawer, '单会话设置');
-      await clickConfirm(page, drawer.getByRole('button', { name: '重置为默认' }),
-        'POST', '/api/settings/conversation/reset', 200, /确认|重置/,
-        req => {
-          const body = req.postDataJSON();
-          assert.equal(body.conversation, GROUP2_KEY);
-          assert.equal(body.setting, 'conversation.engine');
-        });
-      const engineSelect = drawer.locator('label', { hasText: '单会话回合引擎' }).locator('select');
-      await page.waitForFunction(el => el.value === 'dsh', await engineSelect.elementHandle());
       await convRow(page).click();
       await usable(drawer);
       await switchTab(drawer, '单会话设置');
@@ -920,7 +891,7 @@ export const walks = {
       await click(page, page.getByRole('button', { name: '保存更新策略' }), 'POST', '/api/releases/settings');
     },
     dependencies: async ({ page }) => {
-      await usable(page.getByText('0.2.1-rc.2').first());
+      await usable(page.getByText('2.4.1').first());
     },
     'dependencies-check': ({ page }) => click(page, page.getByRole('button', { name: '检查依赖更新' }), 'POST', '/api/dependencies/check'),
     'dependencies-approve': ({ page }) => clickConfirm(page, page.getByRole('button', { name: '批准升级' }).first(),
@@ -985,15 +956,11 @@ export const walks = {
       await page.getByRole('switch', { name: '启用主动开话题' }).click();
       await click(page, page.getByRole('button', { name: '保存参数' }), 'POST', '/api/social');
     },
-    'v1-flush': ({ page }) => allowHttpErrors(page, [503], async () => {
-      const modelRefresh = page.waitForResponse(res => new URL(res.url()).pathname === '/api/dsh/model');
-      await click(page, page.getByRole('button', { name: '刷新全部待处理队列' }), 'POST', '/api/social/flush');
-      await modelRefresh;
-    }, '/api/dsh/model'),
-    'v1-phase': ({ page }) => allowHttpErrors(page, [503], async () => {
+    'v1-flush': ({ page }) =>
+      click(page, page.getByRole('button', { name: '刷新全部待处理队列' }), 'POST', '/api/social/flush'),
+    'v1-phase': async ({ page }) => {
       const row = page.locator('table tbody tr').filter({ hasText: GROUP_KEY }).first();
       await usable(row);
-      const idleModelRefresh = page.waitForResponse(res => new URL(res.url()).pathname === '/api/dsh/model');
       const toIdle = await click(page, row.getByRole('button', { name: '切换为空闲' }),
         'POST', '/api/social/state', 200, true, req => {
           const body = req.postDataJSON();
@@ -1001,8 +968,6 @@ export const walks = {
           assert.equal(body.phase, 'idle');
         });
       assert.equal(toIdle.phase, 'idle');
-      await idleModelRefresh;
-      const activeModelRefresh = page.waitForResponse(res => new URL(res.url()).pathname === '/api/dsh/model');
       const toActive = await click(page, row.getByRole('button', { name: '切换为活跃' }),
         'POST', '/api/social/state', 200, true, req => {
           const body = req.postDataJSON();
@@ -1010,21 +975,6 @@ export const walks = {
           assert.equal(body.phase, 'active');
         });
       assert.equal(toActive.phase, 'active');
-      await activeModelRefresh;
-    }, '/api/dsh/model'),
-    'dsh-model': ({ page }) => allowHttpErrors(page, [503], () =>
-      click(page, page.getByRole('button', { name: '查看 DSH 模型' }), 'GET', '/api/dsh/model', 503, false), '/api/dsh/model'),
-    'dsh-effort': ({ page }) => allowHttpErrors(page, [503], () =>
-      click(page, page.getByRole('button', { name: '保存思考强度' }), 'POST', '/api/dsh/effort', 503, false), '/api/dsh/effort'),
-    'dsh-notify': async ({ page }) => {
-      await page.getByPlaceholder('group:<群号> 或 private:<QQ号>').fill(GROUP_KEY);
-      await page.getByPlaceholder('输入要通知 DSH agent 的提醒内容…').fill('Fixture DSH notice');
-      await allowHttpErrors(page, [503], () =>
-        click(page, page.getByRole('button', { name: '发送通知' }), 'POST', '/api/console/notify-ai', 503, false), '/api/console/notify-ai');
-    },
-    'dsh-reference': async ({ page }) => {
-      await usable(page.getByText('qq_status').first());
-      await usable(page.getByText('qq_send_group_message').first());
     },
   },
 

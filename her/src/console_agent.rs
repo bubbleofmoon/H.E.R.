@@ -109,11 +109,10 @@ fn urgent_delivery_store() -> &'static Mutex<ReceiptMap> {
 }
 
 fn receipt_turn_epoch(context: &RuntimeContext, key: &str, epoch: &str) -> Option<String> {
-    let records = crate::turn_ledger::read_records(context).ok()?;
-    let after_reset = records.iter().rposition(|r| crate::turn_ledger::is_reset_of(r,key)).map_or(0,|i|i+1);
     // A late old-turn read cannot acquire the replacement conversation's reused seqs.
-    let (turns, _) = crate::turn_ledger::fold(&records[after_reset..]);
-    turns.iter().rev().find(|t| t.key == key && t.state.is_open() && t.epochs.iter().any(|e| e == epoch)).map(|t| t.id.clone())
+    crate::turn_ledger::open_turn_for_epoch_since_reset(context, key, epoch)
+        .ok()
+        .flatten()
 }
 
 fn note_urgent_delivery_epoch(context: &RuntimeContext, key: &str, epoch: &str, offered: &[Value]) {
@@ -1652,19 +1651,13 @@ pub(super) fn route(caller: &front::VerifiedCaller, req: &Request) -> Option<(u1
 /// administrator fields (owner, allow-lists, activity).
 pub(super) fn finish_status(caller: &front::VerifiedCaller, mut payload: Value) -> Value {
     let context = &caller.context;
-    let cfg = &caller.config;
     let mode = current_mode_for(context).unwrap_or_else(|_| "reserved2".to_string());
     let role = read_role_state(context).unwrap_or_else(|_| json!({}));
     let role_name = role.get("role").cloned().unwrap_or(Value::Null);
     let role_mode = role.get("mode").cloned().unwrap_or_else(|| json!("active"));
     if caller.is_agent() {
-        // JS checkDsh uses settings.describe success, not socket reachability or credentials alone.
-        let dsh_ready = dsh_rpc_for(context, cfg)
-            .and_then(|rpc| rpc.call("settings/describe", json!({})))
-            .is_ok();
         return json!({
             "mode": mode, "role": role_name, "roleMode": role_mode,
-            "dshReady": dsh_ready,
             "socialV2Paused": payload.get("socialV2Paused").cloned().unwrap_or(json!(false)),
         });
     }
@@ -1673,13 +1666,7 @@ pub(super) fn finish_status(caller: &front::VerifiedCaller, mut payload: Value) 
     payload["roleMode"] = role_mode;
     // Administrator-only: the summary carries other conversations' text.
     payload["activity"] = json!(crate::activity::tail(context, 100));
-    // JS `dshReady` and `snowlumaHealthSnapshot()`: the live bridge's own view, published beside its heartbeat. Without a
-    // fresh snapshot (no live bridge is running) nothing is known: not ready (JS starts `dshReady` false until the first
-    // check passes) and an unknown gateway. The administrator status never calls DSH itself.
-    let (dsh_ready, snowluma) = crate::dsh_health::published_status(context)
-        .unwrap_or_else(|| (false, crate::gateway_health::unknown_json()));
-    payload["dshReady"] = json!(dsh_ready);
-    payload["snowluma"] = snowluma;
+    payload["snowluma"] = crate::gateway_health::published_status(context);
     payload
 }
 
@@ -1705,15 +1692,23 @@ mod tests {
         std::fs::write(root.join("data/social-v2.json"),json!({"conversations":{key:conv}}).to_string()).unwrap();
         std::fs::write(root.join("dependencies.json"),r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
-        let begin = |id, at| crate::turn_ledger::append_record(&context,&json!({"k":"begun","turn":id,"key":key,
-            "epoch":crate::send_outbox::token_epoch("same-token"),"inbound":[],"reason":"atMention","t":at})).unwrap();
-        begin("one",1);
+        let begin = || crate::turn_ledger::Recorder::begin(
+            &context,
+            key,
+            "dsh",
+            "atMention",
+            &crate::send_outbox::token_epoch("same-token"),
+            &[],
+            None,
+        )
+        .unwrap();
+        let one = begin();
         note_receipts(&context,key,&conv,conv["unread"].as_array().unwrap(),conv["unread"].as_array().unwrap());
-        let query = |id| wake_snapshot(&context,&cfg,&json!({"key":key,"token":"same-token","turnId":id,"readOnly":true}).to_string()).unwrap();
-        assert_eq!(query("one")["urgentDeliveredSeqs"],json!([1]));
-        crate::turn_ledger::append_record(&context,&json!({"k":"ended","turn":"one","key":key,"outcome":"completed","t":2})).unwrap();
-        begin("two",3);
-        assert_eq!(query("two")["urgentDeliveredSeqs"],json!([]),"prior tool evidence cannot cover a later turn");
+        let query = |id: &str| wake_snapshot(&context,&cfg,&json!({"key":key,"token":"same-token","turnId":id,"readOnly":true}).to_string()).unwrap();
+        assert_eq!(query(&one.id)["urgentDeliveredSeqs"],json!([1]));
+        one.end("completed", "ok").unwrap();
+        let two = begin();
+        assert_eq!(query(&two.id)["urgentDeliveredSeqs"],json!([]),"prior tool evidence cannot cover a later turn");
         std::fs::remove_dir_all(root).unwrap();
     }
 

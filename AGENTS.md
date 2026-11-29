@@ -2,7 +2,7 @@
 
 QQ bot bridge in Rust (`her/`, `her-memory/`) (ADR 0004). Terms: `GLOSSARY.md`. Specs and validation evidence live in the vault (`docs/agents/issue-tracker.md`).
 
-Keep files used by the Rust runtime, build, tests, CI or agent workflow; DSH support stays until #13 retires it, and memory data is protected (`docs/adr/0001-cleanup-retention.md`).
+Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory data is protected (`docs/adr/0001-cleanup-retention.md`).
 
 ## Public and vault
 
@@ -58,7 +58,7 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; DSH sup
 - `docs/agents/prompts-modes.md`: Prompts and participation modes.
 - `docs/agents/mcp-memory.md`: MCP and memory access.
 - `docs/agents/media-transport.md`: Media and voice delivery.
-- `docs/agents/dependency-recovery.md`: DSH and dependency recovery and alerts.
+- `docs/agents/dependency-recovery.md`: Dependency recovery, relay health and alerts.
 - `docs/agents/lifecycle-tasks.md`: Supervisor lifecycle, health check, jobs and backups.
 - `docs/agents/domain.md`: Glossary and ADR conventions.
 - `docs/release-smoke.md`: Release window and tray checks.

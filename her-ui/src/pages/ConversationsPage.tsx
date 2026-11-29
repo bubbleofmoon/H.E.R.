@@ -24,7 +24,6 @@ interface MergedConversationRow {
   kind: 'group' | 'private';
   admitted: boolean;
   served: boolean;
-  engineToday: string;
   route: string | null;
   routeWarning: boolean;
   personaName: string;
@@ -114,7 +113,7 @@ export const ConversationsPage: React.FC = () => {
     const warnings: string[] = [];
 
     const keySet = new Set<string>();
-    const settingsMap = new Map<string, { admitted: boolean; engineToday: string }>();
+    const settingsMap = new Map<string, { admitted: boolean }>();
     if (convSettingsRes.status === 'fulfilled') {
       if (convSettingsRes.value.storeError) {
         warnings.push(`设置存储异常：${convSettingsRes.value.storeError}`);
@@ -123,7 +122,6 @@ export const ConversationsPage: React.FC = () => {
         keySet.add(item.conversation);
         settingsMap.set(item.conversation, {
           admitted: item.admitted,
-          engineToday: item.engineToday,
         });
       }
     } else {
@@ -230,7 +228,6 @@ export const ConversationsPage: React.FC = () => {
           kind: key.startsWith('private:') ? 'private' : 'group',
           admitted: settingRow?.admitted ?? false,
           served: Boolean(modelRow || stateRow || sessionKeys.has(key)),
-          engineToday: settingRow?.engineToday || '—',
           route,
           routeWarning: Boolean(route !== null && modelRow && !modelRow.inChain),
           personaName,
@@ -505,14 +502,13 @@ export const ConversationsPage: React.FC = () => {
                 <th className="px-3 py-2.5 font-medium">唤醒 / 未读</th>
                 <th className="px-3 py-2.5 font-medium">人设</th>
                 <th className="px-3 py-2.5 font-medium">模型路由</th>
-                <th className="px-3 py-2.5 font-medium">回合引擎</th>
                 <th className="px-3 py-2.5 font-medium">恢复告警</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
               {filteredRows.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center text-[var(--text-muted)]">
+                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
                     {loading ? '加载会话列表中…' : '暂无匹配的会话记录'}
                   </td>
                 </tr>
@@ -562,11 +558,6 @@ export const ConversationsPage: React.FC = () => {
                           不在链内
                         </Badge>
                       )}
-                    </td>
-                    <td className="px-3 py-2.5 font-mono">
-                      <Badge tone={row.engineToday === 'harness' ? 'accent' : 'neutral'}>
-                        {row.engineToday}
-                      </Badge>
                     </td>
                     <td className="px-3 py-2.5">
                       {row.recoveryFailed ? (

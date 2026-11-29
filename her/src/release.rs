@@ -89,23 +89,6 @@ pub(crate) fn fetch(raw: &str, max: usize) -> Result<Vec<u8>, String> {
     )
 }
 
-/// Preserve the managed npm install's existing HTTP(S), credential-free registry contract.
-pub(crate) fn validate_registry_url(raw: &str) -> Result<(), String> {
-    crate::guarded_fetch::validate_url_syntax(
-        raw,
-        crate::guarded_fetch::FetchPolicy::RegistryHttpOrHttps,
-    )
-    .map(|_| ())
-}
-
-pub(crate) fn fetch_registry(raw: &str, max: usize) -> Result<Vec<u8>, String> {
-    fetch_with_policy(
-        raw,
-        max,
-        crate::guarded_fetch::FetchPolicy::RegistryHttpOrHttps,
-    )
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Release {
     pub tag: String,
@@ -501,12 +484,12 @@ fn approval_installation(context: &RuntimeContext) -> Result<InstallRoot, String
 /// Canonical lock acquisition hierarchy across release, turn, and configuration gates:
 ///
 /// 1. `runtime/data/locks/update-restore.lock` (`restore_gate`)
-/// 2. `locks/turn-update.lock`
-/// 3. `locks/release-check.lock` (`release_check_gate`)
+/// 2. `locks/turn-update.lock` (`turn_guard`)
+/// 3. `locks/release-check.lock` (`release_check_gate`) / `locks/engine-{key}.lock` (`turn_gate`, after `turn-update.lock`; never held with `release-check.lock`)
 /// 4. `locks/social-v2.lock` (`SOCIAL_STATE_GATE` / `social_state::acquire_config_gate` / `conversation_state::acquire`)
 ///
 /// Every caller across `release.rs`, `update.rs`, `handover.rs`, `dependency_upgrade.rs`,
-/// `engine_switch.rs`, `restore.rs`, `console.rs`, and `chat.rs` acquires locks strictly in
+/// `turn_engine.rs`, `restore.rs`, `console.rs`, and `chat.rs` acquires locks strictly in
 /// ascending order (`1 -> 2 -> 3 -> 4`) and never waits on a lower-numbered lock while holding
 /// a higher-numbered one. Callers already holding shared `(2) turn-update.lock` (such as
 /// `chat::handle_update_command` via `approve_authorized_under_turn_guard`) acquire `(3) -> (4)`
@@ -692,14 +675,7 @@ pub async fn turn_guard(context: &RuntimeContext) -> Result<Option<fs::File>, St
 }
 
 fn ledger_idle(context: &RuntimeContext) -> Result<bool, String> {
-    let records = crate::turn_ledger::read_records(context)?;
-    let (turns, _) = crate::turn_ledger::fold(&records);
-    // Paused/reattaching work may still be executing remotely; uncertainty is never idle.
-    Ok(!turns.iter().any(|turn| {
-        turn.state.is_open()
-            || turn.state == crate::turn_ledger::State::Paused
-            || turn.reattaching && !turn.state.is_final()
-    }))
+    crate::turn_ledger::is_idle(context)
 }
 
 /// Only the supervisor consumes approvals. Auto attempts once per admitted discovery check;
@@ -1732,10 +1708,7 @@ mod tests {
         assert!(validate_url("https://169.254.169.254/feed").is_err(), "link-local metadata IP must be refused");
         assert!(validate_url("https://10.0.0.1/feed").is_err(), "RFC1918 private IP must be refused");
         assert!(validate_url("https://printer.local/feed").is_err(), ".local host must be refused");
-        assert!(validate_registry_url("http://10.0.0.1/npm").is_err(), "private registry IP must be refused");
-        assert!(validate_registry_url("http://printer.local/npm").is_err(), ".local registry host must be refused");
         assert!(validate_url(DEFAULT_FEED).is_ok());
-        assert!(validate_registry_url("http://registry.example.invalid/npm/?view=versions").is_ok());
 
         let url = url::Url::parse("https://api.github.com/repos/bubbleofmoon/H.E.R./releases?token=s").unwrap();
         let req = crate::guarded_fetch::TransferRequest {

@@ -940,8 +940,6 @@ mod tests {
                 assert!(!path.starts_with(r"\\?\"), "task {} leaked {path}", task.id.as_str());
             }
         }
-        let block = crate::dsh_mcp_config::apply("", root.join("her.exe").to_str().unwrap(), (root.to_str().unwrap(), 12345)).unwrap();
-        assert!(!block.contains(r"\\?\"), "generated MCP config leaks verbatim paths");
         assert_eq!(crate::subprocess::external_path(r"\\?\UNC\server\share\dir").unwrap(), r"\\server\share\dir");
         for unsupported in [r"\\?\GLOBALROOT\Device\HarddiskVolume1", r"\\?\C:\dir.\file", r"\\?\C:\NUL.txt", r"\\?\C:\file:stream", r"\\?\UNC\server"] {
             assert!(crate::subprocess::external_path(unsupported).is_err(), "unsafe conversion accepted {unsupported}");

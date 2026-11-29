@@ -55,10 +55,6 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
     label: '对话模型接口 API 密钥（harness.apiKey）',
     hint: '仅写凭据（8–4096 字节可打印 ASCII，不含空格），与当前生效的模型接口地址绑定；当使用 dependencies.json 默认地址且未在设置库保存时，回退读取 config/harness-api-key。更改模型接口地址后需重新输入。',
   },
-  'engine.default': {
-    label: '默认回合执行引擎',
-    hint: '新会话或未覆写会话默认选用的底层执行引擎标识。',
-  },
 };
 
 export function localizeSettingItem(item: SettingItemView): SettingItemView {

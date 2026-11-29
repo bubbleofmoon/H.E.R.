@@ -26,14 +26,13 @@ fixture = ReleaseFixture(root, evidence, timeout=args.timeout)
 observer = None
 try:
     runtime = root / 'runtime'
-    for directory in ['config', 'data', 'resources', 'user/dsh']:
+    for directory in ['config', 'data', 'resources']:
         (runtime / directory).mkdir(parents=True, exist_ok=True)
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0)); port = str(listener.getsockname()[1])
     assert int(port) not in [3000, 3001, 3080, 3100, 5099]
     (runtime / 'config/config.json').write_text(json.dumps({'consoleToken': 'synthetic-release-token', 'consolePort': int(port)}))
     (runtime / 'data/social-v2.json').write_text('{}')
-    (runtime / 'user/dsh/.credentials.yaml').write_text('secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nrecords:\n  client-connection/browser-session:\n    kind: grant\n    payload:\n      version: 1\n      secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n')
     (root / 'fake-curl').mkdir()
     local_candidate = root / 'fake-curl/her.exe'
     shutil.copyfile(candidate, local_candidate)

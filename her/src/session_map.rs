@@ -110,15 +110,8 @@ fn object<'a>(doc: &'a mut Map<String, Value>, field: &str) -> &'a mut Map<Strin
     entry.as_object_mut().expect("object ensured above")
 }
 
-pub fn set_workspace_id(context: &RuntimeContext, id: &str) -> Result<(), String> {
-    modify(context, |doc| {
-        doc.insert("workspaceId".to_string(), json!(id));
-        true
-    })
-    .map(|_| ())
-}
-
 /// Map `key` to `session_id` (JS-compatible plain string) and store the JS session policy.
+#[cfg(test)]
 pub fn bind(context: &RuntimeContext, key: &str, session_id: &str, policy: Option<&str>) -> Result<(), String> {
     modify(context, |doc| {
         object(doc, "sessions").insert(key.to_string(), json!(session_id));
@@ -133,7 +126,7 @@ pub fn bind(context: &RuntimeContext, key: &str, session_id: &str, policy: Optio
 /// Remove the mapping (and its policy) only if it still points at `expected`; returns whether
 /// it did. A newer mapping created by someone else is never removed by a stale caller.
 pub fn retire_if(context: &RuntimeContext, key: &str, expected: &str) -> Result<bool, String> {
-    let retired = modify(context, |doc| {
+    modify(context, |doc| {
         let current = doc.get("sessions").and_then(|s| s.get(key)).and_then(session_of);
         if current.as_deref() != Some(expected) {
             return false;
@@ -143,11 +136,7 @@ pub fn retire_if(context: &RuntimeContext, key: &str, expected: &str) -> Result<
             policies.remove(key);
         }
         true
-    })?;
-    if retired {
-        crate::pipeline::forget_failover_session(context, expected);
-    }
-    Ok(retired)
+    })
 }
 
 /// Clear session bindings and their policies while preserving the rest of the document.
@@ -288,81 +277,6 @@ pub(crate) fn unrevoked_rotation(
         && r["rotation"]["turnSeq"] == r["lastTurnSeq"] {
         r["sid"].as_str().filter(|sid| !sid.is_empty()).map(str::to_string)
     } else { None })
-}
-
-/// Last failure remains available after briefing replacement and session retirement.
-pub(crate) fn record_rotation_failure(
-    context: &RuntimeContext,
-    key: &str,
-    value: Value,
-) -> Result<(), String> {
-    modify(context, |doc| {
-        object(doc, "rotationFailures").insert(key.into(), value);
-        true
-    })
-    .map(|_| ())
-}
-
-/// Failure alerts survive restarts and session retirement, at most once per local day.
-#[cfg(test)]
-pub(crate) fn mark_rotation_alert(
-    context: &RuntimeContext,
-    key: &str,
-    _sid: &str,
-) -> Result<bool, String> {
-    let cfg = context.load_config_document().unwrap_or_default();
-    mark_rotation_alert_day(context, key, rotation_alert_day(&cfg))
-}
-
-pub(crate) fn rotation_alert_day(cfg: &Value) -> i64 {
-    let zone = crate::local_time::configured_zone(cfg);
-    let date = crate::local_time::at(crate::parity_clock::now_ms(), &zone).date();
-    date.to_zoned(jiff::tz::TimeZone::UTC).expect("current date is representable")
-        .timestamp().as_millisecond().div_euclid(86_400_000)
-}
-
-pub(crate) fn mark_rotation_alert_day(
-    context: &RuntimeContext,
-    key: &str,
-    day: i64,
-) -> Result<bool, String> {
-    // The independent claim survives an unreadable sessions document. Serialize
-    // both files under the same gate, before any possibly uncertain notification.
-    const ALERT_FILE: &str = "rotation-alerts.json";
-    let _gate = lock(context)?;
-    let mut sessions = read(context);
-    let mut independent = context
-        .read_optional_text(RuntimeArea::Data, ALERT_FILE)
-        .map_err(str::to_string)
-        .and_then(parse);
-    let markers: Vec<_> = [&independent, &sessions]
-        .into_iter()
-        .filter_map(|store| store.as_ref().ok()?.get("rotationAlerts")?.get(key))
-        .collect();
-    let last = markers.iter().filter_map(|v| v["day"].as_i64()).max();
-    // Adopt legacy string markers conservatively for today, as before.
-    let claimed = !last.is_some_and(|last| last >= day) && !markers.iter().any(|v| v.is_string());
-    let stamp = last.unwrap_or(day).max(day);
-    let mut durable = false;
-    for (file, store) in [(ALERT_FILE, &mut independent), (FILE, &mut sessions)] {
-        if let Ok(doc) = store {
-            let alerts = object(doc, "rotationAlerts");
-            if alerts.get(key).and_then(|v| v["day"].as_i64()) == Some(stamp) {
-                durable = true;
-            } else {
-                alerts.insert(key.into(), json!({"day":stamp}));
-                let bytes = serde_json::to_vec_pretty(doc).map_err(|e| e.to_string())?;
-                durable |= context
-                    .write_atomic(RuntimeArea::Data, file, &bytes)
-                    .is_ok();
-            }
-        }
-    }
-    if durable || !claimed {
-        Ok(claimed)
-    } else {
-        Err("rotation notice claim storage unavailable".into())
-    }
 }
 
 #[cfg(test)]

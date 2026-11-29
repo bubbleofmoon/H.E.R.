@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-task-redirect-') as tmp:
     (root/'config/config.json').write_text(json.dumps({'consoleToken':'fixture-token','consolePort':port,
         'tasks':{'nodePath':str(fake),'installRoot':str(root/'install')}}))
     (root/'data/social-v2.json').write_text('{}')
-    (root/'dependencies.json').write_text('{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
+    (root/'dependencies.json').write_text('{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
     process=subprocess.Popen([exe,'--console-serve','--console-port',str(port),'--runtime-root',str(root)],
                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
     def request(method,path,body=None):

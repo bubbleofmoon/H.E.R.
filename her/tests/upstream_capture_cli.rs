@@ -16,7 +16,7 @@ fn runtime() -> RuntimeRoot {
     )
     .unwrap();
     std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
-    write_dependencies(&root, CLOSED, CLOSED, CLOSED, None);
+    write_dependencies(&root, CLOSED, CLOSED, None);
     root
 }
 
@@ -55,42 +55,41 @@ fn a_capture_is_armed_swept_into_counts_and_paths_and_gone() {
     assert_eq!(code, 1, "{error}");
     assert!(error.contains("nothing was captured"), "{error}");
 
-    let (code, armed, _, error) = cli(&root, &["arm", "--route", "dsh", "--minutes", "5"]);
+    let (code, armed, _, error) = cli(&root, &["arm", "--route", "harness", "--minutes", "5"]);
     assert_eq!(code, 0, "{error}");
     assert_eq!(
         (armed["armed"].clone(), armed["route"].clone()),
-        (json!(true), json!("dsh"))
+        (json!(true), json!("harness"))
     );
     assert_eq!(
         cli(&root, &["arm", "--route", "harness"]).0,
         1,
         "a second arming is refused"
     );
-    assert_eq!(cli(&root, &["status"]).1["route"], "dsh");
+    assert_eq!(cli(&root, &["status"]).1["route"], "harness");
 
-    // The record a DSH capture writes: the envelope, with one denied term in the message and one in
-    // a tool key, and message text that must not reach the output.
-    let request = json!({"type": "client-request", "rpcId": "rpc-183", "method": "session/prompt",
-        "payload": {"args": {"request": {"sessionId": "s-183", "content": [
-            {"type": "text", "text": "今天天气不错，dsh 你好呀"},
-            {"type": "text", "text": "fixture chat line for the sweep"},
-        ], "harness": true}}}});
+    // The record a harness capture writes: the payload, with one denied term in the message and one
+    // in a field key, and message text that must not reach the output.
+    let request = json!({"model": "test-model", "messages": [
+        {"role": "user", "content": "今天天气不错，dsh 你好呀"},
+        {"role": "assistant", "content": "fixture chat line for the sweep"},
+    ], "harness": true});
     std::fs::remove_file(root.join("data/upstream-capture/armed.json")).unwrap();
     std::fs::write(
         root.join("data/upstream-capture/captured.json"),
-        json!({"v": 1, "route": "dsh", "capturedAt": 7, "request": request}).to_string(),
+        json!({"v": 1, "route": "harness", "capturedAt": 7, "request": request}).to_string(),
     )
     .unwrap();
     let (code, report, stdout, error) = cli(&root, &["sweep"]);
     assert_eq!(code, 0, "{error}");
-    assert_eq!(report["route"], "dsh");
+    assert_eq!(report["route"], "harness");
     assert_eq!(report["deniedTotal"], 2);
     assert_eq!(report["counts"], json!({"dsh": 1, "harness": 1}));
     assert_eq!(
         report["fields"],
         json!([
-            {"path": "/payload/args/request/content/0/text", "part": "value", "terms": ["dsh"]},
-            {"path": "/payload/args/request/<key>", "part": "key", "terms": ["harness"]},
+            {"path": "/messages/0/content", "part": "value", "terms": ["dsh"]},
+            {"path": "/<key>", "part": "key", "terms": ["harness"]},
         ])
     );
     assert_eq!(report["removed"], true);
@@ -130,16 +129,17 @@ fn disarm_removes_an_unused_arming_and_usage_errors_exit_2() {
     for args in [
         &["arm"][..],
         &["arm", "--route", "relay"],
-        &["arm", "--route", "dsh", "--minutes", "0"],
-        &["arm", "--route", "dsh", "--minutes", "1441"],
-        &["status", "--route", "dsh"],
+        &["arm", "--route", "dsh"],
+        &["arm", "--route", "harness", "--minutes", "0"],
+        &["arm", "--route", "harness", "--minutes", "1441"],
+        &["status", "--route", "harness"],
         &["capture"],
         &["sweep", "--unknown", "x"],
     ] {
         assert_eq!(cli(&root, args).0, 2, "{args:?}");
     }
     assert_eq!(
-        cli(&root, &["arm", "--route", "dsh", "--minutes", "1440"]).0,
+        cli(&root, &["arm", "--route", "harness", "--minutes", "1440"]).0,
         0
     );
     let mut command = Command::new(env!("CARGO_BIN_EXE_her-cli"));

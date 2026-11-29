@@ -50,9 +50,9 @@ fn ticket24_whitelist_revocation_is_immediate_and_undo_grants_only_a_new_epoch()
     assert_ne!(rotated, old, "revocation must rotate the conversation token");
     assert_eq!(context.read_social_state().unwrap()["conversations"][GROUP]["bootstrapSent"], false);
     assert_eq!(crate::session_map::lookup(&context, GROUP).unwrap(), None, "the DSH mapping must be retired");
-    let records = crate::turn_ledger::read_records(&context).unwrap();
-    assert!(records.iter().any(|r| r["k"] == "reset" && r["key"] == GROUP && r["why"] == "access-revoked"), "{records:?}");
-    let (turns, _) = crate::turn_ledger::fold(&records);
+    let resets = crate::turn_ledger::read_resets(&context).unwrap();
+    assert!(resets.iter().any(|r| r.key == GROUP && r.why.as_deref() == Some("access-revoked")), "{resets:?}");
+    let turns = crate::turn_ledger::read_turns(&context).unwrap();
     let turn = turns.iter().find(|t| t.id == open_turn.id).unwrap();
     assert_eq!(turn.state, crate::turn_ledger::State::Cancelled);
     assert_eq!(turn.outcome_reason, "access-revoked");
@@ -77,7 +77,7 @@ fn ticket24_whitelist_revocation_is_immediate_and_undo_grants_only_a_new_epoch()
     assert_eq!(status, 403, "the revoked token stays revoked after undo");
     let (status, _) = admin_request(&context, "POST", "/api/authorize/read", Some(&json!({"key": GROUP, "token": rotated})));
     assert_eq!(status, 200);
-    let (turns, _) = crate::turn_ledger::fold(&crate::turn_ledger::read_records(&context).unwrap());
+    let turns = crate::turn_ledger::read_turns(&context).unwrap();
     assert_eq!(turns.iter().find(|t| t.id == open_turn.id).unwrap().state, crate::turn_ledger::State::Cancelled, "a cancelled turn is not revived");
 
     // The undo is itself audited, and the revocation can no longer be undone over it.
@@ -117,8 +117,7 @@ fn ticket24_closed_agent_owner_change_retires_every_mapping_and_rotates_tokens()
     assert_eq!(crate::session_map::lookup(&context, owner_key).unwrap(), None);
     let token = conversation_token(&context, owner_key).unwrap().unwrap();
     assert_ne!(token, "old-owner-token-abcdefghij", "the owner session's epoch must end even when the owner comes back");
-    let records = crate::turn_ledger::read_records(&context).unwrap();
-    assert!(records.iter().filter(|r| r["k"] == "reset" && r["key"] == owner_key).count() >= 1);
+    assert!(crate::turn_ledger::reset_count(&context, owner_key).unwrap() >= 1);
     drop(root);
 }
 
@@ -313,9 +312,9 @@ fn ticket24_revocation_reaches_a_key_known_only_from_an_open_ledger_turn() {
     let turn = crate::turn_ledger::Recorder::begin(&context, only_turn, "dsh", "chat", "epoch", &[], None).unwrap();
     let (status, reply) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": [420042]}, "confirm": true})));
     assert_eq!(status, 200, "{reply}");
-    let records = crate::turn_ledger::read_records(&context).unwrap();
-    assert!(records.iter().any(|r| r["k"] == "reset" && r["key"] == only_turn), "no reset record for {only_turn}: {records:?}");
-    let (turns, _) = crate::turn_ledger::fold(&records);
+    let resets = crate::turn_ledger::read_resets(&context).unwrap();
+    assert!(resets.iter().any(|r| r.key == only_turn), "no reset record for {only_turn}: {resets:?}");
+    let turns = crate::turn_ledger::read_turns(&context).unwrap();
     assert_eq!(turns.iter().find(|t| t.id == turn.id).unwrap().state, crate::turn_ledger::State::Cancelled, "its open turn must be cancelled");
     drop(root);
 }
@@ -325,7 +324,7 @@ fn ticket24_revocation_reaches_a_key_known_only_from_an_open_ledger_turn() {
 #[test]
 fn ticket24_a_failed_revocation_is_reported_and_still_rotates_what_it_can() {
     let (root, context) = seeded("票据24 revoke failure", "fixture-ticket24-failure-token-abcdefghij");
-    std::fs::create_dir_all(root.0.join("data/turn-ledger.jsonl")).unwrap();
+    std::fs::create_dir_all(root.0.join("data/conversations.db")).unwrap();
     let (status, reply) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": []}, "confirm": true})));
     assert_ne!(status, 200, "a revocation without its ledger record must not answer success: {reply}");
     assert_eq!(reply["ok"], false);
@@ -588,13 +587,6 @@ fn write_raw_config(root: &FixtureRoot, config: &Value) {
     std::fs::write(root.0.join("config/config.json"), serde_json::to_vec_pretty(config).unwrap()).unwrap();
 }
 
-fn reply_of(result: Result<Value, (u16, String)>) -> (u16, Value) {
-    match result {
-        Ok(value) => (200, value),
-        Err((status, error)) => (status, json!({"ok": false, "error": error})),
-    }
-}
-
 /// F2 / Codex 1: a generated console token never reaches `config.json` through a later config
 /// write, nor an audit blob, nor `settings-get`; the memory console check compares with the
 /// configured token only (JS `cfg.consoleToken`, "" after generation).
@@ -608,7 +600,6 @@ fn ticket24_fix2_a_generated_token_stays_out_of_config_settings_and_audit() {
     let writes = [
         ("/api/social", json!({"triggerProbability": 0.25})),
         ("/api/socialV2/config", json!({"send": {"maxSendPerMinute": 7}})),
-        ("/api/session-models", json!({"key": GROUP, "model": "fixture-model-b"})),
         ("/api/roles/limit", json!({"maxInjectChars": 5000})),
         ("/api/slang/config", json!({"injectMax": 5})),
         ("/api/security", json!({"interceptNotify": false, "confirm": true})),
@@ -620,13 +611,6 @@ fn ticket24_fix2_a_generated_token_stays_out_of_config_settings_and_audit() {
         let text = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
         assert_eq!(raw_config(&root)["consoleToken"], "", "{path} wrote a console token into config.json");
         assert!(!text.contains(&generated), "{path} wrote the generated token into config.json");
-    }
-    for (name, result) in [
-        ("effort", handle_dsh_effort(&context, r#"{"reasoningEffort":"low"}"#)),
-        ("model-chain", handle_model_chain_post(&context, r#"{"chain":[{"provider":"p","model":"m"}]}"#)),
-    ] {
-        result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert_eq!(raw_config(&root)["consoleToken"], "", "{name} wrote a console token into config.json");
     }
     let (status, reply) = admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": [420042]}, "confirm": true})));
     assert_eq!(status, 200, "{reply}");
@@ -645,7 +629,7 @@ fn ticket24_fix2_a_generated_token_stays_out_of_config_settings_and_audit() {
     let log = std::fs::read_to_string(root.0.join("data/audit/audit.jsonl")).unwrap();
     assert!(!log.contains(&generated), "the audit log carries the generated token");
     let blobs = audit_blob_texts(&root);
-    assert!(blobs.len() >= 8, "every config change keeps a blob: {}", blobs.len());
+    assert!(blobs.len() >= 6, "every config change keeps a blob: {}", blobs.len());
     assert!(blobs.iter().all(|b| !b.contains(&generated)), "an audit blob carries the generated token");
     assert_eq!(admin_request(&context, "GET", "/api/whitelist", None).0, 200, "the console still authenticates with the file token");
     drop(root);
@@ -660,16 +644,9 @@ fn ticket24_fix2_every_config_writer_waits_for_the_gate_and_rereads_inside_it() 
     type Call = Box<dyn FnOnce(RuntimeContext) -> (u16, Value) + Send>;
     let post = |path: &'static str, body: Value| -> Call { Box::new(move |c: RuntimeContext| admin_request(&c, "POST", path, Some(&body))) };
     let writers: Vec<(&str, Call, fn(&Value) -> bool)> = vec![
-        ("session-models", post("/api/session-models", json!({"key": GROUP, "model": "gate-model"})), |c| c["sessions"][GROUP]["model"] == "gate-model"),
         ("roles-limit", post("/api/roles/limit", json!({"maxInjectChars": 5001})), |c| c["role"]["maxInjectChars"] == 5001),
         ("social-v1", post("/api/social", json!({"triggerProbability": 0.25})), |c| c["social"]["triggerProbability"].as_f64() == Some(0.25)),
         ("socialV2-config", post("/api/socialV2/config", json!({"send": {"maxSendPerMinute": 9}})), |c| c["socialV2"]["send"]["maxSendPerMinute"] == 9),
-        ("effort", Box::new(|c: RuntimeContext| reply_of(handle_dsh_effort(&c, r#"{"reasoningEffort":"low"}"#))), |c| c["dsh"]["reasoningEffort"] == "low"),
-        (
-            "model-chain",
-            Box::new(|c: RuntimeContext| reply_of(handle_model_chain_post(&c, r#"{"chain":[{"provider":"gate-p","model":"gate-chain-model"}]}"#))),
-            |c| c["dsh"]["model"] == "gate-chain-model",
-        ),
     ];
     for (name, call, landed) in writers {
         let held = acquire_social_state_gate(&context).unwrap();
@@ -893,11 +870,10 @@ fn gap_ledger_a_torn_ledger_tail_leaves_the_turns_view_answering() {
     let (root, context) = seeded("gap-ledger torn turns view", "fixture-gap-ledger-turns-token-abcdefghij");
     let turn = crate::turn_ledger::Recorder::begin(&context, GROUP, "dsh", "atMention", "epoch", &[], None).unwrap();
     crate::send_outbox::append_record(&context, &json!({"batch": "b1", "k": "intent", "key": GROUP, "epoch": "epoch", "messages": ["a"], "delays": [], "t": 1})).unwrap();
-    for file in ["turn-ledger.jsonl", "send-outbox.jsonl"] {
-        let mut bytes = std::fs::read(root.0.join("data").join(file)).unwrap();
-        bytes.extend_from_slice(br#"{"k":"att"#);
-        std::fs::write(root.0.join("data").join(file), bytes).unwrap();
-    }
+    let outbox_path = root.0.join("data/send-outbox.jsonl");
+    let mut bytes = std::fs::read(&outbox_path).unwrap();
+    bytes.extend_from_slice(br#"{"k":"att"#);
+    std::fs::write(&outbox_path, bytes).unwrap();
     let (status, reply) = admin_request(&context, "GET", "/api/turns", None);
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["turns"][0]["turnId"], json!(turn.id), "{reply}");
@@ -907,6 +883,21 @@ fn gap_ledger_a_torn_ledger_tail_leaves_the_turns_view_answering() {
     let (status, reply) = admin_request(&context, "GET", "/api/turns", None);
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["turns"][0]["turnId"], json!(turn.id), "{reply}");
+}
+
+#[test]
+fn legacy_unmigrated_torn_turn_ledger_tail_leaves_the_turns_view_answering() {
+    let (root, context) = seeded("legacy torn turn-ledger view", "fixture-legacy-torn-turns-token-abcdefghij");
+    let line = json!({"k":"begun","turn":"t-legacy-torn","key":GROUP,"backend":"harness","reason":"atMention","epoch":"epoch","t":1,"inbound":[]});
+    std::fs::write(
+        root.0.join("data/turn-ledger.jsonl"),
+        format!("{line}\n{{\"k\":\"att"),
+    )
+    .unwrap();
+    let (status, reply) = admin_request(&context, "GET", "/api/turns", None);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["turns"][0]["turnId"], json!("t-legacy-torn"), "{reply}");
+    assert!(!root.0.join("data/conversations.db").exists(), "read-only view must not create conversations.db");
 }
 
 /// An exclusive append lock on `data/<file>`, held from another handle as a candidate process holds it while it
@@ -982,7 +973,6 @@ fn count_read_conflicts() -> ReadConflictCount {
     ReadConflictCount(seen)
 }
 
-#[cfg(windows)]
 fn seeded_ledgers(label: &str) -> (FixtureRoot, RuntimeContext, String) {
     let (root, context) = seeded(label, "fixture-turns-lock-token-abcdefghij");
     let turn = crate::turn_ledger::Recorder::begin(&context, GROUP, "dsh", "atMention", "epoch", &[], None).unwrap();
@@ -990,17 +980,23 @@ fn seeded_ledgers(label: &str) -> (FixtureRoot, RuntimeContext, String) {
     (root, context, turn.id.clone())
 }
 
-#[cfg(windows)]
 #[test]
-fn turns_view_waits_out_an_append_lock_on_the_turn_ledger() {
-    let (root, context, turn_id) = seeded_ledgers("turns view ledger lock");
-    let conflicts = count_read_conflicts();
-    let holder = hold_append_lock(&root, "turn-ledger.jsonl", Some(conflicts.0.clone()));
+fn turns_view_reads_concurrently_under_sqlite_wal_writer() {
+    let (root, context, turn_id) = seeded_ledgers("turns view wal snapshot");
+    let db_path = root.0.join("data/conversations.db");
+    let mut writer = rusqlite::Connection::open(&db_path).unwrap();
+    writer.busy_timeout(std::time::Duration::from_millis(5000)).unwrap();
+    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    tx.execute(
+        "INSERT INTO turn_ledger_notes(turn_id, at, verdict, detail) VALUES(?1, 10, 'note', 'wal-uncommitted')",
+        [&turn_id],
+    )
+    .unwrap();
+    // Under SQLite WAL, read-only GET /api/turns serves a consistent snapshot without blocking on an active writer.
     let (status, reply) = admin_request(&context, "GET", "/api/turns", None);
-    holder.release();
-    assert!(conflicts.0.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the read never met the lock: {reply}");
-    assert_eq!(status, 200, "a lock released after the read met it must not fail the view: {reply}");
+    assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["turns"][0]["turnId"], json!(turn_id), "{reply}");
+    tx.commit().unwrap();
 }
 
 #[cfg(windows)]
@@ -1029,56 +1025,38 @@ fn the_send_outbox_view_waits_out_an_append_lock() {
     assert_eq!(reply["batches"][0]["batchId"], json!("b1"), "{reply}");
 }
 
-#[cfg(windows)]
 #[test]
-fn turns_view_reports_the_os_error_when_the_append_lock_outlasts_the_retry_bound() {
-    let (root, context, _) = seeded_ledgers("turns view lock bound");
-    let conflicts = count_read_conflicts();
-    let holder = hold_append_lock(&root, "turn-ledger.jsonl", None);
-    let started = std::time::Instant::now();
+fn turns_view_and_reset_count_report_sqlite_errors_without_leaking_root() {
+    let (root, context, _) = seeded_ledgers("turns view sqlite error");
+    {
+        let db = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
+        db.execute_batch("PRAGMA user_version = 99;").unwrap();
+    }
     let (status, reply) = admin_request(&context, "GET", "/api/turns", None);
-    let waited = started.elapsed();
-    holder.release();
     assert_eq!(status, 503, "{reply}");
     let error = reply["error"].as_str().unwrap_or_default();
-    assert!(error.contains("class=read/file"), "the failing read must be named: {reply}");
-    assert!(error.contains("os=Some(33)"), "the lock violation code must reach the caller: {reply}");
+    assert!(error.contains("version"), "the failing version check must be named: {reply}");
     assert!(!error.contains(&root.0.display().to_string()), "the error must not disclose the runtime root: {reply}");
-    assert!(conflicts.0.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the read never met the lock: {reply}");
-    assert!(waited >= crate::runtime::APPEND_CONFLICT_WAIT, "the read must wait out the whole bound, waited {waited:?}");
+
+    let resets = crate::turn_ledger::reset_count(&context, GROUP).unwrap_err();
+    assert!(resets.contains("version"), "missing version check error: {resets}");
+    assert!(!resets.contains(&root.0.display().to_string()), "runtime root leaked: {resets}");
 }
 
-#[cfg(windows)]
 #[test]
-fn reset_count_waits_out_an_append_lock_on_the_turn_ledger() {
-    let (root, context, _) = seeded_ledgers("reset count ledger lock");
+fn reset_count_reads_concurrently_under_sqlite_wal_writer() {
+    let (root, context, _) = seeded_ledgers("reset count wal snapshot");
     crate::turn_ledger::record_reset(&context, GROUP).unwrap();
-    let conflicts = count_read_conflicts();
-    let holder = hold_append_lock(&root, "turn-ledger.jsonl", Some(conflicts.0.clone()));
-    let resets = crate::turn_ledger::reset_count(&context, GROUP);
-    holder.release();
-    let hits = conflicts.0.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(hits >= 1, "reset_count never met the lock: {resets:?}");
-    assert_eq!(resets, Ok(1), "a released lock must not drop reset_count");
-}
-
-#[cfg(windows)]
-#[test]
-fn reset_count_reports_the_os_error_when_the_append_lock_outlasts_the_retry_bound() {
-    let (root, context, _) = seeded_ledgers("reset count lock bound");
-    let conflicts = count_read_conflicts();
-    let holder = hold_append_lock(&root, "turn-ledger.jsonl", None);
-    let started = std::time::Instant::now();
-    let resets = crate::turn_ledger::reset_count(&context, GROUP);
-    let waited = started.elapsed();
-    holder.release();
-    let error = resets.unwrap_err();
-    assert!(error.contains("class=read/file"), "missing read class: {error}");
-    assert!(error.contains("os=Some(33)"), "missing OS lock code: {error}");
-    let root_str = root.0.display().to_string();
-    assert!(!error.contains(&root_str), "runtime root leaked: {error}");
-    let hits = conflicts.0.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(hits >= 1, "reset_count never met the lock: {error}");
-    let min_wait = crate::runtime::APPEND_CONFLICT_WAIT;
-    assert!(waited >= min_wait, "waited {waited:?} < {min_wait:?}");
+    let mut writer = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
+    writer.busy_timeout(std::time::Duration::from_millis(5000)).unwrap();
+    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    tx.execute(
+        "INSERT INTO turn_ledger_resets(seq, at, key, why, policy, mode) VALUES(99, 99, ?1, NULL, NULL, NULL)",
+        [GROUP],
+    )
+    .unwrap();
+    // Uncommitted reset is invisible to snapshot reader until commit.
+    assert_eq!(crate::turn_ledger::reset_count(&context, GROUP), Ok(1));
+    tx.commit().unwrap();
+    assert_eq!(crate::turn_ledger::reset_count(&context, GROUP), Ok(2));
 }

@@ -38,10 +38,9 @@
 //! never seeded from or written back into `config.json`; a conversation without a value uses its global setting.
 //! `apply_conversation` and `reset_conversation` change it for one admitted conversation (`conversation_admitted`),
 //! `undo` and `history` take its audit rows (scope: the conversation's key), and a write that changes an access setting
-//! clears, in the same transaction, the values of every conversation it leaves unadmitted. Engine selection reads
-//! `conversation.engine` and then `engine.default`. Harness turn admission reads `conversation.route` and
-//! `harness.firstRoute` through `harness::routes::selected`. A setting whose default is none stores none on a reset
-//! (`Setting::storable`).
+//! clears, in the same transaction, the values of every conversation it leaves unadmitted. Harness turn
+//! admission reads `conversation.route` and `harness.firstRoute` through `harness::routes::selected`.
+//! A setting whose default is none stores none on a reset (`Setting::storable`).
 
 mod kinds;
 #[cfg(test)]
@@ -54,7 +53,7 @@ use serde_json::Value;
 pub(crate) use kinds::{daily_parts, SettingKind};
 #[cfg(test)]
 pub(crate) use probe::{AuditRow, StoreProbe};
-pub(crate) use registry::{reply, send, wake as wake_timing, CONVERSATION_ENGINE, ENGINE_DEFAULT};
+pub(crate) use registry::{reply, send, wake as wake_timing};
 pub(crate) use registry::{ADMINISTRATOR_PASSWORD, CLI_MODEL_API_KEY, HARNESS_API_KEY, WEB_SEARCH_API_KEY};
 pub(crate) use registry::{REMINDER_CONVERSATION_CAP, REMINDER_HORIZON, REMINDER_REPEAT_FLOOR, REMINDER_TOTAL_CAP};
 pub(crate) use registry::{
@@ -86,21 +85,21 @@ pub(crate) use store::{
     FAIL_UNDO_LOOK, FAIL_WRITE_BACK, NEWER_SCHEMA_ERROR, PANIC_BEFORE_COMMIT, WAL_SWITCH_BUSY,
 };
 pub(crate) use store::{
-    apply, apply_changes, apply_checked_endpoint, apply_conversation, apply_switch_choice,
+    apply, apply_changes, apply_checked_endpoint, apply_conversation,
     archive_effective_model_endpoint, archive_known_secrets, archive_model_endpoint_override,
     backup_source,
     canonical_conversation, check_store_schema, classify_archive_model_endpoint_override,
     complete_timing, console_changes,
     conversation_admitted, conversation_value, conversation_view, direct_change_error,
-    engine_choice, harness_credential, has_endpoint_credentials, has_legacy_engine_choices,
-    has_stored_setting, has_stored_values, history, holds_any, import_engine_choices,
+    harness_credential, has_endpoint_credentials,
+    has_stored_setting, has_stored_values, history, holds_any,
     inspect_store, keep_file_members, keep_registry_values, last_good_text, migrate_store_v2,
     mirror_into, models_snapshot, open_store_for_write, overlay, overlay_checked, overlay_values,
     place_changes, preview, read_archive_scrubbed_hashes, read_archive_secrets,
     read_archive_values, read_store,
     record_setting_change, redact_route_array, registry_free, reset, reset_conversation,
     resolve_config, resolve_live_batch, resolve_model_endpoint_and_key, restore_gate,
-    restore_switch_choice, schema_version_checked, scrub_archived_config_endpoint,
+    schema_version_checked, scrub_archived_config_endpoint,
     scrub_restored_settings_db,
     secret_revision, secret_value, security_restore, store_mark, store_path, store_schema_version,
     stored_secrets, stored_setting_row, stored_setting_row_checked, undo, view, write_back,

@@ -473,15 +473,10 @@ fn shared_report_reads_do_not_write_or_disclose_payloads_even_with_damaged_input
     let f = Fixture::new();
     let t = now() - 10_000;
     fs::create_dir_all(f.0.join("config")).unwrap();
-    fs::create_dir_all(f.0.join("data/locks")).unwrap();
+    fs::create_dir_all(f.0.join("data")).unwrap();
     fs::write(
         f.0.join("config/config.json"),
         "invalid config OWNER_SECRET NicknameSecret 987654321",
-    )
-    .unwrap();
-    fs::write(
-        f.0.join("data/locks/turn-ledger-finalize.lock"),
-        "sentinel-locked-by-production",
     )
     .unwrap();
     f.write("data/turn-ledger.jsonl", &[
@@ -600,4 +595,87 @@ fn correlates_turn_summaries_and_model_chain_events_without_printing_failure_det
         assert!(!r.to_string().contains(secret));
         assert!(!text.contains(secret));
     }
+}
+
+#[test]
+fn ticket385_report_reads_v3_conversations_db_readonly_without_writing_runtime() {
+    let f = Fixture::new();
+    let t = now() - 20_000;
+    let paused = "turn-aaaaaaaaaaaaaaaaaaaaaaaa";
+    {
+        let conn = rusqlite::Connection::open(f.0.join("data/conversations.db")).unwrap();
+        conn.execute_batch("
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=FULL;
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation TEXT NOT NULL, UNIQUE(conversation,generation));
+            CREATE TABLE turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, conversation TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT NOT NULL DEFAULT '');
+            CREATE TABLE model_attempts (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, response TEXT);
+            CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, turn_id TEXT NOT NULL, attempt_id TEXT, kind TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL);
+            CREATE TABLE tool_runs (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, attempt_id TEXT NOT NULL, call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT);
+            CREATE TABLE turn_ledger_turns (
+                id TEXT PRIMARY KEY, begun_order INTEGER NOT NULL, key TEXT NOT NULL, backend TEXT NOT NULL,
+                reserved2 INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', wake_claim TEXT, budget TEXT,
+                epoch TEXT NOT NULL DEFAULT '', epochs TEXT NOT NULL DEFAULT '[]', session_id TEXT NOT NULL DEFAULT '',
+                inbound TEXT NOT NULL DEFAULT '[]', begun_at INTEGER NOT NULL, started_at INTEGER, resumed_from TEXT,
+                tools TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL, outcome_reason TEXT NOT NULL DEFAULT '',
+                pause_reason TEXT NOT NULL DEFAULT '', pause_detail TEXT NOT NULL DEFAULT '', paused_at INTEGER,
+                last_pause_reason TEXT NOT NULL DEFAULT '', pause_notified INTEGER NOT NULL DEFAULT 0,
+                resolution_notified INTEGER NOT NULL DEFAULT 0, notification_intent INTEGER NOT NULL DEFAULT 0,
+                resolution TEXT, resolution_by TEXT NOT NULL DEFAULT '', resolution_applied INTEGER NOT NULL DEFAULT 0,
+                ended_at INTEGER, reattaching INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE turn_ledger_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL, rpc_id TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, accepted INTEGER NOT NULL DEFAULT 0,
+                dsh_turn INTEGER, layers TEXT
+            );
+            CREATE TABLE turn_ledger_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL, at INTEGER NOT NULL, verdict TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', rpc_id TEXT, outcome TEXT);
+            CREATE TABLE turn_ledger_replacements (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, old_session TEXT NOT NULL, new_session TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
+            CREATE TABLE turn_ledger_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL, at INTEGER NOT NULL, key TEXT NOT NULL, why TEXT, policy TEXT, mode TEXT);
+            CREATE TABLE turn_ledger_held (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL);
+            CREATE TABLE turn_ledger_ended_holds (conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (conversation, event_key));
+            CREATE TABLE recovery_reported (event_key TEXT PRIMARY KEY, reported_ms INTEGER NOT NULL);
+            CREATE TABLE turn_ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO turn_ledger_meta(key, value) VALUES('legacy_migrated', '1');
+            PRAGMA user_version=3;
+        ").unwrap();
+        conn.execute(
+            "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, reason, epoch, epochs, begun_at, state, ended_at)
+             VALUES(?1, 1, 'group:42', 'harness', 'CHAT_SECRET', 'EPOCH_SECRET', '[\"EPOCH_SECRET\"]', ?2, 'completed', ?3)",
+            rusqlite::params![TURN, t, t + 5000],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO turn_ledger_attempts(turn_id, rpc_id, at, accepted) VALUES(?1, 'r1', ?2, 1)",
+            rusqlite::params![TURN, t + 100],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO turn_ledger_attempts(turn_id, rpc_id, at, accepted) VALUES(?1, 'r2', ?2, 1)",
+            rusqlite::params![TURN, t + 1100],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, state, begun_at, paused_at, pause_reason, last_pause_reason, pause_detail)
+             VALUES(?1, 2, 'group:42', 'harness', 'paused', ?2, ?2, 'send-unresolved', 'send-unresolved', 'CHAT_SECRET')",
+            rusqlite::params![paused, t + 6000],
+        ).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    f.write("data/logs/turn-timing.jsonl", &[
+        json!({"ts":t+5000,"key":"group:42","turnId":TURN,"attemptRpcId":"r2","model":"p/b","endKind":"completed","attempts":2,"turnMs":5000}),
+    ]);
+    let before = inventory(&f.0);
+    let r = f.json(&["--since", "1h", "--key", "group:42"]);
+    assert_eq!(r["sources"]["turnLedger"]["status"], "present", "{r}");
+    let c = &r["conversations"][0];
+    assert_eq!(c["turns"]["count"], 2, "{r}");
+    assert_eq!(c["turns"]["entries"][0]["model"], "p/b", "{r}");
+    assert_eq!(c["failoverAttempts"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(c["pausedTurns"][0]["reason"], "send-unresolved", "{r}");
+    assert!(!r.to_string().contains("CHAT_SECRET"));
+    assert!(!r.to_string().contains("EPOCH_SECRET"));
+    assert_eq!(
+        inventory(&f.0),
+        before,
+        "report must not modify or create files in v3 runtime"
+    );
 }

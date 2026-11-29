@@ -226,7 +226,11 @@ impl Fixture {
     fn config(&self, policy: &str) {
         fs::write(self.root.join("runtime/config/config.json"),json!({"consoleToken":"fixture-release-token","update":{"policy":policy,"feedUrl":format!("{}/feed",self.url)}}).to_string()).unwrap();
         fs::write(self.root.join("runtime/data/social-v2.json"), "{}").unwrap();
-        fs::write(self.root.join("runtime/dependencies.json"),r#"{"dsh":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1","model":"http://127.0.0.1:1"}"#).unwrap();
+        fs::write(
+            self.root.join("runtime/dependencies.json"),
+            r#"{"onebot":"http://127.0.0.1:1","model":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
     }
     fn feed(&self) -> Value {
         serde_json::from_slice(self.replies.lock().unwrap().get("/feed").unwrap()).unwrap()
@@ -405,9 +409,14 @@ fn handover_fixture_generation(trial: bool, healthy: bool, generation: u64) -> (
     )
     .unwrap();
     let platform = f.root.join("update-platform.json");
-    fs::write(&platform, json!({"trial":trial,"healthy":healthy,"old":"gone","now":1000000,
+    fs::write(
+        &platform,
+        json!({"trial":trial,"healthy":healthy,"old":"gone","now":1_000_000,
         "current":"v0.0.0","lastGood":"v0.0.0","events":[],
-        "dependencies":[{"pid":120,"start":31,"exe":"fake-snowluma"},{"pid":121,"start":32,"exe":"fake-dsh"}]}).to_string()).unwrap();
+        "dependencies":[{"pid":120,"start":31,"exe":"fake-snowluma"}]})
+        .to_string(),
+    )
+    .unwrap();
     (f, platform)
 }
 
@@ -972,8 +981,7 @@ impl Fixture {
         });
         fs::write(
             self.root.join("runtime/dependencies.json"),
-            json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":self.url})
-                .to_string(),
+            json!({"model":"http://127.0.0.1:1","onebot":self.url}).to_string(),
         )
         .unwrap();
         self.replies.lock().unwrap().insert(

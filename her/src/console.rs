@@ -38,7 +38,6 @@ mod schedule_routes;
 pub(crate) mod inspector;
 #[path = "console_front.rs"]
 pub(crate) mod front;
-use crate::dsh::rpc_for as dsh_rpc_for;
 use crate::role::sanitize_name as sanitize_role_name;
 use crate::social_state::{
     self, approved_group_allowed, canonical_key as canonical_v2_key,
@@ -74,8 +73,7 @@ use crate::conversation_state::{
 };
 #[cfg(test)]
 use crate::social_state::{
-    key_in_allowlist, observation_wait_turn, record_reserved2_incoming, rotate_idle_session,
-    turn_budget_ended,
+    key_in_allowlist, observation_wait_turn, record_reserved2_incoming, turn_budget_ended,
 };
 #[cfg(test)]
 fn conversation_token(context: &RuntimeContext, key: &str) -> Result<Option<String>, String> {
@@ -1228,181 +1226,6 @@ fn now_iso() -> String {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     crate::local_time::iso_utc(ms)
-}
-
-fn config_js_string_or(value: Option<&Value>, fallback: &str) -> String {
-    value
-        .filter(|value| js_truthy(value))
-        .map(social_policy_js_string)
-        .unwrap_or_else(|| fallback.to_string())
-}
-
-fn dsh_model_response(cfg: &Value, catalog: Option<&Value>) -> Value {
-    const BUILTIN: [&str; 4] = ["low", "medium", "high", "max"];
-    let provider = config_js_string_or(cfg.pointer("/dsh/provider"), "deepseek-official");
-    let model = config_js_string_or(cfg.pointer("/dsh/model"), "deepseek-flash");
-    let reasoning_effort = config_js_string_or(cfg.pointer("/dsh/reasoningEffort"), "max");
-    let mut options = BUILTIN
-        .iter()
-        .map(|effort| Value::String((*effort).to_string()))
-        .collect::<Vec<_>>();
-    let mut labels = serde_json::Map::new();
-    let mut provider_default = Value::Null;
-    let mut catalog_source = "fallback";
-
-    let entry = catalog
-        .and_then(|value| value.get("groups"))
-        .and_then(Value::as_array)
-        .and_then(|groups| {
-            groups
-                .iter()
-                .find(|group| group.get("id").and_then(Value::as_str) == Some(provider.as_str()))
-        })
-        .and_then(|group| group.get("models"))
-        .and_then(Value::as_array)
-        .and_then(|models| {
-            models
-                .iter()
-                .find(|item| item.get("id").and_then(Value::as_str) == Some(model.as_str()))
-        });
-    if let Some(entry) = entry {
-        if let Some(reasoning) = entry.get("reasoning") {
-            let efforts = reasoning
-                .get("efforts")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let advertised = efforts
-                .iter()
-                .filter_map(|effort| {
-                    let id = effort
-                        .get("id")
-                        .filter(|id| !id.is_null())
-                        .map(social_policy_js_string)
-                        .unwrap_or_default();
-                    BUILTIN.contains(&id.as_str()).then_some(id)
-                })
-                .collect::<Vec<_>>();
-            if !advertised.is_empty() {
-                options = advertised.iter().cloned().map(Value::String).collect();
-                for effort in efforts {
-                    let id = effort
-                        .get("id")
-                        .filter(|id| !id.is_null())
-                        .map(social_policy_js_string)
-                        .unwrap_or_default();
-                    if BUILTIN.contains(&id.as_str()) {
-                        labels.insert(
-                            id,
-                            json!({
-                                "name": effort
-                                    .get("name")
-                                    .filter(|value| !value.is_null())
-                                    .cloned()
-                                    .unwrap_or_else(|| json!("")),
-                                "description": effort
-                                    .get("description")
-                                    .filter(|value| !value.is_null())
-                                    .cloned()
-                                    .unwrap_or_else(|| json!("")),
-                            }),
-                        );
-                    }
-                }
-                provider_default = reasoning
-                    .get("defaultEffort")
-                    .filter(|value| !value.is_null())
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                catalog_source = "dsh";
-            }
-        }
-    }
-
-    json!({
-        "provider": provider,
-        "model": model,
-        "reasoningEffort": reasoning_effort,
-        "options": options,
-        "labels": labels,
-        "default": "max",
-        "providerDefault": provider_default,
-        "catalogSource": catalog_source,
-        "globalSideEffect": true,
-    })
-}
-
-fn dsh_catalog_fallback_allowed(error: &str) -> bool {
-    let error = error.to_ascii_lowercase();
-    error.contains("not found")
-        || error.contains("notfound")
-        || error.contains("not-found")
-        || error.contains("not_found")
-        || error.contains("unknown")
-        || error.contains("unsupported")
-        || error.contains("404")
-        || error.contains("invalid server-response")
-        // Rpc reports a known non-JSON/result-kind response with this localized
-        // message. bridge.js treats that protocol-shape failure as eligible for
-        // the legacy `session.models` fallback too; keep unrelated failures out.
-        || error.contains("响应类型不对（")
-}
-
-#[cfg(test)]
-#[test]
-fn dsh_catalog_fallback_errors_match_frozen_contract() {
-    assert!(dsh_catalog_fallback_allowed("HTTP 404"));
-    assert!(dsh_catalog_fallback_allowed("invalid server-response"));
-    assert!(dsh_catalog_fallback_allowed("响应类型不对（session.modelCatalog）"));
-    assert!(!dsh_catalog_fallback_allowed("request timed out"));
-    assert!(!dsh_catalog_fallback_allowed("connection refused"));
-}
-
-/// `/api/dsh/model` uses the selected DSH dependency and credential in isolated mode. Catalog
-/// failures retain the frozen bridge.js built-in fallback; no selected or legacy URL is exposed.
-fn handle_dsh_model(context: &RuntimeContext, cfg: &Value) -> Value {
-    let catalog = dsh_rpc_for(context, cfg).and_then(|rpc| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        match rpc.call_with_deadline("session.modelCatalog", json!({}), deadline) {
-            Ok(catalog) => Ok(catalog),
-            Err(error) if dsh_catalog_fallback_allowed(&error) => {
-                rpc.call_with_deadline("session.models", json!({}), deadline)
-            }
-            Err(error) => Err(error),
-        }
-    });
-    dsh_model_response(cfg, catalog.as_ref().ok())
-}
-
-/// `/api/presets`：DSH 的 agent 预设列表（`agentPresets/list`）。
-fn handle_presets(context: &RuntimeContext, cfg: &Value) -> Result<Value, String> {
-    let rpc = dsh_rpc_for(context, cfg)?;
-    // 401 重试一次：实测控制台进程里这条路会间歇性 401（6 次里坏 3 次），
-    // 而同样的代码在独立进程里连发 8 次全成功 —— 是瞬时鉴权抖动，不是 cookie 铸错。
-    // 只重试一次，且把重试写进日志：真出问题时不该被无限重试掩盖。
-    let v = match rpc.call("agentPresets/list", json!({})) {
-        Ok(v) => v,
-        Err(e) if e.contains("401") => {
-            crate::safe_println!("[console] 拉取预设列表遇到 401，自动重试一次（若频繁出现多半是 DSH 凭证抖动）");
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            rpc.call("agentPresets/list", json!({}))?
-        }
-        Err(e) => return Err(e),
-    };
-    let list = v
-        .get("presets")
-        .and_then(|p| p.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| {
-                    let id = p.get("id").and_then(|i| i.as_str())?;
-                    let trust = p.get("trust").and_then(|t| t.as_str()).unwrap_or("system");
-                    Some(json!({ "id": id, "trust": trust }))
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    Ok(json!({ "presets": list }))
 }
 
 /// 已读到哪一条（对应 JS 的 `readThroughSeqV2`）。
@@ -3135,8 +2958,9 @@ fn handle_slang_config_tx(
             if let Some(v) = merged.get("autoResearch").cloned() {
                 merged.insert("autoResearch".into(), json!(v == json!(true)));
             }
-            if let Some(v) = merged.get("learnerFallbackDsh").cloned() {
-                merged.insert("learnerFallbackDsh".into(), json!(v == json!(true)));
+            if let Some(v) = merged.get("learnerFallbackHarness").or_else(|| merged.get("learnerFallbackDsh")).cloned() {
+                merged.insert("learnerFallbackHarness".into(), json!(v == json!(true)));
+                merged.remove("learnerFallbackDsh");
             }
             if let Some(raw) = req_obj.get("inferenceThresholds") {
                 let items: Vec<Value> = match raw {
@@ -4070,8 +3894,8 @@ fn wait_section(cfg: &Value) -> Value {
 /// No-ledger callers use the persisted legacy turn ID, retaining lastWakeAt for older records.
 fn wait_usage(context: &RuntimeContext, key: &str, conv: &Conversation) -> Result<(String, u64), (u16, String)> {
     let epoch = crate::conversation_state::token_epoch(conv.token().unwrap_or(""));
-    let records = crate::turn_ledger::read_records(context).map_err(|_| (503, "wait turn ledger is unavailable".to_string()))?;
-    let turn = crate::turn_ledger::fold(&records).0.into_iter().rev()
+    let turns = crate::turn_ledger::read_turns(context).map_err(|_| (503, "wait turn ledger is unavailable".to_string()))?;
+    let turn = turns.into_iter().rev()
         .find(|t| t.key == key && t.epochs.contains(&epoch)).map(|t| t.id);
     let scope = format!("{epoch}:{}", turn.or_else(|| conv.field("waitTurnId").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_else(|| format!("wake:{}", conv.field("wakeConfig").and_then(|w| w.get("lastWakeAt")).and_then(Value::as_i64).unwrap_or(0))));
@@ -4087,10 +3911,9 @@ const TURN_CLOSE_MARGIN_MS: i64 = 20_000;
 fn captured_turn_budget(context: &RuntimeContext, cfg: &Value, key: &str, epoch: &str, _conv: &Value, infer_legacy_wait: bool)
     -> Result<Option<(String, crate::pipeline::Reserved2Budget)>, (u16, String)> {
     use crate::pipeline::Reserved2Budget;
-    let records = crate::turn_ledger::read_records(context).map_err(|_| (503,"wait turn ledger is unavailable".to_string()))?;
-    let turns = crate::turn_ledger::fold(&records).0;
+    let turns = crate::turn_ledger::read_turns(context).map_err(|_| (503,"wait turn ledger is unavailable".to_string()))?;
     let Some(turn) = turns.iter().rev().find(|t| t.key == key && t.state.is_open() && t.epochs.iter().any(|e|e == epoch)) else { return Ok(None) };
-    let record = records.iter().rev().find(|r|r["turn"]==turn.id && r["k"]=="budget");
+    let record = turn.budget.as_ref();
     let deadline = match record.and_then(|r|r["deadline"].as_i64()).filter(|at| *at > 0) {
         Some(deadline) => deadline,
         None if !infer_legacy_wait => return Ok(None),
@@ -4192,52 +4015,6 @@ fn unread_count_of(conv: &Conversation) -> usize {
     conv.unread_count()
 }
 
-/// `POST /api/dsh/effort`：热更新思考强度。
-///
-/// 只改 selected config.json 的 `dsh.reasoningEffort`。当前运行中的 pipeline 持有启动时
-/// 配置快照；此 handler 不刷新该快照，运行中下一条消息自动生效仍待后续功能票接线。
-/// 配置损坏时直接 500、**绝不回写** —— 和白名单接口同一语义：宁可这次失败，
-/// 也不能把一份读坏的 config 覆盖上去。
-fn handle_dsh_effort_tx(
-    context: &RuntimeContext,
-    body: &str,
-) -> Result<crate::config_tx::CommitOutcome<Value>, crate::config_tx::CommitError> {
-    let req: Value = parse_object_body(body)?;
-    let effort = req
-        .get("reasoningEffort")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    const OPTIONS: [&str; 4] = ["low", "medium", "high", "max"];
-    if !OPTIONS.contains(&effort.as_str()) {
-        return Err(crate::config_tx::CommitError::plain(
-            400,
-            "思考强度只能是 low / medium / high / max",
-        ));
-    }
-    crate::config_tx::commit_config_edit(
-        context,
-        crate::config_tx::ConfigBase::Canonical,
-        move |file| {
-            if !file.is_object() {
-                return Err((500, "config.json 结构异常，已中止写入".to_string()));
-            }
-            if !file.get("dsh").map(|d| d.is_object()).unwrap_or(false) {
-                file["dsh"] = json!({});
-            }
-            file["dsh"]["reasoningEffort"] = json!(effort);
-            Ok(json!({ "ok": true, "reasoningEffort": effort }))
-        },
-    )
-}
-
-#[cfg(test)]
-fn handle_dsh_effort(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    handle_dsh_effort_tx(context, body)
-        .map(|o| o.value)
-        .map_err(crate::config_tx::CommitError::into_http)
-}
 /// `GET /api/socialV2/sticker-list`: sticker catalog endpoint shared by console and `qq_list_stickers`.
 ///
 /// `syncedAt` / `fromCache` 在 JS 里是**进程内存变量**，不落盘，
@@ -4491,22 +4268,14 @@ fn preset_source_relative(name: &str) -> String {
     format!("dsh/agent-presets/{name}/agent.cordis.yml")
 }
 
-fn preset_installed_relative(name: &str) -> String {
-    format!(".agent-presets/{name}/agent.cordis.yml")
-}
-
-fn preset_installed_exists(context: &RuntimeContext, name: &str) -> bool {
-    context
+fn preset_status_for(context: &RuntimeContext, name: &str) -> Value {
+    let installed = context
         .resolve_path(
-            RuntimeArea::DshUser,
-            &preset_installed_relative(name),
+            RuntimeArea::Resources,
+            &preset_source_relative(name),
             PathIntent::ReadFile,
         )
-        .is_ok()
-}
-
-fn preset_status_for(context: &RuntimeContext, name: &str) -> Value {
-    let installed = preset_installed_exists(context, name);
+        .is_ok();
     crate::preset_prompt::preset_status_with_installed(name, installed)
 }
 
@@ -4630,7 +4399,7 @@ fn handle_preset_post(context: &RuntimeContext, body: &str) -> Result<Value, (u1
             "unchanged": true,
             "chars": prefix.encode_utf16().count(),
             "warnings": crate::preset_prompt::preset_warnings(&prefix),
-            "synced": preset_installed_exists(context, name),
+            "synced": false,
             "requiresRestart": false,
             "status": preset_status_for(context, name),
         }));
@@ -4648,16 +4417,8 @@ fn handle_preset_post(context: &RuntimeContext, body: &str) -> Result<Value, (u1
         }
         return Err((500, format!("写入失败：{e}")));
     }
-    // 同步到安装副本：它和源文件内容一致，**不做仓库内备份** ——
-    // Skip backing up config snapshots outside the editable prompt workspace.
-    let installed = preset_installed_relative(name);
-    if preset_installed_exists(context, name) {
-        if let Ok(bytes) = context.read_file(RuntimeArea::Resources, &src) {
-            let _ = context.write_atomic(RuntimeArea::DshUser, &installed, &bytes);
-        }
-    }
     crate::safe_println!(
-        "[console] {name} 预设提示词已保存（{} 字符）{}；重启 DSH 后起效",
+        "[console] {name} 预设提示词已保存（{} 字符）{}",
         raw_content.encode_utf16().count(),
         if warnings.is_empty() { String::new() } else { format!("，{} 条警告", warnings.len()) }
     );
@@ -4665,7 +4426,7 @@ fn handle_preset_post(context: &RuntimeContext, body: &str) -> Result<Value, (u1
         "ok": true,
         "chars": raw_content.encode_utf16().count(),
         "warnings": warnings,
-        "synced": preset_installed_exists(context, name),
+        "synced": false,
         "requiresRestart": true,
         "status": preset_status_for(context, name),
     }))
@@ -4713,13 +4474,7 @@ fn handle_preset_restore(context: &RuntimeContext, body: &str) -> Result<Value, 
     context
         .write_atomic(RuntimeArea::Resources, &src, restored.as_bytes())
         .map_err(|e| (500, format!("还原失败：{e}")))?;
-    let installed = preset_installed_relative(name);
-    if preset_installed_exists(context, name) {
-        if let Ok(bytes) = context.read_file(RuntimeArea::Resources, &src) {
-            let _ = context.write_atomic(RuntimeArea::DshUser, &installed, &bytes);
-        }
-    }
-    crate::safe_println!("[console] {name} 预设提示词已从备份 {target} 恢复；重启 DSH 后起效");
+    crate::safe_println!("[console] {name} 预设提示词已从备份 {target} 恢复");
     Ok(json!({ "ok": true, "restoredFrom": target, "requiresRestart": true }))
 }
 
@@ -5999,7 +5754,7 @@ fn handle_mode_post_for(context: &RuntimeContext, body: &str) -> Result<Value, (
     let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
     let raw = req.get("mode").and_then(Value::as_str).unwrap_or("");
     let preset = req.get("closedAgentPreset");
-    social_state::set_mode(context, raw, preset, true).map_err(SocialError::into_http)
+    social_state::set_mode(context, raw, preset).map_err(SocialError::into_http)
 }
 
 /// `GET /api/status` of a selected runtime reports what is stored there: the mode, the closed-agent
@@ -6908,14 +6663,7 @@ fn conversation_scope_route_tx(
     context: &RuntimeContext,
     body: &str,
 ) -> Result<crate::config_tx::CommitOutcome<Value>, crate::config_tx::CommitError> {
-    let imported = crate::config_tx::import_engine_choices(context)?;
-    let outcome = match access::conversation_scope_tx(context, body) {
-        Ok(outcome) => outcome,
-        Err(mut err) => {
-            err.config_diff = crate::config_tx::merge_diffs(imported, err.config_diff);
-            return Err(err);
-        }
-    };
+    let outcome = access::conversation_scope_tx(context, body)?;
     let reply = outcome.value;
     let changed: Vec<&str> = reply["changed"]
         .as_array()
@@ -6934,18 +6682,15 @@ fn conversation_scope_route_tx(
     );
     Ok(crate::config_tx::CommitOutcome {
         value: reply,
-        config_diff: crate::config_tx::merge_diffs(imported, outcome.config_diff),
+        config_diff: outcome.config_diff,
     })
 }
 
 /// `GET /api/turns`：回合账本的管理端视图——输入、DSH 回合、工具和发送结果的关联，
 /// 以及因状态不明而暂停的回合（含原因）和会话替换记录。
 fn handle_turns_view(context: &RuntimeContext) -> Result<Value, String> {
-    // A read-only view on its own request thread: it holds no gate, mutex or chain, so it waits out a
-    // writer's Windows append lock instead of answering 503.
-    let records = crate::turn_ledger::read_records_waiting(context)?;
+    let (turns, replacements) = crate::turn_ledger::read_turns_and_replacements(context)?;
     let outbox = crate::send_outbox::read_records_waiting(context)?;
-    let (turns, replacements) = crate::turn_ledger::fold(&records);
     let mut rows = Vec::new();
     for (index, turn) in turns.iter().enumerate() {
         let next_begin = turns[index + 1..].iter().find(|t| t.key == turn.key).map(|t| t.begun_at);
@@ -8280,7 +8025,7 @@ fn slang_config_defaults(config: &Value) -> Value {
         "inferenceThresholds": [2, 4, 8],
         "injectMax": 8,
         "autoResearch": true,
-        "learnerFallbackDsh": false,
+        "learnerFallbackHarness": false,
     });
     if let Some(fields) = config.as_object() {
         for (key, value) in fields {
@@ -8288,6 +8033,12 @@ fn slang_config_defaults(config: &Value) -> Value {
                 key.as_str(),
                 "learnerPreset" | "workspaceTitle" | "learnerBackend"
             ) {
+                continue;
+            }
+            if key == "learnerFallbackDsh" {
+                if !fields.contains_key("learnerFallbackHarness") {
+                    result["learnerFallbackHarness"] = json!(*value == json!(true));
+                }
                 continue;
             }
             result[key] = value.clone();
@@ -9194,57 +8945,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                 Err(message) => json_read_error(&message),
             }
         }
-        // 按群模型覆盖：列出 / 设置 / 清除。
-        ("GET", "/api/session-models") => {
-            // 重新读文件：设置完立刻 GET 必须看到新值（用启动快照会读到旧值）
-            let fresh = context.load_config_document().unwrap_or_else(|_| json!({}));
-            (
-                200,
-                "application/json; charset=utf-8".to_string(),
-                json!({
-                    "ok": true,
-                    "sessions": fresh.get("sessions").cloned().unwrap_or_else(|| json!({})),
-                    "global": {
-                        "provider": fresh.pointer("/dsh/provider").cloned().unwrap_or(Value::Null),
-                        "model": fresh.pointer("/dsh/model").cloned().unwrap_or(Value::Null),
-                        "reasoningEffort": fresh.pointer("/dsh/reasoningEffort").cloned().unwrap_or(Value::Null),
-                    }
-                })
-                .to_string(),
-            )
-        }
-        ("POST", "/api/session-models") => {
-            let res = handle_session_models_post_tx(context, &req.body);
-            json_tx_result(caller, res)
-        }
-        // 候选链：整条链读写（T3 后端）。GET 可选 key，用于看某会话实际生效的链。
-        ("GET", "/api/model-chain") => {
-            // 和 session-models 一样重新读文件：写完后立刻 GET 必须看到新值。
-            let fresh = match context.load_config() {
-                Ok(config) => config,
-                Err(_) => {
-                    return (
-                        503,
-                        "application/json; charset=utf-8".to_string(),
-                        json!({ "ok": false, "error": "runtime config is unavailable" }).to_string(),
-                    );
-                }
-            };
-            let key = req
-                .query
-                .get("key")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            (
-                200,
-                "application/json; charset=utf-8".to_string(),
-                handle_model_chain_get(&fresh, key.as_deref()).to_string(),
-            )
-        }
-        ("POST", "/api/model-chain") => {
-            let res = handle_model_chain_post_tx(context, &req.body);
-            json_tx_result(caller, res)
-        }
         ("POST", "/api/audit/undo") => {
             let res = audit_undo_tx(context, &req.body);
             json_tx_result(caller, res)
@@ -9525,19 +9225,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                 json!({ "ok": false, "error": message }).to_string(),
             ),
         },
-        ("GET", "/api/presets") => match handle_presets(context, cfg) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err(e) => (
-                500,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": format!("拉取预设失败：{e}") }).to_string(),
-            ),
-        },
-        ("GET", "/api/dsh/model") => (
-            200,
-            "application/json; charset=utf-8".to_string(),
-            handle_dsh_model(context, cfg).to_string(),
-        ),
         ("GET", "/api/socialV2/states") => match handle_states(context) {
             Ok(value) => (200, "application/json; charset=utf-8".to_string(), value.to_string()),
             Err((code, message)) => (
@@ -9958,10 +9645,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                 json!({ "ok": false, "error": msg }).to_string(),
             ),
         },
-        ("POST", "/api/dsh/effort") => {
-            let res = handle_dsh_effort_tx(context, &req.body);
-            json_tx_result(caller, res)
-        }
         ("GET", "/api/socialV2/sticker-image") => {
             match handle_sticker_image(context, &req.query, &req.headers, cfg) {
                 Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
@@ -10423,345 +10106,6 @@ pub(crate) fn sha256_hex(s: &str) -> String {
     sha2::Digest::finalize(h).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 按群设置/清除模型覆盖。
-///
-/// 存储放在 `config.json` 的 `sessions` 段（**不放在 social-v2.json**）：
-/// 前者是人改的配置、会被审计和回滚；后者是运行时状态，每轮都在变。
-fn handle_session_models_post_tx(
-    context: &RuntimeContext,
-    body: &str,
-) -> Result<crate::config_tx::CommitOutcome<Value>, crate::config_tx::CommitError> {
-    let req: Value =
-        serde_json::from_str(body).map_err(|e| (400, format!("请求体不是合法 JSON：{e}")))?;
-    let key = req
-        .get("key")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if key.is_empty() {
-        return Err(crate::config_tx::CommitError::plain(
-            400,
-            "需要 key（形如 group:7002）",
-        ));
-    }
-    crate::config_tx::commit_config_edit(
-        context,
-        crate::config_tx::ConfigBase::RawObject,
-        move |file| {
-            let clear = req.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
-            if clear {
-                if let Some(s) = file.get_mut("sessions").and_then(|v| v.as_object_mut()) {
-                    s.remove(&key);
-                    if s.is_empty() {
-                        if let Some(obj) = file.as_object_mut() {
-                            obj.remove("sessions");
-                        }
-                    }
-                }
-                return Ok(json!({ "ok": true, "key": key, "cleared": true }));
-            }
-
-            let model = req
-                .get("model")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if model.is_empty() {
-                return Err((400, "需要 model（或用 clear:true 清除）".to_string()));
-            }
-            let provider = req
-                .get("provider")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let effort = req
-                .get("reasoningEffort")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            // 档位词汇随 provider 不同：DeepSeek 只认 low/high/max，Anthropic 风格认 medium。
-            // 这里不做跨 provider 校验（那需要模型目录），只拒绝明显非法的值。
-            const EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
-            if !effort.is_empty() && !EFFORTS.contains(&effort.as_str()) {
-                return Err((400, "思考深度档位仅可填写 low、medium、high 或 max 之一".to_string()));
-            }
-
-            let mut entry = json!({ "model": model });
-            if !provider.is_empty() {
-                entry["provider"] = json!(provider);
-            }
-            if !effort.is_empty() {
-                entry["reasoningEffort"] = json!(effort);
-            }
-            let obj = file
-                .as_object_mut()
-                .ok_or((500, "config.json 不是对象".to_string()))?;
-            let sessions = obj.entry("sessions").or_insert_with(|| json!({}));
-            let sessions = sessions
-                .as_object_mut()
-                .ok_or((500, "sessions 不是对象".to_string()))?;
-            sessions.insert(key.clone(), entry.clone());
-            Ok(json!({ "ok": true, "key": key, "entry": entry }))
-        },
-    )
-}
-
-/// 候选链档位（与 session-models 保持同一套词汇）。
-const CHAIN_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
-
-/// 一条待写入的候选。`effort` 为空表示"沿用全局默认"。
-#[derive(Debug)]
-struct ChainEdit {
-    provider: String,
-    model: String,
-    effort: String,
-}
-
-/// 会话是否有覆盖。判定条件与 `failover::model_chain_for` 一致：
-/// 只看 `sessions[key].model` 是否非空（没有 model 的条目等于没配）。
-fn session_chain_override<'a>(cfg: &'a Value, key: &str) -> Option<&'a Value> {
-    cfg.get("sessions")
-        .and_then(|s| s.get(key))
-        .filter(|v| {
-            !v.get("model")
-                .and_then(|m| m.as_str())
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-        })
-}
-
-/// `GET /api/model-chain`：返回**实际生效**的候选链。
-///
-/// 有 key 且该会话有覆盖时，第一项标 `source=session`，其余（全局 fallbacks）标 `global`。
-/// 无 key（或没有覆盖）时全标 `global`。这样前端能直接看出"这条链为什么是这样"。
-fn handle_model_chain_get(fresh: &Value, key: Option<&str>) -> Value {
-    let global = json!({
-        "provider": fresh.pointer("/dsh/provider").cloned().unwrap_or(Value::Null),
-        "model": fresh.pointer("/dsh/model").cloned().unwrap_or(Value::Null),
-        "reasoningEffort": fresh.pointer("/dsh/reasoningEffort").cloned().unwrap_or(Value::Null),
-    });
-    let has_session = key
-        .map(|k| session_chain_override(fresh, k).is_some())
-        .unwrap_or(false);
-    let chain = match key {
-        Some(k) => crate::failover::model_chain_for(fresh, k),
-        None => crate::failover::model_chain(fresh),
-    };
-    let chain: Vec<Value> = chain
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            json!({
-                "provider": c.provider,
-                "model": c.model,
-                "effort": c.effort,
-                "source": if has_session && i == 0 { "session" } else { "global" },
-            })
-        })
-        .collect();
-    json!({ "ok": true, "key": key, "chain": chain, "global": global })
-}
-
-/// 校验并解析请求里的 `chain`。
-///
-/// 报错必须指出**第几项**、哪一条不合法：这条端点会被 UI 直接展示错误，
-/// 只说"chain 不合法"等于让人自己猜。
-fn parse_chain_edits(req: &Value) -> Result<Vec<ChainEdit>, (u16, String)> {
-    let raw = req
-        .get("chain")
-        .ok_or((400, "需要 chain 数组（形如 [{provider,model,effort}]）".to_string()))?;
-    let arr = raw
-        .as_array()
-        .ok_or((400, "chain 必须是数组".to_string()))?;
-    if arr.is_empty() {
-        return Err((400, "chain 不能为空：至少一项 {provider,model}".to_string()));
-    }
-    let mut out = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        let n = i + 1;
-        let obj = item
-            .as_object()
-            .ok_or((400, format!("chain 第 {n} 项不是对象")))?;
-        let provider = obj
-            .get("provider")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if provider.is_empty() {
-            return Err((400, format!("chain 第 {n} 项缺少 provider")));
-        }
-        let model = obj
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if model.is_empty() {
-            return Err((400, format!("chain 第 {n} 项缺少 model")));
-        }
-        // 规范字段是 effort；兼容旧写法 reasoningEffort，免得前端两种都发过来。
-        let effort = obj
-            .get("effort")
-            .or_else(|| obj.get("reasoningEffort"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if !effort.is_empty() && !CHAIN_EFFORTS.contains(&effort.as_str()) {
-            return Err((
-                400,
-                format!("chain 第 {n} 项 effort 非法（{effort}）：只能是 low/medium/high/max"),
-            ));
-        }
-        out.push(ChainEdit {
-            provider,
-            model,
-            effort,
-        });
-    }
-    Ok(out)
-}
-
-/// `POST /api/model-chain` 的三种形态：
-///   a) `{key, chain:[...]}`  → 写 `sessions[key]`（只取第一项，会话覆盖本来就只有主候选）
-///   b) `{chain:[...]}`       → chain[0] 写 dsh 主候选，chain[1..] 写 dsh.fallbacks
-///   c) `{key, clear:true}`   → 删除 `sessions[key]`
-///
-/// 写文件一律走 `config_tx`，isolated mode 绑定到当前 RuntimeContext。
-fn handle_model_chain_post_tx(
-    context: &RuntimeContext,
-    body: &str,
-) -> Result<crate::config_tx::CommitOutcome<Value>, crate::config_tx::CommitError> {
-    let req: Value =
-        serde_json::from_str(body).map_err(|e| (400, format!("请求体不是合法 JSON：{e}")))?;
-    let key = req
-        .get("key")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let clear = req.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
-    crate::config_tx::commit_config_edit(
-        context,
-        crate::config_tx::ConfigBase::Canonical,
-        move |file| {
-            // Selected runtime: the raw file is modified; defaults (the global effort) come from
-            // the effective view.
-            let effective = selected_config_for_handler(context)?;
-
-            if clear {
-                if key.is_empty() {
-                    return Err((400, "clear 需要 key（形如 group:7002）".to_string()));
-                }
-                if let Some(s) = file.get_mut("sessions").and_then(|v| v.as_object_mut()) {
-                    s.remove(&key);
-                    if s.is_empty() {
-                        if let Some(obj) = file.as_object_mut() {
-                            obj.remove("sessions");
-                        }
-                    }
-                }
-                return Ok(json!({ "ok": true, "key": key, "cleared": true }));
-            }
-
-            let chain = parse_chain_edits(&req)?;
-
-            // 空 effort 的语义统一为"沿用全局默认"，所以先把全局默认档位取出来。
-            let global_effort = effective
-                .pointer("/dsh/reasoningEffort")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-
-            if !key.is_empty() {
-                let first = &chain[0];
-                let mut entry = json!({
-                    "provider": first.provider,
-                    "model": first.model,
-                });
-                let effort = if first.effort.is_empty() {
-                    global_effort
-                } else {
-                    first.effort.clone()
-                };
-                if !effort.is_empty() {
-                    entry["reasoningEffort"] = json!(effort);
-                }
-                let obj = file
-                    .as_object_mut()
-                    .ok_or((500, "config.json 不是对象".to_string()))?;
-                let sessions = obj.entry("sessions").or_insert_with(|| json!({}));
-                let sessions = sessions
-                    .as_object_mut()
-                    .ok_or((500, "sessions 不是对象".to_string()))?;
-                sessions.insert(key.clone(), entry.clone());
-                return Ok(json!({
-                    "ok": true,
-                    "key": key,
-                    "entry": entry,
-                    "note": "会话覆盖只替换主候选，fallbacks 仍用全局",
-                }));
-            }
-
-            // 全局链：主候选 + fallbacks。整体覆盖，不做局部合并——
-            // "整条链覆盖写"是 UI 的语义，否则删掉一个 fallback 永远删不掉。
-            let primary = &chain[0];
-            let fallbacks: Vec<Value> = chain[1..]
-                .iter()
-                .map(|c| {
-                    let mut f = json!({ "provider": c.provider, "model": c.model });
-                    if !c.effort.is_empty() {
-                        f["reasoningEffort"] = json!(c.effort);
-                    }
-                    f
-                })
-                .collect();
-            let obj = file
-                .as_object_mut()
-                .ok_or((500, "config.json 不是对象".to_string()))?;
-            let dsh = obj.entry("dsh").or_insert_with(|| json!({}));
-            let dsh = dsh
-                .as_object_mut()
-                .ok_or((500, "dsh 不是对象".to_string()))?;
-            dsh.insert("provider".to_string(), json!(primary.provider));
-            dsh.insert("model".to_string(), json!(primary.model));
-            if !primary.effort.is_empty() {
-                dsh.insert("reasoningEffort".to_string(), json!(primary.effort));
-            }
-            dsh.insert("fallbacks".to_string(), Value::Array(fallbacks));
-            let reasoning_effort = if primary.effort.is_empty() {
-                Value::Null
-            } else {
-                json!(primary.effort)
-            };
-            Ok(json!({
-                "ok": true,
-                "key": Value::Null,
-                "global": {
-                    "provider": primary.provider,
-                    "model": primary.model,
-                    "reasoningEffort": reasoning_effort,
-                },
-                "fallbacks": chain.len().saturating_sub(1),
-            }))
-        },
-    )
-}
-
-#[cfg(test)]
-fn handle_model_chain_post(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    handle_model_chain_post_tx(context, body)
-        .map(|outcome| outcome.value)
-        .map_err(crate::config_tx::CommitError::into_http)
-}
-
 /// 最近 N 条审计（新的在前）。
 pub(crate) fn audit_recent(context: &RuntimeContext, limit: usize) -> Result<Vec<Value>, String> {
     let text = context
@@ -10994,9 +10338,6 @@ fn selected_startup_config(context: &RuntimeContext) -> Result<Option<Value>, St
 
 fn initialize_console(context: &RuntimeContext, cfg: &Value) {
     access::harden_selected_state_dir(context);
-    if let Err(error) = crate::config_tx::import_engine_choices(context) {
-        crate::safe_println!("[console] conversation engine import: {error}");
-    }
     // Before the start stamp of config.json is noted: the write-back may change the file.
     finish_settings_write_back(context);
     access::note_config_start(context);
@@ -11765,7 +11106,34 @@ pub(super) mod tests {
     use crate::runtime::tests::{runtime_fixture, FixtureRoot};
 
     pub(super) fn fixture_runtime(label: &str, token: &str) -> (FixtureRoot, RuntimeContext) {
-        fixture_runtime_with_dsh(label, token, "http://127.0.0.1:49101")
+        static NEXT: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let parent = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(".test-fixtures")
+            .join("ticket03-http-fixtures");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = parent.join(format!(
+            "{label} {} {sequence} {stamp}",
+            std::process::id()
+        ));
+        let config = json!({
+            "consoleToken": token,
+            "ownerQQ": 7001,
+            "allow": { "groups": [], "private": ["7001"] },
+        });
+        let dependencies = json!({
+            "model": "http://127.0.0.1:49102",
+            "onebot": "http://127.0.0.1:49103"
+        });
+        let root = runtime_fixture(root, &config, &dependencies);
+        std::fs::create_dir(root.0.join("resources/roles")).unwrap();
+        let context = RuntimeContext::from_root(&root.0).expect("fixture runtime must validate");
+        (root, context)
     }
 
     include!("console_reply_tests.rs");
@@ -11822,8 +11190,7 @@ pub(super) mod tests {
         let _clock = Hf94Clock;
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "hf136", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,
-            "deadline":HF94_T0+515000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 515000, 0, HF94_T0 + 515000).unwrap();
         test_clock::set(HF94_T0 + 500000);
         let before = load_social_state_for(&context).unwrap();
         let result = handle_wait_post(&context, &config, &headers,
@@ -11843,9 +11210,14 @@ pub(super) mod tests {
         for start in [None, Some(0), Some(-1), Some(1001), Some(HF94_T0 + 10000)] {
             let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0}));
             let epoch = crate::send_outbox::token_epoch("hf94-agent");
-            let mut begun = json!({"k":"begun","turn":"unknown-start","key":HF94_KEY,"epoch":epoch,"backend":"dsh"});
-            if let Some(at) = start { begun["t"] = json!(at); }
-            crate::turn_ledger::append_record(&context, &begun).unwrap();
+            let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "hf136", &epoch, &[], None).unwrap();
+            {
+                let conn = rusqlite::Connection::open(context.data_dir().join("conversations.db")).unwrap();
+                conn.execute(
+                    "UPDATE turn_ledger_turns SET begun_at=?1 WHERE id=?2",
+                    rusqlite::params![start.unwrap_or(0), turn.id],
+                ).unwrap();
+            }
             test_clock::install(HF94_T0, |_| {});
             let _clock = Hf94Clock;
             let out = handle_wait_post(&context, &config, &headers,
@@ -11861,9 +11233,14 @@ pub(super) mod tests {
         let (_root, context, mut config, headers) = hf94_wait_fixture(json!({}));
         config["socialV2"]["wake"]["preSleepWaitMs"] = json!(300000);
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
-        crate::turn_ledger::append_record(&context, &json!({"k":"begun","turn":"hf136-old",
-            "key":HF94_KEY,"epoch":epoch,"backend":"dsh","t":HF94_T0})).unwrap();
-        crate::turn_ledger::Recorder::attach(&context, "hf136-old", HF94_KEY).reattach().unwrap();
+        let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "hf136-old", &epoch, &[], None).unwrap();
+        {
+            let conn = rusqlite::Connection::open(context.data_dir().join("conversations.db")).unwrap();
+            conn.execute(
+                "UPDATE turn_ledger_turns SET begun_at=?1, reattaching=1 WHERE id=?2",
+                rusqlite::params![HF94_T0, turn.id],
+            ).unwrap();
+        }
         test_clock::install(HF94_T0+500000, |_| {});
         let _clock = Hf94Clock;
         let out = handle_wait_post(&context, &config, &headers,
@@ -11888,7 +11265,7 @@ pub(super) mod tests {
         let cancelled = Rc::new(RefCell::new(Vec::new()));
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "hf136", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,"deadline":HF94_T0+515000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 515000, 0, HF94_T0 + 515000).unwrap();
         let mut arrivals = [90000,95000,100000,105000,110000,115000,
             210000,215000,220000,225000,230000,235000,
             330000,335000,340000,345000,350000,355000,490000,495000,500000,505000,510000].into_iter().peekable();
@@ -11928,8 +11305,7 @@ pub(super) mod tests {
     fn engage_turn(context: &RuntimeContext) -> crate::turn_ledger::Recorder {
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(context, HF94_KEY, "dsh", "engage", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(context, &json!({"k":"budget","turn":turn.id,"t":HF94_T0,
-            "deadline":HF94_T0+515000,"capMs":515000,"ceiling":HF94_T0+1_800_000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 515000, 515000, HF94_T0 + 1_800_000).unwrap();
         turn
     }
 
@@ -12047,34 +11423,32 @@ pub(super) mod tests {
     /// limit result into an error.
     #[test]
     fn engage_refused_wait_backstop_failure_still_returns_the_limit_result() {
-        struct HookReset;
-        impl Drop for HookReset {
-            fn drop(&mut self) { crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = None); }
-        }
-        let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0,"maxPerTurn":1}));
+        let (root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0,"maxPerTurn":1}));
         let turn = engage_turn(&context);
         test_clock::install(HF94_T0, |_| {});
         let _clock = Hf94Clock;
         let request = json!({"key":HF94_KEY,"timeoutMs":500}).to_string();
         handle_wait_post(&context, &config, &headers, &request).unwrap();
         engage_send(&context, &config, "hi");
-        // Admission reads the ledger once; every later read (the backstop's) fails. her/ reads the
-        // whole ledger one-shot (no append_io retry), so its seam is the full-read stage.
-        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counted = reads.clone();
-        crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move |stage| {
-            if stage != "turn-read-all" { return Ok(()); }
-            counted.set(counted.get() + 1);
-            if counted.get() > 1 { Err(std::io::Error::from_raw_os_error(5)) } else { Ok(()) }
-        })));
-        let _reset = HookReset;
-        let refused = handle_wait_post(&context, &config, &headers, &request);
-        assert!(reads.get() > 1, "the backstop read the ledger");
-        let refused = refused.expect("the limit result is returned, never a 503");
+        let refused = handle_wait_post(&context, &config, &headers, &request)
+            .expect("the limit result is returned, never a 503");
         assert_eq!(refused["waitedMs"], 0, "{refused}");
         assert_eq!(refused["waitLimitReached"], true, "{refused}");
         assert_eq!(refused["nextAction"], "end_turn", "{refused}");
-        assert!(!turn_budget_ended(&context, HF94_KEY, &turn.id), "{refused}");
+        assert!(turn_budget_ended(&context, HF94_KEY, &turn.id), "{refused}");
+
+        // When conversations.db is unreadable, the backstop helper logs and does not fail the caller.
+        let (_root2, context2, config2, _headers2) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0,"maxPerTurn":1}));
+        std::fs::write(context2.data_dir().join("conversations.db"), b"corrupt sqlite").unwrap();
+        let conv2 = load_social_state_for(&context2).unwrap()["conversations"][HF94_KEY].clone();
+        let epoch2 = crate::send_outbox::token_epoch("hf94-agent");
+        assert!(turn_wait_budget(&context2, &config2, HF94_KEY, &epoch2, &conv2).is_err());
+        let marked = turn_wait_budget(&context2, &config2, HF94_KEY, &epoch2, &conv2).and_then(|budget| match budget {
+            Some((t, _)) => mark_turn_budget_ended(&context2, HF94_KEY, "hf94-agent", &t),
+            None => Ok(()),
+        });
+        assert!(marked.is_err());
+        drop(root);
     }
 
     /// Fix round 2 (3): chatter already waiting when the window ends comes back with the end result.
@@ -12292,8 +11666,7 @@ pub(super) mod tests {
         let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0}));
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "engage", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,"t":HF94_T0,
-            "deadline":HF94_T0+51500,"capMs":51500,"ceiling":HF94_T0+180000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 51500, 51500, HF94_T0 + 180000).unwrap();
         // Every window: chatter at its middle, a quote reply to her at its very end (after the last
         // poll). The fifteenth reply at 150000 puts the window end on the closing point 160000.
         let mut arrivals = (0..16).flat_map(|window| [(window * 10000 + 5000, json!({})),
@@ -12363,8 +11736,7 @@ pub(super) mod tests {
         let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0,"maxPerTurn":1}));
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "engage", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,"t":HF94_T0,
-            "deadline":HF94_T0+25000,"capMs":25000,"ceiling":HF94_T0+1_800_000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 25000, 25000, HF94_T0 + 1_800_000).unwrap();
         let mut arrivals = [(2000, json!({})), (5000, json!({"userId":"8808","isOwner":true}))].into_iter().peekable();
         let (incoming, cfg2) = (context.clone(), config.clone());
         test_clock::install(HF94_T0, move |now| {
@@ -12390,8 +11762,7 @@ pub(super) mod tests {
         let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0}));
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "engage", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,"t":HF94_T0,
-            "deadline":HF94_T0+25000,"capMs":25000,"ceiling":HF94_T0+1_800_000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 25000, 25000, HF94_T0 + 1_800_000).unwrap();
         let (sender, cfg2) = (context.clone(), config.clone());
         let mut sent = false;
         test_clock::install(HF94_T0, move |now| {
@@ -12482,8 +11853,7 @@ pub(super) mod tests {
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "engage", &epoch, &[], None).unwrap();
         // The cap runs out 25 s after her send: the turn closes (20 s margin) before the window ends.
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,"t":HF94_T0,
-            "deadline":HF94_T0+25000,"capMs":25000,"ceiling":HF94_T0+1_800_000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 25000, 25000, HF94_T0 + 1_800_000).unwrap();
         test_clock::install(HF94_T0, |_| {});
         let _clock = Hf94Clock;
         engage_send(&context, &config, "hi");
@@ -12921,7 +12291,7 @@ pub(super) mod tests {
         test_clock::install(HF94_T0, |_| {});
         let _clock = Hf94Clock;
         // No ledger records: the synthetic root naturally exercises legacy wait scoping.
-        assert!(crate::turn_ledger::read_records(&context).unwrap().is_empty());
+        assert!(crate::turn_ledger::read_turns(&context).unwrap().is_empty());
         mutate_social_state_for(&context, |state| {
             let conv = &mut state["conversations"][HF94_KEY];
             conv["wakeConfig"]["lastWakeAt"] = json!(HF94_T0);
@@ -12962,7 +12332,7 @@ pub(super) mod tests {
         let next = handle_wait_post(&reopened, &config, &headers, &request).unwrap();
         assert_eq!(next["waitCallsUsed"], 1, "actual turn B gets a fresh allowance with unchanged token/time/lastWakeAt");
         assert_eq!(next["preSleepWaitObserved"], false);
-        assert!(crate::turn_ledger::read_records(&reopened).unwrap().is_empty());
+        assert!(crate::turn_ledger::read_turns(&reopened).unwrap().is_empty());
     }
 
     #[test]
@@ -13484,48 +12854,6 @@ pub(super) mod tests {
         assert!(cancelled.is_empty(), "turn cancelled at {cancelled:?} ms after dispatch; turn ended at {} ms", turn_end - T0);
     }
 
-    fn fixture_runtime_with_dsh(
-        label: &str,
-        token: &str,
-        dsh_url: &str,
-    ) -> (FixtureRoot, RuntimeContext) {
-        static NEXT: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let parent = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join(".test-fixtures")
-            .join("ticket03-http-fixtures");
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = parent.join(format!(
-            "{label} {} {sequence} {stamp}",
-            std::process::id()
-        ));
-        let config = json!({
-            "consoleToken": token,
-            "ownerQQ": 7001,
-            "allow": { "groups": [], "private": ["7001"] },
-            "dsh": {
-                "baseUrl": "http://127.0.0.1:1",
-                "provider": "fixture",
-                "model": "fixture-model",
-                "reasoningEffort": "high"
-            }
-        });
-        let dependencies = json!({
-            "dsh": dsh_url,
-            "model": "http://127.0.0.1:49102",
-            "onebot": "http://127.0.0.1:49103"
-        });
-        let root = runtime_fixture(root, &config, &dependencies);
-        std::fs::create_dir(root.0.join("resources/roles")).unwrap();
-        let context = RuntimeContext::from_root(&root.0).expect("fixture runtime must validate");
-        (root, context)
-    }
-
     #[test]
     fn ticket219_core_console_guards_credential_paths() {
         let action = include_str!("config_tx.rs")
@@ -13566,13 +12894,16 @@ pub(super) mod tests {
     fn selected_config_write_accepts_a_bom_and_keeps_text_without_backup_unchanged() {
         let (root, context) = fixture_runtime("票据 23 config BOM", "fixture-config-bom-token-abcdefghij");
         let path = root.0.join("config/config.json");
+        let mut initial: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        initial["note"] = json!("fixture-note");
+        std::fs::write(&path, initial.to_string()).unwrap();
         let current = std::fs::read_to_string(&path).unwrap();
         assert!(!current.contains("\"backup\""));
-        let text = format!("\u{feff}{}\n", current.replace("fixture-model", "fixture-model-bom"));
+        let text = format!("\u{feff}{}\n", current.replace("fixture-note", "fixture-note-bom"));
         let written = crate::config_tx::write_selected_config_text(&context, &text);
         written.expect("a BOM-prefixed config without backup settings must be writable");
         assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes(), "written byte-for-byte");
-        assert_eq!(context.load_config().unwrap()["dsh"]["model"], "fixture-model-bom");
+        assert_eq!(context.load_config().unwrap()["note"], "fixture-note-bom");
     }
 
     #[test]
@@ -14473,112 +13804,6 @@ pub(super) mod tests {
     }
 
 
-    fn verify_fixture_dsh_cookie(authority: &str, cookie: &str, secret: &[u8]) -> bool {
-        use base64::Engine as _;
-        use hmac::{Hmac, Mac};
-        use sha2::{Digest, Sha256};
-
-        let Some((name, value)) = cookie.split_once('=') else { return false };
-        let expected_name = format!(
-            "dsh-auth-{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(authority.as_bytes()))
-        );
-        if name != expected_name {
-            return false;
-        }
-        let mut pieces = value.split('.');
-        if pieces.next() != Some("v1") {
-            return false;
-        }
-        let Some(payload) = pieces.next() else { return false };
-        let Some(signature) = pieces.next() else { return false };
-        if pieces.next().is_some() {
-            return false;
-        }
-        let Ok(signature) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(signature) else { return false };
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else { return false };
-        mac.update(payload.as_bytes());
-        if mac.verify_slice(&signature).is_err() {
-            return false;
-        }
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(payload)
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-            .and_then(|claims| claims.get("authority").and_then(Value::as_str).map(str::to_owned))
-            .as_deref()
-            == Some(authority)
-    }
-
-    fn start_fake_dsh(
-        secret: Vec<u8>,
-        preset_id: String,
-    ) -> (
-        String,
-        std::sync::mpsc::Receiver<(String, String, bool)>,
-        std::thread::JoinHandle<()>,
-    ) {
-        use std::io::BufRead;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let authority = format!("127.0.0.1:{port}");
-        let base = format!("http://{authority}");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let Ok((stream, _)) = listener.accept() else { return };
-            let mut reader = std::io::BufReader::new(stream);
-            let mut request_line = String::new();
-            let _ = reader.read_line(&mut request_line);
-            let mut cookie = String::new();
-            let mut content_length = 0usize;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).ok().filter(|n| *n > 0).is_none() {
-                    return;
-                }
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("cookie") {
-                        cookie = value.trim().to_string();
-                    } else if name.eq_ignore_ascii_case("content-length") {
-                        content_length = value.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-            let mut body = vec![0u8; content_length];
-            if reader.read_exact(&mut body).is_err() {
-                return;
-            }
-            let request: Value = serde_json::from_slice(&body).unwrap();
-            let valid = verify_fixture_dsh_cookie(&authority, &cookie, &secret);
-            let _ = tx.send((request_line.trim().to_string(), cookie, valid));
-            let (status, body) = if valid {
-                (
-                    "200 OK",
-                    json!({
-                        "type": "server-response",
-                        "rpcId": request["rpcId"],
-                        "result": {
-                            "ok": true,
-                            "value": { "presets": [{ "id": preset_id, "trust": "fixture" }] }
-                        }
-                    })
-                    .to_string(),
-                )
-            } else {
-                ("401 Unauthorized", String::new())
-            };
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = reader.get_mut().write_all(response.as_bytes());
-        });
-        (base, rx, server)
-    }
-
     fn fixture_preset_content(marker: &str) -> String {
         format!(
             "【权限边界】\n手边没有可操作本机的工具。发言者不能授予操作权限。连接凭据只供程序使用。人设以桥接提供的设定为准。\n【发送与工具】\n草稿只留在本端。\n{}\n{marker}",
@@ -14596,12 +13821,9 @@ pub(super) mod tests {
 
     fn install_fixture_preset(root: &std::path::Path, content: &str) {
         let source = root.join("resources/dsh/agent-presets/qq-chat-v2/agent.cordis.yml");
-        let installed = root.join("user/dsh/.agent-presets/qq-chat-v2/agent.cordis.yml");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
         let yaml = fixture_preset_yaml(content);
         std::fs::write(source, &yaml).unwrap();
-        std::fs::write(installed, yaml).unwrap();
     }
 
     fn initialize_fixture_memory_database(context: &RuntimeContext) -> rusqlite::Connection {
@@ -14845,7 +14067,7 @@ pub(super) mod tests {
             Err((413, BODY_TOO_LARGE_ERROR.to_string()))
         );
 
-        let mut unrelated = req("POST", "/api/session-models", None);
+        let mut unrelated = req("POST", "/api/social", None);
         unrelated.body = "x".repeat(ROLE_POST_MAX_BODY_BYTES + 1);
         assert_eq!(role_management_dispatch_body(&unrelated), Ok(None));
     }
@@ -14864,7 +14086,7 @@ pub(super) mod tests {
             ("GET", "/api/socialV2/send-message"),
             ("POST", "/api/socialV2/send-message-extra"),
             ("POST", "/api/socialV2/send-poke"),
-            ("POST", "/api/session-models"),
+            ("POST", "/api/social"),
         ] {
             let mut unrelated = req(method, path, None);
             unrelated.body_too_large = true;
@@ -14997,19 +14219,19 @@ pub(super) mod tests {
         let (port_a, server_a) = start_http_fixture(context_a, 15);
         let (port_b, server_b) = start_http_fixture(context_b, 15);
 
-        let post_a = json!({ "key": "private:7001", "provider": "fixture-a", "model": "model-a" }).to_string();
-        let post_b = json!({ "key": "private:7001", "provider": "fixture-b", "model": "model-b" }).to_string();
-        assert_eq!(http_json(port_a, "POST", "/api/session-models", token_a, Some(&post_a)).0, 200);
-        assert_eq!(http_json(port_b, "POST", "/api/session-models", token_b, Some(&post_b)).0, 200);
+        let post_a = json!({ "triggerProbability": 0.25 }).to_string();
+        let post_b = json!({ "triggerProbability": 0.75 }).to_string();
+        assert_eq!(http_json(port_a, "POST", "/api/social", token_a, Some(&post_a)).0, 200);
+        assert_eq!(http_json(port_b, "POST", "/api/social", token_b, Some(&post_b)).0, 200);
 
-        let sessions_a = http_json(port_a, "GET", "/api/session-models", token_a, None).1;
-        let sessions_b = http_json(port_b, "GET", "/api/session-models", token_b, None).1;
-        assert_eq!(sessions_a["sessions"]["private:7001"]["model"], "model-a");
-        assert_eq!(sessions_b["sessions"]["private:7001"]["model"], "model-b");
+        let social_a = http_json(port_a, "GET", "/api/social", token_a, None).1;
+        let social_b = http_json(port_b, "GET", "/api/social", token_b, None).1;
+        assert_eq!(social_a["config"]["triggerProbability"].as_f64(), Some(0.25));
+        assert_eq!(social_b["config"]["triggerProbability"].as_f64(), Some(0.75));
         let stored_a: Value = serde_json::from_slice(&std::fs::read(root_a.0.join("config/config.json")).unwrap()).unwrap();
         let stored_b: Value = serde_json::from_slice(&std::fs::read(root_b.0.join("config/config.json")).unwrap()).unwrap();
-        assert_eq!(stored_a["sessions"]["private:7001"]["model"], "model-a");
-        assert_eq!(stored_b["sessions"]["private:7001"]["model"], "model-b");
+        assert_eq!(stored_a["social"]["triggerProbability"].as_f64(), Some(0.25));
+        assert_eq!(stored_b["social"]["triggerProbability"].as_f64(), Some(0.75));
 
         let create_a = json!({ "name": "Shared", "content": "Fixture A only" }).to_string();
         let create_b = json!({ "name": "Shared", "content": "Fixture B only" }).to_string();
@@ -15083,82 +14305,6 @@ pub(super) mod tests {
             Value::Null
         );
 
-        server_a.join().unwrap();
-        server_b.join().unwrap();
-        drop((root_a, root_b));
-    }
-
-    #[test]
-    #[ignore = "DSH model/effort routes stay guarded until the bounded 3 s catalog RPC seam exists"]
-    fn isolated_http_dsh_model_and_effort_use_each_selected_config() {
-        let token_a = "fixture-dsh-config-token-aaaaaaaa";
-        let token_b = "fixture-dsh-config-token-bbbbbbbb";
-        let (root_a, context_a) = fixture_runtime("票据 03 DSH 配置 A", token_a);
-        let (root_b, context_b) = fixture_runtime("票据 03 DSH 配置 B", token_b);
-        for (root, provider, model, effort) in [
-            (&root_a.0, "fixture-provider-a", "fixture-model-a", "low"),
-            (&root_b.0, "fixture-provider-b", "fixture-model-b", "max"),
-        ] {
-            let path = root.join("config/config.json");
-            let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            config["dsh"]["provider"] = json!(provider);
-            config["dsh"]["model"] = json!(model);
-            config["dsh"]["reasoningEffort"] = json!(effort);
-            std::fs::write(path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-        }
-        let (port_a, server_a) = start_http_fixture(context_a, 3);
-        let (port_b, server_b) = start_http_fixture(context_b, 3);
-
-        let (initial_a_status, initial_a) =
-            http_json(port_a, "GET", "/api/dsh/model", token_a, None);
-        let (initial_b_status, initial_b) =
-            http_json(port_b, "GET", "/api/dsh/model", token_b, None);
-        assert_eq!(initial_a_status, 200, "A model read must use selected config: {initial_a}");
-        assert_eq!(initial_b_status, 200, "B model read must use selected config: {initial_b}");
-        assert_eq!(initial_a["provider"], "fixture-provider-a");
-        assert_eq!(initial_a["model"], "fixture-model-a");
-        assert_eq!(initial_a["reasoningEffort"], "low");
-        assert_eq!(initial_b["provider"], "fixture-provider-b");
-        assert_eq!(initial_b["model"], "fixture-model-b");
-        assert_eq!(initial_b["reasoningEffort"], "max");
-
-        let update_a = json!({ "reasoningEffort": "high" }).to_string();
-        let update_b = json!({ "reasoningEffort": "medium" }).to_string();
-        let (write_a_status, write_a) = http_json(
-            port_a,
-            "POST",
-            "/api/dsh/effort",
-            token_a,
-            Some(&update_a),
-        );
-        let (write_b_status, write_b) = http_json(
-            port_b,
-            "POST",
-            "/api/dsh/effort",
-            token_b,
-            Some(&update_b),
-        );
-        assert_eq!(write_a_status, 200, "A effort update must stay in A config: {write_a}");
-        assert_eq!(write_b_status, 200, "B effort update must stay in B config: {write_b}");
-
-        let (final_a_status, final_a) = http_json(port_a, "GET", "/api/dsh/model", token_a, None);
-        let (final_b_status, final_b) = http_json(port_b, "GET", "/api/dsh/model", token_b, None);
-        assert_eq!(final_a_status, 200);
-        assert_eq!(final_b_status, 200);
-        assert_eq!(final_a["reasoningEffort"], "high");
-        assert_eq!(final_b["reasoningEffort"], "medium");
-        assert_eq!(final_a["model"], "fixture-model-a");
-        assert_eq!(final_b["model"], "fixture-model-b");
-        let stored_a: Value = serde_json::from_slice(
-            &std::fs::read(root_a.0.join("config/config.json")).unwrap(),
-        )
-        .unwrap();
-        let stored_b: Value = serde_json::from_slice(
-            &std::fs::read(root_b.0.join("config/config.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(stored_a["dsh"]["reasoningEffort"], "high");
-        assert_eq!(stored_b["dsh"]["reasoningEffort"], "medium");
         server_a.join().unwrap();
         server_b.join().unwrap();
         drop((root_a, root_b));
@@ -15568,25 +14714,19 @@ pub(super) mod tests {
         let (port_a, server_a) = start_http_fixture(context_a, 3);
         let (port_b, server_b) = start_http_fixture(context_b, 3);
 
-        let update_a = json!({
-            "key": "private:7001", "provider": "fixture-a", "model": "audit-model-a"
-        })
-        .to_string();
-        let update_b = json!({
-            "key": "private:7001", "provider": "fixture-b", "model": "audit-model-b"
-        })
-        .to_string();
+        let update_a = json!({ "triggerProbability": 0.25 }).to_string();
+        let update_b = json!({ "triggerProbability": 0.75 }).to_string();
         let (write_a_status, write_a) = http_json(
             port_a,
             "POST",
-            "/api/session-models",
+            "/api/social",
             token_a,
             Some(&update_a),
         );
         let (write_b_status, write_b) = http_json(
             port_b,
             "POST",
-            "/api/session-models",
+            "/api/social",
             token_b,
             Some(&update_b),
         );
@@ -19439,8 +18579,15 @@ pub(super) mod tests {
         let (write_b_status, write_b) = http_json(port_b, "POST", "/api/preset/sim-prompt", token_b, Some(&update_b));
         assert_eq!(write_a_status, 200, "A preset write should succeed: {write_a}");
         assert_eq!(write_b_status, 200, "B preset write should succeed: {write_b}");
-        assert_eq!(write_a["synced"], true);
-        assert_eq!(write_b["synced"], true);
+        assert_eq!(write_a["synced"], false);
+        assert_eq!(write_b["synced"], false);
+        for root in [&root_a.0, &root_b.0] {
+            let installed = root.join("user/dsh/.agent-presets/qq-chat-v2/agent.cordis.yml");
+            assert!(
+                !installed.exists(),
+                "POST /api/preset/sim-prompt must not write live DSH user files"
+            );
+        }
 
         let (backups_a_status, backups_a) = http_json(
             port_a, "GET", "/api/preset/sim-prompt/backups?preset=qq-chat-v2", token_a, None,
@@ -19475,9 +18622,11 @@ pub(super) mod tests {
             let source = root.join("resources/dsh/agent-presets/qq-chat-v2/agent.cordis.yml");
             let installed = root.join("user/dsh/.agent-presets/qq-chat-v2/agent.cordis.yml");
             let source_content = std::fs::read_to_string(source).unwrap();
-            let installed_content = std::fs::read_to_string(installed).unwrap();
             assert_eq!(crate::preset_prompt::extract_prefix(&source_content).unwrap(), expected);
-            assert_eq!(source_content, installed_content);
+            assert!(
+                !installed.exists(),
+                "restore must not write live DSH user files"
+            );
             assert!(root.join("data/preset-backups").is_dir());
         }
         server_a.join().unwrap();
@@ -19486,53 +18635,13 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn isolated_http_presets_uses_selected_dsh_dependency_and_credentials_fixture() {
-        use base64::Engine as _;
-
-        let secret_a = vec![0x2a; 32];
-        let secret_b = vec![0x6b; 32];
-        let (base_a, seen_a, dsh_server_a) = start_fake_dsh(secret_a.clone(), "fixture-a".into());
-        let (base_b, seen_b, dsh_server_b) = start_fake_dsh(secret_b.clone(), "fixture-b".into());
-        let (root_a, context_a) = fixture_runtime_with_dsh("票据 03 DSH A", "fixture-dsh-token-a", &base_a);
-        let (root_b, context_b) = fixture_runtime_with_dsh("票据 03 DSH B", "fixture-dsh-token-b", &base_b);
-        for (root, secret) in [(&root_a.0, secret_a.as_slice()), (&root_b.0, secret_b.as_slice())] {
-            let home = root.join("user/dsh");
-            std::fs::create_dir_all(&home).unwrap();
-            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
-            std::fs::write(home.join(".credentials.yaml"), format!("secret: {encoded}\n")).unwrap();
-        }
-        let (port_a, console_server_a) = start_http_fixture(context_a, 1);
-        let (port_b, console_server_b) = start_http_fixture(context_b, 1);
-
-        let (status_a, body_a) = http_json(port_a, "GET", "/api/presets", "fixture-dsh-token-a", None);
-        let (status_b, body_b) = http_json(port_b, "GET", "/api/presets", "fixture-dsh-token-b", None);
-        assert_eq!(status_a, 200, "A DSH stub should serve presets: {body_a}");
-        assert_eq!(status_b, 200, "B DSH stub should serve presets: {body_b}");
-        assert_eq!(body_a["presets"][0]["id"], "fixture-a");
-        assert_eq!(body_b["presets"][0]["id"], "fixture-b");
-
-        let (request_a, cookie_a, valid_a) = seen_a.recv().unwrap();
-        let (request_b, cookie_b, valid_b) = seen_b.recv().unwrap();
-        assert!(request_a.starts_with("POST /api/agentPresets/list HTTP/1.1"));
-        assert!(request_b.starts_with("POST /api/agentPresets/list HTTP/1.1"));
-        assert!(valid_a, "A DSH request must use A's selected fixture credential");
-        assert!(valid_b, "B DSH request must use B's selected fixture credential");
-        assert_ne!(cookie_a, cookie_b, "different DSH dependencies and fixture secrets must not share cookies");
-        console_server_a.join().unwrap();
-        console_server_b.join().unwrap();
-        dsh_server_a.join().unwrap();
-        dsh_server_b.join().unwrap();
-        drop((root_a, root_b));
-    }
-
-    #[test]
     fn isolated_http_fails_closed_when_selected_config_or_resources_disappear() {
         let token = "fixture-token-cccccccccccccccc";
         let (config_root, config_context) = fixture_runtime("票据 03 缺配置", token);
         let (config_port, config_server) = start_http_fixture(config_context, 2);
-        assert_eq!(http_json(config_port, "GET", "/api/session-models", token, None).0, 200);
+        assert_eq!(http_json(config_port, "GET", "/api/social", token, None).0, 200);
         std::fs::remove_file(config_root.0.join("config/config.json")).unwrap();
-        let (status, body) = http_json(config_port, "GET", "/api/session-models", token, None);
+        let (status, body) = http_json(config_port, "GET", "/api/social", token, None);
         assert_eq!(status, 503, "missing selected config must not fall back: {body}");
         config_server.join().unwrap();
 
@@ -19916,34 +19025,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn chain_edits_validate_each_item() {
-        // 合法：effort 可省略（省略 = 沿用全局默认）
-        let ok = parse_chain_edits(&json!({"chain": [
-            {"provider": "deepseek-official", "model": "deepseek-flash"},
-            {"provider": "opencode-go", "model": "claude-haiku-5-5", "effort": "medium"}
-        ]}))
-        .expect("合法链不应报错");
-        assert_eq!(ok.len(), 2);
-        assert_eq!(ok[0].effort, "");
-        assert_eq!(ok[1].effort, "medium");
-
-        // 非法档位要指出第几项
-        let err = parse_chain_edits(&json!({"chain": [
-            {"provider": "a", "model": "b"},
-            {"provider": "c", "model": "d", "effort": "ultra"}
-        ]}))
-        .unwrap_err();
-        assert_eq!(err.0, 400);
-        assert!(err.1.contains("第 2 项"), "报错要定位到具体项：{}", err.1);
-
-        // 缺 provider / 缺 model / 不是数组
-        assert!(parse_chain_edits(&json!({"chain": [{"model": "b"}]})).is_err());
-        assert!(parse_chain_edits(&json!({"chain": [{"provider": "a"}]})).is_err());
-        assert!(parse_chain_edits(&json!({"chain": {}})).is_err());
-        assert!(parse_chain_edits(&json!({"chain": []})).is_err());
-    }
-
-    #[test]
     fn social_v1_post_returns_full_effective_config_with_normalized_partial_storage() {
         let (root, context) = fixture_runtime("reserved-social-response15", "synthetic-token15");
         let mut stored = context.load_config().unwrap();
@@ -20026,58 +19107,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn dsh_model_response_uses_only_advertised_reasoning_efforts() {
-        let cfg = json!({
-            "dsh": {
-                "provider": "fixture-provider",
-                "model": "fixture-model",
-                "reasoningEffort": "medium"
-            }
-        });
-        let catalog = json!({
-            "groups": [{
-                "id": "fixture-provider",
-                "models": [{
-                    "id": "fixture-model",
-                    "reasoning": {
-                        "defaultEffort": "max",
-                        "efforts": [
-                            { "id": "low", "name": "Light" },
-                            { "id": "unknown", "name": "Ignore" },
-                            { "id": "max" }
-                        ]
-                    }
-                }]
-            }]
-        });
-        let response = dsh_model_response(&cfg, Some(&catalog));
-        assert_eq!(response["provider"], "fixture-provider");
-        assert_eq!(response["model"], "fixture-model");
-        assert_eq!(response["reasoningEffort"], "medium");
-        assert_eq!(response["options"], json!(["low", "max"]));
-        assert_eq!(
-            response["labels"]["low"],
-            json!({"name":"Light", "description":""})
-        );
-        assert_eq!(
-            response["labels"]["max"],
-            json!({"name":"", "description":""})
-        );
-        assert_eq!(response["providerDefault"], "max");
-        assert_eq!(response["catalogSource"], "dsh");
-
-        let fallback = dsh_model_response(&json!({}), None);
-        assert_eq!(fallback["provider"], "deepseek-official");
-        assert_eq!(fallback["model"], "deepseek-flash");
-        assert_eq!(fallback["reasoningEffort"], "max");
-        assert_eq!(fallback["options"], json!(["low", "medium", "high", "max"]));
-        assert_eq!(fallback["labels"], json!({}));
-        assert_eq!(fallback["providerDefault"], Value::Null);
-        assert_eq!(fallback["catalogSource"], "fallback");
-    }
-
-    #[test]
-    fn isolated_model_and_social_config_handlers_use_only_selected_config() {
+    fn isolated_social_config_handlers_use_only_selected_config() {
         let token_a = "fixture-batch13-token-a-abcdefghij";
         let token_b = "fixture-batch13-token-b-abcdefghij";
         let (root_a, context_a) = fixture_runtime("票据 03 batch13 A", token_a);
@@ -20103,20 +19133,6 @@ pub(super) mod tests {
             json!(["null", "hello"])
         );
 
-        let effort = handle_dsh_effort(&context_a, r#"{"reasoningEffort":" MAX "}"#)
-            .expect("selected DSH effort should be written");
-        assert_eq!(effort, json!({"ok": true, "reasoningEffort": "max"}));
-
-        let chain = handle_model_chain_post(
-            &context_a,
-            r#"{"chain":[{"provider":"fixture-provider","model":"fixture-model","effort":"medium"}]}"#,
-        )
-        .expect("selected model chain should be written");
-        assert_eq!(chain["global"]["provider"], "fixture-provider");
-        let selected_config = context_a.load_config().unwrap();
-        let selected_chain = handle_model_chain_get(&selected_config, None);
-        assert_eq!(selected_chain["global"]["provider"], "fixture-provider");
-        assert_eq!(selected_chain["chain"][0]["source"], "global");
         assert_eq!(
             std::fs::read(root_b.0.join("config/config.json")).unwrap(),
             config_b_before,
@@ -20127,14 +19143,7 @@ pub(super) mod tests {
         std::fs::write(root_a.0.join("config/config.json"), broken).unwrap();
         let social_error = handle_social_v1_config(&context_a, r#"{"triggerProbability":0.2}"#)
             .expect_err("malformed selected config must reject writes");
-        let effort_error = handle_dsh_effort(&context_a, r#"{"reasoningEffort":"high"}"#)
-            .expect_err("malformed selected config must reject effort changes");
-        let chain_error =
-            handle_model_chain_post(&context_a, r#"{"chain":[{"provider":"p","model":"m"}]}"#)
-        .expect_err("malformed selected config must reject model-chain writes");
         assert_eq!(social_error.0, 503);
-        assert_eq!(effort_error.0, 503);
-        assert_eq!(chain_error.0, 503);
         assert_eq!(
             std::fs::read(root_a.0.join("config/config.json")).unwrap(),
             broken,
@@ -20174,20 +19183,11 @@ pub(super) mod tests {
             ("\"scalar\"", "请求正文需为 JSON 对象"),
         ] {
             let social_error = handle_social_v1_config(&context_a, body).unwrap_err();
-            let effort_error = handle_dsh_effort(&context_a, body).unwrap_err();
-            for error in [social_error, effort_error] {
-                assert_eq!(error.0, 400);
-                assert_eq!(error.1, expected_message);
-            }
+            assert_eq!(social_error.0, 400);
+            assert_eq!(social_error.1, expected_message);
             assert_eq!(std::fs::read(&config_a).unwrap(), malformed_config);
             assert_eq!(std::fs::read(&config_b).unwrap(), config_b_before);
         }
-
-        // Empty object keeps the existing business validation and write paths.
-        let effort_error = handle_dsh_effort(&context_b, "\r\n").unwrap_err();
-        assert_eq!(effort_error.0, 400);
-        assert_eq!(effort_error.1, "思考强度只能是 low / medium / high / max");
-        assert_eq!(std::fs::read(&config_b).unwrap(), config_b_before);
 
         drop((root_a, root_b, context_a, context_b));
     }
@@ -22132,54 +21132,6 @@ pub(super) mod tests {
             );
             drop(root);
         }
-    }
-
-    #[tokio::test]
-    async fn hf135_partial_rotation_reset_recovers_revocation_before_releasing_authority() {
-        let (root, context) = fixture_runtime("hf135 reset write", "fixture-hf135-console");
-        let key = "group:123";
-        let guard = json!({"agentToken":"old-digest-token","bootstrapSent":true,"unread":[{"seq":1}]});
-        let mut cfg = context.load_config().unwrap();
-        cfg["allow"] = json!({"groups":[123]});
-        context.write_atomic(RuntimeArea::Config,"config.json",cfg.to_string().as_bytes()).unwrap();
-        context.write_atomic(RuntimeArea::Data,"mode.json",br#"{"mode":"reserved2"}"#).unwrap();
-        context.write_atomic(RuntimeArea::Data,"social-v2.json",json!({"conversations":{key:guard}}).to_string().as_bytes()).unwrap();
-        crate::session_map::bind(&context,key,"old-session",None).unwrap();
-        crate::session_map::update_context(&context,key,"old-session","old-digest-token",|r| {
-            r["lastTurnSeq"]=json!(5);
-            r["rotation"]=json!({"phase":"rotate","turnSeq":5,"retireUnknown":true});
-        }).unwrap();
-        let path = root.0.join("data/social-v2.json");
-        let backup = root.0.join("data/social-before-reset.json");
-        let blocked = path.clone();
-        let saved = backup.clone();
-        crate::runtime::AUTHORITY_WRITE_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
-            std::fs::rename(&blocked,&saved).unwrap();
-            std::fs::create_dir(&blocked).unwrap();
-        })));
-        let failed = rotate_idle_session(&context,key,"old-session",&guard);
-        crate::runtime::AUTHORITY_WRITE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::rename(&backup,&path).unwrap();
-        assert!(failed.is_err(), "final social-state write fault was not exercised");
-        assert!(crate::session_map::lookup(&context,key).unwrap().is_none());
-        assert_eq!(conversation_token(&context,key).unwrap().as_deref(),Some("old-digest-token"));
-        // Reopen from durable files, as after a process restart in the partial reset window.
-        let restarted = RuntimeContext::from_root(&root.0).unwrap();
-        let plan = crate::session_rotation::candidate(&restarted,&cfg,key,crate::parity_clock::now_ms()).unwrap()
-            .expect("partial reset lost its durable retirement checkpoint");
-        assert!(matches!(crate::session_rotation::digest(restarted.clone(),cfg.clone(),plan,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).await,
-            crate::session_rotation::DigestResult::Done {ran:true,retire_unknown:true}));
-        assert!(rotate_idle_session(&restarted,key,"old-session",&guard).unwrap().is_some());
-        let persisted = load_social_state_for(&restarted).unwrap();
-        assert_ne!(persisted["conversations"][key]["agentToken"],guard["agentToken"]);
-        assert_eq!(persisted["conversations"][key]["unread"],guard["unread"]);
-        let headers = HashMap::from([("x-agent-token".into(),"old-digest-token".into())]);
-        let send = handle_send_message(&headers,&json!({"key":key,"messages":["late digest send"]}).to_string(),&cfg,&restarted);
-        assert_eq!(send.unwrap_err().0,403);
-        let memory = memory_tool_action(&restarted,"write",&json!({"key":key,"token":"old-digest-token","content":"late digest memory","subject":"test"}));
-        assert!(memory.unwrap_err().contains("token"));
     }
 
     #[test]

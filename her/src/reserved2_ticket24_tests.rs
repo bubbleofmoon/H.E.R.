@@ -92,7 +92,7 @@ async fn a_manual_wake_bootstraps_once_then_wakes_as_admin_and_buffers_while_bus
     // Keep that turn running: the fixture DSH is unreachable and would end it at once.
     let first = hub.active.remove(key).unwrap();
     first.task.abort();
-    hub.active.insert(key.into(), Active { task: tokio::spawn(std::future::pending::<DispatchResult>()), ..first });
+    hub.active.insert(key.into(), Active { task: tokio::spawn(std::future::pending::<turn_engine::TurnOutcome>()), ..first });
     // While that turn runs, two identical manual wakes are buffered once (JS busy queue).
     let (_, reply) = wake(&hub.context);
     assert_eq!(reply["reason"], "operator");
@@ -128,11 +128,11 @@ async fn a_whole_reset_keeps_a_running_turn_attached_until_it_ends() {
     hub.active.insert(key.into(), Active {
         task: tokio::spawn(async move {
             let _ = wait.await;
-            DispatchResult::new(Ok(0), false)
+            turn_engine::TurnOutcome::test_ok(0)
         }),
         inbound: event.clone(), reason: "operatorMarker".into(), previous: state["conversations"][key].clone(),
-        at: crate::now_ms() as i64, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(), session: Default::default(), minted: Default::default(), cap_abort_at: None,
-        route: Default::default(), admitted: Default::default(),
+        at: crate::now_ms() as i64, token: "test-token".into(), mode_stamp: hub.mode_stamp.clone(),
+        control: turn_engine::TurnControl::default_harness(),
     });
     let (status, reply) = crate::console::admin_request(&hub.context, "POST", "/api/socialV2/reset", Some(&json!({})));
     assert_eq!(status, 200, "{reply}");
@@ -225,7 +225,7 @@ async fn a_reset_observed_late_never_cancels_the_replacement_session() {
     abort_all(&mut hub);
     let token_after = crate::social_state::token(&hub.context, key).unwrap();
     let mapping = crate::session_map::lookup(&hub.context, key).unwrap();
-    let (turns, _) = crate::turn_ledger::fold(&crate::turn_ledger::read_records(&hub.context).unwrap());
+    let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
     let state = turns.iter().find(|t| t.id == turn.id).unwrap().state;
     drop(hub);
     std::fs::remove_dir_all(root).unwrap();

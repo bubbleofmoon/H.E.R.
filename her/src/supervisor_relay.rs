@@ -2,6 +2,7 @@
 //! Process ownership, recovery and platform dispatch belong to supervisor_dependencies.
 use super::*;
 use std::io::{Read, Write};
+use std::path::Component;
 
 pub(super) enum ProbeError {
     Connect(std::io::ErrorKind),
@@ -119,7 +120,6 @@ pub(super) fn configuration(
         script: None,
         cwd,
         endpoint,
-        install: None,
         relay: Some(Settings {
             arguments,
             folder,

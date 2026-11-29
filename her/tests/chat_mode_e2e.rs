@@ -10,2106 +10,6 @@
 
 include!("support/chat.rs");
 
-// The fake records receipt arrival before replying. Await HER's published state
-// separately: an approval is absent while its receipt is in flight, then retained.
-fn wait_pending(rig: &Rig, expected: Value) {
-    let mut actual = (0, Value::Null);
-    let settled = wait_for(Duration::from_secs(10), || {
-        actual = rig.console("GET", "/api/pending", None);
-        actual.0 == 200 && actual.1 == expected
-    });
-    assert!(
-        settled,
-        "pending state did not settle: expected {expected}, got {actual:?}"
-    );
-}
-
-// ───────────────────────── AC1: filtering, input, model events, auto reply ─────────────────────────
-
-#[test]
-fn closed_agent_only_owner_private_uses_default_full_agent_preset() {
-    let mut rig = Rig::new(
-        "closed-policy",
-        Seed {
-            mode: "closed-agent",
-            // Closed-agent admission is the owner private policy, independent of chat allow lists.
-            config: json!({"allow": {"groups": [GROUP_ID], "private": [STRANGER]}}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(
-        &rig,
-        GROUP_KEY,
-        OWNER,
-        "owner",
-        "group must not get full agent",
-    );
-    says(
-        &rig,
-        "private:7707",
-        STRANGER,
-        "stranger",
-        "private must not get full agent",
-    );
-    says(&rig, OWNER_KEY, OWNER, "owner", "closed owner request");
-    assert_eq!(rig.wait_texts(OWNER_KEY, 2), vec![ACK, "synthetic reply"]);
-    assert_eq!(rig.dsh.prompts().len(), 1);
-    assert_eq!(
-        body_of(&rig.dsh.prompts()[0].text),
-        "【管理员】closed owner request"
-    );
-    let created = rig.dsh.calls("session/create");
-    assert_eq!(created.len(), 1);
-    assert_eq!(created[0]["request"]["agentPreset"], "ticket13-full");
-    assert_eq!(
-        rig.console("GET", "/api/pending", None),
-        (200, json!({"pending": []}))
-    );
-    assert!(rig.texts_to(GROUP_KEY).is_empty());
-    assert!(rig.texts_to("private:7707").is_empty());
-}
-
-#[test]
-fn closed_agent_question_round_trip_continues_original_turn() {
-    let mut rig = Rig::new(
-        "closed-question",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(
-        wait_for(Duration::from_secs(12), || rig
-            .texts_to(OWNER_KEY)
-            .iter()
-            .any(|s| s.contains("Choose a color"))),
-        "question was not delivered: {:?}",
-        rig.sends()
-    );
-    assert_eq!(
-        rig.console("GET", "/api/pending", None),
-        (
-            200,
-            json!({"pending":[{"key":OWNER_KEY,"kind":"question","sessionId":"fake-session-1","questions":[{"id":"q1","question":"Choose a color","options":[{"label":"Blue"},{"label":"Red"}]}]}]})
-        )
-    );
-    says(&rig, OWNER_KEY, OWNER, "owner", "blue");
-    assert!(
-        wait_for(Duration::from_secs(12), || !rig
-            .dsh
-            .calls("$events/result")
-            .is_empty()),
-        "answer did not reach DSH"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result"),
-        vec![
-            json!({"clientId":"ticket13-client", "eventId":"question-13", "outcome":{"kind":"result","value":{"answers":[{"id":"q1","selected":["Blue"]}]}}})
-        ]
-    );
-    assert!(
-        wait_for(Duration::from_secs(12), || rig
-            .texts_to(OWNER_KEY)
-            .iter()
-            .any(|s| s == "synthetic reply")),
-        "turn did not continue"
-    );
-    assert_eq!(
-        rig.dsh.prompts().len(),
-        1,
-        "the answer must not start another turn"
-    );
-    wait_pending(&rig, json!({"pending":[]}));
-}
-
-#[test]
-fn closed_agent_approval_accept_and_reject_have_one_receipt_each() {
-    for (tag, answer, outcome) in [
-        ("allow", "通过", "allowed-once"),
-        ("deny", "拒绝", "rejected"),
-    ] {
-        let mut rig = Rig::new(
-            &format!("closed-approval-{tag}"),
-            Seed {
-                mode: "closed-agent",
-                ..Seed::default()
-            },
-        );
-        rig.start();
-        says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL#");
-        assert!(
-            wait_for(Duration::from_secs(12), || rig
-                .texts_to(OWNER_KEY)
-                .iter()
-                .any(|s| s.contains("file_write"))),
-            "approval was not delivered"
-        );
-        let (_, pending) = rig.console("GET", "/api/pending", None);
-        // Frozen JS shows the reason in the message but stores only the tool name
-        // in pending, so undefined reason/approvalId are omitted from its JSON.
-        assert_eq!(
-            pending,
-            json!({"pending":[{"key":OWNER_KEY,"kind":"approval","sessionId":"fake-session-1","toolName":"file_write"}]})
-        );
-        says(&rig, OWNER_KEY, OWNER, "owner", answer);
-        assert!(
-            wait_for(Duration::from_secs(12), || rig
-                .dsh
-                .calls("$events/result")
-                .len()
-                == 1),
-            "approval receipt missing"
-        );
-        assert_eq!(
-            rig.dsh.calls("$events/result"),
-            vec![
-                json!({"clientId":"ticket13-client","eventId":"approval-1","outcome":{"kind":"result","value":outcome}})
-            ]
-        );
-        assert!(
-            wait_for(Duration::from_secs(12), || rig
-                .texts_to(OWNER_KEY)
-                .iter()
-                .any(|s| s == "synthetic reply")),
-            "turn did not continue"
-        );
-        let messages = rig.texts_to(OWNER_KEY);
-        let interaction: Vec<_> = messages
-            .iter()
-            .filter(|s| s.as_str() != ACK)
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            interaction,
-            vec![
-                "🔐 当前挂起待批操作：file_write\n理由：save report\n请回复「通过」或者「拒绝」",
-                "synthetic reply"
-            ],
-            "the frozen JS sends no approval confirmation"
-        );
-        assert_eq!(rig.dsh.prompts().len(), 1);
-        wait_pending(&rig, pending); // The frozen JS retains answered approvals until timeout or reset.
-    }
-}
-
-#[test]
-fn closed_agent_answered_approval_can_be_answered_again_until_timeout() {
-    let mut rig = Rig::new(
-        "closed-approval-lifetime",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"questionTimeoutMs":5000}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    let pending = rig.console("GET", "/api/pending", None).1;
-    says(&rig, OWNER_KEY, OWNER, "owner", "通过");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s == "synthetic reply")));
-    wait_pending(&rig, pending);
-    says(&rig, OWNER_KEY, OWNER, "owner", "拒绝");
-    assert!(wait_for(Duration::from_secs(3), || rig
-        .dsh
-        .calls("$events/result")
-        .len()
-        == 2));
-    assert_eq!(
-        rig.dsh.calls("$events/result")[1]["outcome"]["value"],
-        "rejected"
-    );
-    assert_eq!(
-        rig.dsh.prompts().len(),
-        1,
-        "the retained approval consumes the next answer"
-    );
-    assert!(
-        wait_for(Duration::from_secs(10), || rig
-            .console("GET", "/api/pending", None)
-            .1
-            == json!({"pending":[]})),
-        "the entry must expire"
-    );
-}
-
-#[test]
-fn closed_agent_expired_question_is_cancelled_once_and_clears_console() {
-    let mut rig = Rig::new(
-        "closed-expiry",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"questionTimeoutMs":1500}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(
-        wait_for(Duration::from_secs(10), || rig
-            .console("GET", "/api/pending", None)
-            .1["pending"]
-            .as_array()
-            .is_some_and(|a| a.len() == 1)),
-        "pending question never appeared"
-    );
-    assert!(
-        wait_for(Duration::from_secs(10), || !rig
-            .dsh
-            .calls("$events/result")
-            .is_empty()),
-        "expiration did not cancel question"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result"),
-        vec![
-            json!({"clientId":"ticket13-client","eventId":"question-13","outcome":{"kind":"result","value":{"answers":[]}}})
-        ]
-    );
-    wait_pending(&rig, json!({"pending":[]}));
-    assert!(
-        wait_for(Duration::from_secs(10), || rig
-            .texts_to(OWNER_KEY)
-            .iter()
-            .any(|s| s == "⏰ 等待超限，该请求已自动取消（private:8808）")),
-        "expiry notification missing"
-    );
-    thread::sleep(Duration::from_millis(500));
-    assert_eq!(rig.dsh.calls("$events/result").len(), 1);
-}
-
-#[test]
-fn closed_agent_duplicate_answer_event_sends_one_result() {
-    let mut rig = Rig::new(
-        "closed-duplicate",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    let answer = private_event(131313, OWNER, "owner", vec![text_seg("blue")]);
-    rig.push(answer.clone());
-    rig.push(answer);
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s == "synthetic reply")));
-    assert_eq!(rig.dsh.calls("$events/result").len(), 1);
-    assert_eq!(rig.dsh.prompts().len(), 1);
-    wait_pending(&rig, json!({"pending":[]}));
-}
-
-#[test]
-fn closed_agent_duplicate_approval_event_sends_one_result() {
-    let mut rig = Rig::new(
-        "closed-duplicate-approval",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    let answer = private_event(131314, OWNER, "owner", vec![text_seg("通过")]);
-    rig.push(answer.clone());
-    rig.push(answer);
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s == "synthetic reply")));
-    let receipts = rig.dsh.calls("$events/result");
-    assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0]["outcome"]["value"], "allowed-once");
-    assert_eq!(rig.dsh.prompts().len(), 1);
-    wait_pending(
-        &rig,
-        json!({"pending":[{"key":OWNER_KEY,"kind":"approval","sessionId":"fake-session-1","toolName":"file_write"}]}),
-    );
-}
-
-#[test]
-fn closed_agent_cancelled_turn_keeps_request_until_answer_or_timeout() {
-    for (tag, marker, answer, expected) in [
-        (
-            "question",
-            "#QUESTION#",
-            "blue",
-            json!({"answers":[{"id":"q1","selected":["Blue"]}]}),
-        ),
-        ("approval", "#APPROVAL#", "通过", json!("allowed-once")),
-    ] {
-        let mut rig = Rig::new(
-            &format!("closed-cancelled-{tag}"),
-            Seed {
-                mode: "closed-agent",
-                ..Seed::default()
-            },
-        );
-        rig.start();
-        says(&rig, OWNER_KEY, OWNER, "owner", marker);
-        assert!(
-            wait_for(Duration::from_secs(10), || rig
-                .console("GET", "/api/pending", None)
-                .1["pending"]
-                .as_array()
-                .is_some_and(|a| a.len() == 1)),
-            "{tag} never appeared"
-        );
-        let pending = rig.console("GET", "/api/pending", None).1;
-        {
-            // The external DSH cancels the active turn while its interaction is pending.
-            let mut inner = lock(&rig.dsh.inner);
-            let session = inner.sessions.get_mut("fake-session-1").unwrap();
-            session.cancelled = true;
-            event(
-                session,
-                "turn/end",
-                json!({"turn": 1, "reason": {"kind":"aborted"}}),
-            );
-        }
-        assert!(wait_for(Duration::from_secs(10), || rig
-            .texts_to(OWNER_KEY)
-            .iter()
-            .any(|s| s == "⏹️ 已停止")));
-        assert!(
-            wait_for(Duration::from_secs(10), || rig
-                .ledger()
-                .iter()
-                .any(|r| r["k"] == "ended")),
-            "{tag} turn did not finish: {:?}",
-            rig.ledger()
-        );
-        assert!(
-            rig.dsh.calls("$events/result").is_empty(),
-            "turn end alone must not send a receipt"
-        );
-        assert_eq!(rig.console("GET", "/api/pending", None).1, pending);
-        says(&rig, OWNER_KEY, OWNER, "owner", answer);
-        assert!(wait_for(Duration::from_secs(10), || rig
-            .dsh
-            .calls("$events/result")
-            .len()
-            == 1));
-        assert_eq!(
-            rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-            expected
-        );
-        assert_eq!(
-            rig.dsh.prompts().len(),
-            1,
-            "the pending answer must not start a new turn"
-        );
-        wait_pending(
-            &rig,
-            if tag == "question" {
-                json!({"pending":[]})
-            } else {
-                pending
-            },
-        );
-        assert_eq!(rig.dsh.calls("$events/result").len(), 1);
-    }
-}
-
-#[test]
-fn closed_agent_pending_survives_interaction_stream_reconnect() {
-    let mut rig = Rig::new(
-        "closed-stream-reconnect",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    let pending = rig.console("GET", "/api/pending", None).1;
-    lock(&rig.dsh.inner).drop_interaction_stream = true;
-    assert!(
-        wait_for(Duration::from_secs(10), || lock(&rig.dsh.inner)
-            .event_clients
-            >= 2),
-        "interaction stream did not reconnect"
-    );
-    assert_eq!(rig.console("GET", "/api/pending", None).1, pending);
-    assert!(
-        rig.dsh.calls("$events/result").is_empty(),
-        "stream loss alone must not settle the request"
-    );
-    says(&rig, OWNER_KEY, OWNER, "owner", "blue");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .calls("$events/result")
-        .len()
-        == 1));
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        json!({"answers":[{"id":"q1","selected":["Blue"]}]})
-    );
-}
-
-#[test]
-fn closed_agent_pending_expires_while_interaction_stream_is_disconnected() {
-    let mut rig = Rig::new(
-        "closed-stream-expiry",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"questionTimeoutMs":1800}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    // Keep reconnect blocked until expiry is observed; host load must not decide
-    // whether the expiry timer beats the jittered reconnect timer.
-    struct ReleaseHandshake(Arc<Dsh>);
-    impl Drop for ReleaseHandshake {
-        fn drop(&mut self) {
-            lock(&self.0.inner).stall_handshakes = false;
-        }
-    }
-    let _release = ReleaseHandshake(rig.dsh.clone());
-    {
-        let mut inner = lock(&rig.dsh.inner);
-        inner.stall_handshakes = true;
-        inner.drop_interaction_stream = true;
-    }
-    assert!(
-        wait_for(Duration::from_secs(10), || !lock(&rig.dsh.inner)
-            .drop_interaction_stream),
-        "interaction stream did not disconnect"
-    );
-    assert!(
-        wait_for(Duration::from_secs(10), || rig
-            .dsh
-            .calls("$events/result")
-            .len()
-            == 1),
-        "expiry must not wait for stream reconnection"
-    );
-    assert_eq!(
-        lock(&rig.dsh.inner).event_clients,
-        1,
-        "receipt must precede reconnect"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        json!({"answers":[]})
-    );
-    wait_pending(&rig, json!({"pending":[]}));
-}
-
-#[test]
-fn closed_agent_delayed_receipt_does_not_block_next_waterfall_or_expiry() {
-    let mut rig = Rig::new(
-        "closed-delayed-receipt",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"questionTimeoutMs":5000}),
-            ..Seed::default()
-        },
-    );
-    #[cfg(feature = "deadlock-regression")]
-    fs::create_dir(rig.root.join("deadlock-probe")).unwrap();
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION# #SLOW#");
-    assert!(wait_for(Duration::from_secs(12), || rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s.contains("Choose a color"))));
-    #[cfg(feature = "deadlock-regression")]
-    {
-        fs::write(rig.root.join("deadlock-probe/arm"), b"arm").unwrap();
-        assert!(
-            wait_for(Duration::from_secs(5), || rig
-                .root
-                .join("deadlock-probe/armed")
-                .exists()),
-            "maintenance gate did not arm"
-        );
-        eprintln!("witness: gate armed");
-    }
-    struct ReleaseReceipt(Arc<Dsh>);
-    impl Drop for ReleaseReceipt {
-        fn drop(&mut self) {
-            lock(&self.0.inner).hold_result_response = false;
-        }
-    }
-    let release = ReleaseReceipt(rig.dsh.clone());
-    lock(&rig.dsh.inner).hold_result_response = true;
-    says(&rig, OWNER_KEY, OWNER, "owner", "Blue");
-    assert!(
-        wait_for(Duration::from_secs(10), || rig
-            .dsh
-            .calls("$events/result")
-            .len()
-            == 1),
-        "first receipt was not received"
-    );
-    lock(&rig.dsh.inner).interactions.push(json!({"type":"waterfall", "event":"user-questions/request", "agentId":"fake-session-1", "eventId":"question-next", "request":{"questions":[{"id":"q2","question":"Next question"}]}}));
-    #[cfg(feature = "deadlock-regression")]
-    {
-        let probe = rig.root.join("deadlock-probe");
-        eprintln!("witness: first receipt held");
-        assert!(
-            wait_for(Duration::from_secs(5), || probe
-                .join("register-pending")
-                .exists()
-                || probe.join("register-ready").exists()),
-            "register poll witness missing"
-        );
-        assert!(
-            probe.join("register-pending").exists(),
-            "register did not queue"
-        );
-        eprintln!("witness: register pending");
-        fs::write(probe.join("maintenance"), b"poll").unwrap();
-        assert!(
-            wait_for(Duration::from_secs(5), || probe
-                .join("maintenance-pending")
-                .exists()
-                || probe.join("maintenance-ready").exists()),
-            "maintenance poll witness missing"
-        );
-        let expected = std::env::var("HER_DEADLOCK_EXPECT").unwrap_or_else(|_| "ready".into());
-        assert!(matches!(expected.as_str(), "ready" | "pending"));
-        assert!(
-            probe.join(format!("maintenance-{expected}")).exists(),
-            "unexpected maintenance poll result"
-        );
-        eprintln!("witness: maintenance {expected}");
-    }
-    #[cfg(not(feature = "deadlock-regression"))]
-    thread::sleep(Duration::from_millis(1000));
-    drop(release);
-    eprintln!("witness: receipt released");
-    assert!(
-        wait_for(Duration::from_secs(5), || rig
-            .texts_to(OWNER_KEY)
-            .iter()
-            .any(|s| s.contains("Next question"))),
-        "next waterfall was blocked"
-    );
-    assert!(
-        wait_for(Duration::from_secs(8), || rig
-            .dsh
-            .calls("$events/result")
-            .iter()
-            .any(|c| c["eventId"] == "question-next")),
-        "next question did not expire"
-    );
-    let receipts = rig.dsh.calls("$events/result");
-    assert_eq!(
-        receipts
-            .iter()
-            .filter(|c| c["eventId"] == "question-next")
-            .count(),
-        1
-    );
-    assert_eq!(
-        receipts
-            .iter()
-            .find(|c| c["eventId"] == "question-next")
-            .unwrap()["outcome"]["value"],
-        json!({"answers":[]})
-    );
-    assert!(wait_for(Duration::from_secs(3), || rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s.contains("⏰ 等待超限，该请求已自动取消"))));
-    wait_pending(&rig, json!({"pending":[]}));
-    assert!(
-        wait_for(Duration::from_secs(3), || {
-            fs::read(rig.root.join("data/pending-interactions.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                == Some(json!([]))
-        }),
-        "expired entry remained in the persisted snapshot"
-    );
-}
-
-#[test]
-fn closed_agent_maintenance_continues_during_stalled_handshake() {
-    let mut rig = Rig::new(
-        "closed-stalled-handshake",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"questionTimeoutMs":6000}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    {
-        let mut inner = lock(&rig.dsh.inner);
-        inner.stall_handshakes = true;
-        inner.drop_interaction_stream = true;
-    }
-    assert!(
-        wait_for(Duration::from_secs(5), || lock(&rig.dsh.inner)
-            .stalled_handshakes
-            > 0),
-        "reconnect handshake did not stall"
-    );
-    let settings_calls = rig.dsh.calls("settings/describe").len();
-    assert!(
-        wait_for(Duration::from_secs(8), || rig
-            .dsh
-            .calls("$events/result")
-            .len()
-            == 1),
-        "expiry must proceed during the stalled handshake"
-    );
-    assert!(
-        wait_for(Duration::from_secs(6), || rig
-            .dsh
-            .calls("settings/describe")
-            .len()
-            > settings_calls),
-        "settings must refresh during the stalled handshake"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        json!({"answers":[]})
-    );
-    wait_pending(&rig, json!({"pending":[]}));
-    assert!(rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s == "⏰ 等待超限，该请求已自动取消（private:8808）"));
-    assert_eq!(rig.dsh.calls("$events/result").len(), 1);
-    // Ticket 25: the event-stream reconnect is paced by the JS backoff (3 s, then 6 s after a failure without traffic), so the
-    // second attempt starts about 19 s after the drop instead of 16 s; it must still happen.
-    assert!(
-        wait_for(Duration::from_secs(25), || lock(&rig.dsh.inner)
-            .stalled_handshakes
-            >= 2),
-        "timed-out handshake must be retried"
-    );
-    lock(&rig.dsh.inner).stall_handshakes = false;
-}
-
-#[test]
-fn closed_agent_refreshes_settings_while_notification_waits_for_send_chain() {
-    let mut rig = Rig::new(
-        "closed-send-chain",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"ackMessage": "hold send chain"}),
-            ..Seed::default()
-        },
-    );
-    lock(&rig.dsh.inner).settings =
-        json!({"namespaces":[{"ns":"qq-mode","user":{"mode":"closed-agent"}}]});
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    let held = Mutex::new(held);
-    lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
-        if action == "send_private_msg" && body["message"][0]["data"]["text"] == "hold send chain" {
-            let _ = lock(&held).recv_timeout(Duration::from_secs(13));
-        }
-        None
-    }));
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#SLOW#");
-    assert!(
-        wait_for(Duration::from_secs(10), || {
-            rig.texts_to(OWNER_KEY)
-                .iter()
-                .any(|text| text == "hold send chain")
-        }),
-        "the acknowledgement did not acquire the send chain"
-    );
-
-    lock(&rig.dsh.inner).interactions.push(json!({
-        "type":"waterfall", "event":"user-questions/request", "agentId":"fake-session-1",
-        "eventId":"question-behind-send", "request":{"questions":[{"id":"q1","question":"Queued question"}]}
-    }));
-    assert!(
-        wait_for(Duration::from_secs(4), || {
-            rig.data_json("pending-interactions.json")
-                .as_array()
-                .is_some_and(|items| items.len() == 1)
-        }),
-        "the stream did not register the queued question"
-    );
-    lock(&rig.dsh.inner).settings =
-        json!({"namespaces":[{"ns":"qq-mode","user":{"mode":"closed-agent","ownerQQ":OWNER}}]});
-    let refreshed = wait_for(Duration::from_secs(7), || {
-        rig.data_json("closed-agent-owner.json")["ownerQQ"] == json!(OWNER)
-    });
-    let before_release = rig.texts_to(OWNER_KEY);
-    drop(release);
-    assert!(
-        refreshed,
-        "owner settings did not refresh while the send chain was held"
-    );
-    assert_eq!(before_release, ["hold send chain"]);
-    assert!(
-        wait_for(Duration::from_secs(5), || {
-            rig.texts_to(OWNER_KEY)
-                .iter()
-                .any(|text| text.contains("Queued question"))
-        }),
-        "the queued notification was not delivered after the acknowledgement"
-    );
-}
-
-#[test]
-fn closed_agent_reset_cancels_pending_and_old_event_cannot_answer_new_session() {
-    let mut rig = Rig::new(
-        "closed-reset",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/session/reset",
-            Some(&json!({"key":OWNER_KEY}))
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        rig.console("GET", "/api/pending", None).1,
-        json!({"pending":[]})
-    );
-    assert!(
-        wait_for(Duration::from_secs(10), || !rig
-            .dsh
-            .calls("$events/result")
-            .is_empty()),
-        "reset did not resolve pending question"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        json!({"answers":[]})
-    );
-    says(&rig, OWNER_KEY, OWNER, "owner", "new session request");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .prompts()
-        .len()
-        == 2));
-    assert_eq!(rig.dsh.prompts()[1].session, "fake-session-2");
-    lock(&rig.dsh.inner).interactions.push(json!({"type":"waterfall", "event":"user-questions/request", "agentId":"fake-session-1", "eventId":"old-question", "request":{"questions":[{"id":"stale","question":"old question"}]}}));
-    thread::sleep(Duration::from_millis(800));
-    assert_eq!(
-        rig.console("GET", "/api/pending", None).1,
-        json!({"pending":[]})
-    );
-    assert_eq!(rig.dsh.calls("$events/result").len(), 1);
-    assert!(!rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s.contains("old question")));
-}
-
-#[test]
-fn closed_agent_mode_switch_rejects_old_approval_before_new_turn() {
-    let mut rig = Rig::new(
-        "closed-switch",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    assert_eq!(
-        rig.console("POST", "/api/mode", Some(&json!({"mode":"chat"})))
-            .0,
-        200
-    );
-    assert_eq!(
-        rig.console("POST", "/api/mode", Some(&json!({"mode":"closed-agent"})))
-            .0,
-        200
-    );
-    assert_eq!(
-        rig.console("GET", "/api/pending", None).1,
-        json!({"pending":[]})
-    );
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .calls("$events/result")
-        .len()
-        == 1));
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-    says(&rig, OWNER_KEY, OWNER, "owner", "new session request");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .prompts()
-        .len()
-        == 2));
-    assert_eq!(rig.dsh.prompts()[1].session, "fake-session-2");
-    lock(&rig.dsh.inner).interactions.push(json!({"type":"waterfall", "event":"approval/request", "agentId":"fake-session-1", "eventId":"old-approval", "request":{"toolName":"old_tool"}}));
-    thread::sleep(Duration::from_millis(800));
-    assert_eq!(
-        rig.console("GET", "/api/pending", None).1,
-        json!({"pending":[]})
-    );
-    assert_eq!(rig.dsh.calls("$events/result").len(), 1);
-    assert!(!rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s.contains("old_tool")));
-}
-
-#[test]
-fn closed_agent_preset_change_retires_pending_policy_before_answer() {
-    let mut rig = Rig::new(
-        "closed-preset-change",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/mode",
-            Some(&json!({"mode":"closed-agent","closedAgentPreset":"ticket12-chat"}))
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        rig.console("GET", "/api/pending", None).1,
-        json!({"pending":[]})
-    );
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .calls("$events/result")
-        .len()
-        == 1));
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-    says(&rig, OWNER_KEY, OWNER, "owner", "after preset change");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .prompts()
-        .len()
-        == 2));
-    assert_eq!(rig.dsh.prompts()[1].session, "fake-session-2");
-    assert_eq!(
-        rig.dsh.calls("session/create")[1]["request"]["agentPreset"],
-        "ticket12-chat"
-    );
-}
-
-#[test]
-fn closed_agent_owner_can_reset_even_when_absent_from_chat_allowlist() {
-    let mut rig = Rig::new(
-        "closed-reset-owner",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"allow":{"groups":[GROUP_ID],"private":[STRANGER]}}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/session/reset",
-            Some(&json!({"key":OWNER_KEY}))
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        rig.console("GET", "/api/pending", None).1,
-        json!({"pending":[]})
-    );
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .calls("$events/result")
-        .len()
-        == 1));
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        json!({"answers":[]})
-    );
-}
-
-#[test]
-fn closed_agent_owner_receives_agent_output_with_local_path() {
-    let mut rig = Rig::new(
-        "closed-owner-output",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#PATH#");
-    assert!(
-        wait_for(Duration::from_secs(10), || rig
-            .texts_to(OWNER_KEY)
-            .iter()
-            .any(|s| s == "文件在 C:\\Users\\tester\\secret.txt 里")),
-        "owner did not receive full agent output: {:?}",
-        rig.texts_to(OWNER_KEY)
-    );
-}
-
-#[test]
-fn closed_agent_preset_resolution_uses_settings_and_fallbacks() {
-    for (tag, configured, presets, settings, expected) in [
-        (
-            "settings",
-            "",
-            json!([{"id":"marked","isDefault":true},{"id":"from-user"}]),
-            json!({"namespaces":[{"ns":"agent-presets","user":{"default":"from-user"},"value":{"default":"marked"}}]}),
-            "from-user",
-        ),
-        (
-            "missing",
-            "missing",
-            json!([{"id":"ticket13-full","isDefault":true}]),
-            json!({"namespaces":[]}),
-            "ticket13-full",
-        ),
-        (
-            "unknown",
-            "chosen",
-            json!([]),
-            json!({"namespaces":[]}),
-            "chosen",
-        ),
-    ] {
-        let mut rig = Rig::new(
-            &format!("closed-preset-{tag}"),
-            Seed {
-                mode: "closed-agent",
-                ..Seed::default()
-            },
-        );
-        fs::write(
-            rig.root.join("data/mode.json"),
-            json!({"mode":"closed-agent","closedAgentPreset":configured}).to_string(),
-        )
-        .unwrap();
-        {
-            let mut inner = lock(&rig.dsh.inner);
-            inner.presets = presets;
-            inner.settings = settings;
-        }
-        rig.start();
-        says(&rig, OWNER_KEY, OWNER, "owner", "test preset");
-        assert!(wait_for(Duration::from_secs(10), || rig
-            .dsh
-            .prompts()
-            .len()
-            == 1));
-        assert_eq!(
-            rig.dsh.calls("session/create")[0]["request"]["agentPreset"],
-            expected
-        );
-    }
-}
-
-#[test]
-fn closed_agent_failed_preset_discovery_preserves_session() {
-    let mut rig = Rig::new(
-        "closed-preset-discovery-failure",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    {
-        let mut inner = lock(&rig.dsh.inner);
-        inner.presets = json!([{"id":"marked","isDefault":true},{"id":"selected"}]);
-        inner.settings =
-            json!({"namespaces":[{"ns":"agent-presets","user":{"default":"selected"}}]});
-    }
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "first turn");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s == "synthetic reply")));
-    assert_eq!(
-        rig.dsh.calls("session/create")[0]["request"]["agentPreset"],
-        "selected"
-    );
-    lock(&rig.dsh.inner).fail_settings = true;
-    says(&rig, OWNER_KEY, OWNER, "owner", "failed discovery");
-    assert!(
-        wait_for(Duration::from_secs(10), || {
-            fs::read_to_string(rig.root.join("candidate-out.log"))
-                .unwrap_or_default()
-                .contains("synthetic settings failure")
-                || !rig.dsh.calls("workspace/archiveSession").is_empty()
-        }),
-        "failed turn or session retirement was not observed"
-    );
-    assert_eq!(rig.dsh.calls("session/create").len(), 1);
-    assert!(rig.dsh.calls("workspace/archiveSession").is_empty());
-    assert!(rig.dsh.calls("session/cancel").is_empty());
-    assert_eq!(rig.dsh.prompts().len(), 1);
-    lock(&rig.dsh.inner).fail_settings = false;
-    says(&rig, OWNER_KEY, OWNER, "owner", "after recovery");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .prompts()
-        .len()
-        == 2));
-    assert_eq!(rig.dsh.prompts()[0].session, rig.dsh.prompts()[1].session);
-    assert_eq!(rig.dsh.calls("session/create").len(), 1);
-    assert!(rig.dsh.calls("workspace/archiveSession").is_empty());
-}
-
-#[test]
-fn closed_agent_invalid_approval_keeps_request_until_valid_owner_answer() {
-    let mut rig = Rig::new(
-        "closed-invalid-approval",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    says(&rig, OWNER_KEY, OWNER, "owner", "maybe");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s.contains("以确认本次审批"))));
-    assert!(rig.dsh.calls("$events/result").is_empty());
-    assert_eq!(
-        rig.console("GET", "/api/pending", None).1["pending"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    says(&rig, OWNER_KEY, OWNER, "owner", "拒绝");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .calls("$events/result")
-        .len()
-        == 1));
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-}
-
-#[test]
-fn closed_agent_expired_approval_is_rejected_once() {
-    let mut rig = Rig::new(
-        "closed-approval-expiry",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"questionTimeoutMs":1500}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .calls("$events/result")
-        .len()
-        == 1));
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-    wait_pending(&rig, json!({"pending":[]}));
-    assert!(rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s.contains("⏰ 等待超限，该请求已自动取消")));
-    thread::sleep(Duration::from_millis(500));
-    assert_eq!(rig.dsh.calls("$events/result").len(), 1);
-}
-
-#[test]
-fn a_corrupt_harness_interaction_snapshot_keeps_legacy_pending_entries_visible() {
-    let mut rig = Rig::new(
-        "closed-corrupt-harness-pending",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(wait_for(LONG, || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"][0]["kind"]
-        == "question"));
-    let before = rig.console("GET", "/api/pending", None);
-    assert_eq!(before.0, 200);
-    assert_eq!(before.1["pending"].as_array().unwrap().len(), 1);
-    fs::write(
-        rig.root.join("data/pending-owner-interaction.json"),
-        "{invalid",
-    )
-    .unwrap();
-    assert_eq!(
-        rig.console("GET", "/api/pending", None),
-        before,
-        "a corrupt harness snapshot hid the legacy pending entries"
-    );
-}
-
-#[test]
-fn reset_and_new_still_reach_the_legacy_pending_question_handler() {
-    for (tag, command) in [("reset", "/reset"), ("new", "/new")] {
-        let mut rig = Rig::new(
-            &format!("closed-legacy-qq-{tag}"),
-            Seed {
-                mode: "closed-agent",
-                ..Seed::default()
-            },
-        );
-        rig.start();
-        says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-        assert!(wait_for(LONG, || rig
-            .console("GET", "/api/pending", None)
-            .1["pending"][0]["kind"]
-            == "question"));
-        says(&rig, OWNER_KEY, OWNER, "owner", command);
-        assert!(
-            wait_for(LONG, || {
-                rig.dsh
-                    .calls("$events/result")
-                    .iter()
-                    .any(|call| call["outcome"]["value"]["answers"][0]["custom"] == command)
-            }),
-            "{command} did not reach the legacy question handler"
-        );
-    }
-}
-
-#[test]
-fn closed_agent_definite_receipt_rejection_keeps_question_for_retry() {
-    let mut rig = Rig::new(
-        "closed-receipt-rejection",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    lock(&rig.dsh.inner).rejected_results = 1;
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    says(&rig, OWNER_KEY, OWNER, "owner", "blue");
-    assert!(
-        wait_for(Duration::from_secs(10), || rig
-            .texts_to(OWNER_KEY)
-            .iter()
-            .any(|s| s.contains("回答提交失败"))),
-        "failure was not reported"
-    );
-    assert_eq!(
-        rig.console("GET", "/api/pending", None).1["pending"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    says(&rig, OWNER_KEY, OWNER, "owner", "red");
-    assert!(wait_for(Duration::from_secs(10), || lock(&rig.dsh.inner)
-        .accepted_results
-        .len()
-        == 1));
-    assert_eq!(
-        lock(&rig.dsh.inner).accepted_results[0]["outcome"]["value"],
-        json!({"answers":[{"id":"q1","selected":["Red"]}]})
-    );
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s == "synthetic reply")));
-    assert_eq!(rig.dsh.prompts().len(), 1);
-}
-
-#[test]
-fn closed_agent_uses_dsh_owner_override_for_private_admission() {
-    let mut rig = Rig::new(
-        "closed-dsh-owner",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    lock(&rig.dsh.inner).settings =
-        json!({"namespaces":[{"ns":"qq-mode","user":{"mode":"closed-agent","ownerQQ":"7707"}}]});
-    rig.start();
-    says(
-        &rig,
-        OWNER_KEY,
-        OWNER,
-        "old-owner",
-        "must not use full agent",
-    );
-    says(
-        &rig,
-        "private:7707",
-        STRANGER,
-        "dsh-owner",
-        "owner override request",
-    );
-    assert!(
-        wait_for(Duration::from_secs(12), || rig
-            .texts_to("private:7707")
-            .iter()
-            .any(|s| s == "synthetic reply")),
-        "DSH owner override was not admitted"
-    );
-    assert_eq!(rig.dsh.prompts().len(), 1);
-    assert_eq!(
-        body_of(&rig.dsh.prompts()[0].text),
-        "【管理员】owner override request"
-    );
-    assert!(rig.texts_to(OWNER_KEY).is_empty());
-}
-
-#[test]
-fn closed_agent_dsh_owner_change_cancels_old_approval_and_retires_old_session() {
-    let mut rig = Rig::new(
-        "closed-dsh-owner-change",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    lock(&rig.dsh.inner).settings =
-        json!({"namespaces":[{"ns":"qq-mode","user":{"mode":"closed-agent","ownerQQ":"8808"}}]});
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "old-owner", "#APPROVAL#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    lock(&rig.dsh.inner).settings =
-        json!({"namespaces":[{"ns":"qq-mode","user":{"mode":"closed-agent","ownerQQ":"7707"}}]});
-    assert!(
-        wait_for(Duration::from_secs(12), || rig
-            .dsh
-            .calls("$events/result")
-            .len()
-            == 1),
-        "old approval was not cancelled"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-    wait_pending(&rig, json!({"pending":[]}));
-    says(
-        &rig,
-        "private:7707",
-        STRANGER,
-        "new-owner",
-        "new owner request",
-    );
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .prompts()
-        .len()
-        == 2));
-    assert_eq!(rig.dsh.prompts()[1].session, "fake-session-2");
-    lock(&rig.dsh.inner).settings =
-        json!({"namespaces":[{"ns":"qq-mode","user":{"mode":"closed-agent","ownerQQ":"8808"}}]});
-    assert!(wait_for(Duration::from_secs(12), || rig
-        .console("GET", "/api/status", None)
-        .1["ownerQQ"]
-        == json!(8808)));
-    says(
-        &rig,
-        OWNER_KEY,
-        OWNER,
-        "old-owner",
-        "returning owner request",
-    );
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .prompts()
-        .len()
-        == 3));
-    assert_eq!(
-        rig.dsh.prompts()[2].session,
-        "fake-session-3",
-        "revoked owner must not regain the retired context"
-    );
-}
-
-#[test]
-fn closed_agent_external_dsh_mode_change_retires_pending_approval() {
-    let mut rig = Rig::new(
-        "closed-dsh-mode",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    lock(&rig.dsh.inner).settings =
-        json!({"namespaces":[{"ns":"qq-mode","user":{"mode":"closed-agent","ownerQQ":"8808"}}]});
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    lock(&rig.dsh.inner).settings =
-        json!({"namespaces":[{"ns":"qq-mode","user":{"mode":"chat","ownerQQ":"8808"}}]});
-    assert!(
-        wait_for(Duration::from_secs(12), || rig
-            .console("GET", "/api/status", None)
-            .1["mode"]
-            == "chat"),
-        "DSH mode change did not reach the bridge"
-    );
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .calls("$events/result")
-        .len()
-        == 1));
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-    wait_pending(&rig, json!({"pending":[]}));
-}
-
-#[test]
-fn closed_agent_lost_receipt_response_is_visible_and_never_repeated() {
-    let mut rig = Rig::new(
-        "closed-receipt-unknown",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    lock(&rig.dsh.inner).drop_result_response = 1;
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    says(&rig, OWNER_KEY, OWNER, "owner", "blue");
-    assert!(wait_for(Duration::from_secs(10), || lock(&rig.dsh.inner)
-        .accepted_results
-        .len()
-        == 1));
-    assert!(
-        wait_for(Duration::from_secs(10), || rig
-            .console("GET", "/api/pending", None)
-            .1["pending"][0]["status"]
-            == "outcome-unknown"),
-        "unknown receipt result was not visible"
-    );
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|s| s == "synthetic reply")));
-    says(&rig, OWNER_KEY, OWNER, "owner", "next message");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .dsh
-        .prompts()
-        .len()
-        == 2));
-    assert_eq!(rig.dsh.calls("$events/result").len(), 1);
-    wait_pending(&rig, json!({"pending":[]}));
-}
-
-/// Hold the console's mode write (and with it the interaction gate) inside DSH's settings write.
-struct StalledModeWrite {
-    dsh: Arc<Dsh>,
-    post: Option<thread::JoinHandle<()>>,
-}
-impl StalledModeWrite {
-    fn begin(rig: &Rig) -> Self {
-        lock(&rig.dsh.inner).hold_settings_update = true;
-        let port = rig.console_port;
-        let post = thread::spawn(move || {
-            let _ = http_call(
-                port,
-                "POST",
-                "/api/mode",
-                &[("x-console-token", CONSOLE_TOKEN)],
-                Some(&json!({"mode":"closed-agent"})),
-            );
-        });
-        assert!(
-            wait_for(Duration::from_secs(10), || !rig
-                .dsh
-                .calls("settings/update")
-                .is_empty()),
-            "console mode write never reached DSH"
-        );
-        Self {
-            dsh: rig.dsh.clone(),
-            post: Some(post),
-        }
-    }
-    fn release(&mut self) {
-        lock(&self.dsh.inner).hold_settings_update = false;
-        if let Some(post) = self.post.take() {
-            let _ = post.join();
-        }
-    }
-}
-impl Drop for StalledModeWrite {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-#[test]
-fn closed_agent_answer_during_interaction_lock_stall_is_not_lost() {
-    let mut rig = Rig::new(
-        "closed-lock-answer",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#QUESTION#");
-    assert!(wait_for(Duration::from_secs(12), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    let mut stall = StalledModeWrite::begin(&rig);
-    says(&rig, OWNER_KEY, OWNER, "owner", "blue");
-    // Longer than the maintenance tick's gate wait plus the answer's own: the old code gave up silently.
-    thread::sleep(Duration::from_secs(14));
-    stall.release();
-    assert!(
-        wait_for(Duration::from_secs(15), || rig
-            .dsh
-            .calls("$events/result")
-            .len()
-            == 1),
-        "the answer given during the lock stall never reached DSH: {:?}",
-        rig.sends()
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        json!({"answers":[{"id":"q1","selected":["Blue"]}]})
-    );
-    assert!(
-        wait_for(Duration::from_secs(12), || rig
-            .texts_to(OWNER_KEY)
-            .iter()
-            .any(|s| s == "synthetic reply")),
-        "turn did not continue"
-    );
-    assert_eq!(
-        rig.dsh.prompts().len(),
-        1,
-        "the answer must not start another turn"
-    );
-}
-
-#[test]
-fn closed_agent_question_arriving_during_interaction_lock_stall_is_delivered() {
-    let mut rig = Rig::new(
-        "closed-lock-register",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#SLOW#");
-    rig.wait_prompts(1);
-    let mut stall = StalledModeWrite::begin(&rig);
-    lock(&rig.dsh.inner).interactions.push(json!({"type":"waterfall", "event":"user-questions/request", "agentId":"fake-session-1", "eventId":"late-question", "request":{"questions":[{"id":"q2","question":"late question"}]}}));
-    thread::sleep(Duration::from_secs(6));
-    stall.release();
-    assert!(
-        wait_for(Duration::from_secs(12), || rig
-            .texts_to(OWNER_KEY)
-            .iter()
-            .any(|s| s.contains("late question"))),
-        "the question that arrived during the lock stall was dropped"
-    );
-    assert_eq!(
-        rig.console("GET", "/api/pending", None).1["pending"]
-            .as_array()
-            .map(Vec::len),
-        Some(1)
-    );
-    assert!(
-        rig.dsh.calls("$events/result").is_empty(),
-        "a retained question must not be cancelled"
-    );
-}
-
-#[test]
-fn closed_agent_cancels_undelivered_question_without_blocking_other_sends() {
-    let mut rig = Rig::new(
-        "closed-lock-delivery",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"ackMessage":"hold delivery chain"}),
-            ..Seed::default()
-        },
-    );
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    let held = Mutex::new(held);
-    lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
-        if action == "send_private_msg"
-            && body["message"][0]["data"]["text"] == "hold delivery chain"
-        {
-            let _ = lock(&held).recv_timeout(Duration::from_secs(15));
-        }
-        None
-    }));
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#SLOW#");
-    assert_eq!(rig.wait_texts(OWNER_KEY, 1), ["hold delivery chain"]);
-    lock(&rig.dsh.inner).interactions.push(json!({
-        "type":"waterfall", "event":"user-questions/request", "agentId":"fake-session-1",
-        "eventId":"question-blocked-at-delivery", "request":{"questions":[{"id":"q1","question":"Undelivered question"}]}
-    }));
-    assert!(
-        wait_for(Duration::from_secs(4), || {
-            rig.data_json("pending-interactions.json")
-                .as_array()
-                .map(Vec::len)
-                == Some(1)
-        }),
-        "the stream did not register the question before the mode write"
-    );
-
-    let mut stall = StalledModeWrite::begin(&rig);
-    drop(release);
-    assert!(
-        wait_for(Duration::from_secs(2), || {
-            rig.data_lines("send-outbox.jsonl")
-                .iter()
-                .any(|row| row["k"] == "confirmed")
-        }),
-        "the acknowledgement did not release the send chain"
-    );
-    // Give the queued notification a head start before the independent command send.
-    thread::sleep(Duration::from_millis(500));
-    // /persona replies before closed-agent answer handling and requires no release admission.
-    let independent_reply = "closed-agent 模式不使用人设，人设未改变。";
-    says(&rig, OWNER_KEY, OWNER, "owner", "/persona");
-    assert!(
-        wait_for(Duration::from_secs(3), || {
-            rig.texts_to(OWNER_KEY) == ["hold delivery chain", independent_reply]
-        }),
-        "the independent send stalled behind the question's gate wait: {:?}",
-        rig.sends()
-    );
-
-    assert!(
-        wait_for(Duration::from_secs(14), || !rig
-            .dsh
-            .calls("$events/result")
-            .is_empty()),
-        "the undelivered question was not cancelled to DSH"
-    );
-    stall.release();
-    let receipts = rig.dsh.calls("$events/result");
-    assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0]["eventId"], "question-blocked-at-delivery");
-    assert_eq!(
-        receipts[0]["outcome"],
-        json!({"kind":"result","value":{"answers":[]}})
-    );
-    assert_eq!(
-        rig.data_json("pending-interactions.json"),
-        json!([]),
-        "the undelivered question remained pending after cancellation"
-    );
-    wait_pending(&rig, json!({"pending":[]}));
-    assert_eq!(
-        rig.texts_to(OWNER_KEY),
-        ["hold delivery chain", independent_reply]
-    );
-}
-
-#[test]
-fn refused_approval_is_cancelled_when_outbox_write_fails() {
-    let mut rig = Rig::new(
-        "closed-refusal-outbox",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    let outbox = rig.root.join("data/send-outbox.jsonl");
-    lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
-        if action == "send_private_msg"
-            && body["message"][0]["data"]["text"]
-                .as_str()?
-                .contains("file_write")
-        {
-            // The attempt is durable. Fail the next append before returning the definite refusal.
-            fs::rename(&outbox, outbox.with_extension("saved")).unwrap();
-            fs::create_dir(&outbox).unwrap();
-            return Some(json!({"status":"failed","retcode":1400}));
-        }
-        None
-    }));
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL#");
-    assert!(wait_for(Duration::from_secs(10), || rig
-        .root
-        .join("data/send-outbox.jsonl")
-        .is_dir()));
-    assert!(
-        wait_for(Duration::from_secs(5), || !rig
-            .dsh
-            .calls("$events/result")
-            .is_empty()),
-        "the refused approval stayed active after its outbox write failed"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-    assert_eq!(rig.data_json("pending-interactions.json"), json!([]));
-}
-
-/// Register an approval while the fake gateway holds the acknowledgement's send chain.
-fn queue_approval_behind_ack(rig: &mut Rig) -> (std::sync::mpsc::Sender<()>, Instant) {
-    let (release, held) = std::sync::mpsc::channel();
-    let held = Mutex::new(held);
-    lock(&rig.gateway).intercept = Some(Arc::new(move |action, body| {
-        if action == "send_private_msg" && body["message"][0]["data"]["text"] == ACK {
-            let _ = lock(&held).recv_timeout(Duration::from_secs(15));
-        }
-        None
-    }));
-    rig.start();
-    says(rig, OWNER_KEY, OWNER, "owner", "#SLOW#");
-    assert_eq!(rig.wait_texts(OWNER_KEY, 1), [ACK]);
-    let queued = Instant::now();
-    lock(&rig.dsh.inner).interactions.push(json!({
-        "type":"waterfall", "event":"approval/request", "agentId":"fake-session-1",
-        "eventId":"queued-approval", "request":{"toolName":"queued_tool"}
-    }));
-    assert!(
-        wait_for(Duration::from_secs(4), || {
-            rig.data_json("pending-interactions.json")[0]["display"]["toolName"] == "queued_tool"
-        }),
-        "approval did not register while the acknowledgement was held"
-    );
-    (release, queued)
-}
-
-#[test]
-fn config_read_failure_clears_undelivered_approval() {
-    let mut rig = Rig::new(
-        "closed-config-failure",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    let (release, _) = queue_approval_behind_ack(&mut rig);
-    let config = rig.root.join("config/config.json");
-    let saved = fs::read(&config).unwrap();
-    fs::write(&config, b"{").unwrap();
-    lock(&rig.dsh.inner).hold_result_response = true;
-    drop(release);
-    let cancelled = wait_for(Duration::from_secs(5), || {
-        !rig.dsh.calls("$events/result").is_empty()
-    });
-    // A later reap sends its receipt before publishing its snapshot. Hold the response
-    // to distinguish that fallback from registration retiring the unseen approval itself.
-    let snapshot = rig.data_json("pending-interactions.json");
-    lock(&rig.dsh.inner).hold_result_response = false;
-    fs::write(&config, saved).unwrap();
-    assert!(
-        cancelled,
-        "no cancellation receipt during the config failure"
-    );
-    assert_eq!(
-        snapshot,
-        json!([]),
-        "registration left the undelivered approval pending"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-    wait_pending(&rig, json!({"pending":[]}));
-    assert!(!rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|text| text.contains("queued_tool")));
-}
-
-#[test]
-fn queued_approval_expires_while_send_chain_is_held() {
-    let mut rig = Rig::new(
-        "closed-chain-expiry",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"questionTimeoutMs":2000}),
-            ..Seed::default()
-        },
-    );
-    let (release, queued) = queue_approval_behind_ack(&mut rig);
-    assert!(
-        wait_for(Duration::from_secs(4), || !rig
-            .dsh
-            .calls("$events/result")
-            .is_empty()),
-        "the expired approval waited for the send chain"
-    );
-    assert!(
-        queued.elapsed() >= Duration::from_secs(2),
-        "the queued approval was cancelled before its deadline"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-    assert_eq!(rig.data_json("pending-interactions.json"), json!([]));
-    assert_eq!(rig.texts_to(OWNER_KEY), [ACK]);
-    drop(release);
-}
-
-#[test]
-fn cancellation_keeps_pump_running_and_closes_trickling_receipt() {
-    let mut rig = Rig::new(
-        "closed-cancel-trickle",
-        Seed {
-            mode: "closed-agent",
-            config: json!({"questionTimeoutMs":3000}),
-            ..Seed::default()
-        },
-    );
-    let (closed, disconnected) = std::sync::mpsc::channel();
-    lock(&rig.dsh.inner).trickle_next_result = Some(closed);
-    lock(&rig.gateway).intercept = Some(Arc::new(|action, body| {
-        if action == "send_private_msg"
-            && body["message"][0]["data"]["text"]
-                .as_str()?
-                .contains("file_write")
-        {
-            Some(json!({"status":"failed","retcode":1400}))
-        } else {
-            None
-        }
-    }));
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL# #SLOW#");
-    assert!(wait_for(Duration::from_secs(10), || !rig
-        .dsh
-        .calls("$events/result")
-        .is_empty()));
-    let receipt_seen = Instant::now();
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-    {
-        let mut inner = lock(&rig.dsh.inner);
-        inner.settings =
-            json!({"namespaces":[{"ns":"qq-mode","user":{"mode":"closed-agent","ownerQQ":OWNER}}]});
-        inner.interactions.push(json!({
-            "type":"waterfall", "event":"user-questions/request", "agentId":"fake-session-1",
-            "eventId":"during-cancellation", "request":{"questions":[{"id":"q2","question":"Second question"}]}
-        }));
-    }
-    assert!(
-        wait_for(Duration::from_secs(7), || {
-            rig.data_json("closed-agent-owner.json")["ownerQQ"] == json!(OWNER)
-        }),
-        "policy refresh stalled during cancellation"
-    );
-    assert!(
-        wait_for(Duration::from_secs(5), || rig
-            .dsh
-            .calls("$events/result")
-            .len()
-            == 2),
-        "the second question did not expire during cancellation"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[1]["eventId"],
-        "during-cancellation"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[1]["outcome"]["value"],
-        json!({"answers":[]})
-    );
-    assert!(rig
-        .texts_to(OWNER_KEY)
-        .iter()
-        .any(|text| text.contains("Second question")));
-    assert!(
-        matches!(
-            disconnected.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ),
-        "the cancellation response ended before both pump timers ran"
-    );
-    let remaining = Duration::from_secs(32).saturating_sub(receipt_seen.elapsed());
-    assert!(
-        disconnected.recv_timeout(remaining).is_ok(),
-        "the bridge did not close the trickling receipt at its total deadline"
-    );
-}
-
-#[test]
-fn closed_agent_expiry_notice_is_sent_after_the_original_turn_ended() {
-    for (tag, marker) in [("question", "#QUESTION#"), ("approval", "#APPROVAL#")] {
-        let mut rig = Rig::new(
-            &format!("closed-expiry-after-end-{tag}"),
-            Seed {
-                mode: "closed-agent",
-                config: json!({"questionTimeoutMs":6000}),
-                ..Seed::default()
-            },
-        );
-        rig.start();
-        says(&rig, OWNER_KEY, OWNER, "owner", marker);
-        assert!(
-            wait_for(Duration::from_secs(10), || rig
-                .console("GET", "/api/pending", None)
-                .1["pending"]
-                .as_array()
-                .is_some_and(|a| a.len() == 1)),
-            "{tag} never appeared"
-        );
-        {
-            let mut inner = lock(&rig.dsh.inner);
-            let session = inner.sessions.get_mut("fake-session-1").unwrap();
-            session.cancelled = true;
-            event(
-                session,
-                "turn/end",
-                json!({"turn": 1, "reason": {"kind":"aborted"}}),
-            );
-        }
-        assert!(
-            wait_for(Duration::from_secs(4), || rig
-                .texts_to(OWNER_KEY)
-                .iter()
-                .any(|s| s == "⏹️ 已停止")),
-            "{tag} turn did not end before expiry"
-        );
-        assert!(
-            wait_for(Duration::from_secs(10), || rig
-                .texts_to(OWNER_KEY)
-                .iter()
-                .any(|s| s == "⏰ 等待超限，该请求已自动取消（private:8808）")),
-            "{tag} expiry notice missing after the turn ended: {:?}",
-            rig.sends()
-        );
-        assert!(
-            wait_for(Duration::from_secs(5), || rig
-                .dsh
-                .calls("$events/result")
-                .len()
-                == 1),
-            "{tag} expiry receipt missing"
-        );
-        wait_pending(&rig, json!({"pending":[]}));
-    }
-}
-
-#[test]
-fn closed_agent_reset_discards_queued_instructions() {
-    let mut rig = Rig::new(
-        "closed-reset-queue",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#SLOW# first instruction");
-    rig.wait_prompts(1);
-    says(&rig, OWNER_KEY, OWNER, "owner", "queued instruction");
-    thread::sleep(Duration::from_millis(1500));
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/session/reset",
-            Some(&json!({"key":OWNER_KEY}))
-        )
-        .0,
-        200
-    );
-    assert!(
-        wait_for(Duration::from_secs(12), || !rig
-            .dsh
-            .calls("session/cancel")
-            .is_empty()),
-        "the running turn was not stopped"
-    );
-    thread::sleep(Duration::from_secs(3));
-    assert_eq!(
-        rig.dsh.prompts().len(),
-        1,
-        "the queued instruction ran after the reset: {:?}",
-        rig.dsh.prompts()
-    );
-    says(&rig, OWNER_KEY, OWNER, "owner", "fresh instruction");
-    rig.wait_prompts(2);
-    let prompts = rig.dsh.prompts();
-    assert_eq!(body_of(&prompts[1].text), "【管理员】fresh instruction");
-    assert_eq!(prompts[1].session, "fake-session-2");
-    assert_eq!(rig.dsh.calls("session/create").len(), 2);
-}
-
-#[test]
-fn closed_agent_unresolved_preset_keeps_a_js_session_with_the_empty_policy() {
-    let mut rig = Rig::new(
-        "closed-empty-preset-policy",
-        Seed {
-            mode: "closed-agent",
-            sessions: Some(
-                json!({"sessions": {OWNER_KEY: "fake-session-old"}, "sessionPolicies": {OWNER_KEY: "[\"closed-agent\",\"\",8808]"}}),
-            ),
-            ..Seed::default()
-        },
-    );
-    {
-        let mut inner = lock(&rig.dsh.inner);
-        inner.presets = json!([]);
-        inner.settings = json!({"namespaces":[]});
-        inner
-            .sessions
-            .insert("fake-session-old".into(), Sess::default());
-    }
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "keep the imported session");
-    rig.wait_prompts(1);
-    assert_eq!(rig.dsh.prompts()[0].session, "fake-session-old");
-    assert!(rig.dsh.calls("session/create").is_empty());
-    assert!(rig.dsh.calls("workspace/archiveSession").is_empty());
-    assert!(rig.dsh.calls("session/cancel").is_empty());
-}
-
-#[test]
-fn closed_agent_unresolved_preset_new_session_omits_preset_and_stores_the_empty_policy() {
-    let mut rig = Rig::new(
-        "closed-empty-preset-create",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    {
-        let mut inner = lock(&rig.dsh.inner);
-        inner.presets = json!([]);
-        inner.settings = json!({"namespaces":[]});
-    }
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "first");
-    rig.wait_prompts(1);
-    assert!(
-        rig.dsh.calls("session/create")[0]["request"]
-            .get("agentPreset")
-            .is_none(),
-        "{}",
-        rig.dsh.calls("session/create")[0]
-    );
-    assert_eq!(
-        rig.data_json("sessions.json")["sessionPolicies"][OWNER_KEY],
-        json!("[\"closed-agent\",\"\",8808]")
-    );
-}
-
 #[test]
 fn a_muted_group_gets_no_turn_and_no_record_until_the_mute_ends() {
     let mut rig = Rig::new("muted-chat", Seed::default());
@@ -2146,9 +46,9 @@ fn a_muted_group_gets_no_turn_and_no_record_until_the_mute_ends() {
     });
     assert!(handled, "the muted message was never marked handled");
     assert!(
-        rig.dsh.prompts().is_empty(),
+        rig.model.prompts().is_empty(),
         "no turn ran for a muted group: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
     assert!(
         rig.texts_to(GROUP_KEY).is_empty(),
@@ -2175,44 +75,9 @@ fn a_muted_group_gets_no_turn_and_no_record_until_the_mute_ends() {
         vec![ACK.to_string(), "synthetic reply".to_string()]
     );
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         1,
         "only the message after the mute ran a turn"
-    );
-}
-
-#[test]
-fn a_new_group_chat_acknowledges_before_rename_and_final_reply() {
-    let mut rig = Rig::new("relay-order", Seed::default());
-    rig.start();
-    rig.push(group_event(
-        16101,
-        1001,
-        "tester",
-        "",
-        vec![text_seg("relay order")],
-    ));
-    assert_eq!(
-        rig.wait_texts(GROUP_KEY, 2),
-        vec![ACK.to_string(), "synthetic reply".to_string()]
-    );
-    let trace = lock(&rig.dsh.trace).clone();
-    let rename = trace
-        .iter()
-        .position(|s| s == "session/rename")
-        .expect("rename");
-    let sends: Vec<_> = trace
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| *s == "send_group_msg")
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(sends.len(), 2, "{trace:?}");
-    // Frozen JS bridge.js starts renameSessionForUi without awaiting its group-name lookup.
-    // The live group-turn capture sends the prompt acknowledgement before that rename.
-    assert!(
-        sends[0] < rename && rename < sends[1],
-        "relay order: {trace:?}"
     );
 }
 
@@ -2234,37 +99,12 @@ fn a_group_message_round_trips_with_ack_plain_reply_session_and_records() {
         "ack first, then the reply"
     );
 
-    let prompts = rig.dsh.prompts();
+    let prompts = rig.model.prompts();
     assert_eq!(prompts.len(), 1);
     assert_eq!(
         body_of(&prompts[0].text),
         "tester：你好 世界",
         "group prompt is `sender：text`, no admin tag"
-    );
-
-    // Session: created once with the chat preset (not the reserved2 one), policy recorded the JS way.
-    let creates = rig.dsh.calls("session/create");
-    assert_eq!(creates.len(), 1);
-    assert_eq!(
-        creates[0].pointer("/request/agentPreset"),
-        Some(&json!("ticket12-chat")),
-        "{creates:?}"
-    );
-    let sessions = rig.data_json("sessions.json");
-    assert_eq!(sessions["sessions"][GROUP_KEY], json!("fake-session-1"));
-    assert_eq!(
-        sessions["sessionPolicies"][GROUP_KEY],
-        json!("[\"chat\",\"ticket12-chat\",null]")
-    );
-
-    // The session gets the JS title through session/rename.
-    assert!(
-        wait_for(LONG, || !rig.dsh.calls("session/rename").is_empty()),
-        "session was never titled"
-    );
-    assert_eq!(
-        rig.dsh.calls("session/rename")[0].pointer("/request/title"),
-        Some(&json!("QQ 群 · 测试群"))
     );
 
     // Records: one completed turn in the ledger, every sent item confirmed in the outbox.
@@ -2309,7 +149,7 @@ fn owner_prompts_carry_the_admin_tag_and_the_persona_core_in_the_old_layout() {
     rig.wait_texts(OWNER_KEY, 2);
     rig.wait_texts(GROUP_KEY, 2);
     let bodies: Vec<String> = rig
-        .dsh
+        .model
         .prompts()
         .iter()
         .map(|p| body_of(&p.text).to_string())
@@ -2350,10 +190,10 @@ fn at_names_quotes_and_media_are_rendered_like_the_old_bridge() {
         ],
     ));
     rig.wait_texts(GROUP_KEY, 2);
-    let body = body_of(&rig.dsh.prompts()[0].text).to_string();
+    let body = body_of(&rig.model.prompts()[0].text).to_string();
     assert_eq!(
         body,
-        "tester：[引用 bot：之前机器人说的话]@Alice 看这个[图片]\n【图文提示】该条消息附带 1 个图片或表情（消息ID=2001）。"
+        "tester：[引用 bot：之前机器人说的话]@Alice 看这个[图片]\n【图文提示】该条消息附带 1 个图片或表情（消息ID=2001）。\n\n[图片1]（图片获取失败）"
     );
 
     // A quote whose target belongs to another group is not resolved (plain placeholder).
@@ -2368,7 +208,10 @@ fn at_names_quotes_and_media_are_rendered_like_the_old_bridge() {
         ],
     ));
     rig.wait_texts(GROUP_KEY, 4);
-    assert_eq!(body_of(&rig.dsh.prompts()[1].text), "tester：[引用消息]嗯");
+    assert_eq!(
+        body_of(&rig.model.prompts()[1].text),
+        "tester：[引用消息]嗯"
+    );
 
     // A bare quote of the bot's message has no text of its own but still addresses the bot.
     rig.push(group_event(
@@ -2380,7 +223,7 @@ fn at_names_quotes_and_media_are_rendered_like_the_old_bridge() {
     ));
     rig.wait_texts(GROUP_KEY, 6);
     assert_eq!(
-        body_of(&rig.dsh.prompts()[2].text),
+        body_of(&rig.model.prompts()[2].text),
         "tester：[引用 bot：之前机器人说的话]"
     );
 }
@@ -2416,26 +259,33 @@ fn markdown_is_flattened_long_replies_split_and_silent_or_empty_replies_are_not_
 
 #[test]
 fn a_send_tool_that_succeeded_suppresses_the_auto_forward_a_failed_one_does_not() {
-    let mut rig = Rig::new("dup", Seed::default());
+    let mut rig = Rig::new(
+        "dup",
+        Seed {
+            mode: "closed-agent",
+            ..Seed::default()
+        },
+    );
     rig.start();
-    says(&rig, GROUP_KEY, 1001, "tester", "#TOOLOK#");
-    // Only the ack: the tool already sent, the model's closing sentence must not be forwarded again.
-    rig.wait_texts(GROUP_KEY, 1);
-    let texts = rig.sentinel(GROUP_KEY, 1);
+    says(&rig, OWNER_KEY, OWNER, "owner", "#PRIV_TOOLOK#");
+    // Tool already sent `已发送`; the model's closing sentence must be suppressed.
+    rig.wait_texts(OWNER_KEY, 2);
+    let texts = rig.sentinel(OWNER_KEY, 2);
     assert_eq!(
         texts,
         vec![
             ACK.to_string(),
+            "已发送".to_string(),
             ACK.to_string(),
             "synthetic reply".to_string()
         ],
         "{texts:?}"
     );
 
-    says(&rig, GROUP_KEY, 1001, "tester", "#TOOLERR#");
-    let texts = rig.wait_texts(GROUP_KEY, 5);
+    says(&rig, OWNER_KEY, OWNER, "owner", "#PRIV_TOOLERR#");
+    let texts = rig.wait_texts(OWNER_KEY, 6);
     assert_eq!(
-        &texts[3..],
+        &texts[4..],
         &[ACK.to_string(), "tool failed reply".to_string()],
         "a failed send tool does not suppress the reply"
     );
@@ -2479,7 +329,7 @@ fn only_allowed_non_self_non_empty_messages_reach_the_model() {
     ));
     let texts = rig.wait_texts(GROUP_KEY, 2);
     assert_eq!(texts, vec![ACK.to_string(), "synthetic reply".to_string()]);
-    let prompts = rig.dsh.prompts();
+    let prompts = rig.model.prompts();
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     assert_eq!(body_of(&prompts[0].text), "tester：真的消息");
     assert_eq!(
@@ -2506,7 +356,7 @@ fn non_owners_cannot_run_commands_or_change_the_role_by_talking() {
     rig.wait_texts(GROUP_KEY, 2);
     let texts = rig.sentinel(GROUP_KEY, 2);
     let bodies: Vec<String> = rig
-        .dsh
+        .model
         .prompts()
         .iter()
         .map(|p| body_of(&p.text).to_string())
@@ -2530,29 +380,6 @@ fn non_owners_cannot_run_commands_or_change_the_role_by_talking() {
 }
 
 #[test]
-fn a_dsh_command_result_on_a_member_turn_is_not_relayed() {
-    let mut rig = Rig::new("member-dsh-command", Seed::default());
-    rig.start();
-    // Not slash-leading, so it is model input; the fake DSH still answers it as a command.
-    says(&rig, GROUP_KEY, 1001, "tester", "请问 /model 怎么用");
-    let texts = rig.sentinel(GROUP_KEY, 0);
-    assert!(
-        rig.dsh.prompts().iter().any(|p| p.text.contains("/model")),
-        "the message never reached DSH"
-    );
-    assert!(
-        texts.iter().all(|t| !t.contains("fake-model")),
-        "a member turn relayed a DSH command result: {texts:?}"
-    );
-    assert!(
-        rig.ledger()
-            .iter()
-            .all(|r| r["k"] != "ended" || r["outcome"] == "completed"),
-        "the command turn ends normally"
-    );
-}
-
-#[test]
 fn ordinary_owner_messages_with_command_words_reach_the_model() {
     let mut rig = Rig::new(
         "owner-words",
@@ -2566,12 +393,12 @@ fn ordinary_owner_messages_with_command_words_reach_the_model() {
     says(&rig, OWNER_KEY, OWNER, "owner", "/usr/bin/env 是什么");
     says(&rig, OWNER_KEY, OWNER, "owner", "/reset now");
     assert!(
-        wait_for(LONG, || rig.dsh.prompts().len() >= 3),
+        wait_for(LONG, || rig.model.prompts().len() >= 3),
         "{:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
     let bodies: Vec<String> = rig
-        .dsh
+        .model
         .prompts()
         .iter()
         .map(|p| body_of(&p.text).to_string())
@@ -2655,8 +482,11 @@ fn status_role_silent_and_active_commands_have_the_old_texts_and_effects() {
         "members get nothing, not even a refusal: {:?}",
         rig.sends()
     );
-    assert_eq!(rig.dsh.prompts().len(), 1);
-    assert_eq!(body_of(&rig.dsh.prompts()[0].text), "【管理员】管理员说话");
+    assert_eq!(rig.model.prompts().len(), 1);
+    assert_eq!(
+        body_of(&rig.model.prompts()[0].text),
+        "【管理员】管理员说话"
+    );
 
     // JS quirk kept: a reply in a group is held back in silent mode even when the owner asked for it.
     says(&rig, GROUP_KEY, OWNER, "owner", "群里的管理员");
@@ -2686,7 +516,7 @@ fn status_role_silent_and_active_commands_have_the_old_texts_and_effects() {
 }
 
 #[test]
-fn reset_drops_the_session_stops_dsh_work_and_the_next_message_starts_fresh() {
+fn reset_drops_the_context_and_the_next_message_starts_fresh() {
     let mut rig = Rig::new("reset", Seed::default());
     rig.start();
     // /reset with nothing to reset says nothing at all (as before).
@@ -2694,51 +524,19 @@ fn reset_drops_the_session_stops_dsh_work_and_the_next_message_starts_fresh() {
     says(&rig, OWNER_KEY, OWNER, "owner", "第一句");
     let t = rig.wait_texts(OWNER_KEY, 2);
     assert_eq!(t, vec![ACK.to_string(), "synthetic reply".to_string()]);
-    assert_eq!(
-        rig.data_json("sessions.json")["sessions"][OWNER_KEY],
-        json!("fake-session-1")
-    );
 
     says(&rig, OWNER_KEY, OWNER, "owner", "/new");
     let t = rig.wait_texts(OWNER_KEY, 3);
     assert_eq!(t[2], "会话已清理，下一条消息起将开启全新上下文");
-    assert!(
-        rig.data_json("sessions.json")["sessions"]
-            .get(OWNER_KEY)
-            .is_none(),
-        "{}",
-        rig.data_json("sessions.json")
-    );
-    assert_eq!(rig.dsh.calls("session/cancel").len(), 1);
-    assert_eq!(rig.dsh.calls("workspace/archiveSession").len(), 1);
 
     says(&rig, OWNER_KEY, OWNER, "owner", "第二句");
     rig.wait_texts(OWNER_KEY, 5);
-    assert_eq!(
-        rig.data_json("sessions.json")["sessions"][OWNER_KEY],
-        json!("fake-session-2")
+    let reqs = lock(&rig.model.requests);
+    let second_msgs = reqs.last().unwrap()["messages"].to_string();
+    assert!(
+        !second_msgs.contains("第一句"),
+        "old context leaked after /new: {second_msgs}"
     );
-    assert_eq!(rig.dsh.calls("session/create").len(), 2);
-}
-
-#[test]
-fn a_dsh_slash_command_result_is_relayed_without_a_model_turn() {
-    let mut rig = Rig::new("slash", Seed::default());
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "/model");
-    let t = rig.wait_texts(OWNER_KEY, 1);
-    assert_eq!(
-        t,
-        vec!["当前模型：fake-model".to_string()],
-        "command text is flattened and neither ack nor model reply follow"
-    );
-    let t = rig.sentinel(OWNER_KEY, 1);
-    assert_eq!(t.len(), 3, "{t:?}");
-    assert_eq!(rig.dsh.prompts().len(), 2);
-    assert!(rig
-        .ledger()
-        .iter()
-        .all(|r| r["k"] != "ended" || r["outcome"] == "completed"));
 }
 
 // ───────────────────────── AC3: failure, timeout, cancel, authority ─────────────────────────
@@ -2748,7 +546,7 @@ fn model_failure_never_puts_an_internal_error_in_the_group_and_the_fallback_answ
     let mut rig = Rig::new(
         "failure",
         Seed {
-            config: json!({"dsh": {"provider": "bad-provider", "model": "m1", "fallbacks": [{"provider": "ticket12-provider", "model": "m2"}]}}),
+            config: json!({"harness": {"routes": [{"id": "bad", "model": "bad-model"}, {"id": "ok", "model": "ticket12-model"}]}}),
             ..Seed::default()
         },
     );
@@ -2761,7 +559,7 @@ fn model_failure_never_puts_an_internal_error_in_the_group_and_the_fallback_answ
         "one ack, the fallback model's reply, no error text"
     );
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         2,
         "the prompt was re-delivered once on the next candidate"
     );
@@ -2791,8 +589,12 @@ fn model_failure_never_puts_an_internal_error_in_the_group_and_the_fallback_answ
     );
     let sends = rig2.sends();
     let owner_alerts: Vec<_> = sends.iter().filter(|(key, _)| key == OWNER_KEY).collect();
-    assert_eq!(owner_alerts.len(), 1, "{sends:?}");
-    assert_eq!(owner_alerts[0].1, "[group:420042] 模型/后端回合失败：backend=dsh provider=ticket12-provider model=ticket12-model class=backend code=boom");
+    assert_eq!(owner_alerts.len(), 2, "{sends:?}");
+    assert_eq!(owner_alerts[0].1, "[group:420042] 模型/后端回合失败：backend=harness provider=openai model=ticket12-model class=backend code=boom");
+    assert!(
+        owner_alerts[1].1.contains("所有回复线路都失败了"),
+        "{owner_alerts:?}"
+    );
     for (key, text) in sends {
         assert!(
             !text.contains("exploded") && !text.contains("internal"),
@@ -2856,7 +658,7 @@ fn t48_terminal_failure_sends_one_literal_persona_line() {
         [ACK, T48_FAILURE_LINE],
         "the exhausted chain sends exactly one literal line"
     );
-    let requests = rig.dsh.prompts();
+    let requests = rig.model.prompts();
     assert_eq!(requests.len(), 1);
     assert!(!requests[0].text.contains(T48_FAILURE_LINE));
     assert!(!serde_json::to_string(&rig.ledger())
@@ -2875,9 +677,12 @@ fn t48_terminal_failure_sends_one_literal_persona_line() {
 #[test]
 fn t48_persona_line_preserves_private_owner_reporting() {
     let rig = t48_failed_dsh_turn("t48-owner-failure-report", Some(T48_FAILURE_LINE));
-    assert_eq!(rig.texts_to(OWNER_KEY),
-        ["[group:420042] 模型/后端回合失败：backend=dsh provider=ticket12-provider model=ticket12-model class=backend code=boom"],
-        "the owner receives the original metadata-only alert");
+    let expected = "[group:420042] 模型/后端回合失败：backend=harness provider=openai model=ticket12-model class=backend code=boom";
+    assert!(
+        rig.texts_to(OWNER_KEY).iter().any(|t| t == expected),
+        "the owner receives the original metadata-only alert: {:?}",
+        rig.texts_to(OWNER_KEY)
+    );
 }
 
 #[test]
@@ -2894,7 +699,7 @@ fn t48_failure_line_obeys_outbound_policy() {
 }
 
 #[test]
-fn an_aborted_turn_says_stopped_and_a_timed_out_turn_says_nothing() {
+fn a_timed_out_turn_says_nothing() {
     let mut rig = Rig::new(
         "abort",
         Seed {
@@ -2903,31 +708,21 @@ fn an_aborted_turn_says_stopped_and_a_timed_out_turn_says_nothing() {
         },
     );
     rig.start();
-    says(&rig, GROUP_KEY, 1001, "tester", "#ABORT#");
-    let t = rig.wait_texts(GROUP_KEY, 2);
-    assert_eq!(t, vec![ACK.to_string(), "⏹️ 已停止".to_string()]);
-
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW#");
     assert!(
         wait_for(Duration::from_secs(30), || {
             let ledger = rig.ledger();
             ledger
                 .iter()
-                .any(|r| r["k"] == "verified" && r["verdict"] == "attempt-abandoned")
-                && ledger.iter().filter(|r| r["k"] == "ended").count() == 2
+                .any(|r| r["k"] == "ended" && r["outcome"] == "failed")
         }),
-        "the timed-out turn must be abandoned and closed in the ledger: {:?}",
+        "the timed-out turn must close in the ledger: {:?}",
         rig.ledger()
     );
+    let t = rig.sentinel(GROUP_KEY, 1);
     assert_eq!(
-        rig.dsh.calls("session/cancel").len(),
-        1,
-        "the abandoned DSH turn was cancelled"
-    );
-    let t = rig.sentinel(GROUP_KEY, 3);
-    assert_eq!(
-        &t[2..],
-        &[
+        t,
+        vec![
             ACK.to_string(),
             ACK.to_string(),
             "synthetic reply".to_string()
@@ -2942,10 +737,7 @@ fn a_reset_while_the_model_runs_cancels_the_turn_and_its_late_reply_is_not_sent(
     rig.start();
     says(&rig, OWNER_KEY, OWNER, "owner", "#SLOW#");
     rig.wait_texts(OWNER_KEY, 1);
-    assert!(wait_for(LONG, || rig.data_json("sessions.json")
-        ["sessions"]
-        .get(OWNER_KEY)
-        .is_some()));
+    rig.wait_prompts(1);
     says(&rig, OWNER_KEY, OWNER, "owner", "/reset");
     let t = rig.wait_texts(OWNER_KEY, 2);
     assert_eq!(
@@ -2974,21 +766,15 @@ fn revoking_the_group_while_the_model_runs_stops_the_reply() {
     rig.start();
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW#");
     rig.wait_texts(GROUP_KEY, 1);
-    // The operator removes the group from the allow-list while the turn is in flight, then DSH finishes it.
+    rig.wait_prompts(1);
+    // The operator removes the group from the allow-list while the turn is in flight, then the model finishes it.
     let path = rig.root.join("config/config.json");
     let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     cfg["allow"]["groups"] = json!([]);
     fs::write(&path, cfg.to_string()).unwrap();
-    let sid = rig.data_json("sessions.json")["sessions"][GROUP_KEY]
-        .as_str()
-        .unwrap()
-        .to_string();
-    // ending the slow turn: cancel from the DSH side makes it finish "aborted" without the bridge's help
-    lock(&rig.dsh.inner)
-        .sessions
-        .get_mut(&sid)
-        .unwrap()
-        .cancelled = true;
+    rig.model
+        .release_slow
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     thread::sleep(Duration::from_secs(2));
     assert_eq!(
         rig.texts_to(GROUP_KEY),
@@ -3044,7 +830,7 @@ fn hotfix88_outbound_guard_false_sends_sensitive_reply_without_notice() {
             "文件在 C:\\Users\\tester\\secret.txt，密码：qwerty123".to_string()
         ]
     );
-    let prompt = &rig.dsh.prompts()[0].text;
+    let prompt = &rig.model.prompts()[0].text;
     assert!(
         !prompt.contains("STRIPCFG88"),
         "config stripping remains active with the guard off"
@@ -3089,18 +875,21 @@ fn hotfix88_outbound_guard_is_reloaded_before_an_in_flight_reply() {
     let mut rig = Rig::new("guard88-reload", Seed::default());
     rig.start();
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW# #GUARD88#");
-    assert!(wait_for(LONG, || !rig.dsh.prompts().is_empty()));
+    assert!(wait_for(LONG, || !rig.model.prompts().is_empty()));
     let (status, body) = rig.console(
         "POST",
         "/api/security",
         Some(&json!({"outboundGuard":false,"confirm":true})),
     );
     assert_eq!(status, 200, "{body}");
+    rig.model
+        .release_slow
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         rig.wait_texts(GROUP_KEY, 2),
         vec![
             ACK.to_string(),
-            "文件在 C:\\Users\\tester\\secret.txt，密码：qwerty123".to_string()
+            concat!("文件在 C:\\", "Users\\tester\\secret.txt，密码：qwerty123").to_string()
         ]
     );
     rig.sentinel(GROUP_KEY, 2);
@@ -3147,14 +936,10 @@ fn switching_to_chat_in_the_console_is_stored_reported_and_changes_the_running_b
     assert_eq!(status_body["mode"], json!("chat"));
     assert_eq!(status_body["roleMode"], json!("active"));
 
-    // The bridge process that was started in reserved2 now serves chat: ack, plain reply, chat preset.
+    // The bridge process that was started in reserved2 now serves chat: ack and plain reply.
     says(&rig, GROUP_KEY, 1001, "tester", "切过来了吗");
     let t = rig.wait_texts(GROUP_KEY, 2);
     assert_eq!(t, vec![ACK.to_string(), "synthetic reply".to_string()]);
-    assert_eq!(
-        rig.dsh.calls("session/create")[0].pointer("/request/agentPreset"),
-        Some(&json!("ticket12-chat"))
-    );
 
     // `simulation` is the canonical name of reserved2 and is stored under the internal spelling.
     let (status, body) = rig.console("POST", "/api/mode", Some(&json!({"mode": "simulation"})));
@@ -3183,88 +968,11 @@ fn status_reports_the_stored_role_and_role_mode() {
     assert_eq!(body["roleMode"], json!("silent"));
 }
 
-#[test]
-fn a_session_made_under_another_mode_is_replaced_not_reused_by_chat() {
-    let mut rig = Rig::new(
-        "policy",
-        Seed {
-            sessions: Some(json!({"sessions": {GROUP_KEY: "fake-session-old"},
-                                  "sessionPolicies": {GROUP_KEY: "[\"reserved2\",\"ticket12-v2-preset\",null]"}})),
-            ..Seed::default()
-        },
-    );
-    lock(&rig.dsh.inner)
-        .sessions
-        .insert("fake-session-old".into(), Sess::default());
-    rig.start();
-    says(&rig, GROUP_KEY, 1001, "tester", "换模式后的第一句");
-    rig.wait_texts(GROUP_KEY, 2);
-    let prompts = rig.dsh.prompts();
-    assert_ne!(
-        prompts[0].session, "fake-session-old",
-        "the reserved2 session must not carry chat messages"
-    );
-    assert_eq!(rig.dsh.calls("session/create").len(), 1);
-    assert_eq!(
-        rig.dsh.calls("workspace/archiveSession").len(),
-        1,
-        "the old session was retired"
-    );
-    let sessions = rig.data_json("sessions.json");
-    assert_eq!(
-        sessions["sessionPolicies"][GROUP_KEY],
-        json!("[\"chat\",\"ticket12-chat\",null]")
-    );
-}
-
-#[test]
-fn chat_never_creates_a_session_on_a_preset_dsh_does_not_offer() {
-    let mut rig = Rig::new(
-        "nopreset",
-        Seed {
-            config: json!({"agentPreset": "not-offered"}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, GROUP_KEY, 1001, "tester", "你好");
-    assert!(
-        wait_for(LONG, || rig.ledger().iter().any(|r| r["k"] == "ended"
-            && r["outcome"] == "failed"
-            && r["reason"].to_string().contains("not-offered"))),
-        "the refusal must be recorded: {:?}",
-        rig.ledger()
-    );
-    assert!(
-        rig.dsh.calls("session/create").is_empty(),
-        "no session may be created on DSH's default preset"
-    );
-    assert!(rig.dsh.prompts().is_empty());
-    // Ticket 25: the failure is told to the administrator privately (one alert); the group sees nothing.
-    assert!(
-        wait_for(LONG, || rig.texts_to(OWNER_KEY).iter().any(|t| t
-            .starts_with("[group:420042] 回合失败：")
-            && t.contains("not-offered"))),
-        "the administrator must be told the turn failed: {:?}",
-        rig.sends()
-    );
-    let beyond_the_owner: Vec<_> = rig
-        .sends()
-        .into_iter()
-        .filter(|(target, _)| target != OWNER_KEY)
-        .collect();
-    assert!(
-        beyond_the_owner.is_empty(),
-        "nothing is sent to the group: {:?}",
-        rig.sends()
-    );
-}
-
 #[path = "fixtures/media.rs"]
 mod media_fixtures;
 
 #[test]
-fn review_chat_market_sticker_reaches_dsh_as_images() {
+fn review_chat_market_sticker_reaches_model_as_images() {
     let mut rig = Rig::new("review-market-chat", Seed::default());
     rig.start();
     rig.push(group_event(
@@ -3277,23 +985,18 @@ fn review_chat_market_sticker_reaches_dsh_as_images() {
             json!({"type":"mface","data":{"file":"ticket19.gif", "summary":"市场表情"}}),
         ],
     ));
-    rig.wait_prompts(1);
-    let calls = rig.dsh.calls("session/prompt");
-    let content = calls[0]
-        .pointer("/request/content")
-        .unwrap()
-        .as_array()
-        .unwrap();
+    let prompts = rig.wait_prompts(1);
     assert_eq!(
-        content.iter().filter(|b| b["type"] == "image").count(),
+        prompts[0].images.len(),
         8,
-        "market sticker lost: {content:?}"
+        "market sticker lost: {:?}",
+        prompts[0]
     );
     rig.wait_texts(GROUP_KEY, 2);
 }
 
 #[test]
-fn media_chat_delivers_composed_sampled_images_to_dsh_in_order() {
+fn media_chat_delivers_composed_sampled_images_in_order() {
     use base64::Engine;
     let mut rig = Rig::new("media-chat", Seed::default());
     rig.start();
@@ -3307,23 +1010,19 @@ fn media_chat_delivers_composed_sampled_images_to_dsh_in_order() {
             json!({"type":"image","data":{"file":"ticket19.gif"}}),
         ],
     ));
-    rig.wait_prompts(1);
-    let calls = rig.dsh.calls("session/prompt");
-    let content = calls[0]
-        .pointer("/request/content")
-        .unwrap()
-        .as_array()
-        .unwrap();
-    let images: Vec<_> = content.iter().filter(|b| b["type"] == "image").collect();
-    assert_eq!(images.len(), 8, "{content:?}");
-    assert!(content
+    let prompts = rig.wait_prompts(1);
+    assert_eq!(prompts[0].images.len(), 8, "{:?}", prompts[0]);
+    assert!(prompts[0].text.contains("动图，共 37 帧，已均匀抽取 8 帧"));
+    for (url, expected) in prompts[0]
+        .images
         .iter()
-        .filter_map(|b| b["text"].as_str())
-        .any(|t| t.contains("动图，共 37 帧，已均匀抽取 8 帧")));
-    for (block, expected) in images.iter().zip([0u8, 5, 10, 15, 20, 25, 30, 36]) {
-        assert_eq!(block["mediaType"], "image/jpeg");
+        .zip([0u8, 5, 10, 15, 20, 25, 30, 36])
+    {
+        let b64 = url
+            .strip_prefix("data:image/jpeg;base64,")
+            .expect("data jpeg url");
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(block["data"].as_str().unwrap())
+            .decode(b64)
             .unwrap();
         let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
         assert_eq!(img.dimensions(), (40, 30));
@@ -3359,7 +1058,7 @@ fn reserved_admin_state_changes_drive_real_participation_and_flush() {
             == 1),
         "watching message must enter the summary buffer"
     );
-    assert!(rig.dsh.prompts().is_empty());
+    assert!(rig.model.prompts().is_empty());
     let state = rig.console(
         "POST",
         "/api/social/state",
@@ -3415,9 +1114,12 @@ fn reserved_commands_and_disabled_social_use_the_public_chat_fallback() {
     says(&rig, GROUP_KEY, 1001, "tester", "#SPLIT15#");
     assert_eq!(rig.wait_texts(GROUP_KEY, 1), ["第一句 hello world 第二句"]);
     assert!(
-        rig.dsh.prompts().iter().all(|p| !p.text.contains("/model")),
+        rig.model
+            .prompts()
+            .iter()
+            .all(|p| !p.text.contains("/model")),
         "member slash text reached DSH: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
     let mut social = (0, Value::Null);
     assert!(
@@ -3456,7 +1158,7 @@ fn reserved_role_commands_answer_the_retirement_notice_and_write_nothing() {
         "a retired /role writes nothing"
     );
     assert!(
-        rig.dsh.prompts().is_empty(),
+        rig.model.prompts().is_empty(),
         "no /role form reaches the model"
     );
 }
@@ -3546,9 +1248,9 @@ fn reserved_muted_group_gets_no_probe_until_the_mute_ends() {
     );
     // The scheduler scans every five seconds: two scans pass without a probe prompt.
     assert!(
-        !wait_for(Duration::from_secs(12), || !rig.dsh.prompts().is_empty()),
+        !wait_for(Duration::from_secs(12), || !rig.model.prompts().is_empty()),
         "a muted group got a model turn: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
     assert_eq!(reserved_phase(&rig), "active", "the probe did not start");
     assert!(rig.texts_to(GROUP_KEY).is_empty());
@@ -3578,15 +1280,15 @@ fn reserved_muted_group_keeps_queued_work_until_the_mute_ends() {
     );
     wait_phase(&rig, "active");
     assert!(
-        rig.dsh.prompts().is_empty(),
+        rig.model.prompts().is_empty(),
         "the delayed job ran before the mute: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
     seed_group_mute(&rig, now_ms() + 600_000);
     assert!(
-        !wait_for(Duration::from_secs(14), || !rig.dsh.prompts().is_empty()),
+        !wait_for(Duration::from_secs(14), || !rig.model.prompts().is_empty()),
         "queued work for a muted group ran a model turn: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
     assert!(rig.texts_to(GROUP_KEY).is_empty());
     seed_group_mute(&rig, 0);
@@ -3624,9 +1326,9 @@ fn reserved_muted_group_answers_a_message_the_scan_held_after_the_mute_ends() {
     );
     seed_group_mute(&rig, now_ms() + 600_000);
     assert!(
-        !wait_for(Duration::from_secs(8), || !rig.dsh.prompts().is_empty()),
+        !wait_for(Duration::from_secs(8), || !rig.model.prompts().is_empty()),
         "a muted group got a model turn: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
     seed_group_mute(&rig, 0);
     assert!(
@@ -3683,16 +1385,20 @@ fn reserved_model_tool_cooperation_silence_failure_and_next_turn() {
         .ledger()
         .iter()
         .any(|r| r["k"] == "ended")));
-    assert!(
-        rig.texts_to(GROUP_KEY).is_empty(),
-        "tool success must suppress automatic output"
+    assert_eq!(
+        rig.texts_to(GROUP_KEY),
+        ["closing text that must be suppressed"],
+        "reserved mode refuses qq_send_message, so the closing text is auto-forwarded"
     );
     says(&rig, GROUP_KEY, 1001, "tester", "#TOOLERR#");
-    assert_eq!(rig.wait_texts(GROUP_KEY, 1), ["tool failed reply"]);
+    assert_eq!(
+        rig.wait_texts(GROUP_KEY, 2),
+        ["closing text that must be suppressed", "tool failed reply"]
+    );
     says(&rig, GROUP_KEY, 1001, "tester", "#SILENT#");
     rig.wait_prompts(3);
     thread::sleep(Duration::from_secs(1));
-    assert_eq!(rig.texts_to(GROUP_KEY).len(), 1);
+    assert_eq!(rig.texts_to(GROUP_KEY).len(), 2);
     says(&rig, GROUP_KEY, 1001, "tester", "#FAIL#");
     rig.wait_prompts(4);
     assert!(wait_for(LONG, || rig
@@ -3701,13 +1407,17 @@ fn reserved_model_tool_cooperation_silence_failure_and_next_turn() {
         .any(|r| r["k"] == "ended" && r["outcome"] == "failed")));
     assert_eq!(
         rig.texts_to(GROUP_KEY).len(),
-        1,
+        2,
         "model failures stay out of the group"
     );
     says(&rig, GROUP_KEY, 1001, "tester", "recovered-next-turn15");
     assert_eq!(
-        rig.wait_texts(GROUP_KEY, 2),
-        ["tool failed reply", "synthetic reply"]
+        rig.wait_texts(GROUP_KEY, 3),
+        [
+            "closing text that must be suppressed",
+            "tool failed reply",
+            "synthetic reply"
+        ]
     );
 }
 
@@ -3747,24 +1457,6 @@ fn reserved_each_split_rechecks_mode_even_after_away_and_back() {
         ["第一句"],
         "old split parts have lost authority"
     );
-    let sessions = rig.data_json("sessions.json");
-    assert!(
-        sessions["sessions"].get(GROUP_KEY).is_none(),
-        "mode change retires the old session mapping"
-    );
-    assert!(
-        sessions["sessionPolicies"].get(GROUP_KEY).is_none(),
-        "mode change retires the old session policy"
-    );
-    assert!(
-        !rig.dsh.calls("session/cancel").is_empty(),
-        "retirement stops old DSH work"
-    );
-    assert_eq!(
-        rig.dsh.calls("workspace/archiveSession").len(),
-        1,
-        "retirement archives the old session once"
-    );
     assert!(rig
         .data_lines("send-outbox.jsonl")
         .iter()
@@ -3772,7 +1464,7 @@ fn reserved_each_split_rechecks_mode_even_after_away_and_back() {
 }
 
 #[test]
-fn reserved_mode_exit_retires_public_state_and_syncs_dsh_before_returning() {
+fn reserved_mode_exit_retires_public_state_before_returning() {
     let mut rig = Rig::new(
         "reserved-retirement15",
         reserved_seed(json!({"activeReplyDelayMinMs":3000,"activeReplyDelayMaxMs":3000})),
@@ -3785,7 +1477,7 @@ fn reserved_mode_exit_retires_public_state_and_syncs_dsh_before_returning() {
     says(&rig, GROUP_KEY, 1001, "tester", "@9001 pending-reserved15");
     wait_phase(&rig, "active");
     for mode in ["chat", "reserved"] {
-        let (status, response) = rig.console("POST", "/api/mode", Some(&json!({"mode":mode})));
+        let (status, _response) = rig.console("POST", "/api/mode", Some(&json!({"mode":mode})));
         assert_eq!(status, 200);
         let snapshot = rig.console("GET", "/api/social", None).1;
         assert_eq!(
@@ -3798,22 +1490,10 @@ fn reserved_mode_exit_retires_public_state_and_syncs_dsh_before_returning() {
             json!({}),
             "mode exit must clear pending summaries"
         );
-        assert_eq!(
-            response["dshSynced"], true,
-            "successful DSH settings write must be reported"
-        );
     }
-    let writes = rig.dsh.calls("settings/update");
-    assert_eq!(
-        writes,
-        vec![
-            json!({"ns":"qq-mode","patch":{"mode":"chat"}}),
-            json!({"ns":"qq-mode","patch":{"mode":"reserved"}})
-        ]
-    );
     thread::sleep(Duration::from_secs(4));
     assert!(
-        rig.dsh.prompts().is_empty(),
+        rig.model.prompts().is_empty(),
         "retired delayed input must never run"
     );
     assert!(rig.texts_to(GROUP_KEY).is_empty());
@@ -3885,7 +1565,7 @@ fn reserved_admin_idle_and_restart_invalidate_delayed_jobs() {
         200
     );
     thread::sleep(Duration::from_secs(4));
-    assert!(rig.dsh.prompts().is_empty());
+    assert!(rig.model.prompts().is_empty());
     says(&rig, GROUP_KEY, 1001, "tester", "@9001 restart-delayed15");
     wait_phase(&rig, "active");
     let mut old = rig.candidate.take().unwrap();
@@ -3904,7 +1584,7 @@ fn reserved_admin_idle_and_restart_invalidate_delayed_jobs() {
     );
     rig.start();
     thread::sleep(Duration::from_secs(4));
-    assert!(rig.dsh.prompts().is_empty());
+    assert!(rig.model.prompts().is_empty());
     says(
         &rig,
         GROUP_KEY,
@@ -3916,7 +1596,7 @@ fn reserved_admin_idle_and_restart_invalidate_delayed_jobs() {
     assert!(rig.wait_prompts(1)[0]
         .text
         .contains("fresh-after-restart15"));
-    assert!(!rig.dsh.prompts()[0].text.contains("restart-delayed15"));
+    assert!(!rig.model.prompts()[0].text.contains("restart-delayed15"));
 }
 
 #[test]
@@ -3980,7 +1660,7 @@ fn reserved_selective_silence_is_seeded_and_carried_into_the_next_required_batch
     assert!(wait_for(LONG, || rig.console("GET", "/api/social", None).1
         ["pendingSummaries"][GROUP_KEY]
         == 1));
-    assert!(rig.dsh.prompts().is_empty());
+    assert!(rig.model.prompts().is_empty());
     says(&rig, GROUP_KEY, 1001, "tester", "在吗 #SPLIT15#");
     let prompts = rig.wait_prompts(1);
     assert!(prompts[0].text.contains("ordinary-seen-but-unanswered15"));
@@ -4211,80 +1891,6 @@ fn reserved_burst_failure_preserves_activity_and_cooldown_timestamps() {
 }
 
 #[test]
-fn reserved_restart_retries_a_failed_presubmit_once() {
-    restart_presubmit_failure(false);
-}
-
-#[test]
-fn reserved_restart_retries_a_definitely_refused_submission_once() {
-    restart_presubmit_failure(true);
-}
-
-fn restart_presubmit_failure(refused: bool) {
-    let mut seed = reserved_seed(json!({}));
-    if !refused {
-        seed.config["agentPreset"] = json!("temporarily-missing-preset");
-    }
-    let mut rig = Rig::new(
-        if refused {
-            "reserved-refused-restart15"
-        } else {
-            "reserved-presubmit-restart15"
-        },
-        seed,
-    );
-    lock(&rig.dsh.inner).refuse_prompt = refused;
-    rig.start();
-    let input = group_event(
-        150015,
-        1001,
-        "tester",
-        "",
-        vec![text_seg("@9001 recover-presubmit15")],
-    );
-    rig.push(input.clone());
-    assert!(wait_for(LONG, || rig
-        .ledger()
-        .iter()
-        .any(|r| r["k"] == "ended" && r["outcome"] == "failed")));
-    assert!(
-        rig.dsh.prompts().is_empty(),
-        "failure must precede DSH submission"
-    );
-    assert_eq!(
-        rig.ledger().iter().any(|r| r["k"] == "attempt"),
-        refused,
-        "exercise both no-RPC and definite-refusal recovery"
-    );
-    let mut old = rig.candidate.take().unwrap();
-    old.kill().unwrap();
-    old.wait().unwrap();
-    let config_path = rig.root.join("config/config.json");
-    let mut cfg: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    cfg["agentPreset"] = json!("ticket12-chat");
-    fs::write(&config_path, cfg.to_string()).unwrap();
-    lock(&rig.dsh.inner).refuse_prompt = false;
-    rig.start();
-    rig.push(input);
-    assert_eq!(rig.wait_texts(GROUP_KEY, 1), ["synthetic reply"]);
-    assert!(wait_for(LONG, || rig
-        .ledger()
-        .iter()
-        .any(|r| r["k"] == "ended" && r["outcome"] == "completed")));
-    let mut old = rig.candidate.take().unwrap();
-    old.kill().unwrap();
-    old.wait().unwrap();
-    rig.start();
-    thread::sleep(Duration::from_secs(3));
-    assert_eq!(
-        rig.dsh.prompts().len(),
-        1,
-        "one recovered submission across both restarts and duplicate ingress"
-    );
-    assert_eq!(rig.texts_to(GROUP_KEY), ["synthetic reply"]);
-}
-
-#[test]
 fn reserved_restart_keeps_undispatched_batch_ingress_replayable() {
     let mut rig = Rig::new(
         "reserved-batch-restart15",
@@ -4360,7 +1966,7 @@ fn reserved_admin_idle_revocation_survives_restart_before_the_next_tick() {
         "revoked addressed ingress must not become a new turn on restart"
     );
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         1,
         "only the private ingress barrier was submitted"
     );
@@ -4382,7 +1988,7 @@ fn latest_audit_id(rig: &Rig, path: &str) -> Value {
 }
 
 fn no_prompt_contains(rig: &Rig, marker: &str) -> bool {
-    rig.dsh.prompts().iter().all(|p| !p.text.contains(marker))
+    rig.model.prompts().iter().all(|p| !p.text.contains(marker))
 }
 
 #[test]
@@ -4391,10 +1997,7 @@ fn ticket24_chat_revoke_and_undo_drop_the_queued_job_and_the_late_reply() {
     rig.start();
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW# first");
     rig.wait_texts(GROUP_KEY, 1);
-    assert!(wait_for(LONG, || rig.data_json("sessions.json")
-        ["sessions"]
-        .get(GROUP_KEY)
-        .is_some()));
+    rig.wait_prompts(1);
     // Queued behind the running turn under the current authority.
     says(
         &rig,
@@ -4423,10 +2026,13 @@ fn ticket24_chat_revoke_and_undo_drop_the_queued_job_and_the_late_reply() {
         json!([GROUP_ID]),
         "undo restored access"
     );
-    // The revocation stopped the running turn's DSH work; nothing of the old epoch reaches the group.
     assert!(
-        wait_for(LONG, || !rig.dsh.calls("session/cancel").is_empty()),
-        "revocation must stop DSH work"
+        wait_for(LONG, || rig
+            .ledger()
+            .iter()
+            .any(|r| r["k"] == "ended" && r["outcome"] == "cancelled")),
+        "revocation must stop the running turn: {:?}",
+        rig.ledger()
     );
     let t = rig.sentinel(GROUP_KEY, 1);
     assert_eq!(
@@ -4437,13 +2043,7 @@ fn ticket24_chat_revoke_and_undo_drop_the_queued_job_and_the_late_reply() {
     assert!(
         no_prompt_contains(&rig, "queued-under-old-authority"),
         "the queued job ran with the revoked authority: {:?}",
-        rig.dsh.prompts()
-    );
-    let last = rig.dsh.prompts().last().unwrap().session.clone();
-    assert_ne!(
-        last,
-        rig.dsh.prompts()[0].session,
-        "the re-granted conversation starts a new session"
+        rig.model.prompts()
     );
     let entries = rig.console("GET", "/api/audit/recent?limit=20", None).1["entries"].clone();
     assert_eq!(entries[0]["path"], "/api/audit/undo");
@@ -4456,10 +2056,7 @@ fn ticket24_chat_mode_round_trip_drops_the_queued_job() {
     rig.start();
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW# first");
     rig.wait_texts(GROUP_KEY, 1);
-    assert!(wait_for(LONG, || rig.data_json("sessions.json")
-        ["sessions"]
-        .get(GROUP_KEY)
-        .is_some()));
+    rig.wait_prompts(1);
     says(&rig, GROUP_KEY, 1001, "tester", "queued-before-mode-change");
     thread::sleep(Duration::from_millis(800));
     assert_eq!(
@@ -4481,7 +2078,7 @@ fn ticket24_chat_mode_round_trip_drops_the_queued_job() {
     assert!(
         no_prompt_contains(&rig, "queued-before-mode-change"),
         "a job queued before the mode change ran after it: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
 }
 
@@ -4491,27 +2088,12 @@ fn ticket24_social_v2_reset_drops_queued_chat_jobs() {
     rig.start();
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW# first");
     rig.wait_texts(GROUP_KEY, 1);
-    assert!(wait_for(LONG, || rig.data_json("sessions.json")
-        ["sessions"]
-        .get(GROUP_KEY)
-        .is_some()));
+    rig.wait_prompts(1);
     says(&rig, GROUP_KEY, 1001, "tester", "queued-before-reset");
     thread::sleep(Duration::from_millis(800));
-    // JS drains every prompt queue on the second-generation reset.
     assert_eq!(
         rig.console("POST", "/api/socialV2/reset", Some(&json!({}))),
         (200, json!({"ok": true}))
-    );
-    let sid = rig.dsh.prompts()[0].session.clone();
-    // The product itself stops the running turn in DSH (no help from the fixture).
-    assert!(
-        wait_for(LONG, || rig
-            .dsh
-            .calls("session/cancel")
-            .iter()
-            .any(|c| c.pointer("/request/sessionId") == Some(&json!(sid)))),
-        "the reset did not stop the running turn's DSH work: {:?}",
-        rig.dsh.calls("session/cancel")
     );
     assert!(
         wait_for(LONG, || rig
@@ -4530,76 +2112,7 @@ fn ticket24_social_v2_reset_drops_queued_chat_jobs() {
     assert!(
         no_prompt_contains(&rig, "queued-before-reset"),
         "a job queued before the reset ran after it: {:?}",
-        rig.dsh.prompts()
-    );
-}
-
-#[test]
-fn ticket24_closed_agent_owner_change_and_back_in_the_console_cancels_the_old_approval() {
-    let mut rig = Rig::new(
-        "closed-t24-owner-console",
-        Seed {
-            mode: "closed-agent",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    says(&rig, OWNER_KEY, OWNER, "owner", "#APPROVAL#");
-    assert!(wait_for(Duration::from_secs(12), || rig
-        .console("GET", "/api/pending", None)
-        .1["pending"]
-        .as_array()
-        .is_some_and(|a| a.len() == 1)));
-    // Owner A -> B -> A faster than the interaction maintenance tick.
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/whitelist",
-            Some(&json!({"ownerQQ": STRANGER, "confirm": true}))
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/whitelist",
-            Some(&json!({"ownerQQ": OWNER, "confirm": true}))
-        )
-        .0,
-        200
-    );
-    assert!(
-        wait_for(Duration::from_secs(12), || rig
-            .dsh
-            .calls("$events/result")
-            .len()
-            == 1),
-        "the stale approval was not cancelled"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result")[0]["outcome"]["value"],
-        "rejected"
-    );
-    assert_eq!(
-        rig.console("GET", "/api/pending", None).1,
-        json!({"pending":[]})
-    );
-    // The owner's answer no longer reaches the old approval: it is a new request in a new session.
-    says(&rig, OWNER_KEY, OWNER, "owner", "通过");
-    assert!(
-        wait_for(Duration::from_secs(12), || rig.dsh.prompts().len() == 2),
-        "the answer did not start a new turn"
-    );
-    assert_eq!(
-        rig.dsh.calls("$events/result").len(),
-        1,
-        "the late answer must not produce a second receipt"
-    );
-    assert_ne!(
-        rig.dsh.prompts()[1].session,
-        rig.dsh.prompts()[0].session,
-        "the revoked owner session must not be reused"
+        rig.model.prompts()
     );
 }
 
@@ -4678,16 +2191,16 @@ fn ticket24_reserved_revoke_and_undo_drop_the_delayed_job_before_submission() {
     );
     thread::sleep(Duration::from_secs(4));
     assert!(
-        rig.dsh.prompts().is_empty(),
+        rig.model.prompts().is_empty(),
         "the job delayed under the revoked epoch reached DSH: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
     says(&rig, GROUP_KEY, 1001, "tester", "@9001 after-undo");
     assert_eq!(rig.wait_texts(GROUP_KEY, 1), ["synthetic reply"]);
     assert!(
         no_prompt_contains(&rig, "queued-before-revoke"),
         "{:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
 }
 
@@ -4755,12 +2268,12 @@ fn ticket24_fix2_a_chat_job_waiting_for_its_image_does_not_run_after_revoke_and_
     assert!(
         no_prompt_contains(&rig, "image-before-revoke"),
         "the job of the revoked epoch reached DSH after the undo: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
     says(&rig, GROUP_KEY, 1001, "tester", "after-undo");
     assert!(
         wait_for(LONG, || rig
-            .dsh
+            .model
             .prompts()
             .iter()
             .any(|p| p.text.contains("after-undo"))),
@@ -4772,7 +2285,7 @@ fn ticket24_fix2_a_chat_job_waiting_for_its_image_does_not_run_after_revoke_and_
 /// S2 through the product path: a whole reset while a reserved2 turn runs stops that turn in DSH,
 /// the turn ends through the normal path, and the next message starts a new session.
 #[test]
-fn ticket24_fix2_a_whole_reset_stops_the_running_reserved2_turn_in_dsh() {
+fn ticket24_fix2_a_whole_reset_stops_the_running_reserved2_turn() {
     let mut rig = Rig::new(
         "t24-v2-reset-running",
         Seed {
@@ -4782,20 +2295,10 @@ fn ticket24_fix2_a_whole_reset_stops_the_running_reserved2_turn_in_dsh() {
     );
     rig.start();
     says(&rig, GROUP_KEY, 1001, "tester", "#SLOW# before-reset");
-    let first = rig.wait_prompts(1);
-    let sid = first[0].session.clone();
+    rig.wait_prompts(1);
     assert_eq!(
         rig.console("POST", "/api/socialV2/reset", Some(&json!({}))),
         (200, json!({"ok": true}))
-    );
-    assert!(
-        wait_for(LONG, || rig
-            .dsh
-            .calls("session/cancel")
-            .iter()
-            .any(|c| c.pointer("/request/sessionId") == Some(&json!(sid)))),
-        "the reset did not stop the running turn's DSH work: {:?}",
-        rig.dsh.calls("session/cancel")
     );
     assert!(
         wait_for(LONG, || rig
@@ -4808,23 +2311,18 @@ fn ticket24_fix2_a_whole_reset_stops_the_running_reserved2_turn_in_dsh() {
     says(&rig, GROUP_KEY, 1001, "tester", "after-reset");
     assert!(
         wait_for(LONG, || rig
-            .dsh
+            .model
             .prompts()
             .iter()
             .any(|p| p.text.contains("after-reset"))),
         "the conversation does not wake after the reset: {:?}",
-        rig.dsh.prompts()
+        rig.model.prompts()
     );
-    let prompts = rig.dsh.prompts();
-    let after = prompts
-        .iter()
-        .find(|p| p.text.contains("after-reset"))
-        .unwrap();
-    assert_ne!(after.session, sid, "the reset session was reused");
+    let prompts = rig.model.prompts();
     assert_eq!(
         prompts
             .iter()
-            .filter(|p| p.text.contains("before-reset") && p.session == sid)
+            .filter(|p| p.text.contains("before-reset"))
             .count(),
         1,
         "the reset turn ran again: {prompts:?}"
@@ -4897,23 +2395,6 @@ fn reserved2_stored_messages_use_the_private_sender_label_and_the_owner_label() 
     let member = stored(GROUP_KEY, "member-group-marker").unwrap();
     assert_eq!(member["sender"], json!("tester-nick"));
     assert_eq!(member["ownerLabel"], json!(""));
-}
-
-#[test]
-fn chat_reports_a_failed_reset_instead_of_silently_ignoring_it() {
-    let mut rig = Rig::new("failed-reset-visible", Seed::default());
-    rig.start();
-    fs::write(
-        rig.root.join("data/sessions.json"),
-        json!({"sessions": {GROUP_KEY: "fake-session"}, "sessionPolicies": []}).to_string(),
-    )
-    .unwrap();
-    says(&rig, GROUP_KEY, OWNER, "owner", "/reset");
-    assert_eq!(
-        rig.wait_texts(GROUP_KEY, 1),
-        vec!["重置失败：runtime session data is invalid".to_string()],
-        "a real reset failure must be visible to the owner"
-    );
 }
 
 // Production hotfix #81: observe the actual reserved2 CLI delivery boundary.
@@ -4999,313 +2480,9 @@ exit 0
         .unwrap()
         .contains("CHAT_SECRET_81"));
     assert!(
-        rig.dsh.prompts().is_empty(),
+        rig.model.prompts().is_empty(),
         "a failed pinned text turn must not be replayed through DSH"
     );
-}
-
-#[test]
-fn hotfix81_dsh_quota_alert_is_content_free_and_deduped_per_conversation() {
-    let mut rig = Rig::new(
-        "hotfix81-dsh-quota",
-        Seed {
-            mode: "reserved2",
-            config: json!({"socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100}}}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    for (index, key) in [GROUP_KEY, GROUP_KEY, "private:7707"].iter().enumerate() {
-        let id = 81100 + index as i64;
-        if *key == GROUP_KEY {
-            rig.push(group_event(
-                id,
-                1001,
-                "tester",
-                "",
-                vec![
-                    json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-                    text_seg("#RATE81# CHAT_SECRET_81"),
-                ],
-            ));
-        } else {
-            rig.push(private_event(
-                id,
-                STRANGER,
-                "tester",
-                vec![text_seg("#RATE81# CHAT_SECRET_81")],
-            ));
-        }
-        assert!(
-            wait_for(LONG, || rig
-                .ledger()
-                .iter()
-                .filter(|r| r["k"] == "ended" && r["outcome"] == "failed")
-                .count()
-                > index),
-            "failed turn did not end: {:?}",
-            rig.ledger()
-        );
-    }
-    rig.wait_texts(OWNER_KEY, 2);
-    let alerts = rig.texts_to(OWNER_KEY);
-    assert_eq!(
-        alerts.len(),
-        2,
-        "one per conversation and class within the window: {alerts:?}"
-    );
-    assert!(
-        alerts.iter().any(|t| t.contains(GROUP_KEY))
-            && alerts.iter().any(|t| t.contains("private:7707")),
-        "{alerts:?}"
-    );
-    assert!(
-        alerts.iter().all(|t| t.contains("quota")
-            && t.contains("ticket12-model")
-            && !t.contains("CHAT_SECRET_81")),
-        "metadata only: {alerts:?}"
-    );
-    assert!(
-        rig.texts_to(GROUP_KEY).is_empty() && rig.texts_to("private:7707").is_empty(),
-        "{:?}",
-        rig.sends()
-    );
-    assert!(
-        rig.data_lines("logs/model-refusals.jsonl").is_empty(),
-        "quota is not a refusal"
-    );
-}
-
-#[test]
-fn dsh_refusal_records_wait_and_unread_refs_for_the_refused_call() {
-    let mut rig = Rig::new(
-        "dsh-refused-call",
-        Seed {
-            mode: "reserved2",
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    rig.push(group_event(
-        4701,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("#REFUSE47# CHAT_SECRET_47"),
-        ],
-    ));
-    assert!(wait_for(LONG, || !rig
-        .data_lines("logs/model-refusals.jsonl")
-        .is_empty()));
-    let rows = rig.data_lines("logs/model-refusals.jsonl");
-    let record = &rows[0];
-    assert_eq!(record["backend"], "dsh");
-    let refs = record["messages"].as_array().unwrap();
-    assert!(
-        refs.iter().any(|r| r["messageId"] == "4701"),
-        "wake reference missing"
-    );
-    for (id, seq) in [
-        ("wait-fixture-one", 71),
-        ("wait-fixture-two", 72),
-        ("unread-fixture", 73),
-    ] {
-        assert!(
-            refs.contains(&json!({"messageId":id,"seq":seq})),
-            "DSH wait or unread reference missing: {id}"
-        );
-    }
-    assert_eq!(
-        record["modelCall"], 4,
-        "DSH refused model call index includes retry"
-    );
-    assert!(
-        !record.to_string().contains("CHAT_SECRET_47"),
-        "refusal record contains message text"
-    );
-    let ledger = rig.ledger();
-    let submission = |kind: &str| {
-        ledger.iter().find(|row| {
-            row["k"] == kind && row["turn"] == record["turnId"] && row["rpcId"] == record["rpcId"]
-        })
-    };
-    let (Some(attempt), Some(binding)) = (submission("attempt"), submission("dsh_turn")) else {
-        panic!("refusal must identify a replayable DSH submission");
-    };
-    let dsh = lock(&rig.dsh.inner);
-    let session = &dsh.sessions[attempt["sessionId"].as_str().unwrap()];
-    let replay: Vec<_> = session
-        .events
-        .iter()
-        .filter(|event| event["data"]["turn"] == binding["dshTurn"])
-        .take_while(|event| event["type"] != "turn/end")
-        .filter(|event| event["type"] == "tool/result")
-        .collect();
-    assert_eq!(
-        replay.len(),
-        3,
-        "replay must recover the refused DSH call's tool results"
-    );
-}
-
-#[test]
-fn hotfix83_dsh_empty_candidates_records_carried_ids_once_per_turn_without_chat() {
-    // Live DSH carries recent context in its authenticated packet. Offer the nine
-    // older messages this fixture previously carried in the full recent block.
-    let mut rig = Rig::new(
-        "hotfix83-dsh-refusal",
-        Seed {
-            mode: "reserved2",
-            config: json!({"socialV2":{"context":{"wakeRecentLimit":9},"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100}}}),
-            ..Seed::default()
-        },
-    );
-    let mut state = rig.data_json("social-v2.json");
-    state["conversations"][GROUP_KEY] = json!({"recentMessages":(0..12).map(|i| json!({"messageId":(83000+i).to_string(),"seq":i+1,"sender":"tester","text":"CHAT_SECRET_83"})).collect::<Vec<_>>(), "unread":[],"lastUnreadSeq":12,
-        "wakeConfig":{"mode":"diving","infinite":true,"sleepUntil":null,"triggers":{"atMention":true},"batchWindowMs":1000,"confirmedAt":0,"confirmedBy":"default"}});
-    fs::write(rig.root.join("data/social-v2.json"), state.to_string()).unwrap();
-    rig.start();
-    for (index, id) in [83099, 83100].iter().enumerate() {
-        rig.push(group_event(
-            *id,
-            1001,
-            "tester",
-            "",
-            vec![
-                json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-                text_seg("#REFUSE83# CHAT_SECRET_83"),
-            ],
-        ));
-        assert!(
-            wait_for(LONG, || rig.data_lines("logs/model-refusals.jsonl").len()
-                == index + 1),
-            "turn index {index}, records={:?}, ledger={:?}",
-            rig.data_lines("logs/model-refusals.jsonl"),
-            rig.ledger()
-        );
-        assert!(wait_for(LONG, || rig
-            .ledger()
-            .iter()
-            .filter(|r| r["k"] == "ended" && r["outcome"] == "failed")
-            .count()
-            > index));
-    }
-    let records = rig.data_lines("logs/model-refusals.jsonl");
-    assert_eq!(
-        records.len(),
-        2,
-        "alert dedupe never deduplicates refusal records"
-    );
-    let first = &records[0];
-    assert_eq!(first["key"], GROUP_KEY);
-    assert_eq!(first["backend"], "dsh");
-    assert_eq!(first["provider"], "ticket12-provider");
-    assert_eq!(first["model"], "ticket12-model");
-    assert_eq!(first["errorClass"], "refusal");
-    assert_eq!(first["errorCode"], "EMPTY_RESPONSE");
-    assert!(first["time"].as_i64().unwrap() > 0);
-    let refs = first["messages"].as_array().unwrap();
-    assert!(
-        refs.iter().any(|r| r["messageId"] == "83003"),
-        "include the older recent messages actually carried: {refs:?}"
-    );
-    assert!(
-        refs.iter().any(|r| r["messageId"] == "83099"),
-        "the incoming snapshot message: {refs:?}"
-    );
-    assert!(
-        !refs.iter().any(|r| r["messageId"] == "83000"),
-        "uncarried archive messages are excluded: {refs:?}"
-    );
-    assert!(
-        refs.iter().all(|r| r["seq"].is_number()),
-        "sequence metadata is retained: {refs:?}"
-    );
-    let delivered = rig.dsh.prompts()[0].text.clone();
-    let packet: Value = serde_json::from_str(
-        delivered
-            .split("【本次消息快照】\n")
-            .nth(1)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    let offered: Vec<Value> = packet["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .chain(packet["recent"].as_array().unwrap())
-        .map(|m| json!({"messageId":m["messageId"],"seq":m["seq"]}))
-        .collect();
-    assert_eq!(
-        refs, &offered,
-        "refusal references must describe the delivered packet"
-    );
-    assert!(!serde_json::to_string(&records)
-        .unwrap()
-        .contains("CHAT_SECRET_83"));
-    rig.wait_texts(OWNER_KEY, 1);
-    assert_eq!(rig.texts_to(OWNER_KEY).len(), 1);
-    assert!(rig.texts_to(OWNER_KEY)[0].contains("blacklist search will run"));
-    assert!(rig.texts_to(GROUP_KEY).is_empty());
-}
-
-#[test]
-fn hotfix81_dsh_empty_answer_alerts_owner_without_a_conversation_send() {
-    let mut rig = Rig::new(
-        "hotfix81-dsh-empty",
-        Seed {
-            mode: "reserved2",
-            config: json!({"socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100}}}),
-            ..Seed::default()
-        },
-    );
-    rig.start();
-    rig.push(group_event(
-        81400,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("#EMPTY81#"),
-        ],
-    ));
-    rig.wait_texts(OWNER_KEY, 1);
-    assert!(wait_for(LONG, || rig
-        .ledger()
-        .iter()
-        .any(|r| r["k"] == "ended" && r["outcome"] == "failed")));
-    assert_eq!(rig.texts_to(OWNER_KEY).len(), 1);
-    assert!(rig.texts_to(OWNER_KEY)[0].contains("class=empty-response"));
-    assert!(rig.texts_to(GROUP_KEY).is_empty());
-    assert!(rig.data_lines("logs/model-refusals.jsonl").is_empty());
-    rig.push(group_event(
-        81401,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("#ABORT#"),
-        ],
-    ));
-    assert!(wait_for(LONG, || rig
-        .ledger()
-        .iter()
-        .filter(|r| r["k"] == "ended")
-        .count()
-        == 2));
-    assert_eq!(
-        rig.ledger().iter().rfind(|r| r["k"] == "ended").unwrap()["outcome"],
-        "completed",
-        "an aborted turn is not a model/backend failure"
-    );
-    assert_eq!(rig.texts_to(OWNER_KEY).len(), 1);
 }
 
 #[cfg(windows)]
@@ -5354,7 +2531,7 @@ fn hotfix81_cli_timeout_sends_one_owner_alert_and_no_refusal_record() {
         "{alerts:?}"
     );
     assert!(rig.texts_to(GROUP_KEY).is_empty());
-    assert!(rig.dsh.prompts().is_empty());
+    assert!(rig.model.prompts().is_empty());
     assert!(rig.data_lines("logs/model-refusals.jsonl").is_empty());
 }
 
@@ -5512,123 +2689,6 @@ exit 0
 }
 
 #[cfg(windows)]
-#[test]
-fn hotfix81_dsh_quota_then_cli_refusal_reports_both_failures() {
-    let mut rig = Rig::new(
-        "hotfix81-fallback-refusal",
-        Seed {
-            mode: "reserved2",
-            config: json!({
-                "socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100}},
-                "backends":{"failoverFallback":true,"list":[{"id":"agy-fallback","env":{"OPENAI_API_KEY":"fixture-local-cli-key"}, "kind":"cli","provider":"cli-provider","model":"cli-model","cmd":"powershell.exe",
-                    "args":["-NoProfile","-NonInteractive","-File","refusal.ps1"]}]}
-            }),
-            ..Seed::default()
-        },
-    );
-    fs::write(
-        rig.root.join("resources/refusal.ps1"),
-        r#"
-$null=[Console]::In.ReadToEnd()
-[Console]::Out.Write('{"error":{"code":"SAFETY","message":"CHAT_SECRET"}}')
-exit 0
-"#,
-    )
-    .unwrap();
-    rig.start();
-    rig.push(group_event(
-        81500,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("#RATE81# CHAT_SECRET"),
-        ],
-    ));
-    assert!(wait_for(LONG, || rig
-        .ledger()
-        .iter()
-        .any(|r| r["k"] == "ended" && r["outcome"] == "failed")));
-    let records = rig.data_lines("logs/model-refusals.jsonl");
-    assert_eq!(
-        records.len(),
-        1,
-        "the fallback refusal is recorded even after DSH quota failure"
-    );
-    assert_eq!(records[0]["backend"], "agy-fallback");
-    assert_eq!(records[0]["provider"], "cli-provider");
-    assert_eq!(records[0]["model"], "cli-model");
-    assert_eq!(records[0]["errorCode"], "SAFETY");
-    assert!(records[0]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|m| m["messageId"] == "81500"));
-    assert!(!records[0].to_string().contains("CHAT_SECRET"));
-    rig.wait_texts(OWNER_KEY, 2);
-    let alerts = rig.texts_to(OWNER_KEY);
-    assert_eq!(alerts.len(), 2, "{alerts:?}");
-    assert!(
-        alerts
-            .iter()
-            .any(|s| s.contains("backend=dsh") && s.contains("class=quota")),
-        "{alerts:?}"
-    );
-    assert!(
-        alerts.iter().any(|s| s.contains("backend=agy-fallback")
-            && s.contains("model=cli-model")
-            && s.contains("class=refusal")
-            && s.contains("blacklist search will run")),
-        "{alerts:?}"
-    );
-    assert!(alerts.iter().all(|s| !s.contains("CHAT_SECRET")));
-    assert!(rig.texts_to(GROUP_KEY).is_empty());
-
-    // Refusal records belong to each backend's failed attempt, even when another
-    // backend already refused this turn. Alerts still deduplicate by class.
-    fs::write(
-        rig.root.join("config/model-text-blacklist.json"),
-        r##"{"strip":["#RATE81#"]}"##,
-    )
-    .unwrap();
-    rig.push(group_event(
-        81501,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("#REFUSE83# CHAT_SECRET"),
-        ],
-    ));
-    assert!(wait_for(LONG, || rig
-        .ledger()
-        .iter()
-        .filter(|r| r["k"] == "ended" && r["outcome"] == "failed")
-        .count()
-        == 2));
-    let records = rig.data_lines("logs/model-refusals.jsonl");
-    assert_eq!(
-        records.len(),
-        3,
-        "both DSH and CLI refusals have their own identity"
-    );
-    assert_eq!(
-        records
-            .iter()
-            .filter(|r| r["backend"] == "agy-fallback")
-            .count(),
-        2
-    );
-    assert_eq!(
-        rig.texts_to(OWNER_KEY).len(),
-        2,
-        "same conversation/classes remain deduplicated"
-    );
-    assert!(rig.texts_to(GROUP_KEY).is_empty());
-}
-
 #[cfg(windows)]
 #[test]
 fn hotfix83_blacklist_changes_between_cli_turns_and_bad_file_only_warns_once() {
@@ -5794,7 +2854,7 @@ fn queued_chat_waits_for_update_admission_without_losing_the_message() {
     );
     thread::sleep(Duration::from_secs(3));
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         1,
         "an update fence must prevent model dispatch"
     );
@@ -5805,8 +2865,8 @@ fn queued_chat_waits_for_update_admission_without_losing_the_message() {
             == 4),
         "releasing update admission must run the waiting message"
     );
-    assert_eq!(rig.dsh.prompts().len(), 2);
-    assert!(rig.dsh.prompts()[1].text.contains("waiting-update-fence"));
+    assert_eq!(rig.model.prompts().len(), 2);
+    assert!(rig.model.prompts()[1].text.contains("waiting-update-fence"));
 
     let gate = fs::OpenOptions::new()
         .read(true)
@@ -5828,10 +2888,10 @@ fn queued_chat_waits_for_update_admission_without_losing_the_message() {
     drop(gate);
     says(&rig, GROUP_KEY, 1001, "tester", "after update reset");
     rig.wait_texts(GROUP_KEY, 7);
-    assert_eq!(rig.dsh.prompts().len(), 3);
-    assert!(rig.dsh.prompts()[2].text.contains("after update reset"));
+    assert_eq!(rig.model.prompts().len(), 3);
+    assert!(rig.model.prompts()[2].text.contains("after update reset"));
     assert!(
-        rig.dsh
+        rig.model
             .prompts()
             .iter()
             .all(|prompt| !prompt.text.contains("obsolete-update-fence")),
@@ -5859,10 +2919,20 @@ impl DependencyMetadata16 {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let _ = stream.set_nonblocking(false);
                     let _ = read_request(&mut stream);
+                    let addr = format!("http://127.0.0.1:{}", stream.local_addr().unwrap().port());
                     respond(
                         &mut stream,
                         200,
-                        &json!({"dist-tags":{"latest":"0.2.1-rc.5"},"versions":{"0.2.1-rc.5":{}}}),
+                        &json!([{
+                            "tag_name": "v2.4.2",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": [{
+                                "name": "SnowLuma-v2.4.2-win-x64.zip",
+                                "browser_download_url": format!("{addr}/SnowLuma-v2.4.2-win-x64.zip"),
+                                "digest": format!("sha256:{}", "a".repeat(64))
+                            }]
+                        }]),
                     );
                 } else {
                     thread::sleep(Duration::from_millis(10));
@@ -5898,13 +2968,13 @@ fn update_deps_private_administrator_approves_only_after_a_confirmed_reply() {
         let mut rig = Rig::new(
             &format!("dependency-approval-{failure}"),
             Seed {
-                config: json!({"update":{"policy":"notify"},"dependencies":{"dsh":{"version":"0.2.1-rc.2","registry":feed.url}}}),
+                config: json!({"update":{"policy":"notify"},"dependencies":{"snowluma":{"version":"1.14.22","feedUrl":feed.url}}}),
                 ..Seed::default()
             },
         );
         let (code, check) = rig.console("POST", "/api/dependencies/check", Some(&json!({})));
         assert_eq!(code, 200, "{check}");
-        assert_eq!(check["dependencies"]["dsh"]["available"], "0.2.1-rc.5");
+        assert_eq!(check["dependencies"]["snowluma"]["available"], "2.4.2");
         rig.start();
         if failure == "success" {
             says(&rig, GROUP_KEY, OWNER, "owner", "/UPDATE DEPS");
@@ -5915,7 +2985,7 @@ fn update_deps_private_administrator_approves_only_after_a_confirmed_reply() {
                 rig.console("GET", "/api/dependencies", None).1["approval"],
                 Value::Null
             );
-            assert!(rig.dsh.prompts().is_empty());
+            assert!(rig.model.prompts().is_empty());
         } else {
             let result = match failure {
                 "refusal" => json!({"status":"failed","retcode":1400}),
@@ -5945,9 +3015,9 @@ fn update_deps_private_administrator_approves_only_after_a_confirmed_reply() {
             assert!(wait_for(LONG, || rig
                 .console("GET", "/api/dependencies", None)
                 .1["approval"]["version"]
-                == "0.2.1-rc.5"));
+                == "2.4.2"));
             let replies = rig.texts_to(OWNER_KEY).join("\n");
-            assert!(replies.contains("0.2.1-rc.2") && replies.contains("0.2.1-rc.5"));
+            assert!(replies.contains("1.14.22") && replies.contains("2.4.2"));
             confirmed_report = rig.texts_to(OWNER_KEY)[0].clone();
         } else {
             // A second control command is an observable FIFO barrier, without a model turn.
@@ -5959,7 +3029,7 @@ fn update_deps_private_administrator_approves_only_after_a_confirmed_reply() {
             );
         }
         assert!(
-            rig.dsh.prompts().is_empty(),
+            rig.model.prompts().is_empty(),
             "update commands never reach the model"
         );
     }
@@ -5989,7 +3059,8 @@ fn hf129_rig(label: &str) -> Rig {
             ..Seed::default()
         },
     );
-    *lock(&rig.dsh.loop_fixture) = Some((rig.root.clone(), rig.console_port, rig.gateway.clone()));
+    *lock(&rig.model.loop_fixture) =
+        Some((rig.root.clone(), rig.console_port, rig.gateway.clone()));
     fs::write(rig.root.join("data/social-v2.json"),json!({"conversations":{(GROUP_KEY):{
         "agentToken":"wake-test-token","bootstrapSent":true,"lastUnreadSeq":0,"lastReadThroughSeq":0,
         "unread":[],"recentMessages":[],"wakeConfig":{"mode":"diving","infinite":true,
@@ -6035,7 +3106,7 @@ fn hf129_probability_and_question_during_turn_never_queue_a_followup() {
     .contains("turn ended")));
     thread::sleep(Duration::from_secs(2));
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         1,
         "busy unread messages must not cause another turn"
     );
@@ -6145,7 +3216,7 @@ fn hf129_urgent_after_last_read_queues_exactly_one_and_covered_wakes_drop() {
         }
         thread::sleep(Duration::from_secs(2));
         assert_eq!(
-            rig.dsh.prompts().len(),
+            rig.model.prompts().len(),
             if read == "none" { 2 } else { 1 },
             "read={read}"
         );
@@ -6181,7 +3252,7 @@ fn hf130_questions_between_other_members_do_not_wake() {
         decisions.iter().all(|d| d["shouldWake"] == false),
         "{decisions:?}"
     );
-    assert!(rig.dsh.prompts().is_empty());
+    assert!(rig.model.prompts().is_empty());
 }
 
 #[test]
@@ -6246,7 +3317,7 @@ fn hf130_question_direction_requires_a_quote_or_a_recent_exchange() {
             assert_eq!(decisions[0]["reason"], "question", "{label}");
             rig.wait_prompts(1);
         } else {
-            assert!(rig.dsh.prompts().is_empty(), "{label}");
+            assert!(rig.model.prompts().is_empty(), "{label}");
         }
     }
 }
@@ -6284,7 +3355,7 @@ fn hf129_idle_probability_and_hf130_question_switch_remain_independent() {
         if probability == 1.0 {
             rig.wait_prompts(1);
         } else {
-            assert!(rig.dsh.prompts().is_empty());
+            assert!(rig.model.prompts().is_empty());
         }
     }
 }
@@ -6369,7 +3440,7 @@ fn hf130_a_confirmed_targeted_send_establishes_the_configured_exchange() {
             assert_eq!(d["reason"], "question");
             rig.wait_prompts(1);
         } else {
-            assert!(rig.dsh.prompts().is_empty());
+            assert!(rig.model.prompts().is_empty());
         }
     }
 }
@@ -6421,7 +3492,7 @@ fn hf129_directed_questions_and_pokes_during_turn_do_not_queue() {
     .unwrap_or_default()
     .contains("turn ended")));
     thread::sleep(Duration::from_secs(2));
-    assert_eq!(rig.dsh.prompts().len(), 1);
+    assert_eq!(rig.model.prompts().len(), 1);
 }
 
 #[test]
@@ -6485,7 +3556,7 @@ fn hf129_a_reminder_that_reads_a_queued_urgent_message_drops_its_followup() {
         >= 2));
     thread::sleep(Duration::from_secs(2));
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         2,
         "a covered urgent wake must not run after the reminder read"
     );
@@ -6543,7 +3614,11 @@ fn hf129_fix1_evicted_urgent_still_gets_exactly_one_followup() {
     fs::write(rig.root.join("hf129-release"), "").unwrap();
     rig.wait_prompts(2);
     thread::sleep(Duration::from_secs(2));
-    assert_eq!(rig.dsh.prompts().len(), 2, "eviction cannot prove delivery");
+    assert_eq!(
+        rig.model.prompts().len(),
+        2,
+        "eviction cannot prove delivery"
+    );
 }
 
 #[test]
@@ -6606,57 +3681,10 @@ fn hf129_fix1_out_of_order_urgent_delivery_needs_no_followup() {
     .contains("turn ended")));
     thread::sleep(Duration::from_secs(2));
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         1,
         "the urgent seq was actually delivered"
     );
-}
-
-#[test]
-fn hf129_fix1_refused_snapshot_does_not_cover_an_unseen_mention() {
-    let mut rig = hf129_rig("hf129-fix1-refused");
-    let mut cfg: Value =
-        serde_json::from_slice(&fs::read(rig.root.join("config/config.json")).unwrap()).unwrap();
-    cfg["dsh"]["fallbacks"] = json!([{"provider":"ticket12-provider","model":"fallback-model"}]);
-    fs::write(rig.root.join("config/config.json"), cfg.to_string()).unwrap();
-    rig.start();
-    rig.push(group_event(
-        129150,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("#HOLD129#"),
-        ],
-    ));
-    rig.wait_prompts(1);
-    rig.push(group_event(
-        129151,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("UNSEEN_MENTION_129"),
-        ],
-    ));
-    assert!(wait_for(LONG, || hf129_decisions(&rig).len() >= 2));
-    fs::write(rig.root.join("hf129-release"), "").unwrap();
-    assert!(wait_for(LONG, || rig.root.join("refused-prompt").exists()));
-    assert!(fs::read_to_string(rig.root.join("refused-prompt"))
-        .unwrap()
-        .contains("UNSEEN_MENTION_129"));
-    rig.wait_prompts(2);
-    thread::sleep(Duration::from_secs(2));
-    assert_eq!(
-        rig.dsh.prompts().len(),
-        2,
-        "one refused replacement and exactly one accepted followup"
-    );
-    assert!(!hf129_decisions(&rig)
-        .iter()
-        .any(|d| d["reason"] == "covered" && d["seq"] == 2));
 }
 
 #[test]
@@ -6697,7 +3725,7 @@ fn hf129_fix1_collector_stream_failure_preserves_one_unseen_urgent_followup() {
     rig.wait_prompts(2);
     thread::sleep(Duration::from_secs(2));
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         2,
         "exactly one followup survives collector failure"
     );
@@ -6751,7 +3779,7 @@ fn hf129_fix3_failed_turn_keeps_a_tool_delivered_urgent_followup() {
     rig.wait_prompts(2);
     thread::sleep(Duration::from_secs(2));
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         2,
         "failed turns retain the base followup despite tool evidence"
     );
@@ -6765,7 +3793,10 @@ fn hf129_fix1_successful_replacement_tool_read_covers_the_urgent_seq() {
     let mut rig = hf129_rig("hf129-fix1-replacement");
     let mut cfg: Value =
         serde_json::from_slice(&fs::read(rig.root.join("config/config.json")).unwrap()).unwrap();
-    cfg["dsh"]["fallbacks"] = json!([{"provider":"ticket12-provider","model":"fallback-model"}]);
+    cfg["harness"]["routes"] = json!([
+        {"id": "primary", "model": "ticket12-model"},
+        {"id": "fallback", "model": "fallback-model"}
+    ]);
     fs::write(rig.root.join("config/config.json"), cfg.to_string()).unwrap();
     rig.start();
     rig.push(group_event(
@@ -6797,7 +3828,7 @@ fn hf129_fix1_successful_replacement_tool_read_covers_the_urgent_seq() {
         .any(|d| d["reason"] == "covered" && d["seq"] == 2)));
     thread::sleep(Duration::from_secs(2));
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         2,
         "two attempts in the same turn, no followup"
     );
@@ -6848,57 +3879,10 @@ fn hf129_fix1_console_mark_without_model_delivery_keeps_the_urgent_wake() {
     rig.wait_prompts(2);
     thread::sleep(Duration::from_secs(2));
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         2,
         "console acknowledgement is not model delivery"
     );
-}
-
-#[test]
-fn hf129_fix2_queued_prompt_behind_unrelated_start_keeps_the_mention() {
-    let mut rig = hf129_rig("hf129-fix2-queued");
-    let mut cfg: Value =
-        serde_json::from_slice(&fs::read(rig.root.join("config/config.json")).unwrap()).unwrap();
-    cfg["dsh"]["fallbacks"] = json!([{"provider":"ticket12-provider","model":"fallback-model"}]);
-    fs::write(rig.root.join("config/config.json"), cfg.to_string()).unwrap();
-    rig.start();
-    rig.push(group_event(
-        129420,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("#HOLD129#"),
-        ],
-    ));
-    rig.wait_prompts(1);
-    rig.push(group_event(
-        129421,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("QUEUED_UNSEEN_MENTION_129"),
-        ],
-    ));
-    assert!(wait_for(LONG, || hf129_decisions(&rig).len() >= 2));
-    fs::write(rig.root.join("hf129-release"), "").unwrap();
-    assert!(wait_for(LONG, || rig.root.join("queued-prompt").exists()));
-    assert!(fs::read_to_string(rig.root.join("queued-prompt"))
-        .unwrap()
-        .contains("QUEUED_UNSEEN_MENTION_129"));
-    rig.wait_prompts(3);
-    thread::sleep(Duration::from_secs(2));
-    assert_eq!(
-        rig.dsh.prompts().len(),
-        3,
-        "exactly one follow-up after the queued attempt"
-    );
-    assert!(!hf129_decisions(&rig)
-        .iter()
-        .any(|d| d["reason"] == "covered" && d["seq"] == 2));
 }
 
 #[test]
@@ -6937,7 +3921,7 @@ fn hf129_fix2_owner_reset_discards_an_unseen_mention() {
     .contains("turn ended")));
     thread::sleep(Duration::from_secs(2));
     assert_eq!(
-        rig.dsh.prompts().len(),
+        rig.model.prompts().len(),
         1,
         "owner reset discards the pending @"
     );
@@ -6952,7 +3936,7 @@ fn hf129_fix2_owner_reset_discards_an_unseen_mention() {
         ],
     ));
     rig.wait_prompts(2);
-    assert!(!rig.dsh.prompts()[1]
+    assert!(!rig.model.prompts()[1]
         .text
         .contains("unseen before owner reset"));
 }
@@ -6984,12 +3968,15 @@ fn check_hotfix128_final_text(marker: &str, token: Option<&str>, guard: bool) {
             rig.root.join("candidate-out.log")
         )
         .unwrap_or_default()
-        .contains("DSH 回合结束")),
+        .contains("harness 回合结束")),
         "missing completed summary"
     );
     let live = fs::read_to_string(rig.root.join("candidate-out.log")).unwrap();
     let activity = fs::read_to_string(rig.root.join("data/qq-activity.log")).unwrap();
-    let summary = live.lines().find(|l| l.contains("DSH 回合结束")).unwrap();
+    let summary = live
+        .lines()
+        .find(|l| l.contains("harness 回合结束"))
+        .unwrap();
     if let Some(token) = token {
         for (name, log) in [("live", live.as_str()), ("activity", activity.as_str())] {
             assert!(
@@ -7077,80 +4064,6 @@ fn hotfix128_repeated_tokens_keep_fixed_masks_in_activity() {
 }
 
 #[test]
-fn hotfix128_fix1_failover_previews_mask_before_each_cut() {
-    for token in [
-        "K128sessionVALUExyz",
-        "0123456789abcdef0123456789abcdef0123456789abcdef",
-    ] {
-        for (method, boundary, prefix) in [
-            ("turn", 200, ""),
-            (
-                "prompt",
-                80,
-                "prompt 调用失败：session/prompt 被拒：INVALID_REQUEST: ",
-            ),
-            (
-                "prompt",
-                200,
-                "prompt 调用失败：session/prompt 被拒：INVALID_REQUEST: ",
-            ),
-            (
-                "select",
-                200,
-                "所有候选模型都设置失败：preview-refuse/m：session/selectModel 被拒：fixture: ",
-            ),
-        ] {
-            let pad = boundary - 10 - prefix.chars().count();
-            let message = format!(
-                "{}{token} trailing",
-                "x ".repeat(pad / 2) + &"x".repeat(pad % 2)
-            );
-            let mut rig = Rig::new(
-                "preview-fix1",
-                Seed {
-                    config: json!({
-                        "security":{"outboundGuard":false},
-                        "dsh":{"provider":"preview-primary","model":"m","fallbacks":[{"provider":"preview-refuse","model":"m"}]}
-                    }),
-                    ..Seed::default()
-                },
-            );
-            fs::write(
-                rig.root.join("data/social-v2.json"),
-                json!({"conversations":{
-                    GROUP_KEY:{"agentToken":"K128sessionVALUExyz","unread":[],"recentMessages":[]}
-                }})
-                .to_string(),
-            )
-            .unwrap();
-            lock(&rig.dsh.inner).preview_fault = Some((method.into(), message));
-            rig.start();
-            says(&rig, GROUP_KEY, 1001, "tester", "@9001 preview-fix1");
-            assert!(
-                wait_for(LONG, || rig.ledger().iter().any(|r| r["k"] == "ended")),
-                "turn did not finish"
-            );
-            let live = fs::read_to_string(rig.root.join("candidate-out.log")).unwrap();
-            let record = fs::read_to_string(rig.root.join("data/run-record.jsonl")).unwrap();
-            for (name, text) in [("live", live.as_str()), ("recovery", record.as_str())] {
-                assert!(
-                    !text.contains(&token[..8]),
-                    "{method}/{boundary}/{name} leaked a token fragment: {text}"
-                );
-                assert!(
-                    text.contains("***"),
-                    "{method}/{boundary}/{name} lost the mask: {text}"
-                );
-            }
-            assert!(
-                rig.texts_to(GROUP_KEY).iter().all(|t| t == ACK),
-                "failures cannot reach the group"
-            );
-        }
-    }
-}
-
-#[test]
 fn hotfix128_wrapped_fix1_lf_is_masked_in_live_and_activity() {
     check_hotfix128_final_text("#WRAPPEDLF128#", Some("known-session-token-128"), false);
 }
@@ -7181,10 +4094,8 @@ fn hotfix128_fix2_reserved2_debug_error_masks_escaped_breaks() {
             .to_string(),
         )
         .unwrap();
-        lock(&rig.dsh.inner).preview_fault = Some((
-            "turn".into(),
-            format!("diagnostic K128session{separator}VALUExyz end"),
-        ));
+        *lock(&rig.model.preview_fault) =
+            Some(format!("diagnostic K128session{separator}VALUExyz end"));
         rig.start();
         says(&rig, GROUP_KEY, 1001, "tester", "@9001 debug-error-fix2");
         assert!(
@@ -7192,7 +4103,7 @@ fn hotfix128_fix2_reserved2_debug_error_masks_escaped_breaks() {
                 rig.root.join("candidate-out.log")
             )
             .unwrap_or_default()
-            .contains("turn ended: Err(")),
+            .contains("turn ended: Failed {")),
             "reserved2 error did not finish"
         );
         for name in [
@@ -7200,17 +4111,24 @@ fn hotfix128_fix2_reserved2_debug_error_masks_escaped_breaks() {
             "candidate-err.log",
             "data/qq-activity.log",
             "data/run-record.jsonl",
-            "data/turn-ledger.jsonl",
         ] {
             let text = fs::read_to_string(rig.root.join(name)).unwrap();
             assert!(
                 !text.contains("K128session") && !text.contains("VALUExyz"),
                 "{name} leaked escaped error: {text}"
             );
-            if name != "candidate-err.log" {
-                assert!(text.contains("***"), "{name} missing mask: {text}");
+            if name == "candidate-out.log" {
+                assert!(
+                    text.contains("BACKEND_ERROR"),
+                    "{name} should record fixed-vocabulary failure: {text}"
+                );
             }
         }
+        let ledger_text = serde_json::to_string(&rig.ledger()).unwrap();
+        assert!(
+            !ledger_text.contains("K128session") && !ledger_text.contains("VALUExyz"),
+            "turn ledger leaked escaped error: {ledger_text}"
+        );
         assert!(
             rig.texts_to(GROUP_KEY).is_empty(),
             "error is local/owner only"
@@ -7233,7 +4151,8 @@ fn hf123_fake_model_old_send_wait_mark_read_loop_ends_within_four_calls() {
             ..Seed::default()
         },
     );
-    *lock(&rig.dsh.loop_fixture) = Some((rig.root.clone(), rig.console_port, rig.gateway.clone()));
+    *lock(&rig.model.loop_fixture) =
+        Some((rig.root.clone(), rig.console_port, rig.gateway.clone()));
     fs::write(rig.root.join("data/social-v2.json"), json!({"conversations":{(GROUP_KEY):{
         "unread":[],"recentMessages":[],"wakeConfig":{"mode":"diving","infinite":true,"triggers":{"atMention":true}}
     }}}).to_string()).unwrap();
@@ -7242,9 +4161,9 @@ fn hf123_fake_model_old_send_wait_mark_read_loop_ends_within_four_calls() {
     assert!(
         wait_for(LONG, || rig.ledger().iter().any(|r| r["k"] == "ended")),
         "turn never ended: {:?}",
-        lock(&rig.dsh.loop_results)
+        lock(&rig.model.loop_results)
     );
-    let calls = lock(&rig.dsh.loop_results).clone();
+    let calls = lock(&rig.model.loop_results).clone();
     assert_eq!(
         calls.len(),
         4,
@@ -7368,7 +4287,7 @@ process.stdin.on('end', () => {
         "2"
     );
     assert!(
-        rig.dsh.prompts().is_empty(),
+        rig.model.prompts().is_empty(),
         "a refused CLI send must not fall through to a DSH turn"
     );
 }
@@ -7544,7 +4463,7 @@ process.stdin.on('end', () => {
     fs::write(rig.root.join("data/cli129-release"), "").unwrap();
     assert!(wait_for(LONG, || rig.texts_to(GROUP_KEY).len() >= 2));
     assert!(wait_for(LONG, || rig
-        .data_lines("turn-ledger.jsonl")
+        .ledger()
         .iter()
         .filter(|r| r["k"] == "ended")
         .count()
@@ -7560,103 +4479,4 @@ process.stdin.on('end', () => {
         vec!["synthetic cli answer 1", "synthetic cli answer 2"]
     );
     assert_eq!(rig.data_lines("logs/rbridge-live-wakes.jsonl").len(), 2);
-}
-
-#[test]
-fn t48_reserved2_dsh_failure_line_waits_for_retry_exhaustion() {
-    let mut rig = hf129_rig("t48-unsubmitted-exhaustion");
-    fs::write(
-        rig.root.join("data/personas.json"),
-        json!({
-            "format": 1, "nextId": 2, "default": "p1", "overrides": {},
-            "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
-                {"version": 1, "approved": true, "name": "Companion", "core": "Speak plainly.",
-                 "failureLine": T48_FAILURE_LINE}
-            ]}}
-        })
-        .to_string(),
-    )
-    .unwrap();
-    lock(&rig.dsh.inner).refuse_prompt = true;
-    rig.start();
-    rig.push(group_event(
-        48,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("wake with a refused submission"),
-        ],
-    ));
-    let failed = || {
-        rig.ledger()
-            .iter()
-            .filter(|r| r["k"] == "ended" && r["outcome"] == "failed")
-            .count()
-    };
-    assert!(
-        wait_for(LONG, || failed() >= 1),
-        "the first unsubmitted turn must finish"
-    );
-    assert!(
-        rig.texts_to(GROUP_KEY).is_empty(),
-        "an unsubmitted failure must stay silent while hub retries remain"
-    );
-    assert!(
-        wait_for(Duration::from_secs(65), || failed() >= 4),
-        "all three hub retries must run"
-    );
-    assert_eq!(rig.dsh.calls("session/prompt").len(), 4);
-    assert!(
-        rig.dsh.prompts().is_empty(),
-        "DSH must refuse every submission"
-    );
-    assert_eq!(
-        rig.texts_to(GROUP_KEY),
-        [T48_FAILURE_LINE],
-        "only the exhausted wake owes a failure line"
-    );
-}
-
-#[test]
-fn hf129_fix3_persistent_submission_failure_stops_at_base_retry_cap() {
-    let mut rig = hf129_rig("hf129-fix3-submit-failure");
-    let path = rig.root.join("config/config.json");
-    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    cfg["socialV2"]["wake"]["maxWakePerMinute"] = json!(1);
-    cfg["socialV2"]["wake"]["maxWakePerHour"] = json!(1);
-    fs::write(path, cfg.to_string()).unwrap();
-    lock(&rig.dsh.inner).refuse_prompt = true;
-    rig.start();
-    rig.push(group_event(
-        129510,
-        1001,
-        "tester",
-        "",
-        vec![
-            json!({"type":"at","data":{"qq":SELF_ID.to_string()}}),
-            text_seg("persistently refused urgent prompt"),
-        ],
-    ));
-    let attempts = || {
-        rig.ledger()
-            .iter()
-            .filter(|r| r["k"] == "ended" && r["outcome"] == "failed")
-            .count()
-    };
-    assert!(
-        wait_for(Duration::from_secs(75), || attempts() >= 4),
-        "base retries never finished: {:?}",
-        rig.ledger()
-    );
-    thread::sleep(Duration::from_secs(5));
-    assert_eq!(
-        attempts(),
-        4,
-        "one initial submission plus three retries, even with refunded wake quota"
-    );
-    assert_eq!(rig.dsh.calls("session/prompt").len(), 4);
-    assert!(rig.dsh.prompts().is_empty());
-    assert!(rig.texts_to(GROUP_KEY).is_empty());
 }

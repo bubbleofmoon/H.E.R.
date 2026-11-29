@@ -1,8 +1,7 @@
 //! #218: the conversation scope of settings (`GET /api/settings/conversations`,
 //! `POST /api/settings/conversation/set`, `POST /api/settings/conversation/reset`). Undo and history are the settings
 //! routes' own (`POST /api/settings/undo`, `GET /api/settings/history?conversation=`). Bodies name the conversation as
-//! `conversation` and the setting as `setting`. The settings store keeps the desired engine; the switch also drains
-//! and moves the active generation.
+//! `conversation` and the setting as `setting`.
 
 use super::{applied_reply, body_fields, setting_field};
 use crate::console_front::AdminCaller;
@@ -12,7 +11,7 @@ use serde_json::{json, Map, Value};
 /// The refusal of a write to a conversation the bridge does not answer.
 const NOT_ADMITTED_ERROR: &str = "conversation is not admitted; admit it first";
 
-const SWITCH_NOTE: &str = "Switch waits for the current turn and moves this conversation. Engine reset and undo apply before its next turn. The model route applies from the next harness turn.";
+const ROUTE_NOTE: &str = "The model route applies from the next harness turn.";
 
 /// The `conversation` member: a conversation key, canonicalized (`group:0042` is `group:42`), else 400.
 fn conversation_field(fields: &Map<String, Value>) -> Result<String, (u16, String)> {
@@ -54,20 +53,11 @@ fn conversation_reply(conversation: &str, setting: &str, applied: crate::setting
     reply
 }
 
-/// `GET /api/settings/conversations` (`settings::conversation_view`), with `note` and, per conversation, `engineToday`:
-/// the desired engine for its next admission (`Engine::read_choice`), or `refused` if the choice is unreadable.
+/// `GET /api/settings/conversations` (`settings::conversation_view`), with `note`.
 pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     let cfg = loaded_config(context)?;
-    let mode = crate::social_state::mode(context);
     let mut reply = crate::settings::conversation_view(context, &admitted_conversations(&cfg))?;
-    if let Some(rows) = reply["conversations"].as_array_mut() {
-        for row in rows {
-            let conversation = row["conversation"].as_str().unwrap_or_default().to_string();
-            let today = crate::turn_engine::Engine::read_choice(context, &cfg, &conversation, &mode).map_or("refused", crate::turn_engine::Engine::id);
-            row["engineToday"] = json!(today);
-        }
-    }
-    reply["note"] = json!(SWITCH_NOTE);
+    reply["note"] = json!(ROUTE_NOTE);
     Ok(reply)
 }
 
@@ -101,43 +91,4 @@ pub(super) fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, St
 /// `POST /api/settings/conversation/reset`: stores the global setting's default for that conversation.
 pub(super) fn reset(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     write(caller, body, true)
-}
-
-/// Wait outside the configuration gate so the admitted turn can finish its sends.
-pub(super) fn switch(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
-    use crate::turn_engine::Engine;
-    let context = caller.context();
-    let fields = body_fields(body, &["conversation", "engine"])?;
-    let key = conversation_field(&fields)?;
-    let value = fields.get("engine").ok_or((400, "engine is required".to_string()))?;
-    let requested = Engine::parse(value).map_err(|error| (400, error))?;
-    let _gates = crate::engine_switch::drain(context, &key)?;
-    let setting = &crate::settings::CONVERSATION_ENGINE;
-    let (mode, applied, rollback) = {
-        let _config = caller.gate()?;
-        let cfg = loaded_config(context)?;
-        let mode = crate::social_state::mode(context);
-        if !crate::settings::conversation_admitted(&cfg, &key)
-            || !crate::social_state::access_allowed(&cfg, &mode, &key)
-        {
-            return Err((409, NOT_ADMITTED_ERROR.into()));
-        }
-        if mode == "reserved2" && !crate::social_state::inbound_admitted(&cfg, &key) {
-            return Err((409, NOT_ADMITTED_ERROR.into()));
-        }
-        if !Engine::Harness.supports(&mode) {
-            return Err((409, crate::turn_engine::UNSUPPORTED_MODE.into()));
-        }
-        let (applied, rollback) = crate::settings::apply_switch_choice(context, &key, value)?;
-        (mode, applied, rollback)
-    };
-    let result = crate::engine_switch::prepare(context, &key, &mode, requested);
-    if result.is_err() {
-        if let Some(rollback) = rollback {
-            let _config = caller.gate()?;
-            crate::settings::restore_switch_choice(context, &key, rollback)?;
-        }
-    }
-    result?;
-    Ok(conversation_reply(&key, setting.key, applied))
 }

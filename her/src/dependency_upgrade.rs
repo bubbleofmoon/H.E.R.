@@ -4,6 +4,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::path::Component;
 
 const FILE: &str = "lifecycle/dependency-upgrades.json";
 const LOCK: &str = "locks/dependency-upgrades.lock";
@@ -112,25 +113,12 @@ fn save(context: &RuntimeContext, state: &State) -> Result<(), String> {
 fn name(raw: &str) -> Result<&'static str, String> {
     match raw {
         "snowluma" => Ok("snowluma"),
-        "dsh" => Ok("dsh"),
         "relay" => Ok("relay"),
         _ => Err("unknown dependency".into()),
     }
 }
 fn source(cfg: &Value, name: &str) -> Result<Option<String>, String> {
     let raw = match name {
-        "dsh" => {
-            let registry = cfg["dependencies"]["dsh"]["registry"]
-                .as_str()
-                .unwrap_or("https://registry.npmjs.org/");
-            crate::release::validate_registry_url(registry)?;
-            let mut url =
-                url::Url::parse(registry).map_err(|_| "dependencies.dsh.registry is invalid")?;
-            let path = format!("{}/@deepseek-ai%2fdsh", url.path().trim_end_matches('/'));
-            url.set_path(&path);
-            url.set_fragment(None);
-            Some(url.to_string())
-        }
         "snowluma" => match cfg["dependencies"][name].get("feedUrl") {
             None | Some(Value::Null) => None,
             Some(Value::String(raw)) if raw.trim().is_empty() => None,
@@ -139,15 +127,13 @@ fn source(cfg: &Value, name: &str) -> Result<Option<String>, String> {
         },
         _ => None,
     };
-    if name != "dsh" {
-        if let Some(raw) = &raw {
-            crate::release::validate_url(raw)?;
-        }
+    if let Some(raw) = &raw {
+        crate::release::validate_url(raw)?;
     }
     Ok(raw)
 }
 fn exact(raw: &str) -> bool {
-    pinned_version(&json!({"dependencies":{"dsh":{"version":raw}}}), "dsh").is_ok()
+    pinned_version(&json!({"dependencies":{"snowluma":{"version":raw}}}), "snowluma").is_ok()
 }
 fn normalize_sha256(raw: &str) -> Option<String> {
     (raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -193,24 +179,11 @@ fn compare(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 fn discover(cfg: &Value, name: &str, source: &str) -> Result<Value, String> {
-    let bytes = if name == "dsh" {
-        crate::release::fetch_registry(source, 8 * 1024 * 1024)?
-    } else {
-        crate::release::fetch(source, 8 * 1024 * 1024)?
-    };
+    let bytes = crate::release::fetch(source, 8 * 1024 * 1024)?;
     let doc: Value =
         serde_json::from_slice(&bytes).map_err(|_| "dependency feed is invalid JSON")?;
     let current = pinned_version(cfg, name)?;
-    let (version, release) = if name == "dsh" {
-        let latest = doc["dist-tags"]["latest"]
-            .as_str()
-            .filter(|v| exact(v))
-            .ok_or("npm metadata has no exact latest version")?;
-        if !doc["versions"][latest].is_object() {
-            return Err("npm metadata is missing the latest version".into());
-        }
-        (latest.to_string(), None)
-    } else {
+    let (version, release) = {
         let mut releases: Vec<_> = doc
             .as_array()
             .ok_or("SnowLuma feed must be a GitHub release array")?
@@ -285,7 +258,7 @@ fn discover(cfg: &Value, name: &str, source: &str) -> Result<Value, String> {
 pub fn status(context: &RuntimeContext, cfg: &Value) -> Result<Value, String> {
     let state = read(context)?;
     let mut dependencies = json!({});
-    for name in ["snowluma", "dsh", "relay"] {
+    for name in ["snowluma", "relay"] {
         let source = source(cfg, name)?;
         let current = pinned_version(cfg, name)?;
         let matches = source.is_some()
@@ -335,7 +308,7 @@ pub fn check(context: &RuntimeContext, cfg: &Value) -> Result<Value, String> {
     // No state/config/launch gate spans network I/O. Slow feeds cannot hold dependency recovery,
     // approvals or a transaction's final result publication.
     let mut dependencies = json!({});
-    for name in ["snowluma", "dsh", "relay"] {
+    for name in ["snowluma", "relay"] {
         if cfg["dependencies"][name].is_null() {
             continue;
         }
@@ -392,9 +365,6 @@ pub fn approve(
         || crate::release::settings(cfg)?["policy"] == "off"
     {
         return Err("displayed dependency upgrade changed; refresh before approving".into());
-    }
-    if name == "dsh" {
-        require_dsh_contract(version)?;
     }
     state.approval = Some((name.into(), candidate.clone()));
     state.error = None;
@@ -470,15 +440,7 @@ fn existing(
     cfg: &Value,
     name: &'static str,
 ) -> Result<Dependency, String> {
-    let mut dependency = configuration(context, cfg, name)?;
-    if let Some(install) = &dependency.install {
-        guard_install(install)?;
-        dependency.script = Some(package_entry(
-            &install.folder.join("node_modules").join(DSH_PACKAGE),
-            &install.version,
-        )?);
-    }
-    Ok(dependency)
+    configuration(context, cfg, name)
 }
 fn stop_selected(
     context: &RuntimeContext,
@@ -502,9 +464,6 @@ fn stop_selected(
     // A listener never grants authority. Refuse all ambiguous observations before the first stop.
     let listener = holder(dependency)?;
     let scan = matching(dependency, Unreadable::Refuse)?;
-    if scan.pending {
-        return Err("unresolved dependency wrapper; upgrade stop refused".into());
-    }
     let mut found = scan.found;
     if let Some(listener) = listener {
         if !found.iter().any(|p| identity::same_identity(p, &listener)) {
@@ -632,6 +591,33 @@ fn ready_and_healthy(
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+fn guard_destination(path: &Path) -> Result<(), String> {
+    crate::install_root::check_runtime(path, false)?;
+    let mut ancestor = path;
+    let mut missing = Vec::new();
+    let mut resolved = loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(resolved) => break resolved,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(
+                    ancestor
+                        .file_name()
+                        .ok_or("dependency destination cannot be resolved")?,
+                );
+                ancestor = ancestor
+                    .parent()
+                    .ok_or("dependency destination cannot be resolved")?;
+            }
+            Err(_) => return Err("dependency destination cannot be resolved".into()),
+        }
+    };
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
+    }
+    crate::install_root::check_runtime(&resolved, false)?;
+    Ok(())
+}
+
 fn plain(path: &Path) -> Result<fs::Metadata, String> {
     guard_destination(path)?;
     crate::release_store::directory(path.parent().ok_or("dependency path has no parent")?)?;
@@ -844,19 +830,9 @@ fn transaction(
         let (next, folder) = install_snow(context, &cfg, candidate, &old)?;
         next_cfg["dependencies"][name] = next;
         Some(folder)
-    } else if name == "dsh" {
-        next_cfg["dependencies"][name]["version"] = json!(candidate.version);
-        let next = next_cfg["dependencies"][name]
-            .as_object_mut()
-            .ok_or("DSH configuration is invalid")?;
-        next.remove("script");
-        next.remove("workingDirectory");
-        None
     } else {
         return Err("this dependency has no upgrade installer".into());
     };
-    // Stage before stopping anything. DSH's installer publishes its own progress; restore the
-    // running process snapshot after staging, including when npm refuses or exits with bad output.
     let prepared = prepare(context, &next_cfg, name, &mut states);
     publish(context, &previous)?;
     let next = prepared?.ok_or("dependency staging was deferred or cancelled")?;
@@ -1041,7 +1017,7 @@ fn recover(
             let next = existing(context, &cfg, name)?;
             let mut states = read_states(context)?;
             let scan = matching(&next, Unreadable::Refuse)?;
-            if holder(&next)?.is_none() && scan.found.is_empty() && !scan.pending {
+            if holder(&next)?.is_none() && scan.found.is_empty() {
                 return Err("candidate exited before recovery health judgment".into());
             }
             ready_and_healthy(context, &next, &mut states, clock, &desired)
@@ -1252,7 +1228,7 @@ fn notify_available(context: &RuntimeContext) -> Result<(), String> {
     if state.configuration != cfg["dependencies"] {
         return Ok(());
     }
-    for name in ["snowluma", "dsh"] {
+    for name in ["snowluma"] {
         let Some(version) = state.dependencies[name]["candidate"]["version"].as_str() else {
             continue;
         };

@@ -113,12 +113,14 @@ pub fn split_message(text: &str, max_chars: usize) -> Vec<String> {
     out
 }
 /// 条间延迟：gapBaseMs + gapPerCharMs * 上一条字数，封顶 maxGapMs。
+#[cfg(test)]
 pub fn gap_ms(last_len: usize, base: u64, per_char: u64, cap: u64) -> u64 {
     let raw = base.saturating_add(per_char.saturating_mul(last_len as u64));
     raw.min(if cap == 0 { u64::MAX } else { cap })
 }
 
 /// 滑动窗口限速器（分钟/小时两个窗口）。
+#[cfg(test)]
 #[derive(Debug)]
 pub struct RateLimiter {
     pub max_per_minute: usize,
@@ -126,6 +128,7 @@ pub struct RateLimiter {
     sent: Vec<u128>,
 }
 
+#[cfg(test)]
 impl RateLimiter {
     pub fn new(max_per_minute: usize, max_per_hour: usize) -> Self {
         Self { max_per_minute, max_per_hour, sent: Vec::new() }
@@ -775,6 +778,7 @@ impl OneBot {
     ///
     /// 段顺序与 JS 的 `sendMessagesV2` 一致：**引用在最前，@ 在正文前**。
     /// 顺序错了 QQ 会把 @ 显示成正文的一部分。
+    #[cfg(test)]
     pub fn send_one_with(
         &self,
         target: &Target,
@@ -897,6 +901,7 @@ impl OneBot {
     /// 发一段文本：自动分条、按字数延迟、遵守分钟/小时限速。
     ///
     /// 返回每条消息的 data（message_id 等）。任何一条失败都会中断并返回错误。
+    #[cfg(test)]
     pub fn send_text(
         &self,
         target: &Target,
@@ -930,6 +935,7 @@ impl OneBot {
 }
 
 /// 发送节奏参数（与 config.json 的 socialV2.send 对应）。
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct SendTuning {
     pub max_chars: usize,
@@ -938,12 +944,14 @@ pub struct SendTuning {
     pub max_gap_ms: u64,
 }
 
+#[cfg(test)]
 impl Default for SendTuning {
     fn default() -> Self {
         Self::from_config(&serde_json::Value::Null)
     }
 }
 
+#[cfg(test)]
 impl SendTuning {
     /// 从 config.json 的 socialV2.send 读出节奏参数。
     pub fn from_config(cfg: &serde_json::Value) -> Self {
@@ -955,16 +963,9 @@ impl SendTuning {
             max_gap_ms: GAP_MAX.integer(cfg) as u64,
         }
     }
-
-    pub fn max_per_minute(cfg: &serde_json::Value) -> usize {
-        crate::settings::send::RATE_MIN.integer(cfg) as usize
-    }
-
-    pub fn max_per_hour(cfg: &serde_json::Value) -> usize {
-        crate::settings::send::RATE_HOUR.integer(cfg) as usize
-    }
 }
 
+#[cfg(test)]
 fn now_ms() -> u128 {
     crate::parity_clock::now_ms() as u128
 }

@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-orphan-job-') as tmp:
     (root/'config/config.json').write_text(json.dumps({'consoleToken':'fixture-token','consolePort':port,
         'tasks':{'nodePath':str(fake),'installRoot':str(root/'install')}}))
     (root/'data/social-v2.json').write_text('{}')
-    (root/'dependencies.json').write_text('{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
+    (root/'dependencies.json').write_text('{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
     env=os.environ.copy(); env['TICKET27_ORPHAN_MARKER']=str(marker); env['TICKET27_ORPHAN_PARENT']=str(parent_marker)
     env['TICKET27_ORPHAN_RELEASE']=str(release)
     consoles=[]; handles={}

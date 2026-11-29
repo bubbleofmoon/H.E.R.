@@ -309,55 +309,6 @@ pub fn merge_refs(into: &mut Vec<Value>, refs: Vec<Value>) {
     }
 }
 
-type PromptSources =
-    std::collections::HashMap<(std::path::PathBuf, String, String), ([u8; 32], Vec<Value>)>;
-fn prompt_sources() -> &'static std::sync::Mutex<PromptSources> {
-    static SOURCES: std::sync::OnceLock<std::sync::Mutex<PromptSources>> =
-        std::sync::OnceLock::new();
-    SOURCES.get_or_init(Default::default)
-}
-fn prompt_hash(prompt: &str) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(prompt.as_bytes()).into()
-}
-fn prompt_key(
-    context: &RuntimeContext,
-    key: &str,
-    kind: &str,
-) -> (std::path::PathBuf, String, String) {
-    (
-        context.runtime_root().to_path_buf(),
-        key.into(),
-        kind.into(),
-    )
-}
-
-/// Keep only a fingerprint and IDs for each conversation's pending delivery, never chat text.
-pub fn remember_prompt(
-    context: &RuntimeContext,
-    key: &str,
-    kind: &str,
-    prompt: &str,
-    refs: Vec<Value>,
-) {
-    prompt_sources()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(prompt_key(context, key, kind), (prompt_hash(prompt), refs));
-}
-pub fn take_prompt_refs(
-    context: &RuntimeContext,
-    key: &str,
-    kind: &str,
-    prompt: &str,
-) -> Option<Vec<Value>> {
-    let (hash, refs) = prompt_sources()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(&prompt_key(context, key, kind))?;
-    (hash == prompt_hash(prompt)).then_some(refs)
-}
-
 pub(crate) struct RefusalCall<'a> {
     pub turn_id: &'a str,
     pub index: Option<usize>,

@@ -1,6 +1,6 @@
 # HER runs its own harness; DSH becomes an upstream
 
-Status: accepted; stage 1 build approved
+Status: accepted; DSH retired (#13)
 
 HER will run its own harness in Rust, calling model APIs directly (the DeepSeek API, and llama.cpp on the Rig). DSH is retired once no conversation, job or console view needs it. From then on DSH is an upstream: HER takes what it needs from DSH's code (MIT) and ideas, and watches its releases for improvements, instead of running it.
 

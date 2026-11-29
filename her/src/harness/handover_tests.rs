@@ -519,7 +519,7 @@ async fn harness_summary_text_only_facts_from_before_tools_are_summarised_on_an_
         "old text-only facts are summarised"
     );
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 2, "checkpoints need no schema change");
+    assert_eq!(version, 3, "checkpoints need no schema change");
     assert!(texts(&body)[1].starts_with(SUMMARY_LABEL));
 }
 

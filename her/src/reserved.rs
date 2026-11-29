@@ -9,8 +9,8 @@ use crate::{
         ReservedState as State,
     },
     inbound::SharedJournal,
-    pipeline::Pipeline,
     runtime::{RuntimeArea, RuntimeContext},
+    turn_engine::{TurnControl, TurnDisposition, TurnEngine, TurnOutcome, TurnPayload, TurnRequest, TurnRoute},
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -18,17 +18,6 @@ use std::time::{Duration, Instant};
 
 const SPLIT_HINT: &str = "需要拆发多段时请以空格隔开；若整段发送请勿留空格，改用标点衔接（中英文或数字间的空格同样会触发分段）。";
 const DIRECTION: &str = "提示：消息中的 [引用 某人：...] 代表该句在回应所引之人；只有引用了你才是在对你说话，引用他人请勿误以为找你。";
-
-/// Harness jobs can run during a DSH outage if admission needs no DSH handover.
-pub(crate) fn job_needs_dsh(context: &RuntimeContext, cfg: &Value, key: &str) -> bool {
-    match crate::turn_engine::Engine::selected(context, cfg, key, "reserved") {
-        Ok(engine) => {
-            engine.uses_dsh()
-                || crate::engine_switch::handover_needs_dsh(context, key, engine).unwrap_or(true)
-        }
-        Err(_) => true,
-    }
-}
 
 fn now() -> i64 {
     crate::parity_clock::now_ms()
@@ -327,7 +316,7 @@ pub fn admin_flush(context: &RuntimeContext, body: &str) -> Result<Value, (u16, 
             _ => {}
         }
         if Instant::now() >= deadline {
-            return Err((503, "摘要投喂仍在等待 DSH".into()));
+            return Err((503, "摘要投喂仍在等待引擎".into()));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -392,20 +381,6 @@ impl Authority {
         }
         Ok(())
     }
-    pub fn refresh_for_engine_switch(&mut self, context: &RuntimeContext, key: &str) -> Result<(), String> {
-        self.check_generation(context, key)?;
-        let current = crate::social_state::token(context, key)?;
-        if current.as_deref() == Some(self.token.as_str()) {
-            return Ok(());
-        }
-        if let Some(next) = current {
-            if crate::engine_switch::is_switched_token(context, key, &self.token, &next)? {
-                self.token = next;
-                return Ok(());
-            }
-        }
-        Err("reserved token changed".into())
-    }
 }
 /// The current authority of `key` as the hub would capture it (tests outside this module).
 #[cfg(test)]
@@ -440,11 +415,11 @@ struct Job {
     inbound: Vec<String>,
     attempt: u32,
 }
-/// Add a job to the pending queue. Each conversation holds at most `dsh_health::QUEUE_MAX` jobs (JS `QUEUE_MAX` per key);
+/// Add a job to the pending queue. Each conversation holds at most `gateway_health::QUEUE_MAX` jobs (`QUEUE_MAX` per key);
 /// beyond that its oldest are dropped and returned for the caller to settle. There is no process-wide cap: one
 /// conversation's backlog never costs another its work.
 fn push_bounded(pending: &mut VecDeque<Job>, job: Job) -> Vec<Job> {
-    let cap = crate::dsh_health::QUEUE_MAX;
+    let cap = crate::gateway_health::QUEUE_MAX;
     let mut dropped = Vec::new();
     while pending.iter().filter(|j| j.key == job.key).count() >= cap {
         let Some(at) = pending.iter().position(|j| j.key == job.key) else { break };
@@ -455,16 +430,14 @@ fn push_bounded(pending: &mut VecDeque<Job>, job: Job) -> Vec<Job> {
 }
 struct Active {
     job: Job,
-    task: tokio::task::JoinHandle<(Result<(), String>, bool, Option<bool>)>,
-    minted: crate::pipeline::MintedEpoch,
+    task: tokio::task::JoinHandle<TurnOutcome>,
+    control: TurnControl,
 }
 impl Active {
     fn admitted_token(&self) -> String {
-        self.minted
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .unwrap_or_else(|| self.job.authority.token.clone())
+        self.control.minted_token().unwrap_or_else(|| {
+            self.control.admitted_token(&self.job.authority.token)
+        })
     }
 }
 pub struct Hub {
@@ -474,8 +447,6 @@ pub struct Hub {
     pending: VecDeque<Job>,
     /// Jobs `push_bounded` dropped; settled (events handled, flush and farewell bookkeeping) by the next `tick`.
     dropped: Vec<Job>,
-    /// Conversations already announced as waiting for DSH in this outage (one log line each).
-    waiting_noted: std::collections::BTreeSet<String>,
     /// Muted groups already logged for held work (#46); cleared when the mute ends.
     mute_noted: std::collections::BTreeSet<String>,
     active: BTreeMap<String, Active>,
@@ -516,7 +487,6 @@ impl Hub {
             lookups: chat::Lookups::new(ob),
             pending: VecDeque::new(),
             dropped: Vec::new(),
-            waiting_noted: Default::default(),
             mute_noted: Default::default(),
             active: BTreeMap::new(),
             groups,
@@ -953,21 +923,11 @@ impl Hub {
                 self.journal.mark_handled(job.inbound, now()).await?;
             }
             retire_mode_state(&self.context)?;
-            let cfg = self.context.load_config().map_err(|e| e.to_string())?;
             let mut retained = BTreeMap::new();
             for (key, active) in std::mem::take(&mut self.active) {
                 let token = active.admitted_token();
-                let keep_attached = match Pipeline::new_without_dsh(&self.context, &cfg, true)
-                    .and_then(|p| p.cancel_reserved_epoch(&key, &token))
-                {
-                    Ok(outcome) => {
-                        outcome.open_harness
-                            || (!outcome.cancelled_non_harness
-                                && matches!(
-                                    crate::turn_engine::Engine::read_choice(&self.context, &cfg, &key, "reserved"),
-                                    Ok(crate::turn_engine::Engine::Harness)
-                                ))
-                    }
+                let keep_attached = match TurnEngine::cancel_reserved_epoch(&self.context, &key, &token) {
+                    Ok(outcome) => outcome.open_harness,
                     Err(_) => true,
                 };
                 if keep_attached {
@@ -983,22 +943,19 @@ impl Hub {
     }
     pub async fn tick(&mut self, nick: &str) -> Result<(), String> {
         self.sync_mode().await?;
-        // Jobs the per-conversation cap pushed out: settled, never silently left open (JS drops the oldest and logs it).
+        // Jobs the per-conversation cap pushed out: settled, never silently left open.
         for job in std::mem::take(&mut self.dropped) {
-            println!("[reserved] {} 排队的消息已满（每个会话 {}），丢弃最早的一条", job.key, crate::dsh_health::QUEUE_MAX);
+            println!("[reserved] {} 排队的消息已满（每个会话 {}），丢弃最早的一条", job.key, crate::gateway_health::QUEUE_MAX);
             crate::recovery_log::record(
                 &self.context,
                 crate::run_record::Trigger::Turn,
                 crate::run_record::Component::Queue,
                 "dropped-oldest",
                 crate::run_record::Outcome::Failed,
-                &format!("{}: queue of {} waiting messages is full", job.key, crate::dsh_health::QUEUE_MAX),
+                &format!("{}: queue of {} waiting messages is full", job.key, crate::gateway_health::QUEUE_MAX),
             );
             self.settle_state(&job.key, &job, true)?;
             self.journal.mark_handled(job.inbound, now()).await?;
-        }
-        if !crate::dsh_health::is_down(&self.context) {
-            self.waiting_noted.clear();
         }
         let done = self
             .active
@@ -1011,32 +968,21 @@ impl Hub {
             let admitted = active.admitted_token();
             let mut job = active.job;
             job.authority.token = admitted;
-            let (result, unsubmitted, failure_parks) = active.task.await.map_err(|e| e.to_string())?;
-            if result.is_err() && unsubmitted && job.authority.refresh_for_engine_switch(&self.context, &key).is_ok() {
-                if failure_parks.unwrap_or_else(|| {
-                    crate::dsh_health::is_down(&self.context)
-                        && self.context.load_config().ok().is_none_or(|c| job_needs_dsh(&self.context, &c, &key))
-                }) {
-                    // The prompt never reached DSH and DSH is known down: the message waits for it (JS queues while
-                    // dshReady is false and replays on recovery) instead of burning its retries and being lost. No attempt
-                    // is used; the dispatch below holds it until DSH is back, then re-checks its authority.
-                    println!("[reserved] {key} DSH 不可用，消息排队等待恢复");
-                    self.waiting_noted.insert(key.clone());
-                    let mut waiting = job;
-                    waiting.due = now();
-                    let dropped = push_bounded(&mut self.pending, waiting);
-                    self.dropped.extend(dropped);
-                    continue;
-                }
-                if job.attempt < 3 {
-                    let mut retry = job;
-                    retry.attempt += 1;
-                    retry.due = now() + 5000 * (1 << (retry.attempt - 1));
-                    self.pending.push_back(retry);
-                    continue;
-                }
+            let outcome = active.task.await.map_err(|e| e.to_string())?;
+            let failed = !outcome.is_completed();
+            let unsubmitted = outcome.is_unsubmitted();
+            if failed
+                && unsubmitted
+                && job.authority.check(&self.context, &key).is_ok()
+                && job.attempt < 3
+            {
+                let mut retry = job;
+                retry.attempt += 1;
+                retry.due = now() + 5000 * (1 << (retry.attempt - 1));
+                self.pending.push_back(retry);
+                continue;
             }
-            self.settle_state(&key, &job, result.is_err())?;
+            self.settle_state(&key, &job, failed)?;
             self.journal.mark_handled(job.inbound, now()).await?;
         }
         let cfg = self.context.load_config().map_err(|e| e.to_string())?;
@@ -1234,8 +1180,8 @@ impl Hub {
         }
         let count = self.pending.len();
         for _ in 0..count {
-            let mut job = self.pending.pop_front().unwrap();
-            if let Err(why) = job.authority.refresh_for_engine_switch(&context, &job.key) {
+            let job = self.pending.pop_front().unwrap();
+            if let Err(why) = job.authority.check(&context, &job.key) {
                 println!("[reserved] {} queued work cancelled: {why}", job.key);
                 self.settle_state(&job.key, &job, true)?;
                 self.journal.mark_handled(job.inbound, now()).await?;
@@ -1253,18 +1199,7 @@ impl Hub {
                 self.pending.push_back(job);
                 continue;
             }
-            if crate::dsh_health::is_down(&context) && job_needs_dsh(&context, &cfg, &job.key) {
-                // DSH is known down: no call is made for waiting work. Its authority was re-checked just above; it is
-                // checked again, with everything else, on the pass that finds DSH back.
-                if self.waiting_noted.insert(job.key.clone()) {
-                    println!("[reserved] {} 引擎眼下离线，来信先存进待办列队", job.key);
-                }
-                self.pending.push_back(job);
-                continue;
-            }
-            let records = crate::turn_ledger::read_records(&context)?;
-            let (turns, _) = crate::turn_ledger::fold(&records);
-            if crate::turn_ledger::blocking_turn(&turns, &job.key).is_some() {
+            if crate::turn_ledger::blocking_turn_for(&context, &job.key)?.is_some() {
                 self.pending.push_back(job);
                 continue;
             }
@@ -1274,29 +1209,48 @@ impl Hub {
             let ctx = context.clone();
             let cfg = cfg.clone();
             let work = job.clone();
-            let minted = crate::pipeline::MintedEpoch::default();
-            let minted_shared = minted.clone();
+            let control = TurnControl::new(TurnRoute::PendingHarness);
+            let task_control = control.clone();
             let task = tokio::spawn(async move {
-                let mut pipe = match Pipeline::new_without_dsh(&ctx, &cfg, true) {
-                    Ok(p) => p,
-                    Err(e) => return (Err(e), true, None),
+                let engine = match TurnEngine::new(&ctx, &cfg, true) {
+                    Ok(e) => e,
+                    Err(message) => {
+                        return TurnOutcome {
+                            disposition: TurnDisposition::Failed {
+                                attribution: crate::turn_engine::FailureAttribution::BridgeFailure { message },
+                                unsubmitted: true,
+                                owner_interaction_closed: false,
+                            },
+                            adapter: "harness",
+                            turn_id: None,
+                            admitted_token: None,
+                            end_kind: None,
+                        };
+                    }
                 };
-                pipe.share_minted_epoch(minted_shared);
-                pipe.set_reserved_retry_budget(work.attempt < 3);
-                let result = pipe
-                    .run_reserved_turn(
-                        &work.key,
-                        &work.prompt,
-                        &cfg,
-                        &work.inbound,
-                        &work.media,
-                        !work.summary.is_empty(),
-                        work.authority.clone(),
-                    )
-                    .await;
-                (result, pipe.dispatch_definitely_unsubmitted(), pipe.reserved_failure_parks())
+                let silent = !work.summary.is_empty();
+                let reason = if silent { "reserved-summary" } else { "reserved" };
+                engine
+                    .run(TurnRequest {
+                        key: work.key.clone(),
+                        reason: reason.into(),
+                        inbound: work.inbound.clone(),
+                        prompt_refs: Vec::new(),
+                        cfg,
+                        control: task_control,
+                        payload: TurnPayload::Reserved {
+                            prompt: work.prompt.clone(),
+                            media: work.media.clone(),
+                            silent,
+                            authority: work.authority.clone(),
+                            retries_remaining: work.attempt < 3,
+                        },
+                        #[cfg(test)]
+                        cli_provider: None,
+                    })
+                    .await
             });
-            self.active.insert(job.key.clone(), Active { job, task, minted });
+            self.active.insert(job.key.clone(), Active { job, task, control });
         }
         Ok(())
     }
@@ -1571,9 +1525,8 @@ mod tests {
             None,
         )
         .unwrap();
-        old.session("old-reserved-session").unwrap();
         let task = tokio::spawn(std::future::pending());
-        hub.active.insert(key.into(), Active { job, task, minted: Default::default() });
+        hub.active.insert(key.into(), Active { job, task, control: crate::turn_engine::TurnControl::default_harness() });
 
         // Mode retirement happened, then new chat ingress replaced the mapping/epoch.
         context
@@ -1584,14 +1537,13 @@ mod tests {
         let chat = Recorder::begin(
             &context,
             key,
-            "dsh",
+            "harness",
             "chat",
             &crate::send_outbox::token_epoch(&chat_token),
             &["new-chat-message".into()],
             None,
         )
         .unwrap();
-        chat.session("replacement-chat-session").unwrap();
         hub.tick("bot").await.unwrap();
 
         assert_eq!(
@@ -1605,7 +1557,7 @@ mod tests {
                 .as_deref(),
             Some("replacement-chat-session")
         );
-        let (turns, _) = turn_ledger::fold(&turn_ledger::read_records(&context).unwrap());
+        let turns = turn_ledger::read_turns(&context).unwrap();
         assert!(
             turns
                 .iter()
@@ -1670,19 +1622,17 @@ mod tests {
         }
     }
 
-    /// Ticket 25 review 1: work that waits for DSH is bounded per conversation (JS `QUEUE_MAX` per key, the oldest dropped),
-    /// not per process: one busy conversation never costs another its waiting messages.
     #[test]
     fn waiting_work_is_bounded_per_conversation_and_drops_that_conversations_oldest() {
         let mut pending: VecDeque<Job> = VecDeque::new();
-        for n in 0..crate::dsh_health::QUEUE_MAX {
+        for n in 0..crate::gateway_health::QUEUE_MAX {
             assert!(push_bounded(&mut pending, waiting_job("group:1", &format!("a{n}"))).is_empty());
         }
         assert!(push_bounded(&mut pending, waiting_job("group:2", "b0")).is_empty(), "another conversation has its own room");
         let dropped = push_bounded(&mut pending, waiting_job("group:1", "a-new"));
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].prompt, "a0", "the oldest message of the full conversation goes");
-        assert_eq!(pending.iter().filter(|j| j.key == "group:1").count(), crate::dsh_health::QUEUE_MAX);
+        assert_eq!(pending.iter().filter(|j| j.key == "group:1").count(), crate::gateway_health::QUEUE_MAX);
         assert!(pending.iter().any(|j| j.key == "group:2" && j.prompt == "b0"), "the other conversation kept its message");
         assert_eq!(pending.back().unwrap().prompt, "a-new");
     }
@@ -1694,18 +1644,6 @@ mod tests {
             assert!(push_bounded(&mut pending, waiting_job(&format!("group:{n}"), "x")).is_empty());
         }
         assert_eq!(pending.len(), 300);
-    }
-
-    #[test]
-    fn reserved_job_needs_dsh_tracks_selected_engine_and_handover() {
-        let (root, context) = fixture();
-        let dsh_cfg = json!({"allow":{"groups":[42]},"consoleToken":"synthetic-console-token"});
-        assert!(job_needs_dsh(&context, &dsh_cfg, "group:42"), "DSH engine needs DSH");
-        let harness_cfg = json!({"allow":{"groups":[42]},"consoleToken":"synthetic-console-token","engineDefault":"harness"});
-        assert!(!job_needs_dsh(&context, &harness_cfg, "group:42"), "pure harness conversation does not need DSH");
-        crate::session_map::bind(&context, "group:42", "old-dsh-sid", None).unwrap();
-        assert!(job_needs_dsh(&context, &harness_cfg, "group:42"), "harness conversation with live DSH mapping needs DSH for handover");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -1723,24 +1661,22 @@ mod tests {
         let job = hub.pending.pop_front().unwrap();
         // Simulate an automatic engine switch rotating the token during run_reserved_turn.
         let switched_token = crate::social_state::ensure_or_rotate(&context, key, true).unwrap();
-        let minted = crate::pipeline::MintedEpoch::default();
-        *minted.lock().unwrap() = Some(switched_token.clone());
+        let control = TurnControl::new(TurnRoute::PendingHarness);
+        control.set_minted_token_for_test(Some(switched_token.clone()));
         let old = Recorder::begin(
             &context, key, "dsh", "reserved", &crate::send_outbox::token_epoch(&switched_token), &[], None,
         ).unwrap();
-        old.session("switched-dsh-session").unwrap();
-        hub.active.insert(key.into(), Active { job, task: tokio::spawn(std::future::pending()), minted });
+        hub.active.insert(key.into(), Active { job, task: tokio::spawn(std::future::pending()), control });
 
         context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"chat"}"#).unwrap();
         let chat_token = crate::social_state::ensure_or_rotate(&context, key, true).unwrap();
         crate::session_map::bind(&context, key, "replacement-chat-session", None).unwrap();
         let chat = Recorder::begin(
-            &context, key, "dsh", "chat", &crate::send_outbox::token_epoch(&chat_token), &["new-chat".into()], None,
+            &context, key, "harness", "chat", &crate::send_outbox::token_epoch(&chat_token), &["new-chat".into()], None,
         ).unwrap();
-        chat.session("replacement-chat-session").unwrap();
         hub.tick("bot").await.unwrap();
 
-        let (turns, _) = turn_ledger::fold(&turn_ledger::read_records(&context).unwrap());
+        let turns = turn_ledger::read_turns(&context).unwrap();
         assert_eq!(
             turns.iter().find(|t| t.id == old.id).unwrap().state,
             turn_ledger::State::Cancelled,
@@ -1770,8 +1706,8 @@ mod tests {
         let job = hub.pending.pop_front().unwrap();
         // Simulate switched DSH->harness token in active.minted as well as pure harness open turn.
         let active_token = crate::social_state::ensure_or_rotate(&context, key, true).unwrap();
-        let minted = crate::pipeline::MintedEpoch::default();
-        *minted.lock().unwrap() = Some(active_token.clone());
+        let control = TurnControl::new(TurnRoute::PendingHarness);
+        control.set_minted_token_for_test(Some(active_token.clone()));
         let rec = Recorder::begin(
             &context, key, "harness", "reserved", &crate::send_outbox::token_epoch(&active_token), &[], None,
         ).unwrap();
@@ -1779,21 +1715,30 @@ mod tests {
         let waiter = release.clone();
         let task = tokio::spawn(async move {
             waiter.notified().await;
-            (Ok(()), false, None)
+            TurnOutcome {
+                disposition: TurnDisposition::Completed {
+                    observation_sleep: false,
+                    chars: 0,
+                },
+                adapter: "harness",
+                turn_id: None,
+                admitted_token: None,
+                end_kind: Some("completed".into()),
+            }
         });
-        hub.active.insert(key.into(), Active { job, task, minted });
+        hub.active.insert(key.into(), Active { job, task, control });
 
         context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"chat"}"#).unwrap();
         hub.sync_mode().await.unwrap();
         assert!(hub.active.contains_key(key), "live Gen-1 harness turn must stay attached during mode exit");
-        let (turns, _) = turn_ledger::fold(&turn_ledger::read_records(&context).unwrap());
+        let turns = turn_ledger::read_turns(&context).unwrap();
         assert!(
             turns.iter().find(|t| t.id == rec.id).unwrap().state.is_open(),
             "sync_mode must not prematurely end an open harness turn"
         );
         // If send verification later marks this turn send-unresolved, it must remain Paused rather than dropped after ended.
         rec.unknown("send-unresolved", "ambiguous outbox item").unwrap();
-        let (turns, _) = turn_ledger::fold(&turn_ledger::read_records(&context).unwrap());
+        let turns = turn_ledger::read_turns(&context).unwrap();
         assert_eq!(turns.iter().find(|t| t.id == rec.id).unwrap().state, turn_ledger::State::Paused);
 
         release.notify_one();
@@ -1802,161 +1747,6 @@ mod tests {
         }
         hub.tick("bot").await.unwrap();
         assert!(!hub.active.contains_key(key), "finished turn drains cleanly on subsequent tick");
-        drop(hub);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn ticket172_r2_pending_jobs_survive_engine_switch_and_cancel_on_reset() {
-        let (root, context) = fixture();
-        let key = "group:42";
-        std::fs::write(root.join("config/harness-api-key"), "synthetic-harness-key").unwrap();
-        std::fs::write(
-            root.join("config/config.json"),
-            json!({
-                "allow":{"groups":[42]},
-                "consoleToken":"synthetic-console-token",
-                "harness":{"model":"fake-chat"},
-                "conversationEngines":{key:"dsh"}
-            }).to_string(),
-        ).unwrap();
-        context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved"}"#).unwrap();
-        let journal = SharedJournal::new(crate::inbound::Journal::open(&context).unwrap());
-        journal.record_received("ev-r2-1".into(), key.into(), "{}".into(), 1).await.unwrap();
-        let mut hub = Hub::new(&context, journal, vec![key.into()], false).unwrap();
-        let state = mutate(&context, |s| {
-            s.conversations.insert(key.into(), Conversation::default());
-            s.flush.insert("f1".into(), Flush { key: key.into(), status: "running".into(), remaining: 1 });
-            Ok(s.clone())
-        }).unwrap();
-        hub.job(&state, key, "flush".into(), vec![], false, vec![], "f1".into(), 60_000, vec!["ev-r2-1".into()]).unwrap();
-        let t1 = hub.pending[0].authority.token.clone();
-        crate::conversation_state::ConversationState::for_runtime(&context).update(key, |conv| {
-            conv.set_field("engineHandover", json!({"engine": "dsh", "epoch": crate::send_outbox::token_epoch(&t1)}));
-            Ok(())
-        }).unwrap();
-
-        // 1) Engine switch DSH -> Harness (rotates T1 -> T2).
-        crate::settings::apply_switch_choice(&context, key, &json!("harness")).unwrap();
-        crate::engine_switch::prepare(&context, key, "reserved", crate::turn_engine::Engine::Harness).unwrap();
-        let t2 = crate::social_state::token(&context, key).unwrap().unwrap();
-        assert_ne!(t2, t1);
-        hub.tick("bot").await.unwrap();
-        assert_eq!(hub.pending.len(), 1, "queued job/flush must survive engine switch");
-        assert_eq!(hub.pending[0].authority.token, t2);
-        assert_eq!(crate::inbound::Journal::open(&context).unwrap().stage_of("ev-r2-1").unwrap().as_deref(), Some("received"));
-        assert_eq!(read(&context).unwrap().flush["f1"].status, "running");
-
-        // 2) Back-to-back console switch Harness -> DSH (rotates T2 -> T3; clear prior summary to stay offline).
-        crate::conversation_state::ConversationState::for_runtime(&context).update(key, |conv| {
-            if let Some(mut h) = conv.field("engineHandover").cloned() {
-                if let Some(obj) = h.as_object_mut() { obj.remove("summary"); }
-                conv.set_field("engineHandover", h);
-            }
-            Ok(())
-        }).unwrap();
-        crate::settings::apply_switch_choice(&context, key, &json!("dsh")).unwrap();
-        crate::engine_switch::prepare(&context, key, "reserved", crate::turn_engine::Engine::Dsh).unwrap();
-        let t3 = crate::social_state::token(&context, key).unwrap().unwrap();
-        assert_ne!(t3, t2);
-        hub.tick("bot").await.unwrap();
-        assert_eq!(hub.pending.len(), 1, "queued job must survive back-to-back engine switch");
-        assert_eq!(hub.pending[0].authority.token, t3);
-
-        // 3) Non-switch rotation (T3 -> T4), even followed by an engine switch (T4 -> T5), must cancel & settle flush failed.
-        crate::social_state::ensure_or_rotate(&context, key, true).unwrap();
-        crate::conversation_state::ConversationState::for_runtime(&context).update(key, |conv| {
-            if let Some(mut h) = conv.field("engineHandover").cloned() {
-                if let Some(obj) = h.as_object_mut() { obj.remove("summary"); }
-                conv.set_field("engineHandover", h);
-            }
-            Ok(())
-        }).unwrap();
-        crate::settings::apply_switch_choice(&context, key, &json!("harness")).unwrap();
-        crate::engine_switch::prepare(&context, key, "reserved", crate::turn_engine::Engine::Harness).unwrap();
-        hub.tick("bot").await.unwrap();
-        assert!(hub.pending.is_empty(), "non-switch token rotation breaks handover chain and cancels queued job");
-        assert_eq!(crate::inbound::Journal::open(&context).unwrap().stage_of("ev-r2-1").unwrap().as_deref(), Some("handled"));
-        assert_eq!(read(&context).unwrap().flush["f1"].status, "failed");
-
-        drop(hub);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn ticket172_r3_active_unsubmitted_job_refreshes_on_concurrent_console_switch() {
-        let (root, context) = fixture();
-        let key = "group:42";
-        std::fs::write(root.join("config/harness-api-key"), "synthetic-harness-key").unwrap();
-        std::fs::write(
-            root.join("config/config.json"),
-            json!({
-                "allow":{"groups":[42]},
-                "consoleToken":"synthetic-console-token",
-                "harness":{"model":"fake-chat"},
-                "conversationEngines":{key:"dsh"}
-            }).to_string(),
-        ).unwrap();
-        context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved"}"#).unwrap();
-        let journal = SharedJournal::new(crate::inbound::Journal::open(&context).unwrap());
-        journal.record_received("ev-r3-1".into(), key.into(), "{}".into(), 1).await.unwrap();
-        journal.record_received("ev-r3-2".into(), key.into(), "{}".into(), 2).await.unwrap();
-        let mut hub = Hub::new(&context, journal, vec![key.into()], false).unwrap();
-        let state = mutate(&context, |s| {
-            s.conversations.insert(key.into(), Conversation::default());
-            s.flush.insert("f1".into(), Flush { key: key.into(), status: "running".into(), remaining: 1 });
-            Ok(s.clone())
-        }).unwrap();
-
-        // 1) Active unsubmitted job (minted == None) undergoes concurrent console switch (T1 -> T2).
-        hub.job(&state, key, "retry-work".into(), vec![], false, vec![], "f1".into(), 0, vec!["ev-r3-1".into()]).unwrap();
-        let job = hub.pending.pop_front().unwrap();
-        let t1 = job.authority.token.clone();
-        crate::conversation_state::ConversationState::for_runtime(&context).update(key, |conv| {
-            conv.set_field("engineHandover", json!({"engine": "dsh", "epoch": crate::send_outbox::token_epoch(&t1)}));
-            Ok(())
-        }).unwrap();
-        hub.active.insert(
-            key.into(),
-            Active {
-                job,
-                task: tokio::spawn(async { (Err("transient failure".into()), true, None) }),
-                minted: Default::default(),
-            },
-        );
-        while !hub.active[key].task.is_finished() {
-            tokio::task::yield_now().await;
-        }
-        crate::settings::apply_switch_choice(&context, key, &json!("harness")).unwrap();
-        crate::engine_switch::prepare(&context, key, "reserved", crate::turn_engine::Engine::Harness).unwrap();
-        let t2 = crate::social_state::token(&context, key).unwrap().unwrap();
-        assert_ne!(t2, t1);
-        hub.tick("bot").await.unwrap();
-        assert_eq!(hub.pending.len(), 1, "active unsubmitted job must refresh on concurrent console switch");
-        assert_eq!(hub.pending[0].authority.token, t2);
-        assert_eq!(hub.pending[0].attempt, 1);
-        assert_eq!(read(&context).unwrap().flush["f1"].status, "running");
-
-        // 2) Active unsubmitted job whose token undergoes a non-switch rotation must still drop & settle failed.
-        let mut job2 = hub.pending.pop_front().unwrap();
-        job2.inbound = vec!["ev-r3-2".into()];
-        hub.active.insert(
-            key.into(),
-            Active {
-                job: job2,
-                task: tokio::spawn(async { (Err("transient failure".into()), true, None) }),
-                minted: Default::default(),
-            },
-        );
-        while !hub.active[key].task.is_finished() {
-            tokio::task::yield_now().await;
-        }
-        crate::social_state::ensure_or_rotate(&context, key, true).unwrap();
-        hub.tick("bot").await.unwrap();
-        assert!(hub.pending.is_empty(), "non-switch token rotation must drop active unsubmitted job");
-        assert_eq!(crate::inbound::Journal::open(&context).unwrap().stage_of("ev-r3-2").unwrap().as_deref(), Some("handled"));
-        assert_eq!(read(&context).unwrap().flush["f1"].status, "failed");
-
         drop(hub);
         std::fs::remove_dir_all(root).unwrap();
     }

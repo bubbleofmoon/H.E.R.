@@ -173,7 +173,7 @@ pub fn handle_update_command(
         };
         let mut lines = vec!["依赖锁定版本：".to_string()];
         let mut proposed = None;
-        for name in ["snowluma", "dsh", "relay"] {
+        for name in ["snowluma", "relay"] {
             let dependency = &state["dependencies"][name];
             let pin = dependency["current"].as_str().unwrap_or("未配置");
             if let Some(version) = dependency["available"].as_str() {
@@ -524,7 +524,13 @@ impl Prompt {
     pub(crate) fn render(&self, view: &Value) -> String {
         let redact = |text| crate::model_view::strip_from_model_text(text, view);
         let sender = self.sender.as_deref().map(|sender| format!("{}：", redact(sender)));
-        format!("{}{}{}{}", self.prefix, sender.as_deref().unwrap_or(""), redact(&self.text), self.suffix)
+        format!(
+            "{}{}{}{}",
+            redact(&self.prefix),
+            sender.as_deref().unwrap_or(""),
+            redact(&self.text),
+            redact(&self.suffix),
+        )
     }
 
     pub(crate) fn map_text(&mut self, map: impl Fn(&str) -> String) {
@@ -600,6 +606,7 @@ pub fn reply_plan_with_audit(end_kind: &str, text: &str, send_tool_ok: bool, sec
 }
 
 /// `renameSessionForUi` title.
+#[cfg(test)]
 pub fn session_title(key: &str, group_name: &str) -> String {
     match key.split_once(':') {
         Some(("group", id)) if !group_name.is_empty() => {
@@ -1061,12 +1068,10 @@ impl Hub {
                         false
                     }
                     Answer::NoticeIfNoLegacy(text) => {
-                        if !interactions.answer(&key, &plain).await {
-                            self.say(cfg, &key, &text);
-                        }
+                        self.say(cfg, &key, &text);
                         true
                     }
-                    Answer::Forward => interactions.answer(&key, &plain).await,
+                    Answer::Forward => false,
                 };
                 if handled {
                     self.settle(inbound_key).await?;
@@ -1217,11 +1222,6 @@ fn stale_job(context: &RuntimeContext, cfg: &Value, key: &str, job: &Job) -> Opt
 
 /// One conversation's turns, strictly one after the other (a reply never overtakes the next
 /// message's turn), while other conversations and commands such as `/reset` keep running.
-///
-/// While DSH is down the turns wait here (at most 50 per conversation, the oldest dropped, no time limit: JS `QUEUE_MAX`) and no call is made;
-/// after recovery each one goes through the same epoch checks as any queued job (`stale_job`, then the check right before
-/// the turn begins) before it runs, so a conversation revoked, reset or switched meanwhile never gets its old message
-/// delivered.
 async fn worker(
     context: RuntimeContext,
     journal: SharedJournal,
@@ -1229,21 +1229,22 @@ async fn worker(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Job>,
     mailbox: Option<std::sync::Arc<crate::harness::interactions::Mailbox>>,
 ) {
-    use crate::dsh_health::{BoundedQueue, QUEUE_MAX};
-    use crate::pipeline::ChatTurnOutcome;
+    use crate::gateway_health::{BoundedQueue, QUEUE_MAX};
+    use crate::turn_engine::{
+        FailureAttribution, TurnControl, TurnDisposition, TurnEngine, TurnPayload, TurnRequest,
+    };
     const ADMISSION_RETRY_MS: i64 = 100;
     const ADMISSION_RETRY_CAP: u8 = 3;
-    let mut pipeline: Option<crate::pipeline::Pipeline> = None;
+    let mut engine: Option<TurnEngine> = None;
     let mut waiting: BoundedQueue<Job> = BoundedQueue::new(QUEUE_MAX);
     // Keep the job that hit a switch failure ahead of later jobs, even if the waiting queue fills.
     let mut switch_retry: Option<(i64, Job)> = None;
-    let mut dsh_retry = None;
     // The cap drops the oldest: its events are settled (never silently left open) and the loss is on the record.
     macro_rules! park {
         ($job:expr, $front:expr) => {{
             let dropped = if $front { waiting.push_front($job) } else { waiting.push_back($job) };
             if let Some(old) = dropped {
-                println!("[chat] {key} 等待 DSH 的队列已满（{QUEUE_MAX}），丢弃最早的一条");
+                println!("[chat] {key} 等待队列已满（{QUEUE_MAX}），丢弃最早的一条");
                 crate::recovery_log::record(&context, crate::run_record::Trigger::Turn, crate::run_record::Component::Queue, "dropped-oldest", crate::run_record::Outcome::Failed, &format!("{key}: queue of {QUEUE_MAX} waiting messages is full"));
                 let _ = journal.mark_handled(old.inbound, now_ms()).await;
             }
@@ -1267,26 +1268,7 @@ async fn worker(
             }
             switch_retry.take().expect("checked retry slot").1
         } else if !waiting.is_empty() {
-            let now = tokio::time::Instant::now();
-            // The head has already requested DSH. Keep it in place until health recovers.
-            let wait_until = dsh_retry.map(|deadline| {
-                if crate::dsh_health::is_down(&context) { now + Duration::from_millis(500) } else { deadline }
-            });
-            if let Some(deadline) = wait_until.filter(|deadline| now < *deadline) {
-                tokio::select! {
-                    next = rx.recv() => match next {
-                        Some(job) => park!(job, false),
-                        None => break,
-                    },
-                    _ = tokio::time::sleep_until(deadline) => {}
-                }
-                continue;
-            }
-            let job = waiting.pop_front().expect("checked non-empty");
-            if dsh_retry.take().is_some() {
-                println!("[chat] {key} DSH 已恢复，补投排队的消息（先核对权限与会话状态）");
-            }
-            job
+            waiting.pop_front().expect("checked non-empty")
         } else {
             match rx.recv().await {
                 Some(job) => job,
@@ -1309,20 +1291,19 @@ async fn worker(
             let _ = journal.mark_handled(job.inbound, now_ms()).await;
             continue;
         }
-        if pipeline.is_none() {
-            match crate::pipeline::Pipeline::new_without_dsh(&context, &cfg, true) {
-                Ok(mut p) => {
-                    p.owner_interactions = mailbox.clone();
-                    pipeline = Some(p);
+        if engine.is_none() {
+            match TurnEngine::new(&context, &cfg, true) {
+                Ok(e) => {
+                    engine = Some(e.with_owner_interactions(mailbox.clone()));
                 }
                 Err(error) => {
-                    println!("[chat] ❌ {key} 无法初始化回合管线：{error}");
+                    println!("[chat] ❌ {key} 无法初始化回合引擎：{error}");
                     let _ = journal.mark_handled(job.inbound, now_ms()).await;
                     continue;
                 }
             }
         }
-        let pipe = pipeline.as_mut().expect("pipeline set above");
+        let engine = engine.as_ref().expect("engine set above");
         // The same epoch check runs again right before the turn begins (after media downloads).
         let (check_context, check_key) = (context.clone(), key.clone());
         let epoch = Job {
@@ -1330,33 +1311,62 @@ async fn worker(
             mode: job.mode.clone(), owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
             admission_retries: 0,
         };
-        pipe.recheck_before_turn(Box::new(move || {
+        let before_turn: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
             let cfg = match check_context.load_config() {
                 Ok(cfg) => cfg,
                 Err(_) => return Some("读取配置失败，丢弃排队的指令".to_string()),
             };
             stale_job(&check_context, &cfg, &check_key, &epoch)
                 .map(|reason| if reason.is_empty() { "模式或权限已变化，丢弃排队的指令" } else { reason }.to_string())
-        }));
-        let result = pipe.run_chat_turn(&key, job.prompt.clone(), job.ack.clone(), &cfg, &job.inbound, &job.media, &job.mode, job.owner).await;
-        match result {
-            Ok(ChatTurnOutcome::Completed) => println!("[chat] {key} 回合完成"),
-            Ok(ChatTurnOutcome::WaitForDsh) => {
-                println!("[chat] {key} DSH 不可用，消息排队等待恢复");
-                dsh_retry = Some(tokio::time::Instant::now() + Duration::from_millis(500));
-                park!(job, true);
-                continue;
+        });
+        let outcome = engine
+            .run(TurnRequest {
+                key: key.clone(),
+                reason: "chat".into(),
+                inbound: job.inbound.clone(),
+                prompt_refs: Vec::new(),
+                cfg: cfg.clone(),
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Chat {
+                    prompt: job.prompt.clone(),
+                    mode: job.mode.clone(),
+                    media: job.media.clone(),
+                    ack: job.ack.clone(),
+                    before_turn: Some(before_turn),
+                },
+                #[cfg(test)]
+                cli_provider: None,
+            })
+            .await;
+        match outcome.disposition {
+            TurnDisposition::Completed { .. } => println!("[chat] {key} 回合完成"),
+            TurnDisposition::Held { blocking_turn } => {
+                println!("[chat] ❌ {key} 回合暂缓：存在未收尾回合 {blocking_turn}");
             }
-            Ok(ChatTurnOutcome::ParkSwitchUntil(deadline)) => {
-                if let Err(error) = journal.requeue_unsubmitted(job.inbound.clone(), now_ms()).await {
-                    println!("[chat] ❌ {key} 事件状态写入失败：{error}");
-                }
-                switch_retry = Some((deadline, job));
-                continue;
+            TurnDisposition::Cancelled { reason } => {
+                println!("[chat] {key} 回合已取消：{reason}");
             }
-            Err(error) => {
+            TurnDisposition::Paused { reason, detail } => {
+                println!("[chat] ❌ {key} 回合暂停（{reason}）：{detail}");
+            }
+            TurnDisposition::ExpiredBeforeAdmission => {
+                println!("[chat] {key} 回合入场前超时");
+            }
+            TurnDisposition::Failed {
+                attribution,
+                owner_interaction_closed,
+                ..
+            } => {
+                let error = match &attribution {
+                    FailureAttribution::ModelReported { summary }
+                    | FailureAttribution::PolicyRefusal { summary } => summary.as_str(),
+                    FailureAttribution::BridgeFailure { message } => message.as_str(),
+                    FailureAttribution::AdmissionChanged => crate::turn_engine::ADMISSION_CHANGED,
+                };
                 println!("[chat] ❌ {key} 回合失败：{error}");
-                if error == crate::turn_engine::ADMISSION_CHANGED && job.admission_retries < ADMISSION_RETRY_CAP {
+                if matches!(attribution, FailureAttribution::AdmissionChanged)
+                    && job.admission_retries < ADMISSION_RETRY_CAP
+                {
                     if let Err(error) = journal.requeue_unsubmitted(job.inbound.clone(), now_ms()).await {
                         println!("[chat] ❌ {key} 事件状态写入失败：{error}");
                     }
@@ -1365,17 +1375,18 @@ async fn worker(
                     continue;
                 }
                 // Model errors, refusals and confirmed interaction closures already told the owner.
-                if crate::pipeline::take_model_error(&context, &key).is_none()
-                    && !pipe.owner_interaction_closed()
-                    && !error.contains(" 被拒：")
-                    && !crate::pipeline::is_cancellation_error(&error)
-                {
-                    crate::admin_alert::notify_notice(
-                        &context,
-                        &cfg,
-                        &format!("[{key}] 回合失败：{}", crate::activity::slice(&error, 300)),
-                        "turn-failure",
-                    );
+                if let FailureAttribution::BridgeFailure { message } = &attribution {
+                    if !owner_interaction_closed
+                        && !message.contains(" 被拒：")
+                        && !crate::pipeline::is_cancellation_error(message)
+                    {
+                        crate::admin_alert::notify_notice(
+                            &context,
+                            &cfg,
+                            &format!("[{key}] 回合失败：{}", crate::activity::slice(message, 300)),
+                            "turn-failure",
+                        );
+                    }
                 }
             }
         }
@@ -1456,7 +1467,7 @@ mod tests {
             ("no reset count at dispatch", stale_job(&context, &cfg, key, &job(None, stamp.clone()))),
             ("no mode stamp at dispatch", stale_job(&context, &cfg, key, &job(Some(0), None))),
         ];
-        std::fs::create_dir_all(root.join("data/turn-ledger.jsonl")).unwrap();
+        std::fs::create_dir_all(root.join("data/conversations.db")).unwrap();
         let unreadable = stale_job(&context, &cfg, key, &job(Some(0), stamp));
         std::fs::remove_dir_all(&root).unwrap();
         for (case, verdict) in unproven {
@@ -1942,5 +1953,26 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(report.error.as_deref().is_some_and(|e| e.contains("fixture stop")), "{report:?}");
         assert_eq!(kinds, ["intent", "cancelled"]);
+    }
+
+    #[test]
+    fn item13_prompt_render_strips_prefix_and_suffix() {
+        let view = serde_json::json!({"socialV2":{"context":{"stripFromModelText":["SECRET"]}}});
+        let rendered = build_prompt(
+            "prefix-SECRET",
+            false,
+            Some("sender-SECRET"),
+            "body-SECRET",
+            "\nsuffix-SECRET",
+        )
+        .render(&view);
+        assert!(
+            !rendered.contains("SECRET"),
+            "Prompt::render must strip prefix and suffix as well as sender and text: {rendered}"
+        );
+        assert_eq!(
+            rendered,
+            "prefix-【已隐藏】\n\nsender-【已隐藏】：body-【已隐藏】\nsuffix-【已隐藏】"
+        );
     }
 }

@@ -113,13 +113,7 @@ fn fixture_root(
     )
     .expect("write selected state");
     fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).expect("write selected mode");
-    crate::support::write_dependencies(
-        &root,
-        crate::support::CLOSED,
-        "http://127.0.0.1:2",
-        onebot_url,
-        None,
-    );
+    crate::support::write_dependencies(&root, "http://127.0.0.1:2", onebot_url, None);
     FixtureRoot(root)
 }
 
@@ -3776,25 +3770,81 @@ fn hf123_turn(root: &Path, id: &str, previous: Option<&str>) {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let mut log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join("data/turn-ledger.jsonl"))
-        .unwrap();
+    let db = open_v3_test_db(root);
     if let Some(prev) = previous {
-        writeln!(
-            log,
-            "{}",
-            json!({"k":"ended","turn":prev,"outcome":"failed","reason":"turnTimeout","t":1000})
+        db.execute(
+            "UPDATE turn_ledger_turns SET state='failed', outcome_reason='turnTimeout', ended_at=1000 WHERE id=?1",
+            [prev],
         )
         .unwrap();
     }
-    writeln!(
-        log,
-        "{}",
-        json!({"k":"begun","turn":id,"key":"group:70001","backend":"dsh","epoch":epoch,"t":1001})
+    let next_order: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(begun_order), 0) + 1 FROM turn_ledger_turns",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let epochs = json!([epoch]).to_string();
+    db.execute(
+        "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, epoch, epochs, inbound, begun_at, state)
+         VALUES(?1, ?2, 'group:70001', 'dsh', ?3, ?4, '[]', 1001, 'begun')",
+        rusqlite::params![id, next_order, epoch, epochs],
     )
     .unwrap();
+    db.execute(
+        "INSERT INTO turn_ledger_meta(key, value) VALUES('next_seq', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [next_order.to_string()],
+    )
+    .unwrap();
+}
+
+fn open_v3_test_db(root: &Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
+    db.busy_timeout(Duration::from_millis(5000)).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation TEXT NOT NULL, UNIQUE(conversation,generation));
+         CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), conversation TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT NOT NULL DEFAULT '');
+         CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn ON turns(conversation) WHERE state='running';
+         CREATE TABLE IF NOT EXISTS model_attempts (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id), model TEXT NOT NULL, endpoint TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, response TEXT);
+         CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT REFERENCES model_attempts(id), kind TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS tool_runs (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT NOT NULL REFERENCES model_attempts(id), call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT, UNIQUE(attempt_id,call_id));
+         CREATE TABLE IF NOT EXISTS turn_ledger_turns (id TEXT PRIMARY KEY, begun_order INTEGER NOT NULL, key TEXT NOT NULL, backend TEXT NOT NULL, reserved2 INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', wake_claim TEXT, budget TEXT, epoch TEXT NOT NULL DEFAULT '', epochs TEXT NOT NULL DEFAULT '[]', session_id TEXT NOT NULL DEFAULT '', inbound TEXT NOT NULL DEFAULT '[]', begun_at INTEGER NOT NULL, started_at INTEGER, resumed_from TEXT, tools TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL, outcome_reason TEXT NOT NULL DEFAULT '', pause_reason TEXT NOT NULL DEFAULT '', pause_detail TEXT NOT NULL DEFAULT '', paused_at INTEGER, last_pause_reason TEXT NOT NULL DEFAULT '', pause_notified INTEGER NOT NULL DEFAULT 0, resolution_notified INTEGER NOT NULL DEFAULT 0, notification_intent INTEGER NOT NULL DEFAULT 0, resolution TEXT, resolution_by TEXT NOT NULL DEFAULT '', resolution_applied INTEGER NOT NULL DEFAULT 0, ended_at INTEGER, reattaching INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS turn_ledger_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE, rpc_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, accepted INTEGER NOT NULL DEFAULT 0, dsh_turn INTEGER, layers TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE, at INTEGER NOT NULL, verdict TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', rpc_id TEXT, outcome TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_replacements (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, old_session TEXT NOT NULL, new_session TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL, at INTEGER NOT NULL, key TEXT NOT NULL, why TEXT, policy TEXT, mode TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_held (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_ended_holds (conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (conversation, event_key));
+         CREATE TABLE IF NOT EXISTS recovery_reported (event_key TEXT PRIMARY KEY, reported_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT OR IGNORE INTO turn_ledger_meta(key, value) VALUES('legacy_migrated', '1');
+         PRAGMA user_version=3;",
+    )
+    .unwrap();
+    db
+}
+
+fn turn_ledger_snapshot(root: &Path) -> Vec<(String, String, String)> {
+    let db_path = root.join("data/conversations.db");
+    let Ok(db) =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) =
+        db.prepare("SELECT id, epoch, state FROM turn_ledger_turns ORDER BY begun_order ASC")
+    else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
 }
 
 #[test]
@@ -3820,26 +3870,22 @@ fn hf136_fix3_sends_without_a_known_start_and_after_console_restart() {
             .map(|b| format!("{b:02x}"))
             .collect();
         if evidence != "no-turn" {
-            let mut begun = json!({"k":"begun","turn":"restart-turn","key":"group:70001","backend":"dsh","epoch":epoch});
-            if evidence != "unknown-start" {
-                begun["t"] = json!(1001);
-            }
-            let mut ledger = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(root.join("data/turn-ledger.jsonl"))
-                .unwrap();
-            writeln!(ledger, "{begun}").unwrap();
-            if evidence == "expired-budget" {
-                writeln!(
-                    ledger,
-                    "{}",
-                    json!({"k":"budget","turn":"restart-turn","deadline":2000})
-                )
-                .unwrap();
-            }
+            let db = open_v3_test_db(&root);
+            let begun_at = if evidence != "unknown-start" { 1001 } else { 0 };
+            let budget = if evidence == "expired-budget" {
+                Some(json!({"k":"budget","turn":"restart-turn","deadline":2000}).to_string())
+            } else {
+                None
+            };
+            let epochs = json!([epoch]).to_string();
+            db.execute(
+                "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, epoch, epochs, inbound, begun_at, budget, state)
+                 VALUES('restart-turn', 1, 'group:70001', 'dsh', ?1, ?2, '[]', ?3, ?4, 'begun')",
+                rusqlite::params![epoch, epochs, begun_at, budget],
+            )
+            .unwrap();
         }
-        let ledger_before = fs::read(root.join("data/turn-ledger.jsonl")).ok();
+        let ledger_before = turn_ledger_snapshot(&root);
         for phase in ["before-restart", "after-restart"] {
             // Drop reaps the first console before the same durable turn/epoch is reused.
             let console = ConsoleProcess::start(&root);
@@ -3854,10 +3900,7 @@ fn hf136_fix3_sends_without_a_known_start_and_after_console_restart() {
             assert_ne!(sent.body["turnBudgetExhausted"], true, "{}", sent.body);
             drop(console);
         }
-        assert_eq!(
-            fs::read(root.join("data/turn-ledger.jsonl")).ok(),
-            ledger_before
-        );
+        assert_eq!(turn_ledger_snapshot(&root), ledger_before);
         assert_eq!(
             onebot
                 .finish()
@@ -3891,7 +3934,7 @@ fn hf123_fix1_owner_notice_claim_survives_restart_within_same_ledger_turn() {
     );
     hf123_config(&root, |_| {});
     hf123_turn(&root, "same-notice-turn", None);
-    let turn_ledger = fs::read(root.join("data/turn-ledger.jsonl")).unwrap();
+    let turn_ledger = turn_ledger_snapshot(&root);
     let claims = || -> Vec<Value> {
         fs::read_to_string(root.join("data/send-outbox.jsonl"))
             .unwrap()
@@ -3938,7 +3981,7 @@ fn hf123_fix1_owner_notice_claim_survives_restart_within_same_ledger_turn() {
         refused.body
     );
     assert_eq!(
-        fs::read(root.join("data/turn-ledger.jsonl")).unwrap(),
+        turn_ledger_snapshot(&root),
         turn_ledger,
         "restart must not mint another ledger turn in this fixture"
     );
@@ -4291,17 +4334,22 @@ fn hf123_turn_epoch_does_not_reset_limits_or_owner_notice() {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let mut ledger = fs::OpenOptions::new()
-        .append(true)
-        .open(root.join("data/turn-ledger.jsonl"))
+    let db = open_v3_test_db(&root);
+    let raw_epochs: String = db
+        .query_row(
+            "SELECT epochs FROM turn_ledger_turns WHERE id='one-turn'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
-    writeln!(
-        ledger,
-        "{}",
-        json!({"k":"epoch","turn":"one-turn","epoch":epoch,"t":1002})
+    let mut epochs: Vec<String> = serde_json::from_str(&raw_epochs).unwrap_or_default();
+    epochs.push(epoch.clone());
+    db.execute(
+        "UPDATE turn_ledger_turns SET epoch=?1, epochs=?2 WHERE id='one-turn'",
+        rusqlite::params![epoch, serde_json::to_string(&epochs).unwrap()],
     )
     .unwrap();
-    drop(ledger);
+    drop(db);
     let refused = post_send(
         &console,
         AGENT_B,

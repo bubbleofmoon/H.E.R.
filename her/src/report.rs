@@ -400,6 +400,257 @@ impl ConversationReport {
     }
 }
 
+fn read_turns_from_v3_db(
+    root: &Path,
+    now: i64,
+    since: Option<i64>,
+    key_filter: Option<&str>,
+) -> Option<(Source, Vec<crate::turn_ledger::Turn>)> {
+    use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+    for sidecar in [
+        "data/conversations.db-wal",
+        "data/conversations.db-shm",
+        "data/conversations.db-journal",
+    ] {
+        if crate::runtime::resolve_contained_path(
+            root,
+            "",
+            sidecar,
+            crate::runtime::PathIntent::ReadOptionalFile,
+        )
+        .is_err()
+        {
+            return Some((
+                Source {
+                    status: "unreadable",
+                    skipped: 0,
+                },
+                Vec::new(),
+            ));
+        }
+    }
+    let Ok(path) = crate::runtime::resolve_contained_path(
+        root,
+        "",
+        "data/conversations.db",
+        crate::runtime::PathIntent::ReadOptionalFile,
+    ) else {
+        return Some((
+            Source {
+                status: "unreadable",
+                skipped: 0,
+            },
+            Vec::new(),
+        ));
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && !crate::guarded_file::is_link(&meta) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        _ => {
+            return Some((
+                Source {
+                    status: "unreadable",
+                    skipped: 0,
+                },
+                Vec::new(),
+            ))
+        }
+    }
+    let wal_path = path.with_file_name("conversations.db-wal");
+    let shm_path = path.with_file_name("conversations.db-shm");
+    let wal_active = matches!(fs::symlink_metadata(&wal_path), Ok(m) if m.len() > 0)
+        || fs::symlink_metadata(&shm_path).is_ok();
+    let conn_res = if !wal_active {
+        if let Some(raw) = path.to_str() {
+            let escaped = raw
+                .replace('%', "%25")
+                .replace('#', "%23")
+                .replace('?', "%3F")
+                .replace('\\', "/");
+            let uri = if escaped.starts_with('/') {
+                format!("file://{escaped}?mode=ro&immutable=1")
+            } else {
+                format!("file:///{escaped}?mode=ro&immutable=1")
+            };
+            Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )
+        } else {
+            Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        }
+    } else {
+        Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+    };
+    let Ok(conn) = conn_res else {
+        return Some((
+            Source {
+                status: "unreadable",
+                skipped: 0,
+            },
+            Vec::new(),
+        ));
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let Ok(version) = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)) else {
+        return Some((
+            Source {
+                status: "unreadable",
+                skipped: 0,
+            },
+            Vec::new(),
+        ));
+    };
+    if !(0..=3).contains(&version) {
+        return Some((
+            Source {
+                status: "unreadable",
+                skipped: 0,
+            },
+            Vec::new(),
+        ));
+    }
+    if version < 3 {
+        return None;
+    }
+    let migrated = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_ledger_meta')
+             AND EXISTS(SELECT 1 FROM turn_ledger_meta WHERE key='legacy_migrated' AND value='1')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if !migrated {
+        return None;
+    }
+    let query = (|| -> Result<Vec<crate::turn_ledger::Turn>, rusqlite::Error> {
+        let mut stmt = conn.prepare(
+            "SELECT id, key, state, begun_at, ended_at, pause_reason
+             FROM turn_ledger_turns
+             WHERE begun_at <= ?1
+               AND (?2 IS NULL OR key = ?2)
+               AND (?3 IS NULL OR ended_at IS NULL OR ended_at >= ?3)
+             ORDER BY begun_order ASC",
+        )?;
+        let rows = stmt.query_map(params![now, key_filter, since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut turns = Vec::new();
+        let mut by_id = BTreeMap::new();
+        for row in rows {
+            let (id, conv_key, state_raw, begun_at, ended_at, raw_pause) = row?;
+            if !key(&conv_key) {
+                continue;
+            }
+            let state = crate::turn_ledger::State::from_label(&state_raw)
+                .unwrap_or(crate::turn_ledger::State::Failed);
+            let idx = turns.len();
+            by_id.insert(id.clone(), idx);
+            turns.push(crate::turn_ledger::Turn {
+                id,
+                key: conv_key,
+                backend: String::new(),
+                reserved2: false,
+                reason: String::new(),
+                wake_claim: None,
+                budget: None,
+                epoch: String::new(),
+                epochs: Vec::new(),
+                session_id: String::new(),
+                inbound: Vec::new(),
+                begun_at,
+                started_at: None,
+                resumed_from: None,
+                attempts: Vec::new(),
+                tools: Vec::new(),
+                state,
+                outcome_reason: String::new(),
+                pause_reason: if state == crate::turn_ledger::State::Paused {
+                    pause_reason(&raw_pause).to_string()
+                } else {
+                    String::new()
+                },
+                pause_detail: String::new(),
+                paused_at: None,
+                last_pause_reason: String::new(),
+                pause_notified: false,
+                resolution_notified: false,
+                notification_intent: false,
+                resolution: None,
+                resolution_by: String::new(),
+                resolution_applied: false,
+                ended_at,
+                reattaching: false,
+                notes: Vec::new(),
+                begun_order: 0,
+            });
+        }
+        if !turns.is_empty() {
+            let mut astmt = conn.prepare(
+                "SELECT turn_id, rpc_id, at, accepted, dsh_turn
+                 FROM turn_ledger_attempts
+                 ORDER BY id ASC",
+            )?;
+            let arows = astmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            })?;
+            for arow in arows {
+                let (turn_id, rpc_id, at, accepted, dsh_turn) = arow?;
+                if let Some(&idx) = by_id.get(&turn_id) {
+                    turns[idx].attempts.push(crate::turn_ledger::Attempt {
+                        rpc_id,
+                        session_id: String::new(),
+                        at,
+                        accepted,
+                        dsh_turn,
+                        layers: None,
+                    });
+                }
+            }
+        }
+        let _ = OptionalExtension::optional(Ok::<_, rusqlite::Error>(Some(())));
+        Ok(turns)
+    })();
+    match query {
+        Ok(turns) => Some((
+            Source {
+                status: "present",
+                skipped: 0,
+            },
+            turns,
+        )),
+        Err(_) => Some((
+            Source {
+                status: "unreadable",
+                skipped: 0,
+            },
+            Vec::new(),
+        )),
+    }
+}
+
 fn collect(args: &Args) -> (Value, i32) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -412,47 +663,54 @@ fn collect(args: &Args) -> (Value, i32) {
     let selected = |k: &str| key(k) && args.key.as_deref().is_none_or(|wanted| wanted == k);
     let mut sources = BTreeMap::new();
     let mut conversations = BTreeMap::<String, ConversationReport>::new();
-    let mut groups = BTreeMap::<String, Vec<Value>>::new();
-    let source = Source::read(&args.root, "data/turn-ledger.jsonl", |row| {
-        let id = str_field(&row, "turn");
-        let kind = str_field(&row, "k");
-        if kind == "begun" {
-            if selected(str_field(&row, "key")) && timestamp(&row, "t") <= now {
-                groups.insert(id.into(), vec![project(row, &["k", "t", "turn", "key"])]);
+    let (source, mut turns) = if let Some(v3) =
+        read_turns_from_v3_db(&args.root, now, since, args.key.as_deref())
+    {
+        v3
+    } else {
+        let mut groups = BTreeMap::<String, Vec<Value>>::new();
+        let source = Source::read(&args.root, "data/turn-ledger.jsonl", |row| {
+            let id = str_field(&row, "turn");
+            let kind = str_field(&row, "k");
+            if kind == "begun" {
+                if selected(str_field(&row, "key")) && timestamp(&row, "t") <= now {
+                    groups.insert(id.into(), vec![project(row, &["k", "t", "turn", "key"])]);
+                }
+                return;
             }
-            return;
-        }
-        let Some(records) = groups.get_mut(id) else {
-            return;
-        };
-        if matches!(kind, "ended" | "resolved")
-            && since.is_some_and(|lower| timestamp(&row, "t") < lower)
-        {
-            groups.remove(id);
-        } else if matches!(
-            kind,
-            "attempt" | "accepted" | "dsh_turn" | "ended" | "unknown" | "resolved"
-        ) {
-            let mut row = project(
-                row,
-                &[
-                    "k", "t", "turn", "outcome", "reason", "rpcId", "dshTurn", "action",
-                ],
-            );
-            // Only pause classifications are used; terminal/provider reasons are never retained.
-            if row["k"] != "unknown" {
-                row.as_object_mut().unwrap().remove("reason");
-            } else {
-                row["reason"] = json!(pause_reason(str_field(&row, "reason")));
+            let Some(records) = groups.get_mut(id) else {
+                return;
+            };
+            if matches!(kind, "ended" | "resolved")
+                && since.is_some_and(|lower| timestamp(&row, "t") < lower)
+            {
+                groups.remove(id);
+            } else if matches!(
+                kind,
+                "attempt" | "accepted" | "dsh_turn" | "ended" | "unknown" | "resolved"
+            ) {
+                let mut row = project(
+                    row,
+                    &[
+                        "k", "t", "turn", "outcome", "reason", "rpcId", "dshTurn", "action",
+                    ],
+                );
+                // Only pause classifications are used; terminal/provider reasons are never retained.
+                if row["k"] != "unknown" {
+                    row.as_object_mut().unwrap().remove("reason");
+                } else {
+                    row["reason"] = json!(pause_reason(str_field(&row, "reason")));
+                }
+                records.push(row);
             }
-            records.push(row);
-        }
-    });
+        });
+        let turns: Vec<_> = groups
+            .into_values()
+            .flat_map(|r| crate::turn_ledger::fold(&r).0)
+            .collect();
+        (source, turns)
+    };
     sources.insert("turnLedger", source);
-    let mut turns: Vec<_> = groups
-        .into_values()
-        .flat_map(|r| crate::turn_ledger::fold(&r).0)
-        .collect();
     turns.sort_by_key(|t| t.begun_at);
     let mut intervals = BTreeMap::<&str, Vec<&crate::turn_ledger::Turn>>::new();
     for t in &turns {

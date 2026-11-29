@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-stop-review-') as tmp:
     cfg.write_text(json.dumps({'consoleToken':'fixture-token','consolePort':port,
                                'backends':{'mcpRustBridge':True},'rollout':{'rustGroups':[]}}))
     (root / 'data/social-v2.json').write_text('{}')
-    (root / 'dependencies.json').write_text('{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
+    (root / 'dependencies.json').write_text('{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}')
 
     def listening():
         try:

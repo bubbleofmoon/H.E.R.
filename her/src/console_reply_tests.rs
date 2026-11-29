@@ -81,8 +81,8 @@ mod hf119 {
             let _clock = Hf94Clock;
             let epoch = crate::send_outbox::token_epoch("hf94-agent");
             let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "hf136-hold", &epoch, &[], None).unwrap();
-            crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,
-                "deadline":HF94_T0 + if fits {15000} else {12000}})).unwrap();
+            let deadline = HF94_T0 + if fits {15000} else {12000};
+            turn.set_budget(HF94_T0 + 4000, deadline, 0, deadline).unwrap();
             let (status, out) = send(&context, &cfg, HF94_KEY, &["closing reply"]);
             assert_eq!(status, 200, "{out}");
             let records = crate::send_outbox::read_records(&context).unwrap();
@@ -392,7 +392,7 @@ mod hf119 {
 
     #[test]
     fn hf119_typing_length_uses_utf16_and_counts_observed_thinking() {
-        let (_root, context, mut cfg, gateway) = send_fixture(HF94_KEY, 2);
+        let (root, context, mut cfg, gateway) = send_fixture(HF94_KEY, 2);
         cfg["socialV2"]["send"] = json!({"firstGapEnabled":true,"firstGapBaseMs":1000,"firstGapPerCharMs":100,
             "burstIntervalMinMs":100,"maxGapMs":10000,"duplicateWindowMs":0});
         cfg["socialV2"]["reply"] = json!({"quietMedianMs":1,"quietMinMs":1,"quietMaxMs":1});
@@ -414,11 +414,14 @@ mod hf119 {
             None,
         )
         .unwrap();
-        crate::turn_ledger::append_record(
-            &context,
-            &json!({"k":"started","turn":turn.id,"t":HF94_T0-400}),
-        )
-        .unwrap();
+        {
+            let conn = rusqlite::Connection::open(root.0.join("data/conversations.db")).unwrap();
+            conn.execute(
+                "UPDATE turn_ledger_turns SET started_at=?1 WHERE id=?2",
+                rusqlite::params![HF94_T0 - 400, turn.id],
+            )
+            .unwrap();
+        }
         test_clock::install(HF94_T0, |_| {});
         let _clock = Hf94Clock;
         reply_timing::TEST_SEED.with(|s| s.set(Some(119)));
@@ -473,14 +476,6 @@ mod hf119 {
     fn hf119_superseded_partial_burst_is_settled_and_never_resumed_after_restart() {
         let (root, context, cfg, gateway) = send_fixture(HF94_KEY, 2);
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
-        let turn = crate::turn_ledger::Recorder::attach(&context, "hf119-restart", HF94_KEY);
-        crate::turn_ledger::append_record(
-            &context,
-            &json!({"k":"begun","turn":turn.id,
-            "key":HF94_KEY,"epoch":epoch,"t":HF94_T0-1,"backend":"dsh","inbound":[]}),
-        )
-        .unwrap();
-        turn.attempt("hf119-rpc", "hf119-session").unwrap();
         let (incoming, config) = (context.clone(), cfg.clone());
         let mut arrived = false;
         test_clock::install(HF94_T0, move |now| {
@@ -497,6 +492,17 @@ mod hf119 {
             }
         });
         let _clock = Hf94Clock;
+        let turn = crate::turn_ledger::Recorder::begin(
+            &context,
+            HF94_KEY,
+            "dsh",
+            "hf119",
+            &epoch,
+            &[],
+            None,
+        )
+        .unwrap();
+        turn.attempt("hf119-rpc", "hf119-session").unwrap();
         let (_, revised) = send(
             &context,
             &cfg,
@@ -513,8 +519,7 @@ mod hf119 {
         // Restart before the turn completes: use only the durable ledgers, with no report in memory.
         let restarted = RuntimeContext::from_root(&root.0).unwrap();
         let outbox = crate::send_outbox::read_records(&restarted).unwrap();
-        let (turns, _) =
-            crate::turn_ledger::fold(&crate::turn_ledger::read_records(&restarted).unwrap());
+        let turns = crate::turn_ledger::read_turns(&restarted).unwrap();
         let recovered = turns.iter().find(|t| t.id == turn.id).unwrap();
         let batches = crate::turn_ledger::batches_of_turn(recovered, None, &outbox);
         let sends = crate::turn_recovery::send_state(&batches);
@@ -523,16 +528,9 @@ mod hf119 {
             crate::turn_recovery::SendState::Settled,
             "discarded content must not create a send-unresolved liability"
         );
-        let done = crate::dsh::PromptProbe::Turn(crate::dsh::TurnFacts {
-            rpc_id: "hf119-rpc".into(),
-            dsh_turn: 1,
-            text: String::new(),
-            tools: Vec::new(),
-            ended: Some(json!({"reason":{"kind":"completed"}})),
-        });
         assert!(matches!(
-            crate::turn_recovery::decide(recovered, Some(&done), &sends, Ok(())),
-            crate::turn_recovery::Verdict::Complete(_)
+            crate::turn_recovery::decide(recovered, &sends, Ok(())),
+            crate::turn_recovery::Verdict::Pause { .. }
         ));
         let batch_id = revised["batchId"].as_str().unwrap();
         let batch = crate::send_outbox::fold_batch(&outbox, batch_id).unwrap();

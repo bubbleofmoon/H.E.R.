@@ -430,10 +430,6 @@ impl Conversation {
             .filter(|t| !t.is_empty())
     }
 
-    pub(crate) fn token_is_null(&self) -> bool {
-        self.token_raw.as_ref().is_none_or(Value::is_null)
-    }
-
     /// The token's SHA-256 generation epoch, if an active token is present.
     pub(crate) fn generation(&self) -> Option<String> {
         self.token().map(token_epoch)

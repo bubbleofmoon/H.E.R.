@@ -164,70 +164,29 @@ fn cleanup_note(args: std::fmt::Arguments) {
 enum Reply {
     Json(u16, Value),
     Silent,
-    /// One reply per request in order; the last one repeats.
-    Script(Vec<(u16, Value)>),
 }
 
 struct Server {
     port: u16,
     reply: Arc<Mutex<Reply>>,
-    /// Cookie headers of the requests that reached `path`, in order.
-    cookies: Arc<Mutex<Vec<String>>>,
     _mock: ConcurrentMockServer,
 }
 impl Server {
     fn new(path: &'static str, reply: Reply) -> Self {
         let reply = Arc::new(Mutex::new(reply));
         let state = reply.clone();
-        let cookies = Arc::new(Mutex::new(Vec::new()));
-        let seen = cookies.clone();
         let mock = ConcurrentMockServer::start(move |req, stopping| {
-            let selected = {
-                let mut state = state.lock().unwrap();
-                match &mut *state {
-                    Reply::Script(steps) if steps.len() > 1 => {
-                        let (status, body) = steps.remove(0);
-                        Reply::Json(status, body)
-                    }
-                    Reply::Script(steps) => Reply::Json(steps[0].0, steps[0].1.clone()),
-                    other => other.clone(),
-                }
-            };
+            let selected = state.lock().unwrap().clone();
             let matches_path = req.request_line.contains(path);
-            if matches_path {
-                seen.lock().unwrap().push(
-                    req.header("Cookie")
-                        .map_or_else(String::new, |v| format!("Cookie: {v}")),
-                );
-            }
-            let (status, mut body) = if !matches_path {
+            let (status, body) = if !matches_path {
                 (404, json!({}))
-            } else if (path == "/get_status"
-                && req.header("Authorization") != Some("Bearer fixture-snow"))
-                || (path == "/api/settings/describe"
-                    && !req
-                        .header("Cookie")
-                        .is_some_and(|cookie| cookie.contains("dsh-auth-")))
+            } else if path == "/get_status"
+                && req.header("Authorization") != Some("Bearer fixture-snow")
             {
                 (401, json!({}))
             } else {
                 match selected {
-                    Reply::Json(status, mut body) => {
-                        // Real DSH (frozen JS `dsh-client.js` checks `full.rpcId !== message.rpcId`) answers a
-                        // `client-request` with a `server-response` carrying that request's `rpcId`.
-                        if path == "/api/settings/describe"
-                            && body.get("type") == Some(&json!("server-response"))
-                        {
-                            if let Some(id) = serde_json::from_slice::<Value>(&req.body)
-                                .ok()
-                                .and_then(|envelope| envelope.get("rpcId").cloned())
-                            {
-                                body["rpcId"] = id;
-                            }
-                        }
-                        (status, body)
-                    }
-                    Reply::Script(_) => unreachable!("resolved above"),
+                    Reply::Json(status, body) => (status, body),
                     Reply::Silent => {
                         while !stopping.load(Ordering::Relaxed)
                             && matches!(*state.lock().unwrap(), Reply::Silent)
@@ -238,21 +197,11 @@ impl Server {
                     }
                 }
             };
-            // DSH echoes the request's rpcId in its server-response (the bounded client checks it).
-            if body["type"] == "server-response" && body.get("rpcId").is_none() {
-                if let Some(id) = serde_json::from_slice::<Value>(&req.body)
-                    .ok()
-                    .and_then(|v| v.get("rpcId").cloned())
-                {
-                    body["rpcId"] = id;
-                }
-            }
             MockAction::Reply(MockResponse::json(status, &body))
         });
         Self {
             port: mock.port(),
             reply,
-            cookies,
             _mock: mock,
         }
     }
@@ -414,7 +363,7 @@ fn unavailable_runtime_contents_report_json_and_wait_until_the_deadline() {
             assert_eq!(code, 1, "missing {missing}: {verdict}");
             assert_eq!(verdict["v"], 1);
             assert_eq!(verdict["ok"], false);
-            for part in ["desired", "supervisor", "console", "snowluma", "dsh"] {
+            for part in ["desired", "supervisor", "console", "snowluma"] {
                 assert_eq!(verdict["parts"][part]["verdict"], "fail", "{verdict}");
                 assert!(!verdict["parts"][part]["reason"]
                     .as_str()
@@ -496,7 +445,6 @@ struct Rig {
     supervisor: Option<OwnedChild>,
     fixture: Fixture,
     snowluma: Server,
-    dsh: Server,
     config: Value,
 }
 impl Rig {
@@ -507,13 +455,6 @@ impl Rig {
             Reply::Json(
                 200,
                 json!({"status":"ok", "retcode":0, "data":{"online":true,"good":true}}),
-            ),
-        );
-        let dsh = Server::new(
-            "/api/settings/describe",
-            Reply::Json(
-                200,
-                json!({"type":"server-response", "result":{"ok":true,"value":{}}}),
             ),
         );
         let mut tasks = json!({});
@@ -534,13 +475,8 @@ impl Rig {
             "snowluma":{"accessToken":"fixture-snow"}, "tasks":tasks,
             "backends":{"mcpRustBridge":false}, "rollout":{"rustGroups":[]}});
         std::fs::write(
-            fixture.0.join("user/dsh/.credentials.yaml"),
-            "secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
-        )
-        .unwrap();
-        std::fs::write(
             fixture.0.join("dependencies.json"),
-            json!({"onebot":snowluma.url(), "dsh":dsh.url(), "model":dsh.url()}).to_string(),
+            json!({"onebot":snowluma.url(), "model":"http://127.0.0.1:1"}).to_string(),
         )
         .unwrap();
         let spawn = |args: &[&str]| {
@@ -583,7 +519,6 @@ impl Rig {
             supervisor,
             fixture,
             snowluma,
-            dsh,
             config,
         };
         let mut last_status = Value::Null;
@@ -734,7 +669,7 @@ fn an_unhealthy_runtime_names_every_part_and_reason() {
     assert_eq!(verdict["v"], 1);
     assert_eq!(verdict["ok"], false);
     assert_eq!(verdict["parts"]["desired"]["verdict"], "pass");
-    for part in ["supervisor", "console", "snowluma", "dsh"] {
+    for part in ["supervisor", "console", "snowluma"] {
         assert_eq!(verdict["parts"][part]["verdict"], "fail", "{verdict}");
         assert!(!verdict["parts"][part]["reason"]
             .as_str()
@@ -749,7 +684,7 @@ fn a_running_runtime_passes_through_the_cli_twin() {
     let (code, verdict) = rig.fixture.check(&[]);
     assert_eq!(code, 0, "{verdict}");
     assert_eq!(verdict["ok"], true);
-    for part in ["desired", "supervisor", "console", "snowluma", "dsh"] {
+    for part in ["desired", "supervisor", "console", "snowluma"] {
         assert_eq!(verdict["parts"][part]["verdict"], "pass", "{verdict}");
         assert!(!verdict["parts"][part]["reason"]
             .as_str()
@@ -763,7 +698,7 @@ fn only_fails(fixture: &Fixture, part: &str) {
     let (code, verdict) = fixture.check(&[]);
     assert_eq!(code, 1, "{verdict}");
     assert_eq!(verdict["ok"], false);
-    for name in ["desired", "supervisor", "console", "snowluma", "dsh"] {
+    for name in ["desired", "supervisor", "console", "snowluma"] {
         assert_eq!(
             verdict["parts"][name]["verdict"],
             if name == part { "fail" } else { "pass" },
@@ -808,14 +743,6 @@ fn each_required_part_can_fail_independently_without_changing_desired_state() {
     rig.snowluma.set(Reply::Json(
         200,
         json!({"status":"ok","data":{"online":true,"good":true}}),
-    ));
-    for (status, body) in [(401, json!({})), (200, json!({"type":"unexpected"}))] {
-        rig.dsh.set(Reply::Json(status, body));
-        only_fails(&rig.fixture, "dsh");
-    }
-    rig.dsh.set(Reply::Json(
-        200,
-        json!({"type":"server-response","result":{"ok":true,"value":{}}}),
     ));
     let desired = rig.fixture.0.join("data/lifecycle/desired-state.json");
     std::fs::create_dir_all(desired.parent().unwrap()).unwrap();
@@ -865,7 +792,7 @@ fn each_required_part_can_fail_independently_without_changing_desired_state() {
     let (code, verdict) = rig.fixture.check(&[]);
     assert_eq!(code, 1);
     assert_eq!(verdict["ok"], false);
-    for part in ["desired", "supervisor", "console", "snowluma", "dsh"] {
+    for part in ["desired", "supervisor", "console", "snowluma"] {
         assert_eq!(verdict["parts"][part]["verdict"], "fail", "{verdict}");
     }
 }
@@ -873,14 +800,17 @@ fn each_required_part_can_fail_independently_without_changing_desired_state() {
 #[test]
 fn wait_polls_until_the_runtime_becomes_healthy() {
     let rig = Rig::new();
-    rig.dsh.set(Reply::Json(401, json!({})));
+    rig.snowluma.set(Reply::Json(
+        200,
+        json!({"status":"ok","data":{"online":true,"good":false}}),
+    ));
     let started = Instant::now();
     let (code, verdict) = std::thread::scope(|scope| {
         scope.spawn(|| {
             std::thread::sleep(Duration::from_millis(250));
-            rig.dsh.set(Reply::Json(
+            rig.snowluma.set(Reply::Json(
                 200,
-                json!({"type":"server-response","result":{"ok":true,"value":{}}}),
+                json!({"status":"ok","data":{"online":true,"good":true}}),
             ));
         });
         rig.fixture.check(&["--wait", "2s"])
@@ -893,7 +823,7 @@ fn wait_polls_until_the_runtime_becomes_healthy() {
 
 #[test]
 fn wait_timeout_bounds_silent_listeners_and_names_the_failed_part() {
-    for part in ["console", "snowluma", "dsh"] {
+    for part in ["console", "snowluma"] {
         let mut rig = Rig::new();
         let console = Server::new("/api/health", Reply::Silent);
         match part {
@@ -902,7 +832,6 @@ fn wait_timeout_bounds_silent_listeners_and_names_the_failed_part() {
                 rig.save_config();
             }
             "snowluma" => rig.snowluma.set(Reply::Silent),
-            "dsh" => rig.dsh.set(Reply::Silent),
             _ => unreachable!(),
         }
         let started = Instant::now();
@@ -915,7 +844,7 @@ fn wait_timeout_bounds_silent_listeners_and_names_the_failed_part() {
             "{part} exceeded deadline: {:?}",
             started.elapsed()
         );
-        for name in ["desired", "supervisor", "console", "snowluma", "dsh"] {
+        for name in ["desired", "supervisor", "console", "snowluma"] {
             assert_eq!(
                 verdict["parts"][name]["verdict"],
                 if name == part { "fail" } else { "pass" },
@@ -969,94 +898,6 @@ fn wait_duration_units_are_accepted_and_invalid_durations_are_usage_errors() {
     }
 }
 
-fn login_fixture(dsh: &Server) -> Fixture {
-    let fixture = Fixture::new();
-    std::fs::write(
-        fixture.0.join("user/dsh/.credentials.yaml"),
-        "secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
-    )
-    .unwrap();
-    std::fs::write(
-        fixture.0.join("dependencies.json"),
-        json!({"onebot":"http://127.0.0.1:1", "dsh":dsh.url(), "model":"http://127.0.0.1:1"})
-            .to_string(),
-    )
-    .unwrap();
-    fixture
-}
-
-fn described() -> Value {
-    json!({"type":"server-response","result":{"ok":true,"value":{}}})
-}
-
-#[test]
-fn two_rejected_fresh_login_cookies_fail_the_dsh_login_part_and_name_the_likely_causes() {
-    let dsh = Server::new("/api/settings/describe", Reply::Json(401, json!({})));
-    let fixture = login_fixture(&dsh);
-    let (code, verdict) = fixture.check(&[]);
-    assert_eq!(code, 1, "{verdict}");
-    assert_eq!(verdict["ok"], false);
-    let login = &verdict["parts"]["dshLogin"];
-    assert_eq!(login["verdict"], "fail", "{verdict}");
-    let reason = login["reason"].as_str().unwrap();
-    assert!(reason.contains("clock skew"), "{reason}");
-    assert!(reason.contains("DSH version change"), "{reason}");
-    assert_eq!(verdict["parts"]["dsh"]["verdict"], "fail", "{verdict}");
-    let cookies = dsh.cookies.lock().unwrap().clone();
-    assert_eq!(
-        cookies.len(),
-        2,
-        "one fresh cookie, one refreshed retry, nothing more: {cookies:?}"
-    );
-    assert!(
-        cookies.iter().all(|c| c.starts_with("Cookie: dsh-auth-")),
-        "{cookies:?}"
-    );
-}
-
-#[test]
-fn one_rejected_login_cookie_is_refreshed_and_the_dsh_login_part_passes() {
-    let dsh = Server::new(
-        "/api/settings/describe",
-        Reply::Script(vec![(401, json!({})), (200, described())]),
-    );
-    let fixture = login_fixture(&dsh);
-    let (_, verdict) = fixture.check(&[]);
-    for part in ["dsh", "dshLogin"] {
-        assert_eq!(verdict["parts"][part]["verdict"], "pass", "{verdict}");
-    }
-    assert_eq!(
-        dsh.cookies.lock().unwrap().len(),
-        2,
-        "the rejection was refreshed and repeated once"
-    );
-
-    // Unreadable credentials: no login cookie can be made at all.
-    std::fs::write(
-        fixture.0.join("user/dsh/.credentials.yaml"),
-        "secret: broken\n",
-    )
-    .unwrap();
-    let (_, verdict) = fixture.check(&[]);
-    assert_eq!(verdict["parts"]["dshLogin"]["verdict"], "fail", "{verdict}");
-    assert_eq!(
-        dsh.cookies.lock().unwrap().len(),
-        2,
-        "nothing is sent without credentials"
-    );
-}
-
-#[test]
-fn a_running_runtime_reports_a_working_dsh_login() {
-    let rig = Rig::new();
-    let (code, verdict) = rig.fixture.check(&[]);
-    assert_eq!(code, 0, "{verdict}");
-    assert_eq!(verdict["parts"]["dshLogin"]["verdict"], "pass", "{verdict}");
-    assert!(!verdict["parts"]["dshLogin"]["reason"]
-        .as_str()
-        .unwrap()
-        .is_empty());
-}
 #[test]
 fn confirmed_restore_restarts_native_bridge_owners_and_passes_shared_health_with_fake_peers() {
     restore_with_fake_peers(false);

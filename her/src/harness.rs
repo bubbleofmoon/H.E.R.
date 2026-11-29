@@ -95,6 +95,8 @@ pub(crate) struct TurnDelivery {
     pub prompt: Option<PromptSource>,
     pub recalled: Vec<i64>,
     pub reserved2_budget: Option<crate::pipeline::Reserved2Budget>,
+    #[cfg(test)]
+    pub cap_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
 }
 
 /// How to produce a model copy of the first text part of a bridge user message.
@@ -117,11 +119,22 @@ fn bridge_user_message(mut message: ChatMessage, source: &PromptSource) -> ChatM
 
 impl TurnDelivery {
     fn check_deadline(
-        budget: Option<crate::pipeline::Reserved2Budget>, context: &RuntimeContext, key: &str,
+        &self,
+        context: &RuntimeContext,
+        key: &str,
     ) -> Result<(), String> {
-        if let Some(budget) = budget {
+        if let Some(budget) = self.reserved2_budget {
             let state = context.read_social_state()?;
-            if budget.expired(&state["conversations"][key]) {
+            #[cfg(test)]
+            let now = self
+                .cap_clock
+                .as_ref()
+                .map_or_else(crate::turn_ledger::now_ms, |c| {
+                    c.load(std::sync::atomic::Ordering::Acquire)
+                });
+            #[cfg(not(test))]
+            let now = crate::turn_ledger::now_ms();
+            if budget.expired_at(now, &state["conversations"][key]) {
                 return Err(DEADLINE_EXCEEDED.into());
             }
         }
@@ -246,6 +259,7 @@ struct Progress {
     failures: Vec<RouteFailure>,
     route_chain_exhausted: bool,
     owner_interaction_closed: bool,
+    deadline_revoked: bool,
 }
 
 impl From<String> for Failure {
@@ -294,6 +308,10 @@ impl Turn {
 
     pub(crate) fn owner_interaction_closed(&self) -> bool {
         self.progress.lock().unwrap_or_else(|p| p.into_inner()).owner_interaction_closed
+    }
+
+    pub(crate) fn deadline_revoked(&self) -> bool {
+        self.progress.lock().unwrap_or_else(|p| p.into_inner()).deadline_revoked
     }
 
     pub fn sent_tool_reply(&self) -> bool {
@@ -454,6 +472,7 @@ impl Harness {
                 cancelled,
                 &request.tools,
                 &deadline_generation,
+                Some(&progress_for_task),
             ).await;
             let mut result = match outcome {
                 Err(Failure::Uncertain(detail)) => Status::Paused {
@@ -468,7 +487,7 @@ impl Harness {
                 Err(Failure::Failed(reason)) => interrupted.unwrap_or(Status::Failed(reason)),
                 Ok(event) => match interrupted {
                     Some(status) => status,
-                    None => match TurnDelivery::check_deadline(delivery.reserved2_budget, &context, &request.conversation) {
+                    None => match delivery.check_deadline(&context, &request.conversation) {
                         Err(reason) => Status::Failed(reason),
                         Ok(()) => {
                             let Event::Assistant { text, .. } = &event;
@@ -521,6 +540,7 @@ async fn settle_turn<T>(
     mut cancelled: watch::Receiver<bool>,
     tools: &Tools,
     deadline_generation: &std::sync::OnceLock<String>,
+    progress: Option<&Arc<std::sync::Mutex<Progress>>>,
 ) -> (Result<T, Failure>, Option<Status>) {
     tokio::pin!(execution);
     let interrupted = tokio::select! { biased;
@@ -537,6 +557,11 @@ async fn settle_turn<T>(
     // Keep ownership of the handler and result writer. A dispatched blocking handler
     // must settle under revoked authority.
     let _ = cancel.send(true);
+    if matches!(interrupted, Status::Failed(_)) {
+        if let Some(progress) = progress {
+            progress.lock().unwrap_or_else(|p| p.into_inner()).deadline_revoked = true;
+        }
+    }
     let revoked = tools.revoke();
     if matches!(interrupted, Status::Failed(_)) {
         if let Ok(Some(generation)) = &revoked {
@@ -560,6 +585,25 @@ fn turn_owner(context: &RuntimeContext, turn: &str) -> Result<std::fs::File, Str
 
 fn turn_is_live(context: &RuntimeContext, turn: &str) -> bool {
     matches!(turn_owner(context, turn), Err(error) if error == "runtime file is already locked")
+}
+
+/// Whether the harness store already holds any session generation for `conversation`.
+pub(crate) fn has_session(context: &RuntimeContext, conversation: &str) -> Result<bool, String> {
+    store::Store::has_session(context, conversation)
+}
+
+/// Distinct conversations recorded in the harness sessions table.
+pub(crate) fn conversations(context: &RuntimeContext) -> Result<Vec<String>, String> {
+    store::Store::conversations(context)
+}
+
+/// Whether `(conversation, generation)` already completed at least one wake briefing.
+pub(crate) fn has_briefing(
+    context: &RuntimeContext,
+    conversation: &str,
+    generation: &str,
+) -> Result<bool, String> {
+    store::Store::has_briefing(context, conversation, generation)
 }
 
 /// Reset has already revoked the generation. A live owner must settle its handler;
@@ -713,7 +757,7 @@ async fn tool_loop(
             // Revocation may precede the pipeline's cancellation notification. It ends
             // the turn, rather than becoming a refusal with a new durable tool intent.
             check_bound(request, &cancelled, deadline)?;
-            TurnDelivery::check_deadline(delivery.reserved2_budget, context, &request.conversation)?;
+            delivery.check_deadline(context, &request.conversation)?;
             let run = store.tool_start(&request.id, &attempt, &call)?;
             crate::prompt::record_recall_hits(context, std::mem::take(recalled));
             // Once a validated handler is scheduled, its effects may escape even if
@@ -754,13 +798,21 @@ async fn tool_loop(
                     let invocation = call.clone();
                     let cancel = cancelled.clone();
                     let budget = delivery.reserved2_budget;
+                    #[cfg(test)]
+                    let cap_clock = delivery.cap_clock.clone();
                     let context = context.clone();
                     let key = request.conversation.clone();
                     tokio::task::spawn_blocking(move || {
                         if *cancel.borrow() || tokio::time::Instant::now() >= deadline {
                             return (tools::error("tool dispatch cancelled or expired"), None);
                         }
-                        if let Err(reason) = TurnDelivery::check_deadline(budget, &context, &key) {
+                        let check_delivery = TurnDelivery {
+                            reserved2_budget: budget,
+                            #[cfg(test)]
+                            cap_clock,
+                            ..Default::default()
+                        };
+                        if let Err(reason) = check_delivery.check_deadline(&context, &key) {
                             return (tools::error("tool dispatch cancelled or expired"), Some(reason.into()));
                         }
                         (tools.dispatch(&invocation, &args), None)
@@ -923,6 +975,10 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
             }
             let max_tokens = ctx.max_tokens;
+            let delivered = match finalize_model_messages(self.context, delivered) {
+                Ok(finalized) => finalized,
+                Err(reason) => return abort(Failure::Failed(reason)),
+            };
             // #183: a capture the operator armed takes this request as `model_step` hands it to the
             // model client, which adds only the OpenAI wire framing.
             crate::upstream_capture::offer(self.context, crate::upstream_capture::Route::Harness, || {
@@ -937,7 +993,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             if let Err(failure) = check_bound(self.request, self.cancelled, self.deadline) {
                 return abort(failure);
             }
-            if let Err(reason) = TurnDelivery::check_deadline(self.delivery.reserved2_budget, self.context, &self.request.conversation) {
+            if let Err(reason) = self.delivery.check_deadline(self.context, &self.request.conversation) {
                 return abort(Failure::Failed(reason));
             }
             if ctx.attempt_index == 0 {
@@ -1289,10 +1345,23 @@ fn filter_model_messages(
     context: &RuntimeContext,
     messages: Vec<ChatMessage>,
 ) -> Result<Vec<ChatMessage>, String> {
-    let cfg = crate::model_view::with_blacklist(context, &context.load_config()?);
+    let raw_cfg = context.load_config()?;
+    let cfg = crate::model_view::with_blacklist(context, &raw_cfg);
+    let blacklist_only = crate::model_view::with_blacklist(context, &serde_json::json!({}));
+    let tokens = crate::activity::known_session_tokens(context);
+    let mask = |text: &str| crate::activity::mask_session_tokens(text, &tokens);
     let mut result = Vec::new();
     for mut message in messages {
         if message.role == ChatRole::System {
+            let parts: Vec<_> = message
+                .content
+                .into_iter()
+                .map(|part| match part {
+                    ContentPart::Text(text) => ContentPart::Text(mask(&text)),
+                    other => other,
+                })
+                .collect();
+            message.content = parts.into();
             result.push(message);
             continue;
         }
@@ -1315,22 +1384,26 @@ fn filter_model_messages(
                         Some(PromptSource::Rendered { snapshot: true }) => {
                             crate::model_view::redact_snapshot(&text, &cfg).unwrap_or(text)
                         }
-                        Some(PromptSource::Rendered { snapshot: false }) => text,
+                        Some(PromptSource::Rendered { snapshot: false }) => {
+                            crate::model_view::strip_from_model_text(&text, &blacklist_only)
+                        }
                         None => crate::model_view::strip_text(&text, &cfg),
                     };
-                    ContentPart::Text(delivered)
+                    ContentPart::Text(mask(&delivered))
                 }
-                ContentPart::Text(text) => ContentPart::Text(crate::model_view::strip_from_model_text(&text, &cfg)),
+                ContentPart::Text(text) => ContentPart::Text(mask(&crate::model_view::strip_from_model_text(&text, &cfg))),
                 ContentPart::ReasoningContent(text) => ContentPart::ReasoningContent(
-                    crate::model_view::strip_from_model_text(&text, &cfg),
+                    mask(&crate::model_view::strip_from_model_text(&text, &cfg)),
                 ),
                 ContentPart::ToolCall(mut call) => {
-                    call.fn_arguments =
-                        crate::model_view::strip_model_chat_data(&call.fn_arguments, &cfg);
+                    call.fn_arguments = mask_json_strings(
+                        crate::model_view::strip_model_chat_data(&call.fn_arguments, &cfg),
+                        &tokens,
+                    );
                     if call.fn_name == interactions::ASK {
                         let filter = |value: &mut Value| {
                             if let Some(text) = value.as_str() {
-                                *value = Value::String(crate::model_view::strip_from_model_text(text, &cfg));
+                                *value = Value::String(mask(&crate::model_view::strip_from_model_text(text, &cfg)));
                             }
                         };
                         if let Some(question) = call.fn_arguments.get_mut("question") {
@@ -1344,7 +1417,71 @@ fn filter_model_messages(
                 }
                 ContentPart::ToolResponse(mut response) => {
                     response.content =
-                        filter_tool_text(&response.content, &cfg, response.fn_name.as_deref())?;
+                        mask(&filter_tool_text(&response.content, &cfg, response.fn_name.as_deref())?);
+                    ContentPart::ToolResponse(response)
+                }
+                other => other,
+            });
+        }
+        message.content = parts.into();
+        result.push(message);
+    }
+    Ok(result)
+}
+
+fn mask_json_strings(value: Value, tokens: &[String]) -> Value {
+    if tokens.is_empty() {
+        return value;
+    }
+    match value {
+        Value::String(s) => Value::String(crate::activity::mask_session_tokens(&s, tokens)),
+        Value::Array(items) => Value::Array(items.into_iter().map(|v| mask_json_strings(v, tokens)).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, mask_json_strings(v, tokens)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Apply final-copy session-token masking and `model_view` filtering AFTER `budget::fit`
+/// (`preview_tool_results` / `off_menu_as_text`), preserving `reserved` `role_prefix`.
+fn finalize_model_messages(
+    context: &RuntimeContext,
+    messages: Vec<ChatMessage>,
+) -> Result<Vec<ChatMessage>, String> {
+    let cfg = crate::model_view::with_blacklist(context, &context.load_config()?);
+    let tokens = crate::activity::known_session_tokens(context);
+    let mask = |text: &str| crate::activity::mask_session_tokens(text, &tokens);
+    let mut result = Vec::with_capacity(messages.len());
+    for mut message in messages {
+        let role = message.role.clone();
+        let mut parts = Vec::with_capacity(message.content.len());
+        for (index, part) in message.content.into_iter().enumerate() {
+            parts.push(match part {
+                ContentPart::Text(text) => {
+                    let filtered = if role == ChatRole::Assistant
+                        || (role == ChatRole::User && (index > 0 || text.starts_with('〔')))
+                    {
+                        crate::model_view::strip_from_model_text(&text, &cfg)
+                    } else {
+                        text
+                    };
+                    ContentPart::Text(mask(&filtered))
+                }
+                ContentPart::ReasoningContent(text) => ContentPart::ReasoningContent(mask(
+                    &crate::model_view::strip_from_model_text(&text, &cfg),
+                )),
+                ContentPart::ToolCall(mut call) => {
+                    call.fn_arguments = mask_json_strings(
+                        crate::model_view::strip_model_chat_data(&call.fn_arguments, &cfg),
+                        &tokens,
+                    );
+                    ContentPart::ToolCall(call)
+                }
+                ContentPart::ToolResponse(mut response) => {
+                    response.content = mask(&response.content);
                     ContentPart::ToolResponse(response)
                 }
                 other => other,
@@ -1626,7 +1763,7 @@ mod tests {
         for text in &texts {
             assert!(!crate::model_text_policy::denied_terms(text).contains(&"dsh".to_string()), "{text}");
         }
-        assert_eq!(texts, ["【别像客服】D鲸鱼SH\n\n【已隐藏】好", "【别像客服】D\n\nSH", "a【已隐藏】b"]);
+        assert_eq!(texts, ["【别像客服】D【已隐藏】SH【已隐藏】【已隐藏】好", "【别像客服】D\n\nSH", "a【已隐藏】b"]);
     }
 
     #[test]
@@ -1922,6 +2059,96 @@ mod tests {
                 .any(|p| matches!(p, ContentPart::Binary(_))),
             "tool images are separate parts and stay"
         );
+    }
+
+    #[test]
+    fn item13_blacklist_strips_rendered_without_snapshot_and_post_fit_masks_final_copy() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-item13-harness-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-token-13",
+            "socialV2": { "context": { "stripFromModelText": ["\n\n", "CFGSECRET"] } }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(
+            root.join("config/model-text-blacklist.json"),
+            r#"{"strip":["BLACKLISTED"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            r#"{"conversations":{"group:99":{"agentToken":"known-sess-tok-abcdef123456"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        // PromptSource::Rendered { snapshot: false } preserves "\n\n" in role_prefix while stripping blacklist terms.
+        let rendered_msg = bridge_user_message(
+            ChatMessage::user("role_prefix\n\nBLACKLISTED"),
+            &PromptSource::Rendered { snapshot: false },
+        );
+        let filtered = filter_model_messages(&context, vec![rendered_msg]).unwrap();
+        let text = filtered[0].content.joined_texts().unwrap_or_default();
+        assert_eq!(
+            text, "role_prefix\n\n【已隐藏】",
+            "PromptSource::Rendered without snapshot must preserve \\n\\n and strip blacklist: {text}"
+        );
+
+        // Post-fit final-copy filtering & masking after preview_tool_results + off_menu_as_text.
+        let off_menu_call = ToolCall {
+            call_id: "c1".into(),
+            fn_name: "legacy_tool".into(),
+            fn_arguments: json!({"token": "known-sess-tok-abcdef123456", "q": "CFGSECRET"}),
+            thought_signatures: None,
+        };
+        let long_result = json!({
+            "content": [{"type": "text", "text": format!("{} CFGSECRET known-sess-tok-abcdef123456", "a".repeat(200))}]
+        });
+        let post_fit = vec![
+            ChatMessage::system("sys known-sess-tok-abcdef123456"),
+            ChatMessage::assistant(vec![ContentPart::ToolCall(off_menu_call.clone())]),
+            tool_message(&off_menu_call, &long_result),
+        ];
+        let filtered_pre = filter_model_messages(&context, post_fit).unwrap();
+        let round_range = 1..3;
+        let (_, fitted) = budget::fit(
+            filtered_pre,
+            std::slice::from_ref(&round_range),
+            &[],
+            Limits { tool_result_chars: 80, ..Limits::from_config(&cfg) },
+            10_000,
+        );
+        let finalized = finalize_model_messages(&context, fitted).unwrap();
+        let joined: Vec<String> = finalized
+            .iter()
+            .map(|m| m.content.joined_texts().unwrap_or_default())
+            .collect();
+        for item in &joined {
+            assert!(
+                !item.contains("known-sess-tok-abcdef123456"),
+                "post-fit final copy leaked session token: {item}"
+            );
+            assert!(
+                !item.contains("CFGSECRET"),
+                "post-fit final copy leaked stripped term: {item}"
+            );
+        }
     }
 }
 

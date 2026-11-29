@@ -108,11 +108,7 @@ mod hf119_measure {
                         None,
                     )
                     .unwrap();
-                    crate::turn_ledger::append_record(
-                        &context,
-                        &json!({"k":"started","turn":turn.id,"t":now_ms()}),
-                    )
-                    .unwrap();
+                    turn.started_at(now_ms()).unwrap();
                     let mut seen;
                     loop {
                         model_calls += 1;

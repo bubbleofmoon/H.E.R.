@@ -8,8 +8,10 @@ use rusqlite::{
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
-const DB: &str = "conversations.db";
+pub(crate) const DB: &str = "conversations.db";
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 const STORAGE_ERROR: &str = "harness conversation storage is unavailable";
+const UNSUPPORTED_VERSION_ERROR: &str = "unsupported harness conversation database version";
 
 /// One completed turn's replayed facts, in order, and the event sequence of its last fact.
 #[derive(Clone, Debug)]
@@ -49,74 +51,228 @@ pub(crate) struct Store {
     conn: Mutex<Connection>,
 }
 
-impl Store {
-    pub fn open(context: &RuntimeContext) -> Result<Self, String> {
-        // Validate SQLite's sidecars through the same containment boundary as the database.
-        for name in [
-            DB,
-            "conversations.db-wal",
-            "conversations.db-shm",
-            "conversations.db-journal",
-        ] {
-            context
-                .resolve_path(RuntimeArea::Data, name, PathIntent::WriteFile)
-                .map_err(|_| STORAGE_ERROR)?;
-        }
-        let path = context
-            .resolve_path(RuntimeArea::Data, DB, PathIntent::WriteFile)
-            .map_err(|_| STORAGE_ERROR)?;
-        let mut conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+pub(crate) fn ensure_v3_schema_in_tx(tx: &Transaction<'_>) -> Result<(), String> {
+    let version: i64 = tx
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|_| STORAGE_ERROR)?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(UNSUPPORTED_VERSION_ERROR.into());
+    }
+    if version == 0 {
+        tx.execute_batch("
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation TEXT NOT NULL,
+                UNIQUE(conversation,generation));
+            CREATE TABLE IF NOT EXISTS turns (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
+                conversation TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL,
+                begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT NOT NULL DEFAULT '');
+            CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn ON turns(conversation) WHERE state='running';
+            CREATE TABLE IF NOT EXISTS model_attempts (
+                id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id),
+                model TEXT NOT NULL, endpoint TEXT NOT NULL, state TEXT NOT NULL,
+                begun_ms INTEGER NOT NULL, ended_ms INTEGER, response TEXT);
+            CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id),
+                turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT REFERENCES model_attempts(id),
+                kind TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS session_events ON events(session_id,seq);
+            CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'events are append only'); END;
+            CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'events are append only'); END;
+            PRAGMA user_version=1;").map_err(|_| STORAGE_ERROR)?;
+    }
+    if version <= 1 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tool_runs (
+            id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id),
+            attempt_id TEXT NOT NULL REFERENCES model_attempts(id), call_id TEXT NOT NULL,
+            name TEXT NOT NULL, arguments TEXT NOT NULL, state TEXT NOT NULL,
+            begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT,
+            UNIQUE(attempt_id,call_id)); PRAGMA user_version=2;",
         )
         .map_err(|_| STORAGE_ERROR)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
+    }
+    if version <= 2 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS turn_ledger_turns (
+                id TEXT PRIMARY KEY,
+                begun_order INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                reserved2 INTEGER NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL DEFAULT '',
+                wake_claim TEXT,
+                budget TEXT,
+                epoch TEXT NOT NULL DEFAULT '',
+                epochs TEXT NOT NULL DEFAULT '[]',
+                session_id TEXT NOT NULL DEFAULT '',
+                inbound TEXT NOT NULL DEFAULT '[]',
+                begun_at INTEGER NOT NULL,
+                started_at INTEGER,
+                resumed_from TEXT,
+                tools TEXT NOT NULL DEFAULT '[]',
+                state TEXT NOT NULL,
+                outcome_reason TEXT NOT NULL DEFAULT '',
+                pause_reason TEXT NOT NULL DEFAULT '',
+                pause_detail TEXT NOT NULL DEFAULT '',
+                paused_at INTEGER,
+                last_pause_reason TEXT NOT NULL DEFAULT '',
+                pause_notified INTEGER NOT NULL DEFAULT 0,
+                resolution_notified INTEGER NOT NULL DEFAULT 0,
+                notification_intent INTEGER NOT NULL DEFAULT 0,
+                resolution TEXT,
+                resolution_by TEXT NOT NULL DEFAULT '',
+                resolution_applied INTEGER NOT NULL DEFAULT 0,
+                ended_at INTEGER,
+                reattaching INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS turn_ledger_turns_order ON turn_ledger_turns(begun_order);
+            CREATE INDEX IF NOT EXISTS turn_ledger_turns_key_order ON turn_ledger_turns(key, begun_order);
+            CREATE INDEX IF NOT EXISTS turn_ledger_turns_state ON turn_ledger_turns(state);
+            CREATE TABLE IF NOT EXISTS turn_ledger_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE,
+                rpc_id TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT '',
+                at INTEGER NOT NULL,
+                accepted INTEGER NOT NULL DEFAULT 0,
+                dsh_turn INTEGER,
+                layers TEXT
+            );
+            CREATE INDEX IF NOT EXISTS turn_ledger_attempts_turn ON turn_ledger_attempts(turn_id, id);
+            CREATE TABLE IF NOT EXISTS turn_ledger_notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE,
+                at INTEGER NOT NULL,
+                verdict TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                rpc_id TEXT,
+                outcome TEXT
+            );
+            CREATE INDEX IF NOT EXISTS turn_ledger_notes_turn ON turn_ledger_notes(turn_id, id);
+            CREATE TABLE IF NOT EXISTS turn_ledger_replacements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT NOT NULL,
+                old_session TEXT NOT NULL,
+                new_session TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS turn_ledger_resets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                seq INTEGER NOT NULL,
+                at INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                why TEXT,
+                policy TEXT,
+                mode TEXT
+            );
+            CREATE INDEX IF NOT EXISTS turn_ledger_resets_seq ON turn_ledger_resets(seq);
+            CREATE INDEX IF NOT EXISTS turn_ledger_resets_key ON turn_ledger_resets(key, seq);
+            CREATE TABLE IF NOT EXISTS turn_ledger_held (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation TEXT NOT NULL,
+                event_key TEXT NOT NULL,
+                at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS turn_ledger_held_conv ON turn_ledger_held(conversation, id);
+            CREATE TABLE IF NOT EXISTS turn_ledger_ended_holds (
+                conversation TEXT NOT NULL,
+                event_key TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                PRIMARY KEY (conversation, event_key)
+            );
+            CREATE TABLE IF NOT EXISTS recovery_reported (
+                event_key TEXT PRIMARY KEY,
+                reported_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS turn_ledger_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            PRAGMA user_version=3;",
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+    }
+    Ok(())
+}
+
+/// Write-capable connection to `data/conversations.db` (WAL, `synchronous=FULL`, `foreign_keys=ON`,
+/// `busy_timeout=5000`, `SQLITE_OPEN_NOFOLLOW`). Upgrades schema to v3 inside `BEGIN IMMEDIATE`,
+/// imports legacy `turn-ledger.jsonl` / `recovery-reported.json` once if not yet migrated, and
+/// retires those legacy files post-commit.
+pub(crate) fn open_write_connection(context: &RuntimeContext) -> Result<Connection, String> {
+    // Validate SQLite's sidecars through the same containment boundary as the database.
+    for name in [
+        DB,
+        "conversations.db-wal",
+        "conversations.db-shm",
+        "conversations.db-journal",
+    ] {
+        context
+            .resolve_path(RuntimeArea::Data, name, PathIntent::WriteFile)
             .map_err(|_| STORAGE_ERROR)?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+    }
+    let path = context
+        .resolve_path(RuntimeArea::Data, DB, PathIntent::WriteFile)
+        .map_err(|_| STORAGE_ERROR)?;
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| STORAGE_ERROR)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| STORAGE_ERROR)?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .map_err(|_| STORAGE_ERROR)?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        conn.execute_batch("PRAGMA journal_mode=WAL;")
             .map_err(|_| STORAGE_ERROR)?;
-        let version: i64 = tx
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(|_| STORAGE_ERROR)?;
-        if version == 0 {
-            tx.execute_batch("
-                CREATE TABLE sessions (
-                    id TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation TEXT NOT NULL,
-                    UNIQUE(conversation,generation));
-                CREATE TABLE turns (
-                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
-                    conversation TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL,
-                    begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT NOT NULL DEFAULT '');
-                CREATE UNIQUE INDEX one_active_turn ON turns(conversation) WHERE state='running';
-                CREATE TABLE model_attempts (
-                    id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id),
-                    model TEXT NOT NULL, endpoint TEXT NOT NULL, state TEXT NOT NULL,
-                    begun_ms INTEGER NOT NULL, ended_ms INTEGER, response TEXT);
-                CREATE TABLE events (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id),
-                    turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT REFERENCES model_attempts(id),
-                    kind TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL);
-                CREATE INDEX session_events ON events(session_id,seq);
-                CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'events are append only'); END;
-                CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'events are append only'); END;
-                PRAGMA user_version=1;").map_err(|_| STORAGE_ERROR)?;
-        } else if version != 1 && version != 2 {
-            return Err("unsupported harness conversation database version".into());
-        }
-        if version <= 1 {
-            tx.execute_batch(
-                "CREATE TABLE tool_runs (
-                id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id),
-                attempt_id TEXT NOT NULL REFERENCES model_attempts(id), call_id TEXT NOT NULL,
-                name TEXT NOT NULL, arguments TEXT NOT NULL, state TEXT NOT NULL,
-                begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT,
-                UNIQUE(attempt_id,call_id)); PRAGMA user_version=2;",
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-        }
-        tx.commit().map_err(|_| STORAGE_ERROR)?;
+    }
+    conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+        .map_err(|_| STORAGE_ERROR)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| STORAGE_ERROR)?;
+    ensure_v3_schema_in_tx(&tx)?;
+    let _migrated = crate::turn_ledger::migrate_legacy_in_tx(context, &tx)?;
+    tx.commit().map_err(|_| STORAGE_ERROR)?;
+    crate::turn_ledger::retire_legacy_files(context);
+    Ok(conn)
+}
+
+pub(crate) fn open_read_only_if_migrated(
+    context: &RuntimeContext,
+) -> Result<Option<Connection>, String> {
+    let Some(conn) = Store::open_read_only(context)? else {
+        return Ok(None);
+    };
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|_| STORAGE_ERROR.to_string())?;
+    if version < SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let migrated: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_ledger_meta')
+             AND EXISTS(SELECT 1 FROM turn_ledger_meta WHERE key='legacy_migrated' AND value='1')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())?;
+    if !migrated {
+        return Ok(None);
+    }
+    Ok(Some(conn))
+}
+
+impl Store {
+    pub fn open(context: &RuntimeContext) -> Result<Self, String> {
+        let conn = open_write_connection(context)?;
         Ok(Self {
             context: context.clone(),
             conn: Mutex::new(conn),
@@ -138,6 +294,92 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| STORAGE_ERROR)?;
         Ok(rows)
+    }
+
+    fn open_read_only(context: &RuntimeContext) -> Result<Option<Connection>, String> {
+        for sidecar in [
+            "conversations.db-wal",
+            "conversations.db-shm",
+            "conversations.db-journal",
+        ] {
+            context
+                .resolve_path(RuntimeArea::Data, sidecar, PathIntent::ReadOptionalFile)
+                .map_err(|_| STORAGE_ERROR.to_string())?;
+        }
+        let path = context
+            .resolve_path(RuntimeArea::Data, DB, PathIntent::ReadOptionalFile)
+            .map_err(|_| STORAGE_ERROR.to_string())?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(STORAGE_ERROR.to_string()),
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| STORAGE_ERROR.to_string())?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|_| STORAGE_ERROR.to_string())?;
+        if version == 0 {
+            return Ok(None);
+        }
+        if !(1..=SCHEMA_VERSION).contains(&version) {
+            return Err(UNSUPPORTED_VERSION_ERROR.into());
+        }
+        Ok(Some(conn))
+    }
+
+    /// Whether the harness database already holds at least one session for `conversation`.
+    pub fn has_session(context: &RuntimeContext, conversation: &str) -> Result<bool, String> {
+        let Some(conn) = Self::open_read_only(context)? else {
+            return Ok(false);
+        };
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE conversation=?1)",
+            [conversation],
+            |r| r.get(0),
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())
+    }
+
+    /// Distinct conversations recorded in the harness sessions table.
+    pub fn conversations(context: &RuntimeContext) -> Result<Vec<String>, String> {
+        let Some(conn) = Self::open_read_only(context)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT conversation FROM sessions ORDER BY conversation")
+            .map_err(|_| STORAGE_ERROR.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|_| STORAGE_ERROR.to_string())?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(|_| STORAGE_ERROR.to_string())?;
+        Ok(rows)
+    }
+
+    /// Whether the active `(conversation, generation)` already recorded a completed wake briefing.
+    pub fn has_briefing(
+        context: &RuntimeContext,
+        conversation: &str,
+        generation: &str,
+    ) -> Result<bool, String> {
+        let Some(conn) = Self::open_read_only(context)? else {
+            return Ok(false);
+        };
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events e JOIN turns t ON e.turn_id=t.id
+             JOIN sessions s ON s.id=e.session_id
+             WHERE s.conversation=?1 AND s.generation=?2 AND e.kind='wake_briefing'
+               AND t.state='completed')",
+            params![conversation, generation],
+            |r| r.get(0),
+        )
+        .map_err(|_| STORAGE_ERROR.to_string())
     }
 
     /// A restored intent without a definite outcome still needs administrator confirmation.
@@ -228,11 +470,10 @@ impl Store {
     /// replays: the session's newest checkpoint summary, the completed turns after it and its idle start.
     pub(super) fn admit_with_briefing(&self, request: &TurnRequest, user: &ChatMessage, briefing: Option<Value>) -> Result<History, String> {
         let known = record_credentials(&self.context)?;
-        let initial = crate::engine_switch::summary(
+        let initial = crate::turn_engine::handover_summary(
             &self.context,
             &request.conversation,
             &request.generation,
-            crate::turn_engine::Engine::Harness,
         )?.map(|summary| safe_text(&known, &summary));
         let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
         let tx = conn
@@ -889,35 +1130,6 @@ fn inspector_usage(
     }))
 }
 
-pub(crate) fn has_generation(context: &RuntimeContext, key: &str, generation: &str) -> Result<bool, String> {
-    let Some(conn) = switch_reader(context)? else { return Ok(false) };
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE conversation=?1 AND generation=?2)",
-        params![key, generation], |row| row.get(0)).map_err(|_| STORAGE_ERROR.to_string())
-}
-
-/// Read the latest completed text events in the source generation, with a byte bound before JSON allocation.
-pub(crate) fn switch_history(context: &RuntimeContext, key: &str, generation: &str, limit: usize) -> Result<Vec<String>, String> {
-    let Some(conn) = switch_reader(context)? else { return Ok(Vec::new()) };
-    let mut stmt = conn.prepare("SELECT e.kind, CASE WHEN length(CAST(e.payload AS BLOB)) <= 65536 THEN e.payload END
-        FROM sessions s JOIN events e ON e.session_id = s.id JOIN turns t ON e.turn_id = t.id
-        WHERE s.conversation = ?1 AND s.generation = ?2 AND t.state = 'completed'
-        AND e.kind IN ('user','assistant') ORDER BY e.seq DESC LIMIT ?3").map_err(|_| STORAGE_ERROR)?;
-    let rows = stmt.query_map(params![key, generation, limit as i64], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-    }).map_err(|_| STORAGE_ERROR)?;
-    let mut result = Vec::new();
-    for row in rows {
-        let (kind, Some(text)) = row.map_err(|_| STORAGE_ERROR)? else { continue };
-        let data: Value = serde_json::from_str(&text).map_err(|_| STORAGE_ERROR)?;
-        if let Some(message) = data["text"].as_str() {
-            let label = if kind == "user" { "〔对方〕" } else { "〔我〕" };
-            result.push(format!("{label}{message}"));
-        }
-    }
-    result.reverse();
-    Ok(result)
-}
-
 /// The newest model attempt of `conversation`'s session in `generation` that returned a response, ordered by its
 /// `model_attempt_started` event (the append-only sequence, not the wall clock): the idle rotation rule's evidence
 /// (`harness::rotation`). An older attempt never stands in for a newest one without reported usage. No database,
@@ -1270,5 +1482,50 @@ mod tests {
         assert_eq!(attempt_route("old-model".into(), r#"{"model":"old-model","endpoint":"x"}"#), "old-model", "an attempt from before routes");
         assert_eq!(attempt_route("old-model".into(), r#"{"model":"old-model","route":7}"#), "old-model");
         assert_eq!(attempt_route("m".into(), "not json"), "m");
+    }
+
+    #[test]
+    fn ticket385_store_open_upgrades_to_v3_wal_and_creates_turn_ledger_tables() {
+        let root = std::env::temp_dir().join(format!(
+            "her-store-v3-{}",
+            crate::turn_ledger::mint_id("")
+        ));
+        let fixture = runtime_fixture(root, &json!({"consoleToken": "fixture-console"}), &json!({
+            "model": "http://127.0.0.1:2",
+            "onebot": "http://127.0.0.1:3",
+        }));
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let store = Store::open(&context).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 3, "conversations.db must upgrade to user_version=3");
+        for table in [
+            "turn_ledger_turns",
+            "turn_ledger_attempts",
+            "turn_ledger_notes",
+            "turn_ledger_replacements",
+            "turn_ledger_resets",
+            "turn_ledger_held",
+            "turn_ledger_ended_holds",
+            "recovery_reported",
+            "turn_ledger_meta",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "missing v3 table {table}");
+        }
+        drop(conn);
+        drop(store);
+
+        // Version > 3 must fail closed.
+        let conn = Connection::open(fixture.0.join("data/conversations.db")).unwrap();
+        conn.execute_batch("PRAGMA user_version=4;").unwrap();
+        drop(conn);
+        assert!(Store::open(&context).is_err(), "user_version > 3 must fail closed");
     }
 }

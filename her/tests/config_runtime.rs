@@ -69,13 +69,7 @@ fn write_runtime(root: &Path) {
         r#"{"mode":"simulation","closedAgentPreset":""}"#,
     )
     .unwrap();
-    crate::support::write_dependencies(
-        root,
-        crate::support::CLOSED,
-        crate::support::CLOSED,
-        crate::support::CLOSED,
-        None,
-    );
+    crate::support::write_dependencies(root, crate::support::CLOSED, crate::support::CLOSED, None);
 }
 fn isolate_env(command: &mut Command, home: &Path) {
     command
@@ -212,7 +206,7 @@ fn get_json(console: &Console, path: &str) -> Value {
 }
 
 #[test]
-fn isolated_console_preserves_config_aliases_and_model_chain_defaults() {
+fn isolated_console_preserves_config_aliases() {
     let target = unique_dir("runtime-config");
     write_runtime(&target);
 
@@ -234,21 +228,6 @@ fn isolated_console_preserves_config_aliases_and_model_chain_defaults() {
         json!([GROUP]),
         "allow.group alias is honored"
     );
-
-    let chain = get_json(&console, "/api/model-chain");
-    let entries = chain["chain"].as_array().unwrap();
-    assert_eq!(
-        entries.len(),
-        2,
-        "invalid fallback is skipped and duplicates are removed: {chain}"
-    );
-    assert_eq!(entries[0]["provider"], "fixture-provider");
-    assert_eq!(entries[1]["provider"], "fixture-backup");
-    assert_eq!(
-        entries[0]["effort"], "max",
-        "missing reasoningEffort defaults to max"
-    );
-    assert_eq!(entries[1]["effort"], "max");
 }
 
 #[test]

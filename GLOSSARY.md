@@ -58,7 +58,7 @@ The single long-lived Rust process, started by the one scheduled task, that owns
 _Avoid_: watchdog (a task the supervisor runs), overwatch
 
 **Dependency (依赖进程)**:
-An external process the bridge needs, namely SnowLuma (the OneBot gateway), the model relay (CLIProxyAPI) and DSH (the conversation agent host), that the supervisor starts, adopts and restarts and that outlives the supervisor.
+An external process the bridge needs, namely SnowLuma (the OneBot gateway) and the optional model relay (CLIProxyAPI), that the supervisor starts, adopts and restarts and that outlives the supervisor.
 _Avoid_: resident, service
 
 **Release (发布版本)**:
@@ -105,21 +105,21 @@ The administrator's signed-in state in one browser, started by the administrator
 _Avoid_: login session, cookie
 
 **Health check (健康检查)**:
-The single definition of "running": desired state running, supervisor alive, and console, SnowLuma, the configured model relay and DSH all healthy, including a working DSH login. People, scripts and the updater share it. The health of each model route is reported beside it and never fails it.
+The single definition of "running": desired state running, supervisor alive, and console, SnowLuma, and any configured model relay all healthy. People, scripts and the updater share it. The health of each model route is reported beside it and never fails it.
 
 **Pinned version (锁定版本)**:
 The exact version of a dependency the supervisor runs; it changes only when the administrator approves an upgrade.
 
 **Install root (安装根目录)**:
-The single folder holding everything production runs (`C:/qqbot`): releases, dependencies, the runtime with its DSH home and logs, and backups. Development never uses it.
+The single folder holding everything production runs (`C:/qqbot`): releases, dependencies, the runtime with its logs, and backups (plus archived pre-move DSH folders until #127). Development never uses it.
 _Avoid_: production folder, deploy dir
 
 **Harness (运行框架, `harness`)**:
-HER's own part that runs a conversation turn: it sends the prompt to a model, runs the tool calls the model asks for, and keeps the conversation's history and summaries. It takes over the role DSH plays today.
+HER's own part that runs a conversation turn: it sends the prompt to a model, runs the tool calls the model asks for, and keeps the conversation's history and summaries.
 _Avoid_: DSH, conversation engine, agent host, backend
 
 **Turn engine (回合引擎, `turn_engine`)**:
-What runs the model work of one admitted turn for a conversation, DSH or the harness. HER keeps the turn's admission, its prompt and the delivery of its reply; the engine sends the prompt, follows the turn, stops it when it is cancelled and reports what happened.
+What runs the model work of one admitted turn for a conversation (the harness, or a scripted test adapter). HER keeps the turn's admission, its prompt and the delivery of its reply; the engine sends the prompt, follows the turn, stops it when it is cancelled and reports what happened.
 _Avoid_: backend (a CLI route), conversation engine
 
 **Mode profile (模式档案, `harness::profile`)**:
@@ -128,11 +128,11 @@ _Avoid_: preset, tool whitelist, tool guard
 
 **Model route (模型路由, `harness::routes`)**:
 One way the harness reaches a model: a route id, the relay model it asks, its reasoning effort, its output limit and whether it retries a rate-limited request. The global model route list defines the ordered routes available to each conversation's candidate chain.
-_Avoid_: provider, backend (a CLI route), candidate (a DSH chain entry)
+_Avoid_: provider, backend (a CLI route)
 
 **Usage fact (用量记录, `harness::usage`)**:
-One token-ledger sample for one model request the harness route module sent: the conversation, the route and model, the request's place in its turn and the tokens its response reported. The console's token totals read it with DSH's samples.
-_Avoid_: billing record, usage event (a DSH request event)
+One token-ledger sample for one model request the harness route module sent: the conversation, the route and model, the request's place in its turn and the tokens its response reported. Historic pre-retirement DSH attribution reads legacy `token-usage.jsonl` samples alongside it.
+_Avoid_: billing record, usage event
 
 **Route health (路由健康, `harness::route_health`)**:
 What each route of the harness's candidate chain did on its last request: answered, failed (with the failure class) or not seen yet. The health check reports it beside its parts, and the owner is told once when every route has failed.

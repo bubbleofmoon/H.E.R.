@@ -45,7 +45,7 @@ impl Drop for FixtureWorkspace {
 fn prepare_runtime_root(root: &Path, console_token: &str, marker: &str) -> PathBuf {
     let checked = crate::install_root::development_root(root);
     let root = checked.as_path();
-    for relative in ["config", "data", "resources/roles", "user/dsh"] {
+    for relative in ["config", "data", "resources/roles"] {
         fs::create_dir_all(root.join(relative)).expect("create selected runtime directory");
     }
 
@@ -55,7 +55,7 @@ fn prepare_runtime_root(root: &Path, console_token: &str, marker: &str) -> PathB
         "allow": { "groups": [], "private": [OWNER_ID.to_string()] },
         "role": { "maxInjectChars": 6000, "profile": format!("profile-{marker}") },
         "configMarker": marker,
-        "dsh": {
+        "harness": {
             "baseUrl": "http://127.0.0.1:1",
             "provider": "fixture",
             "model": "fixture-model",
@@ -63,7 +63,6 @@ fn prepare_runtime_root(root: &Path, console_token: &str, marker: &str) -> PathB
         }
     });
     let dependencies = json!({
-        "dsh": "http://127.0.0.1:1",
         "model": "http://127.0.0.1:1",
         "onebot": "http://127.0.0.1:1"
     });
@@ -84,9 +83,9 @@ fn prepare_runtime_root(root: &Path, console_token: &str, marker: &str) -> PathB
     )
     .expect("write synthetic session state");
 
-    let dsh_home = root.join("ambient-dsh-home");
-    fs::create_dir_all(&dsh_home).expect("create synthetic ambient DSH home");
-    dsh_home
+    let profile_root = root.join("ambient-profile");
+    fs::create_dir_all(&profile_root).expect("create synthetic ambient profile");
+    profile_root
 }
 
 fn reserve_distinct_ports() -> (u16, u16) {
@@ -153,7 +152,7 @@ struct ConsoleProcess {
 }
 
 impl ConsoleProcess {
-    fn start(label: &str, root: &Path, port: u16, dsh_home: &Path) -> Self {
+    fn start(label: &str, root: &Path, port: u16, profile_root: &Path) -> Self {
         let stdout_path = root.join("console.stdout.log");
         let stderr_path = root.join("console.stderr.log");
         let stdout_file = fs::File::create(&stdout_path).unwrap_or_else(|error| {
@@ -195,8 +194,7 @@ impl ConsoleProcess {
             .env_remove("APPDATA")
             .env_remove("LOCALAPPDATA")
             .env_remove("HOME")
-            .env("DSH_HOME", dsh_home)
-            .env("USERPROFILE", dsh_home.join("synthetic-user-profile"))
+            .env("USERPROFILE", profile_root.join("synthetic-user-profile"))
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
         hide_process_window(&mut command);
