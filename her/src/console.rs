@@ -17390,7 +17390,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "self-image route stays guarded in isolated mode until ticket 20 opens it"]
     fn isolated_http_self_image_and_agent_token_use_selected_runtime() {
         use base64::Engine as _;
 
@@ -17400,8 +17399,15 @@ pub(super) mod tests {
         let agent_b = "fixture-image-agent-token-b";
         let (root_a, context_a) = fixture_runtime("票据 03 self image A", console_a);
         let (root_b, context_b) = fixture_runtime("票据 03 self image B", console_b);
-        let image_a = b"\x89PNG\r\nfixture-image-a";
-        let image_b = b"\x89PNG\r\nfixture-image-b";
+        let png_1x1 = |rgb: [u8; 3]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb(rgb)))
+                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .unwrap();
+            buf
+        };
+        let image_a = png_1x1([10, 20, 30]);
+        let image_b = png_1x1([200, 100, 50]);
         for (root, token, image) in [
             (&root_a.0, agent_a, image_a.as_slice()),
             (&root_b.0, agent_b, image_b.as_slice()),
@@ -17436,6 +17442,8 @@ pub(super) mod tests {
         let decoded_a = base64::engine::general_purpose::STANDARD
             .decode(response_a["image"]["data"].as_str().unwrap())
             .unwrap();
+        assert_eq!(image::guess_format(&decoded_a).unwrap(), image::ImageFormat::Png);
+        assert!(image::load_from_memory(&decoded_a).is_ok());
         assert_eq!(decoded_a, image_a);
 
         let (wrong_token_status, wrong_token) = http_json_with_agent(
@@ -17460,6 +17468,8 @@ pub(super) mod tests {
         let decoded_b = base64::engine::general_purpose::STANDARD
             .decode(response_b["image"]["data"].as_str().unwrap())
             .unwrap();
+        assert_eq!(image::guess_format(&decoded_b).unwrap(), image::ImageFormat::Png);
+        assert!(image::load_from_memory(&decoded_b).is_ok());
         assert_eq!(decoded_b, image_b);
         assert_ne!(decoded_a, decoded_b);
 

@@ -1790,7 +1790,7 @@ mod tests {
 
     /// Not a test: the body of a contender process started by the tests below.
     #[test]
-    #[ignore]
+    #[ignore = "contender subprocess helper spawned via --ignored --exact by lifecycle lock tests"]
     fn owner_contender_process() {
         let Ok(lock) = std::env::var(CONTENDER_LOCK) else { return };
         let start_at: i64 = std::env::var(CONTENDER_START_AT).unwrap().parse().unwrap();
