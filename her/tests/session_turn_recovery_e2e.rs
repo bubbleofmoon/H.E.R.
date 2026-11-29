@@ -942,6 +942,7 @@ struct Gateway {
     paths: Vec<String>,
     /// Accept a send request and close without answering (the receipt is lost).
     drop_send_reply: bool,
+    hold_send_reply: bool,
     next_message_id: i64,
     scripts: Vec<Vec<Step>>,
     frames: Vec<Value>,
@@ -1049,14 +1050,15 @@ fn onebot_connection(mut stream: TcpStream, gateway: &Mutex<Gateway>, control: &
         .unwrap_or("")
         .to_string();
     let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+    let mut hold_before_drop = false;
     let reply = {
         let mut g = lock(gateway);
         g.paths.push(path.clone());
         g.requests.push((path.clone(), body.clone()));
         match path.as_str() {
-            "/get_msg" => {
-                json!({"status":"ok","retcode":0,"data":{"group_id":GROUP_ID,"sender":{"user_id":SELF_ID.to_string()}}})
-            }
+            "/get_msg" => Some(
+                json!({"status":"ok","retcode":0,"data":{"group_id":GROUP_ID,"sender":{"user_id":SELF_ID.to_string()}}}),
+            ),
             "/send_group_msg" | "/send_private_msg" | "/send_msg" => {
                 if g.reject_send {
                     respond(
@@ -1068,18 +1070,30 @@ fn onebot_connection(mut stream: TcpStream, gateway: &Mutex<Gateway>, control: &
                 }
                 g.sends.push(body.clone());
                 if g.drop_send_reply {
-                    return; // close without a reply
+                    hold_before_drop = g.hold_send_reply;
+                    None
+                } else {
+                    g.next_message_id += 1;
+                    Some(
+                        json!({"status": "ok", "retcode": 0, "data": {"message_id": 880000 + g.next_message_id}}),
+                    )
                 }
-                g.next_message_id += 1;
-                json!({"status": "ok", "retcode": 0, "data": {"message_id": 880000 + g.next_message_id}})
             }
             "/get_group_msg_history" => {
-                json!({"status": "ok", "retcode": 0, "data": {"messages": []}})
+                Some(json!({"status": "ok", "retcode": 0, "data": {"messages": []}}))
             }
-            _ => {
-                json!({"status": "ok", "retcode": 0, "data": {"card": "", "nickname": "tester", "user_id": SELF_ID}})
+            _ => Some(
+                json!({"status": "ok", "retcode": 0, "data": {"card": "", "nickname": "tester", "user_id": SELF_ID}}),
+            ),
+        }
+    };
+    let Some(reply) = reply else {
+        if hold_before_drop {
+            while !control.is_stopped() && lock(gateway).hold_send_reply {
+                thread::sleep(Duration::from_millis(20));
             }
         }
+        return; // close without a reply
     };
     respond(&mut stream, 200, &reply);
 }
@@ -3472,9 +3486,14 @@ fn admin_retry_of_a_paused_turn_runs_it_once() {
 #[test]
 fn an_unknown_send_result_pauses_the_finished_turn_and_is_never_resent() {
     let mut rig = Rig::new("send-unknown");
-    lock(&rig.gateway).drop_send_reply = true;
+    {
+        let mut g = lock(&rig.gateway);
+        g.drop_send_reply = true;
+        g.hold_send_reply = true;
+    }
     running_turn_with_send(&mut rig, 10001);
     rig.kill_candidate();
+    lock(&rig.gateway).hold_send_reply = false;
     rig.start_candidate(vec![]);
     assert!(
         wait_for(LONG, || rig.view()["paused"]

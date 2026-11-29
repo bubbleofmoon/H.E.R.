@@ -2479,6 +2479,21 @@ impl TurnEngine {
                 Ok(value) => value,
                 Err(error @ (BackendError::Config(_) | BackendError::Unavailable(_))) => {
                     let message = error.message().to_string();
+                    let code = match &error {
+                        BackendError::Config(_) => "CLI_CONFIG",
+                        BackendError::Unavailable(_) => "CLI_UNAVAILABLE",
+                        _ => "BACKEND_ERROR",
+                    };
+                    let failure = crate::model_failure::Failure::new("backend", code);
+                    crate::model_failure::notify(
+                        &self.context,
+                        cfg,
+                        &key,
+                        backend_id,
+                        &provider_name,
+                        &model_name,
+                        &failure,
+                    );
                     self.record_facts(
                         &key,
                         Some(&recorder.id),
@@ -5273,7 +5288,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn item9_local_cli_policy_or_unavailable_is_bridge_failure_without_alert_or_failure_line() {
+    async fn item9_local_cli_policy_or_unavailable_is_bridge_failure_without_refusal_or_failure_line() {
         for err_kind in ["config", "unavailable"] {
             let fix = EngineFixture::new(
                 err_kind,
@@ -5316,7 +5331,7 @@ mod tests {
                     },
                     cli_provider: Some(Arc::new(Mutex::new(Box::new(move |_| {
                         if err_kind == "config" {
-                            Err(crate::backend::BackendError::Config("URL outside selected dependencies".into()))
+                            Err(crate::backend::BackendError::Config("URL outside selected dependencies (content policy)".into()))
                         } else {
                             Err(crate::backend::BackendError::Unavailable("CLI binary missing".into()))
                         }
