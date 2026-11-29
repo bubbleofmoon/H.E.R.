@@ -9,10 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 const MAX_WAKE_RETRIES: u32 = 3;
 
-/// Re-arm a finite sleep timer when a provisional wake (or non-timeout wake whose remaining
-/// `sleepUntil` was consumed before failure) is dropped without scheduling a retry or hold,
-/// provided the conversation's token still matches the dropped wake's epoch.
-fn rearm_dropped_provisional_sleep(
+fn rearm_dropped_provisional_sleep_inner(
     context: &RuntimeContext,
     cfg: &Value,
     key: &str,
@@ -20,6 +17,7 @@ fn rearm_dropped_provisional_sleep(
     _reason: &str,
     previous: &Value,
     expected_token: &str,
+    after_ledger_read: impl FnOnce(),
 ) -> Result<(), String> {
     if previous["wakeConfig"]["infinite"] != false
         || previous["wakeConfig"]["sleepRetired"] == true
@@ -35,10 +33,11 @@ fn rearm_dropped_provisional_sleep(
     let fallback = json!({ "at": at, "previous": previous });
     let claim_from_ledger;
     let claim = if previous["wakeConfig"]["sleepUntil"].is_string() {
+        after_ledger_read();
         &fallback
     } else {
-        let records = crate::turn_ledger::read_records(context)?;
-        let (turns, _) = crate::turn_ledger::fold(&records);
+        let turns = crate::turn_ledger::read_turns(context)?;
+        after_ledger_read();
         claim_from_ledger = crate::turn_recovery::wake_claim_for_rearm(
             &turns,
             key,
@@ -56,6 +55,30 @@ fn rearm_dropped_provisional_sleep(
         None,
         Some(at),
         Some(expected_token),
+    )
+}
+
+/// Re-arm a finite sleep timer when a provisional wake (or non-timeout wake whose remaining
+/// `sleepUntil` was consumed before failure) is dropped without scheduling a retry or hold,
+/// provided the conversation's token still matches the dropped wake's epoch.
+fn rearm_dropped_provisional_sleep(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    at: i64,
+    reason: &str,
+    previous: &Value,
+    expected_token: &str,
+) -> Result<(), String> {
+    rearm_dropped_provisional_sleep_inner(
+        context,
+        cfg,
+        key,
+        at,
+        reason,
+        previous,
+        expected_token,
+        || {},
     )
 }
 
@@ -888,8 +911,7 @@ impl Hub {
     async fn refresh_recovered(&mut self, cfg: &Value, now: i64) -> Result<(), String> {
         let doc = self.state_doc()?;
         // An unreadable ledger cannot prove that an attached turn ended.
-        let Ok(records) = crate::turn_ledger::read_records(&self.context) else { return Ok(()) };
-        let (turns, _) = crate::turn_ledger::fold(&records);
+        let Ok(turns) = crate::turn_ledger::read_turns(&self.context) else { return Ok(()) };
         let mut running = HashMap::new();
         if social_state::mode(&self.context) == "reserved2" && !doc.paused() {
             for turn in turns.iter().filter(|t| t.reattaching && t.state.is_open()) {
@@ -1124,8 +1146,7 @@ impl Hub {
                 println!("[reserved2] observation budget ended; keeping wake config");
             }
             if completed_in_scope && !uses_cli {
-                if let Ok(records) = crate::turn_ledger::read_records(&self.context) {
-                    let (turns, _) = crate::turn_ledger::fold(&records);
+                if let Ok(turns) = crate::turn_ledger::read_turns(&self.context) {
                     let epoch = crate::send_outbox::token_epoch(&admitted_token);
                     if let Some(turn) = turns.iter().rev().find(|t| t.key == key && t.begun_at >= active.at
                         && t.epochs.contains(&epoch) && t.state == crate::turn_ledger::State::Completed) {
@@ -1237,12 +1258,11 @@ impl Hub {
                     self.failures.remove(&key);
                 }
                 if (still_valid || completed_in_scope) && !clean_sleep {
-                    let records = crate::turn_ledger::read_records(&self.context)?;
-                    let started = crate::turn_ledger::fold(&records).0.into_iter().rev()
+                    let turns = crate::turn_ledger::read_turns(&self.context)?;
+                    let started = turns.into_iter().rev()
                         .find(|turn| turn.key == key && turn.begun_at >= active.at
                             && turn.epochs.contains(&crate::send_outbox::token_epoch(&admitted_token)))
-                        .and_then(|turn| records.iter().rev().find(|r| r["turn"] == turn.id && r["k"] == "started"))
-                        .and_then(|r| r["t"].as_i64());
+                        .and_then(|turn| turn.started_at);
                     let miss = self.closing_misses.get(&key).copied().unwrap_or(0) + 1;
                     let seen = self.closing_seen.get(&key).cloned().unwrap_or(Value::Null);
                     let (remind, stamp) = social_state::complete_reserved2_turn(&self.context, &cfg, &key, &current_token, started, &seen, miss)?;
@@ -1290,8 +1310,7 @@ impl Hub {
             }
         }
         if !self.held.is_empty() {
-            let (turns, _) =
-                crate::turn_ledger::fold(&crate::turn_ledger::read_records(&self.context)?);
+            let turns = crate::turn_ledger::read_turns(&self.context)?;
             let released: Vec<String> = self
                 .held
                 .keys()
@@ -2194,11 +2213,10 @@ mod tests {
             wait_for_harness_cap_wake(&hub).await;
             hub.tick("bot", 9001).await.unwrap();
 
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let turn = records.iter().find(|r| r["k"] == "begun" && r["key"] == HARNESS_CAP_KEY).unwrap();
-            let end = records.iter().find(|r| r["k"] == "ended" && r["turn"] == turn["turn"]).unwrap();
-            assert_eq!(end["reason"], "turnTimeout", "an expired render error must settle as turnTimeout");
-            assert_eq!(end["outcome"], "cancelled");
+            let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
+            let turn = turns.iter().find(|t| t.key == HARNESS_CAP_KEY).unwrap();
+            assert_eq!(turn.outcome_reason, "turnTimeout", "an expired render error must settle as turnTimeout");
+            assert_eq!(turn.state, crate::turn_ledger::State::Cancelled);
             assert!(!hub.retries.contains_key(HARNESS_CAP_KEY));
         }).await.expect("the render error fixture must settle");
     }
@@ -2208,8 +2226,7 @@ mod tests {
         let turn = crate::turn_ledger::Recorder::begin_reserved2(
             context, key, "harness", "atMention", &crate::send_outbox::token_epoch(token), &[],
         ).unwrap();
-        crate::turn_ledger::append_record(context, &json!({"k":"budget","turn":turn.id,
-            "t":crate::turn_ledger::now_ms(),"deadline":deadline,"capMs":1000,"ceiling":deadline + 120_000})).unwrap();
+        turn.set_budget(crate::turn_ledger::now_ms(), deadline, 1000, deadline + 120_000).unwrap();
         turn.id
     }
 
@@ -2533,9 +2550,15 @@ mod tests {
             drop(gate);
             wait_for_harness_cap_wake(&hub).await;
 
-            let ledger_path = root.0.join("data").join(crate::turn_ledger::ISOLATED_LEDGER_FILE);
-            let saved_ledger = std::fs::read(&ledger_path).ok();
-            std::fs::write(&ledger_path, b"{corrupt-json-line\n").unwrap();
+            let db_path = root.0.join("data/conversations.db");
+            let wal_path = root.0.join("data/conversations.db-wal");
+            let shm_path = root.0.join("data/conversations.db-shm");
+            let saved_db = std::fs::read(&db_path).ok();
+            let saved_wal = std::fs::read(&wal_path).ok();
+            let saved_shm = std::fs::read(&shm_path).ok();
+            let _ = std::fs::remove_file(&wal_path);
+            let _ = std::fs::remove_file(&shm_path);
+            std::fs::write(&db_path, b"not a sqlite file").unwrap();
 
             hub.tick("bot", 9001).await.unwrap();
             assert!(
@@ -2543,10 +2566,22 @@ mod tests {
                 "sleepUntil remains null while the rearm store read fails transiently"
             );
 
-            match saved_ledger {
-                Some(bytes) => std::fs::write(&ledger_path, bytes).unwrap(),
+            match saved_db {
+                Some(bytes) => std::fs::write(&db_path, bytes).unwrap(),
                 None => {
-                    let _ = std::fs::remove_file(&ledger_path);
+                    let _ = std::fs::remove_file(&db_path);
+                }
+            }
+            match saved_wal {
+                Some(bytes) => std::fs::write(&wal_path, bytes).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&wal_path);
+                }
+            }
+            match saved_shm {
+                Some(bytes) => std::fs::write(&shm_path, bytes).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&shm_path);
                 }
             }
 
@@ -2635,13 +2670,6 @@ mod tests {
 
     #[test]
     fn ticket297_deferred_rearm_skips_rotated_token_under_write_lock() {
-        struct ClearHook;
-        impl Drop for ClearHook {
-            fn drop(&mut self) {
-                crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
-            }
-        }
-
         let cfg = json!({
             "consoleToken": "synthetic-review-token-297",
             "allow": {"groups": [1]},
@@ -2686,19 +2714,19 @@ mod tests {
         });
 
         let hook_ctx = context.clone();
-        let mut rotated = false;
-        let _clear = ClearHook;
-        crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "turn-read-all" && !rotated {
-                    rotated = true;
-                    social_state::ensure_or_rotate(&hook_ctx, key, true).unwrap();
-                }
-                Ok(())
-            }));
-        });
-
-        rearm_dropped_provisional_sleep(&context, &cfg, key, 100, "atMention", &previous, old_token).unwrap();
+        rearm_dropped_provisional_sleep_inner(
+            &context,
+            &cfg,
+            key,
+            100,
+            "atMention",
+            &previous,
+            old_token,
+            || {
+                social_state::ensure_or_rotate(&hook_ctx, key, true).unwrap();
+            },
+        )
+        .unwrap();
 
         let state = context.read_social_state().unwrap();
         assert_ne!(
@@ -3263,8 +3291,7 @@ mod tests {
                 "ExpiredBeforeAdmission timeout must retire sleepUntil to null"
             );
 
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let (turns, _) = crate::turn_ledger::fold(&records);
+            let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
             assert_eq!(turns.len(), 1, "ExpiredBeforeAdmission must not write a begun turn");
             let cutoff = crate::turn_ledger::now_ms() + 1_000;
             let mut done = HashSet::new();
@@ -3507,8 +3534,7 @@ mod tests {
                 "ExpiredBeforeAdmission timeout must set sleepRetired even when sleepUntil was already consumed, got {post_wc}"
             );
 
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let (turns, _) = crate::turn_ledger::fold(&records);
+            let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
             assert_eq!(turns.len(), 1, "ExpiredBeforeAdmission must not write a begun turn");
             let cutoff = crate::turn_ledger::now_ms() + 1_000;
             let mut done = HashSet::new();
@@ -3632,8 +3658,7 @@ mod tests {
             let _task = CancelHarnessCapFixture(hub.active[key].task.abort_handle());
 
             let (snapshot, _) = harness_cap_request(&console, "/api/socialV2/wake-snapshot").await;
-            let mid_records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let (mid_turns, _) = crate::turn_ledger::fold(&mid_records);
+            let mid_turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
             assert_eq!(mid_turns.len(), 1);
             assert!(mid_turns[0].wake_claim.is_some(), "pipeline must record wake_claim before snapshot");
             assert!(
@@ -3649,8 +3674,7 @@ mod tests {
             assert!(hub.active[key].route() == turn_engine::TurnRoute::ExpiredBeforeAdmission);
 
             // Simulate process crash/restart BEFORE Hub::tick runs reserved2.rs:5557-5567.
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let (turns, _) = crate::turn_ledger::fold(&records);
+            let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
             assert_eq!(turns.len(), 1);
             assert_eq!(turns[0].state, crate::turn_ledger::State::Cancelled);
             assert_eq!(turns[0].outcome_reason, "turnTimeout");
@@ -3986,25 +4010,13 @@ mod tests {
             })
             .unwrap();
 
-            struct ClearIoHook;
-            impl Drop for ClearIoHook {
-                fn drop(&mut self) {
-                    crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
-                }
-            }
-            let fail_ledger = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let fail_flag = fail_ledger.clone();
-            let clear_guard = ClearIoHook;
-            crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move |stage| {
-                    if stage == "turn-read-all"
-                        && fail_flag.load(std::sync::atomic::Ordering::Acquire)
-                    {
-                        return Err(std::io::Error::other("synthetic turn ledger read error"));
-                    }
-                    Ok(())
-                }));
-            });
+            let db_path = _root.0.join("data/conversations.db");
+            let saved_db = std::fs::read(&db_path).ok();
+            let wal_path = _root.0.join("data/conversations.db-wal");
+            let shm_path = _root.0.join("data/conversations.db-shm");
+            let _ = std::fs::remove_file(&wal_path);
+            let _ = std::fs::remove_file(&shm_path);
+            std::fs::write(&db_path, b"not a sqlite file").unwrap();
 
             for attempt in 1..=(MAX_WAKE_RETRIES + 1) {
                 for (at, _) in hub.retries.values_mut() {
@@ -4030,8 +4042,12 @@ mod tests {
                 "unclaimed timeout sleepUntil must remain persisted after preflight exhaustion"
             );
 
-            fail_ledger.store(false, std::sync::atomic::Ordering::Release);
-            drop(clear_guard);
+            match saved_db {
+                Some(bytes) => std::fs::write(&db_path, bytes).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&db_path);
+                }
+            }
 
             hub.tick("bot", 9001).await.unwrap();
             let _abort = hub
@@ -4084,10 +4100,10 @@ mod tests {
             wait_for_harness_cap_wake(&hub).await;
 
             assert!(
-                !crate::turn_ledger::read_records(&hub.context)
+                !crate::turn_ledger::read_turns(&hub.context)
                     .unwrap()
                     .iter()
-                    .any(|r| r["k"] == "begun" && r["key"] == key),
+                    .any(|t| t.key == key),
                 "gate-refused wake must not open a durable turn"
             );
             let pre_tick_wc = hub.state().unwrap()["conversations"][key]["wakeConfig"].clone();
@@ -4425,10 +4441,7 @@ mod tests {
             // Also verify rearm_startup_terminal_sleeps retires that same fallback checkpoint if
             // startup recovery runs ahead of Hub::tick.
             std::fs::write(&social_path, &pre_restart_social).unwrap();
-            let turns = crate::turn_ledger::fold(
-                &crate::turn_ledger::read_records(&context).unwrap(),
-            )
-            .0;
+            let turns = crate::turn_ledger::read_turns(&context).unwrap();
             let mut done = std::collections::HashSet::new();
             assert!(crate::turn_recovery::rearm_startup_terminal_sleeps(
                 &context,
@@ -4471,13 +4484,11 @@ mod tests {
             wait_for_harness_cap_wake(&hub).await;
             hub.tick("bot", 9001).await.unwrap();
 
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let begun = records.iter().find(|r| r["k"] == "begun" && r["key"] == HARNESS_CAP_KEY).unwrap();
-            let id = &begun["turn"];
-            let end = records.iter().find(|r| r["k"] == "ended" && &r["turn"] == id).unwrap();
-            assert_eq!(end["outcome"], "cancelled");
-            assert_eq!(end["reason"], "turnTimeout");
-            assert!(!records.iter().any(|r| r["k"] == "attempt" && &r["turn"] == id));
+            let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
+            let turn = turns.iter().find(|t| t.key == HARNESS_CAP_KEY).unwrap();
+            assert_eq!(turn.state, crate::turn_ledger::State::Cancelled);
+            assert_eq!(turn.outcome_reason, "turnTimeout");
+            assert!(turn.attempts.is_empty());
 
             if let Some((at, _)) = hub.retries.get_mut(HARNESS_CAP_KEY) { *at = 0; }
             hub.tick("bot", 9001).await.unwrap();
@@ -4505,9 +4516,13 @@ mod tests {
         let (request, _) = harness_cap_request(model, "/v1/chat/completions").await;
         let release_check = cap_poll.await.unwrap();
 
-        let ledger = crate::turn_ledger::read_records(&hub.context).unwrap();
-        let begun = ledger.iter().find(|r| r["k"] == "begun" && r["key"] == HARNESS_CAP_KEY).unwrap();
-        let turn_id = begun["turn"].as_str().unwrap();
+        let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
+        let turn_id = turns
+            .iter()
+            .find(|t| t.key == HARNESS_CAP_KEY)
+            .unwrap()
+            .id
+            .clone();
         let chunk = json!({"id":"cap-fixture","object":"chat.completion.chunk","model":"fake-chat",
             "choices":[{"index":0,"delta":{"role":"assistant","content":"finished before cap"},"finish_reason":null}]});
         let end = json!({"id":"cap-fixture","object":"chat.completion.chunk","model":"fake-chat",
@@ -4518,7 +4533,7 @@ mod tests {
         // The 100 ms branch already won select, but the runner can commit while the check is paused.
         let harness = crate::harness::Harness::open(&hub.context).unwrap();
         loop {
-            match harness.status(turn_id).unwrap().unwrap() {
+            match harness.status(&turn_id).unwrap().unwrap() {
                 crate::harness::Status::Running => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
                 crate::harness::Status::Completed(text) => {
                     assert_eq!(text, "finished before cap");
@@ -4532,7 +4547,7 @@ mod tests {
         wait_for_harness_cap_wake(hub).await;
         let current = social_state::token(&hub.context, HARNESS_CAP_KEY).unwrap().unwrap();
         assert_ne!(current, hub.active[HARNESS_CAP_KEY].admitted_token(), "the cap check must rotate the token");
-        turn_id.to_owned()
+        turn_id
     }
 
     #[tokio::test]
@@ -4542,11 +4557,10 @@ mod tests {
             let (_root, mut hub, console) = harness_cap_fixture("harness-cap-completion", Some(model.local_addr().unwrap())).await;
             let turn_id = finish_harness_before_cap_poll(&mut hub, &console, &model).await;
 
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let end = records.iter().find(|r| r["k"] == "ended" && r["turn"] == turn_id);
-            assert_eq!(end.and_then(|r| r["outcome"].as_str()), Some("completed"),
+            let turn = crate::turn_ledger::read_turn(&hub.context, &turn_id).unwrap();
+            assert_eq!(turn.as_ref().map(|t| t.state), Some(crate::turn_ledger::State::Completed),
                 "the cap check must preserve the runner's completed turn");
-            assert_eq!(end.unwrap()["reason"], "ok");
+            assert_eq!(turn.unwrap().outcome_reason, "ok");
 
             // A queued urgent follow-up is already covered according to the companion console.
             let urgent = format!("{HARNESS_CAP_KEY}|message:2");
@@ -4594,9 +4608,8 @@ mod tests {
             let (snapshot, _) = harness_cap_request(&console, "/api/socialV2/wake-snapshot").await;
             harness_cap_response(snapshot, "application/json", "null").await;
             let (request, _) = harness_cap_request(&model, "/v1/chat/completions").await;
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let begun = records.iter().find(|r| r["k"] == "begun" && r["key"] == key).unwrap();
-            let turn = begun["turn"].as_str().unwrap();
+            let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
+            let turn = turns.iter().find(|t| t.key == key).unwrap().id.clone();
             let token = hub.active[key].admitted_token();
             let epoch = crate::send_outbox::token_epoch(&token);
             let scope = format!("{epoch}:{turn}");
@@ -4629,9 +4642,8 @@ mod tests {
             harness_cap_response(request, "text/event-stream", &body).await;
             wait_for_harness_cap_wake(&hub).await;
 
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let end = records.iter().find(|r| r["k"] == "ended" && r["turn"] == turn).unwrap();
-            assert_eq!(end["reason"], "observationSleep", "an exhausted turn closes after its response");
+            let ended = crate::turn_ledger::read_turn(&hub.context, &turn).unwrap().unwrap();
+            assert_eq!(ended.outcome_reason, "observationSleep", "an exhausted turn closes after its response");
             hub.tick("bot", 9001).await.unwrap();
             assert!(remove_fixture_wake(&mut hub).await.is_none(), "no closeout reminder is dispatched");
             assert_eq!(hub.state().unwrap()["conversations"][key]["wakeConfig"], wake);
@@ -4663,12 +4675,11 @@ mod tests {
             let (wait, input) = harness_cap_request(&console, "/api/socialV2/wait").await;
             assert_eq!(input["purpose"], "messages");
 
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let begun = records.iter().find(|r| r["k"] == "begun" && r["key"] == HARNESS_CAP_KEY).unwrap();
-            let turn_id = begun["turn"].as_str().unwrap();
+            let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
+            let turn_id = turns.iter().find(|t| t.key == HARNESS_CAP_KEY).unwrap().id.clone();
             let token = hub.active[HARNESS_CAP_KEY].admitted_token();
             let generation = crate::send_outbox::token_epoch(&token);
-            let _lease = social_state::hold_test_observation_wait(&hub.context, HARNESS_CAP_KEY, &token, turn_id);
+            let _lease = social_state::hold_test_observation_wait(&hub.context, HARNESS_CAP_KEY, &token, &turn_id);
             set_harness_cap_engagement(&hub.context, Value::Null);
             release_check.send(()).unwrap();
             while social_state::token(&hub.context, HARNESS_CAP_KEY).unwrap().as_deref() == Some(token.as_str()) {
@@ -4678,15 +4689,14 @@ mod tests {
             wait_for_harness_cap_wake(&hub).await;
             hub.tick("bot", 9001).await.unwrap();
 
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let end = records.iter().find(|r| r["k"] == "ended" && r["turn"] == turn_id).unwrap();
-            assert_eq!(end["outcome"], "completed");
-            assert_eq!(end["reason"], "observationSleep");
+            let ended = crate::turn_ledger::read_turn(&hub.context, &turn_id).unwrap().unwrap();
+            assert_eq!(ended.state, crate::turn_ledger::State::Completed);
+            assert_eq!(ended.outcome_reason, "observationSleep");
             let db = rusqlite::Connection::open(hub.context.data_dir().join("conversations.db")).unwrap();
-            let state: String = db.query_row("SELECT state FROM turns WHERE id=?1", [turn_id], |row| row.get(0)).unwrap();
+            let state: String = db.query_row("SELECT state FROM turns WHERE id=?1", [&turn_id], |row| row.get(0)).unwrap();
             assert_eq!(state, "completed", "the conversation store must agree with the observation sleep ledger end");
             let harness = crate::harness::Harness::open(&hub.context).unwrap();
-            assert!(matches!(harness.status(turn_id).unwrap(), Some(crate::harness::Status::ObservationSleep)));
+            assert!(matches!(harness.status(&turn_id).unwrap(), Some(crate::harness::Status::ObservationSleep)));
             let receipt = harness.wake_briefing(HARNESS_CAP_KEY, &generation).unwrap();
             assert!(receipt["installed"].is_object(), "the completed observation must be eligible as a briefing receipt");
         }).await.expect("the observation cap fixture must settle");
@@ -4728,11 +4738,10 @@ mod tests {
             let (wait, input) = harness_cap_request(&console, "/api/socialV2/wait").await;
             assert_eq!(input["purpose"], "messages");
 
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let begun = records.iter().find(|r| r["k"] == "begun" && r["key"] == HARNESS_CAP_KEY).unwrap();
-            let turn_id = begun["turn"].as_str().unwrap();
+            let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
+            let turn_id = turns.iter().find(|t| t.key == HARNESS_CAP_KEY).unwrap().id.clone();
             let token = hub.active[HARNESS_CAP_KEY].admitted_token();
-            let _lease = social_state::hold_test_observation_wait(&hub.context, HARNESS_CAP_KEY, &token, turn_id);
+            let _lease = social_state::hold_test_observation_wait(&hub.context, HARNESS_CAP_KEY, &token, &turn_id);
             set_harness_cap_engagement(&hub.context, Value::Null);
             release_check.send(()).unwrap();
             while social_state::token(&hub.context, HARNESS_CAP_KEY).unwrap().as_deref() == Some(token.as_str()) {
@@ -4744,10 +4753,9 @@ mod tests {
             hub.tick("bot", 9001).await.unwrap();
             let after_tick = crate::now_ms() as i64;
 
-            let records = crate::turn_ledger::read_records(&hub.context).unwrap();
-            let end = records.iter().find(|r| r["k"] == "ended" && r["turn"] == turn_id).unwrap();
-            assert_eq!(end["outcome"], "completed");
-            assert_eq!(end["reason"], "observationSleep");
+            let ended = crate::turn_ledger::read_turn(&hub.context, &turn_id).unwrap().unwrap();
+            assert_eq!(ended.state, crate::turn_ledger::State::Completed);
+            assert_eq!(ended.outcome_reason, "observationSleep");
             assert_ne!(social_state::token(&hub.context, HARNESS_CAP_KEY).unwrap().as_deref(), Some(token.as_str()));
 
             let state = hub.state().unwrap();
@@ -4825,7 +4833,7 @@ mod tests {
         let current = social_state::token(&hub.context, key).unwrap().unwrap();
         assert_ne!(current, token);
         assert_eq!(hub.tokens.get(key), Some(&current));
-        assert!(!crate::turn_ledger::read_records(&hub.context).unwrap().iter().any(|r| r["k"] == "begun"));
+        assert!(crate::turn_ledger::read_turns(&hub.context).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4871,8 +4879,8 @@ mod tests {
                 .any(|row| row["key"] == key && row["backend"] == "missing-fixture-cli"),
             "the expired wake must not dispatch the CLI pin added while it waited for admission"
         );
-        assert!(!crate::turn_ledger::read_records(&hub.context).unwrap().iter()
-            .any(|r| r["k"] == "begun" && r["key"] == key));
+        assert!(!crate::turn_ledger::read_turns(&hub.context).unwrap().iter()
+            .any(|t| t.key == key));
         assert!(!hub.retries.contains_key(key));
     }
 
@@ -5203,9 +5211,15 @@ mod tests {
             state["conversations"][key]["lastReadThroughSeq"] = json!(1);
             hub.context.write_atomic(RuntimeArea::Data,"social-v2.json",state.to_string().as_bytes()).unwrap();
             let now = crate::now_ms() as i64;
-            let turn = "wait-write-turn";
-            crate::turn_ledger::append_record(&hub.context,&json!({"k":"begun","turn":turn,"key":key,
-                "epoch":crate::send_outbox::token_epoch("test-token"),"inbound":[],"reason":"atMention","t":now})).unwrap();
+            let turn_rec = crate::turn_ledger::Recorder::begin_reserved2(
+                &hub.context,
+                key,
+                "harness",
+                "atMention",
+                &crate::send_outbox::token_epoch("test-token"),
+                &[],
+            )
+            .unwrap();
             let (finish, finished) = tokio::sync::oneshot::channel();
             hub.active.insert(key.into(), Active {
                 task:tokio::spawn(async move { let _ = finished.await; turn_engine::TurnOutcome::test_ok(0) }),
@@ -5262,7 +5276,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
                 packet
             });
-            crate::turn_ledger::append_record(&hub.context,&json!({"k":"ended","turn":turn,"key":key,"outcome":"completed","t":now+1})).unwrap();
+            turn_rec.end("completed", "ok").unwrap();
             finish.send(()).unwrap();
             while !hub.active[key].task.is_finished() { tokio::task::yield_now().await; }
             hub.tick("bot",9001).await.unwrap();
@@ -5298,10 +5312,16 @@ mod tests {
         state["conversations"][key]["lastReadThroughSeq"] = json!(1);
         state["conversations"][key]["lastIncomingAt"] = json!(now);
         hub.context.write_atomic(RuntimeArea::Data,"social-v2.json",state.to_string().as_bytes()).unwrap();
-        let turn = "revision-response-turn";
         let epoch = crate::send_outbox::token_epoch("test-token");
-        crate::turn_ledger::append_record(&hub.context,&json!({"k":"begun","turn":turn,"key":key,
-            "epoch":epoch,"inbound":[],"reason":"atMention","t":now})).unwrap();
+        let turn_rec = crate::turn_ledger::Recorder::begin_reserved2(
+            &hub.context,
+            key,
+            "harness",
+            "atMention",
+            &epoch,
+            &[],
+        )
+        .unwrap();
         let (finish, finished) = tokio::sync::oneshot::channel();
         hub.active.insert(key.into(), Active {
             task:tokio::spawn(async move { let _ = finished.await; turn_engine::TurnOutcome::test_ok(0) }),
@@ -5407,7 +5427,7 @@ mod tests {
             stream.write_all(response.as_bytes()).await.unwrap();
             packet
         });
-        crate::turn_ledger::append_record(&hub.context,&json!({"k":"ended","turn":turn,"key":key,"outcome":"completed","t":now+1})).unwrap();
+        turn_rec.end("completed", "ok").unwrap();
         finish.send(()).unwrap();
         while !hub.active[key].task.is_finished() { tokio::task::yield_now().await; }
         hub.tick("bot",9001).await.unwrap();
@@ -5637,7 +5657,7 @@ mod tests {
         hub.tick("bot", 9001).await.unwrap();
         // The current-thread runtime cannot poll the spawned pipeline until this task yields.
         // Abort at the actual persisted claim / task-start boundary, just as a process kill does.
-        assert!(crate::turn_ledger::read_records(&hub.context).unwrap().is_empty());
+        assert!(crate::turn_ledger::read_turns(&hub.context).unwrap().is_empty());
         hub.active.remove(key).unwrap().task.abort();
         let context = hub.context.clone();
         let journal = hub.journal.clone();
@@ -5839,7 +5859,7 @@ mod tests {
             assert_eq!(hub.state().unwrap()["conversations"][key]["bootstrapSent"], false);
             assert!(hub.ready.is_empty() && hub.active.is_empty());
         }
-        assert!(crate::turn_ledger::read_records(&hub.context).unwrap().is_empty());
+        assert!(crate::turn_ledger::read_turns(&hub.context).unwrap().is_empty());
         assert!(crate::send_outbox::read_records(&hub.context).unwrap().is_empty());
     }
 

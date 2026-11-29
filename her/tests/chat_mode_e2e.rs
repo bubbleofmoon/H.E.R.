@@ -4111,7 +4111,6 @@ fn hotfix128_fix2_reserved2_debug_error_masks_escaped_breaks() {
             "candidate-err.log",
             "data/qq-activity.log",
             "data/run-record.jsonl",
-            "data/turn-ledger.jsonl",
         ] {
             let text = fs::read_to_string(rig.root.join(name)).unwrap();
             assert!(
@@ -4125,6 +4124,11 @@ fn hotfix128_fix2_reserved2_debug_error_masks_escaped_breaks() {
                 );
             }
         }
+        let ledger_text = serde_json::to_string(&rig.ledger()).unwrap();
+        assert!(
+            !ledger_text.contains("K128session") && !ledger_text.contains("VALUExyz"),
+            "turn ledger leaked escaped error: {ledger_text}"
+        );
         assert!(
             rig.texts_to(GROUP_KEY).is_empty(),
             "error is local/owner only"
@@ -4459,7 +4463,7 @@ process.stdin.on('end', () => {
     fs::write(rig.root.join("data/cli129-release"), "").unwrap();
     assert!(wait_for(LONG, || rig.texts_to(GROUP_KEY).len() >= 2));
     assert!(wait_for(LONG, || rig
-        .data_lines("turn-ledger.jsonl")
+        .ledger()
         .iter()
         .filter(|r| r["k"] == "ended")
         .count()

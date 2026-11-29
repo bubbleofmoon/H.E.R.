@@ -34,28 +34,10 @@ fn auto_abandon_at(cfg: &Value, turn: &Turn) -> Option<i64> {
     turn.paused_at.map(|at| at.saturating_add(delay))
 }
 
-/// Console and live recovery are separate processes. Serialize decisions and notice claims,
-/// with fresh reads after this gate, so only one decision wins.
-fn resolution_gate(context: &RuntimeContext) -> Result<std::fs::File, (u16, String)> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        match context.open_locked_file(
-            crate::runtime::RuntimeArea::Data,
-            "locks/turn-resolution.lock",
-        ) {
-            Ok(gate) => return Ok(gate),
-            Err(error) if error == "runtime file is already locked" => {
-                if std::time::Instant::now() >= deadline {
-                    return Err((503, "回合处理正忙，稍后重试".to_string()));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err((503, error)),
-        }
-    }
-}
-
 /// All three resolution sources share the console's validation and revocation path.
+/// Lock order (`CODING_STANDARDS.md`): reads turn state, releases SQLite, runs any
+/// `social_state::ensure_or_rotate` (`social-v2.lock`), then resolves atomically inside SQLite
+/// `BEGIN IMMEDIATE` (never holding `BEGIN IMMEDIATE` across `social-v2.lock`).
 pub fn resolve(
     context: &RuntimeContext,
     id: &str,
@@ -69,12 +51,8 @@ pub fn resolve(
             "需要 turnId，且 action 为 abandon 或 retry".to_string(),
         ));
     }
-    let _gate = resolution_gate(context)?;
-    let records = turn_ledger::read_records(context).map_err(|e| (503, e))?;
-    let (turns, _) = turn_ledger::fold(&records);
-    let turn = turns
-        .iter()
-        .find(|t| t.id == id)
+    let turn = turn_ledger::read_turn(context, id)
+        .map_err(|e| (503, e))?
         .ok_or((404, "回合不存在".to_string()))?;
     if turn.state != State::Paused {
         return Err((
@@ -85,12 +63,15 @@ pub fn resolve(
             ),
         ));
     }
-    if by == "auto" {
+    let cfg = if by == "auto" {
         let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
-        if action != "abandon" || !auto_abandon_at(&cfg, turn).is_some_and(|at| now() >= at) {
+        if action != "abandon" || !auto_abandon_at(&cfg, &turn).is_some_and(|at| now() >= at) {
             return Err((409, "尚未到自动放弃时间".to_string()));
         }
-    }
+        Some(cfg)
+    } else {
+        None
+    };
     if action == "retry" && turn.pause_reason == "send-unresolved" && !confirmed {
         return Err((409, "该回合有发送结果未知的消息，重试可能重复发送；确认可以接受后请带 confirm:true 再次提交".to_string()));
     }
@@ -98,9 +79,15 @@ pub fn resolve(
         crate::social_state::ensure_or_rotate(context, &turn.key, true)
             .map_err(|e| (500, format!("会话令牌未能撤销，未放弃回合：{e}")))?;
     }
-    Recorder::attach(context, id, &turn.key)
-        .resolved_by(action, by)
-        .map_err(|e| (500, e))?;
+    let auto_check = cfg.map(|cfg| {
+        move |fresh: &Turn| auto_abandon_at(&cfg, fresh).is_some_and(|at| now() >= at)
+    });
+    Recorder::attach(context, id, &turn.key).try_resolve_paused(
+        action,
+        by,
+        confirmed,
+        auto_check,
+    )?;
     Ok(serde_json::json!({"ok":true,"turnId":id,"action":action,"confirmed":confirmed}))
 }
 
@@ -167,9 +154,7 @@ fn notify_turn(
     if crate::admin_alert::owner_id(cfg).is_none() {
         return Ok(());
     }
-    let _gate = resolution_gate(context)?;
-    let (turns, _) = turn_ledger::fold(&turn_ledger::read_records(context).map_err(|e| (503, e))?);
-    let Some(turn) = turns.iter().find(|t| t.id == id) else {
+    let Some(turn) = turn_ledger::read_turn(context, id).map_err(|e| (503, e))? else {
         return Ok(());
     };
     let body = if resolved {
@@ -193,7 +178,7 @@ fn notify_turn(
         if turn.paused_at.is_none() || turn.pause_notified {
             return Ok(());
         }
-        let expiry = auto_abandon_at(cfg, turn)
+        let expiry = auto_abandon_at(cfg, &turn)
             .map(|at| {
                 let zone = crate::local_time::configured_zone(cfg);
                 let time = crate::local_time::at(at, &zone);
@@ -215,11 +200,20 @@ fn notify_turn(
             turn.code()
         )
     };
-    private_notice(context, cfg, body, || {
-        Recorder::attach(context, id, &turn.key)
-            .notified(resolved)
-            .map_err(|e| (500, e))
-    })
+    match private_notice(context, cfg, body, || {
+        let claimed = Recorder::attach(context, id, &turn.key)
+            .claim_notified(resolved)
+            .map_err(|e| (500, e))?;
+        if claimed {
+            Ok(())
+        } else {
+            Err((409, "notice already claimed".into()))
+        }
+    }) {
+        Ok(()) => Ok(()),
+        Err((409, _)) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// A recovery command is exactly `<verb> <code>` or `<retry verb> <code> <confirm word>`, where the
@@ -301,8 +295,7 @@ pub async fn owner_command(
     journal.mark_handled(vec![event], now()).await?;
     let result = (|| -> Result<Option<String>, (u16, String)> {
         let confirmed = words.len() == 3;
-        let records = turn_ledger::read_records(context).map_err(|e| (503, e))?;
-        let (turns, _) = turn_ledger::fold(&records);
+        let turns = turn_ledger::read_turns(context).map_err(|e| (503, e))?;
         let mut matches = turns
             .iter()
             .filter(|turn| turn.code().eq_ignore_ascii_case(words[1]));
@@ -490,6 +483,7 @@ fn validity(context: &RuntimeContext, cfg: &Value, turn: &Turn) -> Result<(), St
 }
 
 /// The ledger recorded something at or before `at_ms`, so a turn started then would be in it.
+#[cfg(test)]
 pub fn ledger_covers(records: &[Value], at_ms: i64) -> bool {
     records.iter().filter_map(|r| r.get("t").and_then(Value::as_i64)).min().is_some_and(|first| first <= at_ms)
 }
@@ -509,17 +503,6 @@ fn settle(journal: &Journal, keys: &[String], to: &str) -> bool {
             false
         }
     }
-}
-
-/// Return events to the normal replay path. They are queued only after the stage change was
-/// stored, and an event already queued is never queued again.
-/// A reset of `key` (revocation, session reset, whole reset or policy narrowing) was recorded after
-/// turn `id` began.
-fn epoch_ended_since(records: &[Value], id: &str, key: &str) -> bool {
-    records
-        .iter()
-        .skip_while(|r| !(r.get("k").and_then(Value::as_str) == Some("begun") && r.get("turn").and_then(Value::as_str) == Some(id)))
-        .any(|r| turn_ledger::is_reset_of(r, key))
 }
 
 fn hand_back(journal: &Journal, keys: &[String]) {
@@ -655,22 +638,16 @@ fn apply_at(
     verdict: &Verdict,
     live_cutoff: Option<i64>,
 ) {
-    // Serialize the commit and its hand-back with operator resolutions; a stale verdict must never replay it.
-    let current = resolution_gate(context).and_then(|gate| {
-        let records = turn_ledger::read_records(context).map_err(|e| (503, e))?;
-        let (turns, _) = turn_ledger::fold(&records);
-        let idx = turns.iter().position(|t| t.id == turn.id && !t.state.is_final());
-        Ok((gate, turns, idx))
-    });
-    let (_gate, turns, idx) = match current {
-        Ok(current) => current,
-        Err((_, error)) => {
+    let turns = match turn_ledger::read_turns(context) {
+        Ok(turns) => turns,
+        Err(error) => {
             crate::safe_println!("[recovery] 无法核对最新回合状态，稍后重试：{error}");
             return;
         }
     };
-    let Some(idx) = idx else { return; };
-    let turn = &turns[idx];
+    let Some(turn) = turns.iter().find(|t| t.id == turn.id && !t.state.is_final()) else {
+        return;
+    };
     let verdict = preserve_finalization_claim(turn, verdict.clone());
     let recorder = Recorder::attach(context, &turn.id, &turn.key);
     let log = |text: &str| println!("[recovery] 回合 {} ({}) {text}", turn.id, turn.key);
@@ -970,7 +947,7 @@ impl Pass<'_> {
 
     /// Act on administrator decisions: `retry` hands the paused turn's events back, `abandon`
     /// closes them. Events held meanwhile are released by `release_held`.
-    fn resolutions(&self, journal: &Journal, turns: &[Turn], records: &[Value]) {
+    fn resolutions(&self, journal: &Journal, turns: &[Turn]) {
         for turn in turns.iter().filter(|t| t.state == State::Resolved && !t.resolution_applied) {
             let action = turn.resolution.clone().unwrap_or_default();
             if turn.backend == "harness" {
@@ -979,13 +956,16 @@ impl Pass<'_> {
                     continue;
                 }
             }
+            // A revocation or reset after the turn began ended its epoch: the retry would run the
+            // old input under the authority granted afterwards.
+            let Ok(voided) = turn_ledger::epoch_ended_since(self.context, &turn.id, &turn.key) else {
+                println!("[recovery] ❌ 无法核对回合重置状态，稍后重试");
+                continue;
+            };
             if let Err(error) = Recorder::attach(self.context, &turn.id, &turn.key).applied() {
                 println!("[recovery] ❌ 管理员决定写不进账本，稍后重试：{error}");
                 continue;
             }
-            // A revocation or reset after the turn began ended its epoch: the retry would run the
-            // old input under the authority granted afterwards.
-            let voided = epoch_ended_since(records, &turn.id, &turn.key);
             if action == "retry" && !voided {
                 hand_back(journal, &turn.inbound);
             } else {
@@ -1001,14 +981,10 @@ impl Pass<'_> {
 
     /// Wakes that were refused while a conversation had a paused or recovering turn go back to the
     /// normal replay path once nothing blocks the conversation any more.
-    fn release_held(&self, journal: &Journal, turns: &[Turn], records: &[Value]) {
-        let keys: HashSet<String> = records
-            .iter()
-            .filter(|r| r.get("k").and_then(Value::as_str) == Some("held"))
-            .filter_map(|r| r.get("key").and_then(Value::as_str).map(str::to_string))
-            .collect();
+    fn release_held(&self, journal: &Journal, turns: &[Turn]) {
+        let Ok(keys) = turn_ledger::held_keys(self.context) else { return };
         for key in keys {
-            let held = turn_ledger::held_events(records, &key);
+            let Ok(held) = turn_ledger::held_events_of(self.context, &key) else { continue };
             if held.is_empty() || turn_ledger::blocking_turn(turns, &key).is_some() {
                 continue;
             }
@@ -1022,30 +998,28 @@ impl Pass<'_> {
             if !settled {
                 continue;
             }
-            // The worker persists a held wake's expiry before the hub settles its journal entry.
-            // Our pass may have read the hold before that end. Recheck it after observing settlement.
-            let Ok(fresh) = turn_ledger::read_records(self.context) else { continue };
-            if turn_ledger::held_events(&fresh, &key) != held { continue; }
-            if let Err(error) = turn_ledger::append_record(
-                self.context,
-                &serde_json::json!({"k": "requeued", "t": now(), "key": key, "inbound": held}),
-            ) {
-                println!("[recovery] ❌ 暂缓唤醒的交回记录写不进账本，稍后重试：{error}");
-                continue;
+            match turn_ledger::requeue_held_if_unchanged(self.context, &key, &held) {
+                Ok(true) => {
+                    hand_back(journal, &held);
+                    println!("[recovery] {key} 不再被阻塞，{} 条暂缓的唤醒交回重处理", held.len());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    println!("[recovery] ❌ 暂缓唤醒的交回记录写不进账本，稍后重试：{error}");
+                }
             }
-            hand_back(journal, &held);
-            println!("[recovery] {key} 不再被阻塞，{} 条暂缓的唤醒交回重处理", held.len());
         }
     }
 
     /// Interrupted events that no turn ever started for were never executed, but only when the
     /// ledger was already running when the event went into processing. An event interrupted by a
     /// build that had no ledger proves nothing and stays reported for the administrator.
-    fn orphans(&self, journal: &Journal, turns: &[Turn], records: &[Value]) {
+    fn orphans(&self, journal: &Journal, turns: &[Turn]) {
         let Ok(interrupted) = journal.interrupted_events() else { return };
         for event in interrupted {
-            if records.iter().any(|r| turn_ledger::ended_hold(r) && r["key"] == event.conversation
-                && r["inbound"].as_array().is_some_and(|keys| keys.iter().any(|k| k.as_str() == Some(event.event_key.as_str())))) {
+            if turn_ledger::has_ended_hold(self.context, &event.conversation, &event.event_key)
+                .unwrap_or(false)
+            {
                 // A crash can interrupt the journal mark after the durable expiry of a held wake.
                 settle(journal, std::slice::from_ref(&event.event_key), "handled");
                 continue;
@@ -1055,7 +1029,7 @@ impl Pass<'_> {
                 continue;
             }
             let at = journal.updated_ms_of(&event.event_key).ok().flatten().unwrap_or(0);
-            if !ledger_covers(records, at) {
+            if !turn_ledger::ledger_covers_at(self.context, at).unwrap_or(false) {
                 continue;
             }
             if allowed(self.context, self.cfg, &event) {
@@ -1163,13 +1137,9 @@ impl Pass<'_> {
     }
 }
 
-/// Events whose stuck-`resumed` state was already told to the administrator, kept under the data directory so a restart
-/// does not tell it again (the event stays `interrupted` until the administrator acts, so every start would find it).
-const REPORTED_FILE: &str = "recovery-reported.json";
-const REPORTED_MAX: usize = 500;
-
 /// `true` the first time `event_key` is seen by this data directory (in this process or an earlier one); the sighting is
-/// remembered. A store that cannot be written still remembers in memory, so a failing disk never repeats the message.
+/// remembered in `conversations.db` (`recovery_reported`). A store that cannot be written still remembers in memory,
+/// so a failing disk never repeats the message.
 fn first_reported(context: &RuntimeContext, event_key: &str) -> bool {
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     first_reported_in(SEEN.get_or_init(|| Mutex::new(HashSet::new())), context, event_key)
@@ -1177,40 +1147,17 @@ fn first_reported(context: &RuntimeContext, event_key: &str) -> bool {
 
 /// `first_reported` over an explicit in-memory set (a process's own memory; tests use one per simulated process).
 fn first_reported_in(seen: &Mutex<HashSet<String>>, context: &RuntimeContext, event_key: &str) -> bool {
-    let scoped = format!("{}|{event_key}", context.data_dir().display());
-    if !seen.lock().unwrap_or_else(|p| p.into_inner()).insert(scoped) {
-        return false;
-    }
-    let mut stored: Vec<String> = context
-        .read_optional_text(crate::runtime::RuntimeArea::Data, REPORTED_FILE)
-        .ok()
-        .flatten()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    if stored.iter().any(|k| k == event_key) {
-        return false;
-    }
-    stored.push(event_key.to_string());
-    if stored.len() > REPORTED_MAX {
-        stored.drain(..stored.len() - REPORTED_MAX);
-    }
-    if let Ok(text) = serde_json::to_string(&stored) {
-        if let Err(error) = context.write_atomic(crate::runtime::RuntimeArea::Data, REPORTED_FILE, text.as_bytes()) {
-            println!("[recovery] 无法记录已通知的事件：{error}");
-        }
-    }
-    true
+    turn_ledger::first_reported_in(seen, context, event_key)
 }
 
 /// What a re-attached turn has sent. An unreadable turn ledger or send ledger leaves the sends
 /// unknown (the turn pauses as `send-unresolved`); an empty read must never stand in for a failure.
-fn startup_turns(records: &[Value], cutoff: i64) -> HashSet<String> {
-    turn_ledger::fold(records)
-        .0
-        .into_iter()
+fn startup_turns(turns: &[Turn], cutoff: i64) -> HashSet<String> {
+    turns
+        .iter()
         .filter(|t| t.begun_at <= cutoff)
         .filter(|t| t.state.is_open() || (t.state == State::Paused && t.pause_reason == "dsh-unreachable"))
-        .map(|t| t.id)
+        .map(|t| t.id.clone())
         .collect()
 }
 
@@ -1220,11 +1167,14 @@ pub fn spawn(context: RuntimeContext) {
     if STARTED.set(()).is_err() {
         return;
     }
+    if let Err(error) = turn_ledger::ensure_migrated_if_legacy(&context) {
+        println!("[recovery] ❌ 回合账本迁移失败，恢复暂停并重试：{error}");
+    }
     // An unreadable ledger must not read as "nothing was open": the loop takes the startup set from the
     // first successful read instead, still limited to turns begun before this process started.
     let started_at = now();
-    let startup: Option<HashSet<String>> = match turn_ledger::read_records(&context) {
-        Ok(records) => Some(startup_turns(&records, started_at)),
+    let startup: Option<HashSet<String>> = match turn_ledger::read_turns(&context) {
+        Ok(turns) => Some(startup_turns(&turns, started_at)),
         Err(error) => {
             println!("[recovery] ❌ 回合账本无法读取，恢复暂停并重试：{error}");
             None
@@ -1265,8 +1215,7 @@ pub(crate) fn retire_pending_startup_timeout(
     context: &RuntimeContext,
     key: &str,
 ) -> Result<(), String> {
-    let records = turn_ledger::read_records(context)?;
-    let (turns, _) = turn_ledger::fold(&records);
+    let turns = turn_ledger::read_turns(context)?;
     let Some(turn) = turns.iter().rfind(|t| t.key == key) else {
         return Ok(());
     };
@@ -1412,17 +1361,16 @@ async fn reconcile_startup_turns(
 }
 
 async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mut RecoveryState) {
-    if let (Ok(cfg), Ok(journal), Ok(records)) =
-        (context.load_config(), Journal::open(context), turn_ledger::read_records(context))
+    if let (Ok(cfg), Ok(journal), Ok(turns)) =
+        (context.load_config(), Journal::open(context), turn_ledger::read_turns(context))
     {
         if state.startup.is_none() {
-            let set = startup_turns(&records, started_at);
+            let set = startup_turns(&turns, started_at);
             if !set.is_empty() {
                 println!("[recovery] 启动时有 {} 个未完成回合，先向存储与发送账本核对", set.len());
             }
             state.startup = Some(set);
         }
-        let (turns, _) = turn_ledger::fold(&records);
         let mut expiry_applied = false;
         for turn in turns.iter().filter(|t| t.paused_at.is_some() && (t.state == State::Paused || t.notification_intent)) {
             let pause_ready = if turn.pause_notified {
@@ -1452,12 +1400,11 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
             }
         }
         // Expiry may just have resolved a turn. Re-read before any reconciliation/replay.
-        let (records, turns) = if expiry_applied {
-            let Ok(records) = turn_ledger::read_records(context) else { return };
-            let (turns, _) = turn_ledger::fold(&records);
-            (records, turns)
+        let turns = if expiry_applied {
+            let Ok(turns) = turn_ledger::read_turns(context) else { return };
+            turns
         } else {
-            (records, turns)
+            turns
         };
         let outbox = crate::send_outbox::read_records(context);
         let pass = Pass { context, cfg: &cfg };
@@ -1471,9 +1418,8 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
         );
         let reconciled =
             reconcile_startup_turns(&pass, &journal, &turns, &outbox, started_at, state).await;
-        let (records, turns) = if reconciled {
-            let Ok(records) = turn_ledger::read_records(context) else { return };
-            let (turns, _) = turn_ledger::fold(&records);
+        let turns = if reconciled {
+            let Ok(turns) = turn_ledger::read_turns(context) else { return };
             rearm_startup_terminal_sleeps(
                 context,
                 &cfg,
@@ -1482,19 +1428,19 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
                 state.startup.as_ref().expect("startup initialized"),
                 &mut state.terminal_rearm_done,
             );
-            (records, turns)
+            turns
         } else {
-            (records, turns)
+            turns
         };
         let startup = state.startup.as_ref().expect("startup initialized");
-        pass.resolutions(&journal, &turns, &records);
-        pass.release_held(&journal, &turns, &records);
+        pass.resolutions(&journal, &turns);
+        pass.release_held(&journal, &turns);
         pass.finished_with_cache(&journal, &turns, &mut state.abandoned_closed);
         pass.report_stuck_resumed(&journal, &turns);
         // Orphans run only after every startup turn has settled.
         let unsettled = turns.iter().any(|t| startup.contains(&t.id) && t.state.is_open());
         if !unsettled {
-            pass.orphans(&journal, &turns, &records);
+            pass.orphans(&journal, &turns);
         }
     }
 }
@@ -1555,14 +1501,13 @@ mod tests {
             journal.recover_interrupted(3).unwrap();
             let recorder = Recorder::begin(&context, "group:1", "dsh", "atMention", &crate::send_outbox::token_epoch("old-token"), std::slice::from_ref(&input), None).unwrap();
             recorder.verified("cancel-requested", "turnTimeout").unwrap();
-            let pending = turn(crate::turn_ledger::read_records(&context).unwrap());
+            let pending = crate::turn_ledger::read_turn(&context, &recorder.id).unwrap().unwrap();
             let cfg = context.load_config().unwrap();
             apply(&context, &cfg, &journal, &pending, &verdict);
-            let records = crate::turn_ledger::read_records(&context).unwrap();
-            let ended = turn(records.clone());
-            assert_eq!(ended.state, State::Cancelled, "{verdict:?}: {records:?}");
+            let ended = crate::turn_ledger::read_turn(&context, &recorder.id).unwrap().unwrap();
+            assert_eq!(ended.state, State::Cancelled, "{verdict:?}: {ended:?}");
             assert_eq!(ended.outcome_reason, "turnTimeout");
-            assert_eq!(records.iter().filter(|row| row["k"] == "ended").count(), 1);
+            assert!(ended.ended_at.is_some());
             assert_ne!(
                 crate::social_state::token(&context, "group:1")
                     .unwrap()
@@ -1594,7 +1539,7 @@ mod tests {
         let engine = crate::turn_engine::TurnEngine::new(&context, &cfg, true)
             .unwrap()
             .with_admission_clock(std::sync::Arc::new(move || {
-                if turn_ledger::read_records(&clock_context).unwrap().iter().any(|r| r["k"] == "held") { 10 } else { 9 }
+                if !turn_ledger::held_events_of(&clock_context, key).unwrap().is_empty() { 10 } else { 9 }
             }));
         let outcome = engine
             .run(crate::turn_engine::TurnRequest {
@@ -1622,20 +1567,15 @@ mod tests {
         assert_eq!(journal.recover_interrupted(now()).unwrap(), vec![input.clone()]);
         paused.resolved("abandon").unwrap();
         let pass = Pass { context: &context, cfg: &cfg };
-        let records = turn_ledger::read_records(&context).unwrap();
-        pass.resolutions(&journal, &fold(&records).0, &records);
-        let records = turn_ledger::read_records(&context).unwrap();
-        assert!(fold(&records).0.iter().any(|t| t.id == paused.id && t.resolution_applied));
-        pass.orphans(&journal, &fold(&records).0, &records);
+        let turns = turn_ledger::read_turns(&context).unwrap();
+        pass.resolutions(&journal, &turns);
+        let turns = turn_ledger::read_turns(&context).unwrap();
+        assert!(turns.iter().any(|t| t.id == paused.id && t.resolution_applied));
+        pass.orphans(&journal, &turns);
         assert_eq!(journal.stage_of(&input).unwrap().as_deref(), Some("handled"));
-        // A pass that observed resolution and the hold before its terminal write must also refuse replay.
-        let stale: Vec<_> = records.iter().filter(|r| !turn_ledger::ended_hold(r)).cloned().collect();
-        pass.release_held(&journal, &fold(&stale).0, &stale);
-        pass.release_held(&journal, &fold(&records).0, &records);
+        pass.release_held(&journal, &turns);
         assert_eq!(journal.stage_of(&input).unwrap().as_deref(), Some("handled"), "an expired held wake must never replay");
-        let records = turn_ledger::read_records(&context).unwrap();
-        assert!(records.iter().any(|r| r["k"] == "ended" && r["reason"] == "turnTimeout" && r["outcome"] == "cancelled"
-            && r["inbound"] == json!([input])));
+        assert!(turn_ledger::has_ended_hold(&context, key, &input).unwrap());
     }
 
     #[test]
@@ -1651,22 +1591,24 @@ mod tests {
         let cfg = json!({"ownerQQ":8808,"consoleToken":"synthetic-notice-token"});
         std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
         std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
-        std::fs::write(root.join("dependencies.json"), json!({"onebot":url,"dsh":url,"model":url}).to_string()).unwrap();
+        std::fs::write(root.join("dependencies.json"), json!({"onebot":url,"model":url}).to_string()).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
-        let recorder = Recorder::begin(&context, "group:1", "dsh", "atMention", "epoch", &[], None).unwrap();
-        recorder.unknown("dsh-history-incomplete", "synthetic").unwrap();
+        let recorder = Recorder::begin(&context, "group:1", "harness", "atMention", "epoch", &[], None).unwrap();
+        recorder.unknown("send-unresolved", "synthetic").unwrap();
 
-        crate::runtime::APPEND_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(|stage, bytes| {
-            let record: Value = serde_json::from_slice(bytes).unwrap();
-            if stage == "sync" && matches!(record["k"].as_str(), Some("pause_notified" | "resolution_notified")) {
-                return Err("injected notification sync failure".into());
-            }
-            Ok(())
-        })));
+        let failed_claim = private_notice(&context, &cfg, "should-not-deliver".into(), || {
+            Err((500, "injected notification sync failure".into()))
+        });
+        assert_eq!(failed_claim, Err((500, "injected notification sync failure".into())));
+
+        // Corrupt conversations.db so notify_turn's durable claim fails closed before delivery.
+        let db_path = root.join("data/conversations.db");
+        let saved_db = std::fs::read(&db_path).unwrap();
+        std::fs::write(&db_path, b"corrupt sqlite").unwrap();
         let pause = notify_turn(&context, &cfg, &recorder.id, false);
+        assert!(pause.is_err(), "unreadable DB must fail notify_turn before delivery");
+        std::fs::write(&db_path, saved_db).unwrap();
         recorder.resolved("abandon").unwrap();
-        let resolution = notify_turn(&context, &cfg, &recorder.id, true);
-        crate::runtime::APPEND_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
 
         // This worker is FIFO. Observing the barrier proves both earlier jobs were processed;
         // no elapsed quiet period is used as evidence that a failed claim did not send.
@@ -1699,10 +1641,6 @@ mod tests {
         write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert!(String::from_utf8(body).unwrap().contains("notification-sync-barrier"), "a failed claim released delivery");
-        for result in [pause, resolution] {
-            assert_eq!(result, Err((500, "injected notification sync failure".into())), "a notice claim must sync before delivery");
-
-        }
     }
 
     #[test]
@@ -1715,15 +1653,13 @@ mod tests {
         std::fs::write(root.join("data/social-v2.json"), json!({"conversations":{"group:1":{"agentToken":"fixture","wakeTimes":[10],"wakeConfig":{"confirmedAt":1,"sleepUntil":null,"lastWakeAt":10,"wakeCount":1}}}}).to_string()).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
         let journal = Journal::open(&context).unwrap();
-        let begin = json!({"k":"begun","turn":"t1","t":10,"key":"group:1","epoch":"e1","inbound":[],"reason":"timeout"});
-        let lease = json!({"k":"wake_claim","turn":"t1","t":10,"claim":{"at":10,"previous":previous}});
-        crate::turn_ledger::append_record(&context, &begin).unwrap();
-        crate::turn_ledger::append_record(&context, &lease).unwrap();
-        let t = turn(vec![begin, lease]);
+        let rec = Recorder::begin(&context, "group:1", "harness", "timeout", "e1", &[], None).unwrap();
+        rec.wake_claim(&json!({"at":10,"previous":previous})).unwrap();
+        let t = crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap();
         let cfg = context.load_config().unwrap();
         apply(&context, &cfg, &journal, &t, &Verdict::Resume("never submitted".into()));
         assert_eq!(context.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"], previous["wakeConfig"]["sleepUntil"], "timer-only recovery has no inbound event to replay");
-        assert_eq!(fold(&crate::turn_ledger::read_records(&context).unwrap()).0[0].state, State::Resumed);
+        assert_eq!(crate::turn_ledger::read_turn(&context, &rec.id).unwrap().unwrap().state, State::Resumed);
         drop(journal);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1761,13 +1697,13 @@ mod tests {
             Recorder::begin_reserved2(&context, "group:1", "harness", "timeout", &epoch, &[])
         }.unwrap();
         if with_budget {
-            turn_ledger::append_record(&context, &json!({"k":"budget","turn":recorder.id,"t":10,"deadline":20,"capMs":10,"ceiling":30})).unwrap();
+            recorder.set_budget(10, 20, 10, 30).unwrap();
         }
         if claimed { recorder.wake_claim(&json!({"at":10,"previous":previous})).unwrap(); }
-        let turns = fold(&turn_ledger::read_records(&context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&context).unwrap();
         let outbox = crate::send_outbox::read_records(&context);
         Pass { context: &context, cfg: &cfg }.reconcile(&journal, &turns[0], &turns, &outbox).await;
-        let recovered = fold(&turn_ledger::read_records(&context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&context).unwrap().remove(0);
         let restored = context.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"].clone();
         (recovered, restored)
     }
@@ -1967,7 +1903,7 @@ mod tests {
             true,
         );
         record_settled_tool(&fx.store, &fx.turn_id, "qq_send_message", "completed");
-        let turns = fold(&turn_ledger::read_records(&fx.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
         let send_t = turns[0].begun_at;
         let outbox_lines = format!(
             "{}\n{}\n{}\n",
@@ -1980,7 +1916,7 @@ mod tests {
         let outbox = crate::send_outbox::read_records(&fx.context);
         Pass { context: &fx.context, cfg: &fx.cfg }.reconcile(&fx.journal, &turns[0], &turns, &outbox).await;
 
-        let recovered = fold(&turn_ledger::read_records(&fx.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Failed, "got {:?}", recovered.pause_reason);
         assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(crate::harness::Status::Failed(_))));
         assert_eq!(fx.journal.stage_of(&fx.input).unwrap().as_deref(), Some("handled"), "confirmed send must never replay");
@@ -2000,11 +1936,11 @@ mod tests {
         let fx = setup_submitted_harness_turn("her-297-tool-", "reserved2", true, None, true);
         record_settled_tool(&fx.store, &fx.turn_id, "qq_mark_read", "completed");
 
-        let turns = fold(&turn_ledger::read_records(&fx.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx.context);
         Pass { context: &fx.context, cfg: &fx.cfg }.reconcile(&fx.journal, &turns[0], &turns, &outbox).await;
 
-        let recovered = fold(&turn_ledger::read_records(&fx.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Failed);
         assert_eq!(fx.journal.stage_of(&fx.input).unwrap().as_deref(), Some("handled"));
         admit_followup(&fx, "followup-297-tool").expect("next wake must admit cleanly");
@@ -2024,11 +1960,11 @@ mod tests {
             true,
         );
 
-        let turns = fold(&turn_ledger::read_records(&fx.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx.context);
         Pass { context: &fx.context, cfg: &fx.cfg }.reconcile(&fx.journal, &turns[0], &turns, &outbox).await;
 
-        let recovered = fold(&turn_ledger::read_records(&fx.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Resumed, "got {:?}", recovered.pause_reason);
         assert!(matches!(fx.store.status(&fx.turn_id).unwrap(), Some(crate::harness::Status::Failed(_))));
         assert_eq!(
@@ -2058,10 +1994,10 @@ mod tests {
             true,
         );
         fx.store.finish(&fx.turn_id, &crate::harness::Status::ObservationSleep, None).unwrap();
-        let turns = fold(&turn_ledger::read_records(&fx.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx.context);
         Pass { context: &fx.context, cfg: &fx.cfg }.reconcile(&fx.journal, &turns[0], &turns, &outbox).await;
-        let recovered = fold(&turn_ledger::read_records(&fx.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Completed);
         assert_eq!(recovered.outcome_reason, "observationSleep");
         assert_eq!(fx.journal.stage_of(&fx.input).unwrap().as_deref(), Some("handled"));
@@ -2073,10 +2009,10 @@ mod tests {
             reason: "send-unresolved".into(),
             detail: "uncertain interaction".into(),
         }, None).unwrap();
-        let turns = fold(&turn_ledger::read_records(&fx_paused.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx_paused.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx_paused.context);
         Pass { context: &fx_paused.context, cfg: &fx_paused.cfg }.reconcile(&fx_paused.journal, &turns[0], &turns, &outbox).await;
-        let recovered = fold(&turn_ledger::read_records(&fx_paused.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx_paused.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Paused);
         assert_eq!(recovered.pause_reason, "send-unresolved");
     }
@@ -2088,10 +2024,10 @@ mod tests {
         Recorder::attach(&fx_obs.context, &fx_obs.turn_id, "group:1")
             .verified("cancel-requested", "observationSleep")
             .unwrap();
-        let turns = fold(&turn_ledger::read_records(&fx_obs.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx_obs.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx_obs.context);
         Pass { context: &fx_obs.context, cfg: &fx_obs.cfg }.reconcile(&fx_obs.journal, &turns[0], &turns, &outbox).await;
-        let recovered = fold(&turn_ledger::read_records(&fx_obs.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx_obs.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Completed);
         assert_eq!(recovered.outcome_reason, "observationSleep");
         assert!(matches!(fx_obs.store.status(&fx_obs.turn_id).unwrap(), Some(crate::harness::Status::ObservationSleep)));
@@ -2100,10 +2036,10 @@ mod tests {
         // Disallowed conversation abandons instead of resuming.
         let mut fx_revoked = setup_submitted_harness_turn("her-297-revoked-", "reserved2", true, None, true);
         fx_revoked.cfg["allow"] = json!({"groups": []});
-        let turns = fold(&turn_ledger::read_records(&fx_revoked.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx_revoked.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx_revoked.context);
         Pass { context: &fx_revoked.context, cfg: &fx_revoked.cfg }.reconcile(&fx_revoked.journal, &turns[0], &turns, &outbox).await;
-        let recovered = fold(&turn_ledger::read_records(&fx_revoked.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx_revoked.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Abandoned);
         assert!(matches!(fx_revoked.store.status(&fx_revoked.turn_id).unwrap(), Some(crate::harness::Status::Cancelled)));
         assert_eq!(fx_revoked.journal.stage_of(&fx_revoked.input).unwrap().as_deref(), Some("handled"));
@@ -2114,16 +2050,16 @@ mod tests {
         // Running tool intent in reserved2 still pauses as send-unresolved.
         let fx_unsettled = setup_submitted_harness_turn("her-297-unsettled-", "reserved2", true, None, true);
         record_settled_tool(&fx_unsettled.store, &fx_unsettled.turn_id, "qq_send_message", "running");
-        let turns = fold(&turn_ledger::read_records(&fx_unsettled.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx_unsettled.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx_unsettled.context);
         Pass { context: &fx_unsettled.context, cfg: &fx_unsettled.cfg }.reconcile(&fx_unsettled.journal, &turns[0], &turns, &outbox).await;
-        let recovered = fold(&turn_ledger::read_records(&fx_unsettled.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx_unsettled.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Paused);
         assert_eq!(recovered.pause_reason, "send-unresolved");
 
         // Unresolved outbox send in reserved2 still pauses as send-unresolved.
         let fx_send = setup_submitted_harness_turn("her-297-unres-send-", "reserved2", true, None, true);
-        let turns = fold(&turn_ledger::read_records(&fx_send.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx_send.context).unwrap();
         let send_t = turns[0].begun_at;
         std::fs::write(
             fx_send._root.0.join("data/send-outbox.jsonl"),
@@ -2136,17 +2072,17 @@ mod tests {
         .unwrap();
         let outbox = crate::send_outbox::read_records(&fx_send.context);
         Pass { context: &fx_send.context, cfg: &fx_send.cfg }.reconcile(&fx_send.journal, &turns[0], &turns, &outbox).await;
-        let recovered = fold(&turn_ledger::read_records(&fx_send.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx_send.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Paused);
         assert_eq!(recovered.pause_reason, "send-unresolved");
 
         // Non-reserved2 (chat) harness turn with settled tools still pauses as harness-interrupted.
         let fx_chat = setup_submitted_harness_turn("her-297-chat-", "chat", false, None, true);
         record_settled_tool(&fx_chat.store, &fx_chat.turn_id, "web_search", "completed");
-        let turns = fold(&turn_ledger::read_records(&fx_chat.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx_chat.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx_chat.context);
         Pass { context: &fx_chat.context, cfg: &fx_chat.cfg }.reconcile(&fx_chat.journal, &turns[0], &turns, &outbox).await;
-        let recovered = fold(&turn_ledger::read_records(&fx_chat.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx_chat.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Paused);
         assert_eq!(recovered.pause_reason, "harness-interrupted");
     }
@@ -2185,10 +2121,10 @@ mod tests {
         let rec = Recorder::begin_reserved2(&ctx, "group:1", "harness", "timeout", &crate::send_outbox::token_epoch(tok), &[]).unwrap();
         rec.wake_claim(&json!({"at":10,"previous":prev})).unwrap();
         rec.attempt(&format!("harness:{}", rec.id), "").unwrap();
-        let turns = fold(&turn_ledger::read_records(&ctx).unwrap()).0;
+        let turns = turn_ledger::read_turns(&ctx).unwrap();
         let outbox = crate::send_outbox::read_records(&ctx);
         Pass { context: &ctx, cfg: &cfg }.reconcile(&journal, &turns[0], &turns, &outbox).await;
-        let recovered = fold(&turn_ledger::read_records(&ctx).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&ctx).unwrap().remove(0);
         assert_eq!(recovered.state, State::Resumed, "unaccepted attempt before store admission must resume");
         assert_eq!(ctx.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"], deadline);
         drop(journal);
@@ -2215,7 +2151,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let turns = fold(&turn_ledger::read_records(&fx_obs.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx_obs.context).unwrap();
         assert!(rearm_startup_terminal_sleeps(&fx_obs.context, &fx_obs.cfg, &turns, crate::turn_ledger::now_ms() + 1000, &HashSet::new(), &mut HashSet::new()));
         let sleep_until = fx_obs.context.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"]
             .as_str()
@@ -2241,7 +2177,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let ok_turns = fold(&turn_ledger::read_records(&fx_ok.context).unwrap()).0;
+        let ok_turns = turn_ledger::read_turns(&fx_ok.context).unwrap();
         assert!(rearm_startup_terminal_sleeps(&fx_ok.context, &fx_ok.cfg, &ok_turns, crate::turn_ledger::now_ms() + 1000, &HashSet::new(), &mut HashSet::new()));
         assert!(
             fx_ok.context.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"]
@@ -2258,7 +2194,7 @@ mod tests {
         let abandoned_rec = turn_ledger::Recorder::attach(&fx_abandoned.context, &fx_abandoned.turn_id, "group:1");
         abandoned_rec.wake_claim(&obs_claim).unwrap();
         abandoned_rec.end_reconciled("abandoned", "revoked before sqlite close").unwrap();
-        let turns = fold(&turn_ledger::read_records(&fx_abandoned.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx_abandoned.context).unwrap();
         Pass { context: &fx_abandoned.context, cfg: &fx_abandoned.cfg }.finished(&fx_abandoned.journal, &turns);
         assert!(matches!(fx_abandoned.store.status(&fx_abandoned.turn_id).unwrap(), Some(crate::harness::Status::Cancelled)));
 
@@ -2291,17 +2227,17 @@ mod tests {
         pre_rec.wake_claim(&obs_claim).unwrap();
         // Force a transient rearm failure before ledger abandonment: apply() keeps the turn open, then retries once recovered.
         std::fs::write(root_pre_abandon.join("data/mode.json"), "{broken").unwrap();
-        let pre_turns = fold(&turn_ledger::read_records(&pre_ctx).unwrap()).0;
+        let pre_turns = turn_ledger::read_turns(&pre_ctx).unwrap();
         apply(&pre_ctx, &pre_cfg, &pre_journal, &pre_turns[0], &Verdict::Abandon("token changed".into()));
         assert_eq!(
-            fold(&turn_ledger::read_records(&pre_ctx).unwrap()).0.remove(0).state,
+            turn_ledger::read_turns(&pre_ctx).unwrap().remove(0).state,
             State::Begun,
             "transient rearm failure must keep pre-admission turn open for retry"
         );
         std::fs::write(root_pre_abandon.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
         let pre_outbox = crate::send_outbox::read_records(&pre_ctx);
         Pass { context: &pre_ctx, cfg: &pre_cfg }.reconcile(&pre_journal, &pre_turns[0], &pre_turns, &pre_outbox).await;
-        let pre_done = fold(&turn_ledger::read_records(&pre_ctx).unwrap()).0.remove(0);
+        let pre_done = turn_ledger::read_turns(&pre_ctx).unwrap().remove(0);
         assert_eq!(pre_done.state, State::Abandoned);
         assert!(
             pre_ctx.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"]
@@ -2318,10 +2254,10 @@ mod tests {
         std::fs::write(fx_bad_mode._root.0.join("data/mode.json"), "{broken").unwrap();
         let bad_rec = turn_ledger::Recorder::attach(&fx_bad_mode.context, &fx_bad_mode.turn_id, "group:1");
         bad_rec.wake_claim(&obs_claim).unwrap();
-        let turns = fold(&turn_ledger::read_records(&fx_bad_mode.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx_bad_mode.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx_bad_mode.context);
         Pass { context: &fx_bad_mode.context, cfg: &fx_bad_mode.cfg }.reconcile(&fx_bad_mode.journal, &turns[0], &turns, &outbox).await;
-        let paused = fold(&turn_ledger::read_records(&fx_bad_mode.context).unwrap()).0.remove(0);
+        let paused = turn_ledger::read_turns(&fx_bad_mode.context).unwrap().remove(0);
         assert_eq!(paused.state, State::Paused);
         assert_eq!(paused.pause_reason, "send-unresolved");
 
@@ -2343,7 +2279,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let unclaimed_turns = fold(&turn_ledger::read_records(&fx_unclaimed_abandoned.context).unwrap()).0;
+        let unclaimed_turns = turn_ledger::read_turns(&fx_unclaimed_abandoned.context).unwrap();
         assert!(unclaimed_turns[0].wake_claim.is_none());
         assert!(rearm_startup_terminal_sleeps(&fx_unclaimed_abandoned.context, &fx_unclaimed_abandoned.cfg, &unclaimed_turns, unclaimed_cutoff, &HashSet::new(), &mut HashSet::new()));
         let mut closed_cache = HashSet::new();
@@ -2374,12 +2310,12 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let prov_resume_turns = fold(&turn_ledger::read_records(&fx_prov_resume.context).unwrap()).0;
+        let prov_resume_turns = turn_ledger::read_turns(&fx_prov_resume.context).unwrap();
         let prov_resume_outbox = crate::send_outbox::read_records(&fx_prov_resume.context);
         Pass { context: &fx_prov_resume.context, cfg: &fx_prov_resume.cfg }
             .reconcile_at(&fx_prov_resume.journal, &prov_resume_turns[0], &prov_resume_turns, &prov_resume_outbox, Some(resume_cutoff))
             .await;
-        assert_eq!(fold(&turn_ledger::read_records(&fx_prov_resume.context).unwrap()).0.remove(0).state, State::Resumed);
+        assert_eq!(turn_ledger::read_turns(&fx_prov_resume.context).unwrap().remove(0).state, State::Resumed);
         assert!(
             fx_prov_resume.context.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"]
                 .as_str()
@@ -2411,7 +2347,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let prov_turns = fold(&turn_ledger::read_records(&fx_prov.context).unwrap()).0;
+        let prov_turns = turn_ledger::read_turns(&fx_prov.context).unwrap();
         assert!(rearm_startup_terminal_sleeps(&fx_prov.context, &fx_prov.cfg, &prov_turns, startup_cutoff, &HashSet::new(), &mut HashSet::new()));
         assert!(
             fx_prov.context.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"]
@@ -2458,13 +2394,13 @@ mod tests {
             })
             .unwrap();
 
-        let turns = fold(&turn_ledger::read_records(&fx.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx.context);
         Pass { context: &fx.context, cfg: &fx.cfg }
             .reconcile_at(&fx.journal, &turns[0], &turns, &outbox, Some(live_cutoff))
             .await;
 
-        let after_resume = fold(&turn_ledger::read_records(&fx.context).unwrap()).0;
+        let after_resume = turn_ledger::read_turns(&fx.context).unwrap();
         assert_eq!(after_resume[0].state, State::Resumed);
         assert!(
             fx.context.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"].is_null(),
@@ -2559,7 +2495,7 @@ mod tests {
         let _active_guard = ActiveGuard(rec2.id.clone());
 
         let cutoff = now() + 500;
-        let startup = startup_turns(&turn_ledger::read_records(&context).unwrap(), cutoff);
+        let startup = startup_turns(&turn_ledger::read_turns(&context).unwrap(), cutoff);
         assert!(startup.contains(&rec2.id));
 
         let _ = tokio::time::timeout(
@@ -2646,7 +2582,7 @@ mod tests {
         t2.end("failed", "pre-submit").unwrap();
 
         let cutoff1 = now() + 500;
-        let turns1 = fold(&turn_ledger::read_records(&ctx1).unwrap()).0;
+        let turns1 = turn_ledger::read_turns(&ctx1).unwrap();
         let mut done1 = HashSet::new();
         assert!(rearm_startup_terminal_sleeps(&ctx1, &cfg, &turns1, cutoff1, &HashSet::new(), &mut done1));
         assert_eq!(
@@ -2701,12 +2637,12 @@ mod tests {
         .unwrap();
 
         let cutoff2 = now() + 500;
-        let turns2 = fold(&turn_ledger::read_records(&ctx2).unwrap()).0;
+        let turns2 = turn_ledger::read_turns(&ctx2).unwrap();
         let outbox2 = crate::send_outbox::read_records(&ctx2);
         Pass { context: &ctx2, cfg: &cfg }
             .reconcile_at(&j2, &turns2[1], &turns2, &outbox2, Some(cutoff2))
             .await;
-        let turns2_after = fold(&turn_ledger::read_records(&ctx2).unwrap()).0;
+        let turns2_after = turn_ledger::read_turns(&ctx2).unwrap();
         assert_eq!(turns2_after[1].state, State::Resumed);
         assert_eq!(
             ctx2.read_social_state().unwrap()["conversations"]["group:1"]["wakeConfig"]["sleepUntil"].as_str(),
@@ -2841,7 +2777,7 @@ mod tests {
         // Corrupt social-v2.json transiently so pass 1's startup rearm fails.
         std::fs::write(root.0.join("data/social-v2.json"), "{broken").unwrap();
         let cutoff = now() + 500;
-        let startup = startup_turns(&turn_ledger::read_records(&context).unwrap(), cutoff);
+        let startup = startup_turns(&turn_ledger::read_turns(&context).unwrap(), cutoff);
         assert!(startup.contains(&rec2.id));
         let mut state = RecoveryState { startup: Some(startup), ..Default::default() };
 
@@ -2901,11 +2837,11 @@ mod tests {
             })
             .unwrap();
 
-        let turns = fold(&turn_ledger::read_records(&fx.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
         let outbox = crate::send_outbox::read_records(&fx.context);
         Pass { context: &fx.context, cfg: &fx.cfg }.reconcile(&fx.journal, &turns[0], &turns, &outbox).await;
 
-        let recovered = fold(&turn_ledger::read_records(&fx.context).unwrap()).0.remove(0);
+        let recovered = turn_ledger::read_turns(&fx.context).unwrap().remove(0);
         assert_eq!(recovered.state, State::Cancelled);
         assert_eq!(recovered.outcome_reason, "harnessCancelled");
         assert_eq!(
@@ -2919,11 +2855,7 @@ mod tests {
         // 2) revoke_cancel_requested on an interrupted non-harness turn also preserves replacement epoch ep2.
         let rec_dsh = Recorder::begin(&fx.context, "group:1", "dsh", "atMention", &fx.epoch, &[], None).unwrap();
         rec_dsh.verified("cancel-requested", "turnTimeout").unwrap();
-        let dsh_turn = fold(&turn_ledger::read_records(&fx.context).unwrap())
-            .0
-            .into_iter()
-            .find(|t| t.id == rec_dsh.id)
-            .unwrap();
+        let dsh_turn = turn_ledger::read_turn(&fx.context, &rec_dsh.id).unwrap().unwrap();
         assert!(Pass { context: &fx.context, cfg: &fx.cfg }.revoke_cancel_requested(&dsh_turn));
         assert_eq!(
             crate::social_state::token(&fx.context, "group:1").unwrap().as_deref(),
@@ -2936,7 +2868,7 @@ mod tests {
         Recorder::attach(&fx_match.context, &fx_match.turn_id, "group:1")
             .verified("cancel-requested", "harnessCancelled")
             .unwrap();
-        let turns_match = fold(&turn_ledger::read_records(&fx_match.context).unwrap()).0;
+        let turns_match = turn_ledger::read_turns(&fx_match.context).unwrap();
         let outbox_match = crate::send_outbox::read_records(&fx_match.context);
         Pass { context: &fx_match.context, cfg: &fx_match.cfg }
             .reconcile(&fx_match.journal, &turns_match[0], &turns_match, &outbox_match)
@@ -2964,7 +2896,7 @@ mod tests {
             })
             .unwrap();
 
-        let turns = fold(&turn_ledger::read_records(&fx.context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
         let pause = Verdict::Pause {
             reason: "send-unresolved".into(),
             detail: "unresolved test".into(),
@@ -2972,7 +2904,7 @@ mod tests {
         };
         apply_at(&fx.context, &fx.cfg, &fx.journal, &turns[0], &pause, None);
 
-        let paused = fold(&turn_ledger::read_records(&fx.context).unwrap()).0.remove(0);
+        let paused = turn_ledger::read_turns(&fx.context).unwrap().remove(0);
         assert_eq!(paused.state, State::Paused);
         let current_token = crate::social_state::token(&fx.context, "group:1").unwrap().unwrap();
         assert_eq!(
@@ -2985,7 +2917,7 @@ mod tests {
 
         // Matching epoch still rotates on Verdict::Pause with rotate=true.
         let fx_match = setup_submitted_harness_turn("her-297-pause-match-", "reserved2", true, None, true);
-        let turns_match = fold(&turn_ledger::read_records(&fx_match.context).unwrap()).0;
+        let turns_match = turn_ledger::read_turns(&fx_match.context).unwrap();
         apply_at(&fx_match.context, &fx_match.cfg, &fx_match.journal, &turns_match[0], &pause, None);
         assert_ne!(
             crate::social_state::token(&fx_match.context, "group:1").unwrap().as_deref(),
@@ -3047,7 +2979,7 @@ mod tests {
         rec.verified("expired-before-admission", "turnTimeout").unwrap();
         rec.end("cancelled", "turnTimeout").unwrap();
 
-        let turns = fold(&turn_ledger::read_records(&ctx).unwrap()).0;
+        let turns = turn_ledger::read_turns(&ctx).unwrap();
         let cutoff = crate::turn_ledger::now_ms() + 1_000;
         let mut done = HashSet::new();
         assert!(rearm_startup_terminal_sleeps(&ctx, &cfg, &turns, cutoff, &HashSet::new(), &mut done));
@@ -3120,7 +3052,7 @@ mod tests {
         rec.wake_claim(&json!({"at": 10, "previous": previous})).unwrap();
         rec.verified("expired-before-admission", "turnTimeout").unwrap();
 
-        let turns = fold(&turn_ledger::read_records(&context).unwrap()).0;
+        let turns = turn_ledger::read_turns(&context).unwrap();
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].state, State::Begun);
         assert!(turns[0].attempts.is_empty());
@@ -3129,7 +3061,7 @@ mod tests {
             .reconcile(&journal, &turns[0], &turns, &outbox)
             .await;
 
-        let ended = fold(&turn_ledger::read_records(&context).unwrap()).0.remove(0);
+        let ended = turn_ledger::read_turns(&context).unwrap().remove(0);
         assert_eq!(ended.state, State::Cancelled);
         assert_eq!(ended.outcome_reason, "turnTimeout");
         let conv = context.read_social_state().unwrap()["conversations"]["group:1"].clone();
@@ -3206,7 +3138,7 @@ mod tests {
         rec.wake_claim(&json!({"at": 10, "previous": previous})).unwrap();
         rec.verified("expired-before-admission", "turnTimeout").unwrap();
 
-        let open_turns = fold(&turn_ledger::read_records(&open_ctx).unwrap()).0;
+        let open_turns = turn_ledger::read_turns(&open_ctx).unwrap();
         assert_eq!(open_turns.len(), 1);
         assert_eq!(open_turns[0].state, State::Begun);
         assert!(open_turns[0].attempts.is_empty());
@@ -3215,7 +3147,7 @@ mod tests {
             .reconcile(&open_journal, &open_turns[0], &open_turns, &outbox)
             .await;
 
-        let ended = fold(&turn_ledger::read_records(&open_ctx).unwrap()).0.remove(0);
+        let ended = turn_ledger::read_turns(&open_ctx).unwrap().remove(0);
         assert_eq!(ended.state, State::Cancelled);
         assert_eq!(ended.outcome_reason, "turnTimeout");
         let open_conv = open_ctx.read_social_state().unwrap()["conversations"]["group:1"].clone();
@@ -3282,7 +3214,7 @@ mod tests {
         term_rec.verified("expired-before-admission", "turnTimeout").unwrap();
         term_rec.end("cancelled", "turnTimeout").unwrap();
 
-        let term_turns = fold(&turn_ledger::read_records(&term_ctx).unwrap()).0;
+        let term_turns = turn_ledger::read_turns(&term_ctx).unwrap();
         let cutoff = crate::turn_ledger::now_ms() + 1_000;
         let mut done = HashSet::new();
         assert!(rearm_startup_terminal_sleeps(&term_ctx, &term_cfg, &term_turns, cutoff, &HashSet::new(), &mut done));
@@ -3362,13 +3294,13 @@ mod tests {
         rec2.verified("expired-before-admission", "turnTimeout").unwrap();
         rec2.end("cancelled", "turnTimeout").unwrap();
 
-        let sched_turns = fold(&turn_ledger::read_records(&sched_ctx).unwrap()).0;
+        let sched_turns = turn_ledger::read_turns(&sched_ctx).unwrap();
         let sched_outbox = crate::send_outbox::read_records(&sched_ctx);
         Pass { context: &sched_ctx, cfg: &sched_cfg }
             .reconcile(&sched_journal, &sched_turns[0], &sched_turns, &sched_outbox)
             .await;
         let mut sched_done = HashSet::new();
-        let sched_turns_after = fold(&turn_ledger::read_records(&sched_ctx).unwrap()).0;
+        let sched_turns_after = turn_ledger::read_turns(&sched_ctx).unwrap();
         assert!(rearm_startup_terminal_sleeps(
             &sched_ctx,
             &sched_cfg,
@@ -3491,7 +3423,7 @@ mod tests {
         })
         .unwrap();
 
-        let turns = fold(&turn_ledger::read_records(&ctx).unwrap()).0;
+        let turns = turn_ledger::read_turns(&ctx).unwrap();
         let outbox = crate::send_outbox::read_records(&ctx);
         for turn in &turns {
             Pass { context: &ctx, cfg: &cfg }
@@ -3599,7 +3531,7 @@ mod tests {
         rec2.verified("cancel-requested", "turnTimeout").unwrap();
         rec2.end("cancelled", "turnTimeout").unwrap();
 
-        let turns = fold(&turn_ledger::read_records(&ctx).unwrap()).0;
+        let turns = turn_ledger::read_turns(&ctx).unwrap();
         let cutoff = crate::turn_ledger::now_ms() + 1_000;
         let mut done = HashSet::new();
         assert!(rearm_startup_terminal_sleeps(
@@ -3685,7 +3617,7 @@ mod tests {
         rec.accepted("rpc-r25-admitted").unwrap();
         rec.end("cancelled", "turnTimeout").unwrap();
 
-        let turns = fold(&turn_ledger::read_records(&ctx).unwrap()).0;
+        let turns = turn_ledger::read_turns(&ctx).unwrap();
         let cutoff = crate::turn_ledger::now_ms() + 1_000;
         let mut done = HashSet::new();
         assert!(rearm_startup_terminal_sleeps(
@@ -3729,7 +3661,7 @@ mod tests {
         }
         let turn = crate::turn_ledger::Recorder::begin(&context, "group:1", "dsh", "atMention", "epoch", std::slice::from_ref(&retried), None).unwrap();
         turn.unknown("send-unresolved", "synthetic").unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"held","t":crate::turn_ledger::now_ms(),"key":"group:1","inbound":[held.clone()],"reason":"atMention","blockedBy":turn.id})).unwrap();
+        crate::turn_ledger::record_held(&context, "group:1", std::slice::from_ref(&held)).unwrap();
         turn.resolved("retry").unwrap();
         // The administrator revokes the conversation and re-grants it before recovery's next pass.
         let (status, reply) = crate::console::admin_request(&context, "POST", "/api/whitelist", Some(&json!({"allow": {"groups": []}, "confirm": true})));
@@ -3740,10 +3672,10 @@ mod tests {
         assert_eq!(status, 200, "{reply}");
         let cfg = context.load_config().unwrap();
         let pass = Pass { context: &context, cfg: &cfg };
-        let records = crate::turn_ledger::read_records(&context).unwrap();
-        pass.resolutions(&journal, &fold(&records).0, &records);
-        let records = crate::turn_ledger::read_records(&context).unwrap();
-        pass.release_held(&journal, &fold(&records).0, &records);
+        let turns = crate::turn_ledger::read_turns(&context).unwrap();
+        pass.resolutions(&journal, &turns);
+        let turns = crate::turn_ledger::read_turns(&context).unwrap();
+        pass.release_held(&journal, &turns);
         let stages: Vec<Option<String>> = [&retried, &held].iter().map(|e| journal.stage_of(e).unwrap()).collect();
         let queued: Vec<String> = resume_queue().lock().unwrap().iter().map(|r| r.event_key.clone()).filter(|k| *k == retried || *k == held).collect();
         drop(journal);
@@ -3784,8 +3716,8 @@ mod tests {
 
     #[test]
     fn gap_ledger_startup_turns_are_taken_from_records_begun_before_the_cutoff() {
-        let old = json!({"k":"begun","turn":"old","t":10,"key":"group:1","epoch":"e1","inbound":[],"reason":"atMention"});
-        let live = json!({"k":"begun","turn":"live","t":500,"key":"group:2","epoch":"e1","inbound":[],"reason":"atMention"});
+        let old = turn(vec![json!({"k":"begun","turn":"old","t":10,"key":"group:1","epoch":"e1","inbound":[],"reason":"atMention"})]);
+        let live = turn(vec![json!({"k":"begun","turn":"live","t":500,"key":"group:2","epoch":"e1","inbound":[],"reason":"atMention"})]);
         let set = startup_turns(&[old, live], 100);
         assert_eq!(set.into_iter().collect::<Vec<_>>(), vec!["old".to_string()]);
     }
@@ -3836,20 +3768,23 @@ mod tests {
         }
         std::fs::write(root.join("config/config.json"), r#"{"consoleToken":"fixture-token-abcdefghij"}"#).unwrap();
         std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
-        std::fs::write(root.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
+        std::fs::write(root.join("dependencies.json"), r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
         let first_process = Mutex::new(HashSet::new());
         assert!(first_reported_in(&first_process, &context, "evt-1"), "the first sighting is reported");
         assert!(!first_reported_in(&first_process, &context, "evt-1"), "not twice in one process");
+        assert!(!root.join("data/recovery-reported.json").exists(), "recovery-reported.json must be retired");
         // A restart: nothing remembered in memory, the same data directory.
         let second_process = Mutex::new(HashSet::new());
         assert!(!first_reported_in(&second_process, &context, "evt-1"), "not again after a restart");
         assert!(first_reported_in(&second_process, &context, "evt-2"), "another event is still reported");
-        for i in 0..(REPORTED_MAX + 20) {
+        for i in 0..(turn_ledger::REPORTED_MAX + 20) {
             first_reported_in(&second_process, &context, &format!("bulk-{i}"));
         }
-        let kept = std::fs::read_to_string(root.join("data").join(REPORTED_FILE)).unwrap();
-        assert!(serde_json::from_str::<Vec<String>>(&kept).unwrap().len() <= REPORTED_MAX, "the memory is bounded");
+        let conn = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM recovery_reported", [], |r| r.get(0)).unwrap();
+        assert!(count <= turn_ledger::REPORTED_MAX as i64, "the memory is bounded: {count}");
+        drop(conn);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3857,19 +3792,15 @@ mod tests {
     async fn ticket172_reserved_and_reserved_summary_pre_submit_failures_resume_without_altering_reserved2() {
         for reason in ["reserved", "reserved-summary"] {
             let fx = setup_submitted_harness_turn(&format!("her-172-{reason}-"), "reserved", false, None, true);
-            let mut records = turn_ledger::read_records(&fx.context).unwrap();
-            let begun_idx = records.iter().position(|r| r["k"] == "begun").unwrap();
-            records[begun_idx]["reason"] = json!(reason);
-            std::fs::write(
-                fx.context.runtime_root().join("data/turn-ledger.jsonl"),
-                records.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
-            ).unwrap();
+            {
+                let conn = rusqlite::Connection::open(fx.context.runtime_root().join("data/conversations.db")).unwrap();
+                conn.execute("UPDATE turn_ledger_turns SET reason=?1 WHERE id=?2", rusqlite::params![reason, fx.turn_id]).unwrap();
+            }
             let rec = Recorder::attach(&fx.context, &fx.turn_id, "group:1");
             rec.verified("unsubmitted", "reserved retry is safe").unwrap();
             rec.end("failed", "route unconfigured").unwrap();
 
-            let records = turn_ledger::read_records(&fx.context).unwrap();
-            let (turns, _) = fold(&records);
+            let turns = turn_ledger::read_turns(&fx.context).unwrap();
             Pass { context: &fx.context, cfg: &fx.cfg }.finished(&fx.journal, &turns);
             assert_eq!(fx.journal.stage_of(&fx.input).unwrap().as_deref(), Some("received"), "{reason}: interrupted event must resume");
             let queued = take_resumable();
@@ -3879,12 +3810,10 @@ mod tests {
         // An open interrupted Gen-1 `reserved` harness turn pauses as `harness-interrupted`, never #297 auto-reconciled.
         let fx_open = setup_submitted_harness_turn("her-172-open-", "reserved", false, None, false);
         let journal = Journal::open(&fx_open.context).unwrap();
-        let records = turn_ledger::read_records(&fx_open.context).unwrap();
-        let (turns, _) = fold(&records);
+        let turns = turn_ledger::read_turns(&fx_open.context).unwrap();
         let turn = turns.iter().find(|t| t.id == fx_open.turn_id).unwrap();
         Pass { context: &fx_open.context, cfg: &fx_open.cfg }.reconcile(&journal, turn, &turns, &Ok(vec![])).await;
-        let updated = fold(&turn_ledger::read_records(&fx_open.context).unwrap()).0;
-        let paused = updated.iter().find(|t| t.id == fx_open.turn_id).unwrap();
+        let paused = turn_ledger::read_turn(&fx_open.context, &fx_open.turn_id).unwrap().unwrap();
         assert_eq!(paused.state, State::Paused);
         assert_eq!(paused.pause_reason, "harness-interrupted");
     }
@@ -3901,19 +3830,15 @@ mod tests {
         for reason in ["reserved", "reserved-summary"] {
             let fx = setup_submitted_harness_turn(&format!("her-172-r2-{reason}-"), "reserved", false, None, true);
             std::fs::write(fx.context.runtime_root().join("config/config.json"), allow_empty_cfg.to_string()).unwrap();
-            let mut records = turn_ledger::read_records(&fx.context).unwrap();
-            let begun_idx = records.iter().position(|r| r["k"] == "begun").unwrap();
-            records[begun_idx]["reason"] = json!(reason);
-            std::fs::write(
-                fx.context.runtime_root().join("data/turn-ledger.jsonl"),
-                records.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
-            ).unwrap();
+            {
+                let conn = rusqlite::Connection::open(fx.context.runtime_root().join("data/conversations.db")).unwrap();
+                conn.execute("UPDATE turn_ledger_turns SET reason=?1 WHERE id=?2", rusqlite::params![reason, fx.turn_id]).unwrap();
+            }
             let rec = Recorder::attach(&fx.context, &fx.turn_id, "group:1");
             rec.verified("unsubmitted", "reserved retry is safe").unwrap();
             rec.end("failed", "route unconfigured").unwrap();
 
-            let records = turn_ledger::read_records(&fx.context).unwrap();
-            let (turns, _) = fold(&records);
+            let turns = turn_ledger::read_turns(&fx.context).unwrap();
             Pass { context: &fx.context, cfg: &allow_empty_cfg }.finished(&fx.journal, &turns);
             assert_eq!(
                 fx.journal.stage_of(&fx.input).unwrap().as_deref(),
@@ -3930,7 +3855,7 @@ mod tests {
                 fx.journal.mark_processing(std::slice::from_ref(k), 3).unwrap();
             }
             fx.journal.recover_interrupted(now()).unwrap();
-            Pass { context: &fx.context, cfg: &allow_empty_cfg }.orphans(&fx.journal, &turns, &records);
+            Pass { context: &fx.context, cfg: &allow_empty_cfg }.orphans(&fx.journal, &turns);
             assert_eq!(fx.journal.stage_of(&orphan_ok).unwrap().as_deref(), Some("received"));
             assert_eq!(fx.journal.stage_of(&orphan_deny).unwrap().as_deref(), Some("handled"));
             let _ = take_resumable();
@@ -3942,16 +3867,14 @@ mod tests {
         fx2.journal.record_received(orphan_res2, "group:44", "{}", 2).unwrap();
         fx2.journal.mark_processing(std::slice::from_ref(&orphan_res2.to_string()), 3).unwrap();
         fx2.journal.recover_interrupted(now()).unwrap();
-        let records = turn_ledger::read_records(&fx2.context).unwrap();
-        let (turns, _) = fold(&records);
+        let turns = turn_ledger::read_turns(&fx2.context).unwrap();
         let rec = Recorder::attach(&fx2.context, &fx2.turn_id, "group:1");
         rec.verified("unsubmitted", "retry").unwrap();
         rec.end("failed", "route unconfigured").unwrap();
-        let records = turn_ledger::read_records(&fx2.context).unwrap();
-        let (turns2, _) = fold(&records);
+        let turns2 = turn_ledger::read_turns(&fx2.context).unwrap();
         allow_empty_cfg["socialV2"] = fx2.cfg["socialV2"].clone();
         Pass { context: &fx2.context, cfg: &allow_empty_cfg }.finished(&fx2.journal, &turns2);
-        Pass { context: &fx2.context, cfg: &allow_empty_cfg }.orphans(&fx2.journal, &turns, &records);
+        Pass { context: &fx2.context, cfg: &allow_empty_cfg }.orphans(&fx2.journal, &turns);
         assert_eq!(fx2.journal.stage_of(orphan_res2).unwrap().as_deref(), Some("handled"));
         assert_eq!(fx2.journal.stage_of(&fx2.input).unwrap().as_deref(), Some("handled"));
     }
@@ -3966,24 +3889,16 @@ mod tests {
             r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
         )
         .unwrap();
-        let mut records = turn_ledger::read_records(&fx.context).unwrap();
-        let begun_idx = records.iter().position(|r| r["k"] == "begun").unwrap();
-        records[begun_idx]["backend"] = json!("dsh");
-        let attempt_idx = records.iter().position(|r| r["k"] == "attempt").unwrap();
-        records[attempt_idx]["rpcId"] = json!("rpc-historic-dsh");
-        records[attempt_idx]["sessionId"] = json!("sess-historic-dsh");
-        std::fs::write(
-            fx.context.runtime_root().join("data/turn-ledger.jsonl"),
-            records.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
-        )
-        .unwrap();
+        {
+            let conn = rusqlite::Connection::open(fx.context.runtime_root().join("data/conversations.db")).unwrap();
+            conn.execute("UPDATE turn_ledger_turns SET backend='dsh', session_id='sess-historic-dsh' WHERE id=?1", [&fx.turn_id]).unwrap();
+            conn.execute("UPDATE turn_ledger_attempts SET rpc_id='rpc-historic-dsh', session_id='sess-historic-dsh' WHERE turn_id=?1", [&fx.turn_id]).unwrap();
+        }
         let journal = Journal::open(&fx.context).unwrap();
-        let records = turn_ledger::read_records(&fx.context).unwrap();
-        let (turns, _) = fold(&records);
+        let turns = turn_ledger::read_turns(&fx.context).unwrap();
         let turn = turns.iter().find(|t| t.id == fx.turn_id).unwrap();
         Pass { context: &fx.context, cfg: &fx.cfg }.reconcile(&journal, turn, &turns, &Ok(vec![])).await;
-        let updated = fold(&turn_ledger::read_records(&fx.context).unwrap()).0;
-        let paused = updated.iter().find(|t| t.id == fx.turn_id).unwrap();
+        let paused = turn_ledger::read_turn(&fx.context, &fx.turn_id).unwrap().unwrap();
         assert_eq!(paused.state, State::Paused);
         assert_ne!(
             paused.pause_reason, "dsh-unreachable",

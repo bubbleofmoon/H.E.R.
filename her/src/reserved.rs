@@ -1199,9 +1199,7 @@ impl Hub {
                 self.pending.push_back(job);
                 continue;
             }
-            let records = crate::turn_ledger::read_records(&context)?;
-            let (turns, _) = crate::turn_ledger::fold(&records);
-            if crate::turn_ledger::blocking_turn(&turns, &job.key).is_some() {
+            if crate::turn_ledger::blocking_turn_for(&context, &job.key)?.is_some() {
                 self.pending.push_back(job);
                 continue;
             }
@@ -1559,7 +1557,7 @@ mod tests {
                 .as_deref(),
             Some("replacement-chat-session")
         );
-        let (turns, _) = turn_ledger::fold(&turn_ledger::read_records(&context).unwrap());
+        let turns = turn_ledger::read_turns(&context).unwrap();
         assert!(
             turns
                 .iter()
@@ -1678,7 +1676,7 @@ mod tests {
         ).unwrap();
         hub.tick("bot").await.unwrap();
 
-        let (turns, _) = turn_ledger::fold(&turn_ledger::read_records(&context).unwrap());
+        let turns = turn_ledger::read_turns(&context).unwrap();
         assert_eq!(
             turns.iter().find(|t| t.id == old.id).unwrap().state,
             turn_ledger::State::Cancelled,
@@ -1733,14 +1731,14 @@ mod tests {
         context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"chat"}"#).unwrap();
         hub.sync_mode().await.unwrap();
         assert!(hub.active.contains_key(key), "live Gen-1 harness turn must stay attached during mode exit");
-        let (turns, _) = turn_ledger::fold(&turn_ledger::read_records(&context).unwrap());
+        let turns = turn_ledger::read_turns(&context).unwrap();
         assert!(
             turns.iter().find(|t| t.id == rec.id).unwrap().state.is_open(),
             "sync_mode must not prematurely end an open harness turn"
         );
         // If send verification later marks this turn send-unresolved, it must remain Paused rather than dropped after ended.
         rec.unknown("send-unresolved", "ambiguous outbox item").unwrap();
-        let (turns, _) = turn_ledger::fold(&turn_ledger::read_records(&context).unwrap());
+        let turns = turn_ledger::read_turns(&context).unwrap();
         assert_eq!(turns.iter().find(|t| t.id == rec.id).unwrap().state, turn_ledger::State::Paused);
 
         release.notify_one();

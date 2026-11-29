@@ -1461,7 +1461,7 @@ mod tests {
             ("no reset count at dispatch", stale_job(&context, &cfg, key, &job(None, stamp.clone()))),
             ("no mode stamp at dispatch", stale_job(&context, &cfg, key, &job(Some(0), None))),
         ];
-        std::fs::create_dir_all(root.join("data/turn-ledger.jsonl")).unwrap();
+        std::fs::create_dir_all(root.join("data/conversations.db")).unwrap();
         let unreadable = stale_job(&context, &cfg, key, &job(Some(0), stamp));
         std::fs::remove_dir_all(&root).unwrap();
         for (case, verdict) in unproven {

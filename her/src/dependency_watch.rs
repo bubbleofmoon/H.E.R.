@@ -220,10 +220,7 @@ pub fn report_interrupted(
     if events.is_empty() {
         return;
     }
-    let turns = crate::turn_ledger::read_records(context)
-        .ok()
-        .map(|records| crate::turn_ledger::fold(&records).0)
-        .unwrap_or_default();
+    let turns = crate::turn_ledger::read_turns(context).unwrap_or_default();
     let zone = crate::local_time::configured_zone(cfg);
     let mut lines: Vec<String> = events
         .iter()

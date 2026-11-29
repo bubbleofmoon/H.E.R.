@@ -87,21 +87,14 @@ fn random() -> Result<TimingRandom, (u16, String)> {
 
 /// The observed model start, or the last delivered reply when thinking about a later bubble.
 fn thinking_start(context: &RuntimeContext, key: &str, epoch: &str, conv: &Value) -> i64 {
-    let started = crate::turn_ledger::read_records(context)
+    let started = crate::turn_ledger::read_turns(context)
         .ok()
-        .and_then(|records| {
-            let (turns, _) = crate::turn_ledger::fold(&records);
+        .and_then(|turns| {
             turns
-                .iter()
+                .into_iter()
                 .rev()
                 .find(|t| t.key == key && t.state.is_open() && t.epochs.iter().any(|e| e == epoch))
-                .and_then(|t| {
-                    records
-                        .iter()
-                        .rev()
-                        .find(|r| r["k"] == "started" && r["turn"] == t.id)
-                        .and_then(|r| r["t"].as_i64())
-                })
+                .and_then(|t| t.started_at)
         })
         .unwrap_or(0);
     let last_bubble = conv["recentMessages"]

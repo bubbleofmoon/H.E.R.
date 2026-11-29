@@ -129,7 +129,7 @@ async fn hf123_fix2_cli_unavailable_console_fails_closed_within_bound() {
             .await;
         let elapsed = started.elapsed();
         let calls = calls.load(Ordering::SeqCst);
-        let ledger = crate::turn_ledger::read_records(&context).unwrap();
+        let turns = crate::turn_ledger::read_turns(&context).unwrap();
         stop.store(true, Ordering::SeqCst);
         worker.join().unwrap();
         drop((pending, console));
@@ -153,10 +153,9 @@ async fn hf123_fix2_cli_unavailable_console_fails_closed_within_bound() {
             Some("CLI reply send failed: companion console unavailable")
         );
         assert!(
-            ledger.iter().any(|r| r["k"] == "ended"
-                && r["outcome"] == "failed"
-                && r["reason"] == "CLI reply send failed: companion console unavailable"),
-            "{ledger:?}"
+            turns.iter().any(|t| t.state == crate::turn_ledger::State::Failed
+                && t.outcome_reason == "CLI reply send failed: companion console unavailable"),
+            "{turns:?}"
         );
     }
 }
@@ -512,8 +511,7 @@ async fn t48_pinned_cli_failure_sends_only_while_the_turn_owns_delivery() {
                 "revoked" => std::fs::write(provider_root.join("config/config.json"),
                     json!({"allow": {"groups": []}}).to_string()).unwrap(),
                 "cancelled" => {
-                    let records = crate::turn_ledger::read_records(&provider_context).unwrap();
-                    let (turns, _) = crate::turn_ledger::fold(&records);
+                    let turns = crate::turn_ledger::read_turns(&provider_context).unwrap();
                     let turn = turns.iter().rev().find(|t| t.key == key && t.state.is_open()).unwrap();
                     crate::turn_ledger::Recorder::attach(&provider_context, &turn.id, key)
                         .verified("cancel-requested", "superseded").unwrap();

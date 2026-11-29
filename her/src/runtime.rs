@@ -666,44 +666,6 @@ impl RuntimeContext {
         }
     }
 
-    /// `read_optional_tail_io` keeping the typed OS error, so a caller with a conflict budget can
-    /// retry Windows sharing/lock violations (32/33) on the read.
-    pub(crate) fn read_optional_tail_io(
-        &self,
-        area: RuntimeArea,
-        relative: &str,
-        offset: u64,
-    ) -> std::io::Result<Option<(u64, Vec<u8>)>> {
-        use std::io::{Read, Seek, SeekFrom};
-        let unavailable = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "runtime path is unavailable");
-        let path = self.resolve_path(area, relative, PathIntent::ReadOptionalFile).map_err(|_| unavailable())?;
-        if self.resolve_path(area, relative, PathIntent::ReadOptionalFile).map_err(|_| unavailable())? != path {
-            return Err(unavailable());
-        }
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Ok(metadata) if !is_link(&metadata) && metadata.is_file() => {}
-            Err(error) => return Err(error),
-            _ => return Err(unavailable()),
-        }
-        let mut options = OpenOptions::new();
-        options.read(true);
-        no_follow(&mut options);
-        let mut file = options.open(&path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || is_link(&metadata)
-            || self.resolve_path(area, relative, PathIntent::ReadOptionalFile).map_err(|_| unavailable())? != path
-        {
-            return Err(unavailable());
-        }
-        let start = if metadata.len() < offset { 0 } else { offset };
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(Some((start, bytes)))
-    }
-
     /// Append a complete caller-provided record to a selected-root file without truncating it.
     /// The caller owns record framing (for example, adding a trailing newline). A whole-file OS
     /// lock serializes cooperating appenders across threads and processes for the full record
@@ -728,18 +690,6 @@ impl RuntimeContext {
         bytes: &[u8],
     ) -> Result<(), String> {
         self.append_bytes_inner(area, relative, bytes, true, None)
-    }
-
-    /// Turn-ledger-only conflict policy. Callers under shared control locks must disable retry.
-    pub(crate) fn append_turn_ledger_bytes(
-        &self,
-        bytes: &[u8],
-        durable: bool,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<(), String> {
-        self.append_bytes_inner(
-            RuntimeArea::Data, crate::turn_ledger::ISOLATED_LEDGER_FILE, bytes, durable, deadline,
-        )
     }
 
     fn append_bytes_inner(
@@ -804,7 +754,7 @@ impl RuntimeContext {
         write.map_err(|error| format!("cannot append runtime file: {}", runtime_io_error("append/write", &error)))?;
         if durable {
             #[cfg(test)]
-            if matches!(relative, crate::send_outbox::ISOLATED_OUTBOX_FILE | crate::turn_ledger::ISOLATED_LEDGER_FILE) {
+            if relative == crate::send_outbox::ISOLATED_OUTBOX_FILE {
                 append_test_hook("sync", bytes)?;
             }
             append_io(deadline, || file.sync_all())
@@ -1827,16 +1777,7 @@ pub(crate) mod tests {
     fn hf134_control_and_diagnostic_appends_do_not_retry() {
         let root = fixture_root("hf134-control-fast");
         let context = RuntimeContext::from_root(&root).unwrap();
-        let turn = crate::turn_ledger::Recorder::begin(
-            &context, "group:1", "dsh", "message", "epoch", &[], None,
-        ).unwrap().without_retry();
         let operations: Vec<Box<dyn Fn() -> Result<(), String>>> = vec![
-            Box::new(|| turn.end("cancelled", "turnTimeout")),
-            Box::new(|| turn.verified("cancel-requested", "turnTimeout")),
-            Box::new(|| crate::turn_ledger::record_reset(&context, "group:1")),
-            Box::new(|| crate::turn_ledger::record_reset_why(&context, "*", "socialV2-reset")),
-            Box::new(|| crate::turn_ledger::record_policy_reset(&context, &json!({}), "reserved2", "access")),
-            Box::new(|| crate::turn_ledger::append_record_without_retry(&context, &json!({"k":"begun","turn":"restored"}))),
             Box::new(|| context.append_bytes(RuntimeArea::Data, "logs/rbridge-live.jsonl", b"{}\n")),
         ];
         for operation in operations {
@@ -1853,11 +1794,10 @@ pub(crate) mod tests {
             })));
             let result = operation();
             APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
-            assert!(result.is_err(), "control and diagnostic writes return the first error");
+            assert!(result.is_err(), "diagnostic writes return the first error");
             assert_eq!(opens.get(), 1);
             assert_eq!(sleeps.get(), 0);
         }
-        assert_eq!(crate::turn_ledger::read_records(&context).unwrap().len(), 1);
         cleanup(&root);
     }
 
@@ -1916,132 +1856,56 @@ pub(crate) mod tests {
         assert_eq!(writer.0, b"completed\n");
     }
 
-    #[cfg(windows)]
     #[test]
-    fn hf134_completed_survives_a_reader_denying_write_sharing() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = fixture_root("hf134-sharing");
+    fn ticket385_turn_ledger_completes_under_concurrent_wal_writer() {
+        let root = fixture_root("t385-wal-concurrent");
         let context = RuntimeContext::from_root(&root).unwrap();
         let turn = crate::turn_ledger::Recorder::begin(
             &context, "group:1", "dsh", "message", "epoch", &[], None,
         ).unwrap();
-        turn.attempt("rpc-hf134", "session-hf134").unwrap();
-        let path = root.join("data/turn-ledger.jsonl");
-        let holder = OpenOptions::new().read(true).share_mode(1 | 4).open(&path).unwrap();
-        let error = OpenOptions::new().read(true).append(true).open(&path).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(32), "the second handle must reproduce the reported conflict");
+        turn.attempt("rpc-385", "session-385").unwrap();
+        let db_path = root.join("data/conversations.db");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let release = std::thread::spawn(move || {
+            let mut writer = rusqlite::Connection::open(db_path).unwrap();
+            writer.busy_timeout(std::time::Duration::from_millis(5000)).unwrap();
+            let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            locked_tx.send(()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(150));
-            drop(holder);
+            tx.commit().unwrap();
         });
-        let result = crate::turn_ledger::append_record(&context, &json!({"k":"ended","turn":turn.id,"t":crate::turn_ledger::now_ms(),"outcome":"completed","reason":"synthetic completion"}));
+        locked_rx.recv().unwrap();
+        turn.end("completed", "synthetic completion").unwrap();
         release.join().unwrap();
-        result.unwrap();
-        let records = crate::turn_ledger::read_records(&context).unwrap();
-        assert_eq!(records.iter().filter(|r| r["k"] == "ended").count(), 1);
-        let (turns, _) = crate::turn_ledger::fold(&records);
+        let turns = crate::turn_ledger::read_turns(&context).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].state, crate::turn_ledger::State::Completed);
+        assert!(!root.join("data/turn-ledger.jsonl").exists());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn ticket385_turn_ledger_sqlite_failure_is_content_free() {
+        let root = fixture_root("t385-sqlite-error");
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let turn = crate::turn_ledger::Recorder::begin(
+            &context, "group:1", "dsh", "message", "epoch", &[], None,
+        ).unwrap();
+        {
+            let db = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
+            db.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        let error = turn.end("completed", "private completion contents").unwrap_err();
+        assert!(!error.contains("private completion contents") && !error.contains(&root.to_string_lossy().to_string()), "{error}");
+        {
+            let db = rusqlite::Connection::open(root.join("data/conversations.db")).unwrap();
+            db.execute_batch("PRAGMA user_version = 3;").unwrap();
+        }
+        turn.end("completed", "verified completion").unwrap();
+        let turns = crate::turn_ledger::read_turns(&context).unwrap();
+        assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].state, crate::turn_ledger::State::Completed);
         cleanup(&root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn hf134_permanent_sharing_denial_is_bounded_and_content_free() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = fixture_root("hf134-sharing-timeout");
-        let context = RuntimeContext::from_root(&root).unwrap();
-        let turn = crate::turn_ledger::Recorder::begin(
-            &context, "group:1", "dsh", "message", "epoch", &[], None,
-        ).unwrap();
-        let holder = OpenOptions::new().read(true).share_mode(1 | 4)
-            .open(root.join("data/turn-ledger.jsonl")).unwrap();
-        let started = std::time::Instant::now();
-        let error = crate::turn_ledger::append_record(&context, &json!({"k":"ended","turn":turn.id,"t":crate::turn_ledger::now_ms(),"outcome":"completed","reason":"private completion contents"})).unwrap_err();
-        assert!(started.elapsed() >= APPEND_CONFLICT_WAIT);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert!(error.contains("class=append/open") && error.contains("os=Some(32)"), "{error}");
-        assert!(!error.contains("private completion contents") && !error.contains(&root.to_string_lossy().to_string()));
-        drop(holder);
-        turn.end("completed", "verified completion").unwrap();
-        let records = crate::turn_ledger::read_records(&context).unwrap();
-        assert_eq!(records.iter().filter(|r| r["k"] == "ended").count(), 1);
-        cleanup(&root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn hf134_append_lock_wait_is_bounded() {
-        let root = fixture_root("hf134-lock-timeout");
-        let context = RuntimeContext::from_root(&root).unwrap();
-        let turn = crate::turn_ledger::Recorder::begin(
-            &context, "group:1", "dsh", "message", "epoch", &[], None,
-        ).unwrap();
-        let holder = OpenOptions::new().read(true).write(true)
-            .open(root.join("data/turn-ledger.jsonl")).unwrap();
-        holder.lock().unwrap();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            drop(holder);
-        });
-        let started = std::time::Instant::now();
-        let result = crate::turn_ledger::append_record(&context, &json!({"k":"ended","turn":turn.id,"t":crate::turn_ledger::now_ms(),"outcome":"completed","reason":"synthetic completion"}));
-        let elapsed = started.elapsed();
-        release.join().unwrap();
-        let error = result.unwrap_err();
-        assert!(elapsed >= APPEND_CONFLICT_WAIT && elapsed < std::time::Duration::from_secs(3));
-        assert!((error.contains("class=turn/read") || error.contains("class=append/lock")) && error.contains("os=Some(33)"), "{error}");
-        turn.end("completed", "verified completion").unwrap();
-        let records = crate::turn_ledger::read_records(&context).unwrap();
-        assert_eq!(records.iter().filter(|r| r["k"] == "ended").count(), 1);
-        cleanup(&root);
-    }
-
-
-    #[test]
-    fn hf134_terminal_sync_failure_is_returned_without_rewriting_the_record() {
-        let root = fixture_root("hf134-terminal-sync");
-        let context = RuntimeContext::from_root(&root).unwrap();
-        let turn = crate::turn_ledger::Recorder::begin(
-            &context, "group:1", "dsh", "message", "epoch", &[], None,
-        ).unwrap();
-        APPEND_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(|stage, bytes| {
-            let record: Value = serde_json::from_slice(bytes).unwrap();
-            if stage == "sync" && record["k"] == "ended" {
-                return Err("injected terminal sync failure".to_string());
-            }
-            Ok(())
-        })));
-        let result = turn.end("completed", "synthetic completion");
-        APPEND_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
-        assert_eq!(result, Err("injected terminal sync failure".to_string()));
-        let records = crate::turn_ledger::read_records(&context).unwrap();
-        assert_eq!(records.iter().filter(|r| r["k"] == "ended").count(), 1);
-        cleanup(&root);
-    }
-
-
-    #[test]
-    fn hf136_fix1_terminal_decision_read_retries_only_for_workers() {
-        for retry in [true, false] {
-            let root = fixture_root("hf136-fix1-read");
-            let context = RuntimeContext::from_root(&root).unwrap();
-            let mut turn = crate::turn_ledger::Recorder::begin(&context, "group:136", "dsh", "test", "epoch", &[], None).unwrap();
-            if !retry { turn = turn.without_retry(); }
-            let reads = std::rc::Rc::new(std::cell::Cell::new(0));
-            let seen = reads.clone();
-            APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "turn-read" {
-                    seen.set(seen.get() + 1);
-                    if seen.get() <= 2 { return Err(std::io::Error::from_raw_os_error(if seen.get() == 1 { 32 } else { 33 })); }
-                }
-                Ok(())
-            })));
-            let result = turn.end("completed", "ok");
-            APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
-            cleanup(&root);
-            assert_eq!(reads.get(), if retry { 3 } else { 1 });
-            assert_eq!(result.is_ok(), retry, "terminal decision read follows the worker's conflict policy");
-        }
     }
 
     #[test]
@@ -2065,40 +1929,6 @@ pub(crate) mod tests {
         assert!(result.is_err(), "outbox sharing contention must return the first error");
         assert_eq!(opens.get(), 1);
         assert_eq!(sleeps.get(), 0);
-    }
-
-
-    #[test]
-    fn hf134_turn_ledger_retries_injected_windows_sharing_and_lock_errors() {
-        let root = fixture_root("hf134-turn-sharing");
-        let context = RuntimeContext::from_root(&root).unwrap();
-        let turn = crate::turn_ledger::Recorder::begin(
-            &context, "group:1", "dsh", "message", "epoch", &[], None,
-        ).unwrap();
-        let opens = std::rc::Rc::new(std::cell::Cell::new(0));
-        let sleeps = std::rc::Rc::new(std::cell::Cell::new(0));
-        let (seen_opens, seen_sleeps) = (opens.clone(), sleeps.clone());
-        APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move |stage| {
-            if stage == "sleep" { seen_sleeps.set(seen_sleeps.get() + 1); }
-            if stage == "open" {
-                seen_opens.set(seen_opens.get() + 1);
-                match seen_opens.get() {
-                    1 => return Err(std::io::Error::from_raw_os_error(32)),
-                    2 => return Err(std::io::Error::from_raw_os_error(33)),
-                    _ => {}
-                }
-            }
-            Ok(())
-        })));
-        let result = turn.end("completed", "synthetic completion");
-        APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
-        result.unwrap();
-        assert_eq!(opens.get(), 3);
-        assert_eq!(sleeps.get(), 2);
-        let records = crate::turn_ledger::read_records(&context).unwrap();
-        assert_eq!(records.iter().filter(|r| r["k"] == "ended").count(), 1);
-        assert_eq!(crate::turn_ledger::fold(&records).0[0].state, crate::turn_ledger::State::Completed);
-        cleanup(&root);
     }
 
 
@@ -2325,9 +2155,8 @@ pub(crate) mod tests {
         let context = RuntimeContext::isolated(&root).unwrap();
         let torn = "{\"k\":\"intent\",\"batch\":\"b0\"}\n{\"k\":\"att";
         let record = json!({"k": "confirmed", "batch": "b1", "t": 7});
-        let ledgers: [(&str, Box<dyn Fn() -> Result<(), String>>); 3] = [
+        let ledgers: [(&str, Box<dyn Fn() -> Result<(), String>>); 2] = [
             ("send-outbox.jsonl", Box::new(|| crate::send_outbox::append_record(&context, &record))),
-            ("turn-ledger.jsonl", Box::new(|| crate::turn_ledger::append_record(&context, &record))),
             ("token-usage-rust.jsonl", Box::new(|| crate::ledger::append_record_for_runtime(&context, &record))),
         ];
         for (file, append) in &ledgers {

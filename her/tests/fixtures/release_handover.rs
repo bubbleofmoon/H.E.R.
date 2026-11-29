@@ -934,14 +934,59 @@ fn supervisor_install_keeps_the_delivered_lost_current_alert() {
     );
 }
 
+fn open_v3_ledger_db(runtime: &Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(runtime.join("data/conversations.db")).unwrap();
+    db.busy_timeout(Duration::from_millis(5000)).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation TEXT NOT NULL, UNIQUE(conversation,generation));
+         CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), conversation TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT NOT NULL DEFAULT '');
+         CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn ON turns(conversation) WHERE state='running';
+         CREATE TABLE IF NOT EXISTS model_attempts (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id), model TEXT NOT NULL, endpoint TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, response TEXT);
+         CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT REFERENCES model_attempts(id), kind TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS tool_runs (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT NOT NULL REFERENCES model_attempts(id), call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT, UNIQUE(attempt_id,call_id));
+         CREATE TABLE IF NOT EXISTS turn_ledger_turns (id TEXT PRIMARY KEY, begun_order INTEGER NOT NULL, key TEXT NOT NULL, backend TEXT NOT NULL, reserved2 INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', wake_claim TEXT, budget TEXT, epoch TEXT NOT NULL DEFAULT '', epochs TEXT NOT NULL DEFAULT '[]', session_id TEXT NOT NULL DEFAULT '', inbound TEXT NOT NULL DEFAULT '[]', begun_at INTEGER NOT NULL, started_at INTEGER, resumed_from TEXT, tools TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL, outcome_reason TEXT NOT NULL DEFAULT '', pause_reason TEXT NOT NULL DEFAULT '', pause_detail TEXT NOT NULL DEFAULT '', paused_at INTEGER, last_pause_reason TEXT NOT NULL DEFAULT '', pause_notified INTEGER NOT NULL DEFAULT 0, resolution_notified INTEGER NOT NULL DEFAULT 0, notification_intent INTEGER NOT NULL DEFAULT 0, resolution TEXT, resolution_by TEXT NOT NULL DEFAULT '', resolution_applied INTEGER NOT NULL DEFAULT 0, ended_at INTEGER, reattaching INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS turn_ledger_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE, rpc_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, accepted INTEGER NOT NULL DEFAULT 0, dsh_turn INTEGER, layers TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE, at INTEGER NOT NULL, verdict TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', rpc_id TEXT, outcome TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_replacements (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, old_session TEXT NOT NULL, new_session TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL, at INTEGER NOT NULL, key TEXT NOT NULL, why TEXT, policy TEXT, mode TEXT);
+         CREATE TABLE IF NOT EXISTS turn_ledger_held (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_ended_holds (conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (conversation, event_key));
+         CREATE TABLE IF NOT EXISTS recovery_reported (event_key TEXT PRIMARY KEY, reported_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS turn_ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT OR IGNORE INTO turn_ledger_meta(key, value) VALUES('legacy_migrated', '1');
+         PRAGMA user_version=3;",
+    )
+    .unwrap();
+    db
+}
+
+fn turn_count(runtime: &Path) -> usize {
+    let db_path = runtime.join("data/conversations.db");
+    let Ok(db) =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return 0;
+    };
+    db.query_row("SELECT COUNT(*) FROM turn_ledger_turns", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .unwrap_or(0) as usize
+}
+
 #[test]
 fn auto_update_waits_for_the_turn_ledger_before_installing() {
     let fixture = Portable::new();
     fixture.fault(json!({"pauseBeforeStart":["v1.2.3"]}));
     fs::remove_dir_all(fixture.image("v1.2.3", "her.exe").parent().unwrap()).unwrap();
-    let ledger = fixture.runtime().join("data/turn-ledger.jsonl");
-    let begun = json!({"k":"begun","turn":"fixture-turn","key":"private:8808","backend":"harness","t":1,"reason":"message","epoch":"fixture"});
-    fs::write(&ledger, format!("{begun}\n")).unwrap();
+    let db = open_v3_ledger_db(&fixture.runtime());
+    db.execute(
+        "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, reason, epoch, epochs, inbound, begun_at, state)
+         VALUES('fixture-turn', 1, 'private:8808', 'harness', 'message', 'fixture', '[\"fixture\"]', '[]', 1, 'begun')",
+        [],
+    )
+    .unwrap();
     let path = fixture.runtime().join("config/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     config["consoleToken"] = "fixture-release-token".into();
@@ -953,20 +998,45 @@ fn auto_update_waits_for_the_turn_ledger_before_installing() {
             .1
             .contains("v1.2.3")
     });
-    for record in [
-        json!({"k":"attempt","turn":"fixture-turn","rpcId":"fixture-rpc","sessionId":"fixture-session","t":2}),
-        json!({"k":"accepted","turn":"fixture-turn","rpcId":"fixture-rpc","t":3}),
-        json!({"k":"unknown","turn":"fixture-turn","reason":"fixture pause","t":4}),
-    ] {
+    for step in ["attempt", "accepted", "unknown"] {
         thread::sleep(Duration::from_millis(1200));
         assert!(
             !fixture.image("v1.2.3", "her.exe").exists(),
             "busy turns must defer even staging"
         );
         fixture.assert_link("current", "v0.0.0");
-        let mut file = fs::OpenOptions::new().append(true).open(&ledger).unwrap();
-        writeln!(file, "{record}").unwrap();
-        file.sync_all().unwrap();
+        match step {
+            "attempt" => {
+                db.execute(
+                    "INSERT INTO turn_ledger_attempts(turn_id, rpc_id, session_id, at, accepted)
+                     VALUES('fixture-turn', 'fixture-rpc', 'fixture-session', 2, 0)",
+                    [],
+                )
+                .unwrap();
+                db.execute(
+                    "UPDATE turn_ledger_turns SET session_id='fixture-session', state='attempted' WHERE id='fixture-turn'",
+                    [],
+                ).unwrap();
+            }
+            "accepted" => {
+                db.execute(
+                    "UPDATE turn_ledger_attempts SET accepted=1 WHERE turn_id='fixture-turn' AND rpc_id='fixture-rpc'",
+                    [],
+                ).unwrap();
+                db.execute(
+                    "UPDATE turn_ledger_turns SET state='running' WHERE id='fixture-turn'",
+                    [],
+                )
+                .unwrap();
+            }
+            "unknown" => {
+                db.execute(
+                    "UPDATE turn_ledger_turns SET state='paused', paused_at=4, pause_reason='fixture pause', last_pause_reason='fixture pause' WHERE id='fixture-turn'",
+                    [],
+                ).unwrap();
+            }
+            _ => unreachable!(),
+        }
     }
     thread::sleep(Duration::from_millis(1200));
     assert!(
@@ -982,14 +1052,12 @@ fn auto_update_waits_for_the_turn_ledger_before_installing() {
         .open(fixture.runtime().join("data/locks/turn-update.lock"))
         .unwrap();
     activity.try_lock_shared().unwrap();
-    let mut file = fs::OpenOptions::new().append(true).open(&ledger).unwrap();
-    writeln!(
-        file,
-        "{}",
-        json!({"k":"ended","turn":"fixture-turn","outcome":"completed","reason":"ok","t":5})
+    db.execute(
+        "UPDATE turn_ledger_turns SET state='completed', outcome_reason='ok', ended_at=5, pause_reason='', pause_detail='' WHERE id='fixture-turn'",
+        [],
     )
     .unwrap();
-    file.sync_all().unwrap();
+    drop(db);
     thread::sleep(Duration::from_millis(1500));
     assert!(
         !fixture.image("v1.2.3", "her.exe").exists(),
@@ -1222,12 +1290,8 @@ fn private_update_reports_versions_before_install_and_refuses_other_sessions_and
     fixture.wait_for_handover("v1.2.3");
     fixture.assert_healthy("v1.2.3");
     fixture.assert_adopted();
-    let turns =
-        fs::read_to_string(fixture.runtime().join("data/turn-ledger.jsonl")).unwrap_or_default();
-    assert!(
-        turns.is_empty(),
-        "commands must not become model turns: {turns}"
-    );
+    let turns = turn_count(&fixture.runtime());
+    assert_eq!(turns, 0, "commands must not become model turns: {turns}");
 }
 
 #[test]
@@ -1358,20 +1422,17 @@ fn auto_update_rechecks_a_turn_paused_during_trial_before_retirement() {
         .open(fixture.runtime().join("data/locks/turn-update.lock"))
         .unwrap();
     activity.try_lock_shared().unwrap();
-    let ledger = fixture.runtime().join("data/turn-ledger.jsonl");
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&ledger)
-        .unwrap();
-    for record in [
-        json!({"k":"begun","turn":"during-trial","key":"private:8808","t":1}),
-        json!({"k":"attempt","turn":"during-trial","rpcId":"trial-rpc","t":2}),
-        json!({"k":"unknown","turn":"during-trial","reason":"remote execution uncertain","t":3}),
-    ] {
-        writeln!(file, "{record}").unwrap();
-    }
-    file.sync_all().unwrap();
+    let db = open_v3_ledger_db(&fixture.runtime());
+    db.execute(
+        "INSERT INTO turn_ledger_turns(id, begun_order, key, backend, begun_at, state, paused_at, pause_reason, last_pause_reason)
+         VALUES('during-trial', 1, 'private:8808', 'harness', 1, 'paused', 3, 'remote execution uncertain', 'remote execution uncertain')",
+        [],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO turn_ledger_attempts(turn_id, rpc_id, at) VALUES('during-trial', 'trial-rpc', 2)",
+        [],
+    ).unwrap();
+    drop(db);
     drop(activity);
     fs::write(fixture.barrier("v1.2.3", "trial", "resume"), "continue").unwrap();
     let state = || {
@@ -1493,10 +1554,9 @@ fn update_command_casing_and_alias_policies_never_bypass_the_interceptor() {
                 .iter()
                 .any(|send| update_text(send).contains("暂无可用更新"))
     });
-    let turns =
-        fs::read_to_string(fixture.runtime().join("data/turn-ledger.jsonl")).unwrap_or_default();
-    assert!(
-        turns.is_empty(),
+    let turns = turn_count(&fixture.runtime());
+    assert_eq!(
+        turns, 0,
         "mixed-case commands must never reach the model: {turns}"
     );
     fixture.assert_link("current", "v0.0.0");

@@ -38,8 +38,8 @@ impl SeamRuntime {
             .with_scripted(script.clone())
     }
 
-    fn ledger(&self) -> Vec<Value> {
-        crate::turn_ledger::read_records(&self.context).unwrap()
+    fn turns(&self) -> Vec<crate::turn_ledger::Turn> {
+        crate::turn_ledger::read_turns(&self.context).unwrap()
     }
 
     fn timings(&self) -> Vec<Value> {
@@ -58,25 +58,17 @@ impl SeamRuntime {
         assert_eq!(seen.len(), 1, "the scripted adapter ran exactly one turn: {seen:?}");
         assert_eq!(seen[0].0, key);
         assert!(seen[0].1.contains(text), "the adapter got the turn's prompt: {}", seen[0].1);
-        let ledger = self.ledger();
-        let begun = ledger.iter().find(|r| r["k"] == "begun" && r["key"] == key).expect("a ledger turn");
-        assert_eq!(begun["backend"], backend);
-        let id = begun["turn"].as_str().unwrap();
+        let turns = self.turns();
+        let turn = turns.iter().find(|t| t.key == key).expect("a ledger turn");
+        assert_eq!(turn.backend, backend);
+        let id = turn.id.as_str();
         let attempt = format!("scripted:{id}");
-        for kind in ["attempt", "accepted"] {
-            assert!(
-                ledger.iter().any(|r| r["turn"] == id && r["k"] == kind && r["rpcId"] == attempt.as_str()),
-                "{kind} {attempt}: {ledger:?}"
-            );
-        }
         assert!(
-            ledger.iter().any(|r| r["turn"] == id && r["k"] == "started"),
-            "the thinking start is recorded: {ledger:?}"
+            turn.attempts.iter().any(|a| a.rpc_id == attempt && a.accepted),
+            "attempt/accepted {attempt}: {turn:?}"
         );
-        assert!(
-            ledger.iter().any(|r| r["turn"] == id && r["k"] == "ended" && r["outcome"] == "completed"),
-            "{ledger:?}"
-        );
+        assert!(turn.started_at.is_some(), "the thinking start is recorded: {turn:?}");
+        assert_eq!(turn.state, crate::turn_ledger::State::Completed, "{turn:?}");
         let timings = self.timings();
         let timing = timings
             .iter()
@@ -272,7 +264,7 @@ async fn cli_pin_added_at_admission(expire: bool) {
         assert!(trials.is_empty(), "an expired admission must not start the pinned CLI");
         assert!(matches!(outcome.disposition, crate::turn_engine::TurnDisposition::ExpiredBeforeAdmission), "{outcome:?}");
         assert!(control.route() == crate::turn_engine::TurnRoute::ExpiredBeforeAdmission);
-        assert!(!runtime.ledger().iter().any(|r| r["k"] == "begun" || r["k"] == "wake_claim"));
+        assert!(runtime.turns().is_empty());
         let gate = tokio::time::timeout(std::time::Duration::from_secs(1),
             crate::turn_engine::turn_gate(&runtime.context, key)).await.expect("expired admission released its gate").unwrap();
         drop(gate);
@@ -348,25 +340,17 @@ async fn seam_harness_turn_builds_and_runs_without_a_dsh_credential() {
     assert!(outcome.is_completed(), "the harness turn must run without DSH: {outcome:?}");
     assert_eq!((&request["model"], &request["stream"]), (&json!("fake-chat"), &json!(true)));
     assert!(!runtime.root.join("user/dsh/.credentials.yaml").exists(), "the runtime has no DSH credential");
-    let ledger = runtime.ledger();
-    let begun = ledger.iter().find(|r| r["k"] == "begun").expect("a ledger turn");
-    assert_eq!(begun["backend"], "harness");
-    let id = begun["turn"].as_str().unwrap();
+    let turns = runtime.turns();
+    let turn = turns.first().expect("a ledger turn");
+    assert_eq!(turn.backend, "harness");
+    let id = turn.id.as_str();
     let attempt = format!("harness:{id}");
-    for kind in ["attempt", "accepted"] {
-        assert!(
-            ledger.iter().any(|r| r["turn"] == id && r["k"] == kind && r["rpcId"] == attempt.as_str()),
-            "{kind} {attempt}: {ledger:?}"
-        );
-    }
     assert!(
-        ledger.iter().any(|r| r["turn"] == id && r["k"] == "started"),
-        "the harness thinking start is recorded: {ledger:?}"
+        turn.attempts.iter().any(|a| a.rpc_id == attempt && a.accepted),
+        "attempt/accepted {attempt}: {turn:?}"
     );
-    assert!(
-        ledger.iter().any(|r| r["turn"] == id && r["k"] == "ended" && r["outcome"] == "completed"),
-        "{ledger:?}"
-    );
+    assert!(turn.started_at.is_some(), "the harness thinking start is recorded: {turn:?}");
+    assert_eq!(turn.state, crate::turn_ledger::State::Completed, "{turn:?}");
     let timings = runtime.timings();
     let timing = timings
         .iter()

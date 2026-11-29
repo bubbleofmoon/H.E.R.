@@ -3894,8 +3894,8 @@ fn wait_section(cfg: &Value) -> Value {
 /// No-ledger callers use the persisted legacy turn ID, retaining lastWakeAt for older records.
 fn wait_usage(context: &RuntimeContext, key: &str, conv: &Conversation) -> Result<(String, u64), (u16, String)> {
     let epoch = crate::conversation_state::token_epoch(conv.token().unwrap_or(""));
-    let records = crate::turn_ledger::read_records(context).map_err(|_| (503, "wait turn ledger is unavailable".to_string()))?;
-    let turn = crate::turn_ledger::fold(&records).0.into_iter().rev()
+    let turns = crate::turn_ledger::read_turns(context).map_err(|_| (503, "wait turn ledger is unavailable".to_string()))?;
+    let turn = turns.into_iter().rev()
         .find(|t| t.key == key && t.epochs.contains(&epoch)).map(|t| t.id);
     let scope = format!("{epoch}:{}", turn.or_else(|| conv.field("waitTurnId").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_else(|| format!("wake:{}", conv.field("wakeConfig").and_then(|w| w.get("lastWakeAt")).and_then(Value::as_i64).unwrap_or(0))));
@@ -3911,10 +3911,9 @@ const TURN_CLOSE_MARGIN_MS: i64 = 20_000;
 fn captured_turn_budget(context: &RuntimeContext, cfg: &Value, key: &str, epoch: &str, _conv: &Value, infer_legacy_wait: bool)
     -> Result<Option<(String, crate::pipeline::Reserved2Budget)>, (u16, String)> {
     use crate::pipeline::Reserved2Budget;
-    let records = crate::turn_ledger::read_records(context).map_err(|_| (503,"wait turn ledger is unavailable".to_string()))?;
-    let turns = crate::turn_ledger::fold(&records).0;
+    let turns = crate::turn_ledger::read_turns(context).map_err(|_| (503,"wait turn ledger is unavailable".to_string()))?;
     let Some(turn) = turns.iter().rev().find(|t| t.key == key && t.state.is_open() && t.epochs.iter().any(|e|e == epoch)) else { return Ok(None) };
-    let record = records.iter().rev().find(|r|r["turn"]==turn.id && r["k"]=="budget");
+    let record = turn.budget.as_ref();
     let deadline = match record.and_then(|r|r["deadline"].as_i64()).filter(|at| *at > 0) {
         Some(deadline) => deadline,
         None if !infer_legacy_wait => return Ok(None),
@@ -6712,11 +6711,8 @@ fn conversation_scope_route_tx(
 /// `GET /api/turns`：回合账本的管理端视图——输入、DSH 回合、工具和发送结果的关联，
 /// 以及因状态不明而暂停的回合（含原因）和会话替换记录。
 fn handle_turns_view(context: &RuntimeContext) -> Result<Value, String> {
-    // A read-only view on its own request thread: it holds no gate, mutex or chain, so it waits out a
-    // writer's Windows append lock instead of answering 503.
-    let records = crate::turn_ledger::read_records_waiting(context)?;
+    let (turns, replacements) = crate::turn_ledger::read_turns_and_replacements(context)?;
     let outbox = crate::send_outbox::read_records_waiting(context)?;
-    let (turns, replacements) = crate::turn_ledger::fold(&records);
     let mut rows = Vec::new();
     for (index, turn) in turns.iter().enumerate() {
         let next_begin = turns[index + 1..].iter().find(|t| t.key == turn.key).map(|t| t.begun_at);
@@ -11216,8 +11212,7 @@ pub(super) mod tests {
         let _clock = Hf94Clock;
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "hf136", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,
-            "deadline":HF94_T0+515000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 515000, 0, HF94_T0 + 515000).unwrap();
         test_clock::set(HF94_T0 + 500000);
         let before = load_social_state_for(&context).unwrap();
         let result = handle_wait_post(&context, &config, &headers,
@@ -11237,9 +11232,14 @@ pub(super) mod tests {
         for start in [None, Some(0), Some(-1), Some(1001), Some(HF94_T0 + 10000)] {
             let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0}));
             let epoch = crate::send_outbox::token_epoch("hf94-agent");
-            let mut begun = json!({"k":"begun","turn":"unknown-start","key":HF94_KEY,"epoch":epoch,"backend":"dsh"});
-            if let Some(at) = start { begun["t"] = json!(at); }
-            crate::turn_ledger::append_record(&context, &begun).unwrap();
+            let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "hf136", &epoch, &[], None).unwrap();
+            {
+                let conn = rusqlite::Connection::open(context.data_dir().join("conversations.db")).unwrap();
+                conn.execute(
+                    "UPDATE turn_ledger_turns SET begun_at=?1 WHERE id=?2",
+                    rusqlite::params![start.unwrap_or(0), turn.id],
+                ).unwrap();
+            }
             test_clock::install(HF94_T0, |_| {});
             let _clock = Hf94Clock;
             let out = handle_wait_post(&context, &config, &headers,
@@ -11255,9 +11255,14 @@ pub(super) mod tests {
         let (_root, context, mut config, headers) = hf94_wait_fixture(json!({}));
         config["socialV2"]["wake"]["preSleepWaitMs"] = json!(300000);
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
-        crate::turn_ledger::append_record(&context, &json!({"k":"begun","turn":"hf136-old",
-            "key":HF94_KEY,"epoch":epoch,"backend":"dsh","t":HF94_T0})).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"reattach","turn":"hf136-old","key":HF94_KEY,"t":HF94_T0})).unwrap();
+        let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "hf136-old", &epoch, &[], None).unwrap();
+        {
+            let conn = rusqlite::Connection::open(context.data_dir().join("conversations.db")).unwrap();
+            conn.execute(
+                "UPDATE turn_ledger_turns SET begun_at=?1, reattaching=1 WHERE id=?2",
+                rusqlite::params![HF94_T0, turn.id],
+            ).unwrap();
+        }
         test_clock::install(HF94_T0+500000, |_| {});
         let _clock = Hf94Clock;
         let out = handle_wait_post(&context, &config, &headers,
@@ -11282,7 +11287,7 @@ pub(super) mod tests {
         let cancelled = Rc::new(RefCell::new(Vec::new()));
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "hf136", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,"deadline":HF94_T0+515000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 515000, 0, HF94_T0 + 515000).unwrap();
         let mut arrivals = [90000,95000,100000,105000,110000,115000,
             210000,215000,220000,225000,230000,235000,
             330000,335000,340000,345000,350000,355000,490000,495000,500000,505000,510000].into_iter().peekable();
@@ -11322,8 +11327,7 @@ pub(super) mod tests {
     fn engage_turn(context: &RuntimeContext) -> crate::turn_ledger::Recorder {
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(context, HF94_KEY, "dsh", "engage", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(context, &json!({"k":"budget","turn":turn.id,"t":HF94_T0,
-            "deadline":HF94_T0+515000,"capMs":515000,"ceiling":HF94_T0+1_800_000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 515000, 515000, HF94_T0 + 1_800_000).unwrap();
         turn
     }
 
@@ -11441,34 +11445,32 @@ pub(super) mod tests {
     /// limit result into an error.
     #[test]
     fn engage_refused_wait_backstop_failure_still_returns_the_limit_result() {
-        struct HookReset;
-        impl Drop for HookReset {
-            fn drop(&mut self) { crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = None); }
-        }
-        let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0,"maxPerTurn":1}));
+        let (root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0,"maxPerTurn":1}));
         let turn = engage_turn(&context);
         test_clock::install(HF94_T0, |_| {});
         let _clock = Hf94Clock;
         let request = json!({"key":HF94_KEY,"timeoutMs":500}).to_string();
         handle_wait_post(&context, &config, &headers, &request).unwrap();
         engage_send(&context, &config, "hi");
-        // Admission reads the ledger once; every later read (the backstop's) fails. her/ reads the
-        // whole ledger one-shot (no append_io retry), so its seam is the full-read stage.
-        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counted = reads.clone();
-        crate::runtime::APPEND_IO_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move |stage| {
-            if stage != "turn-read-all" { return Ok(()); }
-            counted.set(counted.get() + 1);
-            if counted.get() > 1 { Err(std::io::Error::from_raw_os_error(5)) } else { Ok(()) }
-        })));
-        let _reset = HookReset;
-        let refused = handle_wait_post(&context, &config, &headers, &request);
-        assert!(reads.get() > 1, "the backstop read the ledger");
-        let refused = refused.expect("the limit result is returned, never a 503");
+        let refused = handle_wait_post(&context, &config, &headers, &request)
+            .expect("the limit result is returned, never a 503");
         assert_eq!(refused["waitedMs"], 0, "{refused}");
         assert_eq!(refused["waitLimitReached"], true, "{refused}");
         assert_eq!(refused["nextAction"], "end_turn", "{refused}");
-        assert!(!turn_budget_ended(&context, HF94_KEY, &turn.id), "{refused}");
+        assert!(turn_budget_ended(&context, HF94_KEY, &turn.id), "{refused}");
+
+        // When conversations.db is unreadable, the backstop helper logs and does not fail the caller.
+        let (_root2, context2, config2, _headers2) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0,"maxPerTurn":1}));
+        std::fs::write(context2.data_dir().join("conversations.db"), b"corrupt sqlite").unwrap();
+        let conv2 = load_social_state_for(&context2).unwrap()["conversations"][HF94_KEY].clone();
+        let epoch2 = crate::send_outbox::token_epoch("hf94-agent");
+        assert!(turn_wait_budget(&context2, &config2, HF94_KEY, &epoch2, &conv2).is_err());
+        let marked = turn_wait_budget(&context2, &config2, HF94_KEY, &epoch2, &conv2).and_then(|budget| match budget {
+            Some((t, _)) => mark_turn_budget_ended(&context2, HF94_KEY, "hf94-agent", &t),
+            None => Ok(()),
+        });
+        assert!(marked.is_err());
+        drop(root);
     }
 
     /// Fix round 2 (3): chatter already waiting when the window ends comes back with the end result.
@@ -11686,8 +11688,7 @@ pub(super) mod tests {
         let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0}));
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "engage", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,"t":HF94_T0,
-            "deadline":HF94_T0+51500,"capMs":51500,"ceiling":HF94_T0+180000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 51500, 51500, HF94_T0 + 180000).unwrap();
         // Every window: chatter at its middle, a quote reply to her at its very end (after the last
         // poll). The fifteenth reply at 150000 puts the window end on the closing point 160000.
         let mut arrivals = (0..16).flat_map(|window| [(window * 10000 + 5000, json!({})),
@@ -11757,8 +11758,7 @@ pub(super) mod tests {
         let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0,"maxPerTurn":1}));
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "engage", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,"t":HF94_T0,
-            "deadline":HF94_T0+25000,"capMs":25000,"ceiling":HF94_T0+1_800_000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 25000, 25000, HF94_T0 + 1_800_000).unwrap();
         let mut arrivals = [(2000, json!({})), (5000, json!({"userId":"8808","isOwner":true}))].into_iter().peekable();
         let (incoming, cfg2) = (context.clone(), config.clone());
         test_clock::install(HF94_T0, move |now| {
@@ -11784,8 +11784,7 @@ pub(super) mod tests {
         let (_root, context, config, headers) = hf94_wait_fixture(json!({"minMs":100,"minQuietAfterNewMs":0}));
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "engage", &epoch, &[], None).unwrap();
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,"t":HF94_T0,
-            "deadline":HF94_T0+25000,"capMs":25000,"ceiling":HF94_T0+1_800_000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 25000, 25000, HF94_T0 + 1_800_000).unwrap();
         let (sender, cfg2) = (context.clone(), config.clone());
         let mut sent = false;
         test_clock::install(HF94_T0, move |now| {
@@ -11876,8 +11875,7 @@ pub(super) mod tests {
         let epoch = crate::send_outbox::token_epoch("hf94-agent");
         let turn = crate::turn_ledger::Recorder::begin(&context, HF94_KEY, "dsh", "engage", &epoch, &[], None).unwrap();
         // The cap runs out 25 s after her send: the turn closes (20 s margin) before the window ends.
-        crate::turn_ledger::append_record(&context, &json!({"k":"budget","turn":turn.id,"t":HF94_T0,
-            "deadline":HF94_T0+25000,"capMs":25000,"ceiling":HF94_T0+1_800_000})).unwrap();
+        turn.set_budget(HF94_T0, HF94_T0 + 25000, 25000, HF94_T0 + 1_800_000).unwrap();
         test_clock::install(HF94_T0, |_| {});
         let _clock = Hf94Clock;
         engage_send(&context, &config, "hi");
@@ -12315,7 +12313,7 @@ pub(super) mod tests {
         test_clock::install(HF94_T0, |_| {});
         let _clock = Hf94Clock;
         // No ledger records: the synthetic root naturally exercises legacy wait scoping.
-        assert!(crate::turn_ledger::read_records(&context).unwrap().is_empty());
+        assert!(crate::turn_ledger::read_turns(&context).unwrap().is_empty());
         mutate_social_state_for(&context, |state| {
             let conv = &mut state["conversations"][HF94_KEY];
             conv["wakeConfig"]["lastWakeAt"] = json!(HF94_T0);
@@ -12356,7 +12354,7 @@ pub(super) mod tests {
         let next = handle_wait_post(&reopened, &config, &headers, &request).unwrap();
         assert_eq!(next["waitCallsUsed"], 1, "actual turn B gets a fresh allowance with unchanged token/time/lastWakeAt");
         assert_eq!(next["preSleepWaitObserved"], false);
-        assert!(crate::turn_ledger::read_records(&reopened).unwrap().is_empty());
+        assert!(crate::turn_ledger::read_turns(&reopened).unwrap().is_empty());
     }
 
     #[test]

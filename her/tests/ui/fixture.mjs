@@ -221,11 +221,57 @@ export async function withFixture(cli, action) {
     } finally {
       inboundDb.close();
     }
-    await fs.writeFile(
-      path.join(root, 'data/turn-ledger.jsonl'),
-      `${JSON.stringify({ k: 'begun', turn: 'fixture-paused-turn', at: 1, key: GROUP_KEY, backend: 'harness', mode: 'reserved2', reason: 'atMention' })}\n`
-      + `${JSON.stringify({ k: 'unknown', turn: 'fixture-paused-turn', at: 2, reason: 'fixture-paused', detail: 'Fixture paused turn' })}\n`,
-    );
+    const convDb = new DatabaseSync(path.join(root, 'data/conversations.db'));
+    try {
+      convDb.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = FULL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation TEXT NOT NULL, UNIQUE(conversation,generation));
+        CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), conversation TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT NOT NULL DEFAULT '');
+        CREATE UNIQUE INDEX IF NOT EXISTS one_active_turn ON turns(conversation) WHERE state='running';
+        CREATE TABLE IF NOT EXISTS model_attempts (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id), model TEXT NOT NULL, endpoint TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, response TEXT);
+        CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT REFERENCES model_attempts(id), kind TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS session_events ON events(session_id,seq);
+        CREATE TABLE IF NOT EXISTS tool_runs (id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES turns(id), attempt_id TEXT NOT NULL REFERENCES model_attempts(id), call_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT, UNIQUE(attempt_id,call_id));
+        CREATE TABLE IF NOT EXISTS turn_ledger_turns (
+          id TEXT PRIMARY KEY, begun_order INTEGER NOT NULL, key TEXT NOT NULL, backend TEXT NOT NULL,
+          reserved2 INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '', wake_claim TEXT, budget TEXT,
+          epoch TEXT NOT NULL DEFAULT '', epochs TEXT NOT NULL DEFAULT '[]', session_id TEXT NOT NULL DEFAULT '',
+          inbound TEXT NOT NULL DEFAULT '[]', begun_at INTEGER NOT NULL, started_at INTEGER, resumed_from TEXT,
+          tools TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL, outcome_reason TEXT NOT NULL DEFAULT '',
+          pause_reason TEXT NOT NULL DEFAULT '', pause_detail TEXT NOT NULL DEFAULT '', paused_at INTEGER,
+          last_pause_reason TEXT NOT NULL DEFAULT '', pause_notified INTEGER NOT NULL DEFAULT 0,
+          resolution_notified INTEGER NOT NULL DEFAULT 0, notification_intent INTEGER NOT NULL DEFAULT 0,
+          resolution TEXT, resolution_by TEXT NOT NULL DEFAULT '', resolution_applied INTEGER NOT NULL DEFAULT 0,
+          ended_at INTEGER, reattaching INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS turn_ledger_turns_order ON turn_ledger_turns(begun_order);
+        CREATE INDEX IF NOT EXISTS turn_ledger_turns_key_order ON turn_ledger_turns(key, begun_order);
+        CREATE INDEX IF NOT EXISTS turn_ledger_turns_state ON turn_ledger_turns(state);
+        CREATE TABLE IF NOT EXISTS turn_ledger_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE, rpc_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, accepted INTEGER NOT NULL DEFAULT 0, dsh_turn INTEGER, layers TEXT);
+        CREATE TABLE IF NOT EXISTS turn_ledger_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL REFERENCES turn_ledger_turns(id) ON DELETE CASCADE, at INTEGER NOT NULL, verdict TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', rpc_id TEXT, outcome TEXT);
+        CREATE TABLE IF NOT EXISTS turn_ledger_replacements (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, old_session TEXT NOT NULL, new_session TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS turn_ledger_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL, at INTEGER NOT NULL, key TEXT NOT NULL, why TEXT, policy TEXT, mode TEXT);
+        CREATE TABLE IF NOT EXISTS turn_ledger_held (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS turn_ledger_ended_holds (conversation TEXT NOT NULL, event_key TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (conversation, event_key));
+        CREATE TABLE IF NOT EXISTS recovery_reported (event_key TEXT PRIMARY KEY, reported_ms INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS turn_ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        PRAGMA user_version = 3;
+      `);
+      convDb.prepare("INSERT OR REPLACE INTO turn_ledger_meta(key, value) VALUES('legacy_migrated', '1')").run();
+      convDb.prepare("INSERT OR REPLACE INTO turn_ledger_meta(key, value) VALUES('next_seq', '1')").run();
+      convDb.prepare("INSERT OR REPLACE INTO turn_ledger_meta(key, value) VALUES('min_record_at', '1')").run();
+      convDb.prepare(
+        `INSERT INTO turn_ledger_turns(
+          id, begun_order, key, backend, reserved2, reason, begun_at, state,
+          pause_reason, last_pause_reason, pause_detail, paused_at, notification_intent
+        ) VALUES(?, 1, ?, 'harness', 1, 'atMention', 1, 'paused', 'fixture-paused', 'fixture-paused', 'Fixture paused turn', 2, 1)`,
+      ).run('fixture-paused-turn', GROUP_KEY);
+      convDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } finally {
+      convDb.close();
+    }
     await fs.writeFile(
       path.join(root, 'data/run-record.jsonl'),
       `${JSON.stringify({

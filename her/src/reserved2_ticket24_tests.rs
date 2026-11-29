@@ -225,7 +225,7 @@ async fn a_reset_observed_late_never_cancels_the_replacement_session() {
     abort_all(&mut hub);
     let token_after = crate::social_state::token(&hub.context, key).unwrap();
     let mapping = crate::session_map::lookup(&hub.context, key).unwrap();
-    let (turns, _) = crate::turn_ledger::fold(&crate::turn_ledger::read_records(&hub.context).unwrap());
+    let turns = crate::turn_ledger::read_turns(&hub.context).unwrap();
     let state = turns.iter().find(|t| t.id == turn.id).unwrap().state;
     drop(hub);
     std::fs::remove_dir_all(root).unwrap();

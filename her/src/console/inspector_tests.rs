@@ -435,11 +435,7 @@ fn inspector_get_rejects_foreign_host_and_origin() {
 fn inspector_refuses_mutation_and_agent_headers() {
     let (fixture, context, cfg) = fixture();
     let turn = Recorder::begin(&context, "group:42", "dsh", "message", "", &[], None).unwrap();
-    let ledger = fixture
-        .0
-        .join("data")
-        .join(crate::turn_ledger::ISOLATED_LEDGER_FILE);
-    let before = std::fs::read(&ledger).unwrap();
+    let before_turns = crate::turn_ledger::read_turns(&context).unwrap();
     let audit = fixture.0.join("data/audit/audit.jsonl");
     assert!(!audit.exists());
     let detail = format!("{TURN}?turnId={}", turn.id);
@@ -472,9 +468,9 @@ fn inspector_refuses_mutation_and_agent_headers() {
     req.headers
         .insert("x-agent-call".into(), "fixture-agent".into());
     assert_eq!(serve_request(&req, &cfg, &context, 3999).status, 403);
-    assert_eq!(std::fs::read(ledger).unwrap(), before);
+    assert_eq!(crate::turn_ledger::read_turns(&context).unwrap(), before_turns);
     assert!(!audit.exists());
-    assert!(!fixture.0.join("data/conversations.db").exists());
+    assert!(!fixture.0.join("data/turn-ledger.jsonl").exists());
 }
 
 #[test]
