@@ -1123,28 +1123,94 @@ fn collect_known_secrets_and_hashes(
     Ok((known_secrets, scrubbed_hashes))
 }
 
+fn redact_unknown_route_value(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) => {
+            let changed = text != "[REDACTED]";
+            *text = "[REDACTED]".to_string();
+            changed
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                if redact_unknown_route_value(item) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Value::Object(fields) => {
+            let mut changed = false;
+            let old = std::mem::take(fields);
+            for (name, mut val) in old {
+                if redact_unknown_route_value(&mut val) {
+                    changed = true;
+                }
+                let safe_name = if name == "[REDACTED]" {
+                    name
+                } else {
+                    changed = true;
+                    "[REDACTED]".to_string()
+                };
+                fields.insert(safe_name, val);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn redact_route_array(value: &mut Value, credentials: Option<&[String]>) -> bool {
-    let mut redacted = false;
-    if let Some(routes) = value.as_array_mut() {
-        for route in routes {
-            for field in ["id", "model"] {
-                let Some(slot) = route.get_mut(field) else { continue };
-                if let Some(text) = slot.as_str() {
-                    let safe = match credentials {
-                        Some(keys) => keys
-                            .iter()
-                            .fold(text.to_string(), |acc, key| crate::harness::redact_credential(&acc, key)),
-                        None => "[REDACTED]".to_string(),
-                    };
-                    if safe != text {
-                        *slot = json!(safe);
-                        redacted = true;
+    match credentials {
+        Some(keys) => {
+            let before = value.clone();
+            crate::harness::routes::redact(value, keys);
+            *value != before
+        }
+        None => {
+            if crate::harness::routes::parse_list(value).is_ok() {
+                let mut redacted = false;
+                if let Some(routes) = value.as_array_mut() {
+                    for route in routes {
+                        if let Some(fields) = route.as_object_mut() {
+                            let old = std::mem::take(fields);
+                            for (name, mut val) in old {
+                                match name.as_str() {
+                                    "id" | "model" => {
+                                        if val.as_str().is_some_and(|text| text != "[REDACTED]") {
+                                            val = json!("[REDACTED]");
+                                            redacted = true;
+                                        }
+                                        fields.insert(name, val);
+                                    }
+                                    "reasoningEffort" | "maxOutputTokens" | "retry429" => {
+                                        fields.insert(name, val);
+                                    }
+                                    _ => {
+                                        if redact_unknown_route_value(&mut val) {
+                                            redacted = true;
+                                        }
+                                        let safe_name = if name == "[REDACTED]" {
+                                            name
+                                        } else {
+                                            redacted = true;
+                                            "[REDACTED]".to_string()
+                                        };
+                                        fields.insert(safe_name, val);
+                                    }
+                                }
+                            }
+                        } else if redact_unknown_route_value(route) {
+                            redacted = true;
+                        }
                     }
                 }
+                redacted
+            } else {
+                redact_unknown_route_value(value)
             }
         }
     }
-    redacted
 }
 
 fn endpoint_value_is_scrubbed(
@@ -2042,7 +2108,7 @@ pub(crate) fn write_back(context: &RuntimeContext) -> Result<Vec<&'static str>, 
             ))
         }),
     })?;
-    write_back_values(context, stored, &guard)
+    write_back_values(context, stored, &guard, None)
 }
 
 fn collect_value_strings<'a>(value: &'a Value, out: &mut Vec<std::borrow::Cow<'a, str>>) {
@@ -2094,6 +2160,7 @@ fn write_back_values(
     context: &RuntimeContext,
     stored: Vec<(&'static Setting, Value)>,
     guard: &EndpointWriteGuard,
+    authority: Option<&crate::runtime::AuthorityGuard<'_>>,
 ) -> Result<Vec<&'static str>, String> {
     if stored.is_empty() && !guard.endpoint_suppressed && !guard.can_scrub() {
         return Ok(Vec::new());
@@ -2110,7 +2177,14 @@ fn write_back_values(
         }
         keep_pre_settings_copy(context)?;
         let text = serde_json::to_string_pretty(&document).map_err(|_| CONFIG_ERROR.to_string())?;
-        context.write_atomic(RuntimeArea::Config, CONFIG, text.as_bytes()).map_err(|_| CONFIG_ERROR.to_string())?;
+        context
+            .write_atomic_from(
+                RuntimeArea::Config,
+                CONFIG,
+                &mut text.as_bytes(),
+                authority,
+            )
+            .map_err(|_| CONFIG_ERROR.to_string())?;
     }
     Ok(blocked)
 }
@@ -2122,9 +2196,10 @@ fn mirror_after_commit(
     context: &RuntimeContext,
     stored: Result<Vec<(&'static Setting, Value)>, String>,
     guard: Result<&EndpointWriteGuard, &str>,
+    authority: Option<&crate::runtime::AuthorityGuard<'_>>,
 ) -> Option<String> {
     let mirror_error = match (stored, guard) {
-        (Ok(stored), Ok(guard)) => match write_back_values(context, stored, guard) {
+        (Ok(stored), Ok(guard)) => match write_back_values(context, stored, guard, authority) {
             Ok(blocked) if blocked.is_empty() => None,
             Ok(blocked) => Some(format!("config.json cannot hold {}", blocked.join(", "))),
             Err(error) => Some(error),
@@ -2188,12 +2263,13 @@ pub(crate) fn create_store(context: &RuntimeContext) -> Result<(), String> {
 /// written-back copy of that value, which would otherwise go on applying once the store no longer holds it. It runs
 /// inside the undo's transaction, before the commit: a failure refuses the undo and rolls it back, and a commit that
 /// fails after it leaves the stored value, which the overlay still applies and the next write-back puts back into the
-/// file. A missing member writes nothing. The caller holds the configuration gate.
+/// file. A missing member writes nothing. The caller holds the configuration gate and `locks/authority.lock`.
 fn remove_from_config(
     context: &RuntimeContext,
     setting: &Setting,
     guard: &EndpointWriteGuard,
     has_clean_stored_endpoint: bool,
+    authority: Option<&crate::runtime::AuthorityGuard<'_>>,
 ) -> Result<(), String> {
     let mut document = raw_config(context)?;
     if crate::config::canonical_config(&document).is_err() {
@@ -2229,7 +2305,14 @@ fn remove_from_config(
     }
     keep_pre_settings_copy(context)?;
     let text = serde_json::to_string_pretty(&document).map_err(|_| CONFIG_ERROR.to_string())?;
-    context.write_atomic(RuntimeArea::Config, CONFIG, text.as_bytes()).map_err(|_| CONFIG_ERROR.to_string())
+    context
+        .write_atomic_from(
+            RuntimeArea::Config,
+            CONFIG,
+            &mut text.as_bytes(),
+            authority,
+        )
+        .map_err(|_| CONFIG_ERROR.to_string())
 }
 
 /// Runs one write under the store gate. The caller holds the configuration gate (`social_state::acquire_config_gate`: the console's
@@ -2251,9 +2334,12 @@ fn write_store<T>(
     context: &RuntimeContext,
     existing_only: bool,
     written: &[&'static str],
+    authority: Option<&crate::runtime::AuthorityGuard<'_>>,
     write: impl FnOnce(&Connection, &Value) -> Result<T, (u16, String)>,
 ) -> Result<(T, Option<String>), (u16, String)> {
-    write_store_with(context, existing_only, written, false, write)
+    write_store_scrubbable(context, existing_only, written, false, authority, |conn, doc| {
+        write(conn, doc).map(|result| (result, false))
+    })
 }
 
 /// `write_store`, and #218: a write that keeps a conversation's value (`conversations`) first migrates a version-1
@@ -2268,7 +2354,7 @@ fn write_store_with<T>(
     conversations: bool,
     write: impl FnOnce(&Connection, &Value) -> Result<T, (u16, String)>,
 ) -> Result<(T, Option<String>), (u16, String)> {
-    write_store_scrubbable(context, existing_only, written, conversations, |conn, doc| {
+    write_store_scrubbable(context, existing_only, written, conversations, None, |conn, doc| {
         write(conn, doc).map(|result| (result, false))
     })
 }
@@ -2307,6 +2393,7 @@ fn write_store_scrubbable<T>(
     existing_only: bool,
     written: &[&'static str],
     conversations: bool,
+    authority: Option<&crate::runtime::AuthorityGuard<'_>>,
     write: impl FnOnce(&Connection, &Value) -> Result<(T, bool), (u16, String)>,
 ) -> Result<(T, Option<String>), (u16, String)> {
     let unavailable = |error: String| -> (u16, String) { (503, error) };
@@ -2384,7 +2471,7 @@ fn write_store_scrubbable<T>(
         (result, stored, guard)
     };
     let mirror_error =
-        mirror_after_commit(context, stored, guard.as_ref().map_err(String::as_str));
+        mirror_after_commit(context, stored, guard.as_ref().map_err(String::as_str), authority);
     if cleanup_failed {
         return Err(unavailable(STORAGE_ERROR.to_string()));
     }
@@ -2943,7 +3030,7 @@ fn store(
         )?;
     }
     let harness_key = harness_credential(context);
-    let (applied, mirror_error) = write_store_scrubbable(context, false, &[setting.key], false, |conn, document| {
+    let (applied, mirror_error) = write_store_scrubbable(context, false, &[setting.key], false, None, |conn, document| {
         let old = stored_row(conn, setting.key)?;
         let raw_secret = setting
             .secret
@@ -3133,8 +3220,11 @@ pub(crate) fn undo(
     permit: &dyn Fn(&Setting) -> Result<(), (u16, String)>,
 ) -> Result<Undone, (u16, String)> {
     // An undone setting has audit rows, which the seed skips, so an undo names no key to seed.
+    // Lock order: `locks/authority.lock` before `locks/settings-store.lock` (`store_gate`), matching
+    // `restore.rs`, because `remove_from_config` writes `config.json` inside the transaction.
+    let authority = context.authority_gate().map_err(|error| (503, error))?;
     let harness_key = harness_credential(context);
-    let (undone, mirror_error) = write_store(context, true, &[], |conn, document| {
+    let (undone, mirror_error) = write_store(context, true, &[], Some(&authority), |conn, document| {
         let failed = |_: rusqlite::Error| (503, STORAGE_ERROR.to_string());
         let row: Option<(String, String, String, Option<String>, Option<String>)> = conn
             .query_row(
@@ -3240,7 +3330,13 @@ pub(crate) fn undo(
                         &guard.scrubbed_hashes,
                     )
             );
-            remove_from_config(context, setting, &guard, has_clean_stored_endpoint)
+            remove_from_config(
+                context,
+                setting,
+                &guard,
+                has_clean_stored_endpoint,
+                Some(&authority),
+            )
                 .map_err(|error| (503, error))?;
         }
         Ok(Undone { key: setting.key, conversation: None, stored: restored, mirror_error: None })
@@ -3462,7 +3558,7 @@ pub(crate) fn apply_changes(
     }
     let written: Vec<&'static str> = changes.iter().map(|(setting, _)| setting.key).collect();
     let harness_key = harness_credential(context);
-    let ((), mirror_error) = write_store_scrubbable(context, false, &written, false, |conn, document| {
+    let ((), mirror_error) = write_store_scrubbable(context, false, &written, false, None, |conn, document| {
         validate_rollout_change(conn, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         let mut scrubbed = false;
         for (setting, value) in &changes {
@@ -4039,5 +4135,29 @@ mod tests {
         assert!(is_transient_acl_error("private ACL settings.db-shm: CreateFileW failed (Win32 error 303)"));
         assert!(!is_transient_acl_error("private ACL settings.db: reparse points are refused"));
         assert!(!is_transient_acl_error("private ACL settings.db: unexpected entry type"));
+    }
+
+    #[test]
+    fn redact_route_array_without_credentials_redacts_extra_unknown_keys() {
+        use super::redact_route_array;
+        use serde_json::json;
+        let mut value = json!([{
+            "id": "primary",
+            "model": "gpt-test",
+            "reasoningEffort": "high",
+            "maxOutputTokens": 2048,
+            "retry429": true,
+            "extraSecretKey": "sk-leaked-in-extra-field"
+        }]);
+        assert!(redact_route_array(&mut value, None));
+        let route = value[0].as_object().unwrap();
+        assert_eq!(route.get("id"), Some(&json!("[REDACTED]")));
+        assert_eq!(route.get("model"), Some(&json!("[REDACTED]")));
+        assert_eq!(route.get("reasoningEffort"), Some(&json!("high")));
+        assert_eq!(route.get("maxOutputTokens"), Some(&json!(2048)));
+        assert_eq!(route.get("retry429"), Some(&json!(true)));
+        assert!(!route.contains_key("extraSecretKey"));
+        assert_eq!(route.get("[REDACTED]"), Some(&json!("[REDACTED]")));
+        assert!(!value.to_string().contains("sk-leaked-in-extra-field"));
     }
 }

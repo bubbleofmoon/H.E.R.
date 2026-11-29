@@ -155,6 +155,35 @@ fn config_overlay_reaches_the_reloaded_whitelist_view() {
 }
 
 #[test]
+fn whitelist_get_reloads_normalized_aliases_deletions_and_closed_agent_owner() {
+    let (root, context) = overlay_fixture("whitelist reload normalize");
+    let path = root.0.join("config/config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["allow"] = json!({"groups": [7001]});
+    config["ownerQQ"] = json!(7001);
+    std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    access::note_config_start(&context);
+    let initial_cfg = context.load_config().unwrap();
+
+    // Update config using singular alias `allow.group`, delete `ownerQQ`, and enable closed-agent override.
+    let mut updated: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    updated["allow"] = json!({"group": [7002]});
+    updated.as_object_mut().unwrap().remove("ownerQQ");
+    std::fs::write(&path, serde_json::to_vec_pretty(&updated).unwrap()).unwrap();
+    std::fs::write(root.0.join("data/mode.json"), br#"{"mode":"closed-agent"}"#).unwrap();
+    std::fs::write(root.0.join("data/closed-agent-owner.json"), br#"{"ownerQQ":8888}"#).unwrap();
+
+    let view = access::whitelist_get(&context, &initial_cfg);
+    assert_eq!(view["allow"]["groups"], json!(["7002"]), "alias allow.group must normalize on reload: {view}");
+    assert_eq!(view["ownerQQ"], json!(8888), "closed-agent owner override must apply on reload: {view}");
+
+    // Without closed-agent, a deleted ownerQQ must clear to null instead of keeping initial_cfg's 7001.
+    std::fs::write(root.0.join("data/mode.json"), br#"{"mode":"reserved2"}"#).unwrap();
+    let view_after = access::whitelist_get(&context, &initial_cfg);
+    assert_eq!(view_after["ownerQQ"], Value::Null, "deleted ownerQQ must clear on reload: {view_after}");
+}
+
+#[test]
 fn config_overlay_reaches_backup_settings_and_the_archive_keeps_the_stored_file() {
     let (root, context) = overlay_fixture("config overlay backup");
     let stored = std::fs::read(root.0.join("config/config.json")).unwrap();

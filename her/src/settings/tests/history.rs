@@ -475,3 +475,29 @@ fn settings_undo_and_preview_never_503_under_concurrent_apply_loop() {
     });
     assert!(matches!(next_use_quiet(&context), Some(v) if (1000..=1030).contains(&v)));
 }
+
+#[test]
+fn settings_undo_takes_authority_gate_before_store_gate() {
+    let (_root, context) = settings_fixture("settings undo authority gate first");
+    let (status, body) = set_quiet(&context, json!(4500));
+    assert_eq!(status, 200, "{body}");
+    let (entries, _) = history_page(&context, "");
+    let entry = entries[0]["entry"].as_i64().unwrap();
+    let authority = context
+        .open_locked_file(RuntimeArea::Data, "locks/authority.lock")
+        .unwrap();
+    let result = std::thread::scope(|scope| {
+        let undo = scope.spawn(|| crate::settings::undo(&context, entry, "administrator", &|_| Ok(())));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!undo.is_finished(), "undo went ahead while authority_gate was held");
+        let store_gate = context.open_locked_file(RuntimeArea::Data, "locks/settings-store.lock");
+        assert!(
+            store_gate.is_ok(),
+            "undo must acquire authority_gate before store_gate (store_gate was already held)"
+        );
+        drop(store_gate);
+        drop(authority);
+        undo.join().unwrap()
+    });
+    assert!(result.is_ok(), "undo should succeed once authority_gate is released");
+}
