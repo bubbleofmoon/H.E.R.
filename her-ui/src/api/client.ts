@@ -133,6 +133,9 @@ export function clearDesktopBearer(): void {
   }
 }
 
+export const DEFAULT_API_TIMEOUT_MS = 15_000;
+export const SLOW_API_TIMEOUT_MS = 60_000;
+
 export async function apiRequest<T = Record<string, unknown>>(
   path: string,
   options: {
@@ -140,6 +143,7 @@ export async function apiRequest<T = Record<string, unknown>>(
     body?: unknown;
     skipUnauthorizedRedirect?: boolean;
     quoteNonIntegerNumbers?: boolean;
+    timeoutMs?: number;
   } = {},
 ): Promise<T> {
   const method = options.method ?? (options.body !== undefined ? 'POST' : 'GET');
@@ -156,14 +160,37 @@ export async function apiRequest<T = Record<string, unknown>>(
     }
   }
 
-  const response = await fetch(path, {
-    method,
-    headers,
-    credentials: 'same-origin',
-    body: serialized,
-  });
+  const timeoutMs = options.timeoutMs ?? DEFAULT_API_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
 
-  const text = await response.text();
+  let response: Response;
+  let text = '';
+  try {
+    response = await fetch(path, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      body: serialized,
+      signal: controller.signal,
+    });
+    text = await response.text();
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiRequestError(408, '请求超时，请检查本地控制台连接后重试', {
+        ok: false,
+        timeout: true,
+        timeoutMs,
+      });
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
   let parsed: Record<string, unknown> = {};
   if (text) {
     const jsonSource = options.quoteNonIntegerNumbers

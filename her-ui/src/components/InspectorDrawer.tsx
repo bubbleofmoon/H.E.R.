@@ -13,12 +13,14 @@ import {
 import { AuditInspector } from './AuditInspector';
 import { Badge, Button, SettingField } from './Primitives';
 import { ConversationInspector } from './ConversationInspector';
+import { ErrorBoundary } from './ErrorBoundary';
 import { PersonaInspector } from './PersonaInspector';
 
 export const InspectorDrawer: React.FC = () => {
   const {
     inspector,
     setInspector,
+    navigate,
     settings,
     conversations,
     saveSetting,
@@ -86,6 +88,11 @@ export const InspectorDrawer: React.FC = () => {
   }, [inspector, isSettingDirty, setInspectorDirty]);
 
   if (!inspector) return null;
+
+  const drawerResetKey =
+    inspector.kind === 'setting'
+      ? `${inspector.kind}:${inspector.key}`
+      : `${inspector.kind}:${inspector.id}`;
 
   const handleSaveSetting = async () => {
     if (!settingItem) return;
@@ -230,68 +237,78 @@ export const InspectorDrawer: React.FC = () => {
         </button>
       </div>
 
-      {inspector.kind === 'conversation' ? (
-        <ConversationInspector key={inspector.id} conversationKey={inspector.id} />
-      ) : inspector.kind === 'persona' ? (
-        <PersonaInspector key={inspector.id} personaId={inspector.id} />
-      ) : (
-        <>
-          <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
-            {inspector.kind === 'setting' && settingItem ? (
-              <SettingField
-                setting={settingItem}
-                draftValue={draftValue}
-                disabled={busy}
-                onDraftChange={handleDraftChange}
-                onReset={() => void handleResetSetting()}
-              />
-            ) : inspector.kind === 'audit' ? (
-              <AuditInspector key={inspector.id} auditId={inspector.id} />
-            ) : (
-              <p className="text-[var(--text-muted)]">详情视图将在对应功能切片中接入。</p>
-            )}
-          </div>
+      <ErrorBoundary
+        scope="drawer"
+        resetKey={drawerResetKey}
+        onGoOverview={() => {
+          setInspector(null);
+          navigate('overview');
+        }}
+        onCloseDrawer={() => setInspector(null)}
+      >
+        {inspector.kind === 'conversation' ? (
+          <ConversationInspector key={inspector.id} conversationKey={inspector.id} />
+        ) : inspector.kind === 'persona' ? (
+          <PersonaInspector key={inspector.id} personaId={inspector.id} />
+        ) : (
+          <>
+            <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
+              {inspector.kind === 'setting' && settingItem ? (
+                <SettingField
+                  setting={settingItem}
+                  draftValue={draftValue}
+                  disabled={busy}
+                  onDraftChange={handleDraftChange}
+                  onReset={() => void handleResetSetting()}
+                />
+              ) : inspector.kind === 'audit' ? (
+                <AuditInspector key={inspector.id} auditId={inspector.id} />
+              ) : (
+                <p className="text-[var(--text-muted)]">详情视图将在对应功能切片中接入。</p>
+              )}
+            </div>
 
-          <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-4 py-2.5">
-            {inspector.kind === 'setting' &&
-            settingItem &&
-            settingItem.managedBy !== 'consoleAuth' ? (
-              <>
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  {isSettingDirty ? '有未保存的更改' : '与服务端同步'}
-                </span>
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={!isSettingDirty || busy}
-                    onClick={() => {
-                      draftRevRef.current += 1;
-                      setDraftValue(undefined);
-                    }}
-                  >
-                    放弃
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    disabled={!isSettingDirty || busy}
-                    onClick={() => void handleSaveSetting()}
-                  >
-                    保存
+            <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-4 py-2.5">
+              {inspector.kind === 'setting' &&
+              settingItem &&
+              settingItem.managedBy !== 'consoleAuth' ? (
+                <>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    {isSettingDirty ? '有未保存的更改' : '与服务端同步'}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={!isSettingDirty || busy}
+                      onClick={() => {
+                        draftRevRef.current += 1;
+                        setDraftValue(undefined);
+                      }}
+                    >
+                      放弃
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={!isSettingDirty || busy}
+                      onClick={() => void handleSaveSetting()}
+                    >
+                      保存
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <div className="ml-auto">
+                  <Button size="sm" variant="secondary" onClick={() => setInspector(null)}>
+                    关闭
                   </Button>
                 </div>
-              </>
-            ) : (
-              <div className="ml-auto">
-                <Button size="sm" variant="secondary" onClick={() => setInspector(null)}>
-                  关闭
-                </Button>
-              </div>
-            )}
-          </footer>
-        </>
-      )}
+              )}
+            </footer>
+          </>
+        )}
+      </ErrorBoundary>
     </aside>
   );
 };

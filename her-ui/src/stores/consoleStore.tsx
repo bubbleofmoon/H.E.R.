@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
+  ApiRequestError,
   AuthStatusResponse,
   ConversationStateSummary,
   SettingItemView,
@@ -68,6 +69,7 @@ interface ConsoleContextValue {
   clearExpiredNotice: () => void;
   refreshAuthAndShell: () => Promise<void>;
   refreshLiveData: () => Promise<void>;
+  liveDisconnected: boolean;
   signOut: () => Promise<void>;
   theme: ThemeMode;
   toggleTheme: () => void;
@@ -169,6 +171,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [pendingCount, setPendingCount] = useState(0);
   const [updateAvailable, setUpdateAvailable] = useState<string | null>(null);
   const [qqLoginState, setQqLoginState] = useState('unknown');
+  const [liveDisconnected, setLiveDisconnected] = useState(false);
   const [settings, setSettings] = useState<SettingItemView[]>([]);
   const [settingsMutationSeq, setSettingsMutationSeq] = useState(0);
   const [conversations, setConversations] = useState<ConversationStateSummary[]>([]);
@@ -189,6 +192,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const suppressPopRef = useRef(0);
   const bypassGuardOnceRef = useRef(false);
   const liveSeqRef = useRef(0);
+  const consecutiveLiveFailuresRef = useRef(0);
   const qqEventSeqRef = useRef(0);
 
   useEffect(() => {
@@ -326,17 +330,38 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const refreshLiveData = useCallback(async () => {
     const seq = ++liveSeqRef.current;
     const qqEpoch = qqEventSeqRef.current;
-    const [statusRes, pendingRes, settingsRes, statesRes, qqRes, releasesRes] =
-      await Promise.allSettled([
-        fetchConsoleStatus(),
-        fetchPendingItems(),
-        fetchSettingsList(),
-        fetchConversationStates(),
-        fetchQqLoginState(),
-        fetchReleaseStatus(),
-      ]);
+    const results = await Promise.allSettled([
+      fetchConsoleStatus(),
+      fetchPendingItems(),
+      fetchSettingsList(),
+      fetchConversationStates(),
+      fetchQqLoginState(),
+      fetchReleaseStatus(),
+    ]);
+    const [statusRes, pendingRes, settingsRes, statesRes, qqRes, releasesRes] = results;
 
     if (seq !== liveSeqRef.current) return;
+
+    const hasUnauthorized = results.some(
+      (res) =>
+        res.status === 'rejected' &&
+        res.reason instanceof ApiRequestError &&
+        res.reason.status === 401,
+    );
+    const anyFulfilled = results.some((res) => res.status === 'fulfilled');
+
+    if (hasUnauthorized) {
+      consecutiveLiveFailuresRef.current = 0;
+      setLiveDisconnected(false);
+    } else if (anyFulfilled) {
+      consecutiveLiveFailuresRef.current = 0;
+      setLiveDisconnected(false);
+    } else {
+      consecutiveLiveFailuresRef.current += 1;
+      if (consecutiveLiveFailuresRef.current >= 2) {
+        setLiveDisconnected(true);
+      }
+    }
 
     let fallbackUpdate: string | null = null;
     if (statusRes.status === 'fulfilled') {
@@ -427,6 +452,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const dest = sanitizeNextPath(new URLSearchParams(window.location.search).get('next')) ?? '/';
         navigatePath(dest);
       }
+      consecutiveLiveFailuresRef.current = 0;
+      setLiveDisconnected(false);
       await refreshLiveData();
     } catch {
       // Load live data when a desktop bearer token is already available.
@@ -440,6 +467,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      consecutiveLiveFailuresRef.current = 0;
+      setLiveDisconnected(false);
       const current = `${window.location.pathname}${window.location.search}`;
       const safe = sanitizeNextPath(current) ?? '/';
       setNextPathAfterAuth(safe);
@@ -448,6 +477,30 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
     return () => setUnauthorizedHandler(null);
   }, [navigate]);
+
+  const isAuthenticated = authStatus?.authenticated === true;
+  const isAuthRoute = page === 'login' || page === 'setup';
+
+  useEffect(() => {
+    if (!isAuthenticated || isAuthRoute) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void refreshLiveData();
+      }
+    }, 15_000);
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void refreshLiveData();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isAuthenticated, isAuthRoute, refreshLiveData]);
 
   useEffect(() => {
     let cancelled = false;
@@ -663,6 +716,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
     clearDesktopBearer();
+    consecutiveLiveFailuresRef.current = 0;
+    setLiveDisconnected(false);
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, authKind: null } : prev));
     inspectorDirtyRef.current = false;
     setInspectorState(null);
@@ -754,6 +809,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         clearExpiredNotice,
         refreshAuthAndShell,
         refreshLiveData,
+        liveDisconnected,
         signOut,
         theme,
         toggleTheme,
