@@ -11,6 +11,7 @@ pub struct Tools {
     definitions: Vec<Value>,
     authority: Option<Authority>,
     pub(super) interactions: Option<Arc<super::interactions::Mailbox>>,
+    memory_store: super::TurnMemoryStore,
     /// The profile's mode prompt (#140) as the configuration read at capture holds it, model-view
     /// stripped; empty when none is set.
     mode_prompt: String,
@@ -84,6 +85,7 @@ impl Tools {
             definitions: definitions(cfg, profile, conversation),
             authority: Some(authority),
             interactions: None,
+            memory_store: super::TurnMemoryStore::new(),
             mode_prompt,
         })
     }
@@ -91,6 +93,15 @@ impl Tools {
     pub(crate) fn with_interactions(mut self, mailbox: Option<Arc<super::interactions::Mailbox>>) -> Self {
         self.interactions = mailbox;
         self
+    }
+
+    pub(crate) fn with_memory_store(mut self, memory_store: super::TurnMemoryStore) -> Self {
+        self.memory_store = memory_store;
+        self
+    }
+
+    pub(super) fn memory_store(&self) -> super::TurnMemoryStore {
+        self.memory_store.clone()
     }
 
     pub(super) fn handles_interaction(&self, name: &str) -> bool {
@@ -104,6 +115,7 @@ impl Tools {
             definitions: Vec::new(),
             authority: None,
             interactions: None,
+            memory_store: super::TurnMemoryStore::new(),
             mode_prompt: String::new(),
         }
     }
@@ -292,6 +304,15 @@ impl Tools {
         match call.fn_name.as_str() {
             "web_search" | "web_fetch" | "snowluma_status" => {
                 crate::aux_mcp::call_tool(&call.fn_name, args, &authority.context)
+            }
+            "memory_write" | "memory_search" | "memory_index" | "memory_forget" | "memory_acl" => {
+                crate::mcp::call_prepared_recorded_with_store(
+                    &call.fn_name,
+                    args,
+                    &authority.context,
+                    &cfg,
+                    &self.memory_store,
+                )
             }
             _ => crate::mcp::call_prepared_recorded(&call.fn_name, args, &authority.context),
         }

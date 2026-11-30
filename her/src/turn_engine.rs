@@ -3212,9 +3212,11 @@ impl TurnEngine {
             );
         };
         let attempt = format!("harness:{}", recorder.id);
+        let memory_store = crate::harness::TurnMemoryStore::new();
         let mut delivery = crate::harness::TurnDelivery {
             recorder: Some(recorder.clone()),
             reserved2_budget: active.reserved2_budget,
+            memory_store: Some(memory_store.clone()),
             prompt: Some(
                 active
                     .chat_prompt
@@ -3251,6 +3253,7 @@ impl TurnEngine {
                     prompt.to_owned(),
                 );
                 let turn = recorder.id.clone();
+                let wake_store = memory_store.clone();
                 let (wake, plan) = tokio::task::spawn_blocking(move || {
                     let wake = crate::prompt::render_wake(
                         &context,
@@ -3262,6 +3265,7 @@ impl TurnEngine {
                         &plan,
                         false,
                         &turn,
+                        Some(&wake_store),
                     )?;
                     if crate::persona::briefing_identity(&context, &wake_key) != persona {
                         return Err(crate::prompt::WAKE_BRIEFING_CHANGED.to_owned());
@@ -3405,7 +3409,9 @@ impl TurnEngine {
             &key,
             &active.turn_epoch,
         ) {
-            Ok(t) => t.with_interactions(self.owner_interactions.clone()),
+            Ok(t) => t
+                .with_interactions(self.owner_interactions.clone())
+                .with_memory_store(memory_store),
             Err(e) => {
                 self.finish_turn(active, "failed", &e);
                 return TurnOutcome::bridge_failure(
@@ -6803,6 +6809,224 @@ mod tests {
         assert!(
             matches!(outcome.disposition, TurnDisposition::Failed { .. }),
             "post-answer Unavailable authority must fail instead of cancelling: {outcome:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reserved2_harness_turn_shares_one_memory_store_across_recall_tools_and_hit_count() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned()
+        }
+
+        let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console_port = console_listener.local_addr().unwrap().port();
+        let console_srv = tokio::spawn(async move {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), console_listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = read_http_body(&mut socket).await;
+            let body = "null";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_port = model_listener.local_addr().unwrap().port();
+        let model_srv = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            let tool_calls = vec![
+                json!({
+                    "index": 0,
+                    "id": "call-mem-write",
+                    "type": "function",
+                    "function": {
+                        "name": "memory_write",
+                        "arguments": json!({"key": "group:42", "token": "", "content": "turn tool added note", "kind": "fact", "subject": "tool-note"}).to_string()
+                    }
+                }),
+                json!({
+                    "index": 1,
+                    "id": "call-mem-search",
+                    "type": "function",
+                    "function": {
+                        "name": "memory_search",
+                        "arguments": json!({"key": "group:42", "token": "", "query": "turn tool added note"}).to_string()
+                    }
+                }),
+            ];
+            let sse_1 = {
+                let c1 = json!({"id":"fake-352","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":tool_calls},"finish_reason":null}]});
+                let c2 = json!({"id":"fake-352","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}});
+                let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+            };
+            let sse_2 = {
+                let c1 = json!({"id":"fake-352","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
+                let c2 = json!({"id":"fake-352","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":2,"total_tokens":20}});
+                let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+            };
+            for response in [sse_1, sse_2] {
+                let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                requests.push(read_http_body(&mut socket).await);
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+            requests
+        });
+
+        let fix = EngineFixture::new(
+            "352-single-store",
+            "reserved2",
+            json!({
+                "consoleToken": "synthetic-console-token-352",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]},
+                "harness": {"model": "fake-m", "summaries": false},
+                "memory": {"enabled": true}
+            }),
+        );
+        std::fs::write(
+            fix.root.join("dependencies.json"),
+            json!({
+                "model": format!("http://127.0.0.1:{model_port}"),
+                "onebot": "http://127.0.0.1:1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(fix.root.join("config/harness-api-key"), "synthetic-api-key-352").unwrap();
+        let key = "group:42";
+        let token = crate::social_state::ensure_or_rotate(&fix.context, key, false).unwrap();
+        crate::conversation_state::update_raw(&fix.context, |state| {
+            state["conversations"][key]["unread"] = json!([{"text": "recalled seed memory"}]);
+            Ok(())
+        })
+        .unwrap();
+        let cfg = fix.cfg();
+        let seed_id = {
+            let seed_store = crate::memory::open_store(&fix.context, &cfg).unwrap();
+            seed_store
+                .for_reader(key)
+                .write(&crate::memory::NewMemory {
+                    owner_type: "session",
+                    scope: Some("group"),
+                    kind: "fact",
+                    subject: Some("seed"),
+                    content: "recalled seed memory",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.8,
+                })
+                .unwrap()
+                .id
+        };
+
+        let ctx = RuntimeContext::from_root(&fix.root)
+            .unwrap()
+            .with_console_port(console_port);
+        let probe = crate::memory::install_open_probe(&ctx);
+        let engine = TurnEngine::new(&ctx, &cfg, true).unwrap();
+        let outcome = engine
+            .run(TurnRequest {
+                key: key.into(),
+                reason: "atMention".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: cfg.clone(),
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: "wake".into(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    dispatch_token: Some(token),
+                    dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+                cli_provider: None,
+            })
+            .await;
+
+        let _ = console_srv.await;
+        let requests = model_srv.await.unwrap();
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Completed { .. }),
+            "expected completed turn: {outcome:?}"
+        );
+        assert!(
+            requests[0].contains("recalled seed memory"),
+            "wake prompt must include recalled seed memory: {}",
+            requests[0]
+        );
+        let req2: Value = serde_json::from_str(&requests[1]).unwrap();
+        let tool_replies: Vec<&str> = req2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert_eq!(tool_replies.len(), 2, "expected 2 tool responses: {req2}");
+        assert!(
+            tool_replies[0].contains("已记住"),
+            "memory_write tool must succeed: {}",
+            tool_replies[0]
+        );
+        assert!(
+            tool_replies[1].contains("turn tool added note"),
+            "in-turn memory_search must find memory written by memory_write: {}",
+            tool_replies[1]
+        );
+        let opens = probe.opens();
+        drop(probe);
+        let verify_store = crate::memory::open_store(&ctx, &cfg).unwrap();
+        let recalled_hits = crate::memory::recall(
+            &verify_store.for_reader(key),
+            "recalled seed memory",
+            None,
+            5,
+            &[],
+        )
+        .unwrap();
+        let seed_row = recalled_hits.iter().find(|h| h.id == seed_id).unwrap();
+        assert_eq!(seed_row.hits, 1, "delivery must count one hit on recalled seed memory");
+        assert_eq!(
+            opens, 1,
+            "reserved2 harness turn must open MemoryStore once across recall, memory tools, and hit count"
         );
     }
 }

@@ -464,28 +464,48 @@ mod tests {
         (root, context)
     }
 
-    fn cli_recall_fixture(tag: &str) -> (PathBuf, RuntimeContext, rusqlite::Connection) {
+    fn cli_recall_fixture(tag: &str) -> (PathBuf, RuntimeContext, crate::memory::MemoryStore) {
         let (root, context) = isolated_fixture(tag);
-        let conn = crate::memory::open_ready_for_runtime(&context).unwrap();
-        crate::memory::write_memory(&conn, &crate::memory::MemoryInput {
-            owner_type: "session", owner_id: "group:42", scope: "group", kind: "fact", subject: None,
-            content: "recalled fixture memory", tags: None, source: "fixture", importance: 0.5,
-        }).unwrap();
-        (root, context, conn)
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        store
+            .for_reader("group:42")
+            .write(&crate::memory::NewMemory {
+                owner_type: "session",
+                scope: Some("group"),
+                kind: "fact",
+                subject: None,
+                content: "recalled fixture memory",
+                tags: None,
+                source: "fixture",
+                importance: 0.5,
+            })
+            .unwrap();
+        (root, context, store)
     }
 
-    fn recall_hits_of(conn: &rusqlite::Connection) -> i64 {
-        conn.query_row("SELECT SUM(hits) FROM memory", [], |row| row.get(0)).unwrap()
+    fn recall_hits_of(store: &crate::memory::MemoryStore) -> i64 {
+        crate::memory::recall(
+            &store.for_reader("group:42"),
+            "recalled fixture memory",
+            None,
+            5,
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|h| h.hits)
+        .sum()
     }
 
     #[test]
     fn a_cli_fallback_that_fails_delivers_nothing_and_counts_no_recall_hit() {
-        let (root, context, conn) = cli_recall_fixture("cli-recall-failed");
+        let (root, context, store) = cli_recall_fixture("cli-recall-failed");
         let cfg = json!({"backends":{"list":[{"id":"fixture-cli","kind":"cli","cmd":"definitely-not-a-real-command-xyz"}]}});
         assert!(crate::backend::cli_fallback_by_id_with_runtime(&context, &cfg, "fixture-cli", "group:42", "prompt", 5).is_err());
         assert!(crate::backend::cli_fallback_by_id_with_runtime(&context, &json!({}), "fixture-cli", "group:42", "prompt", 5).is_err());
-        assert_eq!(recall_hits_of(&conn), 0);
-        drop(conn);
+        assert_eq!(recall_hits_of(&store), 0);
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 
