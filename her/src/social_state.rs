@@ -4,6 +4,7 @@
 //! HTTP routes in `console.rs` and `console_access.rs` act as adapters over this module,
 //! translating `SocialError` into HTTP status codes and messages at the transport boundary.
 
+use crate::config::Mode;
 use crate::console_auth::credential_eq;
 use crate::conversation_state::{
     acquire as gate_acquire, acquire_config_gate as config_gate_acquire,
@@ -449,32 +450,29 @@ pub(crate) fn normalize_owner(value: Option<&Value>) -> Result<Value, SocialErro
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(Value::Null);
     };
-    let text = js_string(value);
-    let text = js_trim(&text);
-    if text.is_empty() {
-        return Ok(Value::Null);
+    if let Value::String(text) = value {
+        let trimmed = js_trim(text);
+        if trimmed.is_empty() {
+            return Ok(Value::Null);
+        }
+        if let Some(owner) = crate::config::OwnerId::parse_str(trimmed) {
+            return Ok(json!(owner.as_i64()));
+        }
+    } else if let Some(owner) = crate::config::OwnerId::from_json(value) {
+        return Ok(json!(owner.as_i64()));
     }
-    let invalid = || SocialError::BadInput("ownerQQ 必须是 QQ 号（正整数）".to_string());
-    if !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(invalid());
-    }
-    let number: f64 = text.parse().map_err(|_| invalid())?;
-    if number <= 0.0 || number > 9_007_199_254_740_991.0 {
-        return Err(invalid());
-    }
-    Ok(json!(number as i64))
+    Err(SocialError::BadInput("ownerQQ 必须是 QQ 号（正整数）".to_string()))
 }
 
 pub(crate) fn owner_of(cfg: &Value) -> Value {
-    normalize_owner(cfg.get("ownerQQ")).unwrap_or(Value::Null)
+    crate::config::owner_id(cfg)
+        .map(|id| json!(id.as_i64()))
+        .unwrap_or(Value::Null)
 }
 
-/// The configured owner's private conversation (`private:<ownerQQ>`), if `ownerQQ` is a positive integer.
+/// The configured owner's private conversation (`private:<ownerQQ>`), if `ownerQQ` is valid.
 pub(crate) fn owner_conversation(cfg: &Value) -> Option<String> {
-    cfg.get("ownerQQ")
-        .and_then(Value::as_i64)
-        .filter(|id| *id > 0)
-        .map(|qq| format!("private:{qq}"))
+    crate::config::owner_id(cfg).map(|id| id.conversation_key())
 }
 
 pub(crate) fn policy_list(cfg: &Value, root: &str, kind: &str) -> Option<Vec<String>> {
@@ -570,10 +568,9 @@ pub(crate) fn key_in_allowlist(cfg: &Value, key: &str) -> bool {
 }
 
 /// Whether `key` may act in `mode` under `cfg` (`closed-agent`: owner only; others: allow/deny policy).
-pub(crate) fn access_allowed(cfg: &Value, mode: &str, key: &str) -> bool {
-    if mode == "closed-agent" {
-        let owner = cfg.get("ownerQQ").map(js_string).unwrap_or_default();
-        return key == format!("private:{owner}");
+pub(crate) fn access_allowed(cfg: &Value, mode: Mode, key: &str) -> bool {
+    if mode == Mode::ClosedAgent {
+        return crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key));
     }
     session_allowed(cfg, key)
 }
@@ -607,7 +604,7 @@ pub(crate) fn approved_group_allowed(cfg: &Value, key: &str, message: &str) -> b
 pub(crate) fn reserved2_menu_tool(cfg: &Value, key: Option<&str>, name: &str) -> bool {
     if name.starts_with("qq_")
         && name != "qq_status"
-        && cfg.pointer("/socialV2/enabled").and_then(Value::as_bool) == Some(false)
+        && !crate::config::social_v2_enabled(cfg)
     {
         return false;
     }
@@ -696,19 +693,15 @@ pub(crate) fn social_v1_spread(value: Option<&Value>) -> serde_json::Map<String,
 
 // ── Mode & role-state authority ──────────────────────────────────────────────────────────────────
 
-pub(crate) fn normalize_mode(raw: &str) -> Option<&'static str> {
-    crate::config::normalize_mode(raw)
-}
-
-/// Active mode (`chat`, `reserved`, `reserved2`, `closed-agent`), defaulting to `"reserved2"` when unreadable.
-pub(crate) fn mode(context: &RuntimeContext) -> String {
-    mode_checked(context).unwrap_or_else(|_| "reserved2".to_string())
+/// Active mode (`Mode::Chat`, `Mode::Reserved`, `Mode::Reserved2`, `Mode::ClosedAgent`), defaulting to `Mode::Reserved2` when unreadable.
+pub(crate) fn mode(context: &RuntimeContext) -> Mode {
+    mode_checked(context).unwrap_or_default()
 }
 
 /// Validate the JSON text of a runtime's `mode.json` snapshot.
-pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<String, SocialError> {
+pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<Mode, SocialError> {
     let Some(text) = raw else {
-        return Ok("reserved2".to_string());
+        return Ok(Mode::Reserved2);
     };
     let value: Value = serde_json::from_str(text)
         .map_err(|_| SocialError::Storage("runtime mode is invalid".to_string()))?;
@@ -716,16 +709,15 @@ pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<String, SocialErro
         return Err(SocialError::Storage("runtime mode is invalid".to_string()));
     };
     match object.get("mode") {
-        Some(Value::String(raw)) => Ok(normalize_mode(raw)
-            .map(str::to_string)
-            .unwrap_or_else(|| raw.clone())),
-        None => Ok("reserved2".to_string()),
+        Some(Value::String(raw)) => Mode::parse(raw)
+            .ok_or_else(|| SocialError::Storage("runtime mode is invalid".to_string())),
+        None => Ok(Mode::Reserved2),
         Some(_) => Err(SocialError::Storage("runtime mode is invalid".to_string())),
     }
 }
 
 /// Active mode, failing explicitly when the selected runtime's `mode.json` is unreadable or invalid.
-pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<String, SocialError> {
+pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<Mode, SocialError> {
     let text = context
         .read_optional_text(RuntimeArea::Data, "mode.json")
         .map_err(|_| SocialError::Storage("runtime mode is unavailable".to_string()))?;
@@ -751,28 +743,22 @@ pub(crate) fn set_mode_with(
     preset: Option<&Value>,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
-    if normalize_mode(raw_mode.trim()).is_none() {
-        return Err(SocialError::BadInput(
-            "无效的运行模式：mode 仅允许设为 chat、reserved、reserved2 或 closed-agent 之一（若传入 simulation 则等效于二代模式）"
-                .to_string(),
-        ));
-    }
-    let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    set_mode_isolated_locked(context, raw_mode, preset, stopper)
-}
-
-pub(crate) fn set_mode_isolated_locked(
-    context: &RuntimeContext,
-    raw_mode: &str,
-    preset: Option<&Value>,
-    stopper: &dyn SessionStopper,
-) -> Result<Value, SocialError> {
-    let Some(normalized) = normalize_mode(raw_mode.trim()) else {
+    let Some(mode) = Mode::parse(raw_mode.trim()) else {
         return Err(SocialError::BadInput(
             "无效的运行模式：mode 仅允许设为 chat、reserved、reserved2 或 closed-agent 之一（若传入 simulation 则等效于二代模式）"
                 .to_string(),
         ));
     };
+    let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
+    set_mode_isolated_locked(context, mode, preset, stopper)
+}
+
+pub(crate) fn set_mode_isolated_locked(
+    context: &RuntimeContext,
+    mode: Mode,
+    preset: Option<&Value>,
+    stopper: &dyn SessionStopper,
+) -> Result<Value, SocialError> {
     let existing = match context
         .read_optional_text(RuntimeArea::Data, "mode.json")
         .map_err(|_| SocialError::Unavailable("runtime mode is unavailable".to_string()))?
@@ -795,8 +781,12 @@ pub(crate) fn set_mode_isolated_locked(
             .unwrap_or("")
             .to_string(),
     };
-    let changed = existing.get("mode").and_then(Value::as_str) != Some(normalized)
-        || (normalized == "closed-agent"
+    let existing_mode = existing
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(Mode::parse);
+    let changed = existing_mode != Some(mode)
+        || (mode == Mode::ClosedAgent
             && existing
                 .get("closedAgentPreset")
                 .and_then(Value::as_str)
@@ -824,7 +814,7 @@ pub(crate) fn set_mode_isolated_locked(
         journal
             .mark_handled(&keys, now_ms())
             .map_err(SocialError::Unavailable)?;
-        if existing["mode"] == "reserved" && normalized != "reserved" {
+        if existing_mode == Some(Mode::Reserved) && mode != Mode::Reserved {
             crate::reserved::retire_mode_state(context).map_err(SocialError::Unavailable)?;
         }
     }
@@ -839,7 +829,7 @@ pub(crate) fn set_mode_isolated_locked(
         }
     }
     let next = json!({
-        "mode": normalized,
+        "mode": mode,
         "closedAgentPreset": preset_str,
         "revision": revision,
     });
@@ -858,10 +848,10 @@ pub(crate) fn set_mode_isolated_locked(
     for (key, session) in retired {
         let _ = stopper.stop_and_archive(context, &cfg, &key, &session);
     }
-    crate::safe_println!("[console] 选定运行环境的模式已设置为 {normalized}");
+    crate::safe_println!("[console] 选定运行环境的模式已设置为 {mode}");
     Ok(json!({
         "ok": true,
-        "mode": normalized,
+        "mode": mode,
         "closedAgentPreset": preset_str,
     }))
 }
@@ -907,11 +897,8 @@ pub(crate) fn silent_blocks_send(
     key: &str,
 ) -> Result<bool, SocialError> {
     let state = role_state(context)?;
-    let owner_key = format!(
-        "private:{}",
-        cfg.get("ownerQQ").and_then(Value::as_i64).unwrap_or(0)
-    );
-    Ok(state.get("mode").and_then(Value::as_str) == Some("silent") && key != owner_key)
+    let is_owner = crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key));
+    Ok(state.get("mode").and_then(Value::as_str) == Some("silent") && !is_owner)
 }
 
 // ── Token & generation authority ─────────────────────────────────────────────────────────────────
@@ -1037,7 +1024,7 @@ pub(crate) fn authorize_read(
         }));
     }
     let current_mode = mode_checked(context)?;
-    if !positive_id(id) || !access_allowed(cfg, &current_mode, &key) {
+    if !positive_id(id) || !access_allowed(cfg, current_mode, &key) {
         return Err(SocialError::Forbidden(
             "当前运行模式下无权查看此会话".to_string(),
         ));
@@ -1380,7 +1367,7 @@ pub(crate) fn rearm_interrupted_reserved2_wake_for_token(
     expected_token: Option<&str>,
 ) -> Result<(), String> {
     if !inbound_admitted(cfg, key)
-        || mode_checked(context).map_err(String::from)? != "reserved2"
+        || mode_checked(context).map_err(String::from)? != Mode::Reserved2
     {
         return Ok(());
     }
@@ -1501,11 +1488,8 @@ pub(crate) fn record_reserved2_incoming(
             ] {
                 conv.set_field(field, json!(0));
             }
-            let recent_limit = cfg
-                .pointer("/socialV2/context/recentLimit")
-                .and_then(Value::as_u64)
-                .filter(|n| *n > 0)
-                .unwrap_or(100) as usize;
+            let limits = crate::config::social_v2(cfg).context;
+            let recent_limit = limits.recent_limit;
             let mut recent = conv
                 .field("recentMessages")
                 .and_then(Value::as_array)
@@ -1516,11 +1500,7 @@ pub(crate) fn record_reserved2_incoming(
                 recent.drain(..recent.len() - recent_limit);
             }
             conv.set_field("recentMessages", Value::Array(recent));
-            let unread_limit = cfg
-                .pointer("/socialV2/context/unreadLimit")
-                .and_then(Value::as_u64)
-                .filter(|n| *n > 0)
-                .unwrap_or(30) as usize;
+            let unread_limit = limits.unread_limit;
             let unread_msg =
                 crate::conversation_state::UnreadMessage::from_value(&message).unwrap_or_default();
             conv.push_unread(unread_msg, unread_limit);
@@ -1577,9 +1557,9 @@ fn claim_reserved2_wake_inner(
             if !inbound_admitted(&cfg, key) {
                 return Err((403, WAKE_ACCESS_REFUSED.to_string()));
             }
-            if mode(context) != "reserved2"
+            if mode(context) != Mode::Reserved2
                 || doc.paused()
-                || cfg.pointer("/socialV2/enabled") == Some(&json!(false))
+                || !crate::config::social_v2_enabled(&cfg)
             {
                 return Err((403, WAKE_SUSPENDED.to_string()));
             }
@@ -1874,15 +1854,10 @@ pub(crate) fn claim_first_wake(
     cfg: &Value,
     key: &str,
 ) -> Result<bool, SocialError> {
-    if cfg
-        .get("socialV2")
-        .and_then(|s| s.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
+    if !crate::config::social_v2_enabled(cfg) {
         return Ok(false);
     }
-    if mode_checked(context)? != "reserved2" {
+    if mode_checked(context)? != Mode::Reserved2 {
         return Ok(false);
     }
     let pending = |doc: &crate::conversation_state::SocialDocument| -> bool {
@@ -1930,7 +1905,7 @@ pub(crate) fn queue_admin_wake(
         return Err(SocialError::BadInput("key 不能为空".to_string()));
     }
     let current_mode = mode_checked(context)?;
-    if current_mode != "reserved2" {
+    if current_mode != Mode::Reserved2 {
         return Err(SocialError::Forbidden(
             "当前接口仅限 reserved2 模式调用".to_string(),
         ));
@@ -1938,7 +1913,7 @@ pub(crate) fn queue_admin_wake(
     let Some((_, id)) = key_parts(&key) else {
         return Err(SocialError::BadInput(KEY_FORMAT_ERROR.to_string()));
     };
-    if !positive_id(id) || !access_allowed(cfg, &current_mode, &key) {
+    if !positive_id(id) || !access_allowed(cfg, current_mode, &key) {
         return Err(SocialError::Forbidden(
             "目标会话未被当前运行模式放行".to_string(),
         ));
@@ -1949,14 +1924,14 @@ pub(crate) fn queue_admin_wake(
     let (first, effective) = ConversationState::for_runtime(context)
         .update_or_init(&canonical, |conversation| {
             let current_mode = mode_checked(context).map_err(SocialError::into_http)?;
-            if current_mode != "reserved2" {
+            if current_mode != Mode::Reserved2 {
                 return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
             }
             let fresh = context.load_config().map_err(|e| (503, e.to_string()))?;
             if !still_authorized(&fresh) {
                 return Err((401, "console credential was revoked".to_string()));
             }
-            if !access_allowed(&fresh, &current_mode, &key) {
+            if !access_allowed(&fresh, current_mode, &key) {
                 return Err((403, "目标会话未被当前运行模式放行".to_string()));
             }
             let first = conversation
@@ -2073,10 +2048,10 @@ fn reset_selected_session_record(
                 .unwrap_or(Value::Null);
             if let Some(expected) = guard {
                 let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
-                if mode(context) != "reserved2"
+                if mode(context) != Mode::Reserved2
                     || doc.paused()
                     || !inbound_admitted(&cfg, key)
-                    || cfg.pointer("/socialV2/enabled") == Some(&json!(false))
+                    || !crate::config::social_v2_enabled(&cfg)
                     || [
                         "agentToken",
                         "lastIncomingAt",
@@ -2541,8 +2516,8 @@ fn candidate_keys(
             }
         }
     }
-    if let Some(owner) = owner_of(before).as_i64() {
-        keys.push(format!("private:{owner}"));
+    if let Some(owner) = crate::config::owner_id(before) {
+        keys.push(owner.conversation_key());
     }
     match recorded_stops(context) {
         Ok(stops) => keys.extend(stops.into_iter().map(|(key, _)| key)),
@@ -2563,8 +2538,8 @@ fn access_policy(cfg: &Value) -> Value {
     Value::Object(policy)
 }
 
-fn admits_unlisted(cfg: &Value, current_mode: &str) -> bool {
-    current_mode != "closed-agent"
+fn admits_unlisted(cfg: &Value, current_mode: Mode) -> bool {
+    current_mode.is_companion()
         && cfg.get("allowAllWhenEmpty").and_then(Value::as_bool) == Some(true)
         && ["group", "private"]
             .iter()
@@ -2715,7 +2690,7 @@ fn revoke_key_with(
 struct ReconcileRequest<'a> {
     before: &'a Value,
     after: &'a Value,
-    mode: &'a str,
+    mode: Mode,
     why: &'a str,
     cfg: &'a Value,
     entry: Option<&'a str>,
@@ -2728,7 +2703,7 @@ fn reconcile_policies(
     tracker: &Arc<StopTracker>,
     stopper: &Arc<dyn SessionStopper>,
 ) -> (Vec<String>, Vec<String>) {
-    let owner_changed = req.mode == "closed-agent" && owner_of(req.before) != owner_of(req.after);
+    let owner_changed = req.mode == Mode::ClosedAgent && owner_of(req.before) != owner_of(req.after);
     let (mut keys, mut failures) = candidate_keys(context, req.before, req.after);
     keys.extend(req.targets.iter().cloned());
     keys.sort();
@@ -3009,7 +2984,7 @@ pub(crate) fn finish_access_change_with(
         &ReconcileRequest {
             before,
             after,
-            mode: &current_mode,
+            mode: current_mode,
             why,
             cfg: after,
             entry: pending.as_deref(),
@@ -3053,7 +3028,7 @@ fn finish_pending_revocations_locked(
         let why = entry["why"].as_str().unwrap_or("access-revoked").to_string();
         let entry_mode = entry["mode"]
             .as_str()
-            .map(str::to_string)
+            .and_then(Mode::parse)
             .unwrap_or_else(|| mode(context));
         let targets = entry_targets(entry);
         let (keys, entry_failures) = reconcile_policies(
@@ -3061,7 +3036,7 @@ fn finish_pending_revocations_locked(
             &ReconcileRequest {
                 before: &entry["before"],
                 after: &entry["after"],
-                mode: &entry_mode,
+                mode: entry_mode,
                 why: &why,
                 cfg: &current,
                 entry: Some(id),
@@ -3329,7 +3304,10 @@ mod tests {
             owner_conversation(&json!({ "ownerQQ": 10001 })).as_deref(),
             Some("private:10001")
         );
-        assert_eq!(owner_conversation(&json!({ "ownerQQ": "1" })), None);
+        assert_eq!(
+            owner_conversation(&json!({ "ownerQQ": "1" })).as_deref(),
+            Some("private:1")
+        );
         assert_eq!(owner_conversation(&json!({ "ownerQQ": 1.5 })), None);
         assert_eq!(owner_conversation(&json!({ "ownerQQ": 0 })), None);
         assert_eq!(owner_conversation(&json!({ "ownerQQ": "bad" })), None);
@@ -3349,8 +3327,8 @@ mod tests {
         assert!(!inbound_admitted(&cfg, "group:100"));
         assert!(!inbound_admitted(&cfg, "group:43"));
         assert_eq!(admitted_ids(&cfg, "group"), vec!["42".to_string()]);
-        assert!(access_allowed(&cfg, "closed-agent", "private:7001"));
-        assert!(!access_allowed(&cfg, "closed-agent", "group:42"));
+        assert!(access_allowed(&cfg, Mode::ClosedAgent, "private:7001"));
+        assert!(!access_allowed(&cfg, Mode::ClosedAgent, "group:42"));
         assert!(approved_group_allowed(&cfg, "group:42", "hello"));
         assert!(!approved_group_allowed(&cfg, "private:7001", "hello"));
         assert!(!approved_group_allowed(&cfg, "group:042", "hello"));
@@ -3414,7 +3392,7 @@ mod tests {
         let stopper = FakeStopper::new(true);
         let reply = set_mode_with(&context, "simulation", None, &*stopper).unwrap();
         assert_eq!(reply["mode"], "reserved2");
-        assert_eq!(mode_checked(&context).unwrap(), "reserved2");
+        assert_eq!(mode_checked(&context).unwrap(), Mode::Reserved2);
 
         let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), &*stopper)
             .unwrap();
@@ -3919,5 +3897,26 @@ mod tests {
         let wc = context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"].clone();
         assert_eq!(wc["infinite"], true, "operator-cancelled infinite plan must stay infinite: true");
         assert!(wc["sleepUntil"].is_null(), "operator-cancelled infinite plan must keep sleepUntil null");
+    }
+
+    #[test]
+    fn t75_mode_and_owner_boundary_reject_invalid_and_unify_canonical_owner() {
+        assert!(
+            validate_mode_text(Some(r#"{"mode":"bogus"}"#)).is_err(),
+            "unknown mode string in mode.json must fail closed"
+        );
+        assert_eq!(
+            owner_conversation(&json!({ "ownerQQ": " 424242 " })).as_deref(),
+            Some("private:424242"),
+            "numeric string ownerQQ must resolve through the canonical owner reader"
+        );
+        assert!(
+            !access_allowed(&json!({"ownerQQ": 0}), Mode::ClosedAgent, "private:0"),
+            "zero ownerQQ must never admit private:0 in closed-agent"
+        );
+        assert!(
+            !access_allowed(&json!({}), Mode::ClosedAgent, "private:"),
+            "missing ownerQQ must never admit private: in closed-agent"
+        );
     }
 }

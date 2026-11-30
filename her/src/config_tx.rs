@@ -18,7 +18,7 @@ use crate::runtime::{RuntimeArea, RuntimeContext};
 use crate::social_state::{
     self, begin_access_change, canonical_key, config_write_error, default_stopper,
     finish_access_change, finish_access_change_with, finish_pending_before_change,
-    finish_pending_before_change_with, forget_access_change, js_id_list, js_string, js_string_or,
+    finish_pending_before_change_with, forget_access_change, js_id_list, js_string_or,
     live_restart, normalize_owner, normalized_id, policy_list, raw_config_for_write,
     raw_config_object, reconcile_default_wake_configs, SessionStopper, SocialError, StopTracker,
 };
@@ -675,11 +675,9 @@ pub(crate) fn commit_whitelist_with(
         "[console] 控制台已更新访问名单（群聊: {}，私聊: {}，管理端: {}）{}",
         if groups.is_empty() { "无" } else { &groups },
         if private.is_empty() { "无" } else { &private },
-        if file["ownerQQ"].is_null() {
-            "未设置".to_string()
-        } else {
-            js_string(&file["ownerQQ"])
-        },
+        crate::config::owner_id(&file)
+            .map(|id| id.as_str().to_string())
+            .unwrap_or_else(|| "未设置".to_string()),
         if retired.is_empty() {
             String::new()
         } else {

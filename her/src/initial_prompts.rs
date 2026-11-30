@@ -16,7 +16,6 @@ use serde_json::{json, Map, Value};
 use std::sync::Mutex;
 
 pub const FILE: &str = "initial-prompts.json";
-const DEFAULT_MAX: i64 = 2000;
 
 /// Serializes read-modify-write cycles inside one process (the console is one process).
 static SAVE_GATE: Mutex<()> = Mutex::new(());
@@ -86,14 +85,7 @@ pub fn normalize_text(raw: &str) -> String {
 
 /// `socialV2.initialPromptMaxChars`, clamped to 100..=8000 (default 2000).
 pub fn max_chars(cfg: &Value) -> usize {
-    let n = cfg
-        .get("socialV2")
-        .and_then(|v| v.get("initialPromptMaxChars"))
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .map(|n| n.round() as i64)
-        .unwrap_or(DEFAULT_MAX);
-    n.clamp(100, 8000) as usize
+    crate::config::social_v2(cfg).initial_prompt_max_chars
 }
 
 fn number(value: Option<&Value>) -> i64 {

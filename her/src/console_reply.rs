@@ -31,13 +31,7 @@ pub(super) fn urgent(cfg: &Value, key: &str, conv: &Value) -> bool {
         .find(|m| m["isSelf"] != true && m["quietNeutral"] != true);
     conv["lastReplyUrgent"] == true
         || latest.is_some_and(|m| m["isOwner"] == true || m["atSelf"] == true)
-        || key
-            == format!(
-                "private:{}",
-                cfg.get("ownerQQ")
-                    .map(crate::aux_text::js_string)
-                    .unwrap_or_default()
-            )
+        || crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key))
 }
 
 /// xorshift64*, seeded with OS entropy in production and explicitly in seam tests.
@@ -227,7 +221,7 @@ pub(super) fn hold(
     baseline: &Value,
     previous_sent: Option<i64>,
 ) -> Result<Option<Value>, (u16, String)> {
-    if current_mode_for(context)? != "reserved2" {
+    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
         return Ok(None);
     }
     send_guard_for(context, cfg, key, epoch, policy, tool)?;

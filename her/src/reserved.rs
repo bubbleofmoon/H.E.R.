@@ -359,7 +359,7 @@ impl Authority {
     }
     pub fn check_generation(&self, context: &RuntimeContext, key: &str) -> Result<(), String> {
         let cfg = context.load_config().map_err(|e| e.to_string())?;
-        if crate::social_state::mode(context) != "reserved"
+        if crate::social_state::mode(context) != crate::config::Mode::Reserved
             || mode_stamp(context)? != self.mode
             || (config(&cfg)["enabled"] != false) != self.social
             || !chat::allowed_key(&cfg, key)
@@ -583,7 +583,7 @@ impl Hub {
             return Ok(());
         }
         self.sync_mode().await?;
-        if crate::social_state::mode(&self.context) != "reserved" {
+        if crate::social_state::mode(&self.context) != crate::config::Mode::Reserved {
             return Ok(());
         }
         let mut res = chat::GroupResolver {
@@ -595,7 +595,8 @@ impl Hub {
         };
         let text = chat::segments_to_text(&inb.message, &mut res, true);
         let plain = chat::segments_to_text(&inb.message, &mut res, false);
-        let owner = inb.user_id.to_string() == chat::owner_qq(&cfg);
+        let sender_str = inb.user_id.to_string();
+        let owner = crate::config::owner_id(&cfg).is_some_and(|id| id.matches_sender(&sender_str));
         let role = crate::social_state::role_state(&self.context)?;
         if plain.is_empty() && text.is_empty() || role["mode"] == "silent" && !owner {
             if !(plain.is_empty() && text.is_empty()) {
@@ -710,7 +711,7 @@ impl Hub {
                 chat::send_delay_ms(&cfg),
                 &|| {
                     let current = self.context.load_config().map_err(|e| e.to_string())?;
-                    if crate::social_state::mode(&self.context) != "reserved"
+                    if crate::social_state::mode(&self.context) != crate::config::Mode::Reserved
                         || mode_stamp(&self.context)? != self.stamp
                         || !self.allowed(&current, &key)
                     {
@@ -987,7 +988,7 @@ impl Hub {
         }
         let cfg = self.context.load_config().map_err(|e| e.to_string())?;
         let sc = config(&cfg);
-        if crate::social_state::mode(&self.context) != "reserved" {
+        if crate::social_state::mode(&self.context) != crate::config::Mode::Reserved {
             return Ok(());
         }
         let view = crate::model_view::with_blacklist(&self.context, &cfg);

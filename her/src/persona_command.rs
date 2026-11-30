@@ -16,13 +16,16 @@ pub fn is_persona_command(plain: &str) -> bool {
 
 pub fn handle(context: &RuntimeContext, key: &str, sender: &str, plain: &str) -> Result<(), String> {
     let cfg = context.load_config().map_err(str::to_string)?;
-    let administrator = crate::chat::is_owner_key(&cfg, key) && crate::chat::owner_qq(&cfg) == sender;
+    let administrator = crate::config::owner_id(&cfg)
+        .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender));
     // A change commits only while the sender is still the administrator, checked again under the
     // configuration gate (the reply guard below protects only the reply).
     let authority = || -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
         let gate = crate::conversation_state::acquire(context)?;
         let latest = context.load_config().map_err(|_| (503, "configuration unavailable".to_string()))?;
-        if !crate::chat::is_owner_key(&latest, key) || crate::chat::owner_qq(&latest) != sender {
+        if !crate::config::owner_id(&latest)
+            .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
+        {
             return Err((403, "administrator changed".to_string()));
         }
         Ok(Some(gate))
@@ -32,7 +35,9 @@ pub fn handle(context: &RuntimeContext, key: &str, sender: &str, plain: &str) ->
     let guard = || -> Result<(), String> {
         let latest = context.load_config().map_err(str::to_string)?;
         if administrator {
-            if !crate::chat::is_owner_key(&latest, key) || crate::chat::owner_qq(&latest) != sender {
+            if !crate::config::owner_id(&latest)
+                .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
+            {
                 return Err("administrator changed".into());
             }
         } else if !crate::chat::allowed_key(&latest, key) {

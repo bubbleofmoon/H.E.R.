@@ -142,9 +142,9 @@ pub(super) fn wake_snapshot(context: &RuntimeContext, cfg: &Value, body: &str) -
         .transpose()?
         .flatten();
     let doc = ConversationState::for_runtime(context).read_document()?;
-    if current_mode_for(context)? != "reserved2"
+    if current_mode_for(context)? != crate::config::Mode::Reserved2
         || doc.paused()
-        || cfg.pointer("/socialV2/enabled") == Some(&json!(false))
+        || !crate::config::social_v2_enabled(cfg)
         || !crate::social_state::inbound_admitted(cfg, &key)
         || !agent_token_matches_doc(&doc, &key, &token)
     {
@@ -195,21 +195,17 @@ pub(crate) fn build_wake_snapshot_conv(
     key: &str,
     conv_typed: &Conversation,
 ) -> Option<Value> {
-    if cfg.pointer("/socialV2/context/inlineWakeMessages") == Some(&json!(false))
+    let context_cfg = crate::config::social_v2(cfg).context;
+    if !context_cfg.inline_wake_messages
         || (!tool_enabled(cfg, "getUnread") && !tool_enabled(cfg, "getRecent")) {
         return None;
     }
     let unread = conv_typed.unread_values();
     let conv_val = conv_typed.to_value();
     let conv = &conv_val;
-    let bounded = |name: &str, fallback: f64, min: f64, max: f64| {
-        // JS Number(context[name] ?? fallback); retain coerced zero until clamping.
-        cfg.pointer(&format!("/socialV2/context/{name}")).filter(|v| !v.is_null()).map(social_v1_number)
-            .filter(|n| n.is_finite()).unwrap_or(fallback).round().clamp(min, max) as usize
-    };
-    let max_chars = bounded("wakeMaxChars", 6000.0, 500.0, 20000.0);
-    let max_unread = bounded("wakeMessageLimit", 12.0, 1.0, 100.0);
-    let max_recent = bounded("wakeRecentLimit", 4.0, 0.0, 20.0);
+    let max_chars = context_cfg.wake_max_chars;
+    let max_unread = context_cfg.wake_message_limit;
+    let max_recent = context_cfg.wake_recent_limit;
     let mut packet = json!({"messages":[],"recent":[],"unreadCount":unread.len(),"includedUnreadCount":0,"readThroughSeq":through_of_conv(context,key,conv_typed),"partial":!unread.is_empty()});
     let seen_before = receipts_of(context, key, conv);
     let candidate_through = |packet: &Value| {
@@ -365,13 +361,13 @@ pub(super) fn agent_global_denial(req: &Request, cfg: &Value, context: &RuntimeC
             }
             Err(error) => return Some(error),
         }
-        if cfg.get("socialV2").and_then(|s| s.get("enabled")).and_then(Value::as_bool) == Some(false) {
+        if !crate::config::social_v2_enabled(cfg) {
             return Some((403, "二代社交功能已停用，禁止调用 v2 工具".to_string()));
         }
     }
     if path.starts_with("/api/socialV2/") {
         match current_mode_for(context) {
-            Ok(mode) if mode == "reserved2" => {}
+            Ok(crate::config::Mode::Reserved2) => {}
             Ok(_) => return Some((403, "当前接口仅限 reserved2 模式调用".to_string())),
             Err(error) => return Some(error),
         }
@@ -474,7 +470,7 @@ fn send_poke_inner(
     if key.is_empty() {
         return Err((400, "key 不能为空".to_string()));
     }
-    if current_mode_for(context)? != "reserved2" {
+    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
         return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
     }
     let token = headers.get("x-agent-token").cloned().unwrap_or_default();
@@ -496,7 +492,7 @@ fn send_poke_inner(
     let Some((kind, id_s, id)) = parse_key(&key) else {
         return Err((400, KEY_FORMAT_ERROR.to_string()));
     };
-    if !mode_allowed(cfg, "reserved2", &key) {
+    if !mode_allowed(cfg, crate::config::Mode::Reserved2, &key) {
         return Err((403, "当前运行模式无权改动此会话".to_string()));
     }
     if silent_blocks_send(context, cfg, &key)? {
@@ -555,13 +551,7 @@ fn send_poke_inner(
     match outcome {
         Ok(()) => {
             let poke_text = if kind == "group" { format!("[拍一拍] 轻拍了 {target}") } else { "[拍一拍] 轻拍了你".to_string() };
-            let recent_limit = cfg
-                .get("socialV2")
-                .and_then(|s| s.get("context"))
-                .and_then(|c| c.get("recentLimit"))
-                .and_then(Value::as_f64)
-                .filter(|n| *n != 0.0)
-                .unwrap_or(100.0) as usize;
+            let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
             let target_id = if target.is_empty() { id_s.to_string() } else { target.clone() };
             ConversationState::for_runtime(context)
                 .update_existing(&storage_key, |conv| {
@@ -1099,7 +1089,7 @@ fn burst_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<String, 
             return Err((403, "工具未启用：qq_send_burst".to_string()));
         }
     }
-    if current_mode_for(context)? != "reserved2" {
+    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
         return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
     }
     if token.is_empty() {
@@ -1108,7 +1098,7 @@ fn burst_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<String, 
     let Some((kind, id_s, _)) = parse_key(&key) else {
         return Err((400, KEY_FORMAT_ERROR.to_string()));
     };
-    if !mode_allowed(cfg, "reserved2", &key) {
+    if !mode_allowed(cfg, crate::config::Mode::Reserved2, &key) {
         return Err((403, "目标会话未被当前运行模式放行".to_string()));
     }
     if silent_blocks_send(context, cfg, &key)? {
@@ -1176,7 +1166,7 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
         .map(|n| n as i64);
     let key = format!("{}:{}", if is_private { "private" } else { "group" }, target_id);
     let mode = current_mode_for(context)?;
-    if mode == "chat" || mode == "reserved" {
+    if matches!(mode, crate::config::Mode::Chat | crate::config::Mode::Reserved) {
         return Err((403, "该发件接口只在受控直连或二代仿真模式下开放使用".to_string()));
     }
     let doc = ConversationState::for_runtime(context).read_document()?;
@@ -1192,7 +1182,7 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
     if is_reply && !reply_present {
         return Err((400, "replyToMessageId 不能为空".to_string()));
     }
-    if mode == "reserved2" && token.is_empty() {
+    if mode == crate::config::Mode::Reserved2 && token.is_empty() {
         return Err((403, "处于二代仿真态调用该动作时，必须附带对应会话口令".to_string()));
     }
     if !token.is_empty() && !agent_token_ok_for(context, &key, &token)? {
@@ -1208,7 +1198,7 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
     let Some((kind, id_s, _)) = parse_key(&key) else {
         return Err((400, "key 格式无效".to_string()));
     };
-    if !mode_allowed(cfg, &mode, &key) {
+    if !mode_allowed(cfg, mode, &key) {
         return Err((403, "目标会话未被当前运行模式放行".to_string()));
     }
     if reply_present {
@@ -1651,7 +1641,7 @@ pub(super) fn route(caller: &front::VerifiedCaller, req: &Request) -> Option<(u1
 /// administrator fields (owner, allow-lists, activity).
 pub(super) fn finish_status(caller: &front::VerifiedCaller, mut payload: Value) -> Value {
     let context = &caller.context;
-    let mode = current_mode_for(context).unwrap_or_else(|_| "reserved2".to_string());
+    let mode = current_mode_for(context).unwrap_or_default();
     let role = read_role_state(context).unwrap_or_else(|_| json!({}));
     let role_name = role.get("role").cloned().unwrap_or(Value::Null);
     let role_mode = role.get("mode").cloned().unwrap_or_else(|| json!("active"));

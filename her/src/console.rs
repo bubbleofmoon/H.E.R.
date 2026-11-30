@@ -778,7 +778,7 @@ fn authorized_in(context: &RuntimeContext, req: &Request, cfg: &Value) -> bool {
 
 fn handle_status_with_state(cfg: &Value, state: Value) -> Value {
     // QQ IDs may be numbers or strings in the saved config; the public status shape uses strings.
-    let owner = cfg.get("ownerQQ").and_then(|v| v.as_i64()).unwrap_or(0);
+    let owner = crate::config::owner_id(cfg).map(|id| id.as_i64()).unwrap_or(0);
     let ids = |v: Option<Value>| -> Value {
         let arr = v.and_then(|x| x.as_array().cloned()).unwrap_or_default();
         Value::Array(
@@ -940,7 +940,7 @@ pub(crate) fn wake_safety(wc: &Value, now: i64) -> Value {
 
 /// `/api/sessions`：QQ 会话 ↔ DSH 会话映射（JS 的 sessions.json）。
 fn handle_sessions(context: &RuntimeContext, cfg: &Value) -> Value {
-    let owner = cfg.get("ownerQQ").and_then(|v| v.as_i64()).unwrap_or(0);
+    let owner = crate::config::owner_id(cfg);
     let store = context
         .read_optional_text(RuntimeArea::Data, "sessions.json")
         .ok()
@@ -959,11 +959,10 @@ fn handle_sessions(context: &RuntimeContext, cfg: &Value) -> Value {
                         .map(|s| s.to_string())
                 })
                 .unwrap_or_default();
-            let owner_key = format!("private:{owner}");
             out.push(json!({
                 "key": key,
                 "sessionId": sid,
-                "owner": key == &owner_key,
+                "owner": owner.is_some_and(|id| id.matches_conversation(key)),
             }));
         }
     }
@@ -1150,7 +1149,7 @@ fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model
     };
     let none_if_empty = |text: String| if text.is_empty() { Value::Null } else { json!(text) };
     let mode = current_mode_for(context).ok();
-    let role_hint = if mode.as_deref().is_none_or(|mode| mode == "reserved2") {
+    let role_hint = if mode.is_none_or(|mode| mode == crate::config::Mode::Reserved2) {
         crate::prompt::role_hint_v2(context, cfg, key)
     } else {
         crate::prompt::role_hint_v1(context, cfg, key)
@@ -1167,7 +1166,7 @@ fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model
     } else {
         crate::prompt::sticker_parts_with_runtime(context, cfg)
     };
-    let enabled_tools: Vec<Value> = crate::mcp::discovered_tools(cfg, mode.as_deref(), Some(key))
+    let enabled_tools: Vec<Value> = crate::mcp::discovered_tools(cfg, mode, Some(key))
         .into_iter()
         .map(|mut tool| tool["name"].take())
         .collect();
@@ -2585,19 +2584,14 @@ fn social_projection_write_denial_doc(
     let cfg = context
         .load_config()
         .map_err(|_| (503, "runtime config is unavailable".to_string()))?;
-    if cfg
-        .get("socialV2")
-        .and_then(|social| social.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
+    if !crate::config::social_v2_enabled(&cfg) {
         return Err((
             403,
             "二代社交功能已停用，禁止调用 v2 工具".to_string(),
         ));
     }
     match current_mode_for(context) {
-        Ok(mode) if mode == "reserved2" => {}
+        Ok(crate::config::Mode::Reserved2) => {}
         Ok(_) => return Err((403, "当前接口仅限 reserved2 模式调用".to_string())),
         Err(error) => return Err(error),
     }
@@ -2644,16 +2638,11 @@ where
             let fresh_cfg = context
                 .load_config()
                 .map_err(|_| (503, "runtime config is unavailable".to_string()))?;
-            if fresh_cfg
-                .get("socialV2")
-                .and_then(|social| social.get("enabled"))
-                .and_then(Value::as_bool)
-                == Some(false)
-            {
+            if !crate::config::social_v2_enabled(&fresh_cfg) {
                 return Err((403, "二代社交功能已停用，禁止调用 v2 工具".to_string()));
             }
             match current_mode_for(context) {
-                Ok(mode) if mode == "reserved2" => {}
+                Ok(crate::config::Mode::Reserved2) => {}
                 Ok(_) => return Err((403, "当前接口仅限 reserved2 模式调用".to_string())),
                 Err(error) => return Err(error),
             }
@@ -3217,7 +3206,7 @@ fn handle_slang_batch_reject(context: &RuntimeContext, body: &str) -> Result<Val
     Ok(json!({ "ok": true, "rejectedCount": rejected }))
 }
 
-fn current_mode_for(context: &RuntimeContext) -> Result<String, (u16, String)> {
+fn current_mode_for(context: &RuntimeContext) -> Result<crate::config::Mode, (u16, String)> {
     social_state::mode_checked(context).map_err(SocialError::into_http)
 }
 
@@ -5151,7 +5140,7 @@ fn handle_forward_message(
     if id.is_empty() {
         return Err((400, "id 不能为空".to_string()));
     }
-    if current_mode_for(context)? != "reserved2" {
+    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
         return Err((403, "查看合并转发仅对 reserved2 模式开放".to_string()));
     }
     if token.is_empty() {
@@ -5163,13 +5152,7 @@ fn handle_forward_message(
     if !social_v2_projection_session_allowed(cfg, &key) {
         return Err((403, "当前运行模式下无权查看此会话".to_string()));
     }
-    let enabled = cfg
-        .get("socialV2")
-        .and_then(|s| s.get("tools"))
-        .and_then(|t| t.get("getForwardMsg"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    if !enabled {
+    if !tool_enabled(cfg, "getForwardMsg") {
         return Err((403, "工具未启用：qq_get_forward_msg".to_string()));
     }
     let storage_key = projection_storage_key(&key)?;
@@ -5267,18 +5250,10 @@ fn handle_forward_media(
     if !token.is_empty() && !social_v2_projection_session_allowed(cfg, &key) {
         return Err((403, "目标会话未被当前运行模式放行".to_string()));
     }
-    if !token.is_empty() {
-        let enabled = cfg
-            .get("socialV2")
-            .and_then(|s| s.get("tools"))
-            .and_then(|t| t.get("getForwardMsg"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            return Err((403, "工具未启用：qq_get_forward_msg".to_string()));
-        }
+    if !token.is_empty() && !tool_enabled(cfg, "getForwardMsg") {
+        return Err((403, "工具未启用：qq_get_forward_msg".to_string()));
     }
-    if current_mode_for(context)? != "reserved2" {
+    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
         return Err((403, "按需读取媒体仅对 reserved2 模式开放".to_string()));
     }
     if media.is_empty() {
@@ -5304,10 +5279,10 @@ fn handle_images_message(
     }
     let mode = current_mode_for(context)?;
     let token = headers.get("x-agent-token").cloned().unwrap_or_default();
-    if mode == "reserved2" && token.is_empty() {
+    if mode == crate::config::Mode::Reserved2 && token.is_empty() {
         return Err((403, "处于二代仿真态调用该动作时，必须附带对应会话口令".to_string()));
     }
-    if mode == "chat" || mode == "reserved" {
+    if matches!(mode, crate::config::Mode::Chat | crate::config::Mode::Reserved) {
         return Err((
             403,
             "一代模式消息已默认内联图片，按需取图接口仅对 reserved2 模式开放".to_string(),
@@ -5319,16 +5294,8 @@ fn handle_images_message(
     if !social_v2_projection_session_allowed(cfg, &key) {
         return Err((403, "当前运行模式下无权查看此会话".to_string()));
     }
-    if !token.is_empty() || mode == "closed-agent" {
-        let enabled = cfg
-            .get("socialV2")
-            .and_then(|s| s.get("tools"))
-            .and_then(|t| t.get("getImages"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            return Err((403, "工具未启用：qq_get_message_images".to_string()));
-        }
+    if (!token.is_empty() || mode == crate::config::Mode::ClosedAgent) && !tool_enabled(cfg, "getImages") {
+        return Err((403, "工具未启用：qq_get_message_images".to_string()));
     }
     // 找媒体：recentMessages 优先，再 unread（未读可能比最近窗口活得久）
     let storage_key = projection_storage_key(&key)?;
@@ -6064,16 +6031,8 @@ fn handle_self_image(
     if !token.is_empty() && !social_v2_projection_session_allowed(cfg, &key) {
         return Err((403, "目标会话未被当前运行模式放行".to_string()));
     }
-    if !token.is_empty() {
-        let enabled = cfg
-            .get("socialV2")
-            .and_then(|s| s.get("tools"))
-            .and_then(|t| t.get("getSelfImage"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            return Err((403, "工具未启用：qq_get_self_image".to_string()));
-        }
+    if !token.is_empty() && !tool_enabled(cfg, "getSelfImage") {
+        return Err((403, "工具未启用：qq_get_self_image".to_string()));
     }
     let _source = crate::media::admit_source()
         .ok_or_else(|| (500, "读取形象图片失败：（图片获取失败）".to_string()))?;
@@ -6188,7 +6147,7 @@ where
     let token = headers.get("x-agent-token").map(String::as_str).unwrap_or("");
     let _is_agent = sticker_agent_allowed(context, cfg, &key, headers, "sendSticker", "qq_send_sticker")?;
     let mode = current_mode_for(context)?;
-    if mode != "reserved2" {
+    if mode != crate::config::Mode::Reserved2 {
         return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
     }
     if token.is_empty() {
@@ -6509,13 +6468,7 @@ where
                 },
                 "time": used_at,
             }));
-            let recent_limit = cfg
-                .get("socialV2")
-                .and_then(|social| social.get("context"))
-                .and_then(|context| context.get("recentLimit"))
-                .and_then(Value::as_i64)
-                .filter(|limit| *limit > 0)
-                .unwrap_or(100) as usize;
+            let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
             if recent_messages.len() > recent_limit {
                 let excess = recent_messages.len() - recent_limit;
                 recent_messages.drain(0..excess);
@@ -6978,8 +6931,8 @@ fn collect_sticker_guard(context: &RuntimeContext, _cfg: &Value, key: &str, toke
         || !crate::settings::COLLECT_ENABLED.switch(&cfg) { return Err(cancelled()); }
     if let Some(token) = token {
         if doc.paused()
-            || cfg.get("socialV2").and_then(|v| v.get("enabled")).and_then(Value::as_bool) == Some(false)
-            || current_mode_for(context).map_err(|_| cancelled())? != "reserved2" { return Err(cancelled()); }
+            || !crate::config::social_v2_enabled(&cfg)
+            || current_mode_for(context).map_err(|_| cancelled())? != crate::config::Mode::Reserved2 { return Err(cancelled()); }
         if social_projection_agent_denial_doc(&doc, &cfg, key, token, "collectSticker", "qq_collect_sticker").is_some() { return Err(cancelled()); }
     }
     Ok(())
@@ -7137,15 +7090,9 @@ fn finish_send_batch(
     full_success: bool,
     targeting: Option<&Value>,
 ) -> Result<(), (u16, String)> {
-    let timed_reply = current_mode_for(context).unwrap_or_default() == "reserved2";
+    let timed_reply = current_mode_for(context).unwrap_or_default() == crate::config::Mode::Reserved2;
     let sent_at = if timed_reply { now_ms() } else { now };
-    let recent_limit = cfg
-        .get("socialV2")
-        .and_then(|s| s.get("context"))
-        .and_then(|c| c.get("recentLimit"))
-        .and_then(|v| v.as_i64())
-        .filter(|v| *v > 0)
-        .unwrap_or(100) as usize;
+    let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
     let console_token = context.effective_console_token(cfg);
     ConversationState::for_runtime(context).update_document(|doc| {
         let Some(conv_typed) = doc.conversation(key) else {
@@ -7244,7 +7191,7 @@ fn send_guard_for(context: &RuntimeContext, _cfg: &Value, key: &str, epoch: &str
     let doc = ConversationState::for_runtime(context).read_document().map_err(|_| cancelled())?;
     let conv = doc.conversation(key).ok_or_else(cancelled)?;
     if doc.paused()
-        || cfg.get("socialV2").and_then(|s| s.get("enabled")).and_then(Value::as_bool) == Some(false)
+        || !crate::config::social_v2_enabled(cfg)
         || !(if tool_flag == "sendVoice" { voice_http::send_voice_tool_enabled(cfg) } else { tool_enabled(cfg, tool_flag) })
         || !conversation_matches_epoch(&conv, epoch) {
         return Err(cancelled());
@@ -7252,13 +7199,14 @@ fn send_guard_for(context: &RuntimeContext, _cfg: &Value, key: &str, epoch: &str
     let mode = current_mode_for(context).map_err(|_| cancelled())?;
     let allowed = match policy {
         GuardPolicy::ApprovedGroup { authorized, .. } => {
-            mode == "closed-agent"
+            mode == crate::config::Mode::ClosedAgent
                 && key.starts_with("group:")
                 && crate::social_state::inbound_admitted(cfg, key)
                 && authorized()
         }
-        _ => (mode == "reserved2" || (matches!(policy, GuardPolicy::Reserved2OrClosedAgent) && mode == "closed-agent"))
-            && agent::mode_allowed(cfg, &mode, key),
+        _ => (mode == crate::config::Mode::Reserved2
+            || (matches!(policy, GuardPolicy::Reserved2OrClosedAgent) && mode == crate::config::Mode::ClosedAgent))
+            && agent::mode_allowed(cfg, mode, key),
     };
     if !allowed {
         return Err(cancelled());
@@ -7687,18 +7635,10 @@ fn send_message_inner(
     if !token.is_empty() && !session_allowed(cfg, &key) {
         return Err((403, "目标会话未被当前运行模式放行".to_string()));
     }
-    if !token.is_empty() {
-        let enabled = cfg
-            .get("socialV2")
-            .and_then(|s| s.get("tools"))
-            .and_then(|t| t.get("sendMessage"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            return Err((403, "工具未启用：qq_send_message".to_string()));
-        }
+    if !token.is_empty() && !tool_enabled(cfg, "sendMessage") {
+        return Err((403, "工具未启用：qq_send_message".to_string()));
     }
-    if current_mode_for(context)? != "reserved2" {
+    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
         return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
     }
     if token.is_empty() {
@@ -21955,24 +21895,24 @@ pub(super) mod tests {
             !mode_a.exists(),
             "fixture A starts with a missing selected mode file"
         );
-        assert_eq!(current_mode_for(&context_a), Ok("reserved2".to_string()));
-        assert_eq!(current_mode_for(&context_b), Ok("chat".to_string()));
+        assert_eq!(current_mode_for(&context_a), Ok(crate::config::Mode::Reserved2));
+        assert_eq!(current_mode_for(&context_b), Ok(crate::config::Mode::Chat));
 
         std::fs::write(&mode_a, b"{}").unwrap();
         assert_eq!(
             current_mode_for(&context_a),
-            Ok("reserved2".to_string()),
+            Ok(crate::config::Mode::Reserved2),
             "a missing mode member retains the legacy Rust default"
         );
-        let valid_documents: &[(&[u8], &str)] = &[
-            (br#"{"mode":"reserved2"}"#, "reserved2"),
-            (br#"{"mode":"reserved"}"#, "reserved"),
-            (br#"{"mode":"chat"}"#, "chat"),
-            (br#"{"mode":"closed-agent"}"#, "closed-agent"),
+        let valid_documents: &[(&[u8], crate::config::Mode)] = &[
+            (br#"{"mode":"reserved2"}"#, crate::config::Mode::Reserved2),
+            (br#"{"mode":"reserved"}"#, crate::config::Mode::Reserved),
+            (br#"{"mode":"chat"}"#, crate::config::Mode::Chat),
+            (br#"{"mode":"closed-agent"}"#, crate::config::Mode::ClosedAgent),
         ];
         for (document, expected) in valid_documents {
             std::fs::write(&mode_a, *document).unwrap();
-            assert_eq!(current_mode_for(&context_a), Ok((*expected).to_string()));
+            assert_eq!(current_mode_for(&context_a), Ok(*expected));
         }
 
         let config_path_a = root_a.0.join("config/config.json");

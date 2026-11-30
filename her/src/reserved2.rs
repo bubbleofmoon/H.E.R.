@@ -771,9 +771,13 @@ impl Hub {
         // Private messages store sender as `'私聊'` (display names apply only to groups);
         // `record_reserved2_incoming` adds `ownerLabel` for the owner (`String(cfg.ownerQQ ?? '')`).
         let stored_sender = if !is_poke && key.starts_with("private:") { "私聊".to_string() } else { sender.clone() };
-        let owner_qq = cfg.get("ownerQQ").filter(|v| !v.is_null()).map(crate::aux_text::js_string).unwrap_or_default();
-        let is_owner = ev.user_id.map(|id| id.to_string()).is_some_and(|id| id == owner_qq);
-        let owner_label = if is_owner { format!("管理员（ownerQQ {owner_qq}）") } else { String::new() };
+        let owner_id = crate::config::owner_id(&cfg);
+        let is_owner = owner_id.is_some_and(|id| ev.user_id.is_some_and(|u| u == id.as_i64()));
+        let owner_label = match owner_id {
+            Some(id) if is_owner => format!("管理员（ownerQQ {}）", id.as_str()),
+            _ => String::new(),
+        };
+        let owner_qq = owner_id.as_ref().map_or("", crate::config::OwnerId::as_str);
         let neutral = !is_poke && inbound_text::quiet_neutral(&ev.message);
         // Bridge hint for the model, classified against the conversation before this message.
         // An unreadable state only loses the exchange evidence; the message is still recorded.
@@ -806,7 +810,7 @@ impl Hub {
             crate::activity::append(&self.context, &format!("{key} 拍一拍事件：{preview}"));
         }
         let muted = crate::group_mute::active(&self.context, &key).is_some();
-        if muted || state["paused"] == true || cfg.pointer("/socialV2/enabled") == Some(&json!(false)) {
+        if muted || state["paused"] == true || !crate::config::social_v2_enabled(&cfg) {
             if !is_poke && !replayed {
                 crate::activity::append(
                     &self.context,
@@ -838,7 +842,7 @@ impl Hub {
         tr.keywords = crate::wake_words::effective(&self.context, &key, &tr.keywords, &tr.drop_names);
         // Do not even evaluate probability or question triggers for an active conversation.
         // Urgent candidates survive only if no later read covers them before completion.
-        let (mut wake, mut reason) = in_turn_decision(in_turn, at_self, is_owner && ev.post_type == "message", &owner_qq)
+        let (mut wake, mut reason) = in_turn_decision(in_turn, at_self, is_owner && ev.post_type == "message", owner_qq)
             .unwrap_or_else(|| crate::decide(ev, &body, at_self || quote_self, nick, cards, &tr,
                 crate::question::directed(ev, &body, quote_self, conv, &cfg, now)));
         if !in_turn && social_state::claim_first_wake(&self.context, &cfg, &key)? {
@@ -913,7 +917,7 @@ impl Hub {
         // An unreadable ledger cannot prove that an attached turn ended.
         let Ok(turns) = crate::turn_ledger::read_turns(&self.context) else { return Ok(()) };
         let mut running = HashMap::new();
-        if social_state::mode(&self.context) == "reserved2" && !doc.paused() {
+        if social_state::mode(&self.context) == crate::config::Mode::Reserved2 && !doc.paused() {
             for turn in turns.iter().filter(|t| t.reattaching && t.state.is_open()) {
                 let conv = doc.conversation(&turn.key);
                 let token = conv.as_ref().and_then(|c| c.token()).unwrap_or("");
@@ -985,9 +989,9 @@ impl Hub {
         self.drain_rollback_pending();
         self.drain_rearm_pending(&cfg);
         let mut state = self.state()?;
-        let suspended = social_state::mode(&self.context) != "reserved2"
+        let suspended = social_state::mode(&self.context) != crate::config::Mode::Reserved2
             || state["paused"] == true
-            || cfg.pointer("/socialV2/enabled") == Some(&json!(false));
+            || !crate::config::social_v2_enabled(&cfg);
         #[cfg(test)]
         if let Some(hook) = self.tick_snapshot_hook.take() {
             let (done, finished) = tokio::sync::oneshot::channel();
@@ -1020,9 +1024,9 @@ impl Hub {
                 &json!({"ts":now,"key":key,"reason":"settings-invalidated","predicate":predicate}),
             )?;
         }
-        if social_state::mode(&self.context) == "reserved2"
+        if social_state::mode(&self.context) == crate::config::Mode::Reserved2
             && state["paused"] != true
-            && cfg.pointer("/socialV2/enabled") != Some(&json!(false))
+            && crate::config::social_v2_enabled(&cfg)
         {
             if let Some(conversations) = state["conversations"].as_object() {
                 for (key, conv) in conversations {
@@ -1130,7 +1134,7 @@ impl Hub {
                 .and_then(|t| t.as_deref())
                 .unwrap_or("")
                 .to_string();
-            let in_scope = mode_res.as_ref().is_ok_and(|m| m == "reserved2")
+            let in_scope = mode_res.as_ref().is_ok_and(|m| *m == crate::config::Mode::Reserved2)
                 && social_state::inbound_admitted(&cfg, &key)
                 && self.mode_stamp == active.mode_stamp;
             let still_valid = in_scope && current_token == admitted_token;

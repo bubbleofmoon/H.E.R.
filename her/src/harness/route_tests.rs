@@ -151,7 +151,7 @@ async fn reserved2_response_after_cap(response: String, recall: bool) -> (Rig, R
         media: Vec::new(), profile: "reserved2".into(),
         route: ModelRoute::for_conversation(&rig.context, &rig.cfg, key).unwrap(),
         deadline: Duration::from_secs(10),
-        tools: Tools::capture(&rig.context, &rig.cfg, "reserved2", key, &rig.generation).unwrap(),
+        tools: Tools::capture(&rig.context, &rig.cfg, crate::config::Mode::Reserved2, key, &rig.generation).unwrap(),
         limits: rig.limits(),
     }, TurnDelivery { reserved2_budget: Some(budget), recalled, ..Default::default() }).unwrap();
     let (_, result) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, turn.wait()) })
@@ -240,7 +240,7 @@ impl Rig {
                 // As the pipeline builds it (#162): every route test walks the conversation's order.
                 route: ModelRoute::for_conversation(&self.context, &self.cfg, "private:8808").unwrap(),
                 deadline: Duration::from_secs(20),
-                tools: Tools::capture(&self.context, &self.cfg, "closed-agent", "private:8808", &self.generation)
+                tools: Tools::capture(&self.context, &self.cfg, crate::config::Mode::ClosedAgent, "private:8808", &self.generation)
                     .unwrap(),
                 limits: self.limits(),
             })

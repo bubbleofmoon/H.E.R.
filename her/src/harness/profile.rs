@@ -198,17 +198,21 @@ const SLANG_LEARNER: &[&str] = &["web_search", "web_fetch"];
 
 impl Profile {
     /// The profile of a turn the pipeline admitted under `mode` for `conversation`; `None` when no
-    /// profile serves them, which refuses the turn. `mode` is the stored mode name (`chat`,
-    /// `closed-agent`, `reserved`, `reserved2`); an alias or another spelling has no profile.
-    pub(crate) fn of_conversation(cfg: &Value, mode: &str, conversation: &str) -> Option<Self> {
+    /// profile serves them, which refuses the turn.
+    pub(crate) fn of_conversation(
+        cfg: &Value,
+        mode: crate::config::Mode,
+        conversation: &str,
+    ) -> Option<Self> {
+        use crate::config::Mode;
         let owner = crate::chat::is_owner_key(cfg, conversation);
         match mode {
-            "chat" | "reserved" if owner => Some(Self::OwnerPrivate),
-            "chat" | "reserved" => Some(Self::Chat),
-            "closed-agent" if owner => Some(Self::ClosedAgent),
-            "reserved2" if owner => Some(Self::Reserved2Owner),
-            "reserved2" => Some(Self::Reserved2),
-            _ => None,
+            Mode::Chat | Mode::Reserved if owner => Some(Self::OwnerPrivate),
+            Mode::Chat | Mode::Reserved => Some(Self::Chat),
+            Mode::ClosedAgent if owner => Some(Self::ClosedAgent),
+            Mode::ClosedAgent => None,
+            Mode::Reserved2 if owner => Some(Self::Reserved2Owner),
+            Mode::Reserved2 => Some(Self::Reserved2),
         }
     }
 

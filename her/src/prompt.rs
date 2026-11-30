@@ -257,7 +257,7 @@ pub fn token_line(token: &str) -> String {
 }
 
 pub(crate) fn provides_recommendations(cfg: &Value) -> bool {
-    cfg.pointer("/socialV2/provideRecommendations").and_then(Value::as_bool).unwrap_or(true)
+    crate::config::social_v2(cfg).provide_recommendations
 }
 
 fn recommendation_line(cfg: &Value, group: &str, label: &str) -> String {
