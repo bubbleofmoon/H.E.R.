@@ -17,6 +17,7 @@ Vite, React, TypeScript and Tailwind CSS v4 SPA embedded into `her` via `her/bui
   - `git grep -n -E 'style=\{' -- her-ui/src` (expect 0 matches)
   - `python scripts/check-repo.py`
   - `python scripts/scan-public.py --root .`
+- **Playwright E2E gate (`her/tests/ui`):** `quick.yml` `target=console_ui` runs `@axe-core/playwright` WCAG 2.1 AA scans across all 13 V3 routes, `/setup`, and `/conversations#drawer` in light and dark modes (failing on `critical`/`serious` violations and logging `moderate`/`minor` findings in `report.json` / `index.html`), plus an isolated fault-injection and browser ergonomics suite (`her/tests/ui/faults.mjs`) covering out-of-order responses, partial 500/malformed JSON, disconnect/reconnect banner recovery, mid-edit 401 expiry, keyboard row activation, label-to-input focus, inline validation, `ConfirmModal` focus trap/in-flight lock/error alert, `Ctrl+S` precedence, toast lifting, command palette scroll, and OS dark-theme initialization.
 
 ## Layout
 

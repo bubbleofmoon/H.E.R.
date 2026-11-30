@@ -94,6 +94,15 @@ export async function allowHttpErrors(page, expectedStatuses, fn, pathPrefix = n
   }
 }
 
+export async function allowNetworkAborts(page, fn) {
+  page.__herAllowNetworkAborts = true;
+  try {
+    return await fn();
+  } finally {
+    page.__herAllowNetworkAborts = false;
+  }
+}
+
 export async function openPage(page, origin, route, spec, token) {
   if (page.url() !== 'about:blank') await page.goto('about:blank');
   const url = new URL(route, origin);

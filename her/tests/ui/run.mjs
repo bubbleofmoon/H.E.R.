@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
@@ -5,9 +6,10 @@ import path from 'node:path';
 import { chromium } from 'playwright';
 import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 import { validateCatalogue } from './catalogue.mjs';
+import { runFaultSuite } from './faults.mjs';
 import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
 import { writeReport } from './report.mjs';
-import { allowHttpErrors, openPage, pages, unavailablePages, walks } from './walk.mjs';
+import { allowHttpErrors, allowNetworkAborts, openPage, pages, unavailablePages, walks } from './walk.mjs';
 import { withWebView } from './webview.mjs';
 
 const catalogue = JSON.parse(await fs.readFile(new URL('./catalogue.json', import.meta.url)));
@@ -54,7 +56,16 @@ developmentRoot(directory, HER_TEST_CLI);
 await fs.mkdir(HER_UI_OUTPUT, { recursive: true });
 await fs.mkdir(directory);
 await fs.mkdir(path.join(directory, 'screenshots'));
-const report = { commit: HER_UI_COMMIT, platform, browsers: {}, screenshots: [], functions: [], errors: [] };
+const report = {
+  commit: HER_UI_COMMIT,
+  platform,
+  browsers: {},
+  screenshots: [],
+  a11y: { scans: [], findings: [] },
+  faults: [],
+  functions: [],
+  errors: [],
+};
 const checks = new Map();
 const blocked = new Map();
 
@@ -107,6 +118,7 @@ function attachIssueWatchers(page) {
   const onConsole = msg => {
     if (msg.type() !== 'error') return;
     const text = msg.text();
+    if (page.__herAllowNetworkAborts && text === 'Failed to load resource: net::ERR_FAILED') return;
     const m = text.match(/status of (\d{3})\b/);
     if (m && allowedConsoleStatuses.has(Number(m[1]))) return;
     issues.push(`console.error: ${text}`);
@@ -184,7 +196,85 @@ async function withPage(browser, viewport, origin, run, { theme = 'light', stora
   }
 }
 
-async function captureRoute(page, { browser, size, route, theme, spec, origin, token, expectedHeading, openDrawer = false }) {
+async function runAxeScan(page, { route, theme, size }) {
+  const results = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+    .analyze();
+  const blocking = [];
+  for (const violation of results.violations) {
+    const nodes = violation.nodes.map(n => n.target.join(' '));
+    const finding = {
+      route,
+      theme,
+      size,
+      id: violation.id,
+      impact: violation.impact ?? 'unknown',
+      description: violation.description,
+      help: violation.help,
+      helpUrl: violation.helpUrl,
+      nodes,
+    };
+    report.a11y.findings.push(finding);
+    if (violation.impact === 'critical' || violation.impact === 'serious') {
+      blocking.push(`[${finding.impact}] ${finding.id}: ${finding.description} (targets: ${nodes.join(', ')})`);
+    }
+  }
+  report.a11y.scans.push({
+    route,
+    theme,
+    size,
+    status: blocking.length > 0 ? 'fail' : 'pass',
+    blockingCount: blocking.length,
+    findingCount: results.violations.length,
+    ...(blocking.length > 0 ? { detail: blocking.join('; ') } : {}),
+  });
+  if (blocking.length > 0) {
+    throw new Error(`WCAG 2.1 AA blocking violation(s) on ${route} (${theme}, ${size}): ${blocking.join('; ')}`);
+  }
+}
+
+async function prepareRoute(page, { route, theme, spec, origin, token, expectedHeading, openDrawer = false, skipLoad = false }) {
+  await page.emulateMedia({ colorScheme: theme }).catch(() => {});
+  if (!skipLoad) {
+    if (spec) {
+      await openPage(page, origin, route, spec, token);
+    } else {
+      const target = new URL(route, origin);
+      if (token) target.searchParams.set('token', token);
+      const nav = await page.goto(target.toString(), { waitUntil: 'domcontentloaded' });
+      assert.equal(nav?.status(), 200, `GET ${route}: unexpected status ${nav?.status()}`);
+      await page.waitForFunction(expected => window.location.pathname === expected, route, { timeout: 8000 });
+      if (expectedHeading) {
+        await page.locator('h1').filter({ hasText: expectedHeading }).first().waitFor({ state: 'visible', timeout: 10_000 });
+      } else {
+        await page.locator('h1').first().waitFor({ state: 'visible', timeout: 10_000 });
+      }
+      await page.waitForLoadState('networkidle').catch(() => {});
+    }
+  }
+  let hasDarkStyles = theme !== 'dark';
+  if (theme === 'dark') {
+    await page.waitForFunction(() => document.documentElement.classList.contains('dark'), null, { timeout: 5000 });
+    hasDarkStyles = await page.evaluate(() => {
+      if (!document.documentElement.classList.contains('dark')) return false;
+      const bg = getComputedStyle(document.body).backgroundColor;
+      const m = bg.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/);
+      if (!m) return false;
+      return Number(m[1]) <= 32 && Number(m[2]) <= 32 && Number(m[3]) <= 32;
+    });
+  }
+  if (openDrawer) {
+    const row = page.locator('table tbody tr').first();
+    await row.waitFor({ state: 'visible', timeout: 8000 });
+    await row.click();
+    await page.getByRole('complementary', { name: '右侧详情检视抽屉' }).waitFor({ state: 'visible', timeout: 8000 });
+    await page.getByText('读取会话详情中…').waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {});
+    await page.waitForLoadState('networkidle').catch(() => {});
+  }
+  return hasDarkStyles;
+}
+
+async function captureRoute(page, { browser, size, route, theme, spec, origin, token, expectedHeading, openDrawer = false, scanA11y = false }) {
   const routeSlug = (route === '/' ? 'overview' : route.slice(1).replaceAll('/', '-')) + (openDrawer ? '-drawer' : '');
   const name = `${browser}-${size}-${routeSlug}-${theme}`;
   const screenshot = async suffix => {
@@ -194,44 +284,15 @@ async function captureRoute(page, { browser, size, route, theme, spec, origin, t
   };
   const watcher = attachIssueWatchers(page);
   const entry = { browser, size, route: openDrawer ? `${route}#drawer` : route, theme, hasDarkStyles: theme !== 'dark' };
-  const loadTarget = async () => {
-    if (spec) {
-      await openPage(page, origin, route, spec, token);
-      return;
-    }
-    const target = new URL(route, origin);
-    if (token) target.searchParams.set('token', token);
-    const nav = await page.goto(target.toString(), { waitUntil: 'domcontentloaded' });
-    assert.equal(nav?.status(), 200, `GET ${route}: unexpected status ${nav?.status()}`);
-    await page.waitForFunction(expected => window.location.pathname === expected, route, { timeout: 8000 });
-    if (expectedHeading) {
-      await page.locator('h1').filter({ hasText: expectedHeading }).first().waitFor({ state: 'visible', timeout: 10_000 });
-    } else {
-      await page.locator('h1').first().waitFor({ state: 'visible', timeout: 10_000 });
-    }
-    await page.waitForLoadState('networkidle').catch(() => {});
-  };
   try {
-    await page.emulateMedia({ colorScheme: theme }).catch(() => {});
-    await loadTarget();
+    entry.hasDarkStyles = await prepareRoute(page, { route, theme, spec, origin, token, expectedHeading, openDrawer });
     if (theme === 'dark') {
-      await page.waitForFunction(() => document.documentElement.classList.contains('dark'), null, { timeout: 5000 });
-      entry.hasDarkStyles = await page.evaluate(() => {
-        if (!document.documentElement.classList.contains('dark')) return false;
-        const bg = getComputedStyle(document.body).backgroundColor;
-        const m = bg.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/);
-        if (!m) return false;
-        return Number(m[1]) <= 32 && Number(m[2]) <= 32 && Number(m[3]) <= 32;
-      });
       assert(entry.hasDarkStyles, `${browser} ${size} ${entry.route} (dark): computed background did not switch to dark canvas`);
     }
-    if (openDrawer) {
-      const row = page.locator('table tbody tr').first();
-      await row.waitFor({ state: 'visible', timeout: 8000 });
-      await row.click();
-      await page.getByRole('complementary', { name: '右侧详情检视抽屉' }).waitFor({ state: 'visible', timeout: 8000 });
-    }
     await assertNoOverflow(page, `${browser} ${size} ${entry.route} (${theme})`);
+    if (scanA11y) {
+      await runAxeScan(page, { route: entry.route, theme, size });
+    }
     const issues = await watcher.drain();
     assert.equal(issues.length, 0, issues.join('; '));
     report.screenshots.push({ ...entry, status: 'pass', file: await screenshot('') });
@@ -239,6 +300,30 @@ async function captureRoute(page, { browser, size, route, theme, spec, origin, t
     const detail = fixtureMessage(error);
     const file = await screenshot('-failed').catch(() => undefined);
     report.screenshots.push({ ...entry, status: 'fail', detail, file });
+  } finally {
+    watcher.detach();
+  }
+}
+
+async function auditRouteA11y(page, { size, route, theme, spec, origin, expectedHeading, openDrawer = false, skipLoad = false }) {
+  const targetRoute = openDrawer ? `${route}#drawer` : route;
+  const watcher = attachIssueWatchers(page);
+  const beforeCount = report.a11y.scans.length;
+  try {
+    const hasDarkStyles = await prepareRoute(page, { route, theme, spec, origin, expectedHeading, openDrawer, skipLoad });
+    if (theme === 'dark') {
+      assert(hasDarkStyles, `chromium ${size} ${targetRoute} (dark): computed background did not switch to dark canvas`);
+    }
+    await assertNoOverflow(page, `chromium ${size} ${targetRoute} (${theme})`);
+    await runAxeScan(page, { route: targetRoute, theme, size });
+    const issues = await watcher.drain();
+    assert.equal(issues.length, 0, issues.join('; '));
+  } catch (error) {
+    const detail = fixtureMessage(error);
+    if (report.a11y.scans.length === beforeCount) {
+      report.a11y.scans.push({ route: targetRoute, theme, size, status: 'fail', blockingCount: 0, findingCount: 0, detail });
+    }
+    report.errors.push(`a11y ${targetRoute} (${theme}, ${size}): ${detail}`);
   } finally {
     watcher.detach();
   }
@@ -332,11 +417,20 @@ async function runLinuxViewport(browser, { viewport, theme, includeCaptures }) {
     const sharedState = { token: CONSOLE_TOKEN, canonicalOrigin: canonical };
     let authState;
 
+    if (includeCaptures) {
+      await withPage(browser, NARROW_VIEWPORT, fixture.origin, async page => {
+        await auditRouteA11y(page, {
+          size: viewportSize(NARROW_VIEWPORT), route: '/setup', theme: 'dark',
+          origin: canonical, expectedHeading: '首次设置管理员密码',
+        });
+      }, { theme: 'dark' });
+    }
+
     await withPage(browser, viewport, fixture.origin, async (page, context) => {
       if (includeCaptures) {
         await captureRoute(page, {
           browser: 'chromium', size, route: '/setup', theme: 'light',
-          origin: canonical, expectedHeading: '首次设置管理员密码',
+          origin: canonical, expectedHeading: '首次设置管理员密码', scanA11y: true,
         });
       }
       await page.goto(`${canonical}/setup`, { waitUntil: 'domcontentloaded' });
@@ -355,13 +449,13 @@ async function runLinuxViewport(browser, { viewport, theme, includeCaptures }) {
       await withPage(browser, viewport, fixture.origin, async page => {
         await captureRoute(page, {
           browser: 'chromium', size, route: '/login', theme: 'light',
-          origin: canonical, expectedHeading: 'HER 控制台登录',
+          origin: canonical, expectedHeading: 'HER 控制台登录', scanA11y: true,
         });
       }, { theme: 'light' });
       await withPage(browser, NARROW_VIEWPORT, fixture.origin, async page => {
         await captureRoute(page, {
           browser: 'chromium', size: viewportSize(NARROW_VIEWPORT), route: '/login', theme: 'dark',
-          origin: canonical, expectedHeading: 'HER 控制台登录',
+          origin: canonical, expectedHeading: 'HER 控制台登录', scanA11y: true,
         });
       }, { theme: 'dark' });
 
@@ -374,18 +468,40 @@ async function runLinuxViewport(browser, { viewport, theme, includeCaptures }) {
         for (const spec of authedPages) {
           await captureRoute(page, {
             browser: 'chromium', size, route: spec.route, theme: 'light',
-            spec, origin: canonical, expectedHeading: spec.heading,
+            spec, origin: canonical, expectedHeading: spec.heading, scanA11y: true,
           });
+          if (spec.route === '/conversations') {
+            await auditRouteA11y(page, {
+              size, route: '/conversations', theme: 'light',
+              spec, origin: canonical, expectedHeading: spec.heading, openDrawer: true, skipLoad: true,
+            });
+          }
         }
       }, { theme: 'light', storageState: authState });
 
       await withPage(browser, NARROW_VIEWPORT, fixture.origin, async page => {
-        for (const route of SPOT_DARK_ROUTES) {
-          const spec = Object.values(pages).find(p => p.route === route);
-          await captureRoute(page, {
-            browser: 'chromium', size: viewportSize(NARROW_VIEWPORT), route, theme: 'dark',
-            origin: canonical, expectedHeading: spec?.heading, openDrawer: route === '/conversations',
-          });
+        const darkSize = viewportSize(NARROW_VIEWPORT);
+        for (const spec of authedPages) {
+          if (spec.route === '/conversations') {
+            await auditRouteA11y(page, {
+              size: darkSize, route: spec.route, theme: 'dark',
+              spec, origin: canonical, expectedHeading: spec.heading,
+            });
+            await captureRoute(page, {
+              browser: 'chromium', size: darkSize, route: spec.route, theme: 'dark',
+              origin: canonical, expectedHeading: spec.heading, openDrawer: true, scanA11y: true,
+            });
+          } else if (SPOT_DARK_ROUTES.includes(spec.route)) {
+            await captureRoute(page, {
+              browser: 'chromium', size: darkSize, route: spec.route, theme: 'dark',
+              origin: canonical, expectedHeading: spec.heading, scanA11y: true,
+            });
+          } else {
+            await auditRouteA11y(page, {
+              size: darkSize, route: spec.route, theme: 'dark',
+              spec, origin: canonical, expectedHeading: spec.heading,
+            });
+          }
         }
       }, { theme: 'dark', storageState: authState });
     }
@@ -511,6 +627,35 @@ if (isWindows) {
         report.errors.push(`chromium ${size}: ${detail}`);
       }
     }
+    try {
+      await withFixture(HER_TEST_CLI, async fixture => {
+        const canonical = canonicalOrigin(fixture.origin);
+        const faultResults = await runFaultSuite({
+          browser,
+          viewport: PRIMARY_VIEWPORT,
+          fixture,
+          canonical,
+          withPage,
+          attachIssueWatchers,
+          restrictToConsole,
+          allowHttpErrors,
+          allowNetworkAborts,
+          openPage,
+          pages,
+          CONSOLE_TOKEN,
+        });
+        report.faults.push(...faultResults);
+      });
+    } catch (error) {
+      const detail = `Fault suite: ${fixtureMessage(error)}`;
+      report.errors.push(detail);
+      report.faults.push({
+        id: 'fault-suite',
+        label: 'Fault-injection & ergonomics suite',
+        status: 'fail',
+        detail,
+      });
+    }
   } catch (error) {
     const detail = `Chromium run: ${fixtureMessage(error)}`;
     blocked.set('chromium', detail);
@@ -542,4 +687,6 @@ for (const [id, placement] of Object.entries(catalogue.functions)) {
 await writeReport(directory, report);
 console.log(`Console UI report: ${directory}`);
 process.exitCode = Number(report.errors.length > 0 || report.screenshots.some(result => result.status === 'fail')
+  || report.a11y.scans.some(result => result.status === 'fail')
+  || report.faults.some(result => result.status === 'fail')
   || report.functions.some(result => result.status === 'fail'));

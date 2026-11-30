@@ -2,7 +2,7 @@ import React from 'react';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SettingItemView } from '../api/client';
-import { StickySaveBar } from '../components/Primitives';
+import { ConfirmModal, StickySaveBar } from '../components/Primitives';
 import { ConsoleProvider } from '../stores/consoleStore';
 import {
   isSettingDraftDirty,
@@ -229,5 +229,70 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
     await waitFor(() => {
       expect(savedCalls).toEqual([{ setting: 'harness.maxSteps', value: 16 }]);
     });
+  });
+
+  it('propagates handleReset HTTP failures to ConfirmModal so inline role="alert" stays visible', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return new Response(
+            JSON.stringify({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/settings/reset') {
+          return new Response(JSON.stringify({ ok: false, error: 'reset failed 500' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const items = [
+      makeSetting({
+        key: 'harness.maxSteps',
+        kind: { type: 'integer', min: 1, max: 64 },
+        value: 16,
+        default: 8,
+      }),
+    ];
+
+    const ResetProbe: React.FC = () => {
+      const { handleReset } = useSettingsDrafts(items, '测试');
+      return (
+        <div>
+          <button type="button" onClick={() => handleReset('harness.maxSteps')}>
+            trigger-reset
+          </button>
+          <ConfirmModal />
+        </div>
+      );
+    };
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ResetProbe />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'trigger-reset' }).click();
+    });
+    await act(async () => {
+      screen.getByRole('button', { name: '确认恢复' }).click();
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('reset failed 500');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 });
