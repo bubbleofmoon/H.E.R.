@@ -54,6 +54,8 @@ export interface SettingItemView {
     min?: number;
     max?: number;
     maxChars?: number;
+    minItems?: number;
+    maxItems?: number;
     options?: string[];
   };
 }

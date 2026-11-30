@@ -162,4 +162,48 @@ describe('ConversationsPage keyboard access, loading skeletons, and empty states
     expect(screen.getByText('group:10001')).toBeInTheDocument();
     expect(screen.getByText('private:20002')).toBeInTheDocument();
   });
+
+  it('validates Add Conversation ID inline with aria-invalid, label association, and disabled submit while invalid', async () => {
+    stubConversationsFetch({
+      conversations: [{ conversation: 'group:10001', admitted: true }],
+    });
+    const user = userEvent.setup();
+
+    render(
+      <ConsoleProvider>
+        <ConversationsPage />
+      </ConsoleProvider>,
+    );
+
+    await screen.findByText('group:10001');
+    await user.click(screen.getByRole('button', { name: '添加会话' }));
+
+    const kindSelect = screen.getByLabelText('会话类型');
+    const idInput = screen.getByLabelText('QQ 群号 / 用户 QQ 号');
+    const kindLabel = screen.getByText('会话类型', { selector: 'label' });
+    const idLabel = screen.getByText('QQ 群号 / 用户 QQ 号', { selector: 'label' });
+    expect(kindLabel).toHaveAttribute('for', kindSelect.getAttribute('id'));
+    expect(idLabel).toHaveAttribute('for', idInput.getAttribute('id'));
+
+    const submitBtn = screen.getByRole('button', { name: '确认接入' });
+    const cancelBtn = screen.getByRole('button', { name: '取消' });
+    expect(submitBtn).toBeDisabled();
+    expect(cancelBtn).toBeEnabled();
+
+    await user.type(idInput, 'abc');
+    expect(idInput).toHaveAttribute('aria-invalid', 'true');
+    const errAlert = screen.getByRole('alert');
+    expect(idInput.getAttribute('aria-describedby')).toBe(errAlert.getAttribute('id'));
+    expect(submitBtn).toBeDisabled();
+    expect(cancelBtn).toBeEnabled();
+
+    await user.clear(idInput);
+    expect(idInput).toHaveAttribute('aria-invalid', 'true');
+    expect(submitBtn).toBeDisabled();
+
+    await user.type(idInput, '123456');
+    expect(idInput).not.toHaveAttribute('aria-invalid');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(submitBtn).toBeEnabled();
+  });
 });

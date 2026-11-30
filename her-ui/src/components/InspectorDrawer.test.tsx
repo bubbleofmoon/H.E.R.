@@ -99,6 +99,97 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
     });
   });
 
+  it('disables Save and blocks Ctrl+S when dirty setting draft is invalid, then enables on fix', async () => {
+    const savedCalls: Array<{ setting: string; value: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        let payload: Record<string, unknown> = { ok: true };
+        if (url === '/api/auth/status') {
+          payload = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
+        } else if (url === '/api/settings') {
+          payload = {
+            ok: true,
+            settings: [
+              {
+                key: 'reply.cooldownSeconds',
+                label: '冷却秒数',
+                hint: '冷却时间',
+                group: 'reply',
+                applies: 'immediate',
+                value: 10,
+                default: 10,
+                kind: { type: 'integer', min: 0, max: 60 },
+              },
+            ],
+          };
+        } else if (url === '/api/settings/set') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            setting: string;
+            value: unknown;
+          };
+          savedCalls.push(body);
+          payload = { ok: true, value: body.value };
+        } else if (url === '/api/socialV2/states') {
+          payload = { ok: true, conversations: [] };
+        } else if (url === '/api/pending') {
+          payload = { ok: true, pending: [] };
+        } else if (url === '/api/qq/login') {
+          payload = { ok: true, state: 'ready' };
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <InspectorProbe target={{ kind: 'setting', key: 'reply.cooldownSeconds' }} />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'open' }).click();
+    });
+
+    const input = await screen.findByLabelText('冷却秒数');
+    await act(async () => {
+      fireEvent.change(input, { target: { value: '999' } });
+    });
+
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true, bubbles: true }),
+      );
+    });
+    expect(savedCalls).toEqual([]);
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: '25' } });
+    });
+    expect(input).not.toHaveAttribute('aria-invalid');
+    expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true, bubbles: true }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(savedCalls).toEqual([{ setting: 'reply.cooldownSeconds', value: 25 }]);
+    });
+  });
+
   it('saves a dirty ConversationInspector on Ctrl+S', async () => {
     const promptSaves: Array<{ key: string; text: string }> = [];
     vi.stubGlobal(

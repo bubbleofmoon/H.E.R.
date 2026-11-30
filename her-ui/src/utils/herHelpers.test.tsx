@@ -1,0 +1,233 @@
+import React from 'react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SettingItemView } from '../api/client';
+import { StickySaveBar } from '../components/Primitives';
+import { ConsoleProvider } from '../stores/consoleStore';
+import {
+  isSettingDraftDirty,
+  parseSettingDraftForSave,
+  settingValuesEqual,
+  useSettingsDrafts,
+} from './herHelpers';
+
+function makeSetting(
+  overrides: Partial<SettingItemView> & { kind: SettingItemView['kind'] },
+): SettingItemView {
+  return {
+    key: 'test.setting',
+    label: '测试设置',
+    hint: '说明',
+    group: 'test',
+    applies: 'live',
+    ...overrides,
+  };
+}
+
+describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', () => {
+  it('parses numeric strings, endpoint clears, id/conversation lists, owner ids, and route lists', () => {
+    const intItem = makeSetting({ key: 'harness.maxSteps', kind: { type: 'integer', min: 1, max: 64 } });
+    expect(parseSettingDraftForSave(intItem, '24')).toBe(24);
+    expect(parseSettingDraftForSave(intItem, 'abc')).toBe('abc');
+    expect(parseSettingDraftForSave(intItem, '')).toBe('');
+
+    const probItem = makeSetting({ key: 'send.longGapProbability', kind: { type: 'probability' } });
+    expect(parseSettingDraftForSave(probItem, '0.25')).toBe(0.25);
+
+    const endpointItem = makeSetting({ key: 'harness.apiBaseUrl', kind: { type: 'model endpoint' } });
+    expect(parseSettingDraftForSave(endpointItem, '')).toBeNull();
+    expect(parseSettingDraftForSave(endpointItem, 'https://api.example.com/v1')).toBe(
+      'https://api.example.com/v1',
+    );
+
+    const idListItem = makeSetting({ key: 'allow.groups', kind: { type: 'id list' } });
+    expect(parseSettingDraftForSave(idListItem, '1001, 1002 1003')).toEqual([1001, 1002, 1003]);
+    expect(parseSettingDraftForSave(idListItem, '')).toEqual([]);
+    expect(parseSettingDraftForSave(idListItem, '1001, 07001')).toEqual([1001, '07001']);
+
+    const convListItem = makeSetting({ key: 'rollout.rustGroups', kind: { type: 'conversation list' } });
+    expect(parseSettingDraftForSave(convListItem, 'group:1001, private:2002')).toEqual([
+      'group:1001',
+      'private:2002',
+    ]);
+
+    const ownerItem = makeSetting({ key: 'ownerQQ', kind: { type: 'owner id' } });
+    expect(parseSettingDraftForSave(ownerItem, ' 123456 ')).toBe(123456);
+
+    const routeItem = makeSetting({ key: 'harness.routes', kind: { type: 'route list' } });
+    expect(parseSettingDraftForSave(routeItem, '[{"id":"a","model":"m"}]')).toEqual([
+      { id: 'a', model: 'm' },
+    ]);
+    expect(() => parseSettingDraftForSave(routeItem, '   ')).toThrow();
+    expect(() => parseSettingDraftForSave(routeItem, '[{"id":"a","model":"[REDACTED]"}]')).toThrow();
+  });
+
+  it('compares setting values canonically across missing/null/empty and object key order', () => {
+    expect(settingValuesEqual(undefined, null)).toBe(true);
+    expect(settingValuesEqual('', null)).toBe(true);
+    expect(settingValuesEqual('', undefined)).toBe(true);
+    expect(settingValuesEqual({ b: 2, a: 1, c: '' }, { a: 1, b: 2, c: null })).toBe(true);
+    expect(settingValuesEqual([1, 2], [1, 2])).toBe(true);
+    expect(settingValuesEqual([1, 2], [2, 1])).toBe(false);
+    expect(settingValuesEqual(0, null)).toBe(false);
+    expect(settingValuesEqual(false, null)).toBe(false);
+  });
+
+  it('detects dirty state accurately for nullable, numeric, password, id list, and redacted route list drafts', () => {
+    const nullableInt = makeSetting({
+      key: 'wake.turnHardCapMs',
+      kind: { type: 'integer', min: 1, max: 7_200_000 },
+      value: null,
+      default: null,
+    });
+    expect(isSettingDraftDirty(nullableInt, undefined)).toBe(false);
+    expect(isSettingDraftDirty(nullableInt, '')).toBe(false);
+    expect(isSettingDraftDirty(nullableInt, 'abc')).toBe(true);
+    expect(isSettingDraftDirty(nullableInt, '5000')).toBe(true);
+
+    const nonNullInt = makeSetting({
+      key: 'harness.maxSteps',
+      kind: { type: 'integer', min: 1, max: 64 },
+      value: 8,
+    });
+    expect(isSettingDraftDirty(nonNullInt, '8')).toBe(false);
+    expect(isSettingDraftDirty(nonNullInt, '')).toBe(true);
+
+    const pwItem = makeSetting({ key: 'harness.apiKey', kind: { type: 'password' } });
+    expect(isSettingDraftDirty(pwItem, '')).toBe(false);
+    expect(isSettingDraftDirty(pwItem, 'short')).toBe(true);
+
+    const idList = makeSetting({
+      key: 'allow.groups',
+      kind: { type: 'id list' },
+      value: [1001, 1002],
+    });
+    expect(isSettingDraftDirty(idList, '1001, 1002')).toBe(false);
+    expect(isSettingDraftDirty(idList, '1001, 1002, 1003')).toBe(true);
+
+    const redactedRoute = makeSetting({
+      key: 'harness.routes',
+      kind: { type: 'route list' },
+      redacted: true,
+      value: [{ id: 'a', model: '[REDACTED]' }],
+    });
+    expect(isSettingDraftDirty(redactedRoute, '   ')).toBe(false);
+    expect(isSettingDraftDirty(redactedRoute, '[{"id":"a","model":"m"}]')).toBe(true);
+  });
+});
+
+const DraftsProbe: React.FC<{ items: SettingItemView[] }> = ({ items }) => {
+  const { drafts, dirtyKeys, validationErrors, hasValidationErrors, setDraft, saveAll } =
+    useSettingsDrafts(items, '测试');
+  return (
+    <div>
+      <div data-testid="dirty-count">{dirtyKeys.length}</div>
+      <div data-testid="has-errors">{String(hasValidationErrors)}</div>
+      <div data-testid="err-msg">{validationErrors['harness.maxSteps'] ?? ''}</div>
+      <div data-testid="draft-val">{String(drafts['harness.maxSteps'] ?? '')}</div>
+      <button type="button" onClick={() => setDraft('harness.maxSteps', '999')}>
+        set-invalid
+      </button>
+      <button type="button" onClick={() => setDraft('harness.maxSteps', '16')}>
+        set-valid
+      </button>
+      <button type="button" onClick={() => void saveAll()}>
+        manual-save
+      </button>
+      <StickySaveBar />
+    </div>
+  );
+};
+
+describe('useSettingsDrafts validation & Ctrl+S guard', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('disables StickySaveBar Save and blocks Ctrl+S and saveAll while any dirty setting draft is invalid', async () => {
+    const savedCalls: Array<{ setting: string; value: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return new Response(
+            JSON.stringify({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/settings/set') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { setting: string; value: unknown };
+          savedCalls.push(body);
+          return new Response(JSON.stringify({ ok: true, value: body.value }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const items = [
+      makeSetting({
+        key: 'harness.maxSteps',
+        kind: { type: 'integer', min: 1, max: 64 },
+        value: 8,
+        default: 8,
+      }),
+    ];
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <DraftsProbe items={items} />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'set-invalid' }).click();
+    });
+
+    expect(screen.getByTestId('dirty-count')).toHaveTextContent('1');
+    expect(screen.getByTestId('has-errors')).toHaveTextContent('true');
+    expect(screen.getByTestId('err-msg').textContent).not.toBe('');
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+
+    // Ctrl+S must NOT submit while invalid
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true, bubbles: true }),
+      );
+    });
+    // Direct saveAll must also refuse to submit
+    await act(async () => {
+      screen.getByRole('button', { name: 'manual-save' }).click();
+    });
+    expect(savedCalls).toEqual([]);
+
+    // Fix draft -> Save enables and Ctrl+S submits parsed number
+    await act(async () => {
+      screen.getByRole('button', { name: 'set-valid' }).click();
+    });
+    expect(screen.getByTestId('has-errors')).toHaveTextContent('false');
+    expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true, bubbles: true }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(savedCalls).toEqual([{ setting: 'harness.maxSteps', value: 16 }]);
+    });
+  });
+});

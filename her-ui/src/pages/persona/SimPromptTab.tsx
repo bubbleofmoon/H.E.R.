@@ -128,6 +128,7 @@ export const SimPromptTab: React.FC = () => {
   const {
     drafts: settingDrafts,
     dirtyKeys: dirtySettingKeys,
+    hasValidationErrors: hasSettingValidationErrors,
     setDraft: setSettingDraft,
     discardAll: discardSettings,
     saveAll: saveSettings,
@@ -319,6 +320,10 @@ export const SimPromptTab: React.FC = () => {
         }
       }
       if (dirtySettingKeys.length > 0) {
+        if (hasSettingValidationErrors) {
+          pushToast('存在无效的模式/行为提示词设置草稿，请修正后再保存', 'warn');
+          return;
+        }
         await saveSettings();
       }
     } catch (err) {
@@ -339,6 +344,7 @@ export const SimPromptTab: React.FC = () => {
     draftContent,
     loadPreset,
     dirtySettingKeys.length,
+    hasSettingValidationErrors,
     saveSettings,
     pushToast,
   ]);
@@ -355,13 +361,14 @@ export const SimPromptTab: React.FC = () => {
       setDirtyEntry({
         count: totalDirtyCount,
         label: `仿真提示词与规则文本有 ${totalDirtyCount} 项未保存更改`,
+        hasValidationErrors: hasSettingValidationErrors,
         onSave: handleSaveAll,
         onDiscard: handleDiscardAll,
       });
     } else {
       setDirtyEntry(null);
     }
-  }, [totalDirtyCount, setDirtyEntry, handleSaveAll, handleDiscardAll]);
+  }, [totalDirtyCount, hasSettingValidationErrors, setDirtyEntry, handleSaveAll, handleDiscardAll]);
 
   const handleSwitchPreset = (nextPreset: SimPromptPreset) => {
     if (nextPreset === preset) return;
