@@ -37,6 +37,7 @@ export interface ToastItem {
   id: string;
   message: string;
   tone: ToastTone;
+  durationMs: number;
   undoLabel?: string;
   onUndo?: () => void;
 }
@@ -52,6 +53,7 @@ export interface ConfirmRequest {
 export interface DirtyEntry {
   count: number;
   label: string;
+  hasValidationErrors?: boolean;
   onSave: () => Promise<void> | void;
   onDiscard: () => void;
 }
@@ -79,7 +81,10 @@ interface ConsoleContextValue {
   setPaletteOpen: (open: boolean) => void;
   inspector: InspectorTarget;
   setInspector: (target: InspectorTarget) => void;
-  setInspectorDirty: (dirty: boolean) => void;
+  setInspectorDirty: (
+    dirty: boolean,
+    opts?: { hasValidationErrors?: boolean; onSave?: () => Promise<void> | void },
+  ) => void;
   highlightedKey: string | null;
   jumpToSetting: (key: string, openDrawer?: boolean) => void;
   runState: string;
@@ -102,6 +107,8 @@ interface ConsoleContextValue {
   pushToast: (message: string, tone?: ToastTone, undo?: { label: string; run: () => void }) => void;
   dismissToast: (id: string) => void;
   confirmRequest: ConfirmRequest | null;
+  confirmBusy: boolean;
+  setConfirmBusy: (busy: boolean) => void;
   openConfirm: (req: ConfirmRequest) => void;
   closeConfirm: () => void;
   dirtyEntry: DirtyEntry | null;
@@ -134,7 +141,7 @@ function readInitialTheme(): ThemeMode {
   } catch {
     // Ignore storage read failure.
   }
-  return 'light';
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
 function defaultTabsMap(): Record<string, string> {
@@ -156,8 +163,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [inspector, setInspectorState] = useState<InspectorTarget>(null);
+  const [inspectorDirty, setInspectorDirtyState] = useState(false);
   const inspectorRef = useRef<InspectorTarget>(null);
   const inspectorDirtyRef = useRef(false);
+  const inspectorHasErrorsRef = useRef(false);
+  const inspectorSaveRef = useRef<(() => Promise<void> | void) | null>(null);
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
 
   useEffect(() => {
@@ -177,6 +187,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [conversations, setConversations] = useState<ConversationStateSummary[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [dirtyEntry, setDirtyEntry] = useState<DirtyEntry | null>(null);
   const dirtyEntryRef = useRef<DirtyEntry | null>(null);
   const pageRef = useRef<PageId>(initialPage);
@@ -208,16 +219,22 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [dirtyEntry]);
 
   useEffect(() => {
+    const hasUnsavedEdits = Boolean((dirtyEntry && dirtyEntry.count > 0) || inspectorDirty);
+    if (!hasUnsavedEdits) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirtyEntry, inspectorDirty]);
+
+  useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
-    }
-    try {
-      window.localStorage.setItem('herTheme', theme);
-    } catch {
-      // Ignore storage write failure.
     }
   }, [theme]);
 
@@ -228,13 +245,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const pushToast = useCallback(
     (message: string, tone: ToastTone = 'info', undo?: { label: string; run: () => void }) => {
       const id = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+      const durationMs = tone === 'warn' || tone === 'danger' || Boolean(undo) ? 8000 : 4500;
       setToasts((prev) => [
         ...prev.slice(-3),
-        { id, message, tone, undoLabel: undo?.label, onUndo: undo?.run },
+        { id, message, tone, durationMs, undoLabel: undo?.label, onUndo: undo?.run },
       ]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, 4500);
     },
     [],
   );
@@ -588,6 +603,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
             }
             if (hasDrawerDirty) {
               inspectorDirtyRef.current = false;
+              inspectorHasErrorsRef.current = false;
+              inspectorSaveRef.current = null;
+              setInspectorDirtyState(false);
               setInspectorState(null);
             }
             bypassGuardOnceRef.current = true;
@@ -630,16 +648,27 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const openConfirm = useCallback((req: ConfirmRequest) => {
+    setConfirmBusy(false);
     setConfirmRequest(req);
   }, []);
 
   const closeConfirm = useCallback(() => {
+    setConfirmBusy(false);
     setConfirmRequest(null);
   }, []);
 
-  const setInspectorDirty = useCallback((dirty: boolean) => {
-    inspectorDirtyRef.current = dirty;
-  }, []);
+  const setInspectorDirty = useCallback(
+    (
+      dirty: boolean,
+      opts?: { hasValidationErrors?: boolean; onSave?: () => Promise<void> | void },
+    ) => {
+      inspectorDirtyRef.current = dirty;
+      setInspectorDirtyState(dirty);
+      inspectorHasErrorsRef.current = Boolean(opts?.hasValidationErrors);
+      inspectorSaveRef.current = opts?.onSave ?? null;
+    },
+    [],
+  );
 
   const setInspector = useCallback((target: InspectorTarget) => {
     const cur = inspectorRef.current;
@@ -662,28 +691,55 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         danger: true,
         onConfirm: () => {
           inspectorDirtyRef.current = false;
+          inspectorHasErrorsRef.current = false;
+          inspectorSaveRef.current = null;
+          setInspectorDirtyState(false);
           setInspectorState(target);
         },
       });
       return;
     }
     inspectorDirtyRef.current = false;
+    inspectorHasErrorsRef.current = false;
+    inspectorSaveRef.current = null;
+    setInspectorDirtyState(false);
     setInspectorState(target);
   }, [openConfirm]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      const key = event.key.toLowerCase();
+      if ((event.ctrlKey || event.metaKey) && key === 'k') {
         if (pageRef.current === 'login' || pageRef.current === 'setup') {
           return;
         }
         event.preventDefault();
         setPaletteOpen((prev) => !prev);
+      } else if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 's') {
+        if (pageRef.current === 'login' || pageRef.current === 'setup') {
+          return;
+        }
+        event.preventDefault();
+        if (confirmRequest || paletteOpen) {
+          return;
+        }
+        if (inspectorRef.current !== null && inspectorDirtyRef.current) {
+          if (!inspectorHasErrorsRef.current) {
+            void inspectorSaveRef.current?.();
+          }
+          return;
+        }
+        const curDirty = dirtyEntryRef.current;
+        if (curDirty && curDirty.count > 0 && !curDirty.hasValidationErrors) {
+          void curDirty.onSave();
+        }
       } else if (event.key === 'Escape') {
         if (paletteOpen) {
           setPaletteOpen(false);
         } else if (confirmRequest) {
-          setConfirmRequest(null);
+          if (!confirmBusy) {
+            setConfirmRequest(null);
+          }
         } else if (inspector) {
           setInspector(null);
         } else if (navDrawerOpen) {
@@ -693,10 +749,18 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmRequest, inspector, navDrawerOpen, paletteOpen, setInspector]);
+  }, [confirmBusy, confirmRequest, inspector, navDrawerOpen, paletteOpen, setInspector]);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+    setTheme((prev) => {
+      const next: ThemeMode = prev === 'light' ? 'dark' : 'light';
+      try {
+        window.localStorage.setItem('herTheme', next);
+      } catch {
+        // Ignore storage write failure.
+      }
+      return next;
+    });
   }, []);
 
   const clearExpiredNotice = useCallback(() => {
@@ -720,6 +784,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setLiveDisconnected(false);
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, authKind: null } : prev));
     inspectorDirtyRef.current = false;
+    inspectorHasErrorsRef.current = false;
+    inspectorSaveRef.current = null;
+    setInspectorDirtyState(false);
     setInspectorState(null);
     pushToast('已退出浏览器会话', 'info');
     navigate('login');
@@ -837,6 +904,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         pushToast,
         dismissToast,
         confirmRequest,
+        confirmBusy,
+        setConfirmBusy,
         openConfirm,
         closeConfirm,
         dirtyEntry,

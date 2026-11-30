@@ -177,10 +177,13 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
     return normalizeDraftForCompare(savedDraft) !== normalizeDraftForCompare(draft);
   }, [savedDraft, draft]);
 
+  const saveRef = useRef<() => Promise<void>>(async () => {});
+  const stableSave = useCallback(() => saveRef.current(), []);
+
   useEffect(() => {
     dirtyRef.current = isDirty;
-    setInspectorDirty(isDirty);
-  }, [isDirty, setInspectorDirty]);
+    setInspectorDirty(isDirty, { onSave: isDirty ? stableSave : undefined });
+  }, [isDirty, setInspectorDirty, stableSave]);
 
   const updateDraft = (updater: (prev: PersonaDraft) => PersonaDraft) => {
     draftGenRef.current += 1;
@@ -287,6 +290,10 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
       if (mountedRef.current) setBusy(false);
     }
   };
+
+  useEffect(() => {
+    saveRef.current = handleSave;
+  });
 
   const handleApprove = (version: number, alreadyApproved: boolean) => {
     openConfirm({

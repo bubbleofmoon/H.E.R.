@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, Check, Info, RotateCcw, X } from 'lucide-react';
 import { SettingItemView } from '../api/client';
-import { useConsole } from '../stores/consoleStore';
+import { ToastItem, useConsole } from '../stores/consoleStore';
 
 export type BadgeTone = 'neutral' | 'accent' | 'success' | 'warn' | 'danger';
 
@@ -406,7 +406,12 @@ export const StickySaveBar: React.FC = () => {
           <Button size="sm" variant="ghost" disabled={busy} onClick={dirtyEntry.onDiscard}>
             放弃
           </Button>
-          <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleSave()}>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={busy || Boolean(dirtyEntry.hasValidationErrors)}
+            onClick={() => void handleSave()}
+          >
             {busy ? '保存中…' : '保存'}
           </Button>
         </div>
@@ -415,108 +420,282 @@ export const StickySaveBar: React.FC = () => {
   );
 };
 
-export const ToastHost: React.FC = () => {
-  const { toasts, dismissToast } = useConsole();
-  if (!toasts.length) return null;
+const ToastCard: React.FC<{
+  toast: ToastItem;
+  onDismiss: (id: string) => void;
+}> = ({ toast, onDismiss }) => {
+  const remainingRef = useRef(toast.durationMs);
+  const startedAtRef = useRef<number | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const hoveredRef = useRef(false);
+  const focusedRef = useRef(false);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const startTimer = useCallback(() => {
+    if (hoveredRef.current || focusedRef.current || timerRef.current !== null) return;
+    if (remainingRef.current <= 0) {
+      onDismiss(toast.id);
+      return;
+    }
+    startedAtRef.current = Date.now();
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      startedAtRef.current = null;
+      remainingRef.current = 0;
+      onDismiss(toast.id);
+    }, remainingRef.current);
+  }, [onDismiss, toast.id]);
+
+  const pauseTimer = useCallback(() => {
+    clearTimer();
+    if (startedAtRef.current !== null) {
+      const elapsed = Date.now() - startedAtRef.current;
+      remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+      startedAtRef.current = null;
+    }
+  }, [clearTimer]);
+
+  useEffect(() => {
+    remainingRef.current = toast.durationMs;
+    startTimer();
+    return () => {
+      clearTimer();
+      startedAtRef.current = null;
+    };
+  }, [clearTimer, startTimer, toast.durationMs, toast.id]);
+
+  const isDanger = toast.tone === 'danger';
 
   return (
     <div
-      className="fixed bottom-4 right-4 z-50 flex max-w-sm flex-col gap-2"
+      role={isDanger ? 'alert' : 'status'}
+      onMouseEnter={() => {
+        hoveredRef.current = true;
+        pauseTimer();
+      }}
+      onMouseLeave={() => {
+        hoveredRef.current = false;
+        startTimer();
+      }}
+      onFocus={() => {
+        focusedRef.current = true;
+        pauseTimer();
+      }}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          focusedRef.current = false;
+          startTimer();
+        }
+      }}
+      className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs text-[var(--text-primary)] shadow-xl ${
+        isDanger
+          ? 'border-[var(--danger)]/50 bg-[var(--danger-soft)]'
+          : 'border-[var(--border-strong)] bg-[var(--bg-surface)]'
+      }`}
+    >
+      <div className="flex items-center gap-2">
+        {toast.tone === 'success' ? (
+          <Check className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
+        ) : toast.tone === 'danger' ? (
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--danger)]" />
+        ) : toast.tone === 'warn' ? (
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--warn)]" />
+        ) : (
+          <Info className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+        )}
+        <span>{toast.message}</span>
+      </div>
+      <div className="flex items-center gap-1.5">
+        {toast.onUndo && (
+          <button
+            type="button"
+            onClick={() => {
+              toast.onUndo?.();
+              onDismiss(toast.id);
+            }}
+            className="font-semibold text-[var(--accent)] hover:underline"
+          >
+            {toast.undoLabel || '撤销'}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => onDismiss(toast.id)}
+          aria-label="关闭通知"
+          className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+};
+
+export const ToastHost: React.FC = () => {
+  const { toasts, dismissToast, dirtyEntry } = useConsole();
+  if (!toasts.length) return null;
+
+  const lifted = Boolean(dirtyEntry && dirtyEntry.count > 0);
+
+  return (
+    <div
+      className={`fixed ${lifted ? 'bottom-16' : 'bottom-4'} right-4 z-50 flex max-w-sm flex-col gap-2`}
       aria-live="polite"
     >
       {toasts.map((toast) => (
-        <div
-          key={toast.id}
-          className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs text-[var(--text-primary)] shadow-xl"
-        >
-          <div className="flex items-center gap-2">
-            {toast.tone === 'success' ? (
-              <Check className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
-            ) : toast.tone === 'warn' || toast.tone === 'danger' ? (
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--warn)]" />
-            ) : (
-              <Info className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-            )}
-            <span>{toast.message}</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            {toast.onUndo && (
-              <button
-                type="button"
-                onClick={() => {
-                  toast.onUndo?.();
-                  dismissToast(toast.id);
-                }}
-                className="font-semibold text-[var(--accent)] hover:underline"
-              >
-                {toast.undoLabel || '撤销'}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => dismissToast(toast.id)}
-              aria-label="关闭通知"
-              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
+        <ToastCard key={toast.id} toast={toast} onDismiss={dismissToast} />
       ))}
     </div>
   );
 };
 
 export const ConfirmModal: React.FC = () => {
-  const { confirmRequest, closeConfirm } = useConsole();
+  const { confirmRequest, closeConfirm, setConfirmBusy } = useConsole();
   const [busy, setBusy] = useState(false);
+  const [errorState, setErrorState] = useState<{
+    request: typeof confirmRequest;
+    message: string;
+  } | null>(null);
+  const titleId = useId();
+  const descId = useId();
+  const panelRef = useRef<HTMLDivElement>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+
+  const isOpen = Boolean(confirmRequest);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cancelBtnRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab' || !panelRef.current) return;
+      const focusables = Array.from(
+        panelRef.current.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"]):not(:disabled)',
+        ),
+      );
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !panelRef.current.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !panelRef.current.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      setConfirmBusy(false);
+      if (prevActive && prevActive.isConnected) {
+        prevActive.focus();
+      }
+    };
+  }, [isOpen, setConfirmBusy]);
 
   if (!confirmRequest) return null;
 
+  const inlineError =
+    errorState && errorState.request === confirmRequest ? errorState.message : null;
+
   const runConfirm = async () => {
+    if (busy) return;
+    setErrorState(null);
     setBusy(true);
+    setConfirmBusy(true);
     try {
       await confirmRequest.onConfirm();
+      setConfirmBusy(false);
       closeConfirm();
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message ? err.message : '操作执行失败，请稍后重试';
+      setErrorState({ request: confirmRequest, message });
     } finally {
       setBusy(false);
+      setConfirmBusy(false);
     }
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
+      aria-describedby={descId}
     >
-      <Card className="w-full max-w-md p-5 shadow-2xl">
-        <div className="flex items-start gap-3">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--danger-soft)] text-[var(--danger)]">
-            <AlertTriangle className="h-4 w-4" />
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="关闭确认对话框"
+        disabled={busy}
+        onClick={() => {
+          if (!busy) closeConfirm();
+        }}
+        className="fixed inset-0 bg-black/50"
+      />
+      <div ref={panelRef} className="relative z-10 w-full max-w-md">
+        <Card className="p-5 shadow-2xl">
+          <div className="flex items-start gap-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--danger-soft)] text-[var(--danger)]">
+              <AlertTriangle className="h-4 w-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h3 id={titleId} className="text-[15px] font-semibold text-[var(--text-primary)]">
+                {confirmRequest.title}
+              </h3>
+              <p
+                id={descId}
+                className="mt-1.5 whitespace-pre-line text-xs leading-relaxed text-[var(--text-secondary)]"
+              >
+                {confirmRequest.description}
+              </p>
+            </div>
           </div>
-          <div className="min-w-0 flex-1">
-            <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
-              {confirmRequest.title}
-            </h3>
-            <p className="mt-1.5 whitespace-pre-line text-xs leading-relaxed text-[var(--text-secondary)]">
-              {confirmRequest.description}
-            </p>
+          {inlineError && (
+            <div
+              role="alert"
+              className="mt-3 rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
+            >
+              {inlineError}
+            </div>
+          )}
+          <div className="mt-5 flex justify-end gap-2">
+            <button
+              ref={cancelBtnRef}
+              type="button"
+              disabled={busy}
+              onClick={closeConfirm}
+              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium whitespace-nowrap text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:pointer-events-none disabled:opacity-45"
+            >
+              取消
+            </button>
+            <Button
+              size="sm"
+              variant={confirmRequest.danger ? 'danger' : 'primary'}
+              disabled={busy}
+              onClick={() => void runConfirm()}
+            >
+              {busy ? '执行中…' : confirmRequest.confirmLabel || '确认执行'}
+            </Button>
           </div>
-        </div>
-        <div className="mt-5 flex justify-end gap-2">
-          <Button size="sm" variant="secondary" disabled={busy} onClick={closeConfirm}>
-            取消
-          </Button>
-          <Button
-            size="sm"
-            variant={confirmRequest.danger ? 'danger' : 'primary'}
-            disabled={busy}
-            onClick={() => void runConfirm()}
-          >
-            {confirmRequest.confirmLabel || '确认执行'}
-          </Button>
-        </div>
-      </Card>
+        </Card>
+      </div>
     </div>
   );
 };
