@@ -319,7 +319,7 @@ $code = 'unknown'
 try {
   $sub, $rest = $Cargo.Trim() -split '\s+', 2
   if ($null -eq $rest) { $rest = '' }
-  $full = "$sub --offline -j $jobs $rest".Trim()
+  $full = if ($sub -eq 'fmt') { "$sub $rest".Trim() } else { "$sub --offline -j $jobs $rest".Trim() }
   $compileOnly = $sub -eq 'test' -and (" $rest " -match '\s--no-run\s')
   if ($sub -in @('test', 'run') -and -not $compileOnly) {
     # Compile step: the same selection without the test binary's or program's own arguments (after `--`).
@@ -342,5 +342,8 @@ try {
 if ($ExpectFail -and $code -eq '0') {
   [Console]::Error.WriteLine("cargo-slot: -ExpectFail was set but command exited 0 (non-red receipt)")
   exit 1
+}
+if ($code -ne '0' -and -not $ExpectFail -and $code -notin @('123', '124')) {
+  [Console]::Error.WriteLine("cargo-slot: '$sub' exited $code (see $stderr)")
 }
 if ($code -match '^\d+$') { exit [int]$code } else { exit 1 }

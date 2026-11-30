@@ -78,6 +78,9 @@ class FakeGitHub(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.calls = []                # (kind, wall time, request headers lower-cased, status, path)
         self.runs = lambda: []
+        self.workflow_runs = {}        # workflow filename -> list (or callable returning list)
+        self.run_workflows = {}        # run id (int) -> workflow filename (e.g. 'checks.yml')
+        self.run_status = 200
         self.jobs = []
         self.log = ''
         self.remaining = '4000'
@@ -104,11 +107,22 @@ class Handler(BaseHTTPRequestHandler):
                 return 'list', 200, b'not json', limits
             if server.list_status != 200:
                 return 'list', server.list_status, b'{"message": "no"}', limits
-            body = json.dumps({'workflow_runs': server.runs()}).encode('utf-8')
+            wf_name = path.split('/actions/workflows/')[-1].split('/')[0]
+            wf_source = server.workflow_runs.get(wf_name, server.runs)
+            wf_runs = wf_source() if callable(wf_source) else wf_source
+            body = json.dumps({'workflow_runs': wf_runs}).encode('utf-8')
             etag = '"' + hashlib.sha256(body).hexdigest()[:16] + '"'
             if self.headers.get('If-None-Match') == etag:
                 return 'list', 304, b'', dict(limits, ETag=etag)
             return 'list', 200, body, dict(limits, ETag=etag)
+        if '/actions/runs/' in path and not path.endswith('/jobs') and '/jobs?' not in path and '/logs' not in path:
+            if server.run_status != 200:
+                return 'run', server.run_status, b'{"message": "error"}', limits
+            raw_id = path.split('/actions/runs/')[-1].split('?')[0].split('/')[0]
+            if raw_id.isdigit() and int(raw_id) in server.run_workflows:
+                wf = server.run_workflows[int(raw_id)]
+                return 'run', 200, json.dumps({'id': int(raw_id), 'path': f'.github/workflows/{wf}'}).encode('utf-8'), limits
+            return 'run', 404, b'{"message": "Not Found"}', limits
         if '/jobs?' in path:
             if time.time() < server.jobs_limit_until:
                 return 'jobs', 403, b'{"message": "API rate limit exceeded"}', {
@@ -779,6 +793,76 @@ class CiWait(unittest.TestCase):
         self.assertIn('(attempt 2)', out)
         code, out, err = self.wait('--run', '15', '--min-attempt', '0', '--timeout', '1')
         self.assertEqual(code, 2, out + err)
+
+    def test_checks_workflow_resume_hints_include_workflow_flag(self):
+        self.server.runs = lambda: [self.make_run(21, status='in_progress', title='checks', event='pull_request')]
+        code, out, err = self.wait('--workflow', 'checks.yml', '--sha', SHA_A, '--timeout', '1.5')
+        self.assertEqual(code, 4, out + err)
+        self.assertIn('waiting for https://github.example.invalid/runs/21 (resume with --workflow checks.yml --run 21)', out)
+        self.assertIn('resume with --workflow checks.yml --run 21', out.strip().splitlines()[-1])
+
+    def test_run_id_without_workflow_switches_to_resolved_workflow(self):
+        self.server.workflow_runs = {
+            'quick.yml': [self.make_run(100)],
+            'checks.yml': [self.make_run(99, title='checks', event='pull_request')],
+        }
+        self.server.run_workflows = {99: 'checks.yml'}
+        code, out, err = self.wait('--run', '99', '--timeout', '10')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('switching from quick.yml', out)
+        self.assertIn('CI success: checks', out)
+
+    def test_multi_run_summary_uses_resolved_workflow_hint(self):
+        self.server.workflow_runs = {
+            'quick.yml': [self.make_run(100)],
+            'checks.yml': [
+                self.make_run(98, title='checks', event='pull_request'),
+                self.make_run(99, status='in_progress', title='checks', event='pull_request'),
+            ],
+        }
+        self.server.run_workflows = {98: 'checks.yml', 99: 'checks.yml'}
+        code, out, err = self.wait('--run', '98', '--run', '99', '--label', 'wf-multi', '--timeout', '1.5')
+        self.assertEqual(code, 4, out + err)
+        self.assertEqual(out.strip().splitlines()[-3:], [
+            '[wf-multi]',
+            'run 98: success',
+            'run 99: still running (not a result); resume with --workflow checks.yml --run 99',
+        ], out)
+
+    def test_once_run_id_auto_switches_and_surfaces_probe_error(self):
+        self.server.workflow_runs = {
+            'quick.yml': [self.make_run(100)],
+            'checks.yml': [self.make_run(99, title='checks', event='pull_request')],
+        }
+        self.server.run_workflows = {99: 'checks.yml'}
+        code, out, err = self.wait('--run', '99', '--once')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('switching from quick.yml', out)
+
+        shutil.rmtree(self.cache)
+        self.server.run_status = 500
+        code, out, err = self.wait('--run', '99', '--once')
+        self.assertEqual(code, 5, out + err)
+        self.assertIn('GitHub API 500', out)
+
+    def test_lock_contention_defers_workflow_probe_without_false_usage_error(self):
+        module = load_module()
+        self.server.workflow_runs = {
+            'quick.yml': [self.make_run(100)],
+            'checks.yml': [self.make_run(99, title='checks', event='pull_request')],
+        }
+        self.server.run_workflows = {99: 'checks.yml'}
+        # Warm quick.yml cache first so run 99 triggers the probe immediately when locked.
+        code, out, err = self.wait('--run', '100', '--once')
+        self.assertEqual(code, 0, out + err)
+        with module.lock(str(self.cache), wait=False) as held:
+            self.assertTrue(held)
+            proc = self.start('--run', '99', '--timeout', '6')
+            time.sleep(0.5)
+            self.assertIsNone(proc.poll())
+        code, out, err = self.finish(proc)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('switching from quick.yml', out)
 
 
 if __name__ == '__main__':

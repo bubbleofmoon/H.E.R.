@@ -9,7 +9,8 @@
 # Supported: `gh issue create|comment` and `gh pr create|comment`, one body file given with
 # --body-file (every --body-file in the call must name that same existing regular file), a
 # repository selector (--repo, --repo=, -R, -R=, -R<attached>) that must name the public
-# repository, a --title (required for create) and any number of --label values. Everything else is
+# repository, a --title (required for create), optional --draft (for `pr create` only), and
+# any number of --label values. Everything else is
 # refused before anything runs: a body typed on the command line, a body on stdin, a second
 # body file, -F/-f fields, attachments, --web, --editor, --fill, any other command and any
 # other repository. The text of a title or a label is scanned like the body, because it is
@@ -92,6 +93,7 @@ $commandWord = ''
 $subcommand = ''
 $number = ''
 $repoSeen = 0
+$draftSeen = 0
 $titleText = ''
 $fieldNames = @()       # parallel arrays: field name, argument position, full text
 $fieldPositions = @()
@@ -131,6 +133,7 @@ while ($i -lt $args_.Count) {
         $kind = 'label'; $value = $next; $consumed = $true; $valuePosition = $i + 2
     }
     elseif ($token.StartsWith('--label=')) { $kind = 'label'; $value = $token.Substring('--label='.Length) }
+    elseif ($token -eq '--draft') { $kind = 'draft' }
     elseif ($token -match '^(?:https?://)' -or $token.Contains('github.com/')) {
         if ($token.Contains("github.com/$publicRepo/")) { Refuse 'unsupported-argument' $position }
         Refuse 'repository-url' $position                       # a URL is not an issue number
@@ -173,6 +176,10 @@ while ($i -lt $args_.Count) {
             if ($value -match '[\r\n]') { Refuse unsupported-argument $valuePosition }
             $fieldNames += 'label'; $fieldPositions += $valuePosition; $fieldTexts += $value
         }
+        'draft' {
+            $draftSeen++
+            if ($draftSeen -gt 1) { Refuse unsupported-argument $position }
+        }
     }
     $i = if ($consumed) { $i + 2 } else { $i + 1 }
 }
@@ -182,6 +189,7 @@ while ($i -lt $args_.Count) {
 if ($bodyOptions -lt 1 -or -not $body) { Refuse missing-body-file 0 }
 if (-not $commandWord -or -not $subcommand) { Refuse unsupported-command 0 }
 if ($repoSeen -lt 1) { Refuse repository-selector 0 }
+if ($draftSeen -gt 0 -and ($commandWord -ne 'pr' -or $subcommand -ne 'create')) { Refuse unsupported-argument 0 }
 if ($subcommand -eq 'comment' -and -not $number) { Refuse unsupported-argument 0 }
 if ($subcommand -eq 'create' -and $number) { Refuse unsupported-argument 0 }
 if ($subcommand -eq 'create' -and -not ($fieldNames -contains 'title')) { Refuse missing-title 0 }  # gh would prompt for an unscanned title
@@ -205,6 +213,7 @@ for ($index = 0; $index -lt $fieldNames.Count; $index++) {
 $argv = @($commandWord, $subcommand)
 if ($number) { $argv += $number }
 $argv += @('--repo', $publicRepo, '--body-file', $body)
+if ($draftSeen -gt 0) { $argv += '--draft' }
 for ($index = 0; $index -lt $fieldNames.Count; $index++) {
     if ($fieldNames[$index] -eq 'title') { $argv += @('--title', [string]$fieldTexts[$index]) }
 }

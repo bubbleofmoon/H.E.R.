@@ -400,6 +400,31 @@ class WrapperCase(unittest.TestCase):
             self.assertIn('refusal=gh-failed', out)
             self.assertTrue(self.mark.exists(), kind)
 
+    @REQUIRES_HOST
+    @REQUIRES_SCANNER
+    def test_pr_create_supports_draft_and_non_pr_create_refuses_it(self):
+        for kind in KINDS:
+            self.mark.unlink(missing_ok=True)
+            code, out = self.run_wrapper(kind, '--body-file', str(self.body), 'pr', 'create',
+                                         '--repo', PUBLIC_REPO, '--title', 'draft PR', '--draft')
+            self.assertEqual(code, 0, f'{kind}: {out}')
+            self.assertTrue(self.mark.exists(), kind)
+            posted = self.mark.read_text(encoding='utf-8')
+            self.assertIn('pr', posted)
+            self.assertIn('--draft', posted)
+            for group in (
+                ['issue', 'create', '--title', 'x', '--draft'],
+                ['issue', 'comment', '166', '--draft'],
+                ['pr', 'comment', '166', '--draft'],
+                ['pr', 'create', '--title', 'x', '--draft', '--draft'],
+                ['pr', 'create', '--title', 'x', '--draft=true'],
+            ):
+                self.mark.unlink(missing_ok=True)
+                code, out = self.run_wrapper(kind, '--body-file', str(self.body), *group, '--repo', PUBLIC_REPO)
+                self.assertEqual(code, 2, f'{kind} {group}: {out}')
+                self.assertIn('refusal=unsupported-argument', out, f'{kind} {group}')
+                self.assert_no_gh(out, f'{kind} {group}')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

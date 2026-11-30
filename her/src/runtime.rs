@@ -1027,18 +1027,46 @@ impl RuntimeContext {
         from: &str,
         to: &str,
     ) -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut expected_paths: Option<(PathBuf, PathBuf)> = None;
         loop {
-            let source = self
-                .resolve_path(area, from, PathIntent::ReadFile)
-                .map_err(str::to_string)?;
-            let target = self
-                .resolve_path(area, to, PathIntent::WriteFile)
-                .map_err(str::to_string)?;
-            if self.resolve_path(area, from, PathIntent::ReadFile).map_err(str::to_string)? != source
-                || self.resolve_path(area, to, PathIntent::WriteFile).map_err(str::to_string)? != target
-            {
+            let resolve = |relative: &str, intent: PathIntent| -> Result<PathBuf, (bool, String)> {
+                self.resolve_path_detailed(area, relative, intent)
+                    .map_err(|error| (transient_read_resolve(cfg!(windows), &error), error))
+            };
+            let source = match resolve(from, PathIntent::ReadFile) {
+                Ok(path) => path,
+                Err((true, _)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => return Err("runtime path is unavailable".to_string()),
+            };
+            let target = match resolve(to, PathIntent::WriteFile) {
+                Ok(path) => path,
+                Err((true, _)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => return Err("runtime path is unavailable".to_string()),
+            };
+            let recheck_source = match resolve(from, PathIntent::ReadFile) {
+                Ok(path) => path,
+                Err((true, _)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => return Err("runtime path is unavailable".to_string()),
+            };
+            let recheck_target = match resolve(to, PathIntent::WriteFile) {
+                Ok(path) => path,
+                Err((true, _)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => return Err("runtime path is unavailable".to_string()),
+            };
+            if recheck_source != source || recheck_target != target {
                 return Err("runtime path is unavailable".to_string());
             }
             if let Some((ref expected_source, ref expected_target)) = expected_paths {
@@ -1051,12 +1079,25 @@ impl RuntimeContext {
             match fs::symlink_metadata(&target) {
                 Ok(_) => return Err("runtime destination already exists".to_string()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error)
+                    if transient_read_io(cfg!(windows), &error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
                 Err(error) => return Err(format!("cannot inspect runtime destination: {error}")),
             }
-            match fs::rename(&source, &target) {
+            match rename_no_replace(&source, &target) {
                 Ok(()) => return Ok(()),
                 Err(error)
-                    if crate::guarded_file::transient(&error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && error.raw_os_error() == Some(183)) =>
+                {
+                    return Err("runtime destination already exists".to_string());
+                }
+                Err(error)
+                    if transient_read_io(cfg!(windows), &error)
                         && std::time::Instant::now() < deadline =>
                 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1494,6 +1535,58 @@ fn transient_read_resolve(windows: bool, error: &str) -> bool {
             || error.contains("os=Some(32)")
             || error.contains("os=Some(33)")
             || error.contains("os=Some(303)"))
+}
+
+#[cfg(windows)]
+fn rename_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Exclusive DELETE sharing ensures two callers never hold renameable handles to one file.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(source)?;
+    let target_wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let name_bytes = target_wide
+        .len()
+        .checked_mul(2)
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "rename target too long"))?;
+    let header_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let total_bytes = (header_offset + (target_wide.len() + 1) * 2)
+        .max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let mut buf = vec![0usize; total_bytes.div_ceil(std::mem::size_of::<usize>())];
+    // SAFETY: `buf` is usize-aligned and sized for `FILE_RENAME_INFO` plus `target_wide` and NUL.
+    unsafe {
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).Anonymous.ReplaceIfExists = false;
+        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).FileNameLength = name_bytes;
+        let dst = buf.as_mut_ptr().cast::<u8>().add(header_offset).cast::<u16>();
+        std::ptr::copy_nonoverlapping(target_wide.as_ptr(), dst, target_wide.len());
+        if SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileRenameInfo,
+            buf.as_ptr().cast(),
+            total_bytes as u32,
+        ) != 0
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    fs::rename(source, target)
 }
 
 fn contained_path(root: &Path, relative: &str, directory: bool) -> Result<PathBuf, &'static str> {
@@ -3236,6 +3329,37 @@ pub(crate) mod tests {
             .rename_file(RuntimeArea::Data, "armed.json", "claimed.json")
             .unwrap_err();
         assert_eq!(error, "runtime destination already exists");
+        cleanup(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_file_allows_only_one_winner_across_concurrent_callers() {
+        use std::sync::{Arc, Barrier};
+        let root = fixture_root("rename-concurrent-winner");
+        let context = RuntimeContext::from_root(&root).unwrap();
+        for round in 0..25 {
+            context
+                .write_atomic(RuntimeArea::Data, "armed.json", format!("{{\"round\":{round}}}").as_bytes())
+                .unwrap();
+            let barrier = Arc::new(Barrier::new(8));
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    let (ctx, b) = (context.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        ctx.rename_file(RuntimeArea::Data, "armed.json", "claimed.json").is_ok()
+                    })
+                })
+                .collect();
+            let winners = workers
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .filter(|won| *won)
+                .count();
+            assert_eq!(winners, 1, "round {round} had {winners} winners");
+            context.remove_file(RuntimeArea::Data, "claimed.json").unwrap();
+        }
         cleanup(&root);
     }
 

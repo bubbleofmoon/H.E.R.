@@ -96,6 +96,7 @@ function Find-Utf8BomWrite([System.Management.Automation.Language.Ast]$Ast) {
     $leaf -in @('Set-Content', 'Out-File', 'Add-Content', 'sc', 'ac')
   }, $true)) {
     $elements = @($cmd.CommandElements)
+    $allowed = $false
     for ($i = 1; $i -lt $elements.Count; $i++) {
       if ($elements[$i] -isnot [System.Management.Automation.Language.CommandParameterAst]) { continue }
       $paramName = $elements[$i].ParameterName
@@ -113,11 +114,12 @@ function Find-Utf8BomWrite([System.Management.Automation.Language.Ast]$Ast) {
       } else {
         $arg.Extent.Text.Trim('"', "'")
       }
-      if ($enc -ieq 'UTF8') {
-        $cmd
+      if ($enc -ieq 'ASCII' -or $enc -ieq 'Byte') {
+        $allowed = $true
         break
       }
     }
+    if (-not $allowed) { $cmd }
   }
 }
 
@@ -171,10 +173,20 @@ $bomCases = @(
   @{Text='ConvertTo-Json | Set-Content $p -Encoding:UTF8'; Expected=1},
   @{Text='Out-File -FilePath $p -Encoding utf8'; Expected=1},
   @{Text='Add-Content -LiteralPath $p -Value $v -Encoding UTF8'; Expected=1},
+  @{Text='Add-Content -LiteralPath $p -Value $v'; Expected=1},
+  @{Text='Set-Content -LiteralPath $p -Value $v'; Expected=1},
+  @{Text='Out-File -FilePath $p'; Expected=1},
+  @{Text='Set-Content -LiteralPath $p -Value $v -Encoding Default'; Expected=1},
+  @{Text='ac $p $v'; Expected=1},
+  @{Text='ac $p $v -Encoding UTF8'; Expected=1},
+  @{Text='sc $p $v'; Expected=1},
   @{Text='sc $p $v -Enc UTF8'; Expected=1},
   @{Text='Microsoft.PowerShell.Management\Set-Content -LiteralPath $p -Value $v -Encoding ("UTF8")'; Expected=1},
   @{Text='Set-Content -LiteralPath $p -Value $v -Encoding ASCII'; Expected=0},
   @{Text='Add-Content -LiteralPath $p -Value $v -Encoding ASCII'; Expected=0},
+  @{Text='ac $p $v -Encoding ASCII'; Expected=0},
+  @{Text='Out-File -FilePath $p -Encoding ASCII'; Expected=0},
+  @{Text='Set-Content -LiteralPath $p -Value $v -Encoding Byte'; Expected=0},
   @{Text='[IO.File]::WriteAllText($p, $v, [Text.UTF8Encoding]::new($false))'; Expected=0},
   @{Text='# Set-Content -LiteralPath $p -Encoding UTF8'; Expected=0},
   @{Text='"Set-Content -LiteralPath $p -Encoding UTF8"'; Expected=0}
@@ -216,7 +228,7 @@ while ($pending.Count -gt 0) {
         $violations += ('{0}:{1}: cache .Handle immediately after -PassThru before reading/returning process exit status: {2}' -f $item.FullName.Substring($repo.Length + 1), $spawn.Extent.StartLineNumber, $spawn.Left.Extent.Text)
       }
       foreach ($bomWrite in Find-Utf8BomWrite $ast) {
-        $violations += ('{0}:{1}: PowerShell 5.1 -Encoding UTF8 writes a BOM; use [IO.File]::WriteAllText(..., [Text.UTF8Encoding]::new($false)): {2}' -f $item.FullName.Substring($repo.Length + 1), $bomWrite.Extent.StartLineNumber, $bomWrite.Extent.Text)
+        $violations += ('{0}:{1}: PowerShell 5.1 -Encoding UTF8 writes a BOM and omitted -Encoding writes ANSI/UTF-16LE; use [IO.File]::WriteAllText(..., [Text.UTF8Encoding]::new($false)) or -Encoding ASCII: {2}' -f $item.FullName.Substring($repo.Length + 1), $bomWrite.Extent.StartLineNumber, $bomWrite.Extent.Text)
       }
       $scanned++
     }

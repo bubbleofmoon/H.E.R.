@@ -540,10 +540,59 @@ def local_sha(branch):
     return r.stdout.strip()
 
 
+def resume_flag(workflow, run_id):
+    return f"--workflow {workflow} --run {run_id}" if workflow != "quick.yml" else f"--run {run_id}"
+
+
+def resolve_run_workflow(ctx, repo, run_id):
+    """Best-effort single API lookup to discover which workflow owns `run_id`.
+
+    Returns a tuple `(status, value)` where `status` is one of:
+    - `("defer", None)`: cache lock busy or budget unavailable/blocked; no API call was made.
+    - `("ok", workflow)`: API returned 200 with a valid workflow basename.
+    - `("not_found", None)`: API returned 404 or a 200 payload without a valid workflow path.
+    - `("error", reason)`: auth/request failure, rate limit, or 5xx error recorded against budget.
+    """
+    now = time.time()
+    budget = read_json(ctx.budget_path)
+    if budget is None or blocked(budget, now):
+        return "defer", None
+    with lock(ctx.directory, wait=False) as held:
+        if not held:
+            return "defer", None
+        budget = read_json(ctx.budget_path)
+        now = time.time()
+        if budget is None or blocked(budget, now):
+            return "defer", None
+        url = f"{ctx.api}/repos/{repo}/actions/runs/{run_id}"
+        try:
+            status, headers, body = request(url, token(ctx.api))
+        except Unavailable as e:
+            return "error", str(e)
+        except (OSError, http.client.HTTPException) as e:
+            return "error", f"GitHub API unreachable ({type(e).__name__})"
+        until = note_answer(ctx, budget, status, headers, url, time.time())
+        if until is not None:
+            return "error", budget.get("block_reason") or "rate limit"
+        if status == 404:
+            return "not_found", None
+        if status != 200:
+            return "error", f"GitHub API {status}"
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except ValueError:
+            return "not_found", None
+        path = data.get("path") if isinstance(data, dict) else None
+        if not isinstance(path, str):
+            return "not_found", None
+        wf = os.path.basename(path)
+        return ("ok", wf) if WORKFLOW.fullmatch(wf) else ("not_found", None)
+
+
 def parse(argv):
     p = argparse.ArgumentParser(description="Wait for one GitHub Actions run through the machine's shared poller.")
     p.add_argument("--repo", default="bubbleofmoon/H.E.R.")
-    p.add_argument("--workflow", default="quick.yml")
+    p.add_argument("--workflow", default=None)
     p.add_argument("--branch")
     p.add_argument("--sha")
     p.add_argument("--run", type=int, action="append")
@@ -555,7 +604,10 @@ def parse(argv):
     p.add_argument("--once", action="store_true")
     p.add_argument("--label")
     p.add_argument("--min-attempt", type=int)
-    return p.parse_args(argv)
+    a = p.parse_args(argv)
+    a.workflow_explicit = a.workflow is not None
+    a.workflow = a.workflow or "quick.yml"
+    return a
 
 
 def checked(a):
@@ -612,6 +664,8 @@ def wait_one(a):
     start = time.time()
     deadline = start + (0 if a.once else a.timeout)
     said, seen, watched = None, None, set()
+    workflow_confirmed = getattr(a, "workflow_explicit", True)
+    probed_workflow, probe_error = False, None
     while True:
         state = refresh_if_due(ctx, state_path, url)
         budget = read_json(ctx.budget_path) or {}
@@ -627,6 +681,28 @@ def wait_one(a):
         runs = (state or {}).get("runs") or []
         run = find_run(runs, a, title)
         stale = None
+        if a.run is not None and run is None and not workflow_confirmed \
+                and not probed_workflow and (state or {}).get("fetched_at", 0) > 0:
+            probe_status, resolved = resolve_run_workflow(ctx, a.repo, a.run)
+            budget = read_json(ctx.budget_path) or {}
+            now = time.time()
+            refused = budget.get("refused") or {}
+            if refused.get("status") == 401 and blocked(budget, now):
+                print("GitHub unavailable: the token was refused (401); run `gh auth login`. Not a result.", flush=True)
+                return 5
+            if probe_status == "ok":
+                probed_workflow, workflow_confirmed, probe_error = True, True, None
+                if resolved != a.workflow:
+                    print(f"ci-wait: run {a.run} belongs to {resolved}; switching from {a.workflow}", flush=True)
+                    a.workflow = resolved
+                    state_path = os.path.join(directory, list_state_name(a.repo, a.workflow))
+                    url = f"{api}/repos/{a.repo}/actions/workflows/{a.workflow}/runs?per_page=40"
+                    seen = None
+                    continue
+            elif probe_status == "not_found":
+                probed_workflow, workflow_confirmed, probe_error = True, True, None
+            elif probe_status == "error":
+                probed_workflow, workflow_confirmed, probe_error = True, False, resolved
         attempt = (run.get("run_attempt") or 1) if run else 1
         fetched_at = (state or {}).get("fetched_at") or 0
         awaiting_rerun = (
@@ -653,13 +729,14 @@ def wait_one(a):
             stale = run
         if run and run.get("id") != seen:
             seen = run.get("id")
+            hint = resume_flag(a.workflow, seen)
             if stale:
-                print(f"ignoring {run.get('html_url')}: it finished before this wait began; read it with --run {seen}",
+                print(f"ignoring {run.get('html_url')}: it finished before this wait began; read it with {hint}",
                       flush=True)
             else:
-                print(f"waiting for {run.get('html_url')} (resume with --run {seen})", flush=True)
-        if a.run is not None and run is None and runs and (state or {}).get("fetched_at", 0) >= start \
-                and a.run < min(r.get("id") or 0 for r in runs):
+                print(f"waiting for {run.get('html_url')} (resume with {hint})", flush=True)
+        if a.run is not None and run is None and workflow_confirmed and runs \
+                and (state or {}).get("fetched_at", 0) >= start and a.run < min(r.get("id") or 0 for r in runs):
             print(f"ci-wait: run {a.run} is not among the 40 newest runs of {a.workflow}", file=sys.stderr)
             return 2
         reason = blocked(budget, now)
@@ -669,6 +746,8 @@ def wait_one(a):
             problem = f"GitHub unavailable until {clock(budget['blocked_until'])} ({reason}); waiting"
         elif state.get("error"):
             problem = f"GitHub unavailable ({state['error']}); retrying"
+        elif probe_error:
+            problem = f"GitHub unavailable ({probe_error}); retrying"
         else:
             problem = None
         if problem and problem != said:
@@ -677,13 +756,14 @@ def wait_one(a):
         if now >= deadline:
             if a.once:
                 print(list_age(state, now), flush=True)
-            resume = f"; resume with --run {run.get('id')}" if run and not stale else ""
+            resume = f"; resume with {resume_flag(a.workflow, run.get('id'))}" if run and not stale else ""
             if problem:
                 print(f"GitHub unavailable: no CI result (not a failure){resume}", flush=True)
                 return 5
             if stale:
                 print(f"CI still running: no run of this commit since the wait began; the older one is "
-                      f"{stale.get('html_url')}, read it with --run {stale.get('id')} (not a result)", flush=True)
+                      f"{stale.get('html_url')}, read it with {resume_flag(a.workflow, stale.get('id'))} (not a result)",
+                      flush=True)
             elif run:
                 print(f"CI still running: {run.get('html_url')} (not a result){resume}", flush=True)
             else:
@@ -720,18 +800,18 @@ def wait(argv):
         except Exception as e:           # an earlier failure keeps its code; this run is "not a result"
             print(f"ci-wait: internal error ({type(e).__name__}); not a result", flush=True)
             code = 5
-        if code == 2 and not any(known == 1 for _, known in results):
+        if code == 2 and not any(known == 1 for _, known, _ in results):
             return 2
-        results.append((run_id, code))
+        results.append((run_id, code, one.workflow))
         if code == 2:                    # the usage error is on stderr; an earlier failure keeps its exit code and summary
             break
     if len(ids) > 1 or a.label is not None:
         print(f"[{a.label or 'ci-wait'}]", flush=True)
-        for run_id, code in results:
+        for run_id, code, wf in results:
             name = f"run {run_id}" if run_id is not None else "result"
-            resume = f"; resume with --run {run_id}" if run_id is not None and code in (4, 5) else ""
+            resume = f"; resume with {resume_flag(wf, run_id)}" if run_id is not None and code in (4, 5) else ""
             print(f"{name}: {OUTCOMES[code]}{resume}", flush=True)
-    return combined([code for _, code in results])
+    return combined([code for _, code, _ in results])
 
 
 def main(argv=None):
