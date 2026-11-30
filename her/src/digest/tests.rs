@@ -40,7 +40,8 @@ const ANY: Limits = Limits { min_messages: 1, min_interval_ms: 0 };
 
 fn run(context: &RuntimeContext, model: &Fake, key: &str, limits: &Limits) -> Result<Outcome, DigestError> {
     let cfg = context.load_config().unwrap();
-    Digest::new(context, &cfg, model).run_conversation(key, limits, &AtomicBool::new(false))
+    let store = open_store(context, &cfg).unwrap();
+    Digest::new(context, &cfg, model, &store).run_conversation(key, limits, &AtomicBool::new(false))
 }
 
 fn rows(root: &Root) -> Vec<(String, String, String, String)> {
@@ -263,7 +264,8 @@ fn quiet_young_and_cancelled_runs_never_ask_the_model() {
     let young = Limits { min_messages: 3, min_interval_ms: 0 };
     assert_eq!(run(&context, &model, "group:42", &young), Ok(Outcome::Quiet));
     let cfg = context.load_config().unwrap();
-    assert_eq!(Digest::new(&context, &cfg, &*model).run_conversation("group:42", &ANY, &AtomicBool::new(true)), Err(DigestError::Cancelled));
+    let store = open_store(&context, &cfg).unwrap();
+    assert_eq!(Digest::new(&context, &cfg, &*model, &store).run_conversation("group:42", &ANY, &AtomicBool::new(true)), Err(DigestError::Cancelled));
     assert!(model.inputs().is_empty());
     assert_eq!(run(&context, &model, "group:42", &ANY), Ok(Outcome::Written { through: 2, memories: 0 }));
     social(&root, "group:42", json!([
@@ -555,7 +557,8 @@ fn conversations_are_digested_oldest_cursor_first() {
     conn.execute_batch("INSERT INTO digest_cursor(conversation,space,through_seq,updated_at) VALUES('group:1','msg',1,2000),('private:3','msg',1,1000);").unwrap();
     drop(conn);
     let model = Fake::new(vec![]);
-    assert_eq!(Digest::new(&context, &cfg, &*model).conversations(),
+    let store = open_store(&context, &cfg).unwrap();
+    assert_eq!(Digest::new(&context, &cfg, &*model, &store).conversations(),
         Ok(vec!["group:2".to_string(), "private:3".to_string(), "group:1".to_string()]));
 }
 
@@ -657,4 +660,61 @@ fn digest_evidence_does_not_treat_chat_text_as_snapshot_packet() {
     assert_eq!(run(&context, &model, "group:77", &ANY), Ok(Outcome::Written { through: 1, memories: 0 }));
     let input = &model.inputs()[0];
     assert!(!input.contains("SECRET"), "digest evidence must strip all occurrences via strip_from_model_text: {input}");
+}
+
+#[test]
+fn digest_run_shares_one_memory_store_across_multiple_conversations() {
+    let (root, context) = fixture(None, CFG(), "http://127.0.0.1:1");
+    std::fs::write(
+        root.0.join("data/social-v2.json"),
+        json!({
+            "conversations": {
+                "group:1": {"agentToken": "t1", "recentMessages": [{"seq": 1, "sender": "甲", "userId": "5001", "text": "周六去爬山", "isSelf": false}]},
+                "group:2": {"agentToken": "t2", "recentMessages": [{"seq": 1, "sender": "乙", "userId": "5002", "text": "周日去看电影", "isSelf": false}]}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let model = Fake::new(vec![
+        Ok(r#"[{"subject":"甲","content":"甲周六要去爬山"}]"#),
+        Ok(r#"[{"subject":"乙","content":"乙周日要去看电影"}]"#),
+    ]);
+    crate::harness::one_shot::install_test_model(
+        &context,
+        crate::harness::one_shot::Job::Digest,
+        model.clone(),
+    );
+    let task_store = crate::task_runs::TaskStore::open(
+        context.data_dir().join("tasks"),
+        crate::task_runs::StoreLimits::default(),
+        crate::task_runs::credential_redactor(Vec::new()),
+    )
+    .unwrap();
+    let crate::task_runs::Claim::Started(mut run_handle) = task_store.claim(
+        "memory-digest",
+        crate::task_runs::RunSource::Manual,
+        None,
+        None,
+        "test",
+        crate::parity_clock::now_ms(),
+    ) else {
+        panic!("expected task claim");
+    };
+    let probe = crate::memory::install_open_probe(&context);
+    let outcome = crate::digest::run(
+        &context,
+        crate::tasks::task_def(crate::tasks::TaskId::MemoryDigest),
+        &mut run_handle,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(outcome, Finish::Succeeded);
+    assert_eq!(rows(&root).len(), 2);
+    assert_eq!(cursor(&root, "group:1", "msg"), Some(1));
+    assert_eq!(cursor(&root, "group:2", "msg"), Some(1));
+    assert_eq!(
+        probe.opens(),
+        1,
+        "digest::run batch must open MemoryStore once across all conversations"
+    );
 }
