@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, Check, Info, RotateCcw, X } from 'lucide-react';
 import { SettingItemView } from '../api/client';
 import { ToastItem, useConsole } from '../stores/consoleStore';
+import { isSettingDraftDirty } from '../utils/herHelpers';
+import { formatSettingDefaultPreview, validateSettingDraft } from '../utils/settingValidation';
 
 export type BadgeTone = 'neutral' | 'accent' | 'success' | 'warn' | 'danger';
 
@@ -222,9 +224,17 @@ export const SettingField: React.FC<{
   onDraftChange?: (value: unknown) => void;
   onReset?: () => void;
 }> = ({ setting, draftValue, disabled = false, onDraftChange, onReset }) => {
+  const inputId = useId();
+  const errorId = useId();
   const effective = draftValue !== undefined ? draftValue : setting.value;
   const readOnly = setting.managedBy === 'consoleAuth';
   const kind = setting.kind;
+  const isDirty = isSettingDraftDirty(setting, draftValue);
+  const validationError = isDirty ? validateSettingDraft(setting, draftValue) : null;
+  const defaultPreview = formatSettingDefaultPreview(setting);
+  const borderClass = validationError
+    ? 'border-[var(--danger)] focus:border-[var(--danger)]'
+    : 'border-[var(--border-strong)] focus:border-[var(--accent)]';
 
   if (readOnly) {
     return (
@@ -244,17 +254,31 @@ export const SettingField: React.FC<{
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium text-[var(--text-primary)]">{setting.label}</span>
-        {onReset && (
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={onReset}
-            className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <RotateCcw className="h-3 w-3" />
-            恢复默认
-          </button>
+        <label htmlFor={inputId} className="text-xs font-medium text-[var(--text-primary)]">
+          {setting.label}
+        </label>
+        {(defaultPreview !== null || onReset) && (
+          <div className="flex shrink-0 items-center gap-2">
+            {defaultPreview !== null && (
+              <span
+                title={defaultPreview}
+                className="max-w-[180px] truncate font-mono text-[11px] text-[var(--text-muted)]"
+              >
+                默认：{defaultPreview}
+              </span>
+            )}
+            {onReset && (
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={onReset}
+                className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                恢复默认
+              </button>
+            )}
+          </div>
         )}
       </div>
       <div className="font-mono text-[11px] text-[var(--text-muted)]">{setting.key}</div>
@@ -262,10 +286,10 @@ export const SettingField: React.FC<{
       {kind.type === 'switch' ? (
         <div className="flex items-center gap-2 pt-0.5">
           <Switch
+            id={inputId}
             checked={effective === true}
             disabled={disabled}
             onChange={(next) => onDraftChange?.(next)}
-            label={setting.label}
           />
           <span className="text-xs text-[var(--text-secondary)]">
             {effective === true ? '开启' : '关闭'}
@@ -273,8 +297,11 @@ export const SettingField: React.FC<{
         </div>
       ) : kind.type === 'text' || kind.type === 'route list' ? (
         <textarea
+          id={inputId}
           rows={5}
           disabled={disabled}
+          aria-invalid={validationError ? 'true' : undefined}
+          aria-describedby={validationError ? errorId : undefined}
           value={
             kind.type === 'route list'
               ? draftValue === undefined && setting.redacted
@@ -298,14 +325,16 @@ export const SettingField: React.FC<{
                 ? '[{"id": "primary", "model": "..."}]'
                 : ''
           }
-          className="w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+          className={`w-full rounded border bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         />
       ) : kind.type === 'password' ? (
         <input
+          id={inputId}
           type="password"
-          aria-label={setting.label}
           autoComplete="new-password"
           disabled={disabled}
+          aria-invalid={validationError ? 'true' : undefined}
+          aria-describedby={validationError ? errorId : undefined}
           value={typeof draftValue === 'string' ? draftValue : ''}
           onChange={(e) => onDraftChange?.(e.target.value)}
           placeholder={
@@ -317,15 +346,17 @@ export const SettingField: React.FC<{
                   ? '端点已变更，请重新输入凭据…'
                   : '输入凭据…'
           }
-          className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+          className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         />
       ) : kind.type === 'model endpoint' ? (
         <div className="space-y-1">
           <input
+            id={inputId}
             type="text"
-            aria-label={setting.label}
             disabled={disabled}
             maxLength={kind.maxChars}
+            aria-invalid={validationError ? 'true' : undefined}
+            aria-describedby={validationError ? errorId : undefined}
             value={typeof effective === 'string' ? effective : ''}
             onChange={(e) => {
               onDraftChange?.(e.target.value);
@@ -335,7 +366,7 @@ export const SettingField: React.FC<{
                 ? `跟随默认：${setting.fallback.value}`
                 : 'https://api.example.com/v1 或 http://127.0.0.1:8317'
             }
-            className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+            className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50 ${borderClass}`}
           />
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
             {setting.value === null && typeof setting.fallback?.value === 'string' && (
@@ -348,25 +379,29 @@ export const SettingField: React.FC<{
         </div>
       ) : kind.type === 'integer' || kind.type === 'number' || kind.type === 'probability' ? (
         <input
+          id={inputId}
           type="number"
           disabled={disabled}
           min={kind.min}
           max={kind.max}
           step={kind.type === 'integer' ? 1 : 'any'}
+          aria-invalid={validationError ? 'true' : undefined}
+          aria-describedby={validationError ? errorId : undefined}
           value={effective === null || effective === undefined ? '' : String(effective)}
           onChange={(e) => {
-            if (!onDraftChange) return;
-            const raw = e.target.value.trim();
-            onDraftChange(raw === '' ? null : Number(raw));
+            onDraftChange?.(e.target.value);
           }}
-          className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+          className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         />
       ) : kind.type === 'choice' && Array.isArray(kind.options) ? (
         <select
+          id={inputId}
           disabled={disabled}
+          aria-invalid={validationError ? 'true' : undefined}
+          aria-describedby={validationError ? errorId : undefined}
           value={typeof effective === 'string' ? effective : ''}
           onChange={(e) => onDraftChange?.(e.target.value)}
-          className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+          className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         >
           {typeof effective !== 'string' && <option value="">（请选择）</option>}
           {kind.options.map((opt) => (
@@ -377,34 +412,47 @@ export const SettingField: React.FC<{
         </select>
       ) : kind.type === 'daily time' ? (
         <input
+          id={inputId}
           type="time"
           disabled={disabled}
+          aria-invalid={validationError ? 'true' : undefined}
+          aria-describedby={validationError ? errorId : undefined}
           value={typeof effective === 'string' ? effective : ''}
           onChange={(e) => onDraftChange?.(e.target.value)}
-          className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+          className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         />
       ) : (
         <input
+          id={inputId}
           type="text"
           disabled={disabled}
+          aria-invalid={validationError ? 'true' : undefined}
+          aria-describedby={validationError ? errorId : undefined}
           value={
-            (kind.type === 'id list' || kind.type === 'conversation list') &&
+            (kind.type === 'id list' || kind.type === 'conversation list' || kind.type === 'route tokens') &&
             typeof draftValue === 'string'
               ? draftValue
               : Array.isArray(effective)
                 ? effective.join(', ')
-                : effective === null || effective === undefined
-                  ? ''
-                  : String(effective)
+                : effective !== null && typeof effective === 'object'
+                  ? JSON.stringify(effective)
+                  : effective === null || effective === undefined
+                    ? ''
+                    : String(effective)
           }
           onChange={(e) => {
             onDraftChange?.(e.target.value);
           }}
           placeholder={formatSettingDisplay(setting)}
-          className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+          className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         />
       )}
 
+      {validationError && (
+        <p id={errorId} role="alert" className="text-[11.5px] text-[var(--danger)]">
+          {validationError}
+        </p>
+      )}
       <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">{setting.hint}</p>
     </div>
   );

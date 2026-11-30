@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
+import { containsRedactedMarker, validateSettingDraft } from './settingValidation';
 
 export const INPUT_CLASS =
   'w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50';
@@ -67,19 +68,6 @@ export function localizeSettingItem(item: SettingItemView): SettingItemView {
   };
 }
 
-function containsRedactedMarker(value: unknown): boolean {
-  if (typeof value === 'string') {
-    return value.includes('[REDACTED]');
-  }
-  if (Array.isArray(value)) {
-    return value.some(containsRedactedMarker);
-  }
-  if (value && typeof value === 'object') {
-    return Object.values(value as Record<string, unknown>).some(containsRedactedMarker);
-  }
-  return false;
-}
-
 export function normalizeEndpointDraftValue(
   item: Pick<SettingItemView, 'key' | 'kind'> | undefined,
   rawValue: unknown,
@@ -94,10 +82,40 @@ export function normalizeEndpointDraftValue(
   return rawValue;
 }
 
+const SAFE_INTEGER_MAX = 9_007_199_254_740_991n;
+
+function parseSafePositiveIntToken(token: string): number | null {
+  if (!/^[1-9][0-9]*$/.test(token)) return null;
+  try {
+    const big = BigInt(token);
+    if (big >= 1n && big <= SAFE_INTEGER_MAX) {
+      return Number(token);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function parseSettingDraftForSave(item: SettingItemView | undefined, rawValue: unknown): unknown {
   if (!item) return rawValue;
   if (item.kind.type === 'model endpoint' || item.key === MODEL_ENDPOINT_KEY) {
     return normalizeEndpointDraftValue(item, rawValue);
+  }
+  if (
+    (item.kind.type === 'integer' ||
+      item.kind.type === 'number' ||
+      item.kind.type === 'probability') &&
+    typeof rawValue === 'string'
+  ) {
+    const trimmed = rawValue.trim();
+    if (!trimmed) return rawValue;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : rawValue;
+  }
+  if (item.kind.type === 'owner id' && typeof rawValue === 'string') {
+    const parsed = parseSafePositiveIntToken(rawValue.trim());
+    return parsed !== null ? parsed : rawValue;
   }
   if (item.kind.type === 'route list') {
     let resolved: unknown = rawValue;
@@ -120,7 +138,14 @@ export function parseSettingDraftForSave(item: SettingItemView | undefined, rawV
     }
     return resolved;
   }
-  if ((item.kind.type === 'id list' || item.kind.type === 'conversation list') && typeof rawValue === 'string') {
+  if (item.kind.type === 'id list' && typeof rawValue === 'string') {
+    return rawValue
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((token) => parseSafePositiveIntToken(token) ?? token);
+  }
+  if (item.kind.type === 'conversation list' && typeof rawValue === 'string') {
     return rawValue
       .split(/[\s,]+/)
       .map((s) => s.trim())
@@ -129,9 +154,28 @@ export function parseSettingDraftForSave(item: SettingItemView | undefined, rawV
   return rawValue;
 }
 
+export function isSettingDraftDirty(item: SettingItemView, draftValue: unknown): boolean {
+  if (draftValue === undefined) return false;
+  if (item.redacted && item.kind.type === 'route list') {
+    return typeof draftValue === 'string' ? draftValue.trim().length > 0 : true;
+  }
+  if (
+    item.kind.type === 'id list' ||
+    item.kind.type === 'conversation list' ||
+    item.kind.type === 'integer' ||
+    item.kind.type === 'number' ||
+    item.kind.type === 'probability' ||
+    item.kind.type === 'owner id'
+  ) {
+    return !settingValuesEqual(parseSettingDraftForSave(item, draftValue), item.value);
+  }
+  return !settingValuesEqual(draftValue, item.value);
+}
+
 export interface ExtraDirtySource {
   count: number;
   label: string;
+  hasValidationErrors?: boolean;
   prepareSave?: () => ((resolvedEndpoint?: string | null) => Promise<void>) | null;
   onSave: (resolvedEndpoint?: string | null) => Promise<void>;
   onDiscard: () => void;
@@ -254,21 +298,26 @@ export function useSettingsDrafts(
       Object.entries(drafts)
         .filter(([key, val]) => {
           const item = items.find((s) => s.key === key);
-          if (!item) return false;
-          if (item.redacted && item.kind.type === 'route list') {
-            return typeof val === 'string' ? val.trim().length > 0 : true;
-          }
-          if (
-            (item.kind.type === 'id list' || item.kind.type === 'conversation list') &&
-            typeof val === 'string'
-          ) {
-            return !settingValuesEqual(parseSettingDraftForSave(item, val), item.value);
-          }
-          return !settingValuesEqual(val, item.value);
+          return item ? isSettingDraftDirty(item, val) : false;
         })
         .map(([key]) => key),
     [drafts, items],
   );
+
+  const validationErrors = useMemo(() => {
+    const errors: Record<string, string> = {};
+    for (const key of dirtyKeys) {
+      const item = items.find((s) => s.key === key);
+      if (!item) continue;
+      const err = validateSettingDraft(item, drafts[key]);
+      if (err) {
+        errors[key] = err;
+      }
+    }
+    return errors;
+  }, [dirtyKeys, drafts, items]);
+
+  const hasValidationErrors = Object.keys(validationErrors).length > 0;
 
   const setDraft = useCallback((key: string, value: unknown) => {
     draftRevRef.current[key] = (draftRevRef.current[key] ?? 0) + 1;
@@ -328,6 +377,17 @@ export function useSettingsDrafts(
         expectedEndpoint?: string;
       }) => {
         try {
+          if (item) {
+            const validationError = validateSettingDraft(item, value);
+            if (validationError) {
+              return {
+                key,
+                rev,
+                ok: false as const,
+                error: `${key}: ${validationError}`,
+              };
+            }
+          }
           const parsedValue = parseSettingDraftForSave(item, value);
           const isClearedEndpoint =
             (item?.kind.type === 'model endpoint' || key === MODEL_ENDPOINT_KEY) &&
@@ -467,6 +527,18 @@ export function useSettingsDrafts(
       if (dirtyKeys.length === 0) {
         return { saved: 0, failed: [] };
       }
+      const invalidMessages: string[] = [];
+      for (const key of dirtyKeys) {
+        const item = itemsRef.current.find((s) => s.key === key);
+        const err = item ? validateSettingDraft(item, drafts[key]) : null;
+        if (err) {
+          invalidMessages.push(`${key}: ${err}`);
+        }
+      }
+      if (invalidMessages.length > 0) {
+        pushToast(`存在无效设置草稿：${invalidMessages[0]}`, 'warn');
+        return { saved: 0, failed: invalidMessages };
+      }
       const capturedEndpoint: string | null =
         activeEndpointRef.current !== undefined
           ? activeEndpointRef.current
@@ -512,7 +584,7 @@ export function useSettingsDrafts(
         defaultEndpoint: capturedDefaultEndpoint,
       });
     },
-    [dirtyKeys, drafts, executeSaveBatch, openConfirm],
+    [dirtyKeys, drafts, executeSaveBatch, openConfirm, pushToast],
   );
 
   useEffect(() => {
@@ -529,6 +601,7 @@ export function useSettingsDrafts(
       setDirtyEntry({
         count: totalCount,
         label,
+        hasValidationErrors: hasValidationErrors || Boolean(extraDirty?.hasValidationErrors),
         onSave: async () => {
           const runExtra = extraDirty?.prepareSave
             ? extraDirty.prepareSave()
@@ -563,7 +636,16 @@ export function useSettingsDrafts(
     } else {
       setDirtyEntry(null);
     }
-  }, [manageDirtyBar, dirtyKeys.length, labelPrefix, extraDirty, setDirtyEntry, saveAll, discardAll]);
+  }, [
+    manageDirtyBar,
+    dirtyKeys.length,
+    hasValidationErrors,
+    labelPrefix,
+    extraDirty,
+    setDirtyEntry,
+    saveAll,
+    discardAll,
+  ]);
 
   const handleReset = useCallback(
     (key: string) => {
@@ -609,6 +691,8 @@ export function useSettingsDrafts(
   return {
     drafts,
     dirtyKeys,
+    validationErrors,
+    hasValidationErrors,
     saving,
     setDraft,
     clearDraft,

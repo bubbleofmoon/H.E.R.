@@ -3,7 +3,8 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConsoleProvider, useConsole } from '../stores/consoleStore';
-import { ConfirmModal, StickySaveBar, Tabs, ToastHost } from './Primitives';
+import { ConfirmModal, SettingField, StickySaveBar, Tabs, ToastHost } from './Primitives';
+import type { SettingItemView } from '../api/client';
 
 function mockConsoleFetch() {
   vi.stubGlobal(
@@ -475,5 +476,206 @@ describe('Tabs WAI-ARIA keyboard navigation', () => {
     await user.keyboard('{Home}');
     expect(first).toHaveAttribute('aria-selected', 'true');
     expect(first).toHaveFocus();
+  });
+});
+
+function makeSettingItem(
+  overrides: Partial<SettingItemView> & { kind: SettingItemView['kind'] },
+): SettingItemView {
+  return {
+    key: 'test.key',
+    label: '测试配置项',
+    hint: '配置提示说明',
+    group: 'test',
+    applies: 'live',
+    ...overrides,
+  };
+}
+
+function StatefulSettingField({ setting }: { setting: SettingItemView }) {
+  const [draft, setDraft] = useState<unknown>(undefined);
+  return (
+    <SettingField
+      setting={setting}
+      draftValue={draft}
+      onDraftChange={setDraft}
+      onReset={() => setDraft(undefined)}
+    />
+  );
+}
+
+describe('SettingField label association, inline validation, and default previews', () => {
+  it('associates visible <label htmlFor> with every editable control kind so getByLabelText and label-click focus work', async () => {
+    const user = userEvent.setup();
+    const cases: SettingItemView[] = [
+      makeSettingItem({ key: 'k.switch', label: '开关项', kind: { type: 'switch' }, value: false }),
+      makeSettingItem({ key: 'k.text', label: '文本项', kind: { type: 'text', maxChars: 100 }, value: 'hi' }),
+      makeSettingItem({ key: 'k.routes', label: '路由链项', kind: { type: 'route list' }, value: [] }),
+      makeSettingItem({ key: 'k.pw', label: '密钥项', kind: { type: 'password' } }),
+      makeSettingItem({ key: 'k.ep', label: '端点项', kind: { type: 'model endpoint' }, value: null }),
+      makeSettingItem({ key: 'k.int', label: '整数项', kind: { type: 'integer', min: 1, max: 64 }, value: 8 }),
+      makeSettingItem({
+        key: 'k.choice',
+        label: '选项项',
+        kind: { type: 'choice', options: ['a', 'b'] },
+        value: 'a',
+      }),
+      makeSettingItem({ key: 'k.time', label: '时间项', kind: { type: 'daily time' }, value: '03:00' }),
+      makeSettingItem({ key: 'k.ids', label: '群号列表项', kind: { type: 'id list' }, value: [1001] }),
+    ];
+
+    render(
+      <div>
+        {cases.map((s) => (
+          <StatefulSettingField key={s.key} setting={s} />
+        ))}
+      </div>,
+    );
+
+    for (const s of cases) {
+      const control = screen.getByLabelText(s.label);
+      expect(control).toBeInTheDocument();
+      const labelEl = screen.getByText(s.label, { selector: 'label' });
+      expect(labelEl).toHaveAttribute('for', control.getAttribute('id'));
+      await user.click(labelEl);
+      expect(control).toHaveFocus();
+    }
+  });
+
+  it('shows inline validation alert with aria-invalid="true" immediately on invalid edits across kinds and preserves raw numeric input', () => {
+    const intSetting = makeSettingItem({
+      key: 'harness.maxSteps',
+      label: '最大步数',
+      kind: { type: 'integer', min: 1, max: 64 },
+      value: 8,
+      default: 8,
+    });
+    const { rerender } = render(<StatefulSettingField setting={intSetting} />);
+
+    const numInput = screen.getByLabelText('最大步数') as HTMLInputElement;
+    expect(numInput).not.toHaveAttribute('aria-invalid');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Out of bounds
+    fireEvent.change(numInput, { target: { value: '999' } });
+    expect(numInput).toHaveAttribute('aria-invalid', 'true');
+    const alert1 = screen.getByRole('alert');
+    expect(numInput.getAttribute('aria-describedby')).toBe(alert1.getAttribute('id'));
+    expect(numInput.value).toBe('999');
+
+    // Empty when current server value is non-null (8)
+    fireEvent.change(numInput, { target: { value: '' } });
+    expect(numInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    // Valid edit clears error
+    fireEvent.change(numInput, { target: { value: '16' } });
+    expect(numInput).not.toHaveAttribute('aria-invalid');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Nullable integer untouched/empty shows no false error
+    const nullableInt = makeSettingItem({
+      key: 'wake.turnHardCapMs',
+      label: '硬上限',
+      kind: { type: 'integer', min: 1, max: 7_200_000 },
+      value: null,
+      default: null,
+    });
+    rerender(<StatefulSettingField setting={nullableInt} />);
+    const nullableInput = screen.getByLabelText('硬上限');
+    expect(nullableInput).not.toHaveAttribute('aria-invalid');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Route list [REDACTED] check
+    const routeSetting = makeSettingItem({
+      key: 'harness.routes',
+      label: '模型路由链',
+      kind: { type: 'route list' },
+      redacted: true,
+      value: [{ id: 'a', model: '[REDACTED]' }],
+      default: null,
+    });
+    rerender(<StatefulSettingField setting={routeSetting} />);
+    const routeBox = screen.getByLabelText('模型路由链');
+    fireEvent.change(routeBox, {
+      target: { value: '[{"id":"a","model":"[REDACTED]"}]' },
+    });
+    expect(routeBox).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert').textContent).toContain('[REDACTED]');
+
+    // Model endpoint check
+    const epSetting = makeSettingItem({
+      key: 'harness.apiBaseUrl',
+      label: '模型接口地址',
+      kind: { type: 'model endpoint', maxChars: 2048 },
+      value: null,
+      default: null,
+    });
+    rerender(<StatefulSettingField setting={epSetting} />);
+    const epInput = screen.getByLabelText('模型接口地址');
+    fireEvent.change(epInput, { target: { value: 'http://example.com/v1' } });
+    expect(epInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    // Conversation list check
+    const convSetting = makeSettingItem({
+      key: 'rollout.rustGroups',
+      label: '实时服务会话',
+      kind: { type: 'conversation list' },
+      value: [],
+      default: [],
+    });
+    rerender(<StatefulSettingField setting={convSetting} />);
+    const convInput = screen.getByLabelText('实时服务会话');
+    fireEvent.change(convInput, { target: { value: 'invalid_key' } });
+    expect(convInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+  });
+
+  it('renders non-secret default-value preview near 恢复默认 and hides previews for secret/redacted settings', () => {
+    const { rerender } = render(
+      <SettingField
+        setting={makeSettingItem({
+          key: 'harness.maxSteps',
+          label: '最大步数',
+          kind: { type: 'integer', min: 1, max: 64 },
+          value: 16,
+          default: 8,
+        })}
+        onReset={() => {}}
+      />,
+    );
+    expect(screen.getByText('默认：8')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '恢复默认' })).toBeInTheDocument();
+
+    rerender(
+      <SettingField
+        setting={makeSettingItem({
+          key: 'harness.apiKey',
+          label: 'API 密钥',
+          kind: { type: 'password' },
+          isSet: true,
+          default: 'never-show-this',
+        })}
+        onReset={() => {}}
+      />,
+    );
+    expect(screen.queryByText(/默认：/)).toBeNull();
+    expect(screen.queryByText(/never-show-this/)).toBeNull();
+
+    rerender(
+      <SettingField
+        setting={makeSettingItem({
+          key: 'harness.routes',
+          label: '模型路由链',
+          kind: { type: 'route list' },
+          redacted: true,
+          default: [{ id: 'a', model: 'secret-model' }],
+        })}
+        onReset={() => {}}
+      />,
+    );
+    expect(screen.queryByText(/默认：/)).toBeNull();
+    expect(screen.queryByText(/secret-model/)).toBeNull();
   });
 });

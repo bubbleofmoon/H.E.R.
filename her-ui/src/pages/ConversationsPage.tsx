@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Plus, RefreshCw, RotateCcw, Search } from 'lucide-react';
 import {
   LiveRestartInfo,
@@ -18,6 +18,7 @@ import {
 import { EmptyState, SkeletonRows } from '../components/ConsoleWidgets';
 import { Badge, Button, Card, PageHeader } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
+import { validateAddConversationId } from '../utils/settingValidation';
 
 interface MergedConversationRow {
   key: string;
@@ -59,7 +60,14 @@ export const ConversationsPage: React.FC = () => {
   const [addingOpen, setAddingOpen] = useState(false);
   const [newKind, setNewKind] = useState<'group' | 'private'>('group');
   const [newId, setNewId] = useState('');
+  const [newIdTouched, setNewIdTouched] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+
+  const addKindId = useId();
+  const addIdInputId = useId();
+  const addIdErrorId = useId();
+  const addIdValidationError = validateAddConversationId(newId);
+  const showAddIdError = newIdTouched ? addIdValidationError : null;
 
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
@@ -270,11 +278,12 @@ export const ConversationsPage: React.FC = () => {
   }, [loadAll, refreshLiveData]);
 
   const handleAdmitConversation = () => {
-    const cleanId = newId.trim();
-    if (!/^[1-9][0-9]*$/.test(cleanId)) {
-      pushToast('请输入有效的正整数 QQ 号或群号', 'warn');
+    setNewIdTouched(true);
+    if (addIdValidationError) {
+      pushToast(addIdValidationError, 'warn');
       return;
     }
+    const cleanId = newId.trim();
     const targetKey = `${newKind}:${cleanId}`;
     openConfirm({
       title: `确认接入会话 ${targetKey}`,
@@ -295,6 +304,7 @@ export const ConversationsPage: React.FC = () => {
           }
           setAddingOpen(false);
           setNewId('');
+          setNewIdTouched(false);
           await Promise.all([loadAll(), refreshLiveData()]);
           setInspector({ kind: 'conversation', id: targetKey });
         } catch (err) {
@@ -425,10 +435,13 @@ export const ConversationsPage: React.FC = () => {
 
       {addingOpen && (
         <Card className="p-4">
-          <div className="flex flex-wrap items-end gap-3 text-xs">
-            <label className="w-36 space-y-1">
-              <span className="block text-[var(--text-secondary)]">会话类型</span>
+          <div className="flex flex-wrap items-start gap-3 text-xs">
+            <div className="w-36 space-y-1">
+              <label htmlFor={addKindId} className="block text-[var(--text-secondary)]">
+                会话类型
+              </label>
               <select
+                id={addKindId}
                 value={newKind}
                 onChange={(e) => setNewKind(e.target.value === 'private' ? 'private' : 'group')}
                 className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
@@ -436,25 +449,50 @@ export const ConversationsPage: React.FC = () => {
                 <option value="group">QQ 群 (group)</option>
                 <option value="private">QQ 私聊 (private)</option>
               </select>
-            </label>
-            <label className="min-w-[200px] flex-1 space-y-1">
-              <span className="block text-[var(--text-secondary)]">QQ 群号 / 用户 QQ 号</span>
+            </div>
+            <div className="min-w-[200px] flex-1 space-y-1">
+              <label htmlFor={addIdInputId} className="block text-[var(--text-secondary)]">
+                QQ 群号 / 用户 QQ 号
+              </label>
               <input
+                id={addIdInputId}
                 type="text"
+                aria-invalid={showAddIdError ? 'true' : undefined}
+                aria-describedby={showAddIdError ? addIdErrorId : undefined}
                 value={newId}
-                onChange={(e) => setNewId(e.target.value)}
+                onChange={(e) => {
+                  setNewIdTouched(true);
+                  setNewId(e.target.value);
+                }}
+                onBlur={() => setNewIdTouched(true)}
                 placeholder="输入纯数字 ID，例如 123456"
-                className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none ${
+                  showAddIdError
+                    ? 'border-[var(--danger)] focus:border-[var(--danger)]'
+                    : 'border-[var(--border-strong)] focus:border-[var(--accent)]'
+                }`}
               />
-            </label>
-            <div className="flex items-center gap-2">
-              <Button size="sm" variant="secondary" onClick={() => setAddingOpen(false)}>
+              {showAddIdError && (
+                <p id={addIdErrorId} role="alert" className="text-[11.5px] text-[var(--danger)]">
+                  {showAddIdError}
+                </p>
+              )}
+            </div>
+            <div className="flex items-center gap-2 pt-5">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setAddingOpen(false);
+                  setNewIdTouched(false);
+                }}
+              >
                 取消
               </Button>
               <Button
                 size="sm"
                 variant="primary"
-                disabled={busyAction}
+                disabled={busyAction || Boolean(addIdValidationError)}
                 onClick={handleAdmitConversation}
               >
                 确认接入

@@ -5,11 +5,12 @@ import { formatAppliesLabel } from '../utils/format';
 import {
   MODEL_CREDENTIAL_KEYS,
   MODEL_ENDPOINT_KEY,
+  isSettingDraftDirty,
   localizeSettingItem,
   parseSettingDraftForSave,
   resolveActiveModelEndpoint,
-  settingValuesEqual,
 } from '../utils/herHelpers';
+import { validateSettingDraft } from '../utils/settingValidation';
 import { AuditInspector } from './AuditInspector';
 import { Badge, Button, SettingField } from './Primitives';
 import { ConversationInspector } from './ConversationInspector';
@@ -41,19 +42,9 @@ export const InspectorDrawer: React.FC = () => {
       : null;
   const settingItem = rawSettingItem ? localizeSettingItem(rawSettingItem) : null;
 
-  const isSettingDirty =
-    settingItem !== null &&
-    draftValue !== undefined &&
-    (settingItem.redacted && settingItem.kind.type === 'route list'
-      ? typeof draftValue === 'string'
-        ? draftValue.trim().length > 0
-        : true
-      : !settingValuesEqual(
-          settingItem.kind.type === 'id list' || settingItem.kind.type === 'conversation list'
-            ? parseSettingDraftForSave(settingItem, draftValue)
-            : draftValue,
-          settingItem.value,
-        ));
+  const isSettingDirty = settingItem !== null && isSettingDraftDirty(settingItem, draftValue);
+  const settingValidationError =
+    settingItem && isSettingDirty ? validateSettingDraft(settingItem, draftValue) : null;
 
   useEffect(() => {
     if (inspector?.kind !== 'setting') {
@@ -77,7 +68,7 @@ export const InspectorDrawer: React.FC = () => {
   };
 
   const handleSaveSetting = async () => {
-    if (!settingItem || busy) return;
+    if (!settingItem || busy || settingValidationError) return;
     let parsedValue: unknown;
     try {
       parsedValue = parseSettingDraftForSave(settingItem, draftValue);
@@ -139,7 +130,8 @@ export const InspectorDrawer: React.FC = () => {
   useEffect(() => {
     if (inspector?.kind === 'setting') {
       setInspectorDirty(isSettingDirty, {
-        onSave: isSettingDirty ? stableSaveSetting : undefined,
+        hasValidationErrors: Boolean(settingValidationError),
+        onSave: isSettingDirty && !settingValidationError ? stableSaveSetting : undefined,
       });
       return () => setInspectorDirty(false);
     }
@@ -147,7 +139,7 @@ export const InspectorDrawer: React.FC = () => {
       setInspectorDirty(false);
     }
     return undefined;
-  }, [inspector, isSettingDirty, setInspectorDirty, stableSaveSetting]);
+  }, [inspector, isSettingDirty, settingValidationError, setInspectorDirty, stableSaveSetting]);
 
   if (!inspector) return null;
 
@@ -299,7 +291,7 @@ export const InspectorDrawer: React.FC = () => {
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={!isSettingDirty || busy}
+                      disabled={!isSettingDirty || busy || Boolean(settingValidationError)}
                       onClick={() => void handleSaveSetting()}
                     >
                       保存
