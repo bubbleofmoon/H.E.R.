@@ -317,7 +317,7 @@ pub fn strip_model_chat_data(data: &Value, cfg: &Value) -> Value {
                 ("text" | "plain" | "tail" | "sender" | "nickname" | "card" | "ownerLabel"
                     | "raw_message" | "message" | "messages" | "content" | "subject" | "query" | "q"
                     | "formatted" | "block" | "meaning" | "usage" | "example"
-                    | "pendingQuestion" | "motivation"
+                    | "pendingQuestion" | "motivation" | "reason"
                     | "memory" | "desc" | "localNote" | "risk" | "context"
                     | "summary" | "group_name" | "remark" | "lastContext" | "note", Value::String(text)) => {
                     Value::String(strip_from_model_text(text, cfg))

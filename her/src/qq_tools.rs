@@ -202,26 +202,53 @@ fn post_wake_snapshot(
         .map(|(packet, _)| packet)
 }
 
-pub(crate) fn wake_snapshot(context: &RuntimeContext, cfg: &Value, key: &str, token: &str, turn: &str, redact: bool) -> Result<String, String> {
+/// Fetch the raw (unredacted) wake message snapshot packet from the console without reading `model-text-blacklist.json`.
+pub(crate) fn fetch_wake_snapshot_packet(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    token: &str,
+    turn: &str,
+) -> Result<Option<Value>, String> {
     let packet = post_wake_snapshot(
         context,
         cfg,
         serde_json::json!({"key": key, "token": token, "turnId": turn}),
         "wake snapshot",
     )?;
-    if packet.is_null() { return Ok(String::new()); }
+    if packet.is_null() { Ok(None) } else { Ok(Some(packet)) }
+}
+
+/// Format a wake snapshot packet using an already-overlaid model-view configuration (never re-reading the blacklist).
+pub(crate) fn format_wake_snapshot(packet: Option<&Value>, delivery_cfg: &Value, redact: bool) -> String {
+    let Some(packet) = packet.filter(|p| !p.is_null()) else {
+        return String::new();
+    };
     let guidance = "下方已附带当前最新对话记录，不必再重复拉取列表；只有返回未完标记时再按已读上限接续抓取余下内容。先看懂这批对话再决定动作：要回话就调用对应发件工具（发件停顿由底层统一调度）；若返回需修订标志则先看新消息后再改发。收尾时切记只把真正看过处理好的本地已读上限 readThroughSeq（勿填平台全局消息编号）提交给已读接口或唤醒设置接口的 throughSeq 参数，剩下未处理的留给下一轮。";
     // DSH sends this text immediately. The harness keeps the original packet for replay.
     let (packet, guidance) = if redact {
-        let delivery_cfg = crate::model_view::with_blacklist(context, cfg);
         (
-            crate::model_view::strip_model_chat_data(&packet, &delivery_cfg),
-            crate::model_view::strip_from_model_text(guidance, &delivery_cfg),
+            crate::model_view::strip_model_chat_data(packet, delivery_cfg),
+            crate::model_view::strip_from_model_text(guidance, delivery_cfg),
         )
     } else {
-        (packet, guidance.to_owned())
+        (packet.clone(), guidance.to_owned())
     };
-    Ok(format!("\n\n【本次消息快照】\n{packet}\n{guidance}"))
+    format!("\n\n【本次消息快照】\n{packet}\n{guidance}")
+}
+
+/// Fetch and format a wake snapshot; `delivery_cfg` must already carry any blacklist overlay when `redact` is true.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn wake_snapshot(
+    context: &RuntimeContext,
+    delivery_cfg: &Value,
+    key: &str,
+    token: &str,
+    turn: &str,
+    redact: bool,
+) -> Result<String, String> {
+    let packet = fetch_wake_snapshot_packet(context, delivery_cfg, key, token, turn)?;
+    Ok(format_wake_snapshot(packet.as_ref(), delivery_cfg, redact))
 }
 
 /// Query only positive urgent-message delivery evidence; never grant new receipts.

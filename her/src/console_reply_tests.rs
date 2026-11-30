@@ -940,4 +940,119 @@ mod hf119 {
         );
         assert!(draws.windows(2).any(|w| w[0] != w[1]));
     }
+
+    #[test]
+    fn reply_revision_reason_is_stripped_at_model_boundaries_with_structural_fields_intact() {
+        const KEY: &str = "group:319001";
+        let (root, _, mut cfg, _) = hf94_wait_fixture_for_key(KEY, json!({}));
+        let (endpoint, gateway) = start_fake_onebot_with_budget(
+            0,
+            None,
+            Vec::new(),
+            std::time::Duration::from_secs(30),
+        );
+        cfg["socialV2"]["reply"] =
+            json!({"quietMedianMs":10000,"quietMinMs":10000,"quietMaxMs":10000});
+        cfg["socialV2"]["send"] = json!({"firstGapEnabled":false,"duplicateWindowMs":0,"maxSendPerMinute":100,"maxSendPerHour":100});
+        std::fs::write(root.0.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(
+            root.0.join("config/model-text-blacklist.json"),
+            r#"{"strip":["待发气泡","SECRET_CHAT"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("dependencies.json"),
+            json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":endpoint})
+                .to_string(),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let context = RuntimeContext::from_root(&root.0).unwrap().with_console_port(port);
+
+        let (served, served_cfg) = (context.clone(), context.load_config().unwrap());
+        let server = std::thread::spawn(move || {
+            let startup = std::sync::Arc::new(std::sync::Mutex::new(true));
+            for n in 0..2 {
+                let (incoming, config) = (served.clone(), served_cfg.clone());
+                let mut arrived = false;
+                test_clock::install(HF94_T0 + 4000, move |now| {
+                    if !arrived && now >= HF94_T0 + 5000 {
+                        arrived = true;
+                        record_reserved2_incoming(
+                            &incoming,
+                            &config,
+                            KEY,
+                            &format!("during-hold-319-{n}"),
+                            json!({"text":format!("SECRET_CHAT follow-up {n}"),"time":now,"isSelf":false}),
+                        )
+                        .unwrap();
+                    }
+                });
+                let _clock = Hf94Clock;
+                let (stream, _) = listener.accept().unwrap();
+                handle_conn(stream, served_cfg.clone(), served.clone(), startup.clone());
+            }
+        });
+
+        let args = json!({"key": KEY, "token": "hf94-agent", "messages": ["obsolete"]});
+        let mcp_out = crate::qq_tools::call_tool("qq_send_message", &args, &context);
+        assert!(!mcp_out.is_error, "{:?}", mcp_out.content);
+        let mcp_text = mcp_out.content[0]["text"].as_str().unwrap();
+        let mcp_json: Value = serde_json::from_str(mcp_text).unwrap();
+
+        let recorded_out = crate::qq_tools::call_tool_recorded("qq_send_message", &args, &context);
+        assert!(!recorded_out.is_error, "{:?}", recorded_out.content);
+        let recorded_text = recorded_out.content[0]["text"].as_str().unwrap();
+        let recorded_json: Value = serde_json::from_str(recorded_text).unwrap();
+        assert!(
+            recorded_json["reason"].as_str().unwrap().contains("待发气泡"),
+            "canonical recorded tool result must preserve original reason text: {recorded_json}"
+        );
+
+        server.join().unwrap();
+        assert_eq!(gateway.join().unwrap().len(), 0);
+
+        let reason = mcp_json["reason"].as_str().unwrap();
+        assert!(
+            !reason.contains("待发气泡") && reason.contains("【已隐藏】"),
+            "model-facing MCP send-tool result must strip revision reason via model_view blacklist: {mcp_json}"
+        );
+        assert_eq!(mcp_json["held"], true);
+        assert_eq!(mcp_json["reviseRequired"], true);
+        assert_eq!(mcp_json["readThroughSeq"], 1);
+        assert_eq!(mcp_json["nextAfterSeq"], 1);
+        assert_eq!(mcp_json["replyRevisionsUsed"], 1);
+        assert!(
+            !mcp_json["newMessages"][0]["text"].as_str().unwrap().contains("SECRET_CHAT"),
+            "newMessages text must also strip: {mcp_json}"
+        );
+
+        let recorded_outcome = json!({
+            "content": [{"type": "text", "text": recorded_text}],
+            "isError": recorded_out.is_error
+        });
+        let harness_filtered = crate::harness::filter_tool_outcome_for_model(
+            &context,
+            "qq_send_message",
+            &recorded_outcome,
+        )
+        .unwrap();
+        let harness_text = harness_filtered["content"][0]["text"].as_str().unwrap();
+        let harness_json: Value = serde_json::from_str(harness_text).unwrap();
+        let harness_reason = harness_json["reason"].as_str().unwrap();
+        assert!(
+            !harness_reason.contains("待发气泡") && harness_reason.contains("【已隐藏】"),
+            "harness model-facing delivery must strip revision reason via model_view blacklist: {harness_json}"
+        );
+        assert_eq!(harness_json["held"], true);
+        assert_eq!(harness_json["reviseRequired"], true);
+        assert_eq!(harness_json["readThroughSeq"], 2);
+        assert_eq!(harness_json["nextAfterSeq"], 2);
+        assert_eq!(harness_json["replyRevisionsUsed"], 2);
+        assert!(
+            !harness_json["newMessages"][0]["text"].as_str().unwrap().contains("SECRET_CHAT"),
+            "harness newMessages text must also strip: {harness_json}"
+        );
+    }
 }
