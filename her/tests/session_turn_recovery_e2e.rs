@@ -1999,9 +1999,9 @@ fn scheduling_restart_keeps_rate_limit_and_console_config_changes_next_dispatch(
     let mut rig = Rig::new("rate-restart");
     let path = rig.root.join("data/social-v2.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["conversations"][GROUP_KEY]["wakeTimes"] = json!([now_ms()]);
+    state["conversations"][GROUP_KEY]["directedWakeTimes"] = json!([now_ms()]);
     fs::write(&path, state.to_string()).unwrap();
-    rig.patch_config(|c| c["socialV2"]["wake"]["maxWakePerMinute"] = json!(1));
+    rig.patch_config(|c| c["socialV2"]["wake"]["directedMaxWakePerMinute"] = json!(1));
     rig.model.set_plan(Plan {
         send: None,
         hold: false,
@@ -2012,7 +2012,7 @@ fn scheduling_restart_keeps_rate_limit_and_console_config_changes_next_dispatch(
         rig.model.applied().is_empty(),
         "restart reset the persisted cooldown"
     );
-    rig.patch_config(|c| c["socialV2"]["wake"]["maxWakePerMinute"] = json!(0));
+    rig.patch_config(|c| c["socialV2"]["wake"]["directedMaxWakePerMinute"] = json!(0));
     assert!(
         wait_for(Duration::from_secs(4), || rig.model.applied().len() == 1),
         "new wake rate settings did not release the queued retry"

@@ -1837,7 +1837,7 @@ mod tests {
             json!({
                 "ownerQQ": 7001,
                 "allow": { "groups": [42], "private": [7001] },
-                "socialV2": { "autoReplyCheckMs": 3000 }
+                "socialV2": { "initialPromptMaxChars": 3000 }
             }),
         );
         let initial = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
@@ -1845,7 +1845,7 @@ mod tests {
         let outcome = commit_page_config(&context, |ctx| {
             let base = raw_config_object(ctx).map_err(SocialError::into_http)?;
             let mut next = base.clone();
-            next["socialV2"]["autoReplyCheckMs"] = json!(5000);
+            next["socialV2"]["initialPromptMaxChars"] = json!(5000);
             let carried = json!({ "socialV2": { "reply": { "wakeQuietMs": 4500 } } });
             Ok(PageConfigWrite {
                 file: next,
@@ -1869,7 +1869,7 @@ mod tests {
             "before snapshot must precede settings.db write-back"
         );
         let after_json: Value = serde_json::from_str(&diff.after).unwrap();
-        assert_eq!(after_json["socialV2"]["autoReplyCheckMs"], 5000);
+        assert_eq!(after_json["socialV2"]["initialPromptMaxChars"], 5000);
         assert_eq!(after_json["socialV2"]["reply"]["wakeQuietMs"], 4500);
         assert!(
             serde_json::from_str::<Value>(&diff.before)

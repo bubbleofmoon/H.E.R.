@@ -4812,7 +4812,7 @@ fn handle_social_config_post_tx(
         let empty_obj = Default::default();
         let body_obj = body_v.as_object().unwrap_or(&empty_obj);
         if let Some(v) =
-            norm_num(body_obj, Some(&current), "autoReplyCheckMs", true, 1000.0, None, 30000.0)
+            norm_num(body_obj, Some(&current), "autoReplyCheckMs", true, 1000.0, Some(7_200_000.0), 30000.0)
         {
             merged.insert("autoReplyCheckMs".into(), v);
         }
@@ -23048,6 +23048,104 @@ pub(super) mod tests {
         assert_eq!(read["config"]["send"], first["config"]["send"]);
         assert_eq!(read["config"]["tools"]["sendVoice"], false, "live controls are resolved after a reload");
         assert_eq!(read["config"]["initialPromptMaxChars"], 100);
+    }
+
+    #[test]
+    fn f21_social_config_exposes_poke_target_only_default() {
+        let read = handle_social_config(&json!({}));
+        assert_eq!(read["config"]["wake"]["pokeTargetOnly"], true);
+    }
+
+    #[test]
+    fn f23_social_config_exposes_directed_rate_defaults() {
+        let read = handle_social_config(&json!({}));
+        assert_eq!(read["config"]["wake"]["directedMaxWakePerMinute"], 4);
+        assert_eq!(read["config"]["wake"]["directedMaxWakePerHour"], 60);
+    }
+
+    #[test]
+    fn f37_auto_reply_check_is_registered_and_clamped_in_wake_cfg_of() {
+        assert!(
+            crate::settings::find("socialV2.autoReplyCheckMs").is_some(),
+            "socialV2.autoReplyCheckMs must be registered"
+        );
+        assert_eq!(
+            crate::wake_cfg_of(&json!({"socialV2": {"autoReplyCheckMs": 500}})).auto_reply_check_ms,
+            1_000
+        );
+        assert_eq!(
+            crate::wake_cfg_of(&json!({"socialV2": {"autoReplyCheckMs": 9_000_000}})).auto_reply_check_ms,
+            7_200_000
+        );
+    }
+
+    #[test]
+    fn f38_social_config_exposes_proactive_quiet_hours_and_cap_defaults() {
+        let read = handle_social_config(&json!({}));
+        assert_eq!(read["config"]["proactive"]["quietStartHour"], 23);
+        assert_eq!(read["config"]["proactive"]["quietEndHour"], 8);
+        assert_eq!(read["config"]["proactive"]["maxSelfMsgsPerHour"], 5);
+        let cfg = crate::wake_cfg_of(&json!({
+            "socialV2": {
+                "proactive": {
+                    "quietStartHour": 1,
+                    "quietEndHour": 7,
+                    "maxSelfMsgsPerHour": 0
+                }
+            }
+        }));
+        assert_eq!(cfg.proactive_quiet_start_hour, 1);
+        assert_eq!(cfg.proactive_quiet_end_hour, 7);
+        assert_eq!(cfg.proactive_max_self_msgs_per_hour, 0);
+    }
+
+    #[test]
+    fn social_config_post_get_and_wake_cfg_match_for_wake_rules_audit_settings() {
+        let (_root, context) = fixture_runtime("audit-social-parity", "fixture-audit-social-parity-12345");
+        access::note_config_start(&context);
+        let body = json!({
+            "autoReplyCheckMs": 12_000,
+            "wake": {
+                "pokeTargetOnly": false,
+                "directedMaxWakePerMinute": 8,
+                "directedMaxWakePerHour": 120
+            },
+            "proactive": {
+                "quietStartHour": 0,
+                "quietEndHour": 6,
+                "maxSelfMsgsPerHour": 0
+            }
+        });
+        let saved = handle_social_config_post(&context, &body.to_string()).unwrap();
+        let read = handle_social_config(&context.load_config().unwrap());
+        assert_eq!(saved, read);
+        assert_eq!(read["config"]["autoReplyCheckMs"], 12_000);
+        assert_eq!(read["config"]["wake"]["pokeTargetOnly"], false);
+        assert_eq!(read["config"]["wake"]["directedMaxWakePerMinute"], 8);
+        assert_eq!(read["config"]["wake"]["directedMaxWakePerHour"], 120);
+        assert_eq!(read["config"]["proactive"]["quietStartHour"], 0);
+        assert_eq!(read["config"]["proactive"]["quietEndHour"], 6);
+        assert_eq!(read["config"]["proactive"]["maxSelfMsgsPerHour"], 0);
+        let wake_cfg = crate::wake_cfg_of(&context.load_config().unwrap());
+        assert_eq!(wake_cfg.auto_reply_check_ms, 12_000);
+        assert_eq!(wake_cfg.directed_max_wake_per_minute, 8);
+        assert_eq!(wake_cfg.directed_max_wake_per_hour, 120);
+        assert_eq!(wake_cfg.proactive_quiet_start_hour, 0);
+        assert_eq!(wake_cfg.proactive_quiet_end_hour, 6);
+        assert_eq!(wake_cfg.proactive_max_self_msgs_per_hour, 0);
+
+        for invalid in [
+            json!({"autoReplyCheckMs": 999}),
+            json!({"wake": {"pokeTargetOnly": "yes"}}),
+            json!({"wake": {"directedMaxWakePerMinute": 10_001}}),
+            json!({"wake": {"directedMaxWakePerHour": -1}}),
+            json!({"proactive": {"quietStartHour": 24}}),
+            json!({"proactive": {"quietEndHour": -1}}),
+            json!({"proactive": {"maxSelfMsgsPerHour": 1001}}),
+        ] {
+            let err = handle_social_config_post(&context, &invalid.to_string()).unwrap_err();
+            assert_eq!(err.0, 400, "{invalid}: {err:?}");
+        }
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

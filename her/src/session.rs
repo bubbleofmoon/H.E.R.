@@ -111,6 +111,7 @@ impl Driver {
             .unwrap_or_default();
         self.sched.last_unread_seq = conv["lastUnreadSeq"].as_i64().unwrap_or(0);
         self.sched.wake_times=conv["wakeTimes"].as_array().map(|a|a.iter().filter_map(|v|v.as_i64()).collect()).unwrap_or_default();
+        self.sched.directed_wake_times = conv["directedWakeTimes"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default();
         self.sched.last_incoming_at = conv["lastIncomingAt"].as_i64().unwrap_or(0);
         self.sched.last_ai_reply_at = conv["lastAiReplyAt"].as_i64().unwrap_or(0);
         self.sched.engaged_at = conv["engagedAt"].as_i64().unwrap_or(0);
@@ -444,6 +445,7 @@ pub fn scheduler_from_state(
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
     s.wake_times = session["wakeTimes"].as_array().map(|a| a.iter().filter_map(|v|v.as_i64()).collect()).unwrap_or_default();
+    s.directed_wake_times = session["directedWakeTimes"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default();
     s
 }
 
@@ -559,6 +561,8 @@ mod tests {
             batch_window_ms: 1500,
             max_wake_per_minute: 0,
             max_wake_per_hour: 0,
+            directed_max_wake_per_minute: 0,
+            directed_max_wake_per_hour: 0,
             ..Default::default()
         };
         Driver::new(WakeScheduler::new(cfg, WakeConfig::default()), 42)
