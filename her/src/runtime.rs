@@ -1540,14 +1540,47 @@ fn transient_read_resolve(windows: bool, error: &str) -> bool {
 #[cfg(windows)]
 fn rename_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
-    let from: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: both vectors are NUL-terminated and live through the call.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Exclusive DELETE sharing ensures two callers never hold renameable handles to one file.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(source)?;
+    let target_wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let name_bytes = target_wide
+        .len()
+        .checked_mul(2)
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "rename target too long"))?;
+    let header_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let total_bytes = (header_offset + (target_wide.len() + 1) * 2)
+        .max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let mut buf = vec![0usize; total_bytes.div_ceil(std::mem::size_of::<usize>())];
+    // SAFETY: `buf` is usize-aligned and sized for `FILE_RENAME_INFO` plus `target_wide` and NUL.
+    unsafe {
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).Anonymous.ReplaceIfExists = false;
+        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).FileNameLength = name_bytes;
+        let dst = buf.as_mut_ptr().cast::<u8>().add(header_offset).cast::<u16>();
+        std::ptr::copy_nonoverlapping(target_wide.as_ptr(), dst, target_wide.len());
+        if SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileRenameInfo,
+            buf.as_ptr().cast(),
+            total_bytes as u32,
+        ) != 0
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 }
 
@@ -3296,6 +3329,37 @@ pub(crate) mod tests {
             .rename_file(RuntimeArea::Data, "armed.json", "claimed.json")
             .unwrap_err();
         assert_eq!(error, "runtime destination already exists");
+        cleanup(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_file_allows_only_one_winner_across_concurrent_callers() {
+        use std::sync::{Arc, Barrier};
+        let root = fixture_root("rename-concurrent-winner");
+        let context = RuntimeContext::from_root(&root).unwrap();
+        for round in 0..25 {
+            context
+                .write_atomic(RuntimeArea::Data, "armed.json", format!("{{\"round\":{round}}}").as_bytes())
+                .unwrap();
+            let barrier = Arc::new(Barrier::new(8));
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    let (ctx, b) = (context.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        ctx.rename_file(RuntimeArea::Data, "armed.json", "claimed.json").is_ok()
+                    })
+                })
+                .collect();
+            let winners = workers
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .filter(|won| *won)
+                .count();
+            assert_eq!(winners, 1, "round {round} had {winners} winners");
+            context.remove_file(RuntimeArea::Data, "claimed.json").unwrap();
+        }
         cleanup(&root);
     }
 
