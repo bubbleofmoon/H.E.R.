@@ -1,0 +1,28 @@
+# cargo-audit configuration (auto-loaded from ./.cargo/audit.toml when invoked from repo root).
+#
+# Security vulnerability advisories (RUSTSEC-*) fail CI by default.
+# Unmaintained/informational advisories and yanked crates are disabled below so
+# transitive ecosystem churn does not break PRs.
+#
+# Adding an owner-reviewed transitive exception:
+# - Only ignore an advisory under [advisories] ignore when a transitive dependency
+#   has no patched upgrade or the vulnerable code path is unreachable here.
+# - Add a comment on the entry naming the crate, why the exception is safe, and
+#   the follow-up condition or tracking issue for removing it, e.g.:
+#   ignore = [
+#     # RUSTSEC-YYYY-NNNN (crate-name): rationale and tracking issue #NNN
+#     "RUSTSEC-YYYY-NNNN",
+#   ]
+
+[advisories]
+ignore = []
+informational_warnings = []
+
+[output]
+deny = []
+quiet = false
+show_tree = true
+
+[yanked]
+enabled = false
+update_index = false
