@@ -2407,7 +2407,7 @@ fn hotfix81_cli_exit_zero_policy_refusal_is_private_and_never_relayed() {
             mode: "reserved2",
             config: json!({
                 "security":{"outboundGuard":false},
-                "socialV2":{"wake":{"maxWakeConfigReminders":3,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100}},
+                "socialV2":{"wake":{"maxWakeConfigReminders":3,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100,"directedMaxWakePerMinute":30,"directedMaxWakePerHour":100}},
                 "backends": {"sessions": {GROUP_KEY: "agy-test"}, "list": [{
                     "id": "agy-test", "env":{"OPENAI_API_KEY":"fixture-local-cli-key"}, "kind":"cli", "provider": "google", "model": "gemini-fixture",
                     "cmd": "powershell.exe", "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", "fake-agy.ps1"]
@@ -2493,7 +2493,7 @@ fn hotfix81_cli_timeout_sends_one_owner_alert_and_no_refusal_record() {
         Seed {
             mode: "reserved2",
             config: json!({
-                "socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100}},
+                "socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100,"directedMaxWakePerMinute":30,"directedMaxWakePerHour":100}},
                 "backends":{"sessions":{GROUP_KEY:"timeout-cli"},"list":[{"id":"timeout-cli","env":{"OPENAI_API_KEY":"fixture-local-cli-key"}, "kind":"cli","model":"timeout-model","cmd":"powershell.exe",
                     "args":["-NoProfile","-NonInteractive","-File","timeout.ps1"]}]}
             }),
@@ -2543,7 +2543,7 @@ fn hotfix81_cli_results_distinguish_answers_errors_empty_candidates_and_failed_e
         Seed {
             mode: "reserved2",
             config: json!({
-                "socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100}},
+                "socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100,"directedMaxWakePerMinute":30,"directedMaxWakePerHour":100}},
                 "backends":{"sessions":{GROUP_KEY:"plain-fixture"},"list":[{"id":"plain-fixture","env":{"OPENAI_API_KEY":"fixture-local-cli-key"}, "kind":"cli","model":"fixture-model","cmd":"powershell.exe",
                     "args":["-NoProfile","-NonInteractive","-File","result.ps1"]}]}
             }),
@@ -2661,7 +2661,7 @@ fn cli_exit_zero_distinguishes_prose_from_typed_errors() {
         ("policy", "We can discuss policy and how it works.", false),
     ] {
         let mut rig = Rig::new(&format!("hotfix81-zero-{name}"), Seed { mode:"reserved2", config:json!({
-            "socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100}},
+            "socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100,"directedMaxWakePerMinute":30,"directedMaxWakePerHour":100}},
             "backends":{"sessions":{GROUP_KEY:"plain-fixture"},"list":[{"id":"plain-fixture","env":{"OPENAI_API_KEY":"fixture-local-cli-key"}, "kind":"cli","model":"fixture-model","cmd":"powershell.exe",
                 "args":["-NoProfile","-NonInteractive","-File","result.ps1"]}]}
         }), ..Seed::default() });
@@ -2697,7 +2697,7 @@ fn hotfix83_blacklist_changes_between_cli_turns_and_bad_file_only_warns_once() {
         Seed {
             mode: "reserved2",
             config: json!({
-                "socialV2":{"context":{"stripFromModelText":["CFG83"]},"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100}},
+                "socialV2":{"context":{"stripFromModelText":["CFG83"]},"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100,"directedMaxWakePerMinute":30,"directedMaxWakePerHour":100}},
                 "backends":{"sessions":{GROUP_KEY:"agy-test"},"list":[{"id":"agy-test","env":{"OPENAI_API_KEY":"fixture-local-cli-key"}, "kind":"cli","cmd":"powershell.exe",
                     "args":["-NoProfile","-NonInteractive","-File","fake-agy.ps1"]}]}
             }),
@@ -3051,7 +3051,7 @@ fn hf129_rig(label: &str) -> Rig {
             mode: "reserved2",
             config: json!({"socialV2":{
                 "proactive":{"enabled":false},
-                "wake":{"preSleepWaitMs":1000,"maxWakeConfigReminders":1,"maxWakePerMinute":100,"maxWakePerHour":1000},
+                "wake":{"preSleepWaitMs":1000,"maxWakeConfigReminders":1,"maxWakePerMinute":100,"maxWakePerHour":1000,"directedMaxWakePerMinute":100,"directedMaxWakePerHour":1000},
                 "reply":{"wakeQuietMs":1,"quietMinMs":1,"quietMedianMs":1,"quietMaxMs":1},
                 "send":{"firstGapEnabled":false},
                 "wait":{"minMs":1,"maxMs":1000,"maxPerTurn":1}
@@ -3948,7 +3948,7 @@ fn check_hotfix128_final_text(marker: &str, token: Option<&str>, guard: bool) {
             mode: "reserved2",
             config: json!({
                 "security":{"outboundGuard":guard},
-                "socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100}}
+                "socialV2":{"wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100,"directedMaxWakePerMinute":30,"directedMaxWakePerHour":100}}
             }),
             ..Seed::default()
         },
@@ -4196,7 +4196,7 @@ fn hf123_cli_relay_uses_shared_face_outbox_and_repeat_guard() {
             mode: "reserved2",
             config: json!({
                 "socialV2":{
-                    "wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100},
+                    "wake":{"maxWakeConfigReminders":1,"batchWindowMs":1000,"maxWakePerMinute":30,"maxWakePerHour":100,"directedMaxWakePerMinute":30,"directedMaxWakePerHour":100},
                     "reply":{"quietMedianMs":1,"quietMinMs":1,"quietMaxMs":1},
                     "send":{"firstGapEnabled":false,"repeatLimit":1,"maxSendPerMinute":100,"maxSendPerHour":100}
                 },
@@ -4301,7 +4301,7 @@ fn hf123_cli_relay_revises_a_held_draft_without_spending_send_cap() {
             mode: "reserved2",
             config: json!({
                 "socialV2":{
-                    "wake":{"maxWakeConfigReminders":1,"maxWakePerMinute":30,"maxWakePerHour":100},
+                    "wake":{"maxWakeConfigReminders":1,"maxWakePerMinute":30,"maxWakePerHour":100,"directedMaxWakePerMinute":30,"directedMaxWakePerHour":100},
                     "reply":{"quietMedianMs":120000,"quietMinMs":120000,"quietMaxMs":120000},
                     "send":{"firstGapEnabled":false,"maxPerTurn":1,"maxSendPerMinute":100,"maxSendPerHour":100}
                 },
