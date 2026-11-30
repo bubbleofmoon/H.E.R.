@@ -9,6 +9,8 @@ autobins = false
 [lints.clippy]
 type_complexity = "allow"
 too_many_arguments = "allow"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
 
 [[bin]]
 name = "her"

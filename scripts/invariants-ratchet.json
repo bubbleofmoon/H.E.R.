@@ -1,0 +1,297 @@
+{
+  "her-memory/src/calibration.rs": {
+    "unwrap": 3,
+    "expect": 19,
+    "undocumented_unsafe": 0
+  },
+  "her-memory/src/dense.rs": {
+    "unwrap": 0,
+    "expect": 0,
+    "undocumented_unsafe": 3
+  },
+  "her/src/activity.rs": {
+    "unwrap": 2,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/admin_alert.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/aux_search.rs": {
+    "unwrap": 0,
+    "expect": 9,
+    "undocumented_unsafe": 0
+  },
+  "her/src/aux_text.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/backend.rs": {
+    "unwrap": 1,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/backup.rs": {
+    "unwrap": 0,
+    "expect": 6,
+    "undocumented_unsafe": 0
+  },
+  "her/src/chat.rs": {
+    "unwrap": 17,
+    "expect": 3,
+    "undocumented_unsafe": 0
+  },
+  "her/src/config.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/config_tx.rs": {
+    "unwrap": 0,
+    "expect": 9,
+    "undocumented_unsafe": 0
+  },
+  "her/src/console.rs": {
+    "unwrap": 7,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/console_access.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/console_agent.rs": {
+    "unwrap": 10,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/console_voice.rs": {
+    "unwrap": 2,
+    "expect": 3,
+    "undocumented_unsafe": 0
+  },
+  "her/src/conversation_state.rs": {
+    "unwrap": 1,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/digest/evidence.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/group_mute.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/guarded_fetch.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 1
+  },
+  "her/src/harness.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/harness/tools.rs": {
+    "unwrap": 1,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/health_check.rs": {
+    "unwrap": 1,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/hf119_measure.rs": {
+    "unwrap": 24,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/history_log.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/inbound.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/inbound_text.rs": {
+    "unwrap": 2,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/ledger.rs": {
+    "unwrap": 1,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/lifecycle.rs": {
+    "unwrap": 0,
+    "expect": 0,
+    "undocumented_unsafe": 6
+  },
+  "her/src/lifecycle_cli.rs": {
+    "unwrap": 1,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/local_time.rs": {
+    "unwrap": 0,
+    "expect": 2,
+    "undocumented_unsafe": 0
+  },
+  "her/src/mcp.rs": {
+    "unwrap": 1,
+    "expect": 2,
+    "undocumented_unsafe": 0
+  },
+  "her/src/mcp_validate.rs": {
+    "unwrap": 2,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/model_view.rs": {
+    "unwrap": 3,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/onebot.rs": {
+    "unwrap": 1,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/outbound_message.rs": {
+    "unwrap": 4,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/pipeline.rs": {
+    "unwrap": 4,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/process_identity.rs": {
+    "unwrap": 5,
+    "expect": 0,
+    "undocumented_unsafe": 7
+  },
+  "her/src/process_tree.rs": {
+    "unwrap": 0,
+    "expect": 0,
+    "undocumented_unsafe": 31
+  },
+  "her/src/question.rs": {
+    "unwrap": 3,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/release.rs": {
+    "unwrap": 4,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/report.rs": {
+    "unwrap": 14,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/reserved.rs": {
+    "unwrap": 7,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/reserved2.rs": {
+    "unwrap": 5,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/restore.rs": {
+    "unwrap": 0,
+    "expect": 3,
+    "undocumented_unsafe": 2
+  },
+  "her/src/run_record.rs": {
+    "unwrap": 1,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/scheduled_task.rs": {
+    "unwrap": 1,
+    "expect": 4,
+    "undocumented_unsafe": 23
+  },
+  "her/src/session_map.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/settings/probe.rs": {
+    "unwrap": 25,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/settings/registry/schedule.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/settings/registry/tools.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/social_state.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 0
+  },
+  "her/src/supervisor_dependencies.rs": {
+    "unwrap": 2,
+    "expect": 0,
+    "undocumented_unsafe": 14
+  },
+  "her/src/supervisor_relay.rs": {
+    "unwrap": 0,
+    "expect": 0,
+    "undocumented_unsafe": 1
+  },
+  "her/src/tasks.rs": {
+    "unwrap": 0,
+    "expect": 1,
+    "undocumented_unsafe": 2
+  },
+  "her/src/turn_engine.rs": {
+    "unwrap": 2,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/turn_ledger.rs": {
+    "unwrap": 2,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/turn_recovery.rs": {
+    "unwrap": 0,
+    "expect": 5,
+    "undocumented_unsafe": 0
+  },
+  "her/src/voice_stt.rs": {
+    "unwrap": 1,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  },
+  "her/src/wake.rs": {
+    "unwrap": 2,
+    "expect": 0,
+    "undocumented_unsafe": 0
+  }
+}
