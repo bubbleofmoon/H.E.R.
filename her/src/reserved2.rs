@@ -834,6 +834,7 @@ impl Hub {
             .entry(key.clone())
             .or_insert_with(|| session::WakeSync::of(&conv["wakeConfig"]));
         let mut tr: crate::Triggers = serde_json::from_value(conv["wakeConfig"]["triggers"].clone()).unwrap_or_default();
+        tr.poke_target_only = crate::settings::wake_timing::POKE_TARGET_ONLY.switch(&cfg);
         // The persona's names wake her like keywords, except the ones she dropped (`wake_words.rs`).
         tr.keywords = crate::wake_words::effective(&self.context, &key, &tr.keywords, &tr.drop_names);
         // Do not even evaluate probability or question triggers for an active conversation.
@@ -1064,7 +1065,9 @@ impl Hub {
             }
             if d.last_rate_limited.is_some()
                 && (d.sched.cfg.max_wake_per_minute != next_cfg.max_wake_per_minute
-                    || d.sched.cfg.max_wake_per_hour != next_cfg.max_wake_per_hour)
+                    || d.sched.cfg.max_wake_per_hour != next_cfg.max_wake_per_hour
+                    || d.sched.cfg.directed_max_wake_per_minute != next_cfg.directed_max_wake_per_minute
+                    || d.sched.cfg.directed_max_wake_per_hour != next_cfg.directed_max_wake_per_hour)
             {
                 d.sched.pending_wake_at = Some(now);
             }
@@ -1299,6 +1302,7 @@ impl Hub {
                     d.sched.turn_started_at = None;
                     d.sched.pending_wake_key_at = None;
                     d.sched.wake_times.retain(|at| *at != active.at);
+                    d.sched.directed_wake_times.retain(|at| *at != active.at);
                     continue;
                 }
                 // The turn already ended: a cap that passed since the last tick must not cancel it.
@@ -1503,6 +1507,7 @@ impl Hub {
                         d.sched.turn_started_at = None;
                         d.sched.pending_wake_key_at = None;
                         d.sched.wake_times.retain(|at| *at != now);
+                        d.sched.directed_wake_times.retain(|at| *at != now);
                         d.sched.wc.sleep_until = None;
                         d.sched.sleep_at = None;
                         if d.sched.pending_wake_reason.as_deref() == Some("timeout") {
@@ -1561,6 +1566,7 @@ impl Hub {
                         d.sched.turn_started_at = None;
                         d.sched.pending_wake_key_at = None;
                         d.sched.wake_times.retain(|at| *at != now);
+                        d.sched.directed_wake_times.retain(|at| *at != now);
                     }
                     if error == social_state::WAKE_SUSPENDED {
                         self.suspended_claims.insert(key.clone());

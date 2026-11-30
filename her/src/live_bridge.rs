@@ -34,7 +34,11 @@ struct SnowLuma {
     access_token: Option<String>,
 }
 
-#[derive(Deserialize, Debug, Default, Clone)]
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize, Debug, Clone)]
 pub(crate) struct Triggers {
     #[serde(rename = "atMention", default)]
     pub(crate) at_mention: bool,
@@ -49,12 +53,31 @@ pub(crate) struct Triggers {
     pub(crate) question: bool,
     #[serde(default)]
     pub(crate) poke: bool,
+    #[serde(rename = "pokeTargetOnly", default = "default_true")]
+    pub(crate) poke_target_only: bool,
     #[serde(rename = "speakerIds", default)]
     pub(crate) speaker_ids: Vec<Value>,
     #[serde(rename = "anyMessage", default)]
     pub(crate) any_message: bool,
     #[serde(default)]
     pub(crate) probability: f64,
+}
+
+impl Default for Triggers {
+    fn default() -> Self {
+        Self {
+            at_mention: false,
+            name_mention: false,
+            keywords: Vec::new(),
+            drop_names: Vec::new(),
+            question: false,
+            poke: false,
+            poke_target_only: true,
+            speaker_ids: Vec::new(),
+            any_message: false,
+            probability: 0.0,
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -497,33 +520,60 @@ fn js_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-fn keyword_hit(text_lower: &str, kw: &str) -> bool {
-    let k = kw.to_lowercase();
-    if k.is_empty() {
-        return false;
+fn find_matching_keyword<'a>(text_lower: &str, keywords: &'a [String]) -> Option<&'a str> {
+    struct Entry<'a> {
+        original: &'a str,
+        short_ascii: bool,
     }
-    // Pure-ASCII keywords of length <= 4 require ASCII word boundaries so substrings like
-    // `ads`/`bdsm` do not fire (pinned by `keyword_short_ascii_needs_boundary`).
-    if !(k.is_ascii() && k.len() <= 4) {
-        return text_lower.contains(&k);
-    }
-    let chars: Vec<char> = text_lower.chars().collect();
-    let kchars: Vec<char> = k.chars().collect();
-    let klen = kchars.len();
-    if klen > chars.len() {
-        return false;
-    }
-    for i in 0..=chars.len() - klen {
-        if chars[i..i + klen] != kchars[..] {
+    let mut entries: Vec<Entry<'a>> = Vec::with_capacity(keywords.len());
+    let mut patterns: Vec<String> = Vec::with_capacity(keywords.len());
+    for kw in keywords {
+        let lower = kw.to_lowercase();
+        if lower.is_empty() {
             continue;
         }
-        let before_ok = i == 0 || !js_word_char(chars[i - 1]);
-        let after_ok = i + klen >= chars.len() || !js_word_char(chars[i + klen]);
-        if before_ok && after_ok {
-            return true;
+        // Pure-ASCII keywords of length <= 4 require ASCII word boundaries so substrings like
+        // `ads`/`bdsm` do not fire (pinned by `keyword_short_ascii_needs_boundary`).
+        entries.push(Entry {
+            original: kw.as_str(),
+            short_ascii: lower.is_ascii() && lower.len() <= 4,
+        });
+        patterns.push(lower);
+    }
+    if patterns.is_empty() {
+        return None;
+    }
+    let ac = aho_corasick::AhoCorasick::new(&patterns).ok()?;
+    let mut best: Option<usize> = None;
+    for m in ac.find_overlapping_iter(text_lower) {
+        let idx = m.pattern().as_usize();
+        if best.is_some_and(|b| b <= idx) {
+            continue;
+        }
+        if entries[idx].short_ascii {
+            let before_ok = text_lower[..m.start()]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !js_word_char(c));
+            let after_ok = text_lower[m.end()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !js_word_char(c));
+            if !(before_ok && after_ok) {
+                continue;
+            }
+        }
+        best = Some(idx);
+        if idx == 0 {
+            break;
         }
     }
-    false
+    best.map(|idx| entries[idx].original)
+}
+
+#[cfg(test)]
+fn keyword_hit(text_lower: &str, kw: &str) -> bool {
+    find_matching_keyword(text_lower, &[kw.to_string()]).is_some()
 }
 
 /// Her current nickname, or in a group her group card, appears in the lowercased text.
@@ -553,7 +603,8 @@ pub(crate) fn names_self(
 /// Precedence and shapes (pinned by `event_shape_matrix`, `group_poke_notice_wakes`,
 /// `private_always_wakes`, and `reserved2_trigger_precedence_matches_frozen_js`):
 /// 1. `notice` with `sub_type == "poke"` (group or private, since pokes lack `message_type`)
-///    wakes as `"poke"` when `tr.poke` is enabled and the sender is not `self_id` (else `"poke:selfskip"`).
+///    wakes as `"poke"` when `tr.poke` is enabled, the sender is not `self_id` (else `"poke:selfskip"`),
+///    and when `tr.poke_target_only` is true, `target_id == Some(self_id)` with `self_id != 0` (else `"poke:other-target"`).
 /// 2. Non-group `message` events always wake as `"private"`; other non-message frames do not wake.
 /// 3. Group `message` events check `anyMessage`, `atMention`, `nameMention`, `keywords`,
 ///    directed `question`, `speaker:<card||nickname||userId>`, and deterministic `probability`.
@@ -580,6 +631,9 @@ pub(crate) fn decide(
         if sender != 0 && sender == self_id {
             return (false, "poke:selfskip".into());
         }
+        if tr.poke_target_only && (self_id == 0 || ev.target_id != Some(self_id)) {
+            return (false, "poke:other-target".into());
+        }
         return (true, "poke".into());
     }
 
@@ -602,10 +656,8 @@ pub(crate) fn decide(
     if tr.name_mention && names_self(ev, &lower, self_nick, self_cards) {
         return (true, "nameMention".into());
     }
-    for kw in &tr.keywords {
-        if keyword_hit(&lower, kw) {
-            return (true, format!("keyword:{kw}"));
-        }
+    if let Some(kw) = find_matching_keyword(&lower, &tr.keywords) {
+        return (true, format!("keyword:{kw}"));
     }
     // Direction is established from conversation evidence before this decision.
     if tr.question && question_directed {
@@ -705,17 +757,19 @@ pub(crate) fn wake_cfg_of(cfg_raw: &Value) -> wake::WakeCfg {
         reply_wake_quiet_ms: Some(reply::WAKE_QUIET.integer(cfg_raw)),
         preempt_after_ms: timing::PREEMPT.integer(cfg_raw),
         batch_window_ms: timing::BATCH.integer(cfg_raw),
-        auto_reply_check_ms: cfg_raw
-            .pointer("/socialV2/autoReplyCheckMs")
-            .and_then(Value::as_i64)
-            .unwrap_or(30_000),
+        auto_reply_check_ms: timing::AUTO_REPLY_CHECK.integer(cfg_raw),
         max_wake_per_minute: timing::RATE_MIN.integer(cfg_raw),
         max_wake_per_hour: timing::RATE_HOUR.integer(cfg_raw),
+        directed_max_wake_per_minute: timing::DIRECTED_RATE_MIN.integer(cfg_raw),
+        directed_max_wake_per_hour: timing::DIRECTED_RATE_HOUR.integer(cfg_raw),
         proactive_enabled: timing::PROACTIVE_ENABLED.switch(cfg_raw),
         proactive_min_ms: timing::PROACTIVE_MIN.integer(cfg_raw),
         proactive_max_ms: timing::PROACTIVE_MAX.integer(cfg_raw),
         proactive_idle_ms: timing::PROACTIVE_IDLE.integer(cfg_raw),
         proactive_probability: timing::PROACTIVE_PROBABILITY.probability(cfg_raw),
+        proactive_quiet_start_hour: timing::PROACTIVE_QUIET_START.integer(cfg_raw).clamp(0, 23) as u8,
+        proactive_quiet_end_hour: timing::PROACTIVE_QUIET_END.integer(cfg_raw).clamp(0, 23) as u8,
+        proactive_max_self_msgs_per_hour: timing::PROACTIVE_MAX_SELF_MSGS_PER_HOUR.integer(cfg_raw).max(0) as usize,
         ..wake::WakeCfg::default()
     }
 }
@@ -2779,8 +2833,10 @@ mod tests {
         assert!(w3);
         assert_eq!(why3, "private");
 
+        let mut poke_group = shape("notice", "", "poke", Some(1));
+        poke_group.target_id = Some(7004);
         let (w4, why4) = decide(
-            &shape("notice", "", "poke", Some(1)),
+            &poke_group,
             "",
             false,
             "Fixture Bot",
@@ -2791,8 +2847,10 @@ mod tests {
         assert!(w4, "群拍一拍必须醒");
         assert_eq!(why4, "poke");
 
+        let mut poke_priv = shape("notice", "", "poke", None);
+        poke_priv.target_id = Some(7004);
         let (w5, why5) = decide(
-            &shape("notice", "", "poke", None),
+            &poke_priv,
             "",
             false,
             "Fixture Bot",
@@ -2836,7 +2894,7 @@ mod tests {
             sub_type: "poke".into(),
             group_id: Some(7003),
             sender_id: Some(111),
-            target_id: Some(7001),
+            target_id: Some(7004),
             self_id: Some(7004),
             ..Default::default()
         };
@@ -2845,6 +2903,27 @@ mod tests {
         let (wake, why) = decide(&e, "", false, "Fixture Bot", &HashMap::new(), &t, false);
         assert!(wake, "群里拍一拍应该唤醒");
         assert_eq!(why, "poke");
+
+        let other = Event {
+            post_type: "notice".into(),
+            message_type: String::new(),
+            sub_type: "poke".into(),
+            group_id: Some(7003),
+            sender_id: Some(111),
+            target_id: Some(7001),
+            self_id: Some(7004),
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&other, "", false, "Fixture Bot", &HashMap::new(), &t, false),
+            (false, "poke:other-target".into())
+        );
+        let mut all_pokes = t.clone();
+        all_pokes.poke_target_only = false;
+        assert_eq!(
+            decide(&other, "", false, "Fixture Bot", &HashMap::new(), &all_pokes, false),
+            (true, "poke".into())
+        );
 
         let me = Event {
             post_type: "notice".into(),
@@ -2973,5 +3052,95 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wake_keyword_scan_uses_aho_corasick() {
+        let src = include_str!("live_bridge.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            src.contains("AhoCorasick") && src.contains("find_overlapping_iter"),
+            "live_bridge.rs must scan wake keywords via aho_corasick::AhoCorasick::find_overlapping_iter"
+        );
+        assert!(
+            include_str!("../Cargo.toml").contains("aho-corasick = \"1.1.5\""),
+            "her/Cargo.toml must declare aho-corasick = \"1.1.5\""
+        );
+        assert!(
+            include_str!("../THIRD_PARTY_NOTICES.md").contains("aho-corasick"),
+            "her/THIRD_PARTY_NOTICES.md must document aho-corasick"
+        );
+
+        let cards = HashMap::new();
+        let t1 = Triggers {
+            keywords: vec!["abc".into(), "a".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&ev(true, "a abc"), "a abc", false, "", &cards, &t1, false),
+            (true, "keyword:abc".into()),
+            "first matching keyword in list wins over earlier position in text"
+        );
+
+        let t2 = Triggers {
+            keywords: vec!["a".into(), "ab".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&ev(true, "ab"), "ab", false, "", &cards, &t2, false),
+            (true, "keyword:ab".into()),
+            "short ASCII overlap must still match longer pattern when shorter lacks boundary"
+        );
+
+        let t3 = Triggers {
+            keywords: vec!["".into(), "DS".into(), "鲸鱼".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&ev(true, "ads ds好"), "ads ds好", false, "", &cards, &t3, false),
+            (true, "keyword:DS".into()),
+            "empty keyword ignored and short ASCII matches Han boundary preserving original case"
+        );
+        assert_eq!(
+            decide(&ev(true, "大鲸鱼"), "大鲸鱼", false, "", &cards, &t3, false),
+            (true, "keyword:鲸鱼".into())
+        );
+    }
+
+    #[test]
+    fn f21_poke_target_only_ignores_other_targets_by_default() {
+        let cards = HashMap::new();
+        let tr_json: Triggers = serde_json::from_value(json!({"poke": true})).unwrap();
+        let poke_ev = |sender: Option<i64>, target: Option<i64>, self_id: Option<i64>| Event {
+            post_type: "notice".into(),
+            sub_type: "poke".into(),
+            group_id: Some(7003),
+            sender_id: sender,
+            target_id: target,
+            self_id,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&poke_ev(Some(111), Some(7001), Some(7004)), "", false, "", &cards, &tr_json, false),
+            (false, "poke:other-target".into())
+        );
+        assert_eq!(
+            decide(&poke_ev(Some(111), None, Some(7004)), "", false, "", &cards, &tr_json, false),
+            (false, "poke:other-target".into())
+        );
+        assert_eq!(
+            decide(&poke_ev(Some(111), Some(7004), None), "", false, "", &cards, &tr_json, false),
+            (false, "poke:other-target".into())
+        );
+        assert_eq!(
+            decide(&poke_ev(Some(111), Some(0), Some(0)), "", false, "", &cards, &tr_json, false),
+            (false, "poke:other-target".into())
+        );
+        assert_eq!(
+            decide(&poke_ev(Some(111), Some(7004), Some(7004)), "", false, "", &cards, &tr_json, false),
+            (true, "poke".into())
+        );
     }
 }

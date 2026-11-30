@@ -24,6 +24,7 @@ pub fn wake_priority(reason: &str) -> i32 {
     match reason.split(':').next().unwrap_or("") {
         "private" => 100,
         "atMention" => 90,
+        "poke" => 85,
         "question" => 80,
         "speaker" => 75,
         "nameMention" => 70,
@@ -35,6 +36,24 @@ pub fn wake_priority(reason: &str) -> i32 {
         "proactiveCheck" => 20,
         _ => 0,
     }
+}
+
+/// Directed wakes (explicit user/owner/reminder/bootstrap attention) use a separate quota from
+/// opportunistic wakes (`probability`, `proactiveCheck`, `anyMessage`, `timeout`, `replyCheck`).
+pub fn is_directed_reason(reason: &str) -> bool {
+    matches!(
+        reason.split(':').next().unwrap_or(""),
+        "private"
+            | "atMention"
+            | "question"
+            | "poke"
+            | "nameMention"
+            | "keyword"
+            | "speaker"
+            | "admin"
+            | "reminder"
+            | "bootstrap"
+    )
 }
 
 /// Wake reasons not tied to an unread message (timers or bootstrap triggers).
@@ -106,6 +125,9 @@ pub struct WakeCfg {
     pub proactive_max_ms: i64,
     pub proactive_idle_ms: i64,
     pub proactive_probability: f64,
+    pub proactive_quiet_start_hour: u8,
+    pub proactive_quiet_end_hour: u8,
+    pub proactive_max_self_msgs_per_hour: usize,
     /// 回合跑了多久之后，允许被「确定性触发」打断（毫秒）。**0 = 不打断（默认）**。
     ///
     /// 为什么默认关掉：JS 那边**根本没有打断机制**（`bridge.js` 里 preempt/打断 零命中），
@@ -128,6 +150,9 @@ pub struct WakeCfg {
     /// 比 JS 多醒 78%，其中确定性触发多醒 6 次，全是这个缺口造成的。
     pub max_wake_per_minute: i64,
     pub max_wake_per_hour: i64,
+    /// Directed wake rate limits (per minute / per hour, 0 = unlimited).
+    pub directed_max_wake_per_minute: i64,
+    pub directed_max_wake_per_hour: i64,
 }
 
 impl Default for WakeCfg {
@@ -144,11 +169,16 @@ impl Default for WakeCfg {
             proactive_max_ms: 90 * 60 * 1000,
             proactive_idle_ms: 15 * 60 * 1000,
             proactive_probability: 0.4,
+            proactive_quiet_start_hour: 23,
+            proactive_quiet_end_hour: 8,
+            proactive_max_self_msgs_per_hour: 5,
             preempt_after_ms: 0,
             turn_hard_cap_ms: DEFAULT_TURN_HARD_CAP_MS,
             turn_ceiling_ms: TURN_CEILING_DEFAULT_MS,
             max_wake_per_minute: 1,
             max_wake_per_hour: 12,
+            directed_max_wake_per_minute: 4,
+            directed_max_wake_per_hour: 60,
         }
     }
 }
@@ -227,8 +257,10 @@ pub struct WakeScheduler {
     /// 控制台/工具层是否还有一个"正在跑"的 prompt（JS 的 promptQueues.running）。
     pub prompt_running: bool,
     pub prompt_queued: bool,
-    /// 最近一小时的真实唤醒时刻（JS 的 `st.wakeTimes`），限频就靠它。
+    /// 最近一小时的真实唤醒时刻（机会型唤醒，`st.wakeTimes`），限频就靠它。
     pub wake_times: Vec<i64>,
+    /// 最近一小时的指向性唤醒时刻（`st.directedWakeTimes`），与机会型配额隔离。
+    pub directed_wake_times: Vec<i64>,
 }
 
 impl WakeScheduler {
@@ -255,6 +287,7 @@ impl WakeScheduler {
             prompt_running: false,
             prompt_queued: false,
             wake_times: Vec::new(),
+            directed_wake_times: Vec::new(),
         }
     }
 
@@ -288,8 +321,10 @@ impl WakeScheduler {
             let at = if self.message_wake_urgent { now }
                 else if neutral && old_deadline.is_some() { old_deadline.unwrap() }
                 else { now.saturating_add(quiet).min(first.saturating_add(30_000)) };
-            // Quiet/urgency never bypasses the existing wake quota.
-            self.pending_wake_at = Some(self.rate_limit_wait(now).map_or(at, |wait| at.max(now + wait)));
+            // Quiet/urgency never bypasses the applicable wake quota.
+            let pending_reason = self.pending_wake_reason.clone();
+            let wait = pending_reason.as_deref().and_then(|r| self.rate_limit_wait(r, now));
+            self.pending_wake_at = Some(wait.map_or(at, |w| at.max(now + w)));
         }
         out
     }
@@ -330,6 +365,18 @@ impl WakeScheduler {
                 .unwrap_or_else(|| reason.to_string());
             if wake_priority(reason) > wake_priority(&cur) {
                 self.pending_wake_reason = Some(reason.to_string());
+                if let Some(old_at) = self.pending_wake_at {
+                    let normal_at = now
+                        + if self.cfg.reply_wake_quiet_ms.is_some() && reason == "atMention" {
+                            0
+                        } else {
+                            self.batch_window()
+                        };
+                    let desired_at = self.rate_limit_wait(reason, now).map_or(normal_at, |w| now + w);
+                    if old_at > desired_at {
+                        self.pending_wake_at = Some(desired_at);
+                    }
+                }
                 return Outcome::Upgraded {
                     from: cur,
                     to: reason.to_string(),
@@ -373,7 +420,7 @@ impl WakeScheduler {
         self.sleep_at = None;
 
         // Enqueue a short retry instead of dropping a wake when per-minute/hour rate limits trigger.
-        if let Some(wait_ms) = self.rate_limit_wait(now) {
+        if let Some(wait_ms) = self.rate_limit_wait(reason, now) {
             self.pending_wake_reason = Some(reason.to_string());
             self.pending_wake_at = Some(now + wait_ms);
             return Outcome::RateLimited { wait_ms };
@@ -394,19 +441,28 @@ impl WakeScheduler {
     }
 
     /// 距下一次「窗口腾出位置」还要多久；没超限返回 None。
-    fn rate_limit_wait(&mut self, now: i64) -> Option<i64> {
+    fn rate_limit_wait(&mut self, reason: &str, now: i64) -> Option<i64> {
         self.trim_wake_times(now);
-        let minute_cap = self.cfg.max_wake_per_minute;
-        let hour_cap = self.cfg.max_wake_per_hour;
-        let recent_minute: Vec<i64> = self
-            .wake_times
+        let (minute_cap, hour_cap, times) = if is_directed_reason(reason) {
+            (
+                self.cfg.directed_max_wake_per_minute,
+                self.cfg.directed_max_wake_per_hour,
+                &self.directed_wake_times,
+            )
+        } else {
+            (
+                self.cfg.max_wake_per_minute,
+                self.cfg.max_wake_per_hour,
+                &self.wake_times,
+            )
+        };
+        let recent_minute: Vec<i64> = times
             .iter()
             .copied()
             .filter(|t| now - *t < 60_000)
             .collect();
-        let recent_hour = &self.wake_times;
         let over_minute = minute_cap > 0 && recent_minute.len() as i64 >= minute_cap;
-        let over_hour = hour_cap > 0 && recent_hour.len() as i64 >= hour_cap;
+        let over_hour = hour_cap > 0 && times.len() as i64 >= hour_cap;
         if !over_minute && !over_hour {
             return None;
         }
@@ -417,7 +473,7 @@ impl WakeScheduler {
             }
         }
         if over_hour {
-            if let Some(oldest) = self.wake_times.iter().min() {
+            if let Some(oldest) = times.iter().min() {
                 retry_after = retry_after.max(3_600_000 - (now - *oldest) + 500);
             }
         }
@@ -427,10 +483,11 @@ impl WakeScheduler {
 
     fn trim_wake_times(&mut self, now: i64) {
         self.wake_times.retain(|t| now - *t < 3_600_000);
+        self.directed_wake_times.retain(|t| now - *t < 3_600_000);
     }
 
-    /// Schedule a deferred reply check, extending delay for recent questions or multi-part replies.
-    pub fn schedule_reply_check(&mut self, now: i64, recent_self: &[SelfMessage]) -> Outcome {
+    /// Schedule a deferred reply check after `auto_reply_check_ms`.
+    pub fn schedule_reply_check(&mut self, now: i64, _recent_self: &[SelfMessage]) -> Outcome {
         if !self.cfg.enabled || self.paused {
             return Outcome::Skipped("不满足条件");
         }
@@ -439,23 +496,7 @@ impl WakeScheduler {
         {
             return Outcome::AlreadyArmed;
         }
-        let mut delay = self.cfg.auto_reply_check_ms.max(1000);
-        let recent: Vec<&SelfMessage> = recent_self
-            .iter()
-            .filter(|m| now - m.at_ms < 15_000)
-            .collect();
-        let asked = recent.iter().any(|m| {
-            // Match question markers and interrogation particles, intentionally excluding '不'.
-            m.text
-                .chars()
-                .any(|c| matches!(c, '?' | '？' | '吗' | '呢' | '怎' | '么' | '有' | '没' | '能'))
-        });
-        if asked {
-            delay = (delay as f64 * 1.5).round() as i64;
-        }
-        if recent.len() >= 3 {
-            delay = (delay as f64 * 1.3).round() as i64;
-        }
+        let delay = self.cfg.auto_reply_check_ms.clamp(1_000, 7_200_000);
         self.reply_check_at = Some(now + delay);
         Outcome::Armed
     }
@@ -508,40 +549,42 @@ impl WakeScheduler {
         Outcome::Armed
     }
 
-    /// 主动机会到点时的判定（对应 JS setTimeout 回调里的概率链）。
-    /// 返回 Some(概率) 表示这次要唤醒，None 表示不唤醒。
+    /// Gate on idle threshold, configured quiet hours in `self.cfg.zone`, and hourly self-message cap,
+    /// then compare `rand01` against `proactive_probability`.
     pub fn proactive_should_fire(
         &self,
         now: i64,
         rand01: f64,
-        pending_thoughts: usize,
+        _pending_thoughts: usize,
         self_msgs_last_hour: usize,
     ) -> bool {
         let idle = now - self.last_incoming_at;
         if idle < self.cfg.proactive_idle_ms {
             return false;
         }
-        let mut prob = if self.cfg.proactive_probability.is_finite() {
+        let hour = crate::local_time::at(now, &self.cfg.zone).hour() as u8;
+        let start = self.cfg.proactive_quiet_start_hour;
+        let end = self.cfg.proactive_quiet_end_hour;
+        let in_quiet = if start == end {
+            false
+        } else if start < end {
+            hour >= start && hour < end
+        } else {
+            hour >= start || hour < end
+        };
+        if in_quiet {
+            return false;
+        }
+        if self.cfg.proactive_max_self_msgs_per_hour > 0
+            && self_msgs_last_hour >= self.cfg.proactive_max_self_msgs_per_hour
+        {
+            return false;
+        }
+        let prob = if self.cfg.proactive_probability.is_finite() {
             self.cfg.proactive_probability.clamp(0.0, 1.0)
         } else {
             0.4
         };
-        if pending_thoughts > 0 {
-            prob = (prob * 1.4).min(1.0);
-        }
-        if self.last_ai_reply_at > 0 && now - self.last_ai_reply_at < 30 * 60 * 1000 {
-            prob *= 0.5;
-        }
-        // 深夜降权（23:00~08:00）：用本地时间的小时数。
-        let hour = crate::local_time::at(now, &self.cfg.zone).hour();
-        if !(8..23).contains(&hour) {
-            prob *= 0.3;
-        }
-        // 最近一小时自己已经说了 5 条以上 → 概率再降到 3 成。
-        // 这条原本漏了：Rust 会比 JS 更爱说话，而"更爱说话"在群里是风控风险。
-        if self_msgs_last_hour >= 5 {
-            prob *= 0.3;
-        }
         if prob <= 0.0 {
             return false;
         }
@@ -683,14 +726,18 @@ impl WakeScheduler {
     }
 
     pub fn admit_wake(&mut self, reason: String, now: i64) -> Option<String> {
-        if let Some(wait_ms) = self.rate_limit_wait(now) {
+        if let Some(wait_ms) = self.rate_limit_wait(&reason, now) {
             if self.pending_wake_reason.as_ref().is_none_or(|old| wake_priority(&reason) > wake_priority(old)) {
                 self.pending_wake_reason = Some(reason);
             }
             self.pending_wake_at = Some(now + wait_ms);
             None
         } else {
-            self.wake_times.push(now);
+            if is_directed_reason(&reason) {
+                self.directed_wake_times.push(now);
+            } else {
+                self.wake_times.push(now);
+            }
             self.trim_wake_times(now);
             Some(reason)
         }
@@ -824,33 +871,6 @@ pub fn normalize_speaker_ids(value: Option<&Value>) -> Vec<String> {
 pub fn is_sleeping_config(wc: &Value) -> bool {
     let tr = wc.get("triggers").map(obj_of).unwrap_or_default();
     !(wc.get("mode").and_then(|v| v.as_str()) == Some("active") || flag_of(&tr, "anyMessage"))
-}
-
-/// JS 的 `hasExplicitEndV2`：最后一条别人说的话里有没有明确的结束语。
-fn has_explicit_end(st: &Value) -> bool {
-    let Some(list) = st.get("recentMessages").and_then(|v| v.as_array()) else {
-        return false;
-    };
-    let Some(last) = list
-        .iter()
-        .rev()
-        .find(|m| !m.get("isSelf").and_then(|v| v.as_bool()).unwrap_or(false))
-    else {
-        return false;
-    };
-    let text = last
-        .get("tail")
-        .or_else(|| last.get("plain"))
-        .or_else(|| last.get("text"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    const ENDS: [&str; 27] = [
-        "不聊了", "不说了", "晚安", "睡了", "先睡了", "下了", "先下了", "拜拜", "再见", "走了",
-        "先走", "撤了", "去忙", "忙了", "下次再聊", "下次聊", "散了吧", "结束", "就到这", "先这样",
-        "就这样吧", "886", "88", "睡觉了", "下班了", "去洗澡", "去吃饭了",
-    ];
-    ENDS.iter().any(|e| text.contains(&e.to_lowercase()))
 }
 
 pub const PRE_SLEEP_WAIT_DEFAULT_MS: i64 = timing::PRE_SLEEP_DEFAULT;
@@ -992,9 +1012,6 @@ pub fn engagement_end(st: &Value, cfg: &Value) -> Option<i64> {
 pub fn pre_sleep_remaining(st: &Value, cfg: &Value, key: &str, now: i64) -> Option<i64> {
     let wait_ms = required_pre_sleep_ms(cfg, key);
     if wait_ms == 0 {
-        return None;
-    }
-    if has_explicit_end(st) {
         return None;
     }
     let window_end = engagement_end(st, cfg);
@@ -1419,6 +1436,8 @@ mod tests {
             zone: crate::local_time::beijing_tariff_zone(),
             max_wake_per_minute: 0,
             max_wake_per_hour: 0,
+            directed_max_wake_per_minute: 0,
+            directed_max_wake_per_hour: 0,
             ..WakeCfg::default()
         };
         WakeScheduler::new(cfg, WakeConfig::default())
@@ -1458,8 +1477,8 @@ mod tests {
         // 回归：排上唤醒时**不能**记 wake_time，否则 fire_due 会自己把自己限频，
         // 第一次唤醒凭空晚 60 秒（实测 21:23:55 决定、21:24:55 才落地）。
         let mut s = sched();
-        s.cfg.max_wake_per_minute = 1;
-        s.cfg.max_wake_per_hour = 12;
+        s.cfg.directed_max_wake_per_minute = 1;
+        s.cfg.directed_max_wake_per_hour = 12;
         assert_eq!(s.schedule_wake("question", 2_000_000), Outcome::Armed);
         assert_eq!(
             s.pending_wake_at,
@@ -1471,9 +1490,9 @@ mod tests {
     #[test]
     fn rate_limit_defers_instead_of_dropping() {
         let mut s = sched();
-        s.cfg.max_wake_per_minute = 1;
-        s.cfg.max_wake_per_hour = 12;
-        // 第一次：armed → 到点由 fire_due 真正发出去，**此时才记 wakeTime**
+        s.cfg.directed_max_wake_per_minute = 1;
+        s.cfg.directed_max_wake_per_hour = 12;
+        // 第一次：armed → 到点由 fire_due 真正发出去，**此时才记 directedWakeTime**
         assert_eq!(s.schedule_wake("atMention", 1_000_000), Outcome::Armed);
         assert_eq!(s.fire_due(1_001_500), vec!["atMention".to_string()]);
 
@@ -1492,25 +1511,24 @@ mod tests {
     }
 
     #[test]
-    fn reply_check_delay_matches_js_question_charset() {
-        // The question-extension charset intentionally omits '不', so negated phrases do not trigger the 1.5x delay.
+    fn reply_check_delay_uses_configured_duration_for_any_text() {
         let mut s = sched();
         s.cfg.auto_reply_check_ms = 30_000;
         let say = |text: &str| SelfMessage { text: text.to_string(), at_ms: 1_000_000 };
         assert_eq!(s.schedule_reply_check(1_000_000, &[say("不行")]), Outcome::Armed);
-        assert_eq!(s.reply_check_at, Some(1_030_000), "含「不」不该拉长延迟");
+        assert_eq!(s.reply_check_at, Some(1_030_000));
 
         let mut s2 = sched();
         s2.cfg.auto_reply_check_ms = 30_000;
         assert_eq!(s2.schedule_reply_check(1_000_000, &[say("你来吗")]), Outcome::Armed);
-        assert_eq!(s2.reply_check_at, Some(1_045_000), "含「吗」按 JS 拉长 1.5 倍");
+        assert_eq!(s2.reply_check_at, Some(1_030_000));
     }
     #[test]
     fn rate_limit_retry_rechecks_until_window_frees() {
         let mut s = sched();
-        s.cfg.max_wake_per_minute = 1;
-        s.cfg.max_wake_per_hour = 0;
-        s.wake_times = vec![1_000_000];
+        s.cfg.directed_max_wake_per_minute = 1;
+        s.cfg.directed_max_wake_per_hour = 0;
+        s.directed_wake_times = vec![1_000_000];
         // 立刻到点重试：还在 60s 窗口里，继续压住
         s.pending_wake_at = Some(1_000_100);
         s.pending_wake_reason = Some("atMention".to_string());
@@ -1526,6 +1544,8 @@ mod tests {
         let mut s = sched();
         s.cfg.max_wake_per_minute = 0;
         s.cfg.max_wake_per_hour = 0;
+        s.cfg.directed_max_wake_per_minute = 0;
+        s.cfg.directed_max_wake_per_hour = 0;
         for i in 0..20 {
             s.pending_wake_at = None;
             s.pending_wake_reason = None;
@@ -1618,27 +1638,21 @@ mod tests {
     }
 
     #[test]
-    fn reply_check_delay_stretches_for_questions() {
+    fn reply_check_delay_does_not_stretch_for_questions_or_many_messages() {
         let mut s = sched();
         let now = 100_000;
         s.schedule_reply_check(now, &[SelfMessage { at_ms: now, text: "你在吗？".into() }]);
-        let delay = s.reply_check_at.unwrap() - now;
-        assert_eq!(delay, 45_000, "问句延迟 ×1.5");
-    }
+        assert_eq!(s.reply_check_at.unwrap() - now, 30_000);
 
-    #[test]
-    fn reply_check_delay_stretches_for_many_messages() {
-        let mut s = sched();
-        let now = 100_000;
+        let mut s2 = sched();
         let msgs: Vec<SelfMessage> = (0..3)
             .map(|i| SelfMessage {
                 at_ms: now - i * 1000,
                 text: "好的".into(),
             })
             .collect();
-        s.schedule_reply_check(now, &msgs);
-        let delay = s.reply_check_at.unwrap() - now;
-        assert_eq!(delay, 39_000, "3 条以上延迟 ×1.3");
+        s2.schedule_reply_check(now, &msgs);
+        assert_eq!(s2.reply_check_at.unwrap() - now, 30_000);
     }
 
     #[test]
@@ -1906,5 +1920,265 @@ mod tests {
         assert_eq!(s.message_wake_first_at, Some(t0));
         assert_eq!(s.pending_wake_at, Some(t0 + 3_000));
         assert!(!s.message_wake_urgent);
+    }
+
+    #[test]
+    fn f22_farewell_substrings_do_not_waive_pre_sleep_observation() {
+        let now = 2_000;
+        for text in ["88块可以吗？", "晚安", "别结束，继续聊", "去洗澡"] {
+            let st = json!({
+                "lastIncomingAt": 1_000,
+                "recentMessages": [
+                    {"isSelf": false, "text": text, "plain": text, "tail": text}
+                ]
+            });
+            assert_eq!(
+                pre_sleep_remaining(&st, &json!({}), "group:1", now),
+                Some(PRE_SLEEP_WAIT_DEFAULT_MS - 1_000),
+                "substring {text:?} must not waive pre-sleep observation"
+            );
+        }
+    }
+
+    #[test]
+    fn f23_exhausted_opportunistic_quota_never_delays_directed_wakes() {
+        for reason in [
+            "private",
+            "atMention",
+            "question",
+            "poke",
+            "nameMention",
+            "keyword:x",
+            "speaker:1",
+            "admin",
+            "reminder:r1",
+            "bootstrap",
+        ] {
+            let mut s = sched();
+            s.cfg.max_wake_per_minute = 1;
+            s.cfg.max_wake_per_hour = 12;
+            s.wake_times = vec![1_000_000; 12];
+            assert_eq!(
+                s.schedule_wake(reason, 1_001_000),
+                Outcome::Armed,
+                "opportunistic exhaustion must not delay directed wake {reason}"
+            );
+            assert_eq!(s.fire_due(1_002_500), vec![reason.to_string()]);
+        }
+
+        let mut s2 = sched();
+        s2.cfg.max_wake_per_minute = 1;
+        s2.cfg.max_wake_per_hour = 12;
+        s2.wake_times = vec![1_000_000; 12];
+        assert!(matches!(
+            s2.schedule_wake("probability", 1_001_000),
+            Outcome::RateLimited { .. }
+        ));
+        assert!(matches!(
+            s2.schedule_wake("atMention", 1_002_000),
+            Outcome::Upgraded { .. }
+        ));
+        assert!(
+            s2.pending_wake_at.is_some_and(|at| at <= 1_003_500),
+            "upgrading from rate-limited opportunistic wake must not keep opportunistic delay: {:?}",
+            s2.pending_wake_at
+        );
+    }
+
+    #[test]
+    fn f23_directed_quota_bounds_directed_wakes_and_classifies_reasons() {
+        for directed in [
+            "private",
+            "atMention",
+            "question",
+            "poke",
+            "nameMention",
+            "keyword:hi",
+            "speaker:123",
+            "admin",
+            "reminder:rem-1",
+            "bootstrap",
+        ] {
+            assert!(is_directed_reason(directed), "{directed}");
+        }
+        for opportunistic in [
+            "probability",
+            "proactiveCheck",
+            "anyMessage",
+            "timeout",
+            "replyCheck",
+        ] {
+            assert!(!is_directed_reason(opportunistic), "{opportunistic}");
+        }
+
+        // Directed wakes remain bounded by directed limits while opportunistic quota stays intact.
+        let mut s = sched();
+        s.cfg.max_wake_per_minute = 1;
+        s.cfg.max_wake_per_hour = 12;
+        s.cfg.directed_max_wake_per_minute = 2;
+        s.cfg.directed_max_wake_per_hour = 60;
+        assert_eq!(s.schedule_wake("atMention", 1_000_000), Outcome::Armed);
+        assert_eq!(s.fire_due(1_001_500), vec!["atMention".to_string()]);
+        assert_eq!(s.schedule_wake("question", 1_002_000), Outcome::Armed);
+        assert_eq!(s.fire_due(1_003_500), vec!["question".to_string()]);
+        assert_eq!(s.directed_wake_times, vec![1_001_500, 1_003_500]);
+        assert!(s.wake_times.is_empty());
+        assert!(matches!(
+            s.schedule_wake("poke", 1_004_000),
+            Outcome::RateLimited { .. }
+        ));
+
+        // Exhausted directed quota does not count against opportunistic wakes when opportunistic is free.
+        let mut s2 = sched();
+        s2.cfg.max_wake_per_minute = 1;
+        s2.cfg.directed_max_wake_per_minute = 1;
+        s2.directed_wake_times = vec![1_000_000];
+        assert_eq!(s2.schedule_wake("probability", 1_001_000), Outcome::Armed);
+    }
+
+    #[test]
+    fn f23_directed_wake_times_persist_restore_and_rollback_separately() {
+        let root_path = std::env::temp_dir().join(format!(
+            "her-f23-persist-{}-{}",
+            std::process::id(),
+            crate::parity_clock::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root_path);
+        let fixture = crate::runtime::tests::runtime_fixture(
+            root_path,
+            &json!({"consoleToken": "fixture-token", "allow": {"groups": [42]}}),
+            &json!({"dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
+        );
+        std::fs::write(
+            fixture.0.join("data/social-v2.json"),
+            r#"{"conversations":{"group:42":{"agentToken":"tok-42"}}}"#,
+        )
+        .unwrap();
+        let ctx = crate::runtime::RuntimeContext::from_root(&fixture.0).unwrap();
+        let t_opp = 1_000_000;
+        let t_dir = 1_005_000;
+        let (prev_opp, tok1) =
+            crate::social_state::claim_reserved2_wake(&ctx, "group:42", "probability", t_opp, Some("tok-42"))
+                .unwrap();
+        let (prev_dir, _) =
+            crate::social_state::claim_reserved2_wake(&ctx, "group:42", "atMention", t_dir, Some(&tok1))
+                .unwrap();
+        let state = ctx.read_social_state().unwrap();
+        let conv = &state["conversations"]["group:42"];
+        assert_eq!(conv["wakeTimes"], json!([t_opp]));
+        assert_eq!(conv["directedWakeTimes"], json!([t_dir]));
+
+        let restored = crate::session::scheduler_from_state(WakeCfg::default(), conv);
+        assert_eq!(restored.wake_times, vec![t_opp]);
+        assert_eq!(restored.directed_wake_times, vec![t_dir]);
+
+        let mut driver = crate::session::Driver::new(WakeScheduler::new(WakeCfg::default(), WakeConfig::default()), 1);
+        driver.refresh_observed_state(conv, t_dir);
+        assert_eq!(driver.sched.wake_times, vec![t_opp]);
+        assert_eq!(driver.sched.directed_wake_times, vec![t_dir]);
+
+        crate::social_state::rollback_reserved2_wake(&ctx, "group:42", t_dir, &prev_dir).unwrap();
+        let after_dir_rb = ctx.read_social_state().unwrap();
+        assert_eq!(after_dir_rb["conversations"]["group:42"]["wakeTimes"], json!([t_opp]));
+        assert_eq!(after_dir_rb["conversations"]["group:42"]["directedWakeTimes"], json!([]));
+
+        crate::social_state::rollback_reserved2_wake(&ctx, "group:42", t_opp, &prev_opp).unwrap();
+        let after_opp_rb = ctx.read_social_state().unwrap();
+        assert_eq!(after_opp_rb["conversations"]["group:42"]["wakeTimes"], json!([]));
+        assert_eq!(after_opp_rb["conversations"]["group:42"]["directedWakeTimes"], json!([]));
+    }
+
+    #[test]
+    fn f37_reply_check_uses_configured_delay_without_question_or_count_heuristics() {
+        let now = 100_000;
+        let mut s = sched();
+        s.cfg.auto_reply_check_ms = 30_000;
+        assert_eq!(
+            s.schedule_reply_check(now, &[SelfMessage { at_ms: now, text: "没有问题，你在吗？".into() }]),
+            Outcome::Armed
+        );
+        assert_eq!(
+            s.reply_check_at,
+            Some(now + 30_000),
+            "question characters must not multiply reply-check delay by 1.5x"
+        );
+
+        let mut s2 = sched();
+        s2.cfg.auto_reply_check_ms = 30_000;
+        let msgs: Vec<SelfMessage> = (0..3)
+            .map(|i| SelfMessage { at_ms: now - i * 1000, text: "好的".into() })
+            .collect();
+        assert_eq!(s2.schedule_reply_check(now, &msgs), Outcome::Armed);
+        assert_eq!(
+            s2.reply_check_at,
+            Some(now + 30_000),
+            "3+ recent messages must not multiply reply-check delay by 1.3x"
+        );
+    }
+
+    #[test]
+    fn f38_proactive_removes_magic_multipliers_and_gates_on_quiet_hours_and_cap() {
+        let mut s = sched();
+        s.last_incoming_at = 0;
+        s.cfg.proactive_idle_ms = 15 * 60 * 1000;
+        s.cfg.proactive_probability = 0.4;
+        // 12:00 Beijing (UTC+8)
+        let day = parse_iso_ms("2026-10-21T04:00:00.000Z").unwrap();
+        assert!(
+            !s.proactive_should_fire(day, 0.45, 5, 0),
+            "pending_thoughts must not boost probability by 1.4x"
+        );
+        s.last_ai_reply_at = day - 60_000;
+        assert!(
+            s.proactive_should_fire(day, 0.35, 0, 0),
+            "recent reply must not halve probability by 0.5x"
+        );
+        assert!(
+            !s.proactive_should_fire(day, 0.01, 0, 5),
+            "reaching maxSelfMsgsPerHour (5) must gate proactive wakes off instead of 0.3x"
+        );
+        // 23:30 Beijing (UTC+8)
+        let night = parse_iso_ms("2026-10-21T15:30:00.000Z").unwrap();
+        assert!(
+            !s.proactive_should_fire(night, 0.01, 0, 0),
+            "quiet hours (23..8) must gate proactive wakes off instead of 0.3x"
+        );
+        // Boundary hours for default 23..8
+        let at_22 = parse_iso_ms("2026-10-21T14:00:00.000Z").unwrap();
+        let at_23 = parse_iso_ms("2026-10-21T15:00:00.000Z").unwrap();
+        let at_07 = parse_iso_ms("2026-10-21T23:00:00.000Z").unwrap();
+        let at_08 = parse_iso_ms("2026-10-22T00:00:00.000Z").unwrap();
+        assert!(s.proactive_should_fire(at_22, 0.01, 0, 0));
+        assert!(!s.proactive_should_fire(at_23, 0.01, 0, 0));
+        assert!(!s.proactive_should_fire(at_07, 0.01, 0, 0));
+        assert!(s.proactive_should_fire(at_08, 0.01, 0, 0));
+
+        // Same-day quiet window (1..6)
+        s.cfg.proactive_quiet_start_hour = 1;
+        s.cfg.proactive_quiet_end_hour = 6;
+        let at_01 = parse_iso_ms("2026-10-21T17:00:00.000Z").unwrap();
+        let at_06 = parse_iso_ms("2026-10-21T22:00:00.000Z").unwrap();
+        assert!(!s.proactive_should_fire(at_01, 0.01, 0, 0));
+        assert!(s.proactive_should_fire(at_06, 0.01, 0, 0));
+
+        // Equal start == end disables quiet hours
+        s.cfg.proactive_quiet_start_hour = 1;
+        s.cfg.proactive_quiet_end_hour = 1;
+        assert!(s.proactive_should_fire(at_01, 0.01, 0, 0));
+
+        // Respects configured timezone (Europe/London vs UTC+8: 15:30Z is 16:30 BST awake vs 23:30 CST quiet;
+        // 04:00Z is 05:00 BST quiet vs 12:00 CST awake).
+        s.cfg.proactive_quiet_start_hour = 23;
+        s.cfg.proactive_quiet_end_hour = 8;
+        s.cfg.zone = jiff::tz::TimeZone::get("Europe/London").unwrap();
+        assert!(s.proactive_should_fire(night, 0.01, 0, 0));
+        assert!(!s.proactive_should_fire(day, 0.01, 0, 0));
+
+        // maxSelfMsgsPerHour = 0 disables cap; cap = 5 allows 4 and blocks 5
+        s.cfg.zone = crate::local_time::beijing_tariff_zone();
+        assert!(s.proactive_should_fire(day, 0.01, 0, 4));
+        assert!(!s.proactive_should_fire(day, 0.01, 0, 5));
+        s.cfg.proactive_max_self_msgs_per_hour = 0;
+        assert!(s.proactive_should_fire(day, 0.01, 0, 50));
     }
 }

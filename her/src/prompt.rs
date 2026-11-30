@@ -1059,9 +1059,17 @@ fn tail_for_model(reason: &str, key: &str, pre_sleep_ms: i64, view: &Value) -> S
             }
             out
         }
-        "poke" => format!(
-            "【唤醒】{key}\n原因：刚才有人发起了拍一拍（被拍对象可能是你，也可能是群里其他人）。\n请先翻看未读或近期列表中的拍一拍记录核实对象；打算回拍可调用 qq_send_poke，否则推进已读进度或更新唤醒设定收尾。"
-        ),
+        "poke" => {
+            if crate::settings::wake_timing::POKE_TARGET_ONLY.switch(view) {
+                format!(
+                    "【唤醒】{key}\n原因：刚才有人拍了拍你。\n请结合未读或近期列表中的拍一拍记录查看是谁拍的；打算回拍可调用 qq_send_poke，否则推进已读进度或更新唤醒设定收尾。"
+                )
+            } else {
+                format!(
+                    "【唤醒】{key}\n原因：刚才有人发起了拍一拍（被拍对象可能是你，也可能是群里其他人）。\n请先翻看未读或近期列表中的拍一拍记录核实对象；打算回拍可调用 qq_send_poke，否则推进已读进度或更新唤醒设定收尾。"
+                )
+            }
+        }
         "timeout" => format!(
             "【唤醒】{key}\n原因：预设的定时潜水时长届满，期间未命中所设触发规则。\n可按需翻阅近期消息，或重新配置后续唤醒条件。"
         ),
@@ -1477,6 +1485,20 @@ mod tests {
         assert!(d.contains("主动冒泡"));
         assert!(!d.contains("【行动前】"));
         assert!(tail("reminder:rem-1", "group:1", 300_000).starts_with("【提醒】"));
+    }
+
+    #[test]
+    fn f21_poke_tail_reflects_target_only_policy() {
+        let t = tail("poke", "group:1", 300_000);
+        assert!(!t.contains("也可能是群里其他人"), "{t}");
+        assert!(t.contains("拍了拍你"), "{t}");
+        let t_all = tail_for_model(
+            "poke",
+            "group:1",
+            300_000,
+            &serde_json::json!({"socialV2": {"wake": {"pokeTargetOnly": false}}}),
+        );
+        assert!(t_all.contains("也可能是群里其他人"), "{t_all}");
     }
 
     #[test]

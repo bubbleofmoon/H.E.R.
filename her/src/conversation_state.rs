@@ -407,6 +407,7 @@ impl Conversation {
         extra.insert("lastActionAt".to_string(), json!(0));
         extra.insert("bootstrapSent".to_string(), json!(false));
         extra.insert("wakeTimes".to_string(), json!([]));
+        extra.insert("directedWakeTimes".to_string(), json!([]));
         extra.insert("sendTimes".to_string(), json!([]));
         Self {
             token_raw: Some(Value::String(fresh_agent_token())),

@@ -1625,8 +1625,13 @@ fn claim_reserved2_wake_inner(
             ] {
                 conv.set_field(field, json!(0));
             }
+            let wake_times_field = if crate::wake::is_directed_reason(reason) {
+                "directedWakeTimes"
+            } else {
+                "wakeTimes"
+            };
             let mut times = conv
-                .field("wakeTimes")
+                .field(wake_times_field)
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
@@ -1635,7 +1640,7 @@ fn claim_reserved2_wake_inner(
             if times.len() > 200 {
                 times.drain(..times.len() - 200);
             }
-            conv.set_field("wakeTimes", Value::Array(times));
+            conv.set_field(wake_times_field, Value::Array(times));
             doc.set_conversation(key, conv);
             Ok((previous, current_token))
         })
@@ -1735,11 +1740,13 @@ fn rollback_reserved2_wake_inner(
                     return Ok(());
                 }
             }
-            if let Some(mut times) = conv.field("wakeTimes").and_then(Value::as_array).cloned() {
-                if let Some(i) = times.iter().rposition(|v| v.as_i64() == Some(at)) {
-                    times.remove(i);
+            for field in ["wakeTimes", "directedWakeTimes"] {
+                if let Some(mut times) = conv.field(field).and_then(Value::as_array).cloned() {
+                    if let Some(i) = times.iter().rposition(|v| v.as_i64() == Some(at)) {
+                        times.remove(i);
+                    }
+                    conv.set_field(field, Value::Array(times));
                 }
-                conv.set_field("wakeTimes", Value::Array(times));
             }
             if let Some(mut wc) = conv.field("wakeConfig").cloned() {
                 if wc["lastWakeAt"].as_i64() == Some(at) {
