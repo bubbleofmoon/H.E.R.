@@ -9,7 +9,8 @@
 # Supported: `gh issue create|comment` and `gh pr create|comment`, one body file given with
 # --body-file (every --body-file in the call must name that same existing regular file), a
 # repository selector (--repo, --repo=, -R, -R=, -R<attached>) that must name the public
-# repository, a --title (required for create) and any number of --label values. Everything else is
+# repository, a --title (required for create), optional --draft (for `pr create` only), and
+# any number of --label values. Everything else is
 # refused before anything runs: a body typed on the command line, a body on stdin, a second
 # body file, -F/-f fields, attachments, --web, --editor, --fill, any other command and any
 # other repository. The text of a title or a label is scanned like the body, because it is
@@ -60,6 +61,7 @@ command_word=''
 subcommand=''
 number=''
 repo_seen=0
+draft_seen=0
 title_text=''
 field_names=()           # parallel arrays: field name, argument position, full text
 field_positions=()
@@ -87,6 +89,7 @@ while [ $index -lt $# ]; do
     --label) [ $index -lt $# ] || refuse unsupported-argument $((index + 1))
              value=$next; consumed=1 ;;
     --label=*) value=${token#--label=} ;;
+    --draft) ;;
     http://* | https://* | *github.com/*)
       case "$token" in
         *"github.com/$public_repo/"*) refuse unsupported-argument "$index" ;;  # a URL is not an issue number
@@ -129,6 +132,9 @@ while [ $index -lt $# ]; do
     --label | --label=*)
       [ -n "$value" ] || refuse unsupported-argument "$index"
       field_names+=('label'); field_positions+=("$index"); field_texts+=("$value") ;;
+    --draft)
+      draft_seen=$((draft_seen + 1))
+      [ "$draft_seen" -le 1 ] || refuse unsupported-argument "$index" ;;
   esac
 done
 
@@ -137,6 +143,9 @@ done
 [ $body_options -ge 1 ] && [ -n "$body" ] || refuse missing-body-file 0
 [ -n "$command_word" ] && [ -n "$subcommand" ] || refuse unsupported-command 0
 [ "$repo_seen" -ge 1 ] || refuse repository-selector 0
+if [ "$draft_seen" -gt 0 ] && { [ "$command_word" != 'pr' ] || [ "$subcommand" != 'create' ]; }; then
+  refuse unsupported-argument 0
+fi
 case "$subcommand" in
   comment) [ -n "$number" ] || refuse unsupported-argument 0 ;;
   create) [ -z "$number" ] || refuse unsupported-argument 0
@@ -160,6 +169,7 @@ done
 argv=("$command_word" "$subcommand")
 [ -z "$number" ] || argv+=("$number")
 argv+=(--repo "$public_repo" --body-file "$body")
+[ "$draft_seen" -eq 0 ] || argv+=(--draft)
 i=0
 while [ $i -lt $count ]; do
   case "${field_names[$i]}" in

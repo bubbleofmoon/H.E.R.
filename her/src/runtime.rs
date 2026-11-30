@@ -1027,18 +1027,46 @@ impl RuntimeContext {
         from: &str,
         to: &str,
     ) -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut expected_paths: Option<(PathBuf, PathBuf)> = None;
         loop {
-            let source = self
-                .resolve_path(area, from, PathIntent::ReadFile)
-                .map_err(str::to_string)?;
-            let target = self
-                .resolve_path(area, to, PathIntent::WriteFile)
-                .map_err(str::to_string)?;
-            if self.resolve_path(area, from, PathIntent::ReadFile).map_err(str::to_string)? != source
-                || self.resolve_path(area, to, PathIntent::WriteFile).map_err(str::to_string)? != target
-            {
+            let resolve = |relative: &str, intent: PathIntent| -> Result<PathBuf, (bool, String)> {
+                self.resolve_path_detailed(area, relative, intent)
+                    .map_err(|error| (transient_read_resolve(cfg!(windows), &error), error))
+            };
+            let source = match resolve(from, PathIntent::ReadFile) {
+                Ok(path) => path,
+                Err((true, _)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => return Err("runtime path is unavailable".to_string()),
+            };
+            let target = match resolve(to, PathIntent::WriteFile) {
+                Ok(path) => path,
+                Err((true, _)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => return Err("runtime path is unavailable".to_string()),
+            };
+            let recheck_source = match resolve(from, PathIntent::ReadFile) {
+                Ok(path) => path,
+                Err((true, _)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => return Err("runtime path is unavailable".to_string()),
+            };
+            let recheck_target = match resolve(to, PathIntent::WriteFile) {
+                Ok(path) => path,
+                Err((true, _)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => return Err("runtime path is unavailable".to_string()),
+            };
+            if recheck_source != source || recheck_target != target {
                 return Err("runtime path is unavailable".to_string());
             }
             if let Some((ref expected_source, ref expected_target)) = expected_paths {
@@ -1051,12 +1079,25 @@ impl RuntimeContext {
             match fs::symlink_metadata(&target) {
                 Ok(_) => return Err("runtime destination already exists".to_string()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error)
+                    if transient_read_io(cfg!(windows), &error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
                 Err(error) => return Err(format!("cannot inspect runtime destination: {error}")),
             }
-            match fs::rename(&source, &target) {
+            match rename_no_replace(&source, &target) {
                 Ok(()) => return Ok(()),
                 Err(error)
-                    if crate::guarded_file::transient(&error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && error.raw_os_error() == Some(183)) =>
+                {
+                    return Err("runtime destination already exists".to_string());
+                }
+                Err(error)
+                    if transient_read_io(cfg!(windows), &error)
                         && std::time::Instant::now() < deadline =>
                 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1494,6 +1535,25 @@ fn transient_read_resolve(windows: bool, error: &str) -> bool {
             || error.contains("os=Some(32)")
             || error.contains("os=Some(33)")
             || error.contains("os=Some(303)"))
+}
+
+#[cfg(windows)]
+fn rename_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    let from: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both vectors are NUL-terminated and live through the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    fs::rename(source, target)
 }
 
 fn contained_path(root: &Path, relative: &str, directory: bool) -> Result<PathBuf, &'static str> {

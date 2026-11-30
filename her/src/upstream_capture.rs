@@ -764,7 +764,13 @@ mod tests {
             })
             .collect();
         let written = callers.into_iter().map(|caller| caller.join().unwrap()).filter(|wrote| *wrote).count();
-        assert_eq!(written, 1);
+        assert_eq!(
+            written,
+            1,
+            "status={:?} armed_or_claimed={:?}",
+            status(&context, 2_000),
+            armed_or_claimed(&context)
+        );
         assert!(captured(&context).unwrap()["request"]["caller"].is_u64());
         assert_eq!(armed_or_claimed(&context), (false, false));
     }

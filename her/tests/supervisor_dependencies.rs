@@ -359,7 +359,10 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         Owned::new(command.spawn().unwrap())
     }
     fn wait(&self, predicate: impl Fn() -> bool) {
-        self.wait_for(Duration::from_secs(15), predicate);
+        self.wait_for(
+            Duration::from_secs(if cfg!(windows) { 45 } else { 30 }),
+            predicate,
+        );
     }
     fn wait_for(&self, timeout: Duration, predicate: impl Fn() -> bool) {
         let deadline = Instant::now() + timeout;
@@ -524,16 +527,17 @@ impl Fixture {
             1
         );
     }
-    fn crash_dependency(&self, name: &str) {
-        let instance = serde_json::from_value::<process_identity::ProcessIdentity>(
-            self.states()[name]["identity"].clone(),
-        )
-        .unwrap();
+    fn crash_dependency(&self, name: &str) -> Value {
+        let identity_value = self.states()[name]["identity"].clone();
+        let instance =
+            serde_json::from_value::<process_identity::ProcessIdentity>(identity_value.clone())
+                .unwrap();
         assert_eq!(
             process_identity::kill_verified(&instance),
             process_identity::KillOutcome::Killed
         );
         self.wait(|| self.states()[name]["state"] == "backoff");
+        identity_value
     }
 }
 
@@ -751,12 +755,15 @@ fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement
     fixture.clock(now);
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| fixture.states()["relay"]["ready"] == true);
+    fixture.wait(|| {
+        fixture.states()["relay"]["ready"] == true
+            && fixture.states()["relay"]["state"] == "started"
+    });
     for (index, delay) in [5_000, 30_000, 60_000, 60_000, 60_000]
         .into_iter()
         .enumerate()
     {
-        fixture.crash_dependency("relay");
+        let prev_identity = fixture.crash_dependency("relay");
         if index < 2 {
             assert_eq!(fixture.alerts(), 0);
         } else {
@@ -772,7 +779,11 @@ fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement
         fixture.clock(now);
         fixture.wait(|| count_lines(&folder.join("attempts")) == index + 2);
         fixture.healthy();
-        fixture.wait(|| fixture.states()["relay"]["ready"] == true);
+        fixture.wait(|| {
+            fixture.states()["relay"]["ready"] == true
+                && fixture.states()["relay"]["state"] == "started"
+                && fixture.states()["relay"]["identity"] != prev_identity
+        });
     }
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(fixture.alerts(), 1);
@@ -781,7 +792,7 @@ fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement
     fixture.clock(now);
     fixture.wait(|| fixture.states()["relay"]["restartStep"] == 0);
     for (index, delay) in [5_000, 30_000, 60_000].into_iter().enumerate() {
-        fixture.crash_dependency("relay");
+        let prev_identity = fixture.crash_dependency("relay");
         if index < 2 {
             assert_eq!(fixture.alerts(), 1);
         } else {
@@ -791,7 +802,11 @@ fn dependency_failure_alert_is_once_per_outage_even_after_supervisor_replacement
         fixture.clock(now);
         fixture.wait(|| count_lines(&folder.join("attempts")) == index + 7);
         fixture.healthy();
-        fixture.wait(|| fixture.states()["relay"]["ready"] == true);
+        fixture.wait(|| {
+            fixture.states()["relay"]["ready"] == true
+                && fixture.states()["relay"]["state"] == "started"
+                && fixture.states()["relay"]["identity"] != prev_identity
+        });
     }
 }
 
@@ -896,15 +911,19 @@ fn outage_notice_after_send_failure(unknown: bool) {
     fixture.clock(now);
     fixture.start();
     fixture.healthy();
-    fixture.wait(|| fixture.states()["relay"]["ready"] == true);
+    fixture.wait(|| {
+        fixture.states()["relay"]["ready"] == true
+            && fixture.states()["relay"]["state"] == "started"
+    });
     let control = fixture.root.join(if unknown {
         "snow/lose-alert-reply"
     } else {
         "snow/reject-alert"
     });
     std::fs::write(&control, "").unwrap();
+    let mut prev_identity = Value::Null;
     for (index, delay) in [5_000, 30_000, 60_000].into_iter().enumerate() {
-        fixture.crash_dependency("relay");
+        prev_identity = fixture.crash_dependency("relay");
         if index == 2 {
             break;
         }
@@ -912,7 +931,11 @@ fn outage_notice_after_send_failure(unknown: bool) {
         fixture.clock(now);
         fixture.wait(|| count_lines(&folder.join("attempts")) == index + 2);
         fixture.healthy();
-        fixture.wait(|| fixture.states()["relay"]["ready"] == true);
+        fixture.wait(|| {
+            fixture.states()["relay"]["ready"] == true
+                && fixture.states()["relay"]["state"] == "started"
+                && fixture.states()["relay"]["identity"] != prev_identity
+        });
     }
     if unknown {
         fixture.wait(|| fixture.states()["relay"]["outageNotice"]["status"] == "unknown");
@@ -940,7 +963,11 @@ fn outage_notice_after_send_failure(unknown: bool) {
     now += 60_000;
     fixture.clock(now);
     fixture.healthy();
-    fixture.wait(|| fixture.states()["relay"]["ready"] == true);
+    fixture.wait(|| {
+        fixture.states()["relay"]["ready"] == true
+            && fixture.states()["relay"]["state"] == "started"
+            && fixture.states()["relay"]["identity"] != prev_identity
+    });
     fixture.supervisor.take();
     fixture.start();
     fixture.healthy();
