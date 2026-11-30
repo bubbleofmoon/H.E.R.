@@ -678,7 +678,7 @@ export function useSettingsDrafts(
               return next;
             });
           } catch (err) {
-            pushToast(formatErrorMessage(err, `恢复 ${key} 默认值失败`), 'danger');
+            throw new Error(formatErrorMessage(err, `恢复 ${key} 默认值失败`));
           } finally {
             if (mountedRef.current) setSaving(false);
           }
