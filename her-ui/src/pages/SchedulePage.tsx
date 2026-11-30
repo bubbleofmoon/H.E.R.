@@ -818,7 +818,7 @@ export const SchedulePage: React.FC = () => {
                 if (tab === 'runs') void loadRuns({ task: taskFilter || undefined });
               }}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${loading || runsLoading ? 'animate-spin' : ''}`} />
               刷新
             </Button>
             {tab === 'upcoming' && (

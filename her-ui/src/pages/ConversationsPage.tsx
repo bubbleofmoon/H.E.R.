@@ -15,6 +15,7 @@ import {
   readPersistedLiveRestart,
   triggerWatchdogTask,
 } from '../api/run';
+import { EmptyState, SkeletonRows } from '../components/ConsoleWidgets';
 import { Badge, Button, Card, PageHeader } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 
@@ -367,7 +368,7 @@ export const ConversationsPage: React.FC = () => {
               disabled={loading}
               onClick={() => void loadAll()}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               刷新
             </Button>
             <Button
@@ -514,18 +515,57 @@ export const ConversationsPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {filteredRows.length === 0 ? (
+              {loading && rows.length === 0 ? (
+                <SkeletonRows rows={5} cols={6} />
+              ) : rows.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                    {loading ? '加载会话列表中…' : '暂无匹配的会话记录'}
+                  <td colSpan={6} className="p-4">
+                    <EmptyState
+                      title="暂无会话记录"
+                      description="当前尚未配置或同步任何会话，可点击下方按钮添加 QQ 群或私聊会话。"
+                      action={
+                        <Button size="sm" variant="primary" onClick={() => setAddingOpen(true)}>
+                          <Plus className="h-3.5 w-3.5" />
+                          添加会话
+                        </Button>
+                      }
+                    />
+                  </td>
+                </tr>
+              ) : filteredRows.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="p-4">
+                    <EmptyState
+                      title="没有匹配的会话"
+                      description="当前搜索条件或分类筛选下没有会话记录。"
+                      action={
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setSearch('');
+                            setFilterKind('all');
+                          }}
+                        >
+                          清空筛选
+                        </Button>
+                      }
+                    />
                   </td>
                 </tr>
               ) : (
                 filteredRows.map((row) => (
                   <tr
                     key={row.key}
+                    tabIndex={0}
                     onClick={() => setInspector({ kind: 'conversation', id: row.key })}
-                    className="cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setInspector({ kind: 'conversation', id: row.key });
+                      }
+                    }}
+                    className="cursor-pointer transition-colors hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)]"
                   >
                     <td className="px-4 py-2.5">
                       <div className="font-medium text-[var(--text-primary)]">

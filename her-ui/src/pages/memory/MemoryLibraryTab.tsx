@@ -25,7 +25,7 @@ import {
   searchMemories,
   writeMemory,
 } from '../../api/her';
-import { EmptyState, SearchInput } from '../../components/ConsoleWidgets';
+import { EmptyState, SearchInput, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
@@ -594,9 +594,53 @@ export const MemoryLibraryTab: React.FC = () => {
             </div>
           )}
 
-          {filteredHits &&
-            (filteredHits.length === 0 ? (
-              <EmptyState title="未命中匹配记忆" description="尝试调整搜索词或切换溯源/作用域过滤条件。" />
+          {longTermBusy && hits === null ? (
+            <SkeletonLines lines={3} />
+          ) : (
+            hits &&
+            filteredHits &&
+            (hits.length === 0 ? (
+              <EmptyState
+                title="未命中匹配记忆"
+                description="尝试调整搜索词或直接为该会话写入一条记忆。"
+                action={
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    {(searchQuery.trim() || kindFilter.trim()) && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setKindFilter('');
+                        }}
+                      >
+                        清空搜索词
+                      </Button>
+                    )}
+                    <Button size="sm" variant="primary" onClick={() => setWriteOpen(true)}>
+                      <Plus className="h-3.5 w-3.5" />
+                      写入记忆
+                    </Button>
+                  </div>
+                }
+              />
+            ) : filteredHits.length === 0 ? (
+              <EmptyState
+                title="当前筛选下无记忆结果"
+                description="已拉取到记忆条目，但被当前溯源或作用域筛选条件过滤。"
+                action={
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setProvenanceFilter('all');
+                      setScopeFilter('all');
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                }
+              />
             ) : (
               <div className="space-y-2">
                 {filteredHits.map((hit) => (
@@ -650,7 +694,8 @@ export const MemoryLibraryTab: React.FC = () => {
                   </div>
                 ))}
               </div>
-            ))}
+            ))
+          )}
 
           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-hairline)] pt-3">
             <span className="text-[11px] font-medium text-[var(--text-secondary)]">
@@ -728,9 +773,7 @@ export const MemoryLibraryTab: React.FC = () => {
               </div>
             )}
 
-            {lightLoading && !lightMatched && (
-              <div className="text-[11px] text-[var(--text-muted)]">正在加载轻记忆快照…</div>
-            )}
+            {lightLoading && !lightMatched && <SkeletonLines lines={3} />}
 
             {lightMatched && lightMemory && (
               <div className="space-y-2.5">

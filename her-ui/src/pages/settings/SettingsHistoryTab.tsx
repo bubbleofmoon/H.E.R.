@@ -5,7 +5,7 @@ import {
   SettingsHistoryEntry,
   undoGlobalSetting,
 } from '../../api/config';
-import { EmptyState } from '../../components/ConsoleWidgets';
+import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
@@ -196,7 +196,7 @@ export const SettingsHistoryTab: React.FC = () => {
                 void loadHistory({ append: false, before: null });
               }}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               刷新历史
             </Button>
           }
@@ -257,14 +257,39 @@ export const SettingsHistoryTab: React.FC = () => {
           </div>
         )}
 
-        {entries.length === 0 ? (
+        {loading && entries.length === 0 ? (
+          <SkeletonLines lines={4} />
+        ) : entries.length === 0 ? (
           <EmptyState
             title={
-              loading
-                ? '加载设置变更历史中…'
-                : historyError
-                  ? '查询设置历史失败（需完整且已注册的 setting key）'
-                  : '暂无符合条件的设置变更记录'
+              historyError
+                ? '查询设置历史失败（需完整且已注册的 setting key）'
+                : settingFilterInput || conversationFilter || debouncedSettingFilter
+                  ? '没有符合当前筛选的设置变更记录'
+                  : '暂无设置变更历史'
+            }
+            action={
+              historyError ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void loadHistory({ append: false, before: null })}
+                >
+                  重新加载
+                </Button>
+              ) : settingFilterInput || conversationFilter || debouncedSettingFilter ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setSettingFilterInput('');
+                    setDebouncedSettingFilter('');
+                    setConversationFilter('');
+                  }}
+                >
+                  清空筛选
+                </Button>
+              ) : undefined
             }
           />
         ) : (

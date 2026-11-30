@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Eye, History } from 'lucide-react';
 import { AuditEntry, isRestoreAuditEntry } from '../../api/security';
 import { auditEntryKey } from '../../components/AuditInspector';
-import { EmptyState, SearchInput, SegmentedControl } from '../../components/ConsoleWidgets';
+import { EmptyState, SearchInput, SegmentedControl, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card } from '../../components/Primitives';
 import { InspectorTarget } from '../../catalog/navigation';
 import { formatDateTimeMs } from '../../utils/format';
@@ -110,12 +110,36 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
               }
             />
           </div>
+        ) : loading && entries.length === 0 ? (
+          <div className="p-6">
+            <SkeletonLines lines={5} />
+          </div>
+        ) : entries.length === 0 ? (
+          <div className="p-6">
+            <EmptyState
+              icon={<History className="h-6 w-6" />}
+              title="暂无审计日志"
+              description="变更白名单、设置项、日程、密码、令牌与恢复操作都会在此留下记录。"
+            />
+          </div>
         ) : filteredAudits.length === 0 ? (
           <div className="p-6">
             <EmptyState
               icon={<History className="h-6 w-6" />}
-              title={loading ? '正在读取审计记录…' : '暂无匹配的审计日志'}
-              description="变更白名单、设置项、日程、密码、令牌与恢复操作都会在此留下记录。"
+              title="没有匹配的审计日志"
+              description="当前搜索词或状态筛选下没有命中的审计记录。"
+              action={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setSearch('');
+                    setFilterKind('all');
+                  }}
+                >
+                  清空筛选
+                </Button>
+              }
             />
           </div>
         ) : (

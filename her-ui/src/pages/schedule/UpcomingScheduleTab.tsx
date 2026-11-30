@@ -13,6 +13,7 @@ import {
   makeRequestId,
   runScheduleAction,
 } from '../../api/system';
+import { EmptyState, SkeletonRows } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import {
@@ -502,10 +503,41 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {filteredEntries.length === 0 ? (
+              {loading && entries.length === 0 ? (
+                <SkeletonRows rows={4} cols={6} />
+              ) : entries.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                    {loading ? '读取日程中…' : '暂无日程条目'}
+                  <td colSpan={6} className="p-4">
+                    <EmptyState
+                      title="暂无日程条目"
+                      description="当前没有计划中的系统任务、提醒或会话计时器。"
+                      action={
+                        <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
+                          新建提醒
+                        </Button>
+                      }
+                    />
+                  </td>
+                </tr>
+              ) : filteredEntries.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="p-4">
+                    <EmptyState
+                      title="没有匹配的日程条目"
+                      description="尝试清空搜索词或重置类别筛选。"
+                      action={
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setKindFilter('all');
+                            setSearch('');
+                          }}
+                        >
+                          清空筛选
+                        </Button>
+                      }
+                    />
                   </td>
                 </tr>
               ) : (

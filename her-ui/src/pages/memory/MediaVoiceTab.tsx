@@ -14,7 +14,7 @@ import {
   sendVoice,
   syncStickers,
 } from '../../api/her';
-import { EmptyState, SearchInput } from '../../components/ConsoleWidgets';
+import { EmptyState, SearchInput, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
@@ -673,10 +673,35 @@ export const MediaVoiceTab: React.FC = () => {
             </div>
           )}
 
-          {!stickersLoading && stickers.length === 0 ? (
+          {stickersLoading && stickers.length === 0 ? (
+            <SkeletonLines lines={3} />
+          ) : stickers.length === 0 ? (
             <EmptyState
-              title="暂无匹配表情包"
-              description="可点击右上角「同步 QQ 表情包」从 OneBot 拉取收藏列表。"
+              title={stickerQuery.trim() ? '没有匹配的表情包' : '暂无表情包'}
+              description={
+                stickerQuery.trim()
+                  ? '当前搜索关键字下没有匹配的表情包。'
+                  : '可点击右上角「同步 QQ 表情包」从 OneBot 拉取收藏列表。'
+              }
+              action={
+                stickerQuery.trim() ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setStickerQuery('');
+                      void loadStickers('');
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                ) : (
+                  <Button size="sm" variant="primary" disabled={stickerBusy} onClick={() => void handleSyncStickers()}>
+                    <RefreshCw className={`h-3.5 w-3.5 ${stickerBusy ? 'animate-spin' : ''}`} />
+                    同步 QQ 表情包
+                  </Button>
+                )
+              }
             />
           ) : (
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
@@ -804,7 +829,7 @@ export const MediaVoiceTab: React.FC = () => {
                               setVoiceFile(v.name);
                             }
                           }}
-                          className="cursor-pointer hover:bg-[var(--bg-hover)]/60 focus:bg-[var(--bg-hover)]/60 focus:outline-none"
+                          className="cursor-pointer hover:bg-[var(--bg-hover)]/60 focus-visible:bg-[var(--bg-hover)]/60"
                         >
                           <td className="px-3 py-1.5 font-mono">{v.name}</td>
                           <td className="px-3 py-1.5">
