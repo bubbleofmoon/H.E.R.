@@ -7199,6 +7199,36 @@
       "value": "2-0-9-7-1-5-2-0",
       "line_sha256": "5620-2559-3b66-1dc6-0faa-42d1-b735-2e72-a591-eb4b-4b16-8991-067f-577e-5d07-4b06",
       "reason": "Byte or token count limit"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "1-8-9-5-6-2-9",
+      "line_sha256": "11a4-d423-8946-7e59-8741-955e-5d93-b1e5-3316-7f9b-4f78-a7ac-df0c-8d16-13d7-9d4c",
+      "reason": "SHA256 of the crates.io cookie 0.18.3 archive"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "3-4-0-6-2-3-6-1-5",
+      "line_sha256": "11a4-d423-8946-7e59-8741-955e-5d93-b1e5-3316-7f9b-4f78-a7ac-df0c-8d16-13d7-9d4c",
+      "reason": "SHA256 of the crates.io cookie 0.18.3 archive"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "1-2-1-1-7-9-5",
+      "line_sha256": "0f40-d26e-6770-c87a-01e9-dc56-959e-5d79-070a-bc0f-900b-123e-d99b-8ced-2493-6f15",
+      "reason": "SHA256 of the crates.io form_urlencoded 1.2.3 archive"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "3-2-5-5-2-5-8",
+      "line_sha256": "de7f-6040-1d94-03c5-371b-7a03-013e-e694-adbe-ad55-04d2-7440-b940-6880-33cf-87b2",
+      "reason": "SHA256 of the crates.io tokio 1.54.1 archive"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "1-3-3-6-7-1-3-6",
+      "line_sha256": "de7f-6040-1d94-03c5-371b-7a03-013e-e694-adbe-ad55-04d2-7440-b940-6880-33cf-87b2",
+      "reason": "SHA256 of the crates.io tokio 1.54.1 archive"
     }
   ],
   "path_exceptions": [
