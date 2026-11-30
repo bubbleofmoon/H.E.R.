@@ -20,6 +20,38 @@ const AGENT_TOKEN: &str = "agentToken";
 const UNREAD: &str = "unread";
 const IMPRESSIONS: &str = "memberImpressions";
 const MODEL_SEEN_SEQS: &str = "modelSeenSeqs";
+const WAKE_CONFIG: &str = "wakeConfig";
+const ENGAGED_AT: &str = "engagedAt";
+const PRE_SLEEP_WAIT_SATISFIED_AT: &str = "preSleepWaitSatisfiedAt";
+const PRE_SLEEP_WAIT_OBSERVED_AT: &str = "preSleepWaitObservedAt";
+const PRE_SLEEP_WAIT_ACCUM_MS: &str = "preSleepWaitAccumMs";
+const WAKE_TIMES: &str = "wakeTimes";
+const DIRECTED_WAKE_TIMES: &str = "directedWakeTimes";
+const LAST_WAKE_REASON: &str = "lastWakeReason";
+const BOOTSTRAP_SENT: &str = "bootstrapSent";
+const LAST_ACTION_AT: &str = "lastActionAt";
+const LAST_AI_REPLY_AT: &str = "lastAiReplyAt";
+const TURN_BUDGET_ENDED: &str = "turnBudgetEnded";
+const CLOSING_SEEN_CONFIRMED_AT: &str = "closingSeenConfirmedAt";
+const CLOSING_MISSES: &str = "closingMisses";
+const PENDING_WAKE_ROLLBACK: &str = "pendingWakeRollback";
+
+const WAKE_LIFECYCLE_FIELDS: [&str; 14] = [
+    ENGAGED_AT,
+    PRE_SLEEP_WAIT_SATISFIED_AT,
+    PRE_SLEEP_WAIT_OBSERVED_AT,
+    PRE_SLEEP_WAIT_ACCUM_MS,
+    WAKE_TIMES,
+    DIRECTED_WAKE_TIMES,
+    LAST_WAKE_REASON,
+    BOOTSTRAP_SENT,
+    LAST_ACTION_AT,
+    LAST_AI_REPLY_AT,
+    TURN_BUDGET_ENDED,
+    CLOSING_SEEN_CONFIRMED_AT,
+    CLOSING_MISSES,
+    PENDING_WAKE_ROLLBACK,
+];
 
 pub(crate) const SOCIAL_STATE_GATE: &str = "locks/social-v2.lock";
 /// Upper bound on how long a writer queues for `locks/social-v2.lock` before returning 503.
@@ -45,7 +77,10 @@ pub(crate) const SOCIAL_STATE_GATE: &str = "locks/social-v2.lock";
 pub(crate) const SOCIAL_STATE_GATE_WAIT: Duration = Duration::from_secs(5);
 
 fn is_reserved_typed_field(name: &str) -> bool {
-    matches!(name, AGENT_TOKEN | UNREAD | IMPRESSIONS | MODEL_SEEN_SEQS)
+    matches!(
+        name,
+        AGENT_TOKEN | UNREAD | IMPRESSIONS | MODEL_SEEN_SEQS | WAKE_CONFIG
+    ) || WAKE_LIFECYCLE_FIELDS.contains(&name)
 }
 
 fn reorder_map(order: &[String], mut entries: Map<String, Value>) -> Map<String, Value> {
@@ -289,9 +324,627 @@ impl MemberImpression {
     }
 }
 
+/// Durable pending wake rollback payload stored on a conversation when a rollback cannot be
+/// applied immediately (or recovered across restarts).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingWakeRollback {
+    pub at: i64,
+    pub previous: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_token: Option<String>,
+}
+
+/// Typed `wakeConfig.triggers` record preserving unknown keys, numeric spellings, and key order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct WakeTriggersRecord {
+    fields: Map<String, Value>,
+}
+
+impl WakeTriggersRecord {
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
+        value.as_object().cloned().map(|fields| Self { fields })
+    }
+
+    pub(crate) fn to_value(&self) -> Value {
+        Value::Object(self.fields.clone())
+    }
+
+    fn bool_flag(&self, name: &str) -> bool {
+        self.fields
+            .get(name)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn at_mention(&self) -> bool {
+        self.bool_flag("atMention")
+    }
+
+    pub(crate) fn name_mention(&self) -> bool {
+        self.bool_flag("nameMention")
+    }
+
+    pub(crate) fn question(&self) -> bool {
+        self.bool_flag("question")
+    }
+
+    pub(crate) fn poke(&self) -> bool {
+        self.bool_flag("poke")
+    }
+
+    pub(crate) fn any_message(&self) -> bool {
+        self.bool_flag("anyMessage")
+    }
+
+    pub(crate) fn probability(&self) -> f64 {
+        self.fields
+            .get("probability")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    }
+
+    pub(crate) fn keywords(&self) -> Vec<String> {
+        self.fields
+            .get("keywords")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn keywords_raw(&self) -> Value {
+        self.fields
+            .get("keywords")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn set_keywords_raw(&mut self, value: Value) {
+        self.fields.insert("keywords".to_string(), value);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drop_names(&self) -> Vec<String> {
+        self.fields
+            .get("dropNames")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn drop_names_raw(&self) -> Value {
+        self.fields
+            .get("dropNames")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn set_drop_names_raw(&mut self, value: Value) {
+        self.fields.insert("dropNames".to_string(), value);
+    }
+
+    pub(crate) fn speaker_ids(&self) -> Vec<i64> {
+        self.fields
+            .get("speakerIds")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn speaker_id_count(&self) -> usize {
+        self.fields
+            .get("speakerIds")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    }
+
+    pub(crate) fn has_any_trigger(&self) -> bool {
+        self.at_mention()
+            || self.name_mention()
+            || self.poke()
+            || self.question()
+            || self.any_message()
+            || !self
+                .fields
+                .get("keywords")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            || self.probability() > 0.0
+            || self.speaker_id_count() > 0
+    }
+}
+
+/// Typed `wakeConfig` record for a reserved2 conversation, preserving unknown fields, `null` vs
+/// omitted distinctions, numeric spellings, and key insertion order across JSON round-trips.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct WakeConfigRecord {
+    fields: Map<String, Value>,
+}
+
+impl WakeConfigRecord {
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
+        value.as_object().cloned().map(|fields| Self { fields })
+    }
+
+    pub(crate) fn to_value(&self) -> Value {
+        Value::Object(self.fields.clone())
+    }
+
+    pub(crate) fn mode(&self) -> Option<&str> {
+        self.fields.get("mode").and_then(Value::as_str)
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.mode() == Some("active")
+    }
+
+    pub(crate) fn infinite(&self) -> Option<bool> {
+        self.fields.get("infinite").and_then(Value::as_bool)
+    }
+
+    pub(crate) fn is_infinite(&self) -> bool {
+        self.infinite().unwrap_or(true)
+    }
+
+    pub(crate) fn is_infinite_false(&self) -> bool {
+        self.infinite() == Some(false)
+    }
+
+    pub(crate) fn set_infinite(&mut self, value: bool) {
+        self.fields
+            .insert("infinite".to_string(), Value::Bool(value));
+    }
+
+    pub(crate) fn sleep_until(&self) -> Option<&str> {
+        self.fields.get("sleepUntil").and_then(Value::as_str)
+    }
+
+    pub(crate) fn sleep_until_ms(&self) -> Option<i64> {
+        self.sleep_until().and_then(crate::wake::parse_iso_ms)
+    }
+
+    pub(crate) fn sleep_until_is_null(&self) -> bool {
+        self.fields
+            .get("sleepUntil")
+            .is_none_or(Value::is_null)
+    }
+
+    pub(crate) fn sleep_until_is_string(&self) -> bool {
+        self.fields.get("sleepUntil").is_some_and(Value::is_string)
+    }
+
+    pub(crate) fn sleep_until_raw(&self) -> Value {
+        self.fields
+            .get("sleepUntil")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn set_sleep_until(&mut self, iso: impl Into<String>) {
+        self.fields
+            .insert("sleepUntil".to_string(), Value::String(iso.into()));
+    }
+
+    pub(crate) fn set_sleep_until_null(&mut self) {
+        self.fields.insert("sleepUntil".to_string(), Value::Null);
+    }
+
+    pub(crate) fn set_sleep_until_raw(&mut self, value: Value) {
+        self.fields.insert("sleepUntil".to_string(), value);
+    }
+
+    pub(crate) fn sleep_retired(&self) -> bool {
+        self.fields.get("sleepRetired").and_then(Value::as_bool) == Some(true)
+    }
+
+    pub(crate) fn set_sleep_retired(&mut self, retired: bool) {
+        self.fields
+            .insert("sleepRetired".to_string(), Value::Bool(retired));
+    }
+
+    pub(crate) fn clear_sleep_retired(&mut self) {
+        self.fields.remove("sleepRetired");
+    }
+
+    pub(crate) fn triggers(&self) -> WakeTriggersRecord {
+        self.fields
+            .get("triggers")
+            .and_then(WakeTriggersRecord::from_value)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn set_triggers(&mut self, triggers: WakeTriggersRecord) {
+        self.fields
+            .insert("triggers".to_string(), triggers.to_value());
+    }
+
+    pub(crate) fn mutate_triggers(&mut self, f: impl FnOnce(&mut WakeTriggersRecord)) {
+        let mut tr = self.triggers();
+        f(&mut tr);
+        self.set_triggers(tr);
+    }
+
+    pub(crate) fn last_wake_at(&self) -> Option<i64> {
+        self.fields.get("lastWakeAt").and_then(Value::as_i64)
+    }
+
+    pub(crate) fn last_wake_at_raw(&self) -> Value {
+        self.fields
+            .get("lastWakeAt")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn set_last_wake_at(&mut self, at: i64) {
+        self.fields.insert("lastWakeAt".to_string(), json!(at));
+    }
+
+    pub(crate) fn set_last_wake_at_raw(&mut self, value: Value) {
+        self.fields.insert("lastWakeAt".to_string(), value);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wake_count(&self) -> i64 {
+        self.fields
+            .get("wakeCount")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn wake_count_raw(&self) -> Value {
+        self.fields
+            .get("wakeCount")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn set_wake_count(&mut self, count: i64) {
+        self.fields.insert("wakeCount".to_string(), json!(count));
+    }
+
+    pub(crate) fn set_wake_count_raw(&mut self, value: Value) {
+        self.fields.insert("wakeCount".to_string(), value);
+    }
+
+    pub(crate) fn no_action_count(&self) -> u64 {
+        self.fields
+            .get("noActionCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn no_action_count_truthy_value(&self) -> Value {
+        self.fields
+            .get("noActionCount")
+            .filter(|v| crate::social_state::js_truthy(v))
+            .cloned()
+            .unwrap_or_else(|| json!(0))
+    }
+
+    pub(crate) fn set_no_action_count(&mut self, count: u64) {
+        self.fields.insert("noActionCount".to_string(), json!(count));
+    }
+
+    pub(crate) fn confirmed_at(&self) -> Option<i64> {
+        self.fields.get("confirmedAt").and_then(Value::as_i64)
+    }
+
+    pub(crate) fn confirmed_at_raw(&self) -> Value {
+        self.fields
+            .get("confirmedAt")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn set_confirmed_at(&mut self, at: i64) {
+        self.fields.insert("confirmedAt".to_string(), json!(at));
+    }
+
+    pub(crate) fn confirmed_by(&self) -> Option<&str> {
+        self.fields.get("confirmedBy").and_then(Value::as_str)
+    }
+
+    pub(crate) fn set_confirmed_by(&mut self, by: impl Into<String>) {
+        self.fields
+            .insert("confirmedBy".to_string(), Value::String(by.into()));
+    }
+
+    pub(crate) fn batch_window_ms(&self) -> Option<i64> {
+        self.fields.get("batchWindowMs").and_then(Value::as_i64)
+    }
+
+    pub(crate) fn remove_inherits_keywords(&mut self) {
+        self.fields.remove("inheritsKeywords");
+    }
+
+    pub(crate) fn set_custom_keywords_for(&mut self, value: Value) {
+        self.fields
+            .insert("customKeywordsFor".to_string(), value);
+    }
+
+    pub(crate) fn is_sleeping(&self) -> bool {
+        !(self.is_active() || self.triggers().any_message())
+    }
+
+    pub(crate) fn to_wake_config(&self) -> crate::wake::WakeConfig {
+        let tr = self.triggers();
+        crate::wake::WakeConfig {
+            mode_active: self.is_active(),
+            infinite: self.is_infinite(),
+            sleep_until: self.sleep_until().map(str::to_string),
+            at_mention: tr.at_mention(),
+            name_mention: tr.name_mention(),
+            question_boolean: tr.question(),
+            poke: tr.poke(),
+            any_message: tr.any_message(),
+            probability: tr.probability(),
+            keywords: tr.keywords(),
+            speaker_ids: tr.speaker_ids(),
+            batch_window_ms: self.batch_window_ms(),
+        }
+    }
+}
+
+/// Typed reserved2 conversation-level wake and engagement lifecycle state, preserving omitted vs
+/// explicit `0`/`null` values and numeric spellings across JSON round-trips.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct WakeLifecycleState {
+    fields: Map<String, Value>,
+}
+
+impl WakeLifecycleState {
+    fn from_conversation_map(obj: &mut Map<String, Value>) -> Self {
+        let mut fields = Map::new();
+        for key in WAKE_LIFECYCLE_FIELDS {
+            if let Some(value) = obj.remove(key) {
+                fields.insert(key.to_string(), value);
+            }
+        }
+        Self { fields }
+    }
+
+    fn write_into_map(&self, out: &mut Map<String, Value>) {
+        for (key, value) in &self.fields {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+
+    pub(crate) fn engaged_at(&self) -> i64 {
+        self.fields
+            .get(ENGAGED_AT)
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_engaged_at(&mut self, at: i64) {
+        self.fields.insert(ENGAGED_AT.to_string(), json!(at));
+    }
+
+    pub(crate) fn pre_sleep_wait_satisfied_at(&self) -> i64 {
+        self.fields
+            .get(PRE_SLEEP_WAIT_SATISFIED_AT)
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_pre_sleep_wait_satisfied_at(&mut self, at: i64) {
+        self.fields
+            .insert(PRE_SLEEP_WAIT_SATISFIED_AT.to_string(), json!(at));
+    }
+
+    pub(crate) fn pre_sleep_wait_observed_at(&self) -> i64 {
+        self.fields
+            .get(PRE_SLEEP_WAIT_OBSERVED_AT)
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_pre_sleep_wait_observed_at(&mut self, at: i64) {
+        self.fields
+            .insert(PRE_SLEEP_WAIT_OBSERVED_AT.to_string(), json!(at));
+    }
+
+    pub(crate) fn set_pre_sleep_wait_accum_ms(&mut self, ms: i64) {
+        self.fields
+            .insert(PRE_SLEEP_WAIT_ACCUM_MS.to_string(), json!(ms));
+    }
+
+    pub(crate) fn reset_pre_sleep_wait(&mut self) {
+        self.set_pre_sleep_wait_satisfied_at(0);
+        self.set_pre_sleep_wait_observed_at(0);
+        self.set_pre_sleep_wait_accum_ms(0);
+    }
+
+    pub(crate) fn reset_pre_sleep_and_engagement(&mut self) {
+        self.reset_pre_sleep_wait();
+        self.set_engaged_at(0);
+    }
+
+    fn int_list(&self, key: &str) -> Vec<i64> {
+        self.fields
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn wake_times(&self) -> Vec<i64> {
+        self.int_list(WAKE_TIMES)
+    }
+
+    pub(crate) fn set_wake_times(&mut self, times: Vec<i64>) {
+        self.fields.insert(
+            WAKE_TIMES.to_string(),
+            Value::Array(times.into_iter().map(|t| json!(t)).collect()),
+        );
+    }
+
+    pub(crate) fn directed_wake_times(&self) -> Vec<i64> {
+        self.int_list(DIRECTED_WAKE_TIMES)
+    }
+
+    pub(crate) fn set_directed_wake_times(&mut self, times: Vec<i64>) {
+        self.fields.insert(
+            DIRECTED_WAKE_TIMES.to_string(),
+            Value::Array(times.into_iter().map(|t| json!(t)).collect()),
+        );
+    }
+
+    pub(crate) fn record_wake_time(&mut self, directed: bool, now: i64) {
+        let field = if directed {
+            DIRECTED_WAKE_TIMES
+        } else {
+            WAKE_TIMES
+        };
+        let mut times = self.int_list(field);
+        times.push(now);
+        times.retain(|at| now - *at < 3_600_000);
+        if times.len() > 200 {
+            times.drain(..times.len() - 200);
+        }
+        self.fields.insert(
+            field.to_string(),
+            Value::Array(times.into_iter().map(|t| json!(t)).collect()),
+        );
+    }
+
+    pub(crate) fn remove_wake_time(&mut self, at: i64) {
+        for field in [WAKE_TIMES, DIRECTED_WAKE_TIMES] {
+            if let Some(mut times) = self.fields.get(field).and_then(Value::as_array).cloned() {
+                if let Some(idx) = times.iter().rposition(|v| v.as_i64() == Some(at)) {
+                    times.remove(idx);
+                }
+                self.fields.insert(field.to_string(), Value::Array(times));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_wake_reason(&self) -> Option<&str> {
+        self.fields.get(LAST_WAKE_REASON).and_then(Value::as_str)
+    }
+
+    pub(crate) fn last_wake_reason_value(&self) -> Value {
+        self.fields
+            .get(LAST_WAKE_REASON)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn set_last_wake_reason(&mut self, reason: impl Into<String>) {
+        self.fields
+            .insert(LAST_WAKE_REASON.to_string(), Value::String(reason.into()));
+    }
+
+    pub(crate) fn set_last_wake_reason_value(&mut self, value: Value) {
+        self.fields.insert(LAST_WAKE_REASON.to_string(), value);
+    }
+
+    pub(crate) fn bootstrap_sent(&self) -> bool {
+        self.fields
+            .get(BOOTSTRAP_SENT)
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
+    pub(crate) fn set_bootstrap_sent(&mut self, sent: bool) {
+        self.fields
+            .insert(BOOTSTRAP_SENT.to_string(), Value::Bool(sent));
+    }
+
+    pub(crate) fn last_action_at(&self) -> i64 {
+        self.fields
+            .get(LAST_ACTION_AT)
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_last_action_at(&mut self, at: i64) {
+        self.fields.insert(LAST_ACTION_AT.to_string(), json!(at));
+    }
+
+    pub(crate) fn last_ai_reply_at(&self) -> i64 {
+        self.fields
+            .get(LAST_AI_REPLY_AT)
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_last_ai_reply_at(&mut self, at: i64) {
+        self.fields.insert(LAST_AI_REPLY_AT.to_string(), json!(at));
+    }
+
+    pub(crate) fn turn_budget_ended(&self) -> Option<&str> {
+        self.fields.get(TURN_BUDGET_ENDED).and_then(Value::as_str)
+    }
+
+    pub(crate) fn set_turn_budget_ended(&mut self, turn: impl Into<String>) {
+        self.fields
+            .insert(TURN_BUDGET_ENDED.to_string(), Value::String(turn.into()));
+    }
+
+    pub(crate) fn closing_seen_confirmed_at(&self) -> Option<&Value> {
+        self.fields.get(CLOSING_SEEN_CONFIRMED_AT)
+    }
+
+    pub(crate) fn set_closing_seen_confirmed_at(&mut self, confirmed_at: Value) {
+        self.fields
+            .insert(CLOSING_SEEN_CONFIRMED_AT.to_string(), confirmed_at);
+    }
+
+    pub(crate) fn closing_misses(&self) -> u32 {
+        self.fields
+            .get(CLOSING_MISSES)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_closing_misses(&mut self, misses: u32) {
+        if misses == 0 {
+            self.fields.remove(CLOSING_MISSES);
+        } else {
+            self.fields
+                .insert(CLOSING_MISSES.to_string(), json!(misses));
+        }
+    }
+
+    pub(crate) fn pending_wake_rollback(&self) -> Option<PendingWakeRollback> {
+        self.fields
+            .get(PENDING_WAKE_ROLLBACK)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+
+    pub(crate) fn set_pending_wake_rollback(&mut self, pending: Option<PendingWakeRollback>) {
+        match pending {
+            Some(entry) => {
+                if let Ok(value) = serde_json::to_value(entry) {
+                    self.fields.insert(PENDING_WAKE_ROLLBACK.to_string(), value);
+                }
+            }
+            None => {
+                self.fields.remove(PENDING_WAKE_ROLLBACK);
+            }
+        }
+    }
+}
+
 /// Typed conversation record from `social-v2.json` owning `token` (`agentToken`), `generation`
-/// (SHA-256 token epoch), `unread` (`unread`), and `impressions` (`memberImpressions`), while
-/// preserving every other field and insertion order on atomic write.
+/// (SHA-256 token epoch), `unread` (`unread`), `impressions` (`memberImpressions`), `wake_config`
+/// (`wakeConfig`), and `wake_lifecycle` (wake/engagement timestamps and counters), while preserving
+/// every other field and insertion order on atomic write.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Conversation {
     token_raw: Option<Value>,
@@ -301,6 +954,10 @@ pub(crate) struct Conversation {
     impressions: IndexMap<String, MemberImpression>,
     impressions_dirty: bool,
     impressions_raw: Option<Value>,
+    wake_config: Option<WakeConfigRecord>,
+    wake_config_dirty: bool,
+    wake_config_raw: Option<Value>,
+    wake_lifecycle: WakeLifecycleState,
     extra: Map<String, Value>,
     key_order: Vec<String>,
 }
@@ -314,6 +971,10 @@ impl PartialEq for Conversation {
             && self.impressions == other.impressions
             && self.impressions_dirty == other.impressions_dirty
             && self.impressions_raw == other.impressions_raw
+            && self.wake_config == other.wake_config
+            && self.wake_config_dirty == other.wake_config_dirty
+            && self.wake_config_raw == other.wake_config_raw
+            && self.wake_lifecycle == other.wake_lifecycle
             && self.extra == other.extra
     }
 }
@@ -350,6 +1011,11 @@ impl Conversation {
                 }
             }
         }
+        let wake_config_raw = obj.remove(WAKE_CONFIG);
+        let wake_config = wake_config_raw
+            .as_ref()
+            .and_then(WakeConfigRecord::from_value);
+        let wake_lifecycle = WakeLifecycleState::from_conversation_map(&mut obj);
         Some(Self {
             token_raw,
             unread,
@@ -358,6 +1024,10 @@ impl Conversation {
             impressions,
             impressions_dirty: false,
             impressions_raw,
+            wake_config,
+            wake_config_dirty: false,
+            wake_config_raw,
+            wake_lifecycle,
             extra: obj,
             key_order,
         })
@@ -386,6 +1056,16 @@ impl Conversation {
         } else if let Some(raw) = &self.impressions_raw {
             out.insert(IMPRESSIONS.to_string(), raw.clone());
         }
+        if self.wake_config_dirty {
+            if let Some(wc) = &self.wake_config {
+                out.insert(WAKE_CONFIG.to_string(), wc.to_value());
+            } else if let Some(raw) = &self.wake_config_raw {
+                out.insert(WAKE_CONFIG.to_string(), raw.clone());
+            }
+        } else if let Some(raw) = &self.wake_config_raw {
+            out.insert(WAKE_CONFIG.to_string(), raw.clone());
+        }
+        self.wake_lifecycle.write_into_map(&mut out);
         Value::Object(reorder_map(&self.key_order, out))
     }
 
@@ -396,17 +1076,20 @@ impl Conversation {
         let random = u64::from_str_radix(&crate::turn_ledger::mint_id("")[..8], 16).unwrap_or(0)
             as f64
             / 4_294_967_296.0;
+        let wake_config = WakeConfigRecord::from_value(&crate::wake::default_wake_config(
+            &cfg,
+            crate::turn_ledger::now_ms(),
+            random,
+        ));
+        let mut wake_lifecycle = WakeLifecycleState::default();
+        wake_lifecycle.set_last_wake_reason("");
+        wake_lifecycle.set_last_ai_reply_at(0);
+        wake_lifecycle.set_last_action_at(0);
+        wake_lifecycle.set_bootstrap_sent(false);
+        wake_lifecycle.set_wake_times(Vec::new());
+        wake_lifecycle.set_directed_wake_times(Vec::new());
         let mut extra = Map::new();
-        extra.insert(
-            "wakeConfig".to_string(),
-            crate::wake::default_wake_config(&cfg, crate::turn_ledger::now_ms(), random),
-        );
         extra.insert("recentMessages".to_string(), json!([]));
-        extra.insert("lastWakeReason".to_string(), json!(""));
-        extra.insert("lastAiReplyAt".to_string(), json!(0));
-        extra.insert("lastActionAt".to_string(), json!(0));
-        extra.insert("bootstrapSent".to_string(), json!(false));
-        extra.insert("wakeTimes".to_string(), json!([]));
         extra.insert("sendTimes".to_string(), json!([]));
         Self {
             token_raw: Some(Value::String(fresh_agent_token())),
@@ -416,9 +1099,52 @@ impl Conversation {
             impressions: IndexMap::new(),
             impressions_dirty: false,
             impressions_raw: None,
+            wake_config,
+            wake_config_dirty: true,
+            wake_config_raw: None,
+            wake_lifecycle,
             extra,
             key_order: Vec::new(),
         }
+    }
+
+    pub(crate) fn has_valid_wake_config_shape(&self) -> bool {
+        self.wake_config_raw.is_none() || self.wake_config.is_some()
+    }
+
+    pub(crate) fn wake_config(&self) -> Option<&WakeConfigRecord> {
+        self.wake_config.as_ref()
+    }
+
+    pub(crate) fn wake_config_mut(&mut self) -> &mut WakeConfigRecord {
+        self.wake_config_dirty = true;
+        self.wake_config.get_or_insert_with(WakeConfigRecord::default)
+    }
+
+    pub(crate) fn wake_config_value(&self) -> Value {
+        self.wake_config
+            .as_ref()
+            .map(WakeConfigRecord::to_value)
+            .unwrap_or_else(|| json!({}))
+    }
+
+    pub(crate) fn set_wake_config(&mut self, wc: WakeConfigRecord) {
+        self.wake_config = Some(wc);
+        self.wake_config_dirty = true;
+    }
+
+    pub(crate) fn set_wake_config_value(&mut self, value: Value) {
+        self.wake_config = WakeConfigRecord::from_value(&value);
+        self.wake_config_raw = Some(value);
+        self.wake_config_dirty = true;
+    }
+
+    pub(crate) fn wake_lifecycle(&self) -> &WakeLifecycleState {
+        &self.wake_lifecycle
+    }
+
+    pub(crate) fn wake_lifecycle_mut(&mut self) -> &mut WakeLifecycleState {
+        &mut self.wake_lifecycle
     }
 
     /// Active nonempty agent token, treating missing, `null`, non-string, and `""` uniformly as
@@ -1688,7 +2414,16 @@ mod tests {
         let mut conv = Conversation::default();
         conv.set_token("live-token");
         conv.push_unread(UnreadMessage::from_value(&json!({ "seq": 1 })).unwrap(), 5);
-        for key in [AGENT_TOKEN, UNREAD, IMPRESSIONS, MODEL_SEEN_SEQS] {
+        for key in [
+            AGENT_TOKEN,
+            UNREAD,
+            IMPRESSIONS,
+            MODEL_SEEN_SEQS,
+            WAKE_CONFIG,
+            ENGAGED_AT,
+            LAST_WAKE_REASON,
+            BOOTSTRAP_SENT,
+        ] {
             assert!(conv.try_set_field(key, json!("evil")).is_err());
             conv.set_field(key, json!("evil"));
             assert!(conv.field(key).is_none());
@@ -1717,5 +2452,64 @@ mod tests {
         }
         assert_eq!(empty.to_value()["agentToken"], json!(""));
         assert_eq!(null.to_value()["agentToken"], json!(null));
+    }
+
+    #[test]
+    fn wake_config_and_lifecycle_round_trip_preserves_unknown_fields_and_order() {
+        let raw = json!({
+            "firstExtra": "keep",
+            "agentToken": "tok-round",
+            "engagedAt": 100,
+            "preSleepWaitSatisfiedAt": 0,
+            "wakeTimes": [10, 20],
+            "directedWakeTimes": [30],
+            "lastWakeReason": "atMention",
+            "bootstrapSent": true,
+            "lastActionAt": 200,
+            "lastAiReplyAt": 150,
+            "wakeConfig": {
+                "customLead": 9,
+                "mode": "diving",
+                "infinite": false,
+                "sleepUntil": "2026-06-01T00:00:00.000Z",
+                "sleepRetired": false,
+                "triggers": {
+                    "customTrig": "keep-trig",
+                    "atMention": true,
+                    "keywords": ["alpha"],
+                    "dropNames": ["beta"]
+                },
+                "lastWakeAt": 100,
+                "wakeCount": 2,
+                "noActionCount": 1,
+                "confirmedAt": 50,
+                "confirmedBy": "set_wake_config",
+                "batchWindowMs": 4500,
+                "customTrail": true
+            },
+            "lastExtra": 42
+        });
+        let mut conv = Conversation::from_value(&raw).unwrap();
+        assert_eq!(conv.to_value(), raw, "unmodified parse must round-trip identically");
+        assert_eq!(conv.wake_lifecycle().engaged_at(), 100);
+        assert_eq!(conv.wake_lifecycle().wake_times(), vec![10, 20]);
+        assert_eq!(conv.wake_lifecycle().directed_wake_times(), vec![30]);
+        assert_eq!(conv.wake_lifecycle().last_wake_reason(), Some("atMention"));
+        assert!(conv.wake_lifecycle().bootstrap_sent());
+        assert_eq!(conv.wake_lifecycle().last_action_at(), 200);
+        assert_eq!(conv.wake_lifecycle().last_ai_reply_at(), 150);
+
+        let wc = conv.wake_config_mut();
+        wc.set_no_action_count(0);
+        wc.set_sleep_retired(true);
+        let serialized = conv.to_value();
+        assert_eq!(serialized["firstExtra"], json!("keep"));
+        assert_eq!(serialized["lastExtra"], json!(42));
+        assert_eq!(serialized["wakeConfig"]["customLead"], json!(9));
+        assert_eq!(serialized["wakeConfig"]["customTrail"], json!(true));
+        assert_eq!(serialized["wakeConfig"]["triggers"]["customTrig"], json!("keep-trig"));
+        assert_eq!(serialized["wakeConfig"]["noActionCount"], json!(0));
+        assert_eq!(serialized["wakeConfig"]["sleepRetired"], json!(true));
+        assert!(serialized.get("preSleepWaitObservedAt").is_none(), "omitted fields must not be synthesized");
     }
 }

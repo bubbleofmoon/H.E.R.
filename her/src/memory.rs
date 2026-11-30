@@ -6,14 +6,15 @@ use std::path::PathBuf;
 
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 pub use her_memory::{
-    index_hint, record_hits, search_error_message, DigestCursor, ForgetError, Hit, MemoryStore,
-    NewMemory, VerifiedMessage,
+    index_hint, search_error_message, DigestCursor, ForgetError, Hit, MemoryStore, NewMemory,
+    VerifiedMessage,
 };
 #[cfg(test)]
 pub use her_memory::{list_acl_json, segment, write_memory, MemoryInput};
 #[cfg(test)]
 pub(crate) use fixture::{
     install as install_fixture_embeddings, install_loader as install_fixture_embedding_loader,
+    install_open_probe,
 };
 
 struct RuntimeModelResources(RuntimeContext);
@@ -116,18 +117,20 @@ pub fn open_ready_for_runtime(context: &RuntimeContext) -> Result<Connection, St
     her_memory::prepare_connection(open_for_runtime_unlocked(context)?)
 }
 
-/// Open the selected runtime's database at the current memory schema version, retaining the
-/// shared writer restore gate until the caller drops the returned guard.
-pub(crate) fn open_ready_guarded_for_runtime(
-    context: &RuntimeContext,
-) -> Result<(Connection, Option<std::fs::File>), String> {
-    let restore_gate = crate::restore::writer_gate_shared(context)?;
-    let conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
-    Ok((conn, restore_gate))
-}
-
 pub fn open_store(context: &RuntimeContext, cfg: &Value) -> Result<MemoryStore, String> {
     let restore_gate = crate::restore::writer_gate_shared(context)?;
+    open_store_under_gate(context, cfg, restore_gate)
+}
+
+/// Open `MemoryStore` using a `locks/restore-writers.lock` shared guard already acquired by the
+/// caller before taking inner locks such as `locks/social-v2.lock`.
+pub(crate) fn open_store_under_gate(
+    context: &RuntimeContext,
+    cfg: &Value,
+    restore_gate: Option<std::fs::File>,
+) -> Result<MemoryStore, String> {
+    #[cfg(test)]
+    fixture::record_open(context);
     let store = MemoryStore::open_prepared(
         open_for_runtime_unlocked(context)?,
         crate::social_state::owner_conversation(cfg),
@@ -151,6 +154,39 @@ mod fixture {
     type Encoder = fn(&[String]) -> Option<Vec<Vec<f32>>>;
     static RUNNERS: LazyLock<Mutex<HashMap<PathBuf, DenseModel>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+    static OPEN_COUNTS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) struct StoreOpenProbe(PathBuf);
+
+    impl StoreOpenProbe {
+        pub(crate) fn opens(&self) -> usize {
+            OPEN_COUNTS
+                .lock()
+                .unwrap()
+                .get(&self.0)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl Drop for StoreOpenProbe {
+        fn drop(&mut self) {
+            OPEN_COUNTS.lock().unwrap().remove(&self.0);
+        }
+    }
+
+    pub(crate) fn install_open_probe(context: &RuntimeContext) -> StoreOpenProbe {
+        let path = context.runtime_root().to_owned();
+        OPEN_COUNTS.lock().unwrap().insert(path.clone(), 0);
+        StoreOpenProbe(path)
+    }
+
+    pub(super) fn record_open(context: &RuntimeContext) {
+        if let Some(count) = OPEN_COUNTS.lock().unwrap().get_mut(context.runtime_root()) {
+            *count += 1;
+        }
+    }
 
     pub(crate) struct FixtureEncoder(PathBuf);
 

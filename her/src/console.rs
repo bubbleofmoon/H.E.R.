@@ -25,7 +25,7 @@ mod agent;
 mod reply_timing;
 #[path = "console_send_guard.rs"]
 mod repeat_guard;
-pub(crate) use agent::build_wake_snapshot;
+pub(crate) use agent::{build_wake_snapshot, build_wake_snapshot_conv};
 #[path = "console_feedback.rs"]
 mod feedback_routes;
 #[path = "console_voice.rs"]
@@ -41,8 +41,7 @@ pub(crate) mod front;
 use crate::role::sanitize_name as sanitize_role_name;
 use crate::social_state::{
     self, approved_group_allowed, canonical_key as canonical_v2_key,
-    is_js_trim_char as social_policy_js_trim_char, js_string as social_policy_js_string,
-    js_truthy, now_ms,
+    is_js_trim_char as social_policy_js_trim_char, js_string as social_policy_js_string, now_ms,
     projection_session_allowed as social_v2_projection_session_allowed,
     session_allowed as social_v2_session_allowed, social_v1_number, social_v1_spread,
     turn_send_cap, wait_console_generation, wait_live_path, wait_policy, SocialError, END_TURN,
@@ -778,7 +777,7 @@ fn authorized_in(context: &RuntimeContext, req: &Request, cfg: &Value) -> bool {
 
 fn handle_status_with_state(cfg: &Value, state: Value) -> Value {
     // QQ IDs may be numbers or strings in the saved config; the public status shape uses strings.
-    let owner = cfg.get("ownerQQ").and_then(|v| v.as_i64()).unwrap_or(0);
+    let owner = crate::config::owner_id(cfg).map(|id| id.as_i64()).unwrap_or(0);
     let ids = |v: Option<Value>| -> Value {
         let arr = v.and_then(|x| x.as_array().cloned()).unwrap_or_default();
         Value::Array(
@@ -835,10 +834,8 @@ fn js_id_numbers(v: Option<Value>) -> Value {
 /// 结果多出 18 个字段（recentMessages / unread / wakeTimes …），对拍直接爆。
 fn social_state_summary_for_doc(doc: &SocialDocument, lookup_key: &str, response_key: &str) -> Value {
     let sess = doc.conversation(lookup_key).unwrap_or_default();
-    let wc = sess
-        .field("wakeConfig")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let wc_record = sess.wake_config().cloned().unwrap_or_default();
+    let wc = sess.wake_config_value();
 
     // wakeSafety：JS 用来在管理台提示「这个配置是不是永远不会被唤醒」。
     let now = std::time::SystemTime::now()
@@ -849,11 +846,11 @@ fn social_state_summary_for_doc(doc: &SocialDocument, lookup_key: &str, response
         "ok": true,
         "key": response_key,
         "wakeConfig": wc,
-        "wakeSafety": wake_safety(&wc, now),
+        "wakeSafety": wake_safety_record(&wc_record, now),
         "unreadCount": sess.unread_count(),
         "recentCount": sess.field("recentMessages").and_then(|r| r.as_array()).map(|a| a.len()).unwrap_or(0),
-        "lastWakeReason": sess.field("lastWakeReason").cloned().unwrap_or(Value::Null),
-        "lastAiReplyAt": sess.field("lastAiReplyAt").and_then(|v| v.as_i64()).unwrap_or(0),
+        "lastWakeReason": sess.wake_lifecycle().last_wake_reason_value(),
+        "lastAiReplyAt": sess.wake_lifecycle().last_ai_reply_at(),
     })
 }
 
@@ -897,37 +894,22 @@ fn handle_social_state(context: &RuntimeContext, key: &str) -> Result<Value, (u1
 ///   · **关键词**算 hard（原来算成 soft）；
 ///   · `guaranteed` 是 hard || timed || **soft**（原来漏了 soft）。
 /// 后果：一个「只配了关键词」的会话在 JS 里是 safe，在 Rust 里会显示成「可能永眠」。
-pub(crate) fn wake_safety(wc: &Value, now: i64) -> Value {
-    let tr = wc.get("triggers").cloned().unwrap_or_else(|| json!({}));
-    let flag = |name: &str| tr.get(name).and_then(|v| v.as_bool()).unwrap_or(false);
-    let keywords_len = tr
-        .get("keywords")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    let speakers_len = tr
-        .get("speakerIds")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    let probability = tr.get("probability").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let infinite = wc.get("infinite").and_then(|v| v.as_bool()).unwrap_or(true);
-    let sleep_until = wc.get("sleepUntil").and_then(|v| v.as_str()).unwrap_or("");
-    let active = wc.get("mode").and_then(|v| v.as_str()) == Some("active");
-
-    let hard = active
-        || flag("anyMessage")
-        || flag("atMention")
-        || flag("nameMention")
-        || flag("question")
-        || flag("poke")
-        || keywords_len > 0
-        || speakers_len > 0;
-    let timed = !infinite
-        && !sleep_until.is_empty()
-        && crate::wake::parse_iso_ms(sleep_until).map(|t| t > now).unwrap_or(false);
-    let soft = probability > 0.0;
-    let confirmed = wc.get("confirmedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+pub(crate) fn wake_safety_record(
+    wc: &crate::conversation_state::WakeConfigRecord,
+    now: i64,
+) -> Value {
+    let tr = wc.triggers();
+    let hard = wc.is_active()
+        || tr.any_message()
+        || tr.at_mention()
+        || tr.name_mention()
+        || tr.question()
+        || tr.poke()
+        || !tr.keywords().is_empty()
+        || tr.speaker_id_count() > 0;
+    let timed = !wc.is_infinite() && wc.sleep_until_ms().is_some_and(|t| t > now);
+    let soft = tr.probability() > 0.0;
+    let confirmed = wc.confirmed_at().unwrap_or(0);
     let stale = confirmed == 0 || now - confirmed > 24 * 60 * 60 * 1000;
     json!({
         "hard": hard,
@@ -938,9 +920,14 @@ pub(crate) fn wake_safety(wc: &Value, now: i64) -> Value {
     })
 }
 
+pub(crate) fn wake_safety(wc: &Value, now: i64) -> Value {
+    let record = crate::conversation_state::WakeConfigRecord::from_value(wc).unwrap_or_default();
+    wake_safety_record(&record, now)
+}
+
 /// `/api/sessions`：QQ 会话 ↔ DSH 会话映射（JS 的 sessions.json）。
 fn handle_sessions(context: &RuntimeContext, cfg: &Value) -> Value {
-    let owner = cfg.get("ownerQQ").and_then(|v| v.as_i64()).unwrap_or(0);
+    let owner = crate::config::owner_id(cfg);
     let store = context
         .read_optional_text(RuntimeArea::Data, "sessions.json")
         .ok()
@@ -959,11 +946,10 @@ fn handle_sessions(context: &RuntimeContext, cfg: &Value) -> Value {
                         .map(|s| s.to_string())
                 })
                 .unwrap_or_default();
-            let owner_key = format!("private:{owner}");
             out.push(json!({
                 "key": key,
                 "sessionId": sid,
-                "owner": key == &owner_key,
+                "owner": owner.is_some_and(|id| id.matches_conversation(key)),
             }));
         }
     }
@@ -1150,13 +1136,13 @@ fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model
     };
     let none_if_empty = |text: String| if text.is_empty() { Value::Null } else { json!(text) };
     let mode = current_mode_for(context).ok();
-    let role_hint = if mode.as_deref().is_none_or(|mode| mode == "reserved2") {
+    let role_hint = if mode.is_none_or(|mode| mode == crate::config::Mode::Reserved2) {
         crate::prompt::role_hint_v2(context, cfg, key)
     } else {
         crate::prompt::role_hint_v1(context, cfg, key)
     };
 
-    let wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
+    let wc = conv.wake_config_value();
     let wake_safety = social_state_summary_for_doc(&doc, key, key)
         .get("wakeSafety")
         .cloned()
@@ -1167,7 +1153,7 @@ fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model
     } else {
         crate::prompt::sticker_parts_with_runtime(context, cfg)
     };
-    let enabled_tools: Vec<Value> = crate::mcp::discovered_tools(cfg, mode.as_deref(), Some(key))
+    let enabled_tools: Vec<Value> = crate::mcp::discovered_tools(cfg, mode, Some(key))
         .into_iter()
         .map(|mut tool| tool["name"].take())
         .collect();
@@ -1772,18 +1758,16 @@ fn handle_states(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     let doc = ConversationState::for_runtime(context).read_document()?;
     let mut out = Vec::new();
     for (key, sess) in doc.conversations() {
-        let wc = sess.field("wakeConfig");
+        let wc_record = sess.wake_config();
         out.push(json!({
             "key": key,
-            "wakeConfig": wc.cloned().unwrap_or_else(|| json!({})),
+            "wakeConfig": sess.wake_config_value(),
             "unreadCount": sess.unread_count(),
             "recentCount": sess.field("recentMessages").and_then(|r| r.as_array()).map(|a| a.len()).unwrap_or(0),
-            "lastWakeReason": sess.field("lastWakeReason").cloned().unwrap_or(Value::Null),
-            "lastAiReplyAt": sess.field("lastAiReplyAt").and_then(|v| v.as_i64()).unwrap_or(0),
-            "noActionCount": wc
-                .and_then(|wake| wake.get("noActionCount"))
-                .filter(|value| js_truthy(value))
-                .cloned()
+            "lastWakeReason": sess.wake_lifecycle().last_wake_reason_value(),
+            "lastAiReplyAt": sess.wake_lifecycle().last_ai_reply_at(),
+            "noActionCount": wc_record
+                .map(crate::conversation_state::WakeConfigRecord::no_action_count_truthy_value)
                 .unwrap_or(json!(0)),
         }));
     }
@@ -2585,19 +2569,14 @@ fn social_projection_write_denial_doc(
     let cfg = context
         .load_config()
         .map_err(|_| (503, "runtime config is unavailable".to_string()))?;
-    if cfg
-        .get("socialV2")
-        .and_then(|social| social.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
+    if !crate::config::social_v2_enabled(&cfg) {
         return Err((
             403,
             "二代社交功能已停用，禁止调用 v2 工具".to_string(),
         ));
     }
     match current_mode_for(context) {
-        Ok(mode) if mode == "reserved2" => {}
+        Ok(crate::config::Mode::Reserved2) => {}
         Ok(_) => return Err((403, "当前接口仅限 reserved2 模式调用".to_string())),
         Err(error) => return Err(error),
     }
@@ -2644,16 +2623,11 @@ where
             let fresh_cfg = context
                 .load_config()
                 .map_err(|_| (503, "runtime config is unavailable".to_string()))?;
-            if fresh_cfg
-                .get("socialV2")
-                .and_then(|social| social.get("enabled"))
-                .and_then(Value::as_bool)
-                == Some(false)
-            {
+            if !crate::config::social_v2_enabled(&fresh_cfg) {
                 return Err((403, "二代社交功能已停用，禁止调用 v2 工具".to_string()));
             }
             match current_mode_for(context) {
-                Ok(mode) if mode == "reserved2" => {}
+                Ok(crate::config::Mode::Reserved2) => {}
                 Ok(_) => return Err((403, "当前接口仅限 reserved2 模式调用".to_string())),
                 Err(error) => return Err(error),
             }
@@ -3217,7 +3191,7 @@ fn handle_slang_batch_reject(context: &RuntimeContext, body: &str) -> Result<Val
     Ok(json!({ "ok": true, "rejectedCount": rejected }))
 }
 
-fn current_mode_for(context: &RuntimeContext) -> Result<String, (u16, String)> {
+fn current_mode_for(context: &RuntimeContext) -> Result<crate::config::Mode, (u16, String)> {
     social_state::mode_checked(context).map_err(SocialError::into_http)
 }
 
@@ -3379,7 +3353,7 @@ pub(super) fn handle_wait_post(
         note_wait_budget(&mut out, batch.max_per_turn, batch.max_per_turn);
         // An engaged turn out of wait slots ends as a clean sleep, never as a missed close. Best
         // effort: a failure here is logged and the limit result (end the turn) still returns.
-        if crate::wake::engagement_end(&conv, cfg).is_some() {
+        if crate::wake_sm::engagement_end(&conv_typed, cfg).is_some() {
             let epoch = crate::send_outbox::token_epoch(agent_token.unwrap_or(""));
             let marked = turn_wait_budget(context, cfg, &key, &epoch, &conv).and_then(|budget| match budget {
                 Some((turn, _)) => mark_turn_budget_ended(context, &key, agent_token.unwrap_or(""), &turn),
@@ -3401,7 +3375,7 @@ pub(super) fn handle_wait_post(
     // cannot extend the turn. Batching below must obey the same absolute boundary.
     // Engagement window: preSleepWaitMs after her last successful send. Only her own sends move
     // it; while it runs a messages wait returns each new message at once.
-    let engaged_end = if reply_wait { None } else { crate::wake::engagement_end(&conv, cfg) };
+    let engaged_end = if reply_wait { None } else { crate::wake_sm::engagement_end(&conv_typed, cfg) };
     let epoch = crate::send_outbox::token_epoch(agent_token.unwrap_or(""));
     let turn_budget = if is_agent { turn_wait_budget(context, cfg, &key, &epoch, &conv)? } else { None };
     let request_seq = last_unread_seq(&conv);
@@ -3664,26 +3638,25 @@ pub(super) fn handle_wait_post(
             return Err((403, CHANGED.to_string()));
         }
     }
-    let Some(entry_conv) = doc.conversation(&key) else {
+    let Some(mut entry_conv) = doc.conversation(&key) else {
         return Err((403, CHANGED.to_string()));
     };
-    let mut entry_val = entry_conv.to_value();
-    let entry = &mut entry_val;
+    let entry_val = entry_conv.to_value();
     let pre_sleep_ms = crate::wake::pre_sleep_wait_ms(cfg);
-    let blocked = crate::wake::pre_sleep_remaining(entry, cfg, &key, now_ms());
+    let blocked = crate::wake_sm::pre_sleep_remaining(&entry_conv, cfg, &key, now_ms());
     let pre_sleep_remaining_ms = blocked.unwrap_or(0);
     let now = now_ms();
     // The wait keeps its entry-time stop, but a successful send may have moved the turn cap.
     // Re-read under the social gate before deciding that this same turn must end.
     let current_budget = if wait_until.is_some_and(|until| now >= until) {
-        turn_wait_budget(context, cfg, &key, &epoch, entry)?
+        turn_wait_budget(context, cfg, &key, &epoch, &entry_val)?
     } else { None };
     let budget_ended = wait_until.is_some_and(|until| now >= until)
         && current_budget.as_ref().is_none_or(|(turn, deadline)| {
             turn_budget.as_ref().is_some_and(|(original, _)| original == turn)
                 && now >= deadline.saturating_sub(TURN_CLOSE_MARGIN_MS)
         });
-    let pending = wait_pending(entry, cfg, &key, baseline, reply_wait);
+    let pending = wait_pending(&entry_val, cfg, &key, baseline, reply_wait);
     // An urgent message handed over (also one that landed after the last poll) keeps the turn
     // alive: the hub counts it as delivered and would not wake her for it again.
     let urgent_returned = (reply_wait || arrived)
@@ -3702,7 +3675,7 @@ pub(super) fn handle_wait_post(
     // window must have ended too.
     let window_ended = !stopped_for_her && !keeps_turn_alive
         && engaged_end.is_some_and(|end| now >= end)
-        && crate::wake::engagement_end(entry, cfg).is_none_or(|end| now >= end);
+        && crate::wake_sm::engagement_end(&entry_conv, cfg).is_none_or(|end| now >= end);
     let quiet = (reply_wait || (arrived && quiet_ms > 0)) && (now - last_new_at >= quiet_ms);
     let pre_sleep_attempt = pre_sleep_ms > 0 && !reply_wait && (timeout_ms >= pre_sleep_ms || window_observation);
     let pre_sleep_satisfied_now = window_ended || pre_sleep_ms > 0 && !budget_ended && !reply_wait
@@ -3711,21 +3684,15 @@ pub(super) fn handle_wait_post(
         } else {
             quiet && (now - last_new_at) >= pre_sleep_ms
         });
-    if pre_sleep_satisfied_now {
-        entry["preSleepWaitSatisfiedAt"] = json!(now);
-        entry["preSleepWaitObservedAt"] = json!(0);
-        entry["preSleepWaitAccumMs"] = json!(0);
-    } else if !budget_ended && !reply_wait {
-        if !arrived {
-            // Quiet-window progress is tracked per wait call rather than accumulated across retries.
-            entry["preSleepWaitAccumMs"] = json!(0);
-        } else {
-            if pre_sleep_attempt {
-                entry["preSleepWaitObservedAt"] = json!(now);
-            }
-            entry["preSleepWaitAccumMs"] = json!(0);
-        }
-    }
+    crate::wake_sm::record_pre_sleep_wait_outcome(
+        &mut entry_conv,
+        now,
+        pre_sleep_satisfied_now,
+        budget_ended,
+        reply_wait,
+        arrived,
+        pre_sleep_attempt,
+    );
 
     // reply 模式无论有没有「新到的」都要把基线之后的消息交出去（那是还没被回复的上下文）；
     // messages 模式只有真的等到了才算。
@@ -3735,14 +3702,14 @@ pub(super) fn handle_wait_post(
 
     let read_through = agent::through_of_conv(context, &key, &entry_conv);
     let unread_total = unread_count_of(&entry_conv);
-    let observed_flag = entry.get("preSleepWaitObservedAt").and_then(|v| v.as_i64()).unwrap_or(0) > 0;
+    let observed_flag = entry_conv.wake_lifecycle().pre_sleep_wait_observed_at() > 0;
     let last_new = new_messages
         .last()
         .cloned()
         .or_else(|| {
             if reply_wait {
-                entry
-                    .get("recentMessages")
+                entry_conv
+                    .field("recentMessages")
                     .and_then(|v| v.as_array())
                     .and_then(|a| a.iter().rev().find(|m| !m.get("isSelf").and_then(|v| v.as_bool()).unwrap_or(false)))
                     .cloned()
@@ -3785,12 +3752,14 @@ pub(super) fn handle_wait_post(
         // A wait that hands her a message for her does not spend its slot, at most as many times
         // per turn as she may send messages.
         let mut used_now = wait_used;
-        let same_scope = entry["waitBudget"]["scope"].as_str() == Some(wait_scope.as_str());
-        let refunds = if same_scope { entry["waitBudget"]["refunds"].as_u64().unwrap_or(0) } else { 0 };
+        let mut wb = entry_conv.field("waitBudget").cloned().unwrap_or_else(|| json!({}));
+        let same_scope = wb["scope"].as_str() == Some(wait_scope.as_str());
+        let refunds = if same_scope { wb["refunds"].as_u64().unwrap_or(0) } else { 0 };
         if for_you && wait_used > 0 && same_scope && refunds < turn_send_cap(cfg) {
-            used_now = entry["waitBudget"]["used"].as_u64().unwrap_or(wait_used).saturating_sub(1);
-            entry["waitBudget"]["used"] = json!(used_now);
-            entry["waitBudget"]["refunds"] = json!(refunds + 1);
+            used_now = wb["used"].as_u64().unwrap_or(wait_used).saturating_sub(1);
+            wb["used"] = json!(used_now);
+            wb["refunds"] = json!(refunds + 1);
+            entry_conv.set_field("waitBudget", wb);
         }
         note_wait_budget(&mut out, used_now, batch.max_per_turn);
         // Keep the consumed slot, but give a handed-over message (an urgent @/owner one, or one for
@@ -3803,26 +3772,25 @@ pub(super) fn handle_wait_post(
         out["preSleepObservationForced"] = json!(observation_forced);
         // An engaged turn out of wait slots ends as a clean sleep, never as a missed close.
         if used_now >= batch.max_per_turn && !keeps_turn_alive && !budget_ended && !window_ended
-            && crate::wake::engagement_end(entry, cfg).is_some() {
+            && crate::wake_sm::engagement_end(&entry_conv, cfg).is_some() {
             if let Some((turn, _)) = &turn_budget {
-                entry["turnBudgetEnded"] = json!(turn);
+                entry_conv.wake_lifecycle_mut().set_turn_budget_ended(turn);
             }
         }
     }
     if budget_ended && !keeps_turn_alive {
-        entry["turnBudgetEnded"] = json!(turn_budget.as_ref().unwrap().0);
+        entry_conv.wake_lifecycle_mut().set_turn_budget_ended(&turn_budget.as_ref().unwrap().0);
         out["preSleepWaitObserved"] = json!(false);
         note_turn_budget_ended(&mut out);
     }
     if window_ended {
         if let Some((turn, _)) = &turn_budget {
-            entry["turnBudgetEnded"] = json!(turn);
+            entry_conv.wake_lifecycle_mut().set_turn_budget_ended(turn);
         }
         note_engagement_ended(&mut out);
     }
-    let committed_conv = Conversation::from_value(entry).unwrap_or(entry_conv);
-    doc.set_conversation(&key, committed_conv.clone());
-    Ok((out, committed_conv))
+    doc.set_conversation(&key, entry_conv.clone());
+    Ok((out, entry_conv))
     });
     if superseded_at_write {
         return Ok(superseded_result());
@@ -3981,7 +3949,7 @@ fn wait_usage(context: &RuntimeContext, key: &str, conv: &Conversation) -> Resul
     let turn = turns.into_iter().rev()
         .find(|t| t.key == key && t.epochs.contains(&epoch)).map(|t| t.id);
     let scope = format!("{epoch}:{}", turn.or_else(|| conv.field("waitTurnId").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| format!("wake:{}", conv.field("wakeConfig").and_then(|w| w.get("lastWakeAt")).and_then(Value::as_i64).unwrap_or(0))));
+        .unwrap_or_else(|| format!("wake:{}", conv.wake_config().and_then(|w| w.last_wake_at()).unwrap_or(0))));
     let used = if conv.field("waitBudget").and_then(|b| b.get("scope")).and_then(Value::as_str) == Some(&scope) {
         conv.field("waitBudget").and_then(|b| b.get("used")).and_then(Value::as_u64).unwrap_or(0)
     } else { 0 };
@@ -4033,7 +4001,7 @@ fn mark_turn_budget_ended(context: &RuntimeContext, key: &str, token: &str, turn
         social_projection_write_denial_doc(context, doc, key, SocialProjectionWriteAuth {
             token, tool_flag:"waitMessages", tool_name:"qq_wait_for_messages" })?;
         let mut conv = doc.conversation(key).unwrap_or_default();
-        conv.set_field("turnBudgetEnded", json!(turn));
+        conv.wake_lifecycle_mut().set_turn_budget_ended(turn);
         doc.set_conversation(key, conv);
         Ok(())
     })
@@ -4812,7 +4780,7 @@ fn handle_social_config_post_tx(
         let empty_obj = Default::default();
         let body_obj = body_v.as_object().unwrap_or(&empty_obj);
         if let Some(v) =
-            norm_num(body_obj, Some(&current), "autoReplyCheckMs", true, 1000.0, None, 30000.0)
+            norm_num(body_obj, Some(&current), "autoReplyCheckMs", true, 1000.0, Some(7_200_000.0), 30000.0)
         {
             merged.insert("autoReplyCheckMs".into(), v);
         }
@@ -5151,7 +5119,7 @@ fn handle_forward_message(
     if id.is_empty() {
         return Err((400, "id 不能为空".to_string()));
     }
-    if current_mode_for(context)? != "reserved2" {
+    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
         return Err((403, "查看合并转发仅对 reserved2 模式开放".to_string()));
     }
     if token.is_empty() {
@@ -5163,13 +5131,7 @@ fn handle_forward_message(
     if !social_v2_projection_session_allowed(cfg, &key) {
         return Err((403, "当前运行模式下无权查看此会话".to_string()));
     }
-    let enabled = cfg
-        .get("socialV2")
-        .and_then(|s| s.get("tools"))
-        .and_then(|t| t.get("getForwardMsg"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    if !enabled {
+    if !tool_enabled(cfg, "getForwardMsg") {
         return Err((403, "工具未启用：qq_get_forward_msg".to_string()));
     }
     let storage_key = projection_storage_key(&key)?;
@@ -5267,18 +5229,10 @@ fn handle_forward_media(
     if !token.is_empty() && !social_v2_projection_session_allowed(cfg, &key) {
         return Err((403, "目标会话未被当前运行模式放行".to_string()));
     }
-    if !token.is_empty() {
-        let enabled = cfg
-            .get("socialV2")
-            .and_then(|s| s.get("tools"))
-            .and_then(|t| t.get("getForwardMsg"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            return Err((403, "工具未启用：qq_get_forward_msg".to_string()));
-        }
+    if !token.is_empty() && !tool_enabled(cfg, "getForwardMsg") {
+        return Err((403, "工具未启用：qq_get_forward_msg".to_string()));
     }
-    if current_mode_for(context)? != "reserved2" {
+    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
         return Err((403, "按需读取媒体仅对 reserved2 模式开放".to_string()));
     }
     if media.is_empty() {
@@ -5304,10 +5258,10 @@ fn handle_images_message(
     }
     let mode = current_mode_for(context)?;
     let token = headers.get("x-agent-token").cloned().unwrap_or_default();
-    if mode == "reserved2" && token.is_empty() {
+    if mode == crate::config::Mode::Reserved2 && token.is_empty() {
         return Err((403, "处于二代仿真态调用该动作时，必须附带对应会话口令".to_string()));
     }
-    if mode == "chat" || mode == "reserved" {
+    if matches!(mode, crate::config::Mode::Chat | crate::config::Mode::Reserved) {
         return Err((
             403,
             "一代模式消息已默认内联图片，按需取图接口仅对 reserved2 模式开放".to_string(),
@@ -5319,16 +5273,8 @@ fn handle_images_message(
     if !social_v2_projection_session_allowed(cfg, &key) {
         return Err((403, "当前运行模式下无权查看此会话".to_string()));
     }
-    if !token.is_empty() || mode == "closed-agent" {
-        let enabled = cfg
-            .get("socialV2")
-            .and_then(|s| s.get("tools"))
-            .and_then(|t| t.get("getImages"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            return Err((403, "工具未启用：qq_get_message_images".to_string()));
-        }
+    if (!token.is_empty() || mode == crate::config::Mode::ClosedAgent) && !tool_enabled(cfg, "getImages") {
+        return Err((403, "工具未启用：qq_get_message_images".to_string()));
     }
     // 找媒体：recentMessages 优先，再 unread（未读可能比最近窗口活得久）
     let storage_key = projection_storage_key(&key)?;
@@ -6064,16 +6010,8 @@ fn handle_self_image(
     if !token.is_empty() && !social_v2_projection_session_allowed(cfg, &key) {
         return Err((403, "目标会话未被当前运行模式放行".to_string()));
     }
-    if !token.is_empty() {
-        let enabled = cfg
-            .get("socialV2")
-            .and_then(|s| s.get("tools"))
-            .and_then(|t| t.get("getSelfImage"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            return Err((403, "工具未启用：qq_get_self_image".to_string()));
-        }
+    if !token.is_empty() && !tool_enabled(cfg, "getSelfImage") {
+        return Err((403, "工具未启用：qq_get_self_image".to_string()));
     }
     let _source = crate::media::admit_source()
         .ok_or_else(|| (500, "读取形象图片失败：（图片获取失败）".to_string()))?;
@@ -6188,7 +6126,7 @@ where
     let token = headers.get("x-agent-token").map(String::as_str).unwrap_or("");
     let _is_agent = sticker_agent_allowed(context, cfg, &key, headers, "sendSticker", "qq_send_sticker")?;
     let mode = current_mode_for(context)?;
-    if mode != "reserved2" {
+    if mode != crate::config::Mode::Reserved2 {
         return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
     }
     if token.is_empty() {
@@ -6461,9 +6399,7 @@ where
                 || fresh_conv
                     .get("recentMessages")
                     .is_some_and(|value| !value.is_array())
-                || fresh_conv
-                    .get("wakeConfig")
-                    .is_some_and(|value| !value.is_object())
+                || !conv_typed.has_valid_wake_config_shape()
             {
                 return Err((503, "selected runtime social state is invalid".to_string()));
             }
@@ -6509,32 +6445,10 @@ where
                 },
                 "time": used_at,
             }));
-            let recent_limit = cfg
-                .get("socialV2")
-                .and_then(|social| social.get("context"))
-                .and_then(|context| context.get("recentLimit"))
-                .and_then(Value::as_i64)
-                .filter(|limit| *limit > 0)
-                .unwrap_or(100) as usize;
+            let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
             if recent_messages.len() > recent_limit {
                 let excess = recent_messages.len() - recent_limit;
                 recent_messages.drain(0..excess);
-            }
-            fresh_conv.insert("lastAiReplyAt".to_string(), json!(now));
-            fresh_conv.insert("lastActionAt".to_string(), json!(now));
-            fresh_conv.insert("engagedAt".to_string(), json!(now));
-            let wake = fresh_conv
-                .entry("wakeConfig".to_string())
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or((503, "selected runtime social state is invalid".to_string()))?;
-            wake.insert("noActionCount".to_string(), json!(0));
-            for field in [
-                "preSleepWaitSatisfiedAt",
-                "preSleepWaitObservedAt",
-                "preSleepWaitAccumMs",
-            ] {
-                fresh_conv.insert(field.to_string(), json!(0));
             }
             let mut state_tmp = doc.clone().into_value();
             if let Some(map) = state_tmp.get_mut("conversations").and_then(Value::as_object_mut) {
@@ -6543,7 +6457,8 @@ where
             // The confirmed send consumes its quota slot in the same write as its history entry, so a
             // settle failure can never turn a delivered sticker into an error response.
             apply_sticker_settlement(&mut state_tmp, &storage_key, "sendTimes", "stickerSendPending", &reservation, now, true)?;
-            if let Some(updated) = state_tmp.get("conversations").and_then(|c| c.get(&storage_key)).and_then(Conversation::from_value) {
+            if let Some(mut updated) = state_tmp.get("conversations").and_then(|c| c.get(&storage_key)).and_then(Conversation::from_value) {
+                crate::wake_sm::record_send_engagement(&mut updated, now, true, true);
                 doc.set_conversation(&storage_key, updated);
             }
             Ok(())
@@ -6978,8 +6893,8 @@ fn collect_sticker_guard(context: &RuntimeContext, _cfg: &Value, key: &str, toke
         || !crate::settings::COLLECT_ENABLED.switch(&cfg) { return Err(cancelled()); }
     if let Some(token) = token {
         if doc.paused()
-            || cfg.get("socialV2").and_then(|v| v.get("enabled")).and_then(Value::as_bool) == Some(false)
-            || current_mode_for(context).map_err(|_| cancelled())? != "reserved2" { return Err(cancelled()); }
+            || !crate::config::social_v2_enabled(&cfg)
+            || current_mode_for(context).map_err(|_| cancelled())? != crate::config::Mode::Reserved2 { return Err(cancelled()); }
         if social_projection_agent_denial_doc(&doc, &cfg, key, token, "collectSticker", "qq_collect_sticker").is_some() { return Err(cancelled()); }
     }
     Ok(())
@@ -7137,15 +7052,9 @@ fn finish_send_batch(
     full_success: bool,
     targeting: Option<&Value>,
 ) -> Result<(), (u16, String)> {
-    let timed_reply = current_mode_for(context).unwrap_or_default() == "reserved2";
+    let timed_reply = current_mode_for(context).unwrap_or_default() == crate::config::Mode::Reserved2;
     let sent_at = if timed_reply { now_ms() } else { now };
-    let recent_limit = cfg
-        .get("socialV2")
-        .and_then(|s| s.get("context"))
-        .and_then(|c| c.get("recentLimit"))
-        .and_then(|v| v.as_i64())
-        .filter(|v| *v > 0)
-        .unwrap_or(100) as usize;
+    let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
     let console_token = context.effective_console_token(cfg);
     ConversationState::for_runtime(context).update_document(|doc| {
         let Some(conv_typed) = doc.conversation(key) else {
@@ -7153,7 +7062,7 @@ fn finish_send_batch(
         };
         let mut conv_value = conv_typed.to_value();
         if conv_value.get("sendTimes").is_some_and(|v| !v.is_array())
-            || conv_value.get("wakeConfig").is_some_and(|v| !v.is_object())
+            || !conv_typed.has_valid_wake_config_shape()
         {
             return Err((503, "selected runtime social state is invalid".to_string()));
         }
@@ -7201,21 +7110,10 @@ fn finish_send_batch(
                     list.drain(0..excess);
                 }
             }
-            conv_value["preSleepWaitSatisfiedAt"] = json!(0);
-            conv_value["preSleepWaitObservedAt"] = json!(0);
-            conv_value["preSleepWaitAccumMs"] = json!(0);
-            conv_value["engagedAt"] = json!(sent_at);
         }
-        if full_success {
-            conv_value["lastAiReplyAt"] = json!(sent_at);
-            conv_value["lastActionAt"] = json!(sent_at);
-            if let Some(wake) = conv_value.get_mut("wakeConfig").and_then(Value::as_object_mut) {
-                wake.insert("noActionCount".to_string(), json!(0));
-            }
-        }
-        if let Some(updated) = Conversation::from_value(&conv_value) {
-            doc.set_conversation(key, updated);
-        }
+        let mut updated = Conversation::from_value(&conv_value).unwrap_or(conv_typed);
+        crate::wake_sm::record_send_engagement(&mut updated, sent_at, !sent_texts.is_empty(), full_success);
+        doc.set_conversation(key, updated);
         Ok(())
     })
 }
@@ -7244,7 +7142,7 @@ fn send_guard_for(context: &RuntimeContext, _cfg: &Value, key: &str, epoch: &str
     let doc = ConversationState::for_runtime(context).read_document().map_err(|_| cancelled())?;
     let conv = doc.conversation(key).ok_or_else(cancelled)?;
     if doc.paused()
-        || cfg.get("socialV2").and_then(|s| s.get("enabled")).and_then(Value::as_bool) == Some(false)
+        || !crate::config::social_v2_enabled(cfg)
         || !(if tool_flag == "sendVoice" { voice_http::send_voice_tool_enabled(cfg) } else { tool_enabled(cfg, tool_flag) })
         || !conversation_matches_epoch(&conv, epoch) {
         return Err(cancelled());
@@ -7252,13 +7150,14 @@ fn send_guard_for(context: &RuntimeContext, _cfg: &Value, key: &str, epoch: &str
     let mode = current_mode_for(context).map_err(|_| cancelled())?;
     let allowed = match policy {
         GuardPolicy::ApprovedGroup { authorized, .. } => {
-            mode == "closed-agent"
+            mode == crate::config::Mode::ClosedAgent
                 && key.starts_with("group:")
                 && crate::social_state::inbound_admitted(cfg, key)
                 && authorized()
         }
-        _ => (mode == "reserved2" || (matches!(policy, GuardPolicy::Reserved2OrClosedAgent) && mode == "closed-agent"))
-            && agent::mode_allowed(cfg, &mode, key),
+        _ => (mode == crate::config::Mode::Reserved2
+            || (matches!(policy, GuardPolicy::Reserved2OrClosedAgent) && mode == crate::config::Mode::ClosedAgent))
+            && agent::mode_allowed(cfg, mode, key),
     };
     if !allowed {
         return Err(cancelled());
@@ -7687,18 +7586,10 @@ fn send_message_inner(
     if !token.is_empty() && !session_allowed(cfg, &key) {
         return Err((403, "目标会话未被当前运行模式放行".to_string()));
     }
-    if !token.is_empty() {
-        let enabled = cfg
-            .get("socialV2")
-            .and_then(|s| s.get("tools"))
-            .and_then(|t| t.get("sendMessage"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            return Err((403, "工具未启用：qq_send_message".to_string()));
-        }
+    if !token.is_empty() && !tool_enabled(cfg, "sendMessage") {
+        return Err((403, "工具未启用：qq_send_message".to_string()));
     }
-    if current_mode_for(context)? != "reserved2" {
+    if current_mode_for(context)? != crate::config::Mode::Reserved2 {
         return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
     }
     if token.is_empty() {
@@ -21955,24 +21846,24 @@ pub(super) mod tests {
             !mode_a.exists(),
             "fixture A starts with a missing selected mode file"
         );
-        assert_eq!(current_mode_for(&context_a), Ok("reserved2".to_string()));
-        assert_eq!(current_mode_for(&context_b), Ok("chat".to_string()));
+        assert_eq!(current_mode_for(&context_a), Ok(crate::config::Mode::Reserved2));
+        assert_eq!(current_mode_for(&context_b), Ok(crate::config::Mode::Chat));
 
         std::fs::write(&mode_a, b"{}").unwrap();
         assert_eq!(
             current_mode_for(&context_a),
-            Ok("reserved2".to_string()),
+            Ok(crate::config::Mode::Reserved2),
             "a missing mode member retains the legacy Rust default"
         );
-        let valid_documents: &[(&[u8], &str)] = &[
-            (br#"{"mode":"reserved2"}"#, "reserved2"),
-            (br#"{"mode":"reserved"}"#, "reserved"),
-            (br#"{"mode":"chat"}"#, "chat"),
-            (br#"{"mode":"closed-agent"}"#, "closed-agent"),
+        let valid_documents: &[(&[u8], crate::config::Mode)] = &[
+            (br#"{"mode":"reserved2"}"#, crate::config::Mode::Reserved2),
+            (br#"{"mode":"reserved"}"#, crate::config::Mode::Reserved),
+            (br#"{"mode":"chat"}"#, crate::config::Mode::Chat),
+            (br#"{"mode":"closed-agent"}"#, crate::config::Mode::ClosedAgent),
         ];
         for (document, expected) in valid_documents {
             std::fs::write(&mode_a, *document).unwrap();
-            assert_eq!(current_mode_for(&context_a), Ok((*expected).to_string()));
+            assert_eq!(current_mode_for(&context_a), Ok(*expected));
         }
 
         let config_path_a = root_a.0.join("config/config.json");
@@ -23048,6 +22939,104 @@ pub(super) mod tests {
         assert_eq!(read["config"]["send"], first["config"]["send"]);
         assert_eq!(read["config"]["tools"]["sendVoice"], false, "live controls are resolved after a reload");
         assert_eq!(read["config"]["initialPromptMaxChars"], 100);
+    }
+
+    #[test]
+    fn f21_social_config_exposes_poke_target_only_default() {
+        let read = handle_social_config(&json!({}));
+        assert_eq!(read["config"]["wake"]["pokeTargetOnly"], true);
+    }
+
+    #[test]
+    fn f23_social_config_exposes_directed_rate_defaults() {
+        let read = handle_social_config(&json!({}));
+        assert_eq!(read["config"]["wake"]["directedMaxWakePerMinute"], 4);
+        assert_eq!(read["config"]["wake"]["directedMaxWakePerHour"], 60);
+    }
+
+    #[test]
+    fn f37_auto_reply_check_is_registered_and_clamped_in_wake_cfg_of() {
+        assert!(
+            crate::settings::find("socialV2.autoReplyCheckMs").is_some(),
+            "socialV2.autoReplyCheckMs must be registered"
+        );
+        assert_eq!(
+            crate::wake_cfg_of(&json!({"socialV2": {"autoReplyCheckMs": 500}})).auto_reply_check_ms,
+            1_000
+        );
+        assert_eq!(
+            crate::wake_cfg_of(&json!({"socialV2": {"autoReplyCheckMs": 9_000_000}})).auto_reply_check_ms,
+            7_200_000
+        );
+    }
+
+    #[test]
+    fn f38_social_config_exposes_proactive_quiet_hours_and_cap_defaults() {
+        let read = handle_social_config(&json!({}));
+        assert_eq!(read["config"]["proactive"]["quietStartHour"], 23);
+        assert_eq!(read["config"]["proactive"]["quietEndHour"], 8);
+        assert_eq!(read["config"]["proactive"]["maxSelfMsgsPerHour"], 5);
+        let cfg = crate::wake_cfg_of(&json!({
+            "socialV2": {
+                "proactive": {
+                    "quietStartHour": 1,
+                    "quietEndHour": 7,
+                    "maxSelfMsgsPerHour": 0
+                }
+            }
+        }));
+        assert_eq!(cfg.proactive_quiet_start_hour, 1);
+        assert_eq!(cfg.proactive_quiet_end_hour, 7);
+        assert_eq!(cfg.proactive_max_self_msgs_per_hour, 0);
+    }
+
+    #[test]
+    fn social_config_post_get_and_wake_cfg_match_for_wake_rules_audit_settings() {
+        let (_root, context) = fixture_runtime("audit-social-parity", "fixture-audit-social-parity-12345");
+        access::note_config_start(&context);
+        let body = json!({
+            "autoReplyCheckMs": 12_000,
+            "wake": {
+                "pokeTargetOnly": false,
+                "directedMaxWakePerMinute": 8,
+                "directedMaxWakePerHour": 120
+            },
+            "proactive": {
+                "quietStartHour": 0,
+                "quietEndHour": 6,
+                "maxSelfMsgsPerHour": 0
+            }
+        });
+        let saved = handle_social_config_post(&context, &body.to_string()).unwrap();
+        let read = handle_social_config(&context.load_config().unwrap());
+        assert_eq!(saved, read);
+        assert_eq!(read["config"]["autoReplyCheckMs"], 12_000);
+        assert_eq!(read["config"]["wake"]["pokeTargetOnly"], false);
+        assert_eq!(read["config"]["wake"]["directedMaxWakePerMinute"], 8);
+        assert_eq!(read["config"]["wake"]["directedMaxWakePerHour"], 120);
+        assert_eq!(read["config"]["proactive"]["quietStartHour"], 0);
+        assert_eq!(read["config"]["proactive"]["quietEndHour"], 6);
+        assert_eq!(read["config"]["proactive"]["maxSelfMsgsPerHour"], 0);
+        let wake_cfg = crate::wake_cfg_of(&context.load_config().unwrap());
+        assert_eq!(wake_cfg.auto_reply_check_ms, 12_000);
+        assert_eq!(wake_cfg.directed_max_wake_per_minute, 8);
+        assert_eq!(wake_cfg.directed_max_wake_per_hour, 120);
+        assert_eq!(wake_cfg.proactive_quiet_start_hour, 0);
+        assert_eq!(wake_cfg.proactive_quiet_end_hour, 6);
+        assert_eq!(wake_cfg.proactive_max_self_msgs_per_hour, 0);
+
+        for invalid in [
+            json!({"autoReplyCheckMs": 999}),
+            json!({"wake": {"pokeTargetOnly": "yes"}}),
+            json!({"wake": {"directedMaxWakePerMinute": 10_001}}),
+            json!({"wake": {"directedMaxWakePerHour": -1}}),
+            json!({"proactive": {"quietStartHour": 24}}),
+            json!({"proactive": {"quietEndHour": -1}}),
+            json!({"proactive": {"maxSelfMsgsPerHour": 1001}}),
+        ] {
+            let err = handle_social_config_post(&context, &invalid.to_string()).unwrap_err();
+            assert_eq!(err.0, 400, "{invalid}: {err:?}");
+        }
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

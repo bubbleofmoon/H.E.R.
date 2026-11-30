@@ -185,7 +185,7 @@ impl Rig {
             profile: "closed-agent".into(),
             route: ModelRoute::from_runtime(&self.context, &self.cfg).unwrap(),
             deadline: self.deadline,
-            tools: Tools::capture(&self.context, &self.cfg, "closed-agent", OWNER, &self.generation).unwrap(),
+            tools: Tools::capture(&self.context, &self.cfg, crate::config::Mode::ClosedAgent, OWNER, &self.generation).unwrap(),
             limits: Limits::from_config(&self.cfg).with_retry_unit(Duration::from_millis(1)),
         }
     }

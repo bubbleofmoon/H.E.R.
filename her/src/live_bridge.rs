@@ -34,7 +34,11 @@ struct SnowLuma {
     access_token: Option<String>,
 }
 
-#[derive(Deserialize, Debug, Default, Clone)]
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize, Debug, Clone)]
 pub(crate) struct Triggers {
     #[serde(rename = "atMention", default)]
     pub(crate) at_mention: bool,
@@ -49,12 +53,31 @@ pub(crate) struct Triggers {
     pub(crate) question: bool,
     #[serde(default)]
     pub(crate) poke: bool,
+    #[serde(rename = "pokeTargetOnly", default = "default_true")]
+    pub(crate) poke_target_only: bool,
     #[serde(rename = "speakerIds", default)]
     pub(crate) speaker_ids: Vec<Value>,
     #[serde(rename = "anyMessage", default)]
     pub(crate) any_message: bool,
     #[serde(default)]
     pub(crate) probability: f64,
+}
+
+impl Default for Triggers {
+    fn default() -> Self {
+        Self {
+            at_mention: false,
+            name_mention: false,
+            keywords: Vec::new(),
+            drop_names: Vec::new(),
+            question: false,
+            poke: false,
+            poke_target_only: true,
+            speaker_ids: Vec::new(),
+            any_message: false,
+            probability: 0.0,
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -375,34 +398,25 @@ fn record_unreadable_refusals(context: &runtime::RuntimeContext, count: u64) {
 }
 
 /// Wake configurations written to the state file by a tool or the console (`confirmedAt` changed) reach the
-/// running state machine of the conversation. `synced` remembers the last `session::WakeSync` seen per conversation.
+/// running state machine of the conversation, tracked directly on each `session::Driver`.
 pub(crate) fn sync_wake_configs(
     context: &runtime::RuntimeContext,
     cfg: &Value,
     state: &Value,
     drivers: &mut HashMap<String, session::Driver>,
-    synced: &mut HashMap<String, session::WakeSync>,
     now: i64,
 ) {
     // Finite sleeps must work after restart even before the first inbound event.
     // The live reserved2 hub owns general driver creation and turn lifecycle.
-    if cfg.get("socialV2")
-        .and_then(|s| s.get("enabled"))
-        .and_then(Value::as_bool)
-        != Some(false)
+    if crate::config::social_v2_enabled(cfg)
         && state.get("paused").and_then(Value::as_bool) != Some(true)
-        && social_state::mode(context) == "reserved2"
+        && social_state::mode(context) == crate::config::Mode::Reserved2
     {
         if let Some(conversations) = state.get("conversations").and_then(Value::as_object) {
             for (key, conversation) in conversations {
-                let finite = conversation.get("wakeConfig").is_some_and(|wc| {
-                    wc.get("infinite").and_then(Value::as_bool) == Some(false)
-                        && wc
-                            .get("sleepUntil")
-                            .and_then(Value::as_str)
-                            .and_then(wake::parse_iso_ms)
-                            .is_some()
-                });
+                let finite = crate::conversation_state::Conversation::from_value(conversation)
+                    .and_then(|c| c.wake_config().cloned())
+                    .is_some_and(|wc| wc.is_infinite_false() && wc.sleep_until_ms().is_some());
                 if finite && social_state::inbound_admitted(cfg, key) {
                     drivers.entry(key.clone()).or_insert_with(|| {
                         session::Driver::new(
@@ -418,23 +432,24 @@ pub(crate) fn sync_wake_configs(
         if !social_state::inbound_admitted(cfg, key) {
             continue;
         }
-        let Some(wc) = state
+        let Some(wc_val) = state
             .get("conversations")
             .and_then(|c| c.get(key))
             .and_then(|c| c.get("wakeConfig"))
         else {
             continue;
         };
-        if let Some(next) = session::WakeSync::changed(synced.get(key), wc) {
-            let announce = synced.contains_key(key);
-            driver.adopt_wake_config(session::wake_config_from_json(Some(wc)), now);
-            synced.insert(key.clone(), next);
-            if announce {
-                println!(
-                    "[her] {key} 已刷新唤醒设定（操作来源 {}）",
-                    wc.get("confirmedBy").and_then(|v| v.as_str()).unwrap_or("?")
-                );
-            }
+        let Some(wc_record) = crate::conversation_state::WakeConfigRecord::from_value(wc_val) else {
+            continue;
+        };
+        if matches!(
+            crate::wake_sm::sync_driver_wake_config(driver, &wc_record, now),
+            crate::wake_sm::WakeSyncOutcome::Adopted
+        ) {
+            println!(
+                "[her] {key} 已刷新唤醒设定（操作来源 {}）",
+                wc_record.confirmed_by().unwrap_or("?")
+            );
         }
     }
 }
@@ -490,42 +505,6 @@ pub(crate) fn plain_text(msg: &Value, self_id: i64) -> (String, bool, Option<i64
     (text, at_self, reply_id)
 }
 
-/// ASCII word character (`[A-Za-z0-9_]`) used for short-ASCII keyword boundaries so Han characters
-/// adjacent to short ASCII tokens (e.g. `ds好`) still count as word boundaries (pinned by
-/// `keyword_short_ascii_needs_boundary`).
-fn js_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
-fn keyword_hit(text_lower: &str, kw: &str) -> bool {
-    let k = kw.to_lowercase();
-    if k.is_empty() {
-        return false;
-    }
-    // Pure-ASCII keywords of length <= 4 require ASCII word boundaries so substrings like
-    // `ads`/`bdsm` do not fire (pinned by `keyword_short_ascii_needs_boundary`).
-    if !(k.is_ascii() && k.len() <= 4) {
-        return text_lower.contains(&k);
-    }
-    let chars: Vec<char> = text_lower.chars().collect();
-    let kchars: Vec<char> = k.chars().collect();
-    let klen = kchars.len();
-    if klen > chars.len() {
-        return false;
-    }
-    for i in 0..=chars.len() - klen {
-        if chars[i..i + klen] != kchars[..] {
-            continue;
-        }
-        let before_ok = i == 0 || !js_word_char(chars[i - 1]);
-        let after_ok = i + klen >= chars.len() || !js_word_char(chars[i + klen]);
-        if before_ok && after_ok {
-            return true;
-        }
-    }
-    false
-}
-
 /// Her current nickname, or in a group her group card, appears in the lowercased text.
 pub(crate) fn names_self(
     ev: &Event,
@@ -553,7 +532,8 @@ pub(crate) fn names_self(
 /// Precedence and shapes (pinned by `event_shape_matrix`, `group_poke_notice_wakes`,
 /// `private_always_wakes`, and `reserved2_trigger_precedence_matches_frozen_js`):
 /// 1. `notice` with `sub_type == "poke"` (group or private, since pokes lack `message_type`)
-///    wakes as `"poke"` when `tr.poke` is enabled and the sender is not `self_id` (else `"poke:selfskip"`).
+///    wakes as `"poke"` when `tr.poke` is enabled, the sender is not `self_id` (else `"poke:selfskip"`),
+///    and when `tr.poke_target_only` is true, `target_id == Some(self_id)` with `self_id != 0` (else `"poke:other-target"`).
 /// 2. Non-group `message` events always wake as `"private"`; other non-message frames do not wake.
 /// 3. Group `message` events check `anyMessage`, `atMention`, `nameMention`, `keywords`,
 ///    directed `question`, `speaker:<card||nickname||userId>`, and deterministic `probability`.
@@ -580,6 +560,9 @@ pub(crate) fn decide(
         if sender != 0 && sender == self_id {
             return (false, "poke:selfskip".into());
         }
+        if tr.poke_target_only && (self_id == 0 || ev.target_id != Some(self_id)) {
+            return (false, "poke:other-target".into());
+        }
         return (true, "poke".into());
     }
 
@@ -602,10 +585,8 @@ pub(crate) fn decide(
     if tr.name_mention && names_self(ev, &lower, self_nick, self_cards) {
         return (true, "nameMention".into());
     }
-    for kw in &tr.keywords {
-        if keyword_hit(&lower, kw) {
-            return (true, format!("keyword:{kw}"));
-        }
+    if let Some(kw) = crate::wake_words::find_matching_keyword(&lower, &tr.keywords) {
+        return (true, format!("keyword:{kw}"));
     }
     // Direction is established from conversation evidence before this decision.
     if tr.question && question_directed {
@@ -705,17 +686,19 @@ pub(crate) fn wake_cfg_of(cfg_raw: &Value) -> wake::WakeCfg {
         reply_wake_quiet_ms: Some(reply::WAKE_QUIET.integer(cfg_raw)),
         preempt_after_ms: timing::PREEMPT.integer(cfg_raw),
         batch_window_ms: timing::BATCH.integer(cfg_raw),
-        auto_reply_check_ms: cfg_raw
-            .pointer("/socialV2/autoReplyCheckMs")
-            .and_then(Value::as_i64)
-            .unwrap_or(30_000),
+        auto_reply_check_ms: timing::AUTO_REPLY_CHECK.integer(cfg_raw),
         max_wake_per_minute: timing::RATE_MIN.integer(cfg_raw),
         max_wake_per_hour: timing::RATE_HOUR.integer(cfg_raw),
+        directed_max_wake_per_minute: timing::DIRECTED_RATE_MIN.integer(cfg_raw),
+        directed_max_wake_per_hour: timing::DIRECTED_RATE_HOUR.integer(cfg_raw),
         proactive_enabled: timing::PROACTIVE_ENABLED.switch(cfg_raw),
         proactive_min_ms: timing::PROACTIVE_MIN.integer(cfg_raw),
         proactive_max_ms: timing::PROACTIVE_MAX.integer(cfg_raw),
         proactive_idle_ms: timing::PROACTIVE_IDLE.integer(cfg_raw),
         proactive_probability: timing::PROACTIVE_PROBABILITY.probability(cfg_raw),
+        proactive_quiet_start_hour: timing::PROACTIVE_QUIET_START.integer(cfg_raw).clamp(0, 23) as u8,
+        proactive_quiet_end_hour: timing::PROACTIVE_QUIET_END.integer(cfg_raw).clamp(0, 23) as u8,
+        proactive_max_self_msgs_per_hour: timing::PROACTIVE_MAX_SELF_MSGS_PER_HOUR.integer(cfg_raw).max(0) as usize,
         ..wake::WakeCfg::default()
     }
 }
@@ -899,11 +882,10 @@ pub(crate) fn parse_target(
     if let Some(id) = spec.strip_prefix("group:") {
         return Ok(onebot::Target::Group(id.parse()?));
     }
-    let owner = cfg.get("ownerQQ").and_then(|o| o.as_i64()).unwrap_or(0);
-    if owner == 0 {
+    let Some(owner) = crate::config::owner_id(cfg) else {
         return Err("target 格式错误且读不到 ownerQQ".into());
-    }
-    Ok(onebot::Target::Private(owner))
+    };
+    Ok(onebot::Target::Private(owner.as_i64()))
 }
 
 /// Second-generation simulation (`reserved2`) wake orchestration inside the live bridge.
@@ -955,7 +937,7 @@ impl SimulationBridge {
         self_nick: &str,
         self_cards: &HashMap<i64, String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if social_state::mode(context) == "reserved2" {
+        if social_state::mode(context) == crate::config::Mode::Reserved2 {
             let handled = match event_cfg {
                 Some(cfg) => {
                     self.hub
@@ -1731,7 +1713,7 @@ pub(crate) async fn run(
             // #192 (F3): read config once here; while unreadable, reserved2 holds served events in order.
             let event_cfg = {
                 let read = runtime_context.load_config();
-                let reserved2_now = social_state::mode(runtime_context) == "reserved2";
+                let reserved2_now = social_state::mode(runtime_context) == crate::config::Mode::Reserved2;
                 let key = held_conversation(&ev).unwrap_or_default();
                 let served = reserved2_serves(&live_groups, &key);
                 let refusable =
@@ -1853,10 +1835,7 @@ pub(crate) async fn run(
             }
 
             if let Some(hub) = chat_hub.as_mut() {
-                if matches!(
-                    social_state::mode(runtime_context).as_str(),
-                    "chat" | "reserved" | "closed-agent"
-                ) {
+                if social_state::mode(runtime_context) != crate::config::Mode::Reserved2 {
                     if !is_message {
                         continue;
                     }
@@ -1882,11 +1861,8 @@ pub(crate) async fn run(
                             continue;
                         }
                     };
-                    if !chat::allowed_in_mode(
-                        &chat_cfg,
-                        &social_state::mode(runtime_context),
-                        &key,
-                    ) {
+                    let current_mode = social_state::mode(runtime_context);
+                    if !chat::allowed_in_mode(&chat_cfg, current_mode, &key) {
                         continue;
                     }
                     let inbound_key = inbound::event_key(
@@ -1933,7 +1909,7 @@ pub(crate) async fn run(
                         message_id: event_message_id(&ev),
                         message: ev.message.clone(),
                     };
-                    if social_state::mode(runtime_context) == "reserved" {
+                    if current_mode == crate::config::Mode::Reserved {
                         if let Err(error) = reserved_hub.handle(&inb, &inbound_key, &self_nick).await {
                             println!("[reserved] ingress error: {error}");
                         }
@@ -2706,6 +2682,10 @@ mod tests {
         }
     }
 
+    fn keyword_hit(text_lower: &str, kw: &str) -> bool {
+        crate::wake_words::find_matching_keyword(text_lower, &[kw.to_string()]).is_some()
+    }
+
     #[test]
     fn keyword_short_ascii_needs_boundary() {
         assert!(keyword_hit("ds 说的", "DS"));
@@ -2779,8 +2759,10 @@ mod tests {
         assert!(w3);
         assert_eq!(why3, "private");
 
+        let mut poke_group = shape("notice", "", "poke", Some(1));
+        poke_group.target_id = Some(7004);
         let (w4, why4) = decide(
-            &shape("notice", "", "poke", Some(1)),
+            &poke_group,
             "",
             false,
             "Fixture Bot",
@@ -2791,8 +2773,10 @@ mod tests {
         assert!(w4, "群拍一拍必须醒");
         assert_eq!(why4, "poke");
 
+        let mut poke_priv = shape("notice", "", "poke", None);
+        poke_priv.target_id = Some(7004);
         let (w5, why5) = decide(
-            &shape("notice", "", "poke", None),
+            &poke_priv,
             "",
             false,
             "Fixture Bot",
@@ -2836,7 +2820,7 @@ mod tests {
             sub_type: "poke".into(),
             group_id: Some(7003),
             sender_id: Some(111),
-            target_id: Some(7001),
+            target_id: Some(7004),
             self_id: Some(7004),
             ..Default::default()
         };
@@ -2845,6 +2829,27 @@ mod tests {
         let (wake, why) = decide(&e, "", false, "Fixture Bot", &HashMap::new(), &t, false);
         assert!(wake, "群里拍一拍应该唤醒");
         assert_eq!(why, "poke");
+
+        let other = Event {
+            post_type: "notice".into(),
+            message_type: String::new(),
+            sub_type: "poke".into(),
+            group_id: Some(7003),
+            sender_id: Some(111),
+            target_id: Some(7001),
+            self_id: Some(7004),
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&other, "", false, "Fixture Bot", &HashMap::new(), &t, false),
+            (false, "poke:other-target".into())
+        );
+        let mut all_pokes = t.clone();
+        all_pokes.poke_target_only = false;
+        assert_eq!(
+            decide(&other, "", false, "Fixture Bot", &HashMap::new(), &all_pokes, false),
+            (true, "poke".into())
+        );
 
         let me = Event {
             post_type: "notice".into(),
@@ -2954,9 +2959,11 @@ mod tests {
         let mut state = json!({"conversations":{(key):timer.clone()}});
         state["conversations"][key]["wakeConfig"]["confirmedAt"] = json!(2);
         let now = now_ms() as i64;
+        let timer_wc = crate::conversation_state::WakeConfigRecord::from_value(&timer["wakeConfig"]).unwrap();
+        let state_wc = crate::conversation_state::WakeConfigRecord::from_value(&state["conversations"][key]["wakeConfig"]).unwrap();
         let due_driver = || {
             let mut driver = session::Driver::new(session::scheduler_from_state(wake_cfg_of(&allowed), &timer), 1);
-            driver.adopt_wake_config(session::wake_config_from_json(timer.get("wakeConfig")), now);
+            crate::wake_sm::sync_driver_wake_config(&mut driver, &timer_wc, now);
             driver
         };
 
@@ -2965,13 +2972,108 @@ mod tests {
             json!({"allow":{"groups":[42]},"deny":{"groups":[42]}}),
         ] {
             let mut drivers = HashMap::from([(key.to_string(), due_driver())]);
-            let mut wake_synced = HashMap::from([(key.to_string(), session::WakeSync::of(&timer["wakeConfig"]))]);
-            sync_wake_configs(&context, &current, &state, &mut drivers, &mut wake_synced, now);
+            sync_wake_configs(&context, &current, &state, &mut drivers, now);
             assert!(
-                session::WakeSync::changed(wake_synced.get(key), &state["conversations"][key]["wakeConfig"]).is_some(),
+                crate::wake_sm::driver_needs_wake_sync(&drivers[key], &state_wc),
                 "a denied driver must not adopt a new wake configuration"
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wake_keyword_scan_uses_aho_corasick() {
+        let wake_words_src = include_str!("wake_words.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let live_bridge_src = include_str!("live_bridge.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            wake_words_src.contains("AhoCorasick")
+                && wake_words_src.contains("find_overlapping_iter")
+                && live_bridge_src.contains("wake_words::find_matching_keyword"),
+            "wake_words.rs must scan wake keywords via aho_corasick::AhoCorasick::find_overlapping_iter and live_bridge.rs must delegate to it"
+        );
+        assert!(
+            include_str!("../Cargo.toml").contains("aho-corasick = \"1.1.5\""),
+            "her/Cargo.toml must declare aho-corasick = \"1.1.5\""
+        );
+        assert!(
+            include_str!("../THIRD_PARTY_NOTICES.md").contains("aho-corasick"),
+            "her/THIRD_PARTY_NOTICES.md must document aho-corasick"
+        );
+
+        let cards = HashMap::new();
+        let t1 = Triggers {
+            keywords: vec!["abc".into(), "a".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&ev(true, "a abc"), "a abc", false, "", &cards, &t1, false),
+            (true, "keyword:abc".into()),
+            "first matching keyword in list wins over earlier position in text"
+        );
+
+        let t2 = Triggers {
+            keywords: vec!["a".into(), "ab".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&ev(true, "ab"), "ab", false, "", &cards, &t2, false),
+            (true, "keyword:ab".into()),
+            "short ASCII overlap must still match longer pattern when shorter lacks boundary"
+        );
+
+        let t3 = Triggers {
+            keywords: vec!["".into(), "DS".into(), "鲸鱼".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&ev(true, "ads ds好"), "ads ds好", false, "", &cards, &t3, false),
+            (true, "keyword:DS".into()),
+            "empty keyword ignored and short ASCII matches Han boundary preserving original case"
+        );
+        assert_eq!(
+            decide(&ev(true, "大鲸鱼"), "大鲸鱼", false, "", &cards, &t3, false),
+            (true, "keyword:鲸鱼".into())
+        );
+    }
+
+    #[test]
+    fn f21_poke_target_only_ignores_other_targets_by_default() {
+        let cards = HashMap::new();
+        let tr_json: Triggers = serde_json::from_value(json!({"poke": true})).unwrap();
+        let poke_ev = |sender: Option<i64>, target: Option<i64>, self_id: Option<i64>| Event {
+            post_type: "notice".into(),
+            sub_type: "poke".into(),
+            group_id: Some(7003),
+            sender_id: sender,
+            target_id: target,
+            self_id,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&poke_ev(Some(111), Some(7001), Some(7004)), "", false, "", &cards, &tr_json, false),
+            (false, "poke:other-target".into())
+        );
+        assert_eq!(
+            decide(&poke_ev(Some(111), None, Some(7004)), "", false, "", &cards, &tr_json, false),
+            (false, "poke:other-target".into())
+        );
+        assert_eq!(
+            decide(&poke_ev(Some(111), Some(7004), None), "", false, "", &cards, &tr_json, false),
+            (false, "poke:other-target".into())
+        );
+        assert_eq!(
+            decide(&poke_ev(Some(111), Some(0), Some(0)), "", false, "", &cards, &tr_json, false),
+            (false, "poke:other-target".into())
+        );
+        assert_eq!(
+            decide(&poke_ev(Some(111), Some(7004), Some(7004)), "", false, "", &cards, &tr_json, false),
+            (true, "poke".into())
+        );
     }
 }

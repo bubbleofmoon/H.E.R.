@@ -4,6 +4,7 @@
 //! HTTP routes in `console.rs` and `console_access.rs` act as adapters over this module,
 //! translating `SocialError` into HTTP status codes and messages at the transport boundary.
 
+use crate::config::Mode;
 use crate::console_auth::credential_eq;
 use crate::conversation_state::{
     acquire as gate_acquire, acquire_config_gate as config_gate_acquire,
@@ -449,32 +450,29 @@ pub(crate) fn normalize_owner(value: Option<&Value>) -> Result<Value, SocialErro
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(Value::Null);
     };
-    let text = js_string(value);
-    let text = js_trim(&text);
-    if text.is_empty() {
-        return Ok(Value::Null);
+    if let Value::String(text) = value {
+        let trimmed = js_trim(text);
+        if trimmed.is_empty() {
+            return Ok(Value::Null);
+        }
+        if let Some(owner) = crate::config::OwnerId::parse_str(trimmed) {
+            return Ok(json!(owner.as_i64()));
+        }
+    } else if let Some(owner) = crate::config::OwnerId::from_json(value) {
+        return Ok(json!(owner.as_i64()));
     }
-    let invalid = || SocialError::BadInput("ownerQQ 必须是 QQ 号（正整数）".to_string());
-    if !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(invalid());
-    }
-    let number: f64 = text.parse().map_err(|_| invalid())?;
-    if number <= 0.0 || number > 9_007_199_254_740_991.0 {
-        return Err(invalid());
-    }
-    Ok(json!(number as i64))
+    Err(SocialError::BadInput("ownerQQ 必须是 QQ 号（正整数）".to_string()))
 }
 
 pub(crate) fn owner_of(cfg: &Value) -> Value {
-    normalize_owner(cfg.get("ownerQQ")).unwrap_or(Value::Null)
+    crate::config::owner_id(cfg)
+        .map(|id| json!(id.as_i64()))
+        .unwrap_or(Value::Null)
 }
 
-/// The configured owner's private conversation (`private:<ownerQQ>`), if `ownerQQ` is a positive integer.
+/// The configured owner's private conversation (`private:<ownerQQ>`), if `ownerQQ` is valid.
 pub(crate) fn owner_conversation(cfg: &Value) -> Option<String> {
-    cfg.get("ownerQQ")
-        .and_then(Value::as_i64)
-        .filter(|id| *id > 0)
-        .map(|qq| format!("private:{qq}"))
+    crate::config::owner_id(cfg).map(|id| id.conversation_key())
 }
 
 pub(crate) fn policy_list(cfg: &Value, root: &str, kind: &str) -> Option<Vec<String>> {
@@ -570,10 +568,9 @@ pub(crate) fn key_in_allowlist(cfg: &Value, key: &str) -> bool {
 }
 
 /// Whether `key` may act in `mode` under `cfg` (`closed-agent`: owner only; others: allow/deny policy).
-pub(crate) fn access_allowed(cfg: &Value, mode: &str, key: &str) -> bool {
-    if mode == "closed-agent" {
-        let owner = cfg.get("ownerQQ").map(js_string).unwrap_or_default();
-        return key == format!("private:{owner}");
+pub(crate) fn access_allowed(cfg: &Value, mode: Mode, key: &str) -> bool {
+    if mode == Mode::ClosedAgent {
+        return crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key));
     }
     session_allowed(cfg, key)
 }
@@ -607,7 +604,7 @@ pub(crate) fn approved_group_allowed(cfg: &Value, key: &str, message: &str) -> b
 pub(crate) fn reserved2_menu_tool(cfg: &Value, key: Option<&str>, name: &str) -> bool {
     if name.starts_with("qq_")
         && name != "qq_status"
-        && cfg.pointer("/socialV2/enabled").and_then(Value::as_bool) == Some(false)
+        && !crate::config::social_v2_enabled(cfg)
     {
         return false;
     }
@@ -696,19 +693,15 @@ pub(crate) fn social_v1_spread(value: Option<&Value>) -> serde_json::Map<String,
 
 // ── Mode & role-state authority ──────────────────────────────────────────────────────────────────
 
-pub(crate) fn normalize_mode(raw: &str) -> Option<&'static str> {
-    crate::config::normalize_mode(raw)
-}
-
-/// Active mode (`chat`, `reserved`, `reserved2`, `closed-agent`), defaulting to `"reserved2"` when unreadable.
-pub(crate) fn mode(context: &RuntimeContext) -> String {
-    mode_checked(context).unwrap_or_else(|_| "reserved2".to_string())
+/// Active mode (`Mode::Chat`, `Mode::Reserved`, `Mode::Reserved2`, `Mode::ClosedAgent`), defaulting to `Mode::Reserved2` when unreadable.
+pub(crate) fn mode(context: &RuntimeContext) -> Mode {
+    mode_checked(context).unwrap_or_default()
 }
 
 /// Validate the JSON text of a runtime's `mode.json` snapshot.
-pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<String, SocialError> {
+pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<Mode, SocialError> {
     let Some(text) = raw else {
-        return Ok("reserved2".to_string());
+        return Ok(Mode::Reserved2);
     };
     let value: Value = serde_json::from_str(text)
         .map_err(|_| SocialError::Storage("runtime mode is invalid".to_string()))?;
@@ -716,16 +709,15 @@ pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<String, SocialErro
         return Err(SocialError::Storage("runtime mode is invalid".to_string()));
     };
     match object.get("mode") {
-        Some(Value::String(raw)) => Ok(normalize_mode(raw)
-            .map(str::to_string)
-            .unwrap_or_else(|| raw.clone())),
-        None => Ok("reserved2".to_string()),
+        Some(Value::String(raw)) => Mode::parse(raw)
+            .ok_or_else(|| SocialError::Storage("runtime mode is invalid".to_string())),
+        None => Ok(Mode::Reserved2),
         Some(_) => Err(SocialError::Storage("runtime mode is invalid".to_string())),
     }
 }
 
 /// Active mode, failing explicitly when the selected runtime's `mode.json` is unreadable or invalid.
-pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<String, SocialError> {
+pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<Mode, SocialError> {
     let text = context
         .read_optional_text(RuntimeArea::Data, "mode.json")
         .map_err(|_| SocialError::Storage("runtime mode is unavailable".to_string()))?;
@@ -751,28 +743,22 @@ pub(crate) fn set_mode_with(
     preset: Option<&Value>,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
-    if normalize_mode(raw_mode.trim()).is_none() {
-        return Err(SocialError::BadInput(
-            "无效的运行模式：mode 仅允许设为 chat、reserved、reserved2 或 closed-agent 之一（若传入 simulation 则等效于二代模式）"
-                .to_string(),
-        ));
-    }
-    let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
-    set_mode_isolated_locked(context, raw_mode, preset, stopper)
-}
-
-pub(crate) fn set_mode_isolated_locked(
-    context: &RuntimeContext,
-    raw_mode: &str,
-    preset: Option<&Value>,
-    stopper: &dyn SessionStopper,
-) -> Result<Value, SocialError> {
-    let Some(normalized) = normalize_mode(raw_mode.trim()) else {
+    let Some(mode) = Mode::parse(raw_mode.trim()) else {
         return Err(SocialError::BadInput(
             "无效的运行模式：mode 仅允许设为 chat、reserved、reserved2 或 closed-agent 之一（若传入 simulation 则等效于二代模式）"
                 .to_string(),
         ));
     };
+    let _interaction_gate = crate::closed_agent::lock(context).map_err(SocialError::Unavailable)?;
+    set_mode_isolated_locked(context, mode, preset, stopper)
+}
+
+pub(crate) fn set_mode_isolated_locked(
+    context: &RuntimeContext,
+    mode: Mode,
+    preset: Option<&Value>,
+    stopper: &dyn SessionStopper,
+) -> Result<Value, SocialError> {
     let existing = match context
         .read_optional_text(RuntimeArea::Data, "mode.json")
         .map_err(|_| SocialError::Unavailable("runtime mode is unavailable".to_string()))?
@@ -795,8 +781,12 @@ pub(crate) fn set_mode_isolated_locked(
             .unwrap_or("")
             .to_string(),
     };
-    let changed = existing.get("mode").and_then(Value::as_str) != Some(normalized)
-        || (normalized == "closed-agent"
+    let existing_mode = existing
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(Mode::parse);
+    let changed = existing_mode != Some(mode)
+        || (mode == Mode::ClosedAgent
             && existing
                 .get("closedAgentPreset")
                 .and_then(Value::as_str)
@@ -824,7 +814,7 @@ pub(crate) fn set_mode_isolated_locked(
         journal
             .mark_handled(&keys, now_ms())
             .map_err(SocialError::Unavailable)?;
-        if existing["mode"] == "reserved" && normalized != "reserved" {
+        if existing_mode == Some(Mode::Reserved) && mode != Mode::Reserved {
             crate::reserved::retire_mode_state(context).map_err(SocialError::Unavailable)?;
         }
     }
@@ -839,7 +829,7 @@ pub(crate) fn set_mode_isolated_locked(
         }
     }
     let next = json!({
-        "mode": normalized,
+        "mode": mode,
         "closedAgentPreset": preset_str,
         "revision": revision,
     });
@@ -858,10 +848,10 @@ pub(crate) fn set_mode_isolated_locked(
     for (key, session) in retired {
         let _ = stopper.stop_and_archive(context, &cfg, &key, &session);
     }
-    crate::safe_println!("[console] 选定运行环境的模式已设置为 {normalized}");
+    crate::safe_println!("[console] 选定运行环境的模式已设置为 {mode}");
     Ok(json!({
         "ok": true,
-        "mode": normalized,
+        "mode": mode,
         "closedAgentPreset": preset_str,
     }))
 }
@@ -907,11 +897,8 @@ pub(crate) fn silent_blocks_send(
     key: &str,
 ) -> Result<bool, SocialError> {
     let state = role_state(context)?;
-    let owner_key = format!(
-        "private:{}",
-        cfg.get("ownerQQ").and_then(Value::as_i64).unwrap_or(0)
-    );
-    Ok(state.get("mode").and_then(Value::as_str) == Some("silent") && key != owner_key)
+    let is_owner = crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key));
+    Ok(state.get("mode").and_then(Value::as_str) == Some("silent") && !is_owner)
 }
 
 // ── Token & generation authority ─────────────────────────────────────────────────────────────────
@@ -1037,7 +1024,7 @@ pub(crate) fn authorize_read(
         }));
     }
     let current_mode = mode_checked(context)?;
-    if !positive_id(id) || !access_allowed(cfg, &current_mode, &key) {
+    if !positive_id(id) || !access_allowed(cfg, current_mode, &key) {
         return Err(SocialError::Forbidden(
             "当前运行模式下无权查看此会话".to_string(),
         ));
@@ -1121,12 +1108,10 @@ pub(crate) fn reserved2_deadline(
     start: i64,
     conv: &Value,
 ) -> i64 {
-    conv["engagedAt"]
-        .as_i64()
-        .filter(|at| *at > 0 && *at >= start)
-        .map_or(deadline, |at| {
-            deadline.max(at.saturating_add(cap)).min(ceiling.max(deadline))
-        })
+    let engaged_at = crate::conversation_state::Conversation::from_value(conv)
+        .map(|c| c.wake_lifecycle().engaged_at())
+        .unwrap_or_else(|| conv["engagedAt"].as_i64().unwrap_or(0));
+    crate::wake_sm::effective_turn_deadline(deadline, cap, ceiling, start, engaged_at)
 }
 
 fn wait_number(wait_cfg: &Value, key: &str, default: i64) -> i64 {
@@ -1285,8 +1270,7 @@ pub(crate) fn turn_budget_ended(context: &RuntimeContext, key: &str, turn: &str)
         .read(key)
         .ok()
         .flatten()
-        .and_then(|c| c.field("turnBudgetEnded").cloned())
-        .is_some_and(|v| v == turn)
+        .is_some_and(|c| c.wake_lifecycle().turn_budget_ended() == Some(turn))
 }
 
 pub(crate) fn turn_wait_limit_reached(
@@ -1332,18 +1316,8 @@ pub(crate) fn rearm_observation_sleep(
     token: &str,
     now: i64,
 ) -> Result<(), String> {
-    ConversationState::for_runtime(context)
-        .update(key, |conv| {
-            if conv.token() == Some(token) {
-                let mut wake = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                if wake["infinite"] == false && wake["sleepUntil"].is_null() {
-                    crate::wake::draw_default_sleep(&mut wake, cfg, now, rand01());
-                    conv.set_field("wakeConfig", wake);
-                }
-            }
-            Ok(())
-        })
-        .map_err(|(_, error)| error)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::finish_observation_sleep(&store, cfg, key, token, now, rand01())
 }
 
 /// Repair an interrupted `reserved2` conversation's wake config when neither the model nor an
@@ -1380,67 +1354,22 @@ pub(crate) fn rearm_interrupted_reserved2_wake_for_token(
     expected_token: Option<&str>,
 ) -> Result<(), String> {
     if !inbound_admitted(cfg, key)
-        || mode_checked(context).map_err(String::from)? != "reserved2"
+        || mode_checked(context).map_err(String::from)? != Mode::Reserved2
     {
         return Ok(());
     }
-    let now = now_ms();
-    ConversationState::for_runtime(context)
-        .update_document(|doc| {
-            let Some(mut conv) = doc.conversation(key) else {
-                return Ok(());
-            };
-            if let Some(expected) = expected_token {
-                if !credential_eq(conv.token().unwrap_or(""), expected) {
-                    return Ok(());
-                }
-            }
-            let Some(mut wake) = conv.field("wakeConfig").cloned().filter(Value::is_object) else {
-                return Ok(());
-            };
-            let original = wake.clone();
-            let previous = wake_claim.and_then(|claim| claim.get("previous"));
-            let same_wake = max_live_wake_at
-                .is_none_or(|cutoff| wake["lastWakeAt"].as_i64().is_none_or(|at| at <= cutoff));
-            let same_config = if let Some(prev) = previous {
-                prev["wakeConfig"]["confirmedAt"] == wake["confirmedAt"]
-            } else if let Some(cutoff) = max_confirmed_at {
-                wake["confirmedAt"].as_i64().is_none_or(|at| at <= cutoff)
-            } else {
-                true
-            };
-            if !same_wake || !same_config {
-                return Ok(());
-            }
-            if wake["sleepRetired"] == true
-                || wake["infinite"] == true
-                || wake["sleepUntil"]
-                    .as_str()
-                    .and_then(crate::wake::parse_iso_ms)
-                    .is_some()
-            {
-                return Ok(());
-            }
-            if wake["infinite"] == false {
-                let restored_future = previous
-                    .and_then(|prev| prev["wakeConfig"]["sleepUntil"].as_str())
-                    .filter(|iso| crate::wake::parse_iso_ms(iso).is_some_and(|at| at > now));
-                if let Some(iso) = restored_future {
-                    wake["sleepUntil"] = json!(iso);
-                    crate::wake::clear_sleep_retired(&mut wake);
-                } else {
-                    crate::wake::draw_default_sleep(&mut wake, cfg, now, rand01());
-                }
-            } else {
-                crate::wake::ensure_wakeable(&mut wake, cfg, now, rand01());
-            }
-            if wake != original {
-                conv.set_field("wakeConfig", wake);
-                doc.set_conversation(key, conv);
-            }
-            Ok(())
-        })
-        .map_err(|(_, error)| error)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::rearm_interrupted_wake(
+        &store,
+        cfg,
+        key,
+        wake_claim,
+        max_confirmed_at,
+        max_live_wake_at,
+        expected_token,
+        now_ms(),
+        rand01(),
+    )
 }
 
 // ── Conversation lifecycle, wake bookkeeping & resets ────────────────────────────────────────────
@@ -1494,18 +1423,9 @@ pub(crate) fn record_reserved2_incoming(
                 conv.set_field("lastReplyUrgent", json!(urgent));
             }
             conv.set_field("lastIncomingAt", message["time"].clone());
-            for field in [
-                "preSleepWaitSatisfiedAt",
-                "preSleepWaitObservedAt",
-                "preSleepWaitAccumMs",
-            ] {
-                conv.set_field(field, json!(0));
-            }
-            let recent_limit = cfg
-                .pointer("/socialV2/context/recentLimit")
-                .and_then(Value::as_u64)
-                .filter(|n| *n > 0)
-                .unwrap_or(100) as usize;
+            conv.wake_lifecycle_mut().reset_pre_sleep_wait();
+            let limits = crate::config::social_v2(cfg).context;
+            let recent_limit = limits.recent_limit;
             let mut recent = conv
                 .field("recentMessages")
                 .and_then(Value::as_array)
@@ -1516,11 +1436,7 @@ pub(crate) fn record_reserved2_incoming(
                 recent.drain(..recent.len() - recent_limit);
             }
             conv.set_field("recentMessages", Value::Array(recent));
-            let unread_limit = cfg
-                .pointer("/socialV2/context/unreadLimit")
-                .and_then(Value::as_u64)
-                .filter(|n| *n > 0)
-                .unwrap_or(30) as usize;
+            let unread_limit = limits.unread_limit;
             let unread_msg =
                 crate::conversation_state::UnreadMessage::from_value(&message).unwrap_or_default();
             conv.push_unread(unread_msg, unread_limit);
@@ -1529,9 +1445,9 @@ pub(crate) fn record_reserved2_incoming(
         .map_err(SocialError::from_http)
 }
 
-pub(crate) const WAKE_ACCESS_REFUSED: &str = "wake refused by current access settings";
-pub(crate) const WAKE_SUSPENDED: &str = "wake suspended by current settings";
-pub(crate) const WAKE_TIMEOUT_STALE: &str = "queued timeout deadline invalidated";
+pub(crate) const WAKE_ACCESS_REFUSED: &str = crate::wake_sm::WAKE_ACCESS_REFUSED;
+pub(crate) const WAKE_SUSPENDED: &str = crate::wake_sm::WAKE_SUSPENDED;
+pub(crate) const WAKE_TIMEOUT_STALE: &str = crate::wake_sm::WAKE_TIMEOUT_STALE;
 
 pub(crate) fn claim_reserved2_wake(
     context: &RuntimeContext,
@@ -1540,7 +1456,8 @@ pub(crate) fn claim_reserved2_wake(
     now: i64,
     expected: Option<&str>,
 ) -> Result<(Value, String), SocialError> {
-    claim_reserved2_wake_inner(context, key, reason, now, expected, None, false)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::claim_wake(&store, key, reason, now, expected)
 }
 
 pub(crate) fn claim_reserved2_wake_for_deadline(
@@ -1551,145 +1468,8 @@ pub(crate) fn claim_reserved2_wake_for_deadline(
     expected: Option<&str>,
     expected_sleep: Option<&str>,
 ) -> Result<(Value, String), SocialError> {
-    claim_reserved2_wake_inner(
-        context,
-        key,
-        reason,
-        now,
-        expected,
-        expected_sleep,
-        reason == "timeout",
-    )
-}
-
-fn claim_reserved2_wake_inner(
-    context: &RuntimeContext,
-    key: &str,
-    reason: &str,
-    now: i64,
-    expected: Option<&str>,
-    expected_sleep: Option<&str>,
-    require_active_deadline: bool,
-) -> Result<(Value, String), SocialError> {
-    ConversationState::for_runtime(context)
-        .update_document(|doc| {
-            let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
-            if !inbound_admitted(&cfg, key) {
-                return Err((403, WAKE_ACCESS_REFUSED.to_string()));
-            }
-            if mode(context) != "reserved2"
-                || doc.paused()
-                || cfg.pointer("/socialV2/enabled") == Some(&json!(false))
-            {
-                return Err((403, WAKE_SUSPENDED.to_string()));
-            }
-            let Some(mut conv) = doc.conversation(key) else {
-                return Err((503, "wake has no agent token".to_string()));
-            };
-            let previous = conv.to_value();
-            let current_token = conv
-                .token()
-                .ok_or((503, "wake has no agent token".to_string()))?
-                .to_string();
-            if expected.is_some_and(|exp| !credential_eq(exp, &current_token)) {
-                return Err((409, "queued wake token invalidated".to_string()));
-            }
-            if require_active_deadline || expected_sleep.is_some() {
-                let current_wc = conv.field("wakeConfig");
-                let infinite = current_wc
-                    .and_then(|wc| wc.get("infinite"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let retired = current_wc
-                    .and_then(|wc| wc.get("sleepRetired"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let current_sleep = current_wc
-                    .and_then(|wc| wc.get("sleepUntil"))
-                    .and_then(Value::as_str);
-                let matches_expected = expected_sleep.is_none_or(|exp| current_sleep == Some(exp));
-                if infinite || retired || current_sleep.is_none() || !matches_expected {
-                    return Err((409, WAKE_TIMEOUT_STALE.to_string()));
-                }
-            }
-            let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-            wc["lastWakeAt"] = json!(now);
-            wc["wakeCount"] = json!(previous["wakeConfig"]["wakeCount"].as_i64().unwrap_or(0) + 1);
-            conv.set_field("wakeConfig", wc);
-            conv.set_field("lastWakeReason", json!(reason));
-            for field in [
-                "preSleepWaitSatisfiedAt",
-                "preSleepWaitObservedAt",
-                "preSleepWaitAccumMs",
-                "engagedAt",
-            ] {
-                conv.set_field(field, json!(0));
-            }
-            let mut times = conv
-                .field("wakeTimes")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            times.push(json!(now));
-            times.retain(|v| v.as_i64().is_some_and(|at| now - at < 3_600_000));
-            if times.len() > 200 {
-                times.drain(..times.len() - 200);
-            }
-            conv.set_field("wakeTimes", Value::Array(times));
-            doc.set_conversation(key, conv);
-            Ok((previous, current_token))
-        })
-        .map_err(SocialError::from_http)
-}
-
-fn clear_reserved2_deadline(
-    context: &RuntimeContext,
-    key: &str,
-    expected_token: Option<&str>,
-    at: i64,
-    previous: &Value,
-    mark_retired: bool,
-) -> Result<(), SocialError> {
-    let state = ConversationState::for_runtime(context);
-    let retire_wc = |conv: &mut Conversation| {
-        if let Some(expected) = expected_token {
-            if !credential_eq(conv.token().unwrap_or(""), expected) {
-                return Err((403, "queued wake token invalidated".into()));
-            }
-        }
-        if let Some(mut wc) = conv.field("wakeConfig").cloned() {
-            let same_wake_at = wc["lastWakeAt"].as_i64() == Some(at);
-            let same_deadline = previous["wakeConfig"]["sleepUntil"].is_string()
-                && wc["sleepUntil"] == previous["wakeConfig"]["sleepUntil"];
-            let owns_deadline = if same_wake_at {
-                wc["sleepUntil"] == previous["wakeConfig"]["sleepUntil"]
-                    || (mark_retired && wc["sleepUntil"].is_null())
-            } else {
-                expected_token.is_none()
-                    && wc["lastWakeAt"].as_i64().is_some_and(|live| live >= at)
-                    && same_deadline
-            };
-            if wc["confirmedAt"] == previous["wakeConfig"]["confirmedAt"]
-                && wc["infinite"] != true
-                && owns_deadline
-            {
-                wc["sleepUntil"] = Value::Null;
-                if mark_retired {
-                    wc["sleepRetired"] = json!(true);
-                }
-                conv.set_field("wakeConfig", wc);
-            }
-        }
-        Ok(())
-    };
-    if expected_token.is_some() {
-        state.update(key, retire_wc).map_err(SocialError::from_http)
-    } else {
-        state
-            .update_existing(key, retire_wc)
-            .map(|_| ())
-            .map_err(SocialError::from_http)
-    }
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::claim_wake_for_deadline(&store, key, reason, now, expected, expected_sleep)
 }
 
 pub(crate) fn consume_reserved2_deadline(
@@ -1699,7 +1479,8 @@ pub(crate) fn consume_reserved2_deadline(
     at: i64,
     previous: &Value,
 ) -> Result<(), SocialError> {
-    clear_reserved2_deadline(context, key, Some(expected_token), at, previous, false)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::consume_deadline(&store, key, expected_token, at, previous)
 }
 
 pub(crate) fn retire_reserved2_deadline(
@@ -1709,7 +1490,8 @@ pub(crate) fn retire_reserved2_deadline(
     at: i64,
     previous: &Value,
 ) -> Result<(), SocialError> {
-    clear_reserved2_deadline(context, key, Some(expected_token), at, previous, true)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::retire_deadline(&store, key, expected_token, at, previous)
 }
 
 pub(crate) fn retire_reserved2_deadline_for_recovery(
@@ -1718,61 +1500,8 @@ pub(crate) fn retire_reserved2_deadline_for_recovery(
     at: i64,
     previous: &Value,
 ) -> Result<(), SocialError> {
-    clear_reserved2_deadline(context, key, None, at, previous, true)
-}
-
-fn rollback_reserved2_wake_inner(
-    context: &RuntimeContext,
-    key: &str,
-    at: i64,
-    previous: &Value,
-    retire_token: Option<&str>,
-) -> Result<(), SocialError> {
-    ConversationState::for_runtime(context)
-        .update(key, |conv| {
-            if let Some(expected_token) = retire_token {
-                if !credential_eq(conv.token().unwrap_or(""), expected_token) {
-                    return Ok(());
-                }
-            }
-            if let Some(mut times) = conv.field("wakeTimes").and_then(Value::as_array).cloned() {
-                if let Some(i) = times.iter().rposition(|v| v.as_i64() == Some(at)) {
-                    times.remove(i);
-                }
-                conv.set_field("wakeTimes", Value::Array(times));
-            }
-            if let Some(mut wc) = conv.field("wakeConfig").cloned() {
-                if wc["lastWakeAt"].as_i64() == Some(at) {
-                    for field in ["lastWakeAt", "wakeCount"] {
-                        wc[field] = previous["wakeConfig"][field].clone();
-                    }
-                    conv.set_field("lastWakeReason", previous["lastWakeReason"].clone());
-                    if wc["confirmedAt"] == previous["wakeConfig"]["confirmedAt"] {
-                        let owns_deadline = wc["sleepUntil"] == previous["wakeConfig"]["sleepUntil"]
-                            || wc["sleepUntil"].is_null();
-                        if retire_token.is_some() && wc["infinite"] != true && owns_deadline {
-                            wc["sleepUntil"] = Value::Null;
-                            wc["sleepRetired"] = json!(true);
-                        } else if retire_token.is_none()
-                            && wc["infinite"] != true
-                            && wc["sleepRetired"] != true
-                            && wc["sleepUntil"]
-                                .as_str()
-                                .and_then(crate::wake::parse_iso_ms)
-                                .is_none()
-                        {
-                            wc["sleepUntil"] = previous["wakeConfig"]["sleepUntil"].clone();
-                            if wc["sleepUntil"].is_string() {
-                                crate::wake::clear_sleep_retired(&mut wc);
-                            }
-                        }
-                    }
-                    conv.set_field("wakeConfig", wc);
-                }
-            }
-            Ok(())
-        })
-        .map_err(SocialError::from_http)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::retire_deadline_for_recovery(&store, key, at, previous)
 }
 
 pub(crate) fn rollback_reserved2_wake(
@@ -1781,9 +1510,11 @@ pub(crate) fn rollback_reserved2_wake(
     at: i64,
     previous: &Value,
 ) -> Result<(), SocialError> {
-    rollback_reserved2_wake_inner(context, key, at, previous, None)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::rollback_wake(&store, key, at, previous)
 }
 
+#[cfg(test)]
 pub(crate) fn rollback_and_retire_reserved2_wake(
     context: &RuntimeContext,
     key: &str,
@@ -1791,9 +1522,11 @@ pub(crate) fn rollback_and_retire_reserved2_wake(
     expected_token: &str,
     previous: &Value,
 ) -> Result<(), SocialError> {
-    rollback_reserved2_wake_inner(context, key, at, previous, Some(expected_token))
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::rollback_and_retire_wake(&store, key, at, expected_token, previous)
 }
 
+#[cfg(test)]
 pub(crate) fn complete_reserved2_turn(
     context: &RuntimeContext,
     cfg: &Value,
@@ -1803,70 +1536,19 @@ pub(crate) fn complete_reserved2_turn(
     closing_seen: &Value,
     miss: u32,
 ) -> Result<(bool, Value), SocialError> {
-    ConversationState::for_runtime(context)
-        .update(key, |conv| {
-            if !credential_eq(conv.token().unwrap_or(""), expected_token) {
-                return Err((403, "completed turn token invalidated".into()));
-            }
-            let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-            let stamp = wc["confirmedAt"].clone();
-            let closed = stamp != *closing_seen
-                && matches!(
-                    wc["confirmedBy"].as_str(),
-                    Some("mark_read" | "set_wake_config")
-                );
-            let now = crate::parity_clock::now_ms() as i64;
-            if let Some(started) = started {
-                let acted = conv
-                    .field("lastActionAt")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    >= started
-                    || conv
-                        .field("lastAiReplyAt")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        >= started;
-                let no_action = if acted {
-                    0
-                } else {
-                    wc["noActionCount"].as_u64().unwrap_or(0) + 1
-                };
-                wc["noActionCount"] = json!(no_action);
-                let limit = crate::settings::wake_timing::NO_ACTION.integer(cfg) as u64;
-                if no_action >= limit {
-                    let keywords = wc["triggers"]["keywords"].clone();
-                    let dropped = wc["triggers"]["dropNames"].clone();
-                    wc = crate::wake::default_wake_config(cfg, now, rand01());
-                    if keywords.as_array().is_some_and(|a| !a.is_empty())
-                        && keywords != wc["triggers"]["keywords"]
-                    {
-                        if let Some(fields) = wc.as_object_mut() {
-                            fields.remove("inheritsKeywords");
-                        }
-                        wc["customKeywordsFor"] = wc["triggers"]["keywords"].clone();
-                        wc["triggers"]["keywords"] = keywords;
-                    }
-                    if dropped.as_array().is_some_and(|a| !a.is_empty()) {
-                        wc["triggers"]["dropNames"] = dropped;
-                    }
-                    conv.set_field("bootstrapSent", json!(true));
-                }
-            }
-            let max = crate::settings::wake_timing::REMINDERS.integer(cfg) as u64;
-            if closed {
-                crate::wake::ensure_wakeable(&mut wc, cfg, now, rand01());
-            } else if u64::from(miss) >= max {
-                let dropped = wc["triggers"]["dropNames"].clone();
-                wc = crate::wake::default_wake_config(cfg, now, rand01());
-                if dropped.as_array().is_some_and(|a| !a.is_empty()) {
-                    wc["triggers"]["dropNames"] = dropped;
-                }
-            }
-            conv.set_field("wakeConfig", wc);
-            Ok((!closed && u64::from(miss) < max, stamp))
-        })
-        .map_err(SocialError::from_http)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    let outcome = crate::wake_sm::complete_turn_with_baseline(
+        &store,
+        cfg,
+        key,
+        expected_token,
+        started,
+        crate::parity_clock::now_ms() as i64,
+        rand01(),
+        (closing_seen, miss),
+        false,
+    )?;
+    Ok((outcome.remind, outcome.confirmed_at))
 }
 
 pub(crate) fn claim_first_wake(
@@ -1874,22 +1556,17 @@ pub(crate) fn claim_first_wake(
     cfg: &Value,
     key: &str,
 ) -> Result<bool, SocialError> {
-    if cfg
-        .get("socialV2")
-        .and_then(|s| s.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
+    if !crate::config::social_v2_enabled(cfg) {
         return Ok(false);
     }
-    if mode_checked(context)? != "reserved2" {
+    if mode_checked(context)? != Mode::Reserved2 {
         return Ok(false);
     }
     let pending = |doc: &crate::conversation_state::SocialDocument| -> bool {
         !doc.paused()
             && doc
                 .conversation(key)
-                .is_some_and(|c| c.field("bootstrapSent").and_then(Value::as_bool) != Some(true))
+                .is_some_and(|c| !c.wake_lifecycle().bootstrap_sent())
     };
     if !pending(
         &ConversationState::for_runtime(context)
@@ -1904,7 +1581,7 @@ pub(crate) fn claim_first_wake(
                 return Ok(false);
             }
             if let Some(mut conv) = doc.conversation(key) {
-                conv.set_field("bootstrapSent", json!(true));
+                conv.wake_lifecycle_mut().set_bootstrap_sent(true);
                 doc.set_conversation(key, conv);
             }
             Ok(true)
@@ -1930,7 +1607,7 @@ pub(crate) fn queue_admin_wake(
         return Err(SocialError::BadInput("key 不能为空".to_string()));
     }
     let current_mode = mode_checked(context)?;
-    if current_mode != "reserved2" {
+    if current_mode != Mode::Reserved2 {
         return Err(SocialError::Forbidden(
             "当前接口仅限 reserved2 模式调用".to_string(),
         ));
@@ -1938,7 +1615,7 @@ pub(crate) fn queue_admin_wake(
     let Some((_, id)) = key_parts(&key) else {
         return Err(SocialError::BadInput(KEY_FORMAT_ERROR.to_string()));
     };
-    if !positive_id(id) || !access_allowed(cfg, &current_mode, &key) {
+    if !positive_id(id) || !access_allowed(cfg, current_mode, &key) {
         return Err(SocialError::Forbidden(
             "目标会话未被当前运行模式放行".to_string(),
         ));
@@ -1949,22 +1626,19 @@ pub(crate) fn queue_admin_wake(
     let (first, effective) = ConversationState::for_runtime(context)
         .update_or_init(&canonical, |conversation| {
             let current_mode = mode_checked(context).map_err(SocialError::into_http)?;
-            if current_mode != "reserved2" {
+            if current_mode != Mode::Reserved2 {
                 return Err((403, "当前接口仅限 reserved2 模式调用".to_string()));
             }
             let fresh = context.load_config().map_err(|e| (503, e.to_string()))?;
             if !still_authorized(&fresh) {
                 return Err((401, "console credential was revoked".to_string()));
             }
-            if !access_allowed(&fresh, &current_mode, &key) {
+            if !access_allowed(&fresh, current_mode, &key) {
                 return Err((403, "目标会话未被当前运行模式放行".to_string()));
             }
-            let first = conversation
-                .field("bootstrapSent")
-                .and_then(Value::as_bool)
-                != Some(true);
+            let first = !conversation.wake_lifecycle().bootstrap_sent();
             if first {
-                conversation.set_field("bootstrapSent", json!(true));
+                conversation.wake_lifecycle_mut().set_bootstrap_sent(true);
             }
             let effective = if first {
                 "bootstrap".to_string()
@@ -2073,10 +1747,10 @@ fn reset_selected_session_record(
                 .unwrap_or(Value::Null);
             if let Some(expected) = guard {
                 let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
-                if mode(context) != "reserved2"
+                if mode(context) != Mode::Reserved2
                     || doc.paused()
                     || !inbound_admitted(&cfg, key)
-                    || cfg.pointer("/socialV2/enabled") == Some(&json!(false))
+                    || !crate::config::social_v2_enabled(&cfg)
                     || [
                         "agentToken",
                         "lastIncomingAt",
@@ -2119,7 +1793,7 @@ fn reset_selected_session_record(
             }
             let replacement = if let Some(mut existing) = prev_conv.filter(|_| guard.is_some()) {
                 let token = existing.rotate_token();
-                existing.set_field("bootstrapSent", json!(true));
+                existing.wake_lifecycle_mut().set_bootstrap_sent(true);
                 doc.set_conversation(key, existing);
                 return Ok(Some(token));
             } else {
@@ -2541,8 +2215,8 @@ fn candidate_keys(
             }
         }
     }
-    if let Some(owner) = owner_of(before).as_i64() {
-        keys.push(format!("private:{owner}"));
+    if let Some(owner) = crate::config::owner_id(before) {
+        keys.push(owner.conversation_key());
     }
     match recorded_stops(context) {
         Ok(stops) => keys.extend(stops.into_iter().map(|(key, _)| key)),
@@ -2563,8 +2237,8 @@ fn access_policy(cfg: &Value) -> Value {
     Value::Object(policy)
 }
 
-fn admits_unlisted(cfg: &Value, current_mode: &str) -> bool {
-    current_mode != "closed-agent"
+fn admits_unlisted(cfg: &Value, current_mode: Mode) -> bool {
+    current_mode.is_companion()
         && cfg.get("allowAllWhenEmpty").and_then(Value::as_bool) == Some(true)
         && ["group", "private"]
             .iter()
@@ -2692,7 +2366,7 @@ fn revoke_key_with(
     if let Err((_, error)) =
         ConversationState::for_runtime(context).update_existing(key, |conversation| {
             conversation.rotate_token();
-            conversation.set_field("bootstrapSent", json!(false));
+            conversation.wake_lifecycle_mut().set_bootstrap_sent(false);
             conversation.remove_field("engineHandover");
             Ok(())
         })
@@ -2715,7 +2389,7 @@ fn revoke_key_with(
 struct ReconcileRequest<'a> {
     before: &'a Value,
     after: &'a Value,
-    mode: &'a str,
+    mode: Mode,
     why: &'a str,
     cfg: &'a Value,
     entry: Option<&'a str>,
@@ -2728,7 +2402,7 @@ fn reconcile_policies(
     tracker: &Arc<StopTracker>,
     stopper: &Arc<dyn SessionStopper>,
 ) -> (Vec<String>, Vec<String>) {
-    let owner_changed = req.mode == "closed-agent" && owner_of(req.before) != owner_of(req.after);
+    let owner_changed = req.mode == Mode::ClosedAgent && owner_of(req.before) != owner_of(req.after);
     let (mut keys, mut failures) = candidate_keys(context, req.before, req.after);
     keys.extend(req.targets.iter().cloned());
     keys.sort();
@@ -3009,7 +2683,7 @@ pub(crate) fn finish_access_change_with(
         &ReconcileRequest {
             before,
             after,
-            mode: &current_mode,
+            mode: current_mode,
             why,
             cfg: after,
             entry: pending.as_deref(),
@@ -3053,7 +2727,7 @@ fn finish_pending_revocations_locked(
         let why = entry["why"].as_str().unwrap_or("access-revoked").to_string();
         let entry_mode = entry["mode"]
             .as_str()
-            .map(str::to_string)
+            .and_then(Mode::parse)
             .unwrap_or_else(|| mode(context));
         let targets = entry_targets(entry);
         let (keys, entry_failures) = reconcile_policies(
@@ -3061,7 +2735,7 @@ fn finish_pending_revocations_locked(
             &ReconcileRequest {
                 before: &entry["before"],
                 after: &entry["after"],
-                mode: &entry_mode,
+                mode: entry_mode,
                 why: &why,
                 cfg: &current,
                 entry: Some(id),
@@ -3329,7 +3003,10 @@ mod tests {
             owner_conversation(&json!({ "ownerQQ": 10001 })).as_deref(),
             Some("private:10001")
         );
-        assert_eq!(owner_conversation(&json!({ "ownerQQ": "1" })), None);
+        assert_eq!(
+            owner_conversation(&json!({ "ownerQQ": "1" })).as_deref(),
+            Some("private:1")
+        );
         assert_eq!(owner_conversation(&json!({ "ownerQQ": 1.5 })), None);
         assert_eq!(owner_conversation(&json!({ "ownerQQ": 0 })), None);
         assert_eq!(owner_conversation(&json!({ "ownerQQ": "bad" })), None);
@@ -3349,8 +3026,8 @@ mod tests {
         assert!(!inbound_admitted(&cfg, "group:100"));
         assert!(!inbound_admitted(&cfg, "group:43"));
         assert_eq!(admitted_ids(&cfg, "group"), vec!["42".to_string()]);
-        assert!(access_allowed(&cfg, "closed-agent", "private:7001"));
-        assert!(!access_allowed(&cfg, "closed-agent", "group:42"));
+        assert!(access_allowed(&cfg, Mode::ClosedAgent, "private:7001"));
+        assert!(!access_allowed(&cfg, Mode::ClosedAgent, "group:42"));
         assert!(approved_group_allowed(&cfg, "group:42", "hello"));
         assert!(!approved_group_allowed(&cfg, "private:7001", "hello"));
         assert!(!approved_group_allowed(&cfg, "group:042", "hello"));
@@ -3414,7 +3091,7 @@ mod tests {
         let stopper = FakeStopper::new(true);
         let reply = set_mode_with(&context, "simulation", None, &*stopper).unwrap();
         assert_eq!(reply["mode"], "reserved2");
-        assert_eq!(mode_checked(&context).unwrap(), "reserved2");
+        assert_eq!(mode_checked(&context).unwrap(), Mode::Reserved2);
 
         let reply = set_mode_with(&context, "closed-agent", Some(&json!("p1")), &*stopper)
             .unwrap();
@@ -3919,5 +3596,26 @@ mod tests {
         let wc = context.read_social_state().unwrap()["conversations"]["group:42"]["wakeConfig"].clone();
         assert_eq!(wc["infinite"], true, "operator-cancelled infinite plan must stay infinite: true");
         assert!(wc["sleepUntil"].is_null(), "operator-cancelled infinite plan must keep sleepUntil null");
+    }
+
+    #[test]
+    fn t75_mode_and_owner_boundary_reject_invalid_and_unify_canonical_owner() {
+        assert!(
+            validate_mode_text(Some(r#"{"mode":"bogus"}"#)).is_err(),
+            "unknown mode string in mode.json must fail closed"
+        );
+        assert_eq!(
+            owner_conversation(&json!({ "ownerQQ": " 424242 " })).as_deref(),
+            Some("private:424242"),
+            "numeric string ownerQQ must resolve through the canonical owner reader"
+        );
+        assert!(
+            !access_allowed(&json!({"ownerQQ": 0}), Mode::ClosedAgent, "private:0"),
+            "zero ownerQQ must never admit private:0 in closed-agent"
+        );
+        assert!(
+            !access_allowed(&json!({}), Mode::ClosedAgent, "private:"),
+            "missing ownerQQ must never admit private: in closed-agent"
+        );
     }
 }

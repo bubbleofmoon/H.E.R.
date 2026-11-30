@@ -8,6 +8,7 @@
 //! Adapters: the harness (`Adapter::Harness`, `harness.rs`) and, in tests, the scripted adapter
 //! (`Script`).
 
+use crate::config::Mode;
 use crate::conversation_state::ConversationState;
 use crate::onebot::OneBot;
 use crate::pipeline::Reserved2Budget;
@@ -88,7 +89,7 @@ pub enum Engine {
 }
 
 impl Engine {
-    pub fn selected(_context: &RuntimeContext, _cfg: &Value, _conversation: &str, _mode: &str) -> Result<Self, String> {
+    pub fn selected(_context: &RuntimeContext, _cfg: &Value, _conversation: &str, _mode: Mode) -> Result<Self, String> {
         Ok(Self::Harness)
     }
 
@@ -100,9 +101,9 @@ impl Engine {
         }
     }
 
-    pub(crate) fn supports(self, mode: &str) -> bool {
+    pub(crate) fn supports(self, _mode: Mode) -> bool {
         let Self::Harness = self;
-        matches!(mode, "chat" | "closed-agent" | "reserved" | "reserved2")
+        true
     }
 
     pub fn id(self) -> &'static str {
@@ -147,10 +148,10 @@ impl Adapter {
     }
 
     /// The scripted adapter also supports all participation modes.
-    pub(crate) fn supports(&self, mode: &str) -> bool {
+    pub(crate) fn supports(&self, mode: Mode) -> bool {
         match self {
             Self::Harness => Engine::Harness.supports(mode),
-            Self::PinnedCli { .. } => mode == "reserved2",
+            Self::PinnedCli { .. } => mode == Mode::Reserved2,
             #[cfg(test)]
             Self::Scripted(_) => true,
         }
@@ -462,7 +463,7 @@ pub(crate) type CliTestProvider =
 pub(crate) enum TurnPayload {
     Chat {
         prompt: crate::chat::Prompt,
-        mode: String,
+        mode: Mode,
         media: Vec<Value>,
         ack: Option<String>,
         before_turn: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
@@ -478,6 +479,7 @@ pub(crate) enum TurnPayload {
         harness_prompt: String,
         cli_prompt: String,
         cli_prompt_refs: Vec<Value>,
+        self_identity: Option<(String, String)>,
         dispatch_token: Option<String>,
         dispatch_deadline: Option<i64>,
         dispatch_wake: Option<(i64, Value)>,
@@ -748,7 +750,7 @@ impl TurnEngine {
     async fn admit_turn_adapter(
         &self,
         key: &str,
-        mode: &str,
+        mode: Mode,
         control: &TurnControl,
     ) -> Result<(Adapter, Option<TurnGates>, Option<Value>), String> {
         let release = crate::release::turn_guard(&self.context).await?;
@@ -765,7 +767,7 @@ impl TurnEngine {
             .context
             .load_config()
             .map_err(|error| error.to_string())?;
-        if mode == "reserved2" && !stored_harness_override(&self.context, key) {
+        if mode == Mode::Reserved2 && !stored_harness_override(&self.context, key) {
             if let Some(backend_id) = crate::pipeline::pinned_cli_backend(&cfg, key) {
                 return Ok((
                     Adapter::PinnedCli {
@@ -777,7 +779,7 @@ impl TurnEngine {
             }
         }
         let engine = Engine::selected(&self.context, &cfg, key, mode)?;
-        let simulation = mode == "reserved2";
+        let simulation = mode == Mode::Reserved2;
         Ok((
             Adapter::for_engine(engine),
             Some(gates),
@@ -805,6 +807,7 @@ impl TurnEngine {
                 harness_prompt,
                 cli_prompt,
                 cli_prompt_refs,
+                self_identity,
                 dispatch_token,
                 dispatch_deadline,
                 dispatch_wake,
@@ -821,6 +824,7 @@ impl TurnEngine {
                     &harness_prompt,
                     &cli_prompt,
                     cli_prompt_refs,
+                    self_identity,
                     dispatch_token,
                     #[cfg(test)]
                     cli_provider,
@@ -858,7 +862,7 @@ impl TurnEngine {
                 if let Err(error) = authority.check(&self.context, &active.key) {
                     return TurnOutcome::cancelled("none", None, None, error);
                 }
-                active.mode = "reserved".into();
+                active.mode = Mode::Reserved;
                 active.silent = silent;
                 active.retries_remaining = Some(retries_remaining);
                 active.ack = if authority.social() || silent {
@@ -892,11 +896,12 @@ impl TurnEngine {
         harness_prompt: &str,
         cli_prompt: &str,
         cli_prompt_refs: Vec<Value>,
+        self_identity: Option<(String, String)>,
         dispatch_token: Option<String>,
         #[cfg(test)] cli_provider: Option<CliTestProvider>,
     ) -> TurnOutcome {
         let admission = self
-            .admit_turn_adapter(&active.key, "reserved2", &active.control)
+            .admit_turn_adapter(&active.key, Mode::Reserved2, &active.control)
             .await;
 
         let expired_or_route = active.control.route() == TurnRoute::ExpiredBeforeAdmission
@@ -1085,22 +1090,149 @@ impl TurnEngine {
             );
         }
 
-        if matches!(&adapter, Adapter::PinnedCli { .. }) {
-            let refs = if !cli_prompt_refs.is_empty() {
-                cli_prompt_refs
-            } else {
-                crate::model_failure::snapshot_refs(cli_prompt).unwrap_or_default()
-            };
-            if !refs.is_empty() {
-                active.carried_messages = refs;
+        let (harness_prompt, cli_prompt) = match &adapter {
+            Adapter::PinnedCli { .. } => {
+                let (built_cli, built_refs) = if cli_prompt.is_empty() {
+                    if let Some((nick, self_id)) = self_identity.as_ref() {
+                        let context = self.context.clone();
+                        let key = active.key.clone();
+                        let reason = active.reason.clone();
+                        let nick = nick.clone();
+                        let self_id = self_id.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            crate::prompt::build_text_only_for_wake_with_refs(
+                                &context, &key, &reason, &nick, &self_id,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                let error = "cli wake prompt worker stopped".to_owned();
+                                self.finish_turn(active, "failed", &error);
+                                return TurnOutcome::bridge_failure(
+                                    adapter_id,
+                                    active.turn_id(),
+                                    Some(token),
+                                    active.unsubmitted,
+                                    error,
+                                );
+                            }
+                        }
+                    } else {
+                        (String::new(), Vec::new())
+                    }
+                } else {
+                    (cli_prompt.to_owned(), Vec::new())
+                };
+                let refs = if !cli_prompt_refs.is_empty() {
+                    cli_prompt_refs
+                } else if !built_refs.is_empty() {
+                    built_refs
+                } else {
+                    crate::model_failure::snapshot_refs(&built_cli).unwrap_or_default()
+                };
+                if !refs.is_empty() {
+                    active.carried_messages = refs;
+                }
+                let _ = cli_cfg;
+                (harness_prompt.to_owned(), built_cli)
             }
-            let _ = cli_cfg;
-        } else if !prompt_refs.is_empty() {
-            active.carried_messages = prompt_refs;
-        }
+            Adapter::Harness => {
+                if !prompt_refs.is_empty() {
+                    active.carried_messages = prompt_refs;
+                }
+                let built = if harness_prompt.is_empty() {
+                    if let Some((nick, self_id)) = self_identity.as_ref() {
+                        if active.reason == "wakeReminder" {
+                            let context = self.context.clone();
+                            let key = active.key.clone();
+                            let nick = nick.clone();
+                            let self_id = self_id.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                crate::prompt::build_reminder_with_runtime(
+                                    &context, &key, &nick, &self_id,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(p) => p,
+                                Err(_) => {
+                                    let error = "wake reminder prompt worker stopped".to_owned();
+                                    if active.unsubmitted
+                                        && !active.turn_final
+                                        && self.admission_expired(active)
+                                    {
+                                        let _ = self.expire_unadmitted_harness(active);
+                                        return TurnOutcome {
+                                            disposition: TurnDisposition::ExpiredBeforeAdmission,
+                                            adapter: adapter_id,
+                                            turn_id: active.turn_id(),
+                                            admitted_token: Some(token),
+                                            end_kind: None,
+                                        };
+                                    }
+                                    self.finish_turn(active, "failed", &error);
+                                    return TurnOutcome::bridge_failure(
+                                        adapter_id,
+                                        active.turn_id(),
+                                        Some(token),
+                                        active.unsubmitted,
+                                        error,
+                                    );
+                                }
+                            }
+                        } else {
+                            crate::prompt::identity_line(nick, self_id)
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    harness_prompt.to_owned()
+                };
+                (built, cli_prompt.to_owned())
+            }
+            #[cfg(test)]
+            Adapter::Scripted(_) => {
+                let (built, built_refs) = if harness_prompt.is_empty() {
+                    if let Some((nick, self_id)) = self_identity.as_ref() {
+                        if active.reason == "wakeReminder" {
+                            (
+                                crate::prompt::build_reminder_with_runtime(
+                                    &self.context,
+                                    &active.key,
+                                    nick,
+                                    self_id,
+                                ),
+                                Vec::new(),
+                            )
+                        } else {
+                            crate::prompt::build_with_runtime_refs(
+                                &self.context,
+                                &active.key,
+                                &active.reason,
+                                nick,
+                                self_id,
+                            )
+                        }
+                    } else {
+                        (String::new(), Vec::new())
+                    }
+                } else {
+                    (harness_prompt.to_owned(), Vec::new())
+                };
+                if !prompt_refs.is_empty() {
+                    active.carried_messages = prompt_refs;
+                } else if !built_refs.is_empty() {
+                    active.carried_messages = built_refs;
+                }
+                (built, cli_prompt.to_owned())
+            }
+        };
 
-        let harness_prompt = crate::pipeline::patch_token_line(harness_prompt, &token);
-        let delivered = if matches!(&adapter, Adapter::Harness) {
+        let harness_prompt = crate::pipeline::patch_token_line(&harness_prompt, &token);
+        let delivered = if matches!(&adapter, Adapter::Harness | Adapter::PinnedCli { .. }) {
             harness_prompt
         } else {
             crate::prompt::wrap_for_delivery_with_runtime(
@@ -1116,7 +1248,7 @@ impl TurnEngine {
                 active,
                 &adapter,
                 &delivered,
-                cli_prompt,
+                &cli_prompt,
                 Duration::ZERO,
                 cli_cfg,
                 #[cfg(test)]
@@ -1147,9 +1279,9 @@ impl TurnEngine {
         raw_prompt: &str,
         before_turn: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
     ) -> TurnOutcome {
-        let mode = active.mode.clone();
+        let mode = active.mode;
         let (adapter, _gates, _) = match self
-            .admit_turn_adapter(&active.key, &mode, &active.control)
+            .admit_turn_adapter(&active.key, mode, &active.control)
             .await
         {
             Ok(ok) => ok,
@@ -1253,7 +1385,7 @@ impl TurnEngine {
         dispatch_token: String,
     ) -> TurnOutcome {
         let (adapter, _gates, _) = match self
-            .admit_turn_adapter(&active.key, "reserved", &active.control)
+            .admit_turn_adapter(&active.key, Mode::Reserved, &active.control)
             .await
         {
             Ok(ok) => ok,
@@ -1546,7 +1678,7 @@ impl TurnEngine {
     }
 
     fn check_authority_probe(&self, probe: &TurnProbe) -> Result<Value, AuthorityCheckError> {
-        if probe.mode == "reserved2" {
+        if probe.mode == Mode::Reserved2 {
             let cfg = self
                 .context
                 .load_config()
@@ -1559,9 +1691,9 @@ impl TurnEngine {
             let conv_token = doc
                 .conversation(&probe.key)
                 .and_then(|c| c.token().map(str::to_string));
-            if current_mode != "reserved2"
+            if current_mode != Mode::Reserved2
                 || !crate::social_state::inbound_admitted(&cfg, &probe.key)
-                || cfg.pointer("/socialV2/enabled") == Some(&serde_json::json!(false))
+                || !crate::config::social_v2_enabled(&cfg)
                 || doc.paused()
                 || conv_token.as_deref() != Some(probe.turn_token.as_str())
             {
@@ -1575,11 +1707,10 @@ impl TurnEngine {
             .context
             .load_config()
             .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
-        let raw_mode = crate::social_state::mode_checked(&self.context)
+        let mode = crate::social_state::mode_checked(&self.context)
             .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
-        let mode = crate::social_state::normalize_mode(&raw_mode).unwrap_or_default();
         if let Some(authority) = probe.reserved_authority.as_ref() {
-            if mode != "reserved" {
+            if mode != Mode::Reserved {
                 return Err(AuthorityCheckError::Revoked("模式已变化".to_string()));
             }
             authority
@@ -1832,7 +1963,7 @@ impl TurnEngine {
         if active.recorder.is_none()
             || !self.live
             || active.turn_final
-            || active.mode == "closed-agent"
+            || active.mode == Mode::ClosedAgent
             || active.reason == "wakeReminder"
             || active.silent
             || active.control.is_cancelled()
@@ -1841,8 +1972,8 @@ impl TurnEngine {
             return false;
         }
         if active.unsubmitted {
-            match active.mode.as_str() {
-                "reserved2" | "reserved" if active.retries_remaining == Some(true) => return false,
+            match active.mode {
+                Mode::Reserved2 | Mode::Reserved if active.retries_remaining == Some(true) => return false,
                 _ => {}
             }
         }
@@ -1881,7 +2012,7 @@ impl TurnEngine {
         }
         let guard = || {
             let cfg = self.context.load_config().map_err(str::to_string)?;
-            if probe.mode == "reserved2" {
+            if probe.mode == Mode::Reserved2 {
                 if !crate::social_state::inbound_admitted(&cfg, key) {
                     return Err("conversation access changed".into());
                 }
@@ -2187,7 +2318,7 @@ impl TurnEngine {
         }
         let reply_cfg = self.context.load_config().unwrap_or_else(|_| cfg.clone());
         let audit = crate::pipeline::outbound_guard_enabled(&reply_cfg)
-            && (active.mode != "closed-agent" || !crate::chat::is_owner_key(cfg, key));
+            && (active.mode != Mode::ClosedAgent || !crate::chat::is_owner_key(cfg, key));
         let mut secrets = self.secrets.clone();
         if let Ok(Some(token)) = crate::social_state::token(&self.context, key) {
             secrets.push(token);
@@ -3212,9 +3343,11 @@ impl TurnEngine {
             );
         };
         let attempt = format!("harness:{}", recorder.id);
+        let memory_store = crate::harness::TurnMemoryStore::new();
         let mut delivery = crate::harness::TurnDelivery {
             recorder: Some(recorder.clone()),
             reserved2_budget: active.reserved2_budget,
+            memory_store: Some(memory_store.clone()),
             prompt: Some(
                 active
                     .chat_prompt
@@ -3222,6 +3355,7 @@ impl TurnEngine {
                     .map_or(
                         crate::harness::PromptSource::Rendered {
                             snapshot: false,
+                            briefing: false,
                             instruction_spans: Vec::new(),
                         },
                         crate::harness::PromptSource::Chat,
@@ -3232,16 +3366,9 @@ impl TurnEngine {
             ..Default::default()
         };
 
-        let (prompt, layers) = if active.mode == "reserved2" && active.reason != "wakeReminder" {
+        let (prompt, layers) = if active.mode == Mode::Reserved2 && active.reason != "wakeReminder" {
             let prep = async {
                 let mut record = harness.wake_briefing(&key, &active.turn_epoch)?;
-                let persona = crate::persona::briefing_identity(&self.context, &key);
-                let identity = serde_json::json!(persona);
-                if record["installed"].is_object() && record["persona"] != identity {
-                    crate::briefing_delivery::next_generation(&mut record);
-                }
-                record["persona"] = identity;
-                let plan = crate::briefing_delivery::plan(&record);
                 let (context, config, wake_key, token, reason, prebuilt) = (
                     self.context.clone(),
                     cfg.clone(),
@@ -3251,28 +3378,35 @@ impl TurnEngine {
                     prompt.to_owned(),
                 );
                 let turn = recorder.id.clone();
-                let (wake, plan) = tokio::task::spawn_blocking(move || {
-                    let wake = crate::prompt::render_wake(
-                        &context,
-                        &config,
-                        &wake_key,
-                        &token,
-                        &reason,
-                        &prebuilt,
-                        &plan,
-                        false,
-                        &turn,
+                let alert_epoch = active.turn_epoch.clone();
+                let wake_store = memory_store.clone();
+                let (wake, record) = tokio::task::spawn_blocking(move || {
+                    let snapshot = crate::briefing::ConsoleHttpWakeSnapshot {
+                        context: &context,
+                        cfg: &config,
+                    };
+                    let wake = crate::briefing::assemble_wake(
+                        &crate::briefing::WakeRequest {
+                            context: &context,
+                            cfg: &config,
+                            key: &wake_key,
+                            sid: &alert_epoch,
+                            alert_epoch: &alert_epoch,
+                            token: &token,
+                            turn_id: &turn,
+                            receipt_id: &turn,
+                            reason: &reason,
+                            prebuilt: &prebuilt,
+                            include_token: false,
+                            snapshot: &snapshot,
+                            memory_store: Some(&wake_store),
+                        },
+                        &mut record,
                     )?;
-                    if crate::persona::briefing_identity(&context, &wake_key) != persona {
-                        return Err(crate::prompt::WAKE_BRIEFING_CHANGED.to_owned());
-                    }
-                    Ok::<_, String>((wake, plan))
+                    Ok::<_, String>((wake, record))
                 })
                 .await
                 .map_err(|_| "wake briefing worker stopped".to_owned())??;
-                if !wake.hold(&mut record, &plan, &recorder.id) {
-                    return Err(crate::prompt::WAKE_BRIEFING_CHANGED.to_owned());
-                }
                 active.carried_messages.clear();
                 crate::model_failure::merge_refs(
                     &mut active.carried_messages,
@@ -3282,21 +3416,12 @@ impl TurnEngine {
                     "injected": wake.layers.to_json(),
                     "cut": wake.cut.to_json(),
                 });
-                let authority_epoch = active.turn_epoch.as_str();
-                crate::briefing::alert_empty(
-                    &self.context,
-                    cfg,
-                    &key,
-                    authority_epoch,
-                    authority_epoch,
-                    plan.generation,
-                    &wake.layers,
-                );
                 delivery.briefing = Some(record);
                 delivery.full_prompt = wake.full_text;
                 delivery.full_instruction_spans = wake.full_instruction_spans;
                 delivery.prompt = Some(crate::harness::PromptSource::Rendered {
                     snapshot: wake.has_snapshot,
+                    briefing: true,
                     instruction_spans: wake.instruction_spans,
                 });
                 delivery.recalled = wake.recalled;
@@ -3326,7 +3451,7 @@ impl TurnEngine {
                     );
                 }
             }
-        } else if active.mode == "reserved2" {
+        } else if active.mode == Mode::Reserved2 {
             (
                 prompt
                     .lines()
@@ -3401,11 +3526,13 @@ impl TurnEngine {
         let tools = match crate::harness::Tools::capture(
             &self.context,
             cfg,
-            &active.mode,
+            active.mode,
             &key,
             &active.turn_epoch,
         ) {
-            Ok(t) => t.with_interactions(self.owner_interactions.clone()),
+            Ok(t) => t
+                .with_interactions(self.owner_interactions.clone())
+                .with_memory_store(memory_store),
             Err(e) => {
                 self.finish_turn(active, "failed", &e);
                 return TurnOutcome::bridge_failure(
@@ -3437,10 +3564,9 @@ impl TurnEngine {
                 generation: active.turn_epoch.clone(),
                 prompt,
                 media: active.media_parts.clone(),
-                profile: if matches!(active.mode.as_str(), "closed-agent" | "reserved2") {
-                    active.mode.clone()
-                } else {
-                    active.preset_chat.clone()
+                profile: match active.mode {
+                    Mode::ClosedAgent | Mode::Reserved2 => active.mode.as_str().to_string(),
+                    Mode::Chat | Mode::Reserved => active.preset_chat.clone(),
                 },
                 route,
                 limits: crate::harness::Limits::from_config(cfg),
@@ -3802,11 +3928,11 @@ impl TurnEngine {
         }
 
         let sent_tool_reply = turn.sent_tool_reply();
-        if active.mode == "reserved2" {
+        if active.mode == Mode::Reserved2 {
             let trimmed = text.trim();
             let n = trimmed.chars().count();
             let preview = crate::pipeline::internal_output_preview(&self.context, trimmed);
-            if crate::social_state::mode(&self.context) == "reserved2" {
+            if crate::social_state::mode(&self.context) == Mode::Reserved2 {
                 self.log_internal_output(&key, trimmed);
             }
             let before_reply = last_ai_reply_at(&self.context, &key);
@@ -4254,9 +4380,9 @@ impl TurnEngine {
                     total_ms,
                 };
                 self.record_facts(&active.key, Some(&recorder.id), &facts);
-                if active.mode == "reserved2" {
+                if active.mode == Mode::Reserved2 {
                     let trimmed = text.trim();
-                    if crate::social_state::mode(&self.context) == "reserved2" {
+                    if crate::social_state::mode(&self.context) == Mode::Reserved2 {
                         self.log_internal_output(&active.key, trimmed);
                     }
                     let observation_sleep = self.finish_turn(active, "completed", "ok");
@@ -4336,7 +4462,7 @@ enum DeliveryOutcome {
 #[derive(Clone)]
 struct TurnProbe {
     key: String,
-    mode: String,
+    mode: Mode,
     turn_began: i64,
     turn_token: String,
     turn_epoch: String,
@@ -4348,7 +4474,7 @@ struct TurnProbe {
 
 struct ActiveTurn {
     key: String,
-    mode: String,
+    mode: Mode,
     reason: String,
     silent: bool,
     preset_chat: String,
@@ -4384,9 +4510,9 @@ impl ActiveTurn {
         control: TurnControl,
     ) -> Self {
         let mode = match payload {
-            TurnPayload::Chat { mode, .. } => mode.clone(),
-            TurnPayload::Reserved { .. } => "reserved".into(),
-            TurnPayload::Reserved2 { .. } => "reserved2".into(),
+            TurnPayload::Chat { mode, .. } => *mode,
+            TurnPayload::Reserved { .. } => Mode::Reserved,
+            TurnPayload::Reserved2 { .. } => Mode::Reserved2,
         };
         Self {
             key: key.to_string(),
@@ -4434,7 +4560,7 @@ impl ActiveTurn {
     fn probe(&self) -> TurnProbe {
         TurnProbe {
             key: self.key.clone(),
-            mode: self.mode.clone(),
+            mode: self.mode,
             turn_began: self.turn_began,
             turn_token: self.turn_token.clone(),
             turn_epoch: self.turn_epoch.clone(),
@@ -4512,7 +4638,7 @@ fn last_ai_reply_at(context: &RuntimeContext, key: &str) -> i64 {
         .read_optional_document()
         .ok()
         .and_then(|doc| doc.conversation(key))
-        .and_then(|conv| conv.field("lastAiReplyAt").and_then(|t| t.as_i64()))
+        .map(|conv| conv.wake_lifecycle().last_ai_reply_at())
         .unwrap_or(0)
 }
 
@@ -4754,17 +4880,20 @@ mod tests {
         assert!(Engine::parse(&json!("other")).is_err(), "unknown selections fail closed");
         let harness = Adapter::for_engine(Engine::Harness);
         assert_eq!(harness.id(), "harness");
-        for mode in ["chat", "closed-agent", "reserved", "reserved2"] {
+        for mode in [Mode::Chat, Mode::ClosedAgent, Mode::Reserved, Mode::Reserved2] {
             assert!(harness.supports(mode), "the harness runs {mode}");
         }
-        assert!(
-            !harness.supports("simulation") && !harness.supports("") && !harness.supports("Chat"),
-            "unknown or unnormalized mode spellings are refused"
-        );
+        let cli = Adapter::PinnedCli {
+            backend_id: "fake".into(),
+        };
+        assert!(cli.supports(Mode::Reserved2));
+        assert!(!cli.supports(Mode::Chat) && !cli.supports(Mode::Reserved) && !cli.supports(Mode::ClosedAgent));
         let scripted = Adapter::Scripted(Script::answering("ok"));
         assert_eq!(scripted.id(), "scripted");
         assert!(
-            ["chat", "closed-agent", "reserved", "reserved2"].iter().all(|mode| scripted.supports(mode)),
+            [Mode::Chat, Mode::ClosedAgent, Mode::Reserved, Mode::Reserved2]
+                .into_iter()
+                .all(|mode| scripted.supports(mode)),
             "the scripted adapter runs every mode"
         );
     }
@@ -4864,7 +4993,7 @@ mod tests {
         .unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
         assert_eq!(
-            Engine::selected(&context, &cfg, "group:1", "chat"),
+            Engine::selected(&context, &cfg, "group:1", Mode::Chat),
             Ok(Engine::Harness),
             "retired DSH must resolve every conversation to Harness"
         );
@@ -4964,7 +5093,7 @@ mod tests {
                         control,
                         payload: TurnPayload::Chat {
                             prompt: "hello".into(),
-                            mode: "chat".into(),
+                            mode: Mode::Chat,
                             media: vec![],
                             ack: None,
                             before_turn: None,
@@ -5032,6 +5161,7 @@ mod tests {
                             harness_prompt: "wake".into(),
                             cli_prompt: String::new(),
                             cli_prompt_refs: vec![],
+                            self_identity: None,
                             dispatch_token: Some(token),
                             dispatch_deadline: Some(2_000),
                             dispatch_wake: None,
@@ -5117,6 +5247,7 @@ mod tests {
                     harness_prompt: "wake".into(),
                     cli_prompt: String::new(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5182,6 +5313,7 @@ mod tests {
                 harness_prompt: "wake".into(),
                 cli_prompt: String::new(),
                 cli_prompt_refs: vec![],
+                self_identity: None,
                 dispatch_token: None,
                 dispatch_deadline: None,
                 dispatch_wake: None,
@@ -5253,6 +5385,7 @@ mod tests {
                     harness_prompt: "unused harness".into(),
                     cli_prompt: "cli prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5350,6 +5483,7 @@ mod tests {
                             harness_prompt: "unused".into(),
                             cli_prompt: "hello slow cli".into(),
                             cli_prompt_refs: vec![],
+                            self_identity: None,
                             dispatch_token: None,
                             dispatch_deadline: None,
                             dispatch_wake: None,
@@ -5422,7 +5556,7 @@ mod tests {
         );
         let engine = TurnEngine::new(&fix.context, &fix.cfg(), false).unwrap();
         let (adapter, _gates, _) = engine
-            .admit_turn_adapter("group:42", "reserved2", &TurnControl::default_harness())
+            .admit_turn_adapter("group:42", Mode::Reserved2, &TurnControl::default_harness())
             .await
             .unwrap();
         assert!(
@@ -5467,6 +5601,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "should never run".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5509,6 +5644,7 @@ mod tests {
                     harness_prompt: "wake".into(),
                     cli_prompt: String::new(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5628,6 +5764,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "draft 0".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5682,6 +5819,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "draft 0".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5747,6 +5885,7 @@ mod tests {
                         harness_prompt: "unused".into(),
                         cli_prompt: "prompt".into(),
                         cli_prompt_refs: vec![],
+                        self_identity: None,
                         dispatch_token: None,
                         dispatch_deadline: None,
                         dispatch_wake: None,
@@ -5819,6 +5958,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5883,6 +6023,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5931,6 +6072,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5987,6 +6129,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -6052,6 +6195,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -6122,7 +6266,7 @@ mod tests {
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Chat {
                     prompt: crate::chat::Prompt::from("hi"),
-                    mode: "chat".into(),
+                    mode: Mode::Chat,
                     media: vec![],
                     ack: None,
                     before_turn: None,
@@ -6214,7 +6358,7 @@ mod tests {
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Chat {
                     prompt: crate::chat::Prompt::from(format!("leak {other_tok}").as_str()),
-                    mode: "chat".into(),
+                    mode: Mode::Chat,
                     media: vec![],
                     ack: None,
                     before_turn: None,
@@ -6279,6 +6423,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: format!("init {other_tok}"),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -6332,6 +6477,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: Some(dispatch_tok),
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -6417,7 +6563,7 @@ mod tests {
             let outcome = engine.run(TurnRequest {
                 key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
                 cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: Some("thinking".into()), before_turn: None },
+                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: Some("thinking".into()), before_turn: None },
                 cli_provider: None,
             }).await;
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6436,7 +6582,7 @@ mod tests {
             let outcome = engine.run(TurnRequest {
                 key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
                 cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: Some("thinking".into()), before_turn: None },
+                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: Some("thinking".into()), before_turn: None },
                 cli_provider: None,
             }).await;
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6455,7 +6601,7 @@ mod tests {
             let outcome = engine.run(TurnRequest {
                 key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
                 cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: None, before_turn: None },
+                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: None, before_turn: None },
                 cli_provider: None,
             }).await;
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6544,7 +6690,7 @@ mod tests {
             control: TurnControl::default_harness(),
             payload: TurnPayload::Chat {
                 prompt: crate::chat::Prompt::from("hi"),
-                mode: "chat".into(),
+                mode: Mode::Chat,
                 media: vec![],
                 ack: None,
                 before_turn: None,
@@ -6565,7 +6711,7 @@ mod tests {
         let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
         let payload = TurnPayload::Chat {
             prompt: crate::chat::Prompt::from("hi"),
-            mode: "chat".into(),
+            mode: Mode::Chat,
             media: vec![],
             ack: None,
             before_turn: None,
@@ -6654,6 +6800,7 @@ mod tests {
             harness_prompt: "hi".into(),
             cli_prompt: "hi".into(),
             cli_prompt_refs: vec![],
+            self_identity: None,
             dispatch_token: None,
             dispatch_deadline: None,
             dispatch_wake: None,
@@ -6730,7 +6877,7 @@ mod tests {
         let outcome = engine.run(TurnRequest {
             key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
             cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-            payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: None, before_turn: None },
+            payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: None, before_turn: None },
             cli_provider: None,
         }).await;
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6789,7 +6936,7 @@ mod tests {
             control: TurnControl::default_harness(),
             payload: TurnPayload::Chat {
                 prompt: crate::chat::Prompt::from("hi"),
-                mode: "chat".into(),
+                mode: Mode::Chat,
                 media: vec![],
                 ack: None,
                 before_turn: None,
@@ -6802,5 +6949,476 @@ mod tests {
             matches!(outcome.disposition, TurnDisposition::Failed { .. }),
             "post-answer Unavailable authority must fail instead of cancelling: {outcome:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reserved2_harness_turn_shares_one_memory_store_across_recall_tools_and_hit_count() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned()
+        }
+
+        let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console_port = console_listener.local_addr().unwrap().port();
+        let console_srv = tokio::spawn(async move {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), console_listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = read_http_body(&mut socket).await;
+            let body = "null";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_port = model_listener.local_addr().unwrap().port();
+        let model_srv = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            let tool_calls = vec![
+                json!({
+                    "index": 0,
+                    "id": "call-mem-write",
+                    "type": "function",
+                    "function": {
+                        "name": "memory_write",
+                        "arguments": json!({"key": "group:42", "token": "", "content": "turn tool added note", "kind": "fact", "subject": "tool-note"}).to_string()
+                    }
+                }),
+                json!({
+                    "index": 1,
+                    "id": "call-mem-search",
+                    "type": "function",
+                    "function": {
+                        "name": "memory_search",
+                        "arguments": json!({"key": "group:42", "token": "", "query": "turn tool added note"}).to_string()
+                    }
+                }),
+            ];
+            let sse_1 = {
+                let c1 = json!({"id":"fake-352","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":tool_calls},"finish_reason":null}]});
+                let c2 = json!({"id":"fake-352","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}});
+                let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+            };
+            let sse_2 = {
+                let c1 = json!({"id":"fake-352","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
+                let c2 = json!({"id":"fake-352","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":2,"total_tokens":20}});
+                let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+            };
+            for response in [sse_1, sse_2] {
+                let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                requests.push(read_http_body(&mut socket).await);
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+            requests
+        });
+
+        let fix = EngineFixture::new(
+            "352-single-store",
+            "reserved2",
+            json!({
+                "consoleToken": "synthetic-console-token-352",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]},
+                "harness": {"model": "fake-m", "summaries": false},
+                "memory": {"enabled": true}
+            }),
+        );
+        std::fs::write(
+            fix.root.join("dependencies.json"),
+            json!({
+                "model": format!("http://127.0.0.1:{model_port}"),
+                "onebot": "http://127.0.0.1:1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(fix.root.join("config/harness-api-key"), "synthetic-api-key-352").unwrap();
+        let key = "group:42";
+        let token = crate::social_state::ensure_or_rotate(&fix.context, key, false).unwrap();
+        crate::conversation_state::update_raw(&fix.context, |state| {
+            state["conversations"][key]["unread"] = json!([{"text": "recalled seed memory"}]);
+            Ok(())
+        })
+        .unwrap();
+        let cfg = fix.cfg();
+        let seed_id = {
+            let seed_store = crate::memory::open_store(&fix.context, &cfg).unwrap();
+            seed_store
+                .for_reader(key)
+                .write(&crate::memory::NewMemory {
+                    owner_type: "session",
+                    scope: Some("group"),
+                    kind: "fact",
+                    subject: Some("seed"),
+                    content: "recalled seed memory",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.8,
+                })
+                .unwrap()
+                .id
+        };
+
+        let ctx = RuntimeContext::from_root(&fix.root)
+            .unwrap()
+            .with_console_port(console_port);
+        let probe = crate::memory::install_open_probe(&ctx);
+        let engine = TurnEngine::new(&ctx, &cfg, true).unwrap();
+        let outcome = engine
+            .run(TurnRequest {
+                key: key.into(),
+                reason: "atMention".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: cfg.clone(),
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: "wake".into(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    self_identity: None,
+                    dispatch_token: Some(token),
+                    dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+                cli_provider: None,
+            })
+            .await;
+
+        let _ = console_srv.await;
+        let requests = model_srv.await.unwrap();
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Completed { .. }),
+            "expected completed turn: {outcome:?}"
+        );
+        assert!(
+            requests[0].contains("recalled seed memory"),
+            "wake prompt must include recalled seed memory: {}",
+            requests[0]
+        );
+        let req2: Value = serde_json::from_str(&requests[1]).unwrap();
+        let tool_replies: Vec<&str> = req2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert_eq!(tool_replies.len(), 2, "expected 2 tool responses: {req2}");
+        assert!(
+            tool_replies[0].contains("已记住"),
+            "memory_write tool must succeed: {}",
+            tool_replies[0]
+        );
+        assert!(
+            tool_replies[1].contains("turn tool added note"),
+            "in-turn memory_search must find memory written by memory_write: {}",
+            tool_replies[1]
+        );
+        let opens = probe.opens();
+        drop(probe);
+        let verify_store = crate::memory::open_store(&ctx, &cfg).unwrap();
+        let recalled_hits = crate::memory::recall(
+            &verify_store.for_reader(key),
+            "recalled seed memory",
+            None,
+            5,
+            &[],
+        )
+        .unwrap();
+        let seed_row = recalled_hits.iter().find(|h| h.id == seed_id).unwrap();
+        assert_eq!(seed_row.hits, 1, "delivery must count one hit on recalled seed memory");
+        assert_eq!(
+            opens, 1,
+            "reserved2 harness turn must open MemoryStore once across recall, memory tools, and hit count"
+        );
+    }
+
+    #[tokio::test]
+    async fn reserved2_briefing_without_snapshot_preserves_spans_and_strips_cfg_on_replay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned()
+        }
+
+        let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console_port = console_listener.local_addr().unwrap().port();
+        let console_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(10), console_listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let _ = read_http_body(&mut socket).await;
+                let body = "null";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_port = model_listener.local_addr().unwrap().port();
+        let model_srv = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let c1 = json!({"id":"fake-snap0","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
+                let c2 = json!({"id":"fake-snap0","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}});
+                let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                requests.push(read_http_body(&mut socket).await);
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+            requests
+        });
+
+        let fix = EngineFixture::new(
+            "briefing-no-snapshot-replay",
+            "reserved2",
+            json!({
+                "consoleToken": "synthetic-console-token-snap0",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]},
+                "harness": {"model": "fake-m", "summaries": false},
+                "socialV2": {"context": {"inlineWakeMessages": false, "stripFromModelText": []}},
+                "memory": {"enabled": false}
+            }),
+        );
+        std::fs::write(
+            fix.root.join("config/model-text-blacklist.json"),
+            r#"{"strip":["不能"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fix.root.join("dependencies.json"),
+            json!({
+                "model": format!("http://127.0.0.1:{model_port}"),
+                "onebot": "http://127.0.0.1:1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            fix.root.join("config/harness-api-key"),
+            "synthetic-api-key-snap0",
+        )
+        .unwrap();
+        let key = "group:42";
+        let token = crate::social_state::ensure_or_rotate(&fix.context, key, false).unwrap();
+        let ctx = RuntimeContext::from_root(&fix.root)
+            .unwrap()
+            .with_console_port(console_port);
+        let cfg1 = ctx.load_config().unwrap();
+        let engine = TurnEngine::new(&ctx, &cfg1, true).unwrap();
+        let outcome1 = engine
+            .run(TurnRequest {
+                key: key.into(),
+                reason: "CFGSECRET".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: cfg1,
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: "wake".into(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    self_identity: None,
+                    dispatch_token: Some(token.clone()),
+                    dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+                cli_provider: None,
+            })
+            .await;
+        assert!(
+            matches!(outcome1.disposition, TurnDisposition::Completed { .. }),
+            "first turn must complete: {outcome1:?}"
+        );
+
+        let mut cfg2 = ctx.load_config().unwrap();
+        cfg2["socialV2"]["context"]["stripFromModelText"] = json!(["CFGSECRET"]);
+        ctx.write_atomic(
+            crate::runtime::RuntimeArea::Config,
+            "config.json",
+            cfg2.to_string().as_bytes(),
+        )
+        .unwrap();
+        let engine2 = TurnEngine::new(&ctx, &cfg2, true).unwrap();
+        let outcome2 = engine2
+            .run(TurnRequest {
+                key: key.into(),
+                reason: "atMention".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: cfg2,
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: "wake".into(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    self_identity: None,
+                    dispatch_token: Some(token),
+                    dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+                cli_provider: None,
+            })
+            .await;
+        assert!(
+            matches!(outcome2.disposition, TurnDisposition::Completed { .. }),
+            "second turn must complete: {outcome2:?}"
+        );
+
+        let _ = console_srv.await;
+        let requests = model_srv.await.unwrap();
+        let req2: Value = serde_json::from_str(&requests[1]).unwrap();
+        let user_texts: Vec<&str> = req2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert_eq!(user_texts.len(), 2, "expected replayed + current user message: {req2}");
+        assert!(
+            user_texts[0].contains(crate::prompt::BRIEFING_RETRIEVAL_TEXT),
+            "replayed reserved2 briefing without snapshot must preserve instruction_spans: {}",
+            user_texts[0]
+        );
+        assert!(
+            !user_texts[0].contains("CFGSECRET"),
+            "replayed reserved2 briefing without snapshot must apply config stripFromModelText: {}",
+            user_texts[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn reserved2_pinned_cli_builds_text_only_prompt_only_when_selected() {
+        let fix = EngineFixture::new(
+            "pinned-cli-lazy-prompt",
+            "reserved2",
+            json!({
+                "consoleToken": "synthetic-console-token-cli-lazy",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]},
+                "backends": {"sessions": {"group:42": "fixture-cli"}}
+            }),
+        );
+        let key = "group:42";
+        let store_probe = crate::memory::install_open_probe(&fix.context);
+        let bl_probe = crate::model_view::install_blacklist_read_probe(&fix.context);
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_ref = captured.clone();
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+        let outcome = engine
+            .run(TurnRequest {
+                key: key.into(),
+                reason: "atMention".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: fix.cfg(),
+                control: TurnControl::new(TurnRoute::Cli),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: String::new(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    self_identity: Some(("FixtureBot".into(), "9001".into())),
+                    dispatch_token: None,
+                    dispatch_deadline: None,
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+                cli_provider: Some(Arc::new(Mutex::new(Box::new(move |prompt| {
+                    *captured_ref.lock().unwrap() = prompt.to_string();
+                    Ok(("fixture-cli".into(), "[SILENT]".into()))
+                })))),
+            })
+            .await;
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Completed { .. }),
+            "expected completed pinned CLI wake: {outcome:?}"
+        );
+        assert_eq!(outcome.adapter, "cli");
+        let seen = captured.lock().unwrap().clone();
+        assert!(seen.contains("FixtureBot"), "CLI prompt must carry identity: {seen}");
+        assert!(seen.contains("【这次怎么做】"), "CLI prompt must carry text-only instructions: {seen}");
+        assert!(seen.contains("【输出要求】"), "CLI prompt must carry output rules: {seen}");
+        assert_eq!(store_probe.opens(), 0, "pinned CLI wake must not open MemoryStore");
+        assert_eq!(bl_probe.reads(), 1, "pinned CLI wake must read blacklist once");
     }
 }

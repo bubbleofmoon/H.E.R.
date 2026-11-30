@@ -18,7 +18,7 @@ use crate::runtime::{RuntimeArea, RuntimeContext};
 use crate::social_state::{
     self, begin_access_change, canonical_key, config_write_error, default_stopper,
     finish_access_change, finish_access_change_with, finish_pending_before_change,
-    finish_pending_before_change_with, forget_access_change, js_id_list, js_string, js_string_or,
+    finish_pending_before_change_with, forget_access_change, js_id_list, js_string_or,
     live_restart, normalize_owner, normalized_id, policy_list, raw_config_for_write,
     raw_config_object, reconcile_default_wake_configs, SessionStopper, SocialError, StopTracker,
 };
@@ -675,11 +675,9 @@ pub(crate) fn commit_whitelist_with(
         "[console] 控制台已更新访问名单（群聊: {}，私聊: {}，管理端: {}）{}",
         if groups.is_empty() { "无" } else { &groups },
         if private.is_empty() { "无" } else { &private },
-        if file["ownerQQ"].is_null() {
-            "未设置".to_string()
-        } else {
-            js_string(&file["ownerQQ"])
-        },
+        crate::config::owner_id(&file)
+            .map(|id| id.as_str().to_string())
+            .unwrap_or_else(|| "未设置".to_string()),
         if retired.is_empty() {
             String::new()
         } else {
@@ -1837,7 +1835,7 @@ mod tests {
             json!({
                 "ownerQQ": 7001,
                 "allow": { "groups": [42], "private": [7001] },
-                "socialV2": { "autoReplyCheckMs": 3000 }
+                "socialV2": { "initialPromptMaxChars": 3000 }
             }),
         );
         let initial = std::fs::read_to_string(root.0.join("config/config.json")).unwrap();
@@ -1845,7 +1843,7 @@ mod tests {
         let outcome = commit_page_config(&context, |ctx| {
             let base = raw_config_object(ctx).map_err(SocialError::into_http)?;
             let mut next = base.clone();
-            next["socialV2"]["autoReplyCheckMs"] = json!(5000);
+            next["socialV2"]["initialPromptMaxChars"] = json!(5000);
             let carried = json!({ "socialV2": { "reply": { "wakeQuietMs": 4500 } } });
             Ok(PageConfigWrite {
                 file: next,
@@ -1869,7 +1867,7 @@ mod tests {
             "before snapshot must precede settings.db write-back"
         );
         let after_json: Value = serde_json::from_str(&diff.after).unwrap();
-        assert_eq!(after_json["socialV2"]["autoReplyCheckMs"], 5000);
+        assert_eq!(after_json["socialV2"]["initialPromptMaxChars"], 5000);
         assert_eq!(after_json["socialV2"]["reply"]["wakeQuietMs"], 4500);
         assert!(
             serde_json::from_str::<Value>(&diff.before)

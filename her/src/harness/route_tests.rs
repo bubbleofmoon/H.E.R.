@@ -123,11 +123,21 @@ async fn reserved2_response_after_cap(response: String, recall: bool) -> (Rig, R
         Ok(())
     }).unwrap();
     let recalled = if recall {
-        let conn = crate::memory::open_ready_for_runtime(&rig.context).unwrap();
-        vec![crate::memory::write_memory(&conn, &crate::memory::MemoryInput {
-            owner_type: "session", owner_id: key, scope: "private", kind: "fact", subject: None,
-            content: "recalled fixture memory", tags: None, source: "fixture", importance: 0.5,
-        }).unwrap()]
+        let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+        vec![store
+            .for_reader(key)
+            .write(&crate::memory::NewMemory {
+                owner_type: "session",
+                scope: Some("private"),
+                kind: "fact",
+                subject: None,
+                content: "recalled fixture memory",
+                tags: None,
+                source: "fixture",
+                importance: 0.5,
+            })
+            .unwrap()
+            .id]
     } else {
         Vec::new()
     };
@@ -151,7 +161,7 @@ async fn reserved2_response_after_cap(response: String, recall: bool) -> (Rig, R
         media: Vec::new(), profile: "reserved2".into(),
         route: ModelRoute::for_conversation(&rig.context, &rig.cfg, key).unwrap(),
         deadline: Duration::from_secs(10),
-        tools: Tools::capture(&rig.context, &rig.cfg, "reserved2", key, &rig.generation).unwrap(),
+        tools: Tools::capture(&rig.context, &rig.cfg, crate::config::Mode::Reserved2, key, &rig.generation).unwrap(),
         limits: rig.limits(),
     }, TurnDelivery { reserved2_budget: Some(budget), recalled, ..Default::default() }).unwrap();
     let (_, result) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, turn.wait()) })
@@ -181,8 +191,18 @@ async fn ticket159_reserved2_harness_does_not_start_a_tool_after_the_cap() {
 async fn ticket159_reserved2_harness_late_first_response_does_not_count_recall() {
     let (rig, result) = reserved2_response_after_cap(text("late recalled answer"), true).await;
     assert_eq!(result, Err(DEADLINE_EXCEEDED.into()));
-    let conn = crate::memory::open_ready_for_runtime(&rig.context).unwrap();
-    let hits: i64 = conn.query_row("SELECT hits FROM memory", [], |row| row.get(0)).unwrap();
+    let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    let hits: i64 = crate::memory::recall(
+        &store.for_reader("private:8808"),
+        "recalled fixture memory",
+        None,
+        5,
+        &[],
+    )
+    .unwrap()
+    .iter()
+    .map(|h| h.hits)
+    .sum();
     assert_eq!(hits, 0, "a response rejected at the effective cap must not count recall");
 }
 
@@ -240,7 +260,7 @@ impl Rig {
                 // As the pipeline builds it (#162): every route test walks the conversation's order.
                 route: ModelRoute::for_conversation(&self.context, &self.cfg, "private:8808").unwrap(),
                 deadline: Duration::from_secs(20),
-                tools: Tools::capture(&self.context, &self.cfg, "closed-agent", "private:8808", &self.generation)
+                tools: Tools::capture(&self.context, &self.cfg, crate::config::Mode::ClosedAgent, "private:8808", &self.generation)
                     .unwrap(),
                 limits: self.limits(),
             })

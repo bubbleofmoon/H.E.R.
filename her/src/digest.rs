@@ -50,7 +50,7 @@ impl Hold for JobHold<'_> {
 
 /// Backlog the check task waits for: `contextPct` percent of the social evidence buffer.
 fn check_min_messages(cfg: &Value) -> usize {
-    let limit = cfg.pointer("/socialV2/context/recentLimit").and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(100) as f64;
+    let limit = crate::config::social_v2(cfg).context.recent_limit as f64;
     let pct = crate::settings::AUTO_FLUSH_CONTEXT_PCT.integer(cfg) as f64;
     ((limit * pct / 100.0).ceil() as usize).max(1)
 }
@@ -99,7 +99,11 @@ pub fn run(context: &RuntimeContext, def: &TaskDef, log: &mut RunHandle, cancel:
         Ok(model) => model,
         Err(error) => return failed(&format!("digest model unavailable: {}", error.0)),
     };
-    let digest = Digest::new(context, &cfg, model.as_ref());
+    let store = match crate::memory::open_store(context, &cfg) {
+        Ok(store) => store,
+        Err(_) => return failed("digest storage unavailable"),
+    };
+    let digest = Digest::new(context, &cfg, model.as_ref(), &store);
     let keys = match digest.conversations() {
         Ok(keys) => keys,
         Err(_) => return failed("digest evidence unavailable"),

@@ -32,6 +32,7 @@ mod wake_words;
 mod activity;
 mod feedback;
 mod wake;
+mod wake_sm;
 mod question;
 #[cfg(test)]
 mod wake_rate_tests;
@@ -82,6 +83,7 @@ mod release_store;
 mod update;
 use her_memory::parity_clock;
 mod config;
+mod mode;
 mod inbound;
 mod send_outbox;
 mod recorded_send;

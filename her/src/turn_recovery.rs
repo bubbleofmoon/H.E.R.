@@ -465,7 +465,7 @@ fn validity(context: &RuntimeContext, cfg: &Value, turn: &Turn) -> Result<(), St
     } else if turn.reason.starts_with("reserved") {
         crate::chat::allowed_key(cfg, &turn.key)
     } else {
-        crate::chat::allowed_in_mode(cfg, &crate::social_state::mode(context), &turn.key)
+        crate::chat::allowed_in_mode(cfg, crate::social_state::mode(context), &turn.key)
     };
     if !admitted {
         return Err("会话已不在允许范围内".to_string());
@@ -523,8 +523,8 @@ fn hand_back(journal: &Journal, keys: &[String]) {
 }
 
 fn allowed(context: &RuntimeContext, cfg: &Value, event: &Replayable) -> bool {
-    match crate::social_state::mode(context).as_str() {
-        "reserved2" => crate::social_state::inbound_admitted(cfg, &event.conversation),
+    match crate::social_state::mode(context) {
+        crate::config::Mode::Reserved2 => crate::social_state::inbound_admitted(cfg, &event.conversation),
         mode => crate::chat::allowed_in_mode(cfg, mode, &event.conversation),
     }
 }
@@ -1102,7 +1102,7 @@ impl Pass<'_> {
                 if keys.is_empty() {
                     continue;
                 }
-                if crate::social_state::mode(self.context) == "reserved"
+                if crate::social_state::mode(self.context) == crate::config::Mode::Reserved
                     && validity(self.context, self.cfg, turn).is_ok()
                 {
                     if Recorder::attach(self.context, &turn.id, &turn.key)
@@ -1553,6 +1553,7 @@ mod tests {
                     harness_prompt: String::new(),
                     cli_prompt: String::new(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: Some(10),
                     dispatch_wake: None,
@@ -1826,7 +1827,14 @@ mod tests {
             profile: mode.into(),
             route: crate::harness::ModelRoute::from_runtime(&context, &cfg).unwrap(),
             deadline: Duration::from_secs(10),
-            tools: crate::harness::Tools::capture(&context, &cfg, mode, key, &epoch).unwrap(),
+            tools: crate::harness::Tools::capture(
+                &context,
+                &cfg,
+                crate::config::Mode::parse(mode).expect("fixture mode"),
+                key,
+                &epoch,
+            )
+            .unwrap(),
             limits: crate::harness::Limits::from_config(&cfg),
         };
         store.admit(&request).unwrap();
@@ -1883,7 +1891,7 @@ mod tests {
             profile: "reserved2".into(),
             route: crate::harness::ModelRoute::from_runtime(&fx.context, &fx.cfg).unwrap(),
             deadline: Duration::from_secs(10),
-            tools: crate::harness::Tools::capture(&fx.context, &fx.cfg, "reserved2", "group:1", &generation).unwrap(),
+            tools: crate::harness::Tools::capture(&fx.context, &fx.cfg, crate::config::Mode::Reserved2, "group:1", &generation).unwrap(),
             limits: crate::harness::Limits::from_config(&fx.cfg),
         };
         fx.store.admit(&request).map(|_| ())
@@ -2143,11 +2151,10 @@ mod tests {
             .unwrap();
         crate::conversation_state::ConversationState::for_runtime(&fx_obs.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["sleepUntil"] = Value::Null;
-                wc["confirmedAt"] = json!(1);
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_sleep_until_null();
+                wc.set_confirmed_at(1);
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();
@@ -2169,11 +2176,10 @@ mod tests {
             .unwrap();
         crate::conversation_state::ConversationState::for_runtime(&fx_ok.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["sleepUntil"] = Value::Null;
-                wc["confirmedAt"] = json!(1);
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_sleep_until_null();
+                wc.set_confirmed_at(1);
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();
@@ -2270,12 +2276,11 @@ mod tests {
         let unclaimed_cutoff = crate::turn_ledger::now_ms() + 500;
         crate::conversation_state::ConversationState::for_runtime(&fx_unclaimed_abandoned.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["lastWakeAt"] = json!(unclaimed_cutoff - 10);
-                wc["confirmedAt"] = json!(unclaimed_cutoff + 100);
-                wc["sleepUntil"] = Value::Null;
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_last_wake_at(unclaimed_cutoff - 10);
+                wc.set_confirmed_at(unclaimed_cutoff + 100);
+                wc.set_sleep_until_null();
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();
@@ -2301,12 +2306,11 @@ mod tests {
         let resume_cutoff = crate::turn_ledger::now_ms() + 500;
         crate::conversation_state::ConversationState::for_runtime(&fx_prov_resume.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["lastWakeAt"] = json!(resume_cutoff - 10);
-                wc["confirmedAt"] = json!(1);
-                wc["sleepUntil"] = Value::Null;
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_last_wake_at(resume_cutoff - 10);
+                wc.set_confirmed_at(1);
+                wc.set_sleep_until_null();
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();
@@ -2338,12 +2342,11 @@ mod tests {
         let startup_cutoff = crate::turn_ledger::now_ms() + 500;
         crate::conversation_state::ConversationState::for_runtime(&fx_prov.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["lastWakeAt"] = json!(startup_cutoff - 10);
-                wc["confirmedAt"] = json!(1);
-                wc["sleepUntil"] = Value::Null;
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_last_wake_at(startup_cutoff - 10);
+                wc.set_confirmed_at(1);
+                wc.set_sleep_until_null();
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();
@@ -2384,12 +2387,11 @@ mod tests {
         let live_cutoff = crate::turn_ledger::now_ms() + 500;
         crate::conversation_state::ConversationState::for_runtime(&fx.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["lastWakeAt"] = json!(live_cutoff + 50);
-                wc["confirmedAt"] = json!(1);
-                wc["sleepUntil"] = Value::Null;
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_last_wake_at(live_cutoff + 50);
+                wc.set_confirmed_at(1);
+                wc.set_sleep_until_null();
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();

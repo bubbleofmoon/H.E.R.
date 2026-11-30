@@ -161,11 +161,16 @@ pub fn tool_list(cfg: &Value) -> Value {
 
 /// The model-visible snowluma-safe tools for the selected mode. DSH's shared server can
 /// serve several conversations, so without a bound key it offers the mode's union.
-pub(crate) fn discovered_tools(cfg: &Value, mode: Option<&str>, key: Option<&str>) -> Vec<Value> {
+pub(crate) fn discovered_tools(
+    cfg: &Value,
+    mode: Option<crate::config::Mode>,
+    key: Option<&str>,
+) -> Vec<Value> {
+    use crate::config::Mode;
     use crate::harness::profile::Profile;
 
     let mode = match mode {
-        Some("reserved") => "chat",
+        Some(Mode::Reserved) => Mode::Chat,
         Some(mode) => mode,
         None => return Vec::new(),
     };
@@ -175,14 +180,14 @@ pub(crate) fn discovered_tools(cfg: &Value, mode: Option<&str>, key: Option<&str
         }
         Profile::of_conversation(cfg, mode, key)
     } else {
-        let has_owner = !crate::chat::owner_qq(cfg).is_empty();
+        let has_owner = crate::config::owner_id(cfg).is_some();
         match mode {
-            "chat" if has_owner => Some(Profile::OwnerPrivate),
-            "chat" => Some(Profile::Chat),
-            "closed-agent" if has_owner => Some(Profile::ClosedAgent),
-            "reserved2" if has_owner => Some(Profile::Reserved2Owner),
-            "reserved2" => Some(Profile::Reserved2),
-            _ => None,
+            Mode::Chat if has_owner => Some(Profile::OwnerPrivate),
+            Mode::Chat => Some(Profile::Chat),
+            Mode::ClosedAgent if has_owner => Some(Profile::ClosedAgent),
+            Mode::Reserved2 if has_owner => Some(Profile::Reserved2Owner),
+            Mode::Reserved2 => Some(Profile::Reserved2),
+            Mode::Reserved | Mode::ClosedAgent => None,
         }
     };
     let Some(profile) = profile else {
@@ -195,7 +200,7 @@ pub(crate) fn discovered_tools(cfg: &Value, mode: Option<&str>, key: Option<&str
         .filter(|tool| {
             let name = tool["name"].as_str().unwrap_or_default();
             // The Admin agent's approved group send belongs to the harness interaction handler.
-            !(mode == "closed-agent" && name == "qq_send_group_message")
+            !(mode == Mode::ClosedAgent && name == "qq_send_group_message")
                 && profile.allows_tool(cfg, key, name)
         })
         .cloned()
@@ -212,22 +217,25 @@ pub fn call_tool(
     call_tool_with_source(name, args, context).map(|(text, _)| text).map_err(|(_, error)| error)
 }
 
-fn call_tool_with_source(
+fn memory_tool_action_name(name: &str) -> Result<&'static str, (u16, String)> {
+    match name {
+        "memory_write" => Ok("write"),
+        "memory_search" => Ok("search"),
+        "memory_index" => Ok("index"),
+        "memory_forget" => Ok("forget"),
+        "memory_acl" => Ok("acl"),
+        "settings_get" => Ok("settings-get"),
+        "settings_set" => Ok("settings-set"),
+        _ => Err((404, format!("未知工具：{name}"))),
+    }
+}
+
+fn format_tool_with_source(
     name: &str,
     args: &Value,
     context: &RuntimeContext,
+    source: Value,
 ) -> Result<(String, Value), (u16, String)> {
-    let action = match name {
-        "memory_write" => "write",
-        "memory_search" => "search",
-        "memory_index" => "index",
-        "memory_forget" => "forget",
-        "memory_acl" => "acl",
-        "settings_get" => "settings-get",
-        "settings_set" => "settings-set",
-        _ => return Err((404, format!("未知工具：{name}"))),
-    };
-    let source = crate::memory_actions::tool_action_with_status(context, action, args)?;
     let result = if matches!(name, "memory_search" | "memory_index") {
         let cfg = context.load_config().map_err(|error| (503, error.to_string()))?;
         crate::model_view::strip_chat_with_runtime(context, &source, &cfg)
@@ -236,6 +244,34 @@ fn call_tool_with_source(
     };
     let text = format_tool_result(name, args, &result).map_err(|error| (500, error))?;
     Ok((text, source))
+}
+
+fn call_tool_with_source(
+    name: &str,
+    args: &Value,
+    context: &RuntimeContext,
+) -> Result<(String, Value), (u16, String)> {
+    let action = memory_tool_action_name(name)?;
+    let source = crate::memory_actions::tool_action_with_status(context, action, args)?;
+    format_tool_with_source(name, args, context, source)
+}
+
+fn call_tool_with_source_and_store(
+    name: &str,
+    args: &Value,
+    context: &RuntimeContext,
+    cfg: &Value,
+    turn_store: &crate::harness::TurnMemoryStore,
+) -> Result<(String, Value), (u16, String)> {
+    let action = memory_tool_action_name(name)?;
+    turn_store
+        .ensure_open(context, cfg)
+        .map_err(|e| (500, format!("打开记忆库失败：{e}")))?;
+    let prepared = crate::memory_actions::prepare_tool_action(context, action, args, false)?;
+    let source = turn_store.with_opened(|store| {
+        crate::memory_actions::execute_tool_action_with_store(context, store, prepared)
+    })?;
+    format_tool_with_source(name, args, context, source)
 }
 
 /// Render generated IDs/counters only after filtering the structured chat fields.
@@ -563,6 +599,63 @@ pub(crate) fn call_prepared_recorded(name: &str, args: &Value, context: &Runtime
     call_prepared_inner(name, args, context, true)
 }
 
+/// Canonical harness memory tool dispatch reusing the turn's shared `MemoryStore`.
+pub(crate) fn call_prepared_recorded_with_store(
+    name: &str,
+    args: &Value,
+    context: &RuntimeContext,
+    cfg: &Value,
+    turn_store: &crate::harness::TurnMemoryStore,
+) -> Value {
+    format_memory_tool_outcome(
+        name,
+        args,
+        true,
+        call_tool_with_source_and_store(name, args, context, cfg, turn_store),
+    )
+}
+
+fn format_memory_tool_outcome(
+    name: &str,
+    args: &Value,
+    recorded: bool,
+    result: Result<(String, Value), (u16, String)>,
+) -> Value {
+    match result {
+        Ok((text, source)) => {
+            let mut outcome = text_outcome(text, false);
+            if recorded && name.starts_with("memory_") {
+                // Only formatter inputs: never persist the bound agent token or arbitrary arguments.
+                let args: serde_json::Map<String, Value> = ["id", "action"]
+                    .into_iter()
+                    .filter_map(|key| args.get(key).map(|value| (key.into(), value.clone())))
+                    .collect();
+                outcome["_meta"] =
+                    json!({"herMemoryResult":{"v":1,"name":name,"args":args,"data":source}});
+            }
+            outcome
+        }
+        Err((status, error)) => {
+            let prefix = match name {
+                "memory_write" => "写入失败",
+                "memory_search" => "检索失败",
+                "memory_forget" => "删除失败",
+                "memory_acl" => "权限操作失败",
+                "settings_set" => "改配置失败",
+                _ => "读取失败",
+            };
+            let class = if (400..500).contains(&status) {
+                "refusal"
+            } else {
+                "error"
+            };
+            let mut outcome = text_outcome(format!("{prefix}：{error}"), true);
+            outcome["structuredContent"] = json!({"class": class});
+            outcome
+        }
+    }
+}
+
 fn call_prepared_inner(name: &str, args: &Value, context: &RuntimeContext, recorded: bool) -> Value {
     if name.starts_with("qq_") {
         let outcome = if recorded {
@@ -580,32 +673,7 @@ fn call_prepared_inner(name: &str, args: &Value, context: &RuntimeContext, recor
         }
         return result;
     }
-    match call_tool_with_source(name, args, context) {
-        Ok((text, source)) => {
-            let mut outcome = text_outcome(text, false);
-            if recorded && name.starts_with("memory_") {
-                // Only formatter inputs: never persist the bound agent token or arbitrary arguments.
-                let args: serde_json::Map<String, Value> = ["id", "action"].into_iter()
-                    .filter_map(|key| args.get(key).map(|value| (key.into(), value.clone()))).collect();
-                outcome["_meta"] = json!({"herMemoryResult":{"v":1,"name":name,"args":args,"data":source}});
-            }
-            outcome
-        },
-        Err((status, error)) => {
-            let prefix = match name {
-                "memory_write" => "写入失败",
-                "memory_search" => "检索失败",
-                "memory_forget" => "删除失败",
-                "memory_acl" => "权限操作失败",
-                "settings_set" => "改配置失败",
-                _ => "读取失败",
-            };
-            let class = if (400..500).contains(&status) { "refusal" } else { "error" };
-            let mut outcome = text_outcome(format!("{prefix}：{error}"), true);
-            outcome["structuredContent"] = json!({"class": class});
-            outcome
-        }
-    }
+    format_memory_tool_outcome(name, args, recorded, call_tool_with_source(name, args, context))
 }
 
 /// stdio JSON-RPC loop bound to an explicit runtime context. Requests run concurrently (a long
@@ -620,7 +688,7 @@ pub fn serve(context: &RuntimeContext) -> std::io::Result<()> {
         };
         let mode = crate::social_state::mode_checked(&discovery_context).ok();
         let key = key.trim();
-        discovered_tools(&cfg, mode.as_deref(), (!key.is_empty()).then_some(key))
+        discovered_tools(&cfg, mode, (!key.is_empty()).then_some(key))
     });
     let context = context.clone();
     let dispatch: ToolDispatch = Arc::new(move |name, arguments| {

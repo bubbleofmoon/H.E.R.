@@ -33,9 +33,10 @@ pub(super) fn admitted_conversations(cfg: &Value) -> Vec<String> {
                 .filter_map(move |id| crate::settings::canonical_conversation(&format!("{kind}:{id}")))
         })
         .collect();
-    let owner = format!("private:{}", crate::chat::owner_qq(cfg));
-    if crate::settings::conversation_admitted(cfg, &owner) && crate::settings::canonical_conversation(&owner).as_deref() == Some(owner.as_str()) {
-        keys.push(owner);
+    if let Some(owner) = crate::config::owner_id(cfg).map(|id| id.conversation_key()) {
+        if crate::settings::conversation_admitted(cfg, &owner) {
+            keys.push(owner);
+        }
     }
     keys.sort();
     keys.dedup();

@@ -100,20 +100,33 @@ pub struct Driver {
     pub preempted: Option<String>,
     /// 最近一次被唤醒限频压住的记录 (时刻, 重试间隔)，用于日志/对拍取证。
     pub last_rate_limited: Option<(i64, i64)>,
+    /// Last persisted wake configuration marker adopted into this driver (`wake_sm`).
+    pub(crate) adopted_wake: Option<crate::wake_sm::AdoptedWakeMarker>,
 }
 
 impl Driver {
     /// Refresh actual ingress/read/send outcomes, never infer a send from model text.
     pub fn refresh_observed_state(&mut self, conv: &serde_json::Value, now: i64) {
         let previous_reply = self.sched.last_ai_reply_at;
-        self.unread_seqs = crate::conversation_state::Conversation::from_value(conv)
+        let parsed = crate::conversation_state::Conversation::from_value(conv);
+        self.unread_seqs = parsed
+            .as_ref()
             .map(|c| c.unread().iter().filter_map(|m| m.raw_i64_seq()).collect())
             .unwrap_or_default();
         self.sched.last_unread_seq = conv["lastUnreadSeq"].as_i64().unwrap_or(0);
-        self.sched.wake_times=conv["wakeTimes"].as_array().map(|a|a.iter().filter_map(|v|v.as_i64()).collect()).unwrap_or_default();
+        if let Some(c) = parsed.as_ref() {
+            let lc = c.wake_lifecycle();
+            self.sched.wake_times = lc.wake_times();
+            self.sched.directed_wake_times = lc.directed_wake_times();
+            self.sched.last_ai_reply_at = lc.last_ai_reply_at();
+            self.sched.engaged_at = lc.engaged_at();
+        } else {
+            self.sched.wake_times = Vec::new();
+            self.sched.directed_wake_times = Vec::new();
+            self.sched.last_ai_reply_at = 0;
+            self.sched.engaged_at = 0;
+        }
         self.sched.last_incoming_at = conv["lastIncomingAt"].as_i64().unwrap_or(0);
-        self.sched.last_ai_reply_at = conv["lastAiReplyAt"].as_i64().unwrap_or(0);
-        self.sched.engaged_at = conv["engagedAt"].as_i64().unwrap_or(0);
         self.recent_self = conv["recentMessages"].as_array().map(|a| a.iter().filter(|m| m["isSelf"] == true).map(|m| SelfMessage {
             at_ms:m["time"].as_i64().unwrap_or(0), text:m["text"].as_str().unwrap_or("").to_string()
         }).filter(|m| now - m.at_ms < 3_600_000).collect()).unwrap_or_default();
@@ -132,7 +145,12 @@ impl Driver {
             pending_thoughts: 0,
             preempted: None,
             last_rate_limited: None,
+            adopted_wake: None,
         }
+    }
+
+    pub(crate) fn mark_wake_adopted(&mut self, record: &crate::conversation_state::WakeConfigRecord) {
+        self.adopted_wake = Some(crate::wake_sm::AdoptedWakeMarker::from_record(record));
     }
 
     /// xorshift64*：确定性、够用，离线重放两次跑出来一样。
@@ -429,12 +447,13 @@ pub fn scheduler_from_state(
     cfg: wake::WakeCfg,
     session: &serde_json::Value,
 ) -> WakeScheduler {
-    let wc = wake_config_from_json(session.get("wakeConfig"));
+    let parsed = crate::conversation_state::Conversation::from_value(session);
+    let wc = parsed
+        .as_ref()
+        .and_then(|c| c.wake_config())
+        .map(crate::conversation_state::WakeConfigRecord::to_wake_config)
+        .unwrap_or_else(|| wake_config_from_json(session.get("wakeConfig")));
     let mut s = WakeScheduler::new(cfg, wc);
-    s.last_ai_reply_at = session
-        .get("lastAiReplyAt")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
     s.last_incoming_at = session
         .get("lastIncomingAt")
         .and_then(|v| v.as_i64())
@@ -443,101 +462,28 @@ pub fn scheduler_from_state(
         .get("lastUnreadSeq")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    s.wake_times = session["wakeTimes"].as_array().map(|a| a.iter().filter_map(|v|v.as_i64()).collect()).unwrap_or_default();
+    if let Some(c) = parsed.as_ref() {
+        let lc = c.wake_lifecycle();
+        s.last_ai_reply_at = lc.last_ai_reply_at();
+        s.wake_times = lc.wake_times();
+        s.directed_wake_times = lc.directed_wake_times();
+    }
     s
-}
-
-/// Marker of a conversation's persisted wake settings that the live hub compares with the state
-/// file: what a running driver consumes (`WakeConfig`) plus `confirmedAt`, and the last non-null
-/// `sleepUntil`. A refreshed default (JS `refreshDefaultWakeConfigV2`) changes the settings and
-/// keeps `confirmedAt`, so the timestamp alone cannot be the signal; counters the bridge bumps
-/// itself (`wakeCount`, `lastWakeAt`, `noActionCount`) are not part of it. The bridge also writes
-/// `sleepUntil` itself: a claimed finite wake consumes it (null) and a refused dispatch restores
-/// the previous value. Neither is a settings change; the driver already cleared its own deadline
-/// at dispatch and must not re-adopt (and so re-fire) a restored deadline ahead of the retry backoff.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WakeSync {
-    settings: u64,
-    deadline: Option<String>,
-}
-
-impl WakeSync {
-    pub fn of(wake_config: &serde_json::Value) -> Self {
-        use std::hash::{Hash, Hasher};
-        let mut config = wake_config_from_json(Some(wake_config));
-        let deadline = config.sleep_until.take();
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{config:?}").hash(&mut hasher);
-        wake_config.get("confirmedAt").and_then(|v| v.as_i64()).unwrap_or(0).hash(&mut hasher);
-        WakeSync { settings: hasher.finish(), deadline }
-    }
-
-    /// `Some(next)` when the running driver must adopt `wake_config`, which also holds when
-    /// nothing was seen yet; `next` replaces the marker.
-    pub fn changed(seen: Option<&WakeSync>, wake_config: &serde_json::Value) -> Option<WakeSync> {
-        let next = WakeSync::of(wake_config);
-        let Some(seen) = seen else { return Some(next) };
-        let moved = next.settings != seen.settings
-            || next.deadline.as_ref().is_some_and(|deadline| seen.deadline.as_ref() != Some(deadline));
-        moved.then_some(next)
-    }
 }
 
 pub fn wake_config_from_json(v: Option<&serde_json::Value>) -> WakeConfig {
     let Some(v) = v else {
         return WakeConfig::default();
     };
-    let tr = v.get("triggers").cloned().unwrap_or_else(|| serde_json::json!({}));
-    let b = |name: &str| tr.get(name).and_then(|x| x.as_bool()).unwrap_or(false);
-    WakeConfig {
-        mode_active: v.get("mode").and_then(|m| m.as_str()) == Some("active"),
-        infinite: v.get("infinite").and_then(|x| x.as_bool()).unwrap_or(true),
-        sleep_until: v
-            .get("sleepUntil")
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string()),
-        at_mention: b("atMention"),
-        name_mention: b("nameMention"),
-        question_boolean: b("question"),
-        poke: b("poke"),
-        any_message: b("anyMessage"),
-        probability: tr.get("probability").and_then(|x| x.as_f64()).unwrap_or(0.0),
-        keywords: tr
-            .get("keywords")
-            .and_then(|x| x.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|k| k.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        speaker_ids: tr
-            .get("speakerIds")
-            .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|k| k.as_i64()).collect())
-            .unwrap_or_default(),
-        batch_window_ms: v.get("batchWindowMs").and_then(|x| x.as_i64()),
-    }
+    crate::conversation_state::WakeConfigRecord::from_value(v)
+        .map(|wc| wc.to_wake_config())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wake::WakeCfg;
-
-    #[test]
-    fn wake_sync_ignores_the_bridges_own_deadline_consume_and_restore_but_not_a_new_deadline() {
-        let wc = |sleep: serde_json::Value, count: i64| serde_json::json!({"mode":"diving","infinite":false,"sleepUntil":sleep,"triggers":{"atMention":true},"confirmedAt":5,"wakeCount":count});
-        let d1 = serde_json::json!("2020-01-01T00:00:00.000Z");
-        let seen = WakeSync::of(&wc(d1.clone(), 0));
-        assert!(WakeSync::changed(Some(&seen), &wc(d1.clone(), 3)).is_none(), "counters are not settings");
-        assert!(WakeSync::changed(Some(&seen), &wc(serde_json::Value::Null, 3)).is_none(), "claim consumed the deadline");
-        assert!(WakeSync::changed(Some(&seen), &wc(d1.clone(), 0)).is_none(), "refused dispatch restored the deadline");
-        let refreshed = WakeSync::changed(Some(&seen), &wc(serde_json::json!("2030-01-01T00:00:00.000Z"), 0));
-        assert!(refreshed.is_some(), "a refreshed default carries a new deadline");
-        assert!(WakeSync::changed(Some(&seen), &serde_json::json!({"mode":"active","infinite":false,"sleepUntil":d1,"triggers":{"atMention":true},"confirmedAt":5})).is_some());
-        assert!(WakeSync::changed(None, &wc(serde_json::Value::Null, 0)).is_some(), "nothing seen yet");
-    }
 
     #[test]
     fn proactive_deadline_survives_ordinary_batch_dispatch() {
@@ -559,6 +505,8 @@ mod tests {
             batch_window_ms: 1500,
             max_wake_per_minute: 0,
             max_wake_per_hour: 0,
+            directed_max_wake_per_minute: 0,
+            directed_max_wake_per_hour: 0,
             ..Default::default()
         };
         Driver::new(WakeScheduler::new(cfg, WakeConfig::default()), 42)

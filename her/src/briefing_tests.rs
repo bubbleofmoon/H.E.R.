@@ -34,8 +34,8 @@ fn layered_wake_fixture(label: &str, identity: bool) -> (FixtureRoot, RuntimeCon
     (root, context, cfg)
 }
 
-/// Serve `n` wake message packets from the console route; returns the context that knows the port.
-fn serve_packets(context: &RuntimeContext, n: usize) -> (RuntimeContext, std::thread::JoinHandle<()>) {
+/// Serve `n` console HTTP requests (for MCP tool calls); wake assembly uses `InMemoryWakeSnapshot` unless testing HTTP transport.
+fn serve_console_requests(context: &RuntimeContext, n: usize) -> (RuntimeContext, std::thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let context = context.clone().with_console_port(listener.local_addr().unwrap().port());
     let (served, served_cfg) = (context.clone(), context.load_config().unwrap());
@@ -62,9 +62,7 @@ fn section(text: &str, name: &str) -> String {
 fn dsh_wake_snapshot_applies_model_view_strip() {
     let (_root, context, mut cfg) = layered_wake_fixture("wake snapshot strip", true);
     cfg["socialV2"]["context"]["stripFromModelText"] = json!(["v0.2.1", "不必再重复拉取列表"]);
-    let (context, server) = serve_packets(&context, 1);
     let rendered = wake(&context, &cfg, "rpc-snapshot-strip");
-    server.join().unwrap();
 
     let (_, snapshot) = rendered.text.rsplit_once("【本次消息快照】\n").unwrap();
     let (packet, guidance) = snapshot.split_once('\n').unwrap();
@@ -73,6 +71,52 @@ fn dsh_wake_snapshot_applies_model_view_strip() {
     assert_eq!(packet["readThroughSeq"], 1);
     assert!(guidance.contains("下方已附带当前最新对话记录"));
     assert!(!guidance.contains("不必再重复拉取列表"), "snapshot guidance retained the configured strip literal");
+}
+
+#[test]
+fn numeric_strip_entry_keeps_read_through_seq_and_message_seq_intact() {
+    let (_root, context, mut cfg) = layered_wake_fixture("wake numeric strip", true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["12"]);
+    let mut state = context.read_social_state().unwrap();
+    let unread: Vec<Value> = (1..=12)
+        .map(|seq| {
+            let text = if seq == 12 { "12点见，验证码12".to_string() } else { format!("消息{seq}") };
+            json!({"seq": seq, "sender": "甲", "userId": "1001", "text": text, "time": 1_000 + seq, "isSelf": false})
+        })
+        .collect();
+    state["conversations"][KEY]["unread"] = Value::Array(unread);
+    state["conversations"][KEY]["lastUnreadSeq"] = json!(12);
+    state["conversations"][KEY]["lastReadThroughSeq"] = json!(0);
+    context
+        .write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes())
+        .unwrap();
+
+    let snapshot = crate::briefing::InMemoryWakeSnapshot::from_runtime(&context, &cfg);
+    let rendered = crate::briefing::assemble_test_wake(&crate::briefing::WakeRequest {
+        context: &context,
+        cfg: &cfg,
+        key: KEY,
+        sid: "sid-18",
+        alert_epoch: "epoch-18",
+        token: "epoch-18",
+        turn_id: "rpc-numeric-strip",
+        receipt_id: "rpc-numeric-strip",
+        reason: "atMention",
+        prebuilt: "",
+        include_token: true,
+        snapshot: &snapshot,
+        memory_store: None,
+    })
+    .unwrap();
+
+    let (_, snapshot_block) = rendered.text.rsplit_once("【本次消息快照】\n").unwrap();
+    let (packet, _) = snapshot_block.split_once('\n').unwrap();
+    let packet: Value = serde_json::from_str(packet).unwrap();
+    assert_eq!(packet["readThroughSeq"], 12, "numeric strip entry must keep readThroughSeq intact: {packet}");
+    let last = &packet["messages"][11];
+    assert_eq!(last["seq"], 12, "numeric strip entry must keep message seq intact: {last}");
+    assert_eq!(last["text"], "【已隐藏】点见，验证码【已隐藏】", "chat text must still strip numeric entry: {last}");
 }
 
 #[test]
@@ -92,7 +136,6 @@ fn wake_bookkeeping_stays_out_of_model_output_and_tool_input() {
     }
     context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
 
-    let (context, server) = serve_packets(&context, 7);
     let _ = wake(&context, &cfg, "rpc-bookkeeping-full");
     crate::prompt::deliver_test_wake(&context, KEY, "sid-18", "epoch-18", "rpc-bookkeeping-full", 1).unwrap();
     let delta = wake(&context, &cfg, "rpc-bookkeeping-delta");
@@ -102,6 +145,7 @@ fn wake_bookkeeping_stays_out_of_model_output_and_tool_input() {
         }
     };
 
+    let (context, server) = serve_console_requests(&context, 5);
     let args = json!({"key": KEY, "token": "epoch-18"});
     let prompt = crate::mcp::call_prepared("qq_get_prompt", &args, &context);
     let social = crate::mcp::call_prepared_recorded("qq_social_state", &args, &context);
@@ -151,9 +195,7 @@ fn wake_bookkeeping_stays_out_of_model_output_and_tool_input() {
 #[test]
 fn every_briefing_section_belongs_to_its_memory_layer_and_the_wake_reports_counts() {
     let (_root, context, cfg) = layered_wake_fixture("layers assigned", true);
-    let (context, server) = serve_packets(&context, 1);
     let w = wake(&context, &cfg, "rpc-18");
-    server.join().unwrap();
     assert!(section(&w.text, "identity").contains("小鲸鱼"), "{}", w.text);
     assert!(section(&w.text, "operator").contains("层级背景丁"), "{}", w.text);
     assert!(section(&w.text, "impressions").contains("层级印象丙"), "impressions are Relationship's own section:\n{}", w.text);
@@ -169,7 +211,6 @@ fn every_briefing_section_belongs_to_its_memory_layer_and_the_wake_reports_count
 #[test]
 fn under_budget_pressure_material_is_cut_first_then_conversation_and_identity_relationship_never() {
     let (_root, context, mut cfg) = layered_wake_fixture("layers cut order", true);
-    let (context, server) = serve_packets(&context, 2);
     // Identity is over a 1-token budget; the overflow takes all of Material's 10 tokens first.
     cfg["memory"]["layers"] = json!({"identityTokens":1,"materialTokens":10});
     let w = wake(&context, &cfg, "rpc-18a");
@@ -180,7 +221,6 @@ fn under_budget_pressure_material_is_cut_first_then_conversation_and_identity_re
     // Budgets are runtime configuration: the next wake reads the edited value.
     cfg["memory"]["layers"] = json!({"conversationTokens":1});
     let w = wake(&context, &cfg, "rpc-18b");
-    server.join().unwrap();
     for gone in ["层级话题甲", "层级想法乙", "参与参考基准"] {
         assert!(!w.text.contains(gone), "conversation is cut: {gone}\n{}", w.text);
     }
@@ -194,10 +234,8 @@ fn under_budget_pressure_material_is_cut_first_then_conversation_and_identity_re
 fn a_wake_with_an_empty_identity_raises_the_owner_alert_once_per_generation() {
     let (_root, context, mut cfg) = layered_wake_fixture("layers empty identity", false);
     cfg.as_object_mut().unwrap().remove("ownerQQ"); // the alert is only logged: no owner message from a unit test
-    let (context, server) = serve_packets(&context, 2);
     let first = wake(&context, &cfg, "rpc-18c");
     let again = wake(&context, &cfg, "rpc-18d");
-    server.join().unwrap();
     assert_eq!(first.layers.identity, 0, "{}", first.text);
     assert_eq!(first.alerted, vec![crate::briefing::Layer::Identity]);
     assert!(again.alerted.is_empty(), "one alert per conversation and session generation");
@@ -208,9 +246,7 @@ fn redaction_marks_the_nickname_and_preserves_the_identity_and_id() {
     let (_root, context, mut cfg) = layered_wake_fixture("layers stripped identity", true);
     cfg.as_object_mut().unwrap().remove("ownerQQ"); // the alert is only logged: no owner message from a unit test
     cfg["socialV2"]["context"]["stripFromModelText"] = json!(["小鲸鱼", "9001"]);
-    let (context, server) = serve_packets(&context, 1);
     let w = wake(&context, &cfg, "rpc-18e");
-    server.join().unwrap();
     assert!(w.text.contains("【已隐藏】") && w.text.contains("QQ 9001"), "{}", w.text);
     assert_eq!(w.layers.identity, 1);
     assert!(w.alerted.is_empty());
@@ -244,9 +280,7 @@ fn a_redacted_operator_field_retains_the_relationship_item() {
     let operator = crate::initial_prompts::format_injection(&context, &cfg, KEY);
     assert!(operator.contains("层级背景丁"), "{operator}");
     cfg["socialV2"]["context"]["stripFromModelText"] = json!(["层级背景丁"]);
-    let (context, server) = serve_packets(&context, 1);
     let w = wake(&context, &cfg, "rpc-18f");
-    server.join().unwrap();
     assert!(!w.text.contains("层级背景丁"), "the redaction must cover the operator text:\n{}", w.text);
     assert!(w.text.contains("层级印象丙"), "{}", w.text);
     assert!(w.text.contains("【已隐藏】") && w.text.contains("管理员预置"));
@@ -262,9 +296,7 @@ fn a_redacted_slang_field_retains_the_conversation_item() {
     let slang = crate::slang::build_context(&crate::slang::load_entries_for_runtime(&context), None);
     assert!(slang.contains("层级黑话戊"), "{slang}");
     cfg["socialV2"]["context"]["stripFromModelText"] = json!(["层级黑话戊"]);
-    let (context, server) = serve_packets(&context, 1);
     let w = wake(&context, &cfg, "rpc-18g");
-    server.join().unwrap();
     assert!(!w.text.contains("层级黑话戊"), "the redaction must cover the slang text:\n{}", w.text);
     assert!(w.text.contains("【已隐藏】：层级含义己"));
     assert_eq!(w.layers.conversation, 4);
@@ -278,13 +310,370 @@ fn a_redacted_recall_retains_the_material_item_and_its_id() {
     let block = crate::prompt::recall_block_with_runtime(&context, &cfg, &state["conversations"][KEY], KEY);
     assert!(block.contains("层级材料戊"), "{block}");
     cfg["socialV2"]["context"]["stripFromModelText"] = json!(["层级材料戊"]);
-    let (context, server) = serve_packets(&context, 1);
     let w = wake(&context, &cfg, "rpc-18h");
-    server.join().unwrap();
     assert!(!w.text.contains("层级材料戊"), "the redaction must cover the recall block:\n{}", w.text);
     assert!(w.text.contains("【已隐藏】"));
     assert_eq!(w.layers.material, 1);
     assert_eq!(w.recalled.len(), 1);
     let record = crate::session_map::context_record(&context, KEY, "sid-18", "epoch-18").unwrap();
     assert_eq!(record["pending"]["recalled"], json!(w.recalled));
+}
+
+#[test]
+fn single_pass_blacklist_keeps_one_consistent_view_across_sections_and_snapshot() {
+    let (_root, context, mut cfg) = layered_wake_fixture("single pass blacklist", true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    context
+        .write_atomic(
+            RuntimeArea::Config,
+            "model-text-blacklist.json",
+            br#"{"strip":["OLD_SECRET"]}"#,
+        )
+        .unwrap();
+    let mut state = context.read_social_state().unwrap();
+    state["conversations"][KEY]["unread"] = json!([{
+        "seq": 1,
+        "sender": "甲",
+        "userId": "1001",
+        "text": "OLD_SECRET and NEW_SECRET",
+        "time": 1_000,
+        "isSelf": false
+    }]);
+    state["conversations"][KEY]["activeTopics"] =
+        json!([{"text": "OLD_SECRET topic NEW_SECRET", "lastMentionAt": 1_000}]);
+    context
+        .write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes())
+        .unwrap();
+
+    let mutator = context.clone();
+    crate::prompt::AFTER_SECTIONS.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            mutator
+                .write_atomic(
+                    RuntimeArea::Config,
+                    "model-text-blacklist.json",
+                    br#"{"strip":["NEW_SECRET"]}"#,
+                )
+                .unwrap();
+        }))
+    });
+    let rendered = wake(&context, &cfg, "rpc-single-pass-blacklist");
+
+    let memory = section(&rendered.text, "memory");
+    assert!(
+        !memory.contains("OLD_SECRET") && memory.contains("NEW_SECRET"),
+        "sections used the initial blacklist: {memory}"
+    );
+    let (_, snapshot) = rendered.text.rsplit_once("【本次消息快照】\n").unwrap();
+    let (packet, _) = snapshot.split_once('\n').unwrap();
+    let packet: Value = serde_json::from_str(packet).unwrap();
+    assert_eq!(
+        packet["messages"][0]["text"], "【已隐藏】 and NEW_SECRET",
+        "the whole wake must use one blacklist snapshot without re-reading mid-wake: {packet}"
+    );
+}
+
+#[test]
+fn console_http_wake_snapshot_transport_applies_single_pass_blacklist() {
+    let (_root, context, mut cfg) = layered_wake_fixture("console http snapshot transport", true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    context
+        .write_atomic(
+            RuntimeArea::Config,
+            "model-text-blacklist.json",
+            br#"{"strip":["OLD_HTTP_SECRET"]}"#,
+        )
+        .unwrap();
+    let mut state = context.read_social_state().unwrap();
+    state["conversations"][KEY]["unread"] = json!([{
+        "seq": 1,
+        "sender": "甲",
+        "userId": "1001",
+        "text": "OLD_HTTP_SECRET and NEW_HTTP_SECRET",
+        "time": 1_000,
+        "isSelf": false
+    }]);
+    context
+        .write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes())
+        .unwrap();
+
+    let turn = crate::turn_ledger::Recorder::begin_reserved2(
+        &context,
+        KEY,
+        "harness",
+        "atMention",
+        &crate::send_outbox::token_epoch("epoch-18"),
+        &[],
+    )
+    .unwrap();
+    let now = crate::turn_ledger::now_ms();
+    let budget = crate::wake::turn_budget(&cfg);
+    let deadline = now + budget.hard_cap_ms;
+    turn.set_budget(now, deadline, budget.hard_cap_ms, deadline).unwrap();
+
+    let (context, server) = serve_console_requests(&context, 1);
+    let mutator = context.clone();
+    crate::prompt::AFTER_SECTIONS.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            mutator
+                .write_atomic(
+                    RuntimeArea::Config,
+                    "model-text-blacklist.json",
+                    br#"{"strip":["NEW_HTTP_SECRET"]}"#,
+                )
+                .unwrap();
+        }))
+    });
+    let mut record = crate::briefing_delivery::fresh(KEY, "epoch-18");
+    let http_snapshot = crate::briefing::ConsoleHttpWakeSnapshot {
+        context: &context,
+        cfg: &cfg,
+    };
+    let rendered = crate::briefing::assemble_wake(
+        &crate::briefing::WakeRequest {
+            context: &context,
+            cfg: &cfg,
+            key: KEY,
+            sid: "sid-18",
+            alert_epoch: "epoch-18",
+            token: "epoch-18",
+            turn_id: &turn.id,
+            receipt_id: &turn.id,
+            reason: "atMention",
+            prebuilt: "",
+            include_token: true,
+            snapshot: &http_snapshot,
+            memory_store: None,
+        },
+        &mut record,
+    )
+    .unwrap();
+    server.join().unwrap();
+    turn.end("completed", "http transport test").unwrap();
+
+    let (_, snapshot) = rendered.text.rsplit_once("【本次消息快照】\n").unwrap();
+    let (packet, _) = snapshot.split_once('\n').unwrap();
+    let packet: Value = serde_json::from_str(packet).unwrap();
+    assert_eq!(
+        packet["messages"][0]["text"],
+        "【已隐藏】 and NEW_HTTP_SECRET",
+        "ConsoleHttpWakeSnapshot must use the single-pass blacklist overlay: {packet}"
+    );
+}
+
+#[test]
+fn preview_recall_honors_the_same_layer_budgets_as_wake_assembly() {
+    let (_root, context, mut cfg) = layered_wake_fixture("preview honors budgets", true);
+    cfg["memory"]["layers"] = json!({"identityTokens": 1, "materialTokens": 10});
+    let state = context.read_social_state().unwrap();
+    let block = crate::prompt::recall_block_with_runtime(&context, &cfg, &state["conversations"][KEY], KEY);
+    assert!(
+        !block.contains("层级材料戊"),
+        "preview must apply the same layer budget cut as wake assembly:\n{block}"
+    );
+}
+
+#[test]
+fn preview_wake_shares_delta_fallback_alert_and_recall_rules_without_receipts_or_hits() {
+    let (_root, context, mut cfg) = layered_wake_fixture("preview shares rules", false);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["v0.2.1"]);
+    let conn = crate::memory::open_for_runtime(&context).unwrap();
+    let hits = || -> i64 {
+        conn.query_row("SELECT SUM(hits) FROM memory", [], |row| row.get(0)).unwrap()
+    };
+
+    let preview_snapshot = crate::briefing::PreviewWakeSnapshot {
+        context: &context,
+        cfg: &cfg,
+        conversation: None,
+    };
+    let preview = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+        context: &context,
+        cfg: &cfg,
+        key: KEY,
+        reason: "atMention",
+        prebuilt: "",
+        conversation: None,
+        include_token: true,
+        redact_model_view: true,
+        snapshot: &preview_snapshot,
+        recall_store: None,
+    })
+    .unwrap();
+    assert!(preview.full);
+    assert_eq!(preview.alerted, vec![crate::briefing::Layer::Identity]);
+    assert_eq!(preview.recalled.len(), 1);
+    assert!(preview.text.contains("deepseek-v4.1-flash 【已隐藏】"));
+    assert_eq!(hits(), 0, "preview must never count recall hits");
+    assert_eq!(
+        agent::receipts_for(&context, KEY, &context.read_social_state().unwrap()["conversations"][KEY]),
+        Vec::<i64>::new(),
+        "preview must never grant snapshot receipts"
+    );
+    let rec_before = crate::session_map::context_record(&context, KEY, "sid-18", "epoch-18").unwrap();
+    assert!(rec_before["pending"].is_null() && rec_before["installed"].is_null());
+
+    // Deliver a wake through the assembler, then confirm preview switches to delta and skips held recall.
+    let w1 = wake(&context, &cfg, "rpc-preview-1");
+    assert_eq!(w1.alerted, vec![crate::briefing::Layer::Identity]);
+    crate::prompt::deliver_test_wake(&context, KEY, "sid-18", "epoch-18", "rpc-preview-1", 1).unwrap();
+    let delta_preview = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+        context: &context,
+        cfg: &cfg,
+        key: KEY,
+        reason: "atMention",
+        prebuilt: "",
+        conversation: None,
+        include_token: true,
+        redact_model_view: true,
+        snapshot: &preview_snapshot,
+        recall_store: None,
+    })
+    .unwrap();
+    assert!(!delta_preview.full, "preview must switch to delta after delivered wake");
+    assert!(delta_preview.recalled.is_empty(), "preview must skip memories already held in this generation");
+    assert_eq!(hits(), 0, "delta preview must never count recall hits");
+
+    // A history gap in this generation switches preview back to full fallback while keeping held recall.
+    crate::session_map::update_context(&context, KEY, "sid-18", "epoch-18", |r| {
+        crate::briefing_delivery::history_gap(r, 5);
+    })
+    .unwrap();
+    let gap_preview = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+        context: &context,
+        cfg: &cfg,
+        key: KEY,
+        reason: "atMention",
+        prebuilt: "",
+        conversation: None,
+        include_token: true,
+        redact_model_view: true,
+        snapshot: &preview_snapshot,
+        recall_store: None,
+    })
+    .unwrap();
+    assert!(gap_preview.full, "history gap must trigger full fallback in preview");
+    assert!(gap_preview.recalled.is_empty(), "same-generation history gap keeps held recall");
+    assert_eq!(hits(), 0);
+
+    // Switching persona bumps generation in preview too, resetting held recall without mutating state.
+    let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+    let id = crate::persona::create(
+        &context,
+        &json!({"name": "新角色", "core": "你是新角色。"}),
+        open,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    crate::persona::approve(&context, &json!({"id": id, "version": 1}), open).unwrap();
+    crate::persona::assign(&context, &json!({"default": id}), open).unwrap();
+    let persona_preview = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+        context: &context,
+        cfg: &cfg,
+        key: KEY,
+        reason: "atMention",
+        prebuilt: "",
+        conversation: None,
+        include_token: true,
+        redact_model_view: true,
+        snapshot: &preview_snapshot,
+        recall_store: None,
+    })
+    .unwrap();
+    assert!(persona_preview.full);
+    assert_eq!(persona_preview.generation, 1);
+    assert_eq!(persona_preview.recalled.len(), 1, "persona bump resets held recall in preview");
+    assert_eq!(hits(), 0);
+}
+
+#[test]
+fn preview_wake_reads_harness_briefing_and_resets_on_persona_switch() {
+    let (_root, context, mut cfg) = layered_wake_fixture("preview harness db", true);
+    cfg["harness"] = json!({"model": "fixture-model"});
+    context
+        .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+        .unwrap();
+    context
+        .write_atomic(RuntimeArea::Config, "harness-api-key", b"fixture-harness-key")
+        .unwrap();
+    let harness = crate::harness::Harness::open(&context).unwrap();
+    let epoch = crate::send_outbox::token_epoch("epoch-18");
+    let mut record = harness.wake_briefing(KEY, &epoch).unwrap();
+    let empty_snapshot = crate::briefing::InMemoryWakeSnapshot::empty();
+    let w1 = crate::briefing::assemble_wake(
+        &crate::briefing::WakeRequest {
+            context: &context,
+            cfg: &cfg,
+            key: KEY,
+            sid: &epoch,
+            alert_epoch: &epoch,
+            token: "epoch-18",
+            turn_id: "t-prev-1",
+            receipt_id: "t-prev-1",
+            reason: "atMention",
+            prebuilt: "",
+            include_token: false,
+            snapshot: &empty_snapshot,
+            memory_store: None,
+        },
+        &mut record,
+    )
+    .unwrap();
+    assert_eq!(w1.recalled.len(), 1);
+    harness
+        .commit_test_wake_briefing(&cfg, KEY, &epoch, "t-prev-1", &w1.text, record)
+        .unwrap();
+
+    let preview_snapshot = crate::briefing::PreviewWakeSnapshot {
+        context: &context,
+        cfg: &cfg,
+        conversation: None,
+    };
+    let delta_preview = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+        context: &context,
+        cfg: &cfg,
+        key: KEY,
+        reason: "atMention",
+        prebuilt: "",
+        conversation: None,
+        include_token: false,
+        redact_model_view: true,
+        snapshot: &preview_snapshot,
+        recall_store: None,
+    })
+    .unwrap();
+    assert!(!delta_preview.full, "preview reads persisted Harness wake_briefing");
+    assert!(delta_preview.recalled.is_empty(), "preview excludes Harness-delivered recall");
+
+    let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+    let id = crate::persona::create(
+        &context,
+        &json!({"name": "新角色", "core": "你是新角色。"}),
+        open,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    crate::persona::approve(&context, &json!({"id": id, "version": 1}), open).unwrap();
+    crate::persona::assign(&context, &json!({"default": id}), open).unwrap();
+    let persona_preview = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+        context: &context,
+        cfg: &cfg,
+        key: KEY,
+        reason: "atMention",
+        prebuilt: "",
+        conversation: None,
+        include_token: false,
+        redact_model_view: true,
+        snapshot: &preview_snapshot,
+        recall_store: None,
+    })
+    .unwrap();
+    assert!(persona_preview.full);
+    assert_eq!(persona_preview.generation, 1);
+    assert_eq!(persona_preview.recalled.len(), 1);
 }

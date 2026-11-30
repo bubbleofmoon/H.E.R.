@@ -102,7 +102,7 @@ async fn seam_chat_turn_runs_on_the_scripted_adapter() {
             control: crate::turn_engine::TurnControl::default_harness(),
             payload: crate::turn_engine::TurnPayload::Chat {
                 prompt: crate::chat::Prompt::from("hello seam chat"),
-                mode: "chat".into(),
+                mode: crate::config::Mode::Chat,
                 media: vec![],
                 ack: None,
                 before_turn: None,
@@ -129,7 +129,7 @@ async fn seam_closed_agent_turn_runs_on_the_scripted_adapter() {
             control: crate::turn_engine::TurnControl::default_harness(),
             payload: crate::turn_engine::TurnPayload::Chat {
                 prompt: crate::chat::Prompt::from("hello seam owner"),
-                mode: "closed-agent".into(),
+                mode: crate::config::Mode::ClosedAgent,
                 media: vec![],
                 ack: None,
                 before_turn: None,
@@ -186,6 +186,7 @@ async fn seam_reserved2_turn_runs_on_the_scripted_adapter() {
                 harness_prompt: "hello seam reserved2".into(),
                 cli_prompt: "cli fixture prompt".into(),
                 cli_prompt_refs: vec![],
+                self_identity: None,
                 dispatch_token: None,
                 dispatch_deadline: None,
                 dispatch_wake: None,
@@ -236,6 +237,7 @@ async fn cli_pin_added_at_admission(expire: bool) {
             harness_prompt: "unused DSH wake".into(),
             cli_prompt: "fixture CLI wake".into(),
             cli_prompt_refs: vec![],
+            self_identity: None,
             dispatch_token: Some(token),
             dispatch_deadline: expire.then_some(deadline),
             dispatch_wake: None,
@@ -328,7 +330,7 @@ async fn seam_harness_turn_builds_and_runs_without_a_dsh_credential() {
             control: crate::turn_engine::TurnControl::default_harness(),
             payload: crate::turn_engine::TurnPayload::Chat {
                 prompt: crate::chat::Prompt::from("hello seam harness"),
-                mode: "closed-agent".into(),
+                mode: crate::config::Mode::ClosedAgent,
                 media: vec![],
                 ack: None,
                 before_turn: None,
@@ -458,7 +460,7 @@ async fn ticket164_harness_chat_turn_sends_the_acquired_image_with_the_voice_lab
             control: crate::turn_engine::TurnControl::default_harness(),
             payload: crate::turn_engine::TurnPayload::Chat {
                 prompt: crate::chat::Prompt::from("hello harness media [语音]"),
-                mode: "closed-agent".into(),
+                mode: crate::config::Mode::ClosedAgent,
                 media,
                 ack: None,
                 before_turn: None,

@@ -105,7 +105,7 @@ impl Snapshot {
 }
 
 fn owner_current(context: &RuntimeContext, key: &str, epoch: &str) -> bool {
-    crate::social_state::mode(context) == "closed-agent"
+    crate::social_state::mode(context) == crate::config::Mode::ClosedAgent
         && context.load_config().is_ok_and(|cfg| crate::chat::is_owner_key(&cfg, key))
         && crate::social_state::token(context, key).is_ok_and(|token| {
             token.is_some_and(|token| crate::social_state::generation(&token) == epoch)
@@ -598,7 +598,7 @@ mod tests {
         let generation = OnceLock::new();
         let context = &fixture.mailbox.context;
         let tools = tools::Tools::capture(
-            context, &context.load_config().unwrap(), "closed-agent", OWNER_KEY,
+            context, &context.load_config().unwrap(), crate::config::Mode::ClosedAgent, OWNER_KEY,
             &crate::social_state::generation(TOKEN),
         ).unwrap();
         let turn = super::super::settle_turn(

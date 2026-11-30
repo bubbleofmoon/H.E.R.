@@ -89,18 +89,24 @@ pub fn allowed_key(cfg: &Value, key: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 pub fn owner_qq(cfg: &Value) -> String {
-    scalar(cfg.get("ownerQQ"))
+    crate::config::owner_id(cfg)
+        .map(|id| id.as_str().to_string())
+        .unwrap_or_default()
 }
 
 pub fn is_owner_key(cfg: &Value, key: &str) -> bool {
-    let owner = owner_qq(cfg);
-    !owner.is_empty() && key == format!("private:{owner}")
+    crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key))
 }
 
 /// Closed-agent admits only the owner's private conversation; other modes use the allow list.
-pub fn allowed_in_mode(cfg: &Value, mode: &str, key: &str) -> bool {
-    if mode == "closed-agent" { is_owner_key(cfg, key) } else { allowed_key(cfg, key) }
+pub fn allowed_in_mode(cfg: &Value, mode: crate::config::Mode, key: &str) -> bool {
+    if mode == crate::config::Mode::ClosedAgent {
+        is_owner_key(cfg, key)
+    } else {
+        allowed_key(cfg, key)
+    }
 }
 
 /// `cfg.ackMessage ?? default`; an empty string switches the acknowledgement off.
@@ -142,13 +148,16 @@ pub fn handle_update_command(
     plain: &str,
 ) -> Result<(), String> {
     let cfg = context.load_config().map_err(str::to_string)?;
-    let administrator = is_owner_key(&cfg, key) && owner_qq(&cfg) == sender;
+    let administrator = crate::config::owner_id(&cfg)
+        .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender));
     let ob = onebot_of(context, &cfg)?;
     let say = |text: &str| -> Result<(), String> {
         let guard = || {
             let latest = context.load_config().map_err(str::to_string)?;
             if administrator {
-                if !is_owner_key(&latest, key) || owner_qq(&latest) != sender {
+                if !crate::config::owner_id(&latest)
+                    .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
+                {
                     return Err("administrator changed".into());
                 }
             } else if !allowed_key(&latest, key) {
@@ -202,7 +211,11 @@ pub fn handle_update_command(
         let Some((name, version)) = proposed else { return Ok(()); };
         let _gate = crate::conversation_state::acquire(context).map_err(|(_, error)| error)?;
         let latest = context.load_config().map_err(str::to_string)?;
-        if !is_owner_key(&latest, key) || owner_qq(&latest) != sender { return Err("administrator changed".into()); }
+        if !crate::config::owner_id(&latest)
+            .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
+        {
+            return Err("administrator changed".into());
+        }
         return crate::supervisor_dependencies::upgrades::approve(context, &latest, name, &version).map(|_| ());
     }
     if args != ["/update"] {
@@ -223,7 +236,9 @@ pub fn handle_update_command(
     crate::release::approve_authorized_under_turn_guard(context, tag, || {
         let gate = crate::conversation_state::acquire(context).map_err(|(_, error)| error)?;
         let latest = context.load_config().map_err(str::to_string)?;
-        if !is_owner_key(&latest, key) || owner_qq(&latest) != sender {
+        if !crate::config::owner_id(&latest)
+            .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
+        {
             return Err("administrator changed".into());
         }
         Ok((gate, latest))
@@ -958,7 +973,7 @@ struct Job {
     media: Vec<Value>,
     ack: Option<String>,
     inbound: Vec<String>,
-    mode: String,
+    mode: crate::config::Mode,
     /// The owner sent the message that started this job.
     owner: bool,
     /// Resets of the conversation seen at dispatch; a later reset discards this queued job.
@@ -1002,11 +1017,11 @@ impl Hub {
         let mode = crate::social_state::mode(&self.context);
         let guard = move || -> Result<(), String> {
             if crate::social_state::mode(&context) != mode
-                || !matches!(mode.as_str(), "chat" | "closed-agent")
+                || !matches!(mode, crate::config::Mode::Chat | crate::config::Mode::ClosedAgent)
             {
                 return Err("模式已变化".to_string());
             }
-            if !allowed_in_mode(&guard_cfg, &mode, &guard_key) {
+            if !allowed_in_mode(&guard_cfg, mode, &guard_key) {
                 return Err("会话或白名单已变化".to_string());
             }
             Ok(())
@@ -1043,11 +1058,11 @@ impl Hub {
                 }
             }
         }
-        let owner = owner_qq(cfg);
-        let is_owner = !owner.is_empty() && inb.user_id.to_string() == owner;
+        let sender_str = inb.user_id.to_string();
+        let is_owner = crate::config::owner_id(cfg).is_some_and(|id| id.matches_sender(&sender_str));
         if is_owner
             && !plain.is_empty()
-            && crate::social_state::mode(&self.context) == "closed-agent"
+            && crate::social_state::mode(&self.context) == crate::config::Mode::ClosedAgent
         {
             if let Some(interactions) = &self.interactions {
                 let reset = matches!(plain.to_ascii_lowercase().as_str(), "/reset" | "/new");
@@ -1197,7 +1212,7 @@ impl Hub {
 
 /// Why a queued job must not run any more (its epoch ended), or `None` when it is still current.
 fn stale_job(context: &RuntimeContext, cfg: &Value, key: &str, job: &Job) -> Option<&'static str> {
-    if crate::social_state::mode(context) != job.mode || !allowed_in_mode(cfg, &job.mode, key) {
+    if crate::social_state::mode(context) != job.mode || !allowed_in_mode(cfg, job.mode, key) {
         return Some("");
     }
     // Fail closed: a job whose epoch cannot be proven current (not read at dispatch, or not
@@ -1308,7 +1323,7 @@ async fn worker(
         let (check_context, check_key) = (context.clone(), key.clone());
         let epoch = Job {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(),
-            mode: job.mode.clone(), owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
+            mode: job.mode, owner: job.owner, resets: job.resets, mode_stamp: job.mode_stamp.clone(),
             admission_retries: 0,
         };
         let before_turn: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
@@ -1329,7 +1344,7 @@ async fn worker(
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Chat {
                     prompt: job.prompt.clone(),
-                    mode: job.mode.clone(),
+                    mode: job.mode,
                     media: job.media.clone(),
                     ack: job.ack.clone(),
                     before_turn: Some(before_turn),
@@ -1458,7 +1473,7 @@ mod tests {
         let cfg = context.load_config().unwrap();
         let key = "group:42";
         let job = |resets: Option<usize>, mode_stamp: Option<String>| Job {
-            prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), mode: "chat".into(), owner: false, resets, mode_stamp,
+            prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), mode: crate::config::Mode::Chat, owner: false, resets, mode_stamp,
             admission_retries: 0,
         };
         let stamp = crate::reserved::mode_stamp(&context).ok();
@@ -1492,10 +1507,10 @@ mod tests {
         let context = RuntimeContext::from_root(&root).unwrap();
         let key = "group:77";
         let cfg = context.load_config().unwrap();
-        assert!(allowed_in_mode(&cfg, "chat", key), "allow-all admits the first contact");
+        assert!(allowed_in_mode(&cfg, crate::config::Mode::Chat, key), "allow-all admits the first contact");
         // Dispatch captures the epoch exactly as `Hub::dispatch` does.
         let job = Job {
-            prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), mode: "chat".into(), owner: false,
+            prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), mode: crate::config::Mode::Chat, owner: false,
             resets: crate::turn_ledger::reset_count(&context, key).ok(),
             mode_stamp: crate::reserved::mode_stamp(&context).ok(),
             admission_retries: 0,
@@ -1507,7 +1522,7 @@ mod tests {
         let (status, reply) = crate::console::admin_request(&context, "POST", "/api/audit/undo", Some(&serde_json::json!({"id": id, "confirm": true})));
         assert_eq!(status, 200, "{reply}");
         let cfg = context.load_config().unwrap();
-        let regranted = allowed_in_mode(&cfg, "chat", key);
+        let regranted = allowed_in_mode(&cfg, crate::config::Mode::Chat, key);
         let verdict = stale_job(&context, &cfg, key, &job);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(regranted, "the undo restores allow-all");
@@ -1721,6 +1736,16 @@ mod tests {
         assert_eq!(chat_preset(&json!({})), "qq-chat");
         assert_eq!(chat_preset(&json!({"agentPreset": "x"})), "x");
         assert!(is_owner_key(&json!({"ownerQQ": 8}), "private:8") && !is_owner_key(&json!({}), "private:"));
+    }
+
+    #[test]
+    fn t75_owner_predicates_canonicalize_string_and_reject_zero() {
+        assert!(!is_owner_key(&json!({"ownerQQ": 0}), "private:0"));
+        assert!(!is_owner_key(&json!({"ownerQQ": -5}), "private:-5"));
+        assert!(is_owner_key(&json!({"ownerQQ": "07001"}), "private:7001"));
+        assert_eq!(owner_qq(&json!({"ownerQQ": "07001"})), "7001");
+        assert_eq!(owner_qq(&json!({"ownerQQ": 0})), "");
+        assert_eq!(owner_qq(&json!({"ownerQQ": -5})), "");
     }
     #[test]
     fn hf123_chat_confirmation_append_failure_is_reported_and_stops_remaining_parts() {

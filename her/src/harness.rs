@@ -86,6 +86,74 @@ impl Limits {
     }
 }
 
+/// Turn-scoped `MemoryStore` shared lazily across wake recall, in-turn `memory_*` tools, and
+/// delivery hit counting.
+///
+/// Lock order (`restore.rs`):
+/// 1. `locks/restore-writers.lock` (shared, acquired inside `memory::open_store` and held by
+///    the opened `MemoryStore`'s `_guard` for the remainder of the turn)
+/// 2. `locks/social-v2.lock` (NEVER acquired while holding this `Mutex`; callers must release
+///    `locks/social-v2.lock` before locking `TurnMemoryStore`)
+/// 3. `TurnMemoryStore` (`Arc<std::sync::Mutex<Option<MemoryStore>>>`): synchronous SQLite
+///    reads/writes only; NEVER held across `.await`, network I/O, or `locks/social-v2.lock`.
+#[derive(Clone, Default)]
+pub(crate) struct TurnMemoryStore {
+    inner: Arc<std::sync::Mutex<Option<crate::memory::MemoryStore>>>,
+}
+
+impl TurnMemoryStore {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn ensure_open(&self, context: &RuntimeContext, cfg: &Value) -> Result<(), String> {
+        {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let store = crate::memory::open_store(context, cfg)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            *guard = Some(store);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_opened<T>(&self, f: impl FnOnce(&crate::memory::MemoryStore) -> T) -> T {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let store = guard
+            .as_ref()
+            .expect("TurnMemoryStore must be opened before calling with_opened");
+        f(store)
+    }
+
+    pub(crate) fn with_store<T>(
+        &self,
+        context: &RuntimeContext,
+        cfg: &Value,
+        f: impl FnOnce(&crate::memory::MemoryStore) -> T,
+    ) -> Result<T, String> {
+        self.ensure_open(context, cfg)?;
+        Ok(self.with_opened(f))
+    }
+
+    fn record_recall_hits(&self, context: &RuntimeContext, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        if self
+            .with_store(context, &Value::Null, |store| {
+                crate::prompt::record_recall_hits_with_store(store, ids);
+            })
+            .is_err()
+        {
+            eprintln!("memory recall hit count failed (database unavailable or update refused)");
+        }
+    }
+}
+
 /// Reserved2 keeps the current wake's full form available if replay loses its base briefing.
 #[derive(Default)]
 pub(crate) struct TurnDelivery {
@@ -96,6 +164,7 @@ pub(crate) struct TurnDelivery {
     pub prompt: Option<PromptSource>,
     pub recalled: Vec<i64>,
     pub reserved2_budget: Option<crate::pipeline::Reserved2Budget>,
+    pub memory_store: Option<TurnMemoryStore>,
     #[cfg(test)]
     pub cap_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
 }
@@ -105,6 +174,8 @@ pub(crate) struct TurnDelivery {
 pub(crate) enum PromptSource {
     Rendered {
         snapshot: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        briefing: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         instruction_spans: Vec<(usize, usize)>,
     },
@@ -390,6 +461,62 @@ impl Harness {
         self.store.wake_briefing(conversation, generation)
     }
 
+    /// Read the latest persisted `wake_briefing` record only when `conversations.db` already exists
+    /// (used by read-only previews so they never create `conversations.db`).
+    pub(crate) fn wake_briefing_if_present(
+        context: &RuntimeContext,
+        conversation: &str,
+        generation: &str,
+    ) -> Result<Option<Value>, String> {
+        let Ok(path) = context.resolve_path(
+            crate::runtime::RuntimeArea::Data,
+            store::DB,
+            crate::runtime::PathIntent::ReadOptionalFile,
+        ) else {
+            return Ok(None);
+        };
+        if !path.exists() {
+            return Ok(None);
+        }
+        Self::open(context)?.wake_briefing(conversation, generation).map(Some)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_test_wake_briefing(
+        &self,
+        cfg: &Value,
+        conversation: &str,
+        generation: &str,
+        id: &str,
+        prompt: &str,
+        briefing: Value,
+    ) -> Result<(), String> {
+        let route = ModelRoute::for_conversation(&self.context, cfg, conversation)?;
+        let req = TurnRequest {
+            id: id.into(),
+            conversation: conversation.into(),
+            generation: generation.into(),
+            prompt: prompt.into(),
+            media: Vec::new(),
+            profile: "reserved2".into(),
+            route,
+            deadline: Duration::from_secs(30),
+            tools: Tools::empty(),
+            limits: Limits::from_config(cfg),
+        };
+        self.store
+            .admit_with_briefing(&req, &req.user_message(), Some(briefing))?;
+        self.store.finish(
+            id,
+            &Status::Completed("done".into()),
+            Some(&Event::Assistant {
+                text: "done".into(),
+                raw: Value::Null,
+                message: ChatMessage::assistant("done"),
+            }),
+        )
+    }
+
     pub(crate) fn admit_with_delivery(&self, mut request: TurnRequest, mut delivery: TurnDelivery) -> Result<Turn, String> {
         if request.id.is_empty() || request.conversation.is_empty() || request.generation.is_empty()
         {
@@ -445,6 +572,10 @@ impl Harness {
         }
         let history = self.store.admit_with_briefing(&request, &user, delivery.briefing.take())?;
         let instruction = request.tools.instruction();
+        let memory_store = delivery
+            .memory_store
+            .take()
+            .unwrap_or_else(|| request.tools.memory_store());
         let store = self.store.clone();
         let (status_tx, status) = watch::channel(Status::Running);
         let (cancel, cancelled) = watch::channel(false);
@@ -476,6 +607,7 @@ impl Harness {
                 history,
                 user,
                 &delivery,
+                &memory_store,
                 instruction,
                 &sent_flag,
                 &progress_for_task,
@@ -540,7 +672,7 @@ impl Harness {
             }
             if assistant.is_some() {
                 // Final text counts only after the runner accepts and persists completion.
-                crate::prompt::record_recall_hits(&context, recalled);
+                memory_store.record_recall_hits(&context, recalled);
             }
             let _ = status_tx.send(result);
         });
@@ -678,6 +810,7 @@ async fn tool_loop(
     history: store::History,
     user: ChatMessage,
     delivery: &TurnDelivery,
+    memory_store: &TurnMemoryStore,
     instruction: String,
     sent: &AtomicBool,
     progress: &std::sync::Mutex<Progress>,
@@ -780,7 +913,7 @@ async fn tool_loop(
             check_bound(request, &cancelled, deadline)?;
             delivery.check_deadline(context, &request.conversation)?;
             let run = store.tool_start(&request.id, &attempt, &call)?;
-            crate::prompt::record_recall_hits(context, std::mem::take(recalled));
+            memory_store.record_recall_hits(context, std::mem::take(recalled));
             // Once a validated handler is scheduled, its effects may escape even if
             // it reports an error. Never retry a later model stream in this turn.
             if prepared.is_ok() {
@@ -986,8 +1119,9 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 let mut with_full = self.messages.to_vec();
                 let user = user_message(full, &self.request.media);
                 let full_source = self.delivery.prompt.as_ref().map(|source| match source {
-                    PromptSource::Rendered { snapshot, .. } => PromptSource::Rendered {
+                    PromptSource::Rendered { snapshot, briefing, .. } => PromptSource::Rendered {
                         snapshot: *snapshot,
+                        briefing: *briefing,
                         instruction_spans: self.delivery.full_instruction_spans.clone(),
                     },
                     PromptSource::Chat(chat) => PromptSource::Chat(chat.clone()),
@@ -1368,6 +1502,30 @@ fn model_request_refs(messages: &[ChatMessage]) -> Vec<Value> {
     crate::model_failure::message_refs(&Value::Array(refs))
 }
 
+#[cfg(test)]
+pub(crate) fn filter_tool_outcome_for_model(
+    context: &RuntimeContext,
+    tool: &str,
+    outcome: &Value,
+) -> Result<Value, String> {
+    let call = ToolCall {
+        call_id: "test-call".into(),
+        fn_name: tool.into(),
+        fn_arguments: Value::Object(Default::default()),
+        thought_signatures: None,
+    };
+    let filtered = filter_model_messages(context, vec![tool_message(&call, outcome)])?;
+    let content = filtered[0]
+        .content
+        .iter()
+        .find_map(|part| match part {
+            ContentPart::ToolResponse(resp) => Some(resp.content.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| "missing filtered tool response".to_string())?;
+    serde_json::from_str(content).map_err(|e| e.to_string())
+}
+
 /// Filter delivery copies after history replay; never rewrite canonical conversation facts.
 fn filter_model_messages(
     context: &RuntimeContext,
@@ -1409,17 +1567,34 @@ fn filter_model_messages(
                 ContentPart::Text(text) if message.role == ChatRole::User && index == 0 => {
                     let delivered = match &source {
                         Some(PromptSource::Chat(prompt)) => prompt.render(&cfg),
-                        Some(PromptSource::Rendered { snapshot: true, instruction_spans }) => {
+                        Some(PromptSource::Rendered { snapshot: true, instruction_spans, .. }) => {
                             crate::model_view::redact_snapshot_with_instructions(
                                 &text,
                                 &cfg,
                                 instruction_spans,
                             )
-                            .unwrap_or_else(|| crate::model_view::strip_from_model_text(&text, &cfg))
+                            .unwrap_or_else(|| {
+                                crate::model_view::strip_from_model_text_with_instructions(
+                                    &text,
+                                    &cfg,
+                                    instruction_spans,
+                                )
+                            })
                         }
-                        Some(PromptSource::Rendered { snapshot: false, .. }) => {
-                            crate::model_view::strip_from_model_text(&text, &blacklist_only)
-                        }
+                        Some(PromptSource::Rendered {
+                            snapshot: false,
+                            briefing: true,
+                            instruction_spans,
+                        }) => crate::model_view::strip_from_model_text_with_instructions(
+                            &text,
+                            &cfg,
+                            instruction_spans,
+                        ),
+                        Some(PromptSource::Rendered {
+                            snapshot: false,
+                            briefing: false,
+                            ..
+                        }) => crate::model_view::strip_from_model_text(&text, &blacklist_only),
                         None => crate::model_view::strip_text(&text, &cfg),
                     };
                     ContentPart::Text(mask(&delivered))
@@ -1789,7 +1964,7 @@ mod tests {
             ),
             bridge_user_message(
                 ChatMessage::user("【别像客服】D\n\nSH"),
-                &PromptSource::Rendered { snapshot: false, instruction_spans: Vec::new() },
+                &PromptSource::Rendered { snapshot: false, briefing: false, instruction_spans: Vec::new() },
             ),
             ChatMessage::assistant("a鲸鱼b"),
         ];
@@ -2137,7 +2312,7 @@ mod tests {
         // PromptSource::Rendered { snapshot: false } preserves "\n\n" in role_prefix while stripping blacklist terms.
         let rendered_msg = bridge_user_message(
             ChatMessage::user("role_prefix\n\nBLACKLISTED"),
-            &PromptSource::Rendered { snapshot: false, instruction_spans: Vec::new() },
+            &PromptSource::Rendered { snapshot: false, briefing: false, instruction_spans: Vec::new() },
         );
         let filtered = filter_model_messages(&context, vec![rendered_msg]).unwrap();
         let text = filtered[0].content.joined_texts().unwrap_or_default();
@@ -2217,7 +2392,7 @@ mod tests {
         let context = RuntimeContext::from_root(&root).unwrap();
         let msg = bridge_user_message(
             ChatMessage::user("header CFGSECRET\n【本次消息快照】\n12345 CFGSECRET"),
-            &PromptSource::Rendered { snapshot: true, instruction_spans: Vec::new() },
+            &PromptSource::Rendered { snapshot: true, briefing: true, instruction_spans: Vec::new() },
         );
         let filtered = filter_model_messages(&context, vec![msg]).unwrap();
         let text = filtered[0].content.joined_texts().unwrap_or_default();
@@ -2276,6 +2451,7 @@ mod tests {
             ChatMessage::user(&redacted),
             &PromptSource::Rendered {
                 snapshot: true,
+                briefing: true,
                 instruction_spans: spans,
             },
         );
@@ -2284,6 +2460,70 @@ mod tests {
         assert!(out.contains(instr), "remapped retrieval instruction must survive: {out}");
         assert!(!out.contains("不能msg"), "chat packet must still strip 不能: {out}");
         assert!(!out.contains(tok) && !out.contains(cred), "tokens and credentials must be masked: {out}");
+    }
+
+    #[test]
+    fn rendered_briefing_without_snapshot_preserves_spans_and_strips_cfg() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-briefing-nosnap-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-token-nosnap",
+            "socialV2": { "context": { "stripFromModelText": ["不能", "CFGSECRET"] } }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(
+            root.join("config/model-text-blacklist.json"),
+            r#"{"strip":["BLACKLISTED","不能"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+
+        let instr = crate::prompt::BRIEFING_RETRIEVAL_TEXT;
+        let prefix = "CFGSECRET BLACKLISTED\n";
+        let raw = format!("{prefix}{instr}tail 不能 CFGSECRET");
+        let start = prefix.len();
+        let end = start + instr.len();
+        let full_msg = bridge_user_message(
+            ChatMessage::user(&raw),
+            &PromptSource::Rendered {
+                snapshot: false,
+                briefing: true,
+                instruction_spans: vec![(start, end)],
+            },
+        );
+        let delta_msg = bridge_user_message(
+            ChatMessage::user("delta CFGSECRET BLACKLISTED"),
+            &PromptSource::Rendered {
+                snapshot: false,
+                briefing: true,
+                instruction_spans: Vec::new(),
+            },
+        );
+        let delivered = filter_model_messages(&context, vec![full_msg, delta_msg]).unwrap();
+        let full_out = delivered[0].content.joined_texts().unwrap_or_default();
+        let delta_out = delivered[1].content.joined_texts().unwrap_or_default();
+        assert!(full_out.contains(instr), "instruction_spans must survive without snapshot: {full_out}");
+        assert!(!full_out.contains("CFGSECRET") && !full_out.contains("BLACKLISTED"), "{full_out}");
+        assert!(!full_out.contains("tail 不能"), "outside spans must still strip 不能: {full_out}");
+        assert_eq!(delta_out, "delta 【已隐藏】 【已隐藏】");
     }
 }
 

@@ -209,7 +209,7 @@ fn empty_protected(counts: &Counts, key: &str, cfg: &Value) -> Vec<Layer> {
     let mut empty = Vec::new();
     if counts.identity == 0 { empty.push(Layer::Identity); }
     if counts.relationship == 0
-        && crate::social_state::owner_conversation(cfg).as_deref() == Some(key)
+        && crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key))
     {
         empty.push(Layer::Relationship);
     }
@@ -238,6 +238,781 @@ fn alert_empty_with(scope: &str, cfg: &Value, key: &str, sid: &str, epoch: &str,
         }
     }
     alerted
+}
+
+/// Error returned when the session, epoch, persona, or briefing generation changed while a wake
+/// was assembled. Nothing was submitted; callers prepare once more without reporting a backend failure.
+pub(crate) const WAKE_BRIEFING_CHANGED: &str =
+    "wake session, epoch or briefing generation changed before submission";
+
+/// Adapter seam for fetching the wake message snapshot packet.
+pub(crate) trait WakeSnapshot {
+    /// Fetch the raw (unredacted) snapshot packet (`None` when disabled or absent).
+    /// Implementations must not re-read `model-text-blacklist.json`; the assembler
+    /// applies the single-pass overlaid configuration when formatting.
+    fn fetch(&self, key: &str, token: &str, turn_id: &str) -> Result<Option<Value>, String>;
+}
+
+/// Live runtime snapshot adapter calling the console's `/api/socialV2/wake-snapshot` route.
+pub(crate) struct ConsoleHttpWakeSnapshot<'a> {
+    pub context: &'a RuntimeContext,
+    pub cfg: &'a Value,
+}
+
+impl WakeSnapshot for ConsoleHttpWakeSnapshot<'_> {
+    fn fetch(&self, key: &str, token: &str, turn_id: &str) -> Result<Option<Value>, String> {
+        crate::qq_tools::fetch_wake_snapshot_packet(self.context, self.cfg, key, token, turn_id)
+    }
+}
+
+/// Deterministic in-memory snapshot adapter for unit and seam tests (zero TCP sockets).
+#[cfg(test)]
+pub(crate) struct InMemoryWakeSnapshot<'a> {
+    source: InMemorySnapshotSource<'a>,
+}
+
+#[cfg(test)]
+enum InMemorySnapshotSource<'a> {
+    Fixed(Result<Option<Value>, String>),
+    Runtime {
+        context: &'a RuntimeContext,
+        cfg: &'a Value,
+    },
+}
+
+#[cfg(test)]
+impl<'a> InMemoryWakeSnapshot<'a> {
+    pub fn fixed(packet: Result<Option<Value>, String>) -> Self {
+        Self {
+            source: InMemorySnapshotSource::Fixed(packet),
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self::fixed(Ok(None))
+    }
+
+    pub fn from_runtime(context: &'a RuntimeContext, cfg: &'a Value) -> Self {
+        Self {
+            source: InMemorySnapshotSource::Runtime { context, cfg },
+        }
+    }
+}
+
+#[cfg(test)]
+impl WakeSnapshot for InMemoryWakeSnapshot<'_> {
+    fn fetch(&self, key: &str, _token: &str, _turn_id: &str) -> Result<Option<Value>, String> {
+        match &self.source {
+            InMemorySnapshotSource::Fixed(result) => result.clone(),
+            InMemorySnapshotSource::Runtime { context, cfg } => {
+                let conv = crate::conversation_state::ConversationState::for_runtime(context)
+                    .read_optional_document()
+                    .map_err(|(_, e)| e)?
+                    .conversation(key)
+                    .unwrap_or_default();
+                Ok(crate::console::build_wake_snapshot_conv(
+                    context, cfg, key, &conv,
+                ))
+            }
+        }
+    }
+}
+
+/// Read-only preview snapshot adapter: computes the snapshot packet in memory without
+/// granting tool read receipts or mutating briefing state.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PreviewWakeSnapshot<'a> {
+    pub context: &'a RuntimeContext,
+    pub cfg: &'a Value,
+    pub conversation: Option<&'a crate::conversation_state::Conversation>,
+}
+
+impl WakeSnapshot for PreviewWakeSnapshot<'_> {
+    fn fetch(&self, key: &str, _token: &str, _turn_id: &str) -> Result<Option<Value>, String> {
+        let owned;
+        let conv = match self.conversation {
+            Some(c) => c,
+            None => {
+                owned = crate::conversation_state::ConversationState::for_runtime(self.context)
+                    .read_optional_document()
+                    .map_err(|(_, e)| e)?
+                    .conversation(key)
+                    .unwrap_or_default();
+                &owned
+            }
+        };
+        Ok(crate::console::build_wake_snapshot_conv(
+            self.context,
+            self.cfg,
+            key,
+            conv,
+        ))
+    }
+}
+
+/// Optional shared memory-store source for recall during wake assembly or preview.
+pub(crate) enum RecallStore<'a> {
+    Turn(&'a crate::harness::TurnMemoryStore),
+    Borrowed(&'a crate::memory::MemoryStore),
+}
+
+/// Inputs for live or in-memory wake briefing assembly.
+pub(crate) struct WakeRequest<'a> {
+    pub context: &'a RuntimeContext,
+    pub cfg: &'a Value,
+    pub key: &'a str,
+    pub sid: &'a str,
+    pub alert_epoch: &'a str,
+    pub token: &'a str,
+    pub turn_id: &'a str,
+    pub receipt_id: &'a str,
+    pub reason: &'a str,
+    pub prebuilt: &'a str,
+    pub include_token: bool,
+    pub snapshot: &'a dyn WakeSnapshot,
+    pub memory_store: Option<&'a crate::harness::TurnMemoryStore>,
+}
+
+/// Inputs for a side-effect-free prompt/recall preview.
+pub(crate) struct WakePreviewRequest<'a> {
+    pub context: &'a RuntimeContext,
+    pub cfg: &'a Value,
+    pub key: &'a str,
+    pub reason: &'a str,
+    pub prebuilt: &'a str,
+    pub conversation: Option<&'a crate::conversation_state::Conversation>,
+    pub include_token: bool,
+    pub redact_model_view: bool,
+    pub snapshot: &'a dyn WakeSnapshot,
+    pub recall_store: Option<RecallStore<'a>>,
+}
+
+/// Assembled wake briefing or preview output.
+#[derive(Debug)]
+pub(crate) struct AssembledWake {
+    pub text: String,
+    pub full_text: Option<String>,
+    pub has_snapshot: bool,
+    pub instruction_spans: Vec<(usize, usize)>,
+    pub full_instruction_spans: Vec<(usize, usize)>,
+    pub recalled: Vec<i64>,
+    pub recall_block: String,
+    pub layers: Counts,
+    pub cut: Counts,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub alerted: Vec<Layer>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub generation: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub full: bool,
+}
+
+struct CoreAssembly {
+    text: String,
+    full_text: Option<String>,
+    has_snapshot: bool,
+    instruction_spans: Vec<(usize, usize)>,
+    full_instruction_spans: Vec<(usize, usize)>,
+    recalled: Vec<i64>,
+    recall_block: String,
+    layers: Counts,
+    cut: Counts,
+    revision: String,
+    hashes: BTreeMap<&'static str, String>,
+    carried: Vec<i64>,
+    delivery_cfg: Value,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_core(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    epoch_token: &str,
+    turn_id: &str,
+    reason: &str,
+    prebuilt: &str,
+    conv: &crate::conversation_state::Conversation,
+    delivery: &crate::briefing_delivery::WakePlan,
+    include_token: bool,
+    redact_model_view: bool,
+    redact_snapshot_in_assembler: bool,
+    snapshot: &dyn WakeSnapshot,
+    recall_store: Option<RecallStore<'_>>,
+    run_after_sections_hook: bool,
+) -> Result<CoreAssembly, String> {
+    use sha2::{Digest, Sha256};
+
+    // Load the blacklist overlay at most once per wake so every section, recall item,
+    // and snapshot formatting sees one consistent view.
+    let delivery_cfg = if redact_model_view {
+        crate::model_view::with_blacklist(context, cfg)
+    } else {
+        cfg.clone()
+    };
+    let cfg = &delivery_cfg;
+    let st_val = conv.to_value();
+    let st = &st_val;
+    let (generation, full) = (delivery.generation, delivery.full);
+
+    let identity = crate::prompt::read_data_json(context, "identity.json").unwrap_or_else(|| json!({}));
+    let nickname = crate::model_view::strip_from_model_text(
+        identity["nickname"].as_str().unwrap_or(""),
+        cfg,
+    );
+    let saved_identity =
+        crate::prompt::identity_line(&nickname, identity["userId"].as_str().unwrap_or(""));
+    let live_identity = if saved_identity.is_empty() {
+        prebuilt
+            .lines()
+            .find(|line| line.starts_with("【你的身份】"))
+            .map(|line| format!("{}\n\n", crate::model_view::strip_from_model_text(line, cfg)))
+            .unwrap_or_default()
+    } else {
+        saved_identity
+    };
+    let activity_at = st["lastIncomingAt"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(st["lastAiReplyAt"].as_i64().unwrap_or(0));
+    let slang = if cfg.pointer("/slang/enabled") != Some(&json!(false)) {
+        crate::prompt::slang_for_model(
+            &crate::slang::load_entries_for_runtime(context),
+            cfg.pointer("/slang/injectMax"),
+            cfg,
+        )
+    } else {
+        String::new()
+    };
+    let now = crate::prompt::now_ms();
+    let assembly = assemble(
+        vec![
+            Section::parts(
+                "identity",
+                Some(Layer::Identity),
+                vec![
+                    crate::prompt::role_line_with_runtime(context, key),
+                    persona_core(context, cfg, key),
+                    live_identity,
+                    crate::prompt::role_hint_v2(context, cfg, key),
+                ],
+            ),
+            Section::parts(
+                "operator",
+                Some(Layer::Relationship),
+                vec![crate::initial_prompts::format_injection(context, cfg, key)],
+            ),
+            Section::groups(
+                "impressions",
+                Some(Layer::Relationship),
+                vec![crate::prompt::impression_group(conv, cfg, true, cfg)],
+            ),
+            Section::groups(
+                "memory",
+                Some(Layer::Conversation),
+                crate::prompt::memory_groups(conv, now, true, cfg),
+            ),
+            Section::parts(
+                "participation",
+                Some(Layer::Conversation),
+                vec![format!(
+                    "参与参考基准：最后活动时间 {activity_at}\n{}",
+                    crate::prompt::participation_block_at(conv, activity_at)
+                )],
+            ),
+            Section::parts("slang", Some(Layer::Conversation), vec![slang]),
+            Section::parts(
+                "behaviour",
+                None,
+                vec![crate::prompt_text::behaviour(context, cfg)],
+            ),
+            Section::parts(
+                "stickers",
+                None,
+                vec![crate::prompt::sticker_line_with_view(context, cfg, cfg)],
+            ),
+            Section::parts(
+                "sending",
+                None,
+                vec![format!(
+                    "【发送规则】直接输出的文字不会发往 QQ；任何消息均须通过发送工具投递。\n\n{}",
+                    crate::prompt::recommendation_line(cfg, "send", "发送节奏")
+                )],
+            ),
+            Section::parts(
+                "reply",
+                None,
+                vec![crate::prompt::reply_line(cfg, &json!({}))],
+            ),
+            Section::parts(
+                "sleep",
+                None,
+                vec![
+                    crate::prompt::pre_sleep_line(cfg, key),
+                    crate::prompt::recommendation_line(cfg, "wake", "唤醒建议"),
+                ],
+            ),
+            Section::parts(
+                "retrieval",
+                None,
+                vec![crate::prompt::BRIEFING_RETRIEVAL_TEXT.to_string()],
+            ),
+            Section::parts(
+                "wakeWords",
+                None,
+                vec![crate::wake_words::briefing_line_for_model(context, key, st, cfg)],
+            ),
+        ],
+        &Budgets::from_cfg(cfg),
+    );
+    let sections = &assembly.sections;
+    if run_after_sections_hook {
+        crate::prompt::after_sections();
+    }
+    let hashes: BTreeMap<&str, String> = sections
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| (*k, format!("{:x}", Sha256::digest(v.as_bytes()))))
+        .collect();
+    let revision = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&hashes).map_err(|e| e.to_string())?)
+    );
+    let header = |full| -> (String, Vec<(usize, usize)>) {
+        let mut body = if full {
+            format!(
+                "【简报 revision={revision} generation={generation}】\n以下各节是本代会话的当前完整简报。\n\n"
+            )
+        } else {
+            format!(
+                "【唤醒增量】沿用简报；当前 revision={revision} generation={generation}。仅下列替换/删除改变旧简报。\n\n"
+            )
+        };
+        let mut spans = Vec::new();
+        for (name, text) in sections {
+            if full {
+                if !text.is_empty() {
+                    body.push_str(&format!("【简报节 {name}】\n"));
+                    let start = body.len();
+                    body.push_str(text);
+                    if *name == "retrieval" {
+                        spans.push((start, body.len()));
+                    }
+                    body.push_str("\n\n");
+                }
+            } else if delivery.changed(name, hashes.get(name).map(String::as_str)) {
+                if text.is_empty() {
+                    body.push_str(&format!("【删除简报节 {name}】旧内容已失效。\n\n"));
+                } else {
+                    body.push_str(&format!("【替换简报节 {name}】完整替换旧节：\n"));
+                    let start = body.len();
+                    body.push_str(text);
+                    if *name == "retrieval" {
+                        spans.push((start, body.len()));
+                    }
+                    body.push_str("\n\n");
+                }
+            }
+        }
+        if !full {
+            body.push_str("【本轮发送】文本输出不会发送到 QQ；本轮要发言请调用发送工具。\n\n");
+        }
+        (body, spans)
+    };
+    let mut delta = String::new();
+    if include_token {
+        delta.push_str(&crate::prompt::token_line(epoch_token));
+    }
+    delta.push_str(&format!(
+        "【此刻状态】未读 {} 条；lastReplyAt={}\n\n",
+        conv.unread_count(),
+        st["lastAiReplyAt"]
+    ));
+    delta.push_str(&crate::prompt::wake_line(st));
+    let wake_config = crate::wake::without_wake_bookkeeping(st["wakeConfig"].clone());
+    let wake_config = crate::model_view::strip_model_chat_data(&wake_config, cfg);
+    delta.push_str(&format!("【当前唤醒配置】{wake_config}\n\n"));
+    delta.push_str("【回复节奏】要回话时经发送接口递出消息即可，发件停顿与时机由桥接层统一调度；如返回修订标志，先查看新来消息再决定改发或放弃，睡前守候另行计算。\n\n");
+    delta.push_str(&format!(
+        "【观察状态】当前距离本轮睡前静默观察达标尚余如下毫秒数值，供后续安排等待调用时核对并决定时长参考：preSleepWaitRemainingMs={}\n\n",
+        crate::wake::pre_sleep_remaining(st, cfg, key, now).unwrap_or(0)
+    ));
+    if !full {
+        delta.push_str(&crate::prompt::wait_limit_line(cfg));
+    }
+
+    let held = delivery.held.clone();
+    let offered = std::cell::Cell::new(0usize);
+    let overhead = estimate_tokens(crate::prompt::RECALL_HEADER)
+        + estimate_tokens(crate::prompt::RECALL_FOOTER)
+        + crate::prompt::RECALL_HINT_MAX;
+    let fit = |items: &[String]| {
+        offered.set(items.len());
+        assembly.material_fit(items, overhead)
+    };
+    let (recall_block, recalled) = if cfg
+        .get("memory")
+        .and_then(|m| m.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        (String::new(), Vec::new())
+    } else {
+        match recall_store {
+            Some(RecallStore::Turn(turn_store)) => {
+                match turn_store.with_store(context, cfg, |store| {
+                    crate::prompt::recall_block_with_conversation_and_store(
+                        context, cfg, store, conv, key, &held, &fit, cfg,
+                    )
+                }) {
+                    Ok(res) => res,
+                    Err(_) => {
+                        eprintln!("memory recall open failed (database unavailable)");
+                        (String::new(), Vec::new())
+                    }
+                }
+            }
+            Some(RecallStore::Borrowed(store)) => {
+                crate::prompt::recall_block_with_conversation_and_store(
+                    context, cfg, store, conv, key, &held, &fit, cfg,
+                )
+            }
+            None => crate::prompt::recall_block_with_conversation(
+                context, cfg, conv, key, &held, &fit, cfg,
+            ),
+        }
+    };
+    let mut layers = assembly.counts;
+    layers.material = recalled.len();
+    let mut cut = assembly.cut;
+    cut.material = offered.get() - recalled.len();
+    delta.push_str(&recall_block);
+    delta.push_str(&crate::schedule::reminder_line_for_model(context, reason, cfg));
+    delta.push_str(&crate::prompt::tail_for_model(
+        reason,
+        key,
+        crate::wake::required_pre_sleep_ms(cfg, key),
+        cfg,
+    ));
+
+    let packet = snapshot.fetch(key, epoch_token, turn_id)?;
+    let snapshot_text = crate::qq_tools::format_wake_snapshot(
+        packet.as_ref(),
+        cfg,
+        redact_snapshot_in_assembler,
+    );
+    let carried = held.iter().chain(&recalled).copied().collect();
+    let clock = format!("{}\n\n", crate::prompt::clock_line(cfg, now));
+    let shift = |spans: Vec<(usize, usize)>| -> Vec<(usize, usize)> {
+        spans
+            .into_iter()
+            .map(|(s, e)| (s + clock.len(), e + clock.len()))
+            .collect()
+    };
+    let (hdr, hdr_spans) = header(full);
+    let instruction_spans = shift(hdr_spans);
+    let text = format!("{clock}{hdr}{delta}{snapshot_text}");
+    let (full_text, full_instruction_spans) = if !include_token && !full {
+        let (full_hdr, full_hdr_spans) = header(true);
+        (
+            Some(format!("{clock}{full_hdr}{delta}{snapshot_text}")),
+            shift(full_hdr_spans),
+        )
+    } else {
+        (None, Vec::new())
+    };
+    Ok(CoreAssembly {
+        text,
+        full_text,
+        has_snapshot: !snapshot_text.is_empty(),
+        instruction_spans,
+        full_instruction_spans,
+        recalled,
+        recall_block,
+        layers,
+        cut,
+        revision,
+        hashes,
+        carried,
+        delivery_cfg,
+    })
+}
+
+fn apply_persona_bump(
+    context: &RuntimeContext,
+    key: &str,
+    record: &mut Value,
+) -> Option<String> {
+    let persona = crate::persona::briefing_identity(context, key);
+    let identity = json!(persona);
+    if record["installed"].is_object()
+        && record["installed"]["generation"] == record["generation"]
+        && record["persona"] != identity
+    {
+        crate::briefing_delivery::next_generation(record);
+    }
+    record["persona"] = identity;
+    persona
+}
+
+fn assemble_wake_with_hold(
+    req: &WakeRequest<'_>,
+    record: &mut Value,
+    hold: impl FnOnce(
+        &mut Value,
+        &crate::briefing_delivery::WakePlan,
+        &CoreAssembly,
+        &Option<String>,
+    ) -> Result<bool, String>,
+) -> Result<AssembledWake, String> {
+    let persona = apply_persona_bump(req.context, req.key, record);
+    let delivery = crate::briefing_delivery::plan(record);
+    let conv = crate::conversation_state::ConversationState::for_runtime(req.context)
+        .read_optional_document()
+        .map_err(|(_, e)| e)?
+        .conversation(req.key)
+        .unwrap_or_default();
+    if conv.token() != Some(req.token) {
+        return Err("wake epoch changed before briefing".into());
+    }
+    let out = assemble_core(
+        req.context,
+        req.cfg,
+        req.key,
+        req.token,
+        req.turn_id,
+        req.reason,
+        req.prebuilt,
+        &conv,
+        &delivery,
+        req.include_token,
+        true,
+        req.include_token,
+        req.snapshot,
+        req.memory_store.map(RecallStore::Turn),
+        true,
+    )?;
+    if crate::persona::briefing_identity(req.context, req.key) != persona {
+        return Err(WAKE_BRIEFING_CHANGED.into());
+    }
+    if !hold(record, &delivery, &out, &persona)? {
+        return Err(WAKE_BRIEFING_CHANGED.into());
+    }
+    let alerted = alert_empty(
+        req.context,
+        &out.delivery_cfg,
+        req.key,
+        req.sid,
+        req.alert_epoch,
+        delivery.generation,
+        &out.layers,
+    );
+    Ok(AssembledWake {
+        text: out.text,
+        full_text: out.full_text,
+        has_snapshot: out.has_snapshot,
+        instruction_spans: out.instruction_spans,
+        full_instruction_spans: out.full_instruction_spans,
+        recalled: out.recalled,
+        recall_block: out.recall_block,
+        layers: out.layers,
+        cut: out.cut,
+        alerted,
+        generation: delivery.generation,
+        full: delivery.full,
+    })
+}
+
+/// Assemble a wake briefing, check persona generation races, hold the pending briefing in `record`,
+/// and emit at-most-once empty protected-layer owner alerts. Recall hits are NOT counted here; callers
+/// must call `record_recall_hits` only once delivery is accepted.
+pub(crate) fn assemble_wake(
+    req: &WakeRequest<'_>,
+    record: &mut Value,
+) -> Result<AssembledWake, String> {
+    assemble_wake_with_hold(req, record, |record, delivery, out, _| {
+        Ok(crate::briefing_delivery::hold(
+            record,
+            delivery,
+            req.receipt_id,
+            &out.revision,
+            &out.hashes,
+            &out.carried,
+        ))
+    })
+}
+
+/// Assemble a wake briefing against `session_map` for unit/seam tests without fake turn-ledger setup.
+#[cfg(test)]
+pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake, String> {
+    let mut record = crate::session_map::context_record(req.context, req.key, req.sid, req.token)?;
+    assemble_wake_with_hold(req, &mut record, |_, delivery, out, persona| {
+        let mut held_ok = false;
+        let updated = crate::session_map::update_context(req.context, req.key, req.sid, req.token, |rec| {
+            if rec["installed"].is_object() && rec["persona"] != json!(persona) {
+                crate::briefing_delivery::next_generation(rec);
+            }
+            rec["persona"] = json!(persona);
+            held_ok = crate::briefing_delivery::hold(
+                rec,
+                delivery,
+                req.receipt_id,
+                &out.revision,
+                &out.hashes,
+                &out.carried,
+            );
+        })?;
+        Ok(updated && held_ok)
+    })
+}
+
+/// Preview the next wake briefing or recall block using identical delta, fallback, budgeting,
+/// persona-bump, and empty-layer detection rules, without granting receipts, mutating briefing state,
+/// sending owner alerts, or counting recall hits.
+pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake, String> {
+    let owned_conv;
+    let conv = match req.conversation {
+        Some(c) => c,
+        None => {
+            owned_conv = crate::conversation_state::ConversationState::for_runtime(req.context)
+                .read_optional_document()
+                .map_err(|(_, e)| e)?
+                .conversation(req.key)
+                .unwrap_or_default();
+            &owned_conv
+        }
+    };
+    let token = conv.token().unwrap_or("");
+    let mut record = if !token.is_empty() {
+        let gen_epoch = crate::send_outbox::token_epoch(token);
+        if let Some(rec) = crate::harness::Harness::wake_briefing_if_present(req.context, req.key, &gen_epoch)?
+            .filter(|rec| rec["installed"].is_object())
+        {
+            rec
+        } else if let Ok(Some(sid)) = crate::session_map::lookup(req.context, req.key) {
+            crate::session_map::context_record(req.context, req.key, &sid, token)?
+        } else {
+            crate::briefing_delivery::fresh(req.key, token)
+        }
+    } else {
+        crate::briefing_delivery::fresh(req.key, "")
+    };
+    let _ = apply_persona_bump(req.context, req.key, &mut record);
+    let delivery = crate::briefing_delivery::plan(&record);
+    let out = assemble_core(
+        req.context,
+        req.cfg,
+        req.key,
+        token,
+        "",
+        req.reason,
+        req.prebuilt,
+        conv,
+        &delivery,
+        req.include_token,
+        req.redact_model_view,
+        req.redact_model_view,
+        req.snapshot,
+        req.recall_store.as_ref().map(|s| match s {
+            RecallStore::Turn(t) => RecallStore::Turn(t),
+            RecallStore::Borrowed(b) => RecallStore::Borrowed(b),
+        }),
+        false,
+    )?;
+    let alerted = empty_protected(&out.layers, req.key, &out.delivery_cfg);
+    Ok(AssembledWake {
+        text: out.text,
+        full_text: out.full_text,
+        has_snapshot: out.has_snapshot,
+        instruction_spans: out.instruction_spans,
+        full_instruction_spans: out.full_instruction_spans,
+        recalled: out.recalled,
+        recall_block: out.recall_block,
+        layers: out.layers,
+        cut: out.cut,
+        alerted,
+        generation: delivery.generation,
+        full: delivery.full,
+    })
+}
+
+/// Render the recall block that the next wake would inject for `st` using the shared assembler
+/// budgets and held-memory rules, without granting receipts or counting search hits.
+#[cfg(test)]
+pub(crate) fn preview_recall_block(
+    context: &RuntimeContext,
+    cfg: &Value,
+    st: &Value,
+    key: &str,
+) -> String {
+    preview_recall_block_inner(context, cfg, st, key, None)
+}
+
+/// Render the recall block using an already-opened `MemoryStore`.
+pub(crate) fn preview_recall_block_with_store(
+    context: &RuntimeContext,
+    cfg: &Value,
+    store: &crate::memory::MemoryStore,
+    st: &Value,
+    key: &str,
+) -> String {
+    preview_recall_block_inner(context, cfg, st, key, Some(RecallStore::Borrowed(store)))
+}
+
+fn preview_recall_block_inner(
+    context: &RuntimeContext,
+    cfg: &Value,
+    st: &Value,
+    key: &str,
+    recall_store: Option<RecallStore<'_>>,
+) -> String {
+    struct EmptyWakeSnapshot;
+    impl WakeSnapshot for EmptyWakeSnapshot {
+        fn fetch(&self, _key: &str, _token: &str, _turn_id: &str) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+    }
+    let conv = crate::conversation_state::Conversation::from_value(st).unwrap_or_default();
+    preview_wake(&WakePreviewRequest {
+        context,
+        cfg,
+        key,
+        reason: "atMention",
+        prebuilt: "",
+        conversation: Some(&conv),
+        include_token: false,
+        redact_model_view: false,
+        snapshot: &EmptyWakeSnapshot,
+        recall_store,
+    })
+    .map(|preview| preview.recall_block)
+    .unwrap_or_default()
+}
+
+/// Count one use of each memory an accepted wake prompt carried.
+#[cfg(test)]
+pub(crate) fn record_recall_hits(context: &RuntimeContext, ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let counted = crate::memory::open_store(context, &Value::Null).and_then(|store| {
+        store
+            .record_hits(ids)
+            .map_err(|error| crate::memory::search_error_message(&error))
+    });
+    if counted.is_err() {
+        eprintln!("memory recall hit count failed (database unavailable or update refused)");
+    }
+}
+
+/// Count one use of each memory an accepted wake prompt carried using an already-opened `MemoryStore`.
+pub(crate) fn record_recall_hits_with_store(store: &crate::memory::MemoryStore, ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    if store.record_hits(ids).is_err() {
+        eprintln!("memory recall hit count failed (database unavailable or update refused)");
+    }
 }
 
 #[cfg(test)]

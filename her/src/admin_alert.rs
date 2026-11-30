@@ -211,12 +211,7 @@ fn scope_of(context: &RuntimeContext) -> String {
 
 /// `ownerQQ` as a positive account id; `None` when it is not configured (JS: the alert is only logged).
 pub fn owner_id(cfg: &Value) -> Option<i64> {
-    let owner = match cfg.get("ownerQQ") {
-        Some(Value::Number(n)) if n.as_f64().is_some_and(|f| f != 0.0) => n.to_string(),
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
-    };
-    owner.trim().parse::<i64>().ok().filter(|id| *id > 0)
+    crate::config::owner_id(cfg).map(crate::config::OwnerId::as_i64)
 }
 
 fn note(context: &RuntimeContext, key: &str, outcome: Outcome, reason: &str) {
@@ -733,5 +728,15 @@ mod tests {
         assert!(!body.contains("aaaaaaaaaaaa"));
         assert!(body.chars().count() <= 801, "{}", body.chars().count());
         assert!(body.starts_with("***"));
+    }
+
+    #[test]
+    fn t75_owner_id_rejects_plus_prefix_and_unsafe_or_non_positive() {
+        use serde_json::json;
+        assert_eq!(owner_id(&json!({"ownerQQ": "+123"})), None);
+        assert_eq!(owner_id(&json!({"ownerQQ": 1.5})), None);
+        assert_eq!(owner_id(&json!({"ownerQQ": 0})), None);
+        assert_eq!(owner_id(&json!({"ownerQQ": 9_007_199_254_740_992_u64})), None);
+        assert_eq!(owner_id(&json!({"ownerQQ": " 424242 "})), Some(424242));
     }
 }

@@ -1,7 +1,7 @@
 //! One digest run over one conversation's new evidence.
 use super::evidence;
 use crate::harness::one_shot::OneShot;
-use crate::memory::{open_store, DigestCursor, NewMemory};
+use crate::memory::{DigestCursor, MemoryStore, NewMemory};
 use crate::runtime::RuntimeContext;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,21 +63,35 @@ pub(crate) struct Digest<'a> {
     context: &'a RuntimeContext,
     cfg: &'a Value,
     model: &'a dyn OneShot,
+    store: &'a MemoryStore,
 }
 
 impl<'a> Digest<'a> {
-    pub(crate) fn new(context: &'a RuntimeContext, cfg: &'a Value, model: &'a dyn OneShot) -> Self {
-        Self { context, cfg, model }
+    pub(crate) fn new(
+        context: &'a RuntimeContext,
+        cfg: &'a Value,
+        model: &'a dyn OneShot,
+        store: &'a MemoryStore,
+    ) -> Self {
+        Self {
+            context,
+            cfg,
+            model,
+            store,
+        }
     }
 
     /// Conversations in digest order: never digested first, then the longest since its last digest; ties by key.
     pub(crate) fn conversations(&self) -> Result<Vec<String>, DigestError> {
         let keys = evidence::conversations(self.context).map_err(|_| DigestError::Evidence)?;
-        let store = open_store(self.context, self.cfg).map_err(|_| DigestError::Storage)?;
         let space = evidence::space(self.context);
         let mut ordered = Vec::with_capacity(keys.len());
         for key in keys {
-            let cursor = store.for_reader(&key).digest_cursor(space).map_err(|_| DigestError::Storage)?;
+            let cursor = self
+                .store
+                .for_reader(&key)
+                .digest_cursor(space)
+                .map_err(|_| DigestError::Storage)?;
             ordered.push((cursor.map_or(0, |c| c.digested_at), key));
         }
         ordered.sort();
@@ -89,8 +103,7 @@ impl<'a> Digest<'a> {
     /// answer writes no memory, keeps the cursor and records the failure time (backoff `min_interval_ms`).
     pub(crate) fn run_conversation(&self, key: &str, limits: &Limits, hold: &dyn Hold) -> Result<Outcome, DigestError> {
         if hold.held() { return Err(DigestError::Cancelled); }
-        let store = open_store(self.context, self.cfg).map_err(|_| DigestError::Storage)?;
-        let reader = store.for_reader(key);
+        let reader = self.store.for_reader(key);
         let space = evidence::space(self.context);
         let mut cursor: DigestCursor = reader.digest_cursor(space).map_err(|_| DigestError::Storage)?.unwrap_or_default();
         let last = cursor.digested_at.max(cursor.failed_at);

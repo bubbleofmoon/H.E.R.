@@ -181,7 +181,12 @@ fn apply_json_record_in_tx(tx: &Transaction<'_>, record: &Value) -> Result<(), S
             .get("backend")
             .and_then(Value::as_str)
             .unwrap_or("dsh");
-        let reserved2 = i64::from(record["mode"] == "reserved2");
+        let reserved2 = i64::from(
+            record["mode"]
+                .as_str()
+                .and_then(crate::config::Mode::parse)
+                == Some(crate::config::Mode::Reserved2),
+        );
         let epoch = text(record, "epoch");
         let epochs = json!([epoch]).to_string();
         let inbound: Vec<String> = record
@@ -471,10 +476,8 @@ fn clear_held_on_reset(
             .map_err(db_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
-        let policy = policy.unwrap_or(&Value::Null);
-        let mode = mode.unwrap_or("");
         for conv in conversations {
-            if !crate::social_state::access_allowed(policy, mode, &conv) {
+            if !policy_reset_allows(policy, mode, &conv) {
                 tx.execute("DELETE FROM turn_ledger_held WHERE conversation=?1", [conv])
                     .map_err(db_err)?;
             }
@@ -1169,25 +1172,31 @@ pub fn record_reset_why(context: &RuntimeContext, key: &str, why: &str) -> Resul
     apply_json_record(context, &json!({"k": "reset", "t": now_ms(), "key": key, "why": why}))
 }
 
-pub fn record_policy_reset(context: &RuntimeContext, policy: &Value, mode: &str, why: &str) -> Result<(), String> {
+pub fn record_policy_reset(
+    context: &RuntimeContext,
+    policy: &Value,
+    mode: crate::config::Mode,
+    why: &str,
+) -> Result<(), String> {
     apply_json_record(
         context,
-        &json!({"k": "reset", "t": now_ms(), "key": POLICY_RESET, "why": why, "policy": policy, "mode": mode}),
+        &json!({"k": "reset", "t": now_ms(), "key": POLICY_RESET, "why": why, "policy": policy, "mode": mode.as_str()}),
     )
 }
 
 const POLICY_RESET: &str = "*policy";
+
+fn policy_reset_allows(policy: Option<&Value>, mode: Option<&str>, conv: &str) -> bool {
+    mode.and_then(crate::config::Mode::parse)
+        .is_some_and(|m| crate::social_state::access_allowed(policy.unwrap_or(&Value::Null), m, conv))
+}
 
 fn is_reset_match(record_key: &str, policy: Option<&Value>, mode: Option<&str>, key: &str) -> bool {
     if record_key == key || record_key == "*" {
         return true;
     }
     if record_key == POLICY_RESET {
-        return !crate::social_state::access_allowed(
-            policy.unwrap_or(&Value::Null),
-            mode.unwrap_or(""),
-            key,
-        );
+        return !policy_reset_allows(policy, mode, key);
     }
     false
 }
@@ -1633,10 +1642,10 @@ pub(crate) fn snapshot_live(context: &RuntimeContext) -> Result<LiveSnapshot, St
                 if key == "*" {
                     snap.held.clear();
                 } else if key == POLICY_RESET {
-                    let policy = r.get("policy").unwrap_or(&Value::Null);
-                    let mode = r.get("mode").and_then(Value::as_str).unwrap_or("");
+                    let policy = r.get("policy");
+                    let mode = r.get("mode").and_then(Value::as_str);
                     snap.held
-                        .retain(|(conv, _, _)| crate::social_state::access_allowed(policy, mode, conv));
+                        .retain(|(conv, _, _)| policy_reset_allows(policy, mode, conv));
                 } else {
                     snap.held.retain(|(conv, _, _)| conv != &key);
                 }
@@ -2228,7 +2237,10 @@ pub fn fold(records: &[Value]) -> (Vec<Turn>, Vec<Replacement>) {
                     .and_then(Value::as_str)
                     .unwrap_or("dsh")
                     .to_string(),
-                reserved2: record["mode"] == "reserved2",
+                reserved2: record["mode"]
+                    .as_str()
+                    .and_then(crate::config::Mode::parse)
+                    == Some(crate::config::Mode::Reserved2),
                 reason: text(record, "reason"),
                 wake_claim: None,
                 budget: None,

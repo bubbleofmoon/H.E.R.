@@ -11,6 +11,7 @@ pub struct Tools {
     definitions: Vec<Value>,
     authority: Option<Authority>,
     pub(super) interactions: Option<Arc<super::interactions::Mailbox>>,
+    memory_store: super::TurnMemoryStore,
     /// The profile's mode prompt (#140) as the configuration read at capture holds it, model-view
     /// stripped; empty when none is set.
     mode_prompt: String,
@@ -23,7 +24,7 @@ struct Authority {
     generation: String,
     token: String,
     /// The participation mode the pipeline admitted the turn under.
-    mode: String,
+    mode: crate::config::Mode,
     profile: Profile,
 }
 
@@ -44,11 +45,8 @@ impl From<CheckError> for String {
 
 impl Tools {
     /// Match console authority, including its reserved2 default for an absent mode.
-    pub(crate) fn current_mode(context: &RuntimeContext) -> Result<String, String> {
-        let raw = crate::social_state::mode_checked(context).map_err(|e| e.to_string())?;
-        Ok(crate::social_state::normalize_mode(&raw)
-            .map(str::to_string)
-            .unwrap_or_default())
+    pub(crate) fn current_mode(context: &RuntimeContext) -> Result<crate::config::Mode, String> {
+        crate::social_state::mode_checked(context).map_err(|e| e.to_string())
     }
 
     /// Capture the tools of a turn the pipeline admitted under `mode`. Refused: a mode the harness
@@ -57,7 +55,7 @@ impl Tools {
     pub fn capture(
         context: &RuntimeContext,
         cfg: &Value,
-        mode: &str,
+        mode: crate::config::Mode,
         conversation: &str,
         generation: &str,
     ) -> Result<Self, String> {
@@ -73,7 +71,7 @@ impl Tools {
             conversation: conversation.into(),
             generation: generation.into(),
             token,
-            mode: mode.into(),
+            mode,
             profile,
         };
         authority.check().map_err(String::from)?;
@@ -87,6 +85,7 @@ impl Tools {
             definitions: definitions(cfg, profile, conversation),
             authority: Some(authority),
             interactions: None,
+            memory_store: super::TurnMemoryStore::new(),
             mode_prompt,
         })
     }
@@ -94,6 +93,15 @@ impl Tools {
     pub(crate) fn with_interactions(mut self, mailbox: Option<Arc<super::interactions::Mailbox>>) -> Self {
         self.interactions = mailbox;
         self
+    }
+
+    pub(crate) fn with_memory_store(mut self, memory_store: super::TurnMemoryStore) -> Self {
+        self.memory_store = memory_store;
+        self
+    }
+
+    pub(super) fn memory_store(&self) -> super::TurnMemoryStore {
+        self.memory_store.clone()
     }
 
     pub(super) fn handles_interaction(&self, name: &str) -> bool {
@@ -107,6 +115,7 @@ impl Tools {
             definitions: Vec::new(),
             authority: None,
             interactions: None,
+            memory_store: super::TurnMemoryStore::new(),
             mode_prompt: String::new(),
         }
     }
@@ -296,6 +305,15 @@ impl Tools {
             "web_search" | "web_fetch" | "snowluma_status" => {
                 crate::aux_mcp::call_tool(&call.fn_name, args, &authority.context)
             }
+            "memory_write" | "memory_search" | "memory_index" | "memory_forget" | "memory_acl" => {
+                crate::mcp::call_prepared_recorded_with_store(
+                    &call.fn_name,
+                    args,
+                    &authority.context,
+                    &cfg,
+                    &self.memory_store,
+                )
+            }
             _ => crate::mcp::call_prepared_recorded(&call.fn_name, args, &authority.context),
         }
     }
@@ -309,11 +327,10 @@ impl Authority {
             .context
             .load_config()
             .map_err(|reason| CheckError::Unavailable(reason.into()))?;
-        let mode_owned = Tools::current_mode(&self.context).map_err(CheckError::Unavailable)?;
-        let mode = mode_owned.as_str();
-        let allowed = if mode == "reserved2" {
+        let mode = Tools::current_mode(&self.context).map_err(CheckError::Unavailable)?;
+        let allowed = if mode == crate::config::Mode::Reserved2 {
             crate::social_state::inbound_admitted(&cfg, &self.conversation)
-                && cfg.pointer("/socialV2/enabled") != Some(&json!(false))
+                && crate::config::social_v2_enabled(&cfg)
                 && self.context.read_social_state().map_err(CheckError::Unavailable)?["paused"] != true
         } else {
             crate::chat::allowed_in_mode(&cfg, mode, &self.conversation)
@@ -453,7 +470,7 @@ mod tests {
             crate::social_state::generation(&token)
         }
 
-        fn capture(&self, mode: &str, conversation: &str) -> Result<Tools, String> {
+        fn capture(&self, mode: crate::config::Mode, conversation: &str) -> Result<Tools, String> {
             let generation = self.generation(conversation);
             let cfg = self.context.load_config().map_err(str::to_string)?;
             Tools::capture(&self.context, &cfg, mode, conversation, &generation)
@@ -498,7 +515,7 @@ mod tests {
     fn reminder_tools_manage_the_admitted_private_conversation() {
         let fixture = Fixture::new("reminder-tools", "reserved2");
         fixture.edit_config(|cfg| cfg["time"] = json!({"zone": "Asia/Shanghai"}));
-        let tools = fixture.capture("reserved2", OWNER_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Reserved2, OWNER_KEY).unwrap();
         let next_day = crate::parity_clock::now_ms() + 86_400_000;
         let local =
             crate::local_time::at(next_day, &jiff::tz::TimeZone::get("Asia/Shanghai").unwrap());
@@ -541,7 +558,7 @@ mod tests {
         use crate::schedule::{Creator, NewItem, Repeat, ScheduleStore};
 
         let fixture = Fixture::new("group-reminders", "reserved2");
-        let tools = fixture.capture("reserved2", GROUP_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
         let now = crate::parity_clock::now_ms();
         let at = now + 3_600_000;
         let existing = ScheduleStore::new(&fixture.context)
@@ -881,22 +898,20 @@ mod tests {
 
     #[test]
     fn menu_profile_follows_the_admitted_mode_and_the_configured_owner() {
+        use crate::config::Mode;
         let cfg = json!({"ownerQQ": 8808});
         for (mode, conversation, expected) in [
-            ("chat", GROUP_KEY, Some(Profile::Chat)),
-            ("chat", "private:7707", Some(Profile::Chat)),
-            ("chat", OWNER_KEY, Some(Profile::OwnerPrivate)),
-            ("closed-agent", OWNER_KEY, Some(Profile::ClosedAgent)),
-            ("closed-agent", GROUP_KEY, None),
-            ("closed-agent", "private:7707", None),
-            ("reserved2", GROUP_KEY, Some(Profile::Reserved2)),
-            ("reserved2", OWNER_KEY, Some(Profile::Reserved2Owner)),
-            ("reserved", GROUP_KEY, Some(Profile::Chat)),
-            ("reserved", "private:7707", Some(Profile::Chat)),
-            ("reserved", OWNER_KEY, Some(Profile::OwnerPrivate)),
-            ("simulation", GROUP_KEY, None),
-            ("", GROUP_KEY, None),
-            ("Chat", GROUP_KEY, None),
+            (Mode::Chat, GROUP_KEY, Some(Profile::Chat)),
+            (Mode::Chat, "private:7707", Some(Profile::Chat)),
+            (Mode::Chat, OWNER_KEY, Some(Profile::OwnerPrivate)),
+            (Mode::ClosedAgent, OWNER_KEY, Some(Profile::ClosedAgent)),
+            (Mode::ClosedAgent, GROUP_KEY, None),
+            (Mode::ClosedAgent, "private:7707", None),
+            (Mode::Reserved2, GROUP_KEY, Some(Profile::Reserved2)),
+            (Mode::Reserved2, OWNER_KEY, Some(Profile::Reserved2Owner)),
+            (Mode::Reserved, GROUP_KEY, Some(Profile::Chat)),
+            (Mode::Reserved, "private:7707", Some(Profile::Chat)),
+            (Mode::Reserved, OWNER_KEY, Some(Profile::OwnerPrivate)),
         ] {
             assert_eq!(
                 Profile::of_conversation(&cfg, mode, conversation),
@@ -905,7 +920,7 @@ mod tests {
             );
         }
         assert_eq!(
-            Profile::of_conversation(&json!({}), "chat", OWNER_KEY),
+            Profile::of_conversation(&json!({}), Mode::Chat, OWNER_KEY),
             Some(Profile::Chat),
             "without a configured owner nobody gets an owner menu"
         );
@@ -913,44 +928,41 @@ mod tests {
 
     #[test]
     fn menu_capture_refuses_another_mode_an_unserved_mode_or_conversation_and_an_unreadable_mode() {
+        use crate::config::Mode;
         let fixture = Fixture::new("capture", "closed-agent");
-        let refused = |mode: &str, conversation: &str| {
+        let refused = |mode: Mode, conversation: &str| {
             fixture
                 .capture(mode, conversation)
                 .err()
                 .unwrap_or_else(|| panic!("{mode} {conversation} was captured"))
         };
         assert_eq!(
-            refused("chat", OWNER_KEY),
+            refused(Mode::Chat, OWNER_KEY),
             "harness conversation authority changed",
             "admitted as chat while the runtime is in closed-agent"
         );
         assert_eq!(
-            refused("closed-agent", GROUP_KEY),
+            refused(Mode::ClosedAgent, GROUP_KEY),
             "harness has no tool menu for this conversation in this mode"
         );
         fixture.set_mode("reserved2");
-        assert!(fixture.capture("reserved2", GROUP_KEY).is_ok());
+        assert!(fixture.capture(Mode::Reserved2, GROUP_KEY).is_ok());
         fixture.set_mode("reserved");
-        assert!(fixture.capture("reserved", GROUP_KEY).is_ok());
-        assert_eq!(
-            refused("simulation", GROUP_KEY),
-            crate::turn_engine::UNSUPPORTED_MODE
-        );
+        assert!(fixture.capture(Mode::Reserved, GROUP_KEY).is_ok());
         std::fs::write(fixture.root.join("data/mode.json"), "not json").unwrap();
         assert_eq!(
-            refused("chat", GROUP_KEY),
+            refused(Mode::Chat, GROUP_KEY),
             "runtime mode is invalid",
             "an unreadable mode never widens the menu"
         );
         std::fs::remove_file(fixture.root.join("data/mode.json")).unwrap();
         assert_eq!(
-            refused("chat", GROUP_KEY),
+            refused(Mode::Chat, GROUP_KEY),
             "harness conversation authority changed",
             "the missing-file default does not admit a chat turn"
         );
         fixture.set_mode("chat");
-        let chat = fixture.capture("chat", GROUP_KEY).unwrap();
+        let chat = fixture.capture(Mode::Chat, GROUP_KEY).unwrap();
         assert_eq!(names(chat.definitions()), Profile::Chat.menu());
     }
 
@@ -958,14 +970,14 @@ mod tests {
     fn ticket159_reserved2_harness_uses_the_console_missing_mode_default() {
         let fixture = Fixture::new("missing-mode", "chat");
         std::fs::remove_file(fixture.root.join("data/mode.json")).unwrap();
-        assert!(fixture.capture("reserved2", GROUP_KEY).is_ok(),
+        assert!(fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).is_ok(),
             "harness tools must admit the console's reserved2 missing-mode default");
     }
 
     #[test]
     fn menu_off_menu_and_dsh_tool_names_are_refused_before_any_effect() {
         let fixture = Fixture::new("off-menu", "chat");
-        let tools = fixture.capture("chat", GROUP_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Chat, GROUP_KEY).unwrap();
         for name in [
             "qq_send_group_message",
             "qq_reply",
@@ -1004,8 +1016,9 @@ mod tests {
 
     #[test]
     fn menu_a_mode_transition_revokes_the_admitted_tools_and_the_next_turn_gets_the_new_menu() {
+        use crate::config::Mode;
         let fixture = Fixture::new("transition", "chat");
-        let chat = fixture.capture("chat", OWNER_KEY).unwrap();
+        let chat = fixture.capture(Mode::Chat, OWNER_KEY).unwrap();
         assert_eq!(names(chat.definitions()), Profile::OwnerPrivate.menu());
         // Written directly, without the console's token rotation: the mode check alone revokes.
         fixture.set_mode("closed-agent");
@@ -1019,7 +1032,7 @@ mod tests {
             refusal_text(&chat.dispatch(&status, &json!({}))),
             "tool authority changed"
         );
-        let admin = fixture.capture("closed-agent", OWNER_KEY).unwrap();
+        let admin = fixture.capture(Mode::ClosedAgent, OWNER_KEY).unwrap();
         assert_eq!(names(admin.definitions()), Profile::ClosedAgent.menu());
         fixture.set_mode("chat");
         let send = call(
@@ -1030,14 +1043,14 @@ mod tests {
             refusal_text(&admin.prepare(&send).unwrap_err()),
             "tool authority changed"
         );
-        let next = fixture.capture("chat", OWNER_KEY).unwrap();
+        let next = fixture.capture(Mode::Chat, OWNER_KEY).unwrap();
         assert_eq!(names(next.definitions()), Profile::OwnerPrivate.menu());
     }
 
     #[test]
     fn menu_an_owner_change_mid_turn_revokes_the_owner_menu() {
         let fixture = Fixture::new("owner-change", "chat");
-        let owner = fixture.capture("chat", OWNER_KEY).unwrap();
+        let owner = fixture.capture(crate::config::Mode::Chat, OWNER_KEY).unwrap();
         let settings = call("settings_get", json!({"key": OWNER_KEY, "token": ""}));
         assert!(owner.prepare(&settings).is_ok());
         fixture.edit_config(|cfg| cfg["ownerQQ"] = json!(7707));
@@ -1046,14 +1059,14 @@ mod tests {
             refusal_text(&owner.prepare(&settings).unwrap_err()),
             "tool authority changed"
         );
-        let demoted = fixture.capture("chat", OWNER_KEY).unwrap();
+        let demoted = fixture.capture(crate::config::Mode::Chat, OWNER_KEY).unwrap();
         assert_eq!(names(demoted.definitions()), Profile::Chat.menu());
     }
 
     #[test]
     fn menu_a_switched_off_tool_leaves_the_menu_for_the_next_call_and_the_next_turn() {
         let fixture = Fixture::new("switch", "closed-agent");
-        let admin = fixture.capture("closed-agent", OWNER_KEY).unwrap();
+        let admin = fixture.capture(crate::config::Mode::ClosedAgent, OWNER_KEY).unwrap();
         assert_eq!(names(admin.definitions()), Profile::ClosedAgent.menu());
         fixture.edit_config(|cfg| cfg["socialV2"] = json!({"tools": {"getImages": false}}));
         let images = call(
@@ -1064,7 +1077,7 @@ mod tests {
             refusal_text(&admin.prepare(&images).unwrap_err()),
             "tool is no longer enabled"
         );
-        let next = fixture.capture("closed-agent", OWNER_KEY).unwrap();
+        let next = fixture.capture(crate::config::Mode::ClosedAgent, OWNER_KEY).unwrap();
         let offered = names(next.definitions());
         assert!(!offered.contains(&"qq_get_message_images"));
         assert_eq!(offered.len(), Profile::ClosedAgent.menu().len() - 1);
@@ -1078,7 +1091,7 @@ mod tests {
             [GROUP_KEY, OWNER_KEY].map(|conversation| (conversation, fixture.generation(conversation)));
         let captures = generations.map(|(conversation, generation)| {
             let (context, cfg) = (fixture.context.clone(), cfg.clone());
-            std::thread::spawn(move || Tools::capture(&context, &cfg, "chat", conversation, &generation))
+            std::thread::spawn(move || Tools::capture(&context, &cfg, crate::config::Mode::Chat, conversation, &generation))
         });
         let [group, owner] = captures.map(|capture| capture.join().unwrap().unwrap());
         assert_eq!(names(group.definitions()), Profile::Chat.menu());
@@ -1099,7 +1112,7 @@ mod tests {
     #[test]
     fn menu_model_tools_narrow_before_each_request_and_refuse_after_a_mode_change() {
         let fixture = Fixture::new("model-tools", "closed-agent");
-        let admin = fixture.capture("closed-agent", OWNER_KEY).unwrap();
+        let admin = fixture.capture(crate::config::Mode::ClosedAgent, OWNER_KEY).unwrap();
         assert_eq!(offered(&admin), Profile::ClosedAgent.menu());
         fixture.edit_config(|cfg| cfg["socialV2"] = json!({"tools": {"getImages": false}}));
         let narrowed = offered(&admin);
@@ -1127,7 +1140,7 @@ mod tests {
     fn menu_direct_send_switches_narrow_every_menu_like_the_console() {
         let fixture = Fixture::new("send-switches", "closed-agent");
         fixture.edit_config(|cfg| cfg["socialV2"] = json!({"tools": {"sendPrivate": false}}));
-        let admin = fixture.capture("closed-agent", OWNER_KEY).unwrap();
+        let admin = fixture.capture(crate::config::Mode::ClosedAgent, OWNER_KEY).unwrap();
         assert!(!names(admin.definitions()).contains(&"qq_send_private_message"));
         let send = call(
             "qq_send_private_message",
@@ -1162,22 +1175,23 @@ mod tests {
         save("封闭模式说明 140").unwrap();
         save("D鲸SH").unwrap();
         fixture.edit_config(|cfg| cfg["socialV2"]["context"] = json!({"stripFromModelText": ["鲸"]}));
-        let instruction = fixture.capture("closed-agent", OWNER_KEY).unwrap().instruction();
+        let instruction = fixture.capture(crate::config::Mode::ClosedAgent, OWNER_KEY).unwrap().instruction();
         assert_eq!(instruction, format!("D鲸SH\n\n{}", session_instruction(OWNER_KEY)));
         assert!(!instruction.contains("DSH"), "a denied term reached the model: {instruction}");
     }
 
     #[test]
     fn mode_prompt_comes_from_the_store_per_profile_and_opens_the_system_message() {
+        use crate::config::Mode;
         let fixture = Fixture::new("mode-prompt", "chat");
-        let instruction = |mode: &str, conversation: &str| {
+        let instruction = |mode: Mode, conversation: &str| {
             fixture.capture(mode, conversation).unwrap().instruction()
         };
         let save = |key: &str, text: &str| {
             crate::settings::apply(&fixture.context, key, &json!(text), "administrator", "console")
         };
         assert_eq!(
-            instruction("chat", GROUP_KEY),
+            instruction(Mode::Chat, GROUP_KEY),
             session_instruction(GROUP_KEY),
             "no saved mode prompt: the session line alone, as before"
         );
@@ -1185,16 +1199,16 @@ mod tests {
         save("prompt.mode.ownerPrivate", "这是你和管理员的私聊。140").unwrap();
         save("prompt.mode.closedAgent", "封闭模式说明 140").unwrap();
         assert_eq!(
-            instruction("chat", GROUP_KEY),
+            instruction(Mode::Chat, GROUP_KEY),
             format!("群聊模式说明 140\n\n{}", session_instruction(GROUP_KEY))
         );
         assert_eq!(
-            instruction("chat", OWNER_KEY),
+            instruction(Mode::Chat, OWNER_KEY),
             format!("这是你和管理员的私聊。140\n\n{}", session_instruction(OWNER_KEY))
         );
         fixture.set_mode("closed-agent");
         assert_eq!(
-            instruction("closed-agent", OWNER_KEY),
+            instruction(Mode::ClosedAgent, OWNER_KEY),
             format!("封闭模式说明 140\n\n{}", session_instruction(OWNER_KEY))
         );
         // Guarded at save: a denied term is refused and the saved prompt stays in effect.
@@ -1210,11 +1224,11 @@ mod tests {
                     .to_string()
             ))
         );
-        assert!(instruction("closed-agent", OWNER_KEY).starts_with("封闭模式说明 140\n\n"));
+        assert!(instruction(Mode::ClosedAgent, OWNER_KEY).starts_with("封闭模式说明 140\n\n"));
         // The longest accepted prompt is sent whole.
         save("prompt.mode.closedAgent", &"鲸".repeat(8000)).unwrap();
         assert_eq!(
-            instruction("closed-agent", OWNER_KEY),
+            instruction(Mode::ClosedAgent, OWNER_KEY),
             format!("{}\n\n{}", "鲸".repeat(8000), session_instruction(OWNER_KEY))
         );
         // Chat redaction leaves the saved mode prompt intact.
@@ -1223,12 +1237,12 @@ mod tests {
             cfg["socialV2"] = json!({"context": {"stripFromModelText": ["封闭"]}})
         });
         assert_eq!(
-            instruction("closed-agent", OWNER_KEY),
+            instruction(Mode::ClosedAgent, OWNER_KEY),
             format!("封闭模式说明 140\n\n{}", session_instruction(OWNER_KEY))
         );
         // An emptied prompt sends the session line alone again.
         save("prompt.mode.closedAgent", "").unwrap();
-        assert_eq!(instruction("closed-agent", OWNER_KEY), session_instruction(OWNER_KEY));
+        assert_eq!(instruction(Mode::ClosedAgent, OWNER_KEY), session_instruction(OWNER_KEY));
         assert_eq!(Profile::Reserved2.prompt_key(), Some("prompt.mode.reserved2"), "reserved2 uses its registered mode prompt");
         assert_eq!(Profile::Reserved2Owner.prompt_key(), Some("prompt.mode.reserved2Owner"), "reserved2 owner uses its registered mode prompt");
         for profile in [Profile::Digest, Profile::SlangLearner] {
@@ -1239,7 +1253,7 @@ mod tests {
     #[test]
     fn unreadable_mode_returns_unavailable_instead_of_revoked() {
         let fixture = Fixture::new("mode-unavailable", "reserved2");
-        let tools = fixture.capture("reserved2", GROUP_KEY).unwrap();
+        let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
         std::fs::write(fixture.root.join("data/mode.json"), "{corrupt").unwrap();
         assert!(
             matches!(tools.check(), Err(CheckError::Unavailable(_))),

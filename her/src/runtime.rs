@@ -1204,13 +1204,17 @@ impl RuntimeContext {
             .map_err(|_| "backup destination is invalid or inside install-root releases, deps or runtime")?;
         // The live closed-agent process mirrors DSH's qq-mode owner override here so the
         // console and the turn worker enforce the same current administrator policy.
-        let closed = self.read_optional_text(RuntimeArea::Data, "mode.json")?.and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .is_some_and(|v| v["mode"] == "closed-agent");
+        let closed = self
+            .read_optional_text(RuntimeArea::Data, "mode.json")?
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("mode").and_then(Value::as_str).and_then(crate::config::Mode::parse))
+            == Some(crate::config::Mode::ClosedAgent);
         if closed {
-            if let Some(owner) = self.read_optional_text(RuntimeArea::Data, "closed-agent-owner.json")?
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.get("ownerQQ").cloned()) {
-                let (overlay, _) = crate::config::canonical_config(&json!({"ownerQQ":owner})).map_err(|_| "runtime owner policy is invalid")?;
-                if let Some(owner) = overlay.get("ownerQQ") { config["ownerQQ"] = owner.clone(); }
+            if let Some(doc) = self
+                .read_optional_text(RuntimeArea::Data, "closed-agent-owner.json")?
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            {
+                crate::config::overlay_closed_agent_owner(&doc, &mut config)?;
             }
         }
         crate::settings::complete_timing(&mut config);
