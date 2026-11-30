@@ -378,7 +378,7 @@ pub fn operation_gate(context: &RuntimeContext) -> Result<File, String> {
 /// 8. `locks/settings-store.lock` (`settings::restore_gate` / `store_gate`)
 ///
 /// Unstopped writers (`memory_actions::handle_inner`, `memory::open_store`,
-/// `memory::open_ready_guarded_for_runtime`) acquire this gate shared before `locks/social-v2.lock`
+/// `harness::TurnMemoryStore`) acquire this gate shared before `locks/social-v2.lock`
 /// or opening `memory.db`, and never take outer restore/lifecycle locks while holding it.
 /// Restore acquires it exclusively only after `quiesce` stops live, console, and ordinary task
 /// owners, and releases it with `Stopped` before `resume`/health.

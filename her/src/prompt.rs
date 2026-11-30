@@ -625,6 +625,16 @@ fn state_with_runtime_recent(
 /// session generation already carries (`briefing_delivery::WakePlan::held`) are left out, as in the wake. Rendering reads memory without
 /// counting search hits: a hit is counted by `record_recall_hits` once the prompt carrying the recall
 /// has been delivered.
+fn held_recall_ids(context: &RuntimeContext, conv: &Conversation, key: &str) -> Vec<i64> {
+    match (crate::session_map::lookup(context, key), conv.token()) {
+        (Ok(Some(sid)), Some(epoch)) => crate::session_map::context_record(context, key, &sid, epoch)
+            .map(|record| crate::briefing_delivery::plan(&record).held)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
 pub fn recall_block_with_runtime(
     context: &RuntimeContext,
     cfg: &Value,
@@ -632,25 +642,55 @@ pub fn recall_block_with_runtime(
     key: &str,
 ) -> String {
     let conv = Conversation::from_value(st).unwrap_or_default();
-    let held = match (crate::session_map::lookup(context, key), conv.token()) {
-        (Ok(Some(sid)), Some(epoch)) => crate::session_map::context_record(context, key, &sid, epoch)
-            .map(|record| crate::briefing_delivery::plan(&record).held).unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    let held = held_recall_ids(context, &conv, key);
     recall_block_with_conversation(context, cfg, &conv, key, &held, &keep_all, &Value::Null).0
+}
+
+pub(crate) fn recall_block_with_store(
+    context: &RuntimeContext,
+    cfg: &Value,
+    store: &crate::memory::MemoryStore,
+    st: &Value,
+    key: &str,
+) -> String {
+    let conv = Conversation::from_value(st).unwrap_or_default();
+    let held = held_recall_ids(context, &conv, key);
+    recall_block_with_conversation_and_store(
+        context,
+        cfg,
+        store,
+        &conv,
+        key,
+        &held,
+        &keep_all,
+        &Value::Null,
+    )
+    .0
 }
 
 /// Count one use of each memory a delivered prompt carried (`recall_block_with`'s ids). A failure is
 /// logged without payload and never fails the turn.
+#[cfg(test)]
 pub(crate) fn record_recall_hits(context: &RuntimeContext, ids: &[i64]) {
     if ids.is_empty() {
         return;
     }
-    let counted = crate::memory::open_ready_guarded_for_runtime(context).and_then(|(conn, _gate)| {
-        crate::memory::record_hits(&conn, ids)
+    let counted = crate::memory::open_store(context, &Value::Null).and_then(|store| {
+        store
+            .record_hits(ids)
             .map_err(|error| crate::memory::search_error_message(&error))
     });
     if counted.is_err() {
+        eprintln!("memory recall hit count failed (database unavailable or update refused)");
+    }
+}
+
+/// Count one use of each memory a delivered prompt carried using an already-opened `MemoryStore`.
+pub(crate) fn record_recall_hits_with_store(store: &crate::memory::MemoryStore, ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    if store.record_hits(ids).is_err() {
         eprintln!("memory recall hit count failed (database unavailable or update refused)");
     }
 }
@@ -744,6 +784,30 @@ fn recall_block_with_conversation(
     if cfg.get("memory").and_then(|m| m.get("enabled")).and_then(|v| v.as_bool()) == Some(false) {
         return (String::new(), Vec::new());
     }
+    let store = match crate::memory::open_store(context, cfg) {
+        Ok(store) => store,
+        Err(_) => {
+            eprintln!("memory recall open failed (database unavailable)");
+            return (String::new(), Vec::new());
+        }
+    };
+    recall_block_with_conversation_and_store(context, cfg, &store, conv, key, held, keep, view)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recall_block_with_conversation_and_store(
+    context: &RuntimeContext,
+    cfg: &Value,
+    store: &crate::memory::MemoryStore,
+    conv: &Conversation,
+    key: &str,
+    held: &[i64],
+    keep: &dyn Fn(&[String]) -> usize,
+    view: &Value,
+) -> (String, Vec<i64>) {
+    if cfg.get("memory").and_then(|m| m.get("enabled")).and_then(|v| v.as_bool()) == Some(false) {
+        return (String::new(), Vec::new());
+    }
     let top_k = recall_top_k(cfg);
 
     let unread_text = conv
@@ -761,13 +825,6 @@ fn recall_block_with_conversation(
     let query_src = if unread_text.is_empty() { recent_text } else { unread_text };
     let query: String = query_src.chars().take(200).collect();
 
-    let store = match crate::memory::open_store(context, cfg) {
-        Ok(store) => store,
-        Err(_) => {
-            eprintln!("memory recall open failed (database unavailable)");
-            return (String::new(), Vec::new());
-        }
-    };
     let reader = store.for_reader(key);
     let rows = if query.is_empty() {
         Vec::new()
@@ -2040,6 +2097,7 @@ mod tests {
             &delivery,
             false,
             "turn-1",
+            None,
         )
         .unwrap();
         let _ = srv.join();
@@ -2160,7 +2218,7 @@ pub(crate) fn prepare_test_wake(
     let res = (|| -> Result<TestWake, String> {
         let record = crate::session_map::context_record(context, key, sid, epoch)?;
         let delivery = crate::briefing_delivery::plan(&record);
-        let wake = render_wake(context, cfg, key, epoch, reason, prebuilt, &delivery, true, &turn.id)?;
+        let wake = render_wake(context, cfg, key, epoch, reason, prebuilt, &delivery, true, &turn.id, None)?;
         if !crate::session_map::update_context(context, key, sid, epoch, |record| {
             wake.hold(record, &delivery, rpc_id);
         })? {
@@ -2208,6 +2266,7 @@ impl RenderedWake {
 pub(crate) fn render_wake(
     context: &RuntimeContext, cfg: &Value, key: &str, epoch: &str,
     reason: &str, prebuilt: &str, delivery: &crate::briefing_delivery::WakePlan, include_token: bool, turn: &str,
+    memory_store: Option<&crate::harness::TurnMemoryStore>,
 ) -> Result<RenderedWake, String> {
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -2323,10 +2382,27 @@ pub(crate) fn render_wake(
     // The recall block adds its header and footer around the items, and the index hint line (at most
     // RECALL_HINT_MAX tokens); Material's budget covers all of it.
     let overhead = crate::briefing::estimate_tokens(RECALL_HEADER) + crate::briefing::estimate_tokens(RECALL_FOOTER) + RECALL_HINT_MAX;
-    let (recall, recalled) = recall_block_with_conversation(context, cfg, &conv, key, &held, &|items: &[String]| {
-        offered.set(items.len());
-        assembly.material_fit(items, overhead)
-    }, cfg);
+    let (recall, recalled) = if cfg.get("memory").and_then(|m| m.get("enabled")).and_then(|v| v.as_bool()) == Some(false) {
+        (String::new(), Vec::new())
+    } else if let Some(turn_store) = memory_store {
+        match turn_store.with_store(context, cfg, |store| {
+            recall_block_with_conversation_and_store(context, cfg, store, &conv, key, &held, &|items: &[String]| {
+                offered.set(items.len());
+                assembly.material_fit(items, overhead)
+            }, cfg)
+        }) {
+            Ok(res) => res,
+            Err(_) => {
+                eprintln!("memory recall open failed (database unavailable)");
+                (String::new(), Vec::new())
+            }
+        }
+    } else {
+        recall_block_with_conversation(context, cfg, &conv, key, &held, &|items: &[String]| {
+            offered.set(items.len());
+            assembly.material_fit(items, overhead)
+        }, cfg)
+    };
     let mut layers = assembly.counts;
     layers.material = recalled.len();
     let mut cut = assembly.cut;

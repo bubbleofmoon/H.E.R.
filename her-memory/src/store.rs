@@ -113,6 +113,11 @@ impl MemoryStore {
             has_provenance: self.has_provenance,
         }
     }
+
+    /// Count one hit (`hits` +1, `last_used_at` updated) for each delivered memory ID.
+    pub fn record_hits(&self, ids: &[i64]) -> rusqlite::Result<()> {
+        super::record_hits(&self.conn, ids)
+    }
 }
 
 impl Reader<'_> {
@@ -828,5 +833,60 @@ mod tests {
             None,
             "an archived message cannot supersede a fresh memory"
         );
+    }
+
+    #[test]
+    fn memory_store_record_hits_increments_delivered_rows_only() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+        let reader = store.for_reader("group:1");
+        let first = reader
+            .write(&NewMemory {
+                owner_type: "session",
+                scope: Some("group"),
+                kind: "fact",
+                subject: None,
+                content: "alpha tea preference",
+                tags: None,
+                source: "fixture",
+                importance: 0.5,
+            })
+            .unwrap()
+            .id;
+        let second = reader
+            .write(&NewMemory {
+                owner_type: "session",
+                scope: Some("group"),
+                kind: "fact",
+                subject: None,
+                content: "beta coffee preference",
+                tags: None,
+                source: "fixture",
+                importance: 0.5,
+            })
+            .unwrap()
+            .id;
+
+        store.record_hits(&[]).unwrap();
+        let before = super::super::recall(&reader, "preference", None, 5, &[]).unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(before
+            .iter()
+            .all(|h| h.hits == 0 && h.last_used_at.is_none()));
+
+        store.record_hits(&[first]).unwrap();
+        let after = super::super::recall(&reader, "preference", None, 5, &[]).unwrap();
+        let hit_first = after.iter().find(|h| h.id == first).unwrap();
+        let hit_second = after.iter().find(|h| h.id == second).unwrap();
+        assert_eq!(hit_first.hits, 1, "delivered memory hit must increment");
+        assert!(
+            hit_first.last_used_at.is_some(),
+            "delivered memory must record last_used_at"
+        );
+        assert_eq!(
+            hit_second.hits, 0,
+            "undelivered memory hit must remain zero"
+        );
+        assert!(hit_second.last_used_at.is_none());
     }
 }
