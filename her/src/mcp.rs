@@ -161,11 +161,16 @@ pub fn tool_list(cfg: &Value) -> Value {
 
 /// The model-visible snowluma-safe tools for the selected mode. DSH's shared server can
 /// serve several conversations, so without a bound key it offers the mode's union.
-pub(crate) fn discovered_tools(cfg: &Value, mode: Option<&str>, key: Option<&str>) -> Vec<Value> {
+pub(crate) fn discovered_tools(
+    cfg: &Value,
+    mode: Option<crate::config::Mode>,
+    key: Option<&str>,
+) -> Vec<Value> {
+    use crate::config::Mode;
     use crate::harness::profile::Profile;
 
     let mode = match mode {
-        Some("reserved") => "chat",
+        Some(Mode::Reserved) => Mode::Chat,
         Some(mode) => mode,
         None => return Vec::new(),
     };
@@ -175,14 +180,14 @@ pub(crate) fn discovered_tools(cfg: &Value, mode: Option<&str>, key: Option<&str
         }
         Profile::of_conversation(cfg, mode, key)
     } else {
-        let has_owner = !crate::chat::owner_qq(cfg).is_empty();
+        let has_owner = crate::config::owner_id(cfg).is_some();
         match mode {
-            "chat" if has_owner => Some(Profile::OwnerPrivate),
-            "chat" => Some(Profile::Chat),
-            "closed-agent" if has_owner => Some(Profile::ClosedAgent),
-            "reserved2" if has_owner => Some(Profile::Reserved2Owner),
-            "reserved2" => Some(Profile::Reserved2),
-            _ => None,
+            Mode::Chat if has_owner => Some(Profile::OwnerPrivate),
+            Mode::Chat => Some(Profile::Chat),
+            Mode::ClosedAgent if has_owner => Some(Profile::ClosedAgent),
+            Mode::Reserved2 if has_owner => Some(Profile::Reserved2Owner),
+            Mode::Reserved2 => Some(Profile::Reserved2),
+            Mode::Reserved | Mode::ClosedAgent => None,
         }
     };
     let Some(profile) = profile else {
@@ -195,7 +200,7 @@ pub(crate) fn discovered_tools(cfg: &Value, mode: Option<&str>, key: Option<&str
         .filter(|tool| {
             let name = tool["name"].as_str().unwrap_or_default();
             // The Admin agent's approved group send belongs to the harness interaction handler.
-            !(mode == "closed-agent" && name == "qq_send_group_message")
+            !(mode == Mode::ClosedAgent && name == "qq_send_group_message")
                 && profile.allows_tool(cfg, key, name)
         })
         .cloned()
@@ -683,7 +688,7 @@ pub fn serve(context: &RuntimeContext) -> std::io::Result<()> {
         };
         let mode = crate::social_state::mode_checked(&discovery_context).ok();
         let key = key.trim();
-        discovered_tools(&cfg, mode.as_deref(), (!key.is_empty()).then_some(key))
+        discovered_tools(&cfg, mode, (!key.is_empty()).then_some(key))
     });
     let context = context.clone();
     let dispatch: ToolDispatch = Arc::new(move |name, arguments| {

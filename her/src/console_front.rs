@@ -2070,7 +2070,7 @@ pub(crate) fn enforce_key_preflight(
     if has_credential {
         if let Some(key) = request_session_key(req) {
             let closed_owner_reset = preflight == KeyPreflight::SessionKeyOrClosedOwnerReset
-                && crate::social_state::mode(context) == "closed-agent"
+                && crate::social_state::mode(context) == crate::config::Mode::ClosedAgent
                 && crate::chat::is_owner_key(cfg, &key);
             if !crate::social_state::key_in_allowlist(cfg, &key) && !closed_owner_reset {
                 return Some((
@@ -2101,16 +2101,11 @@ fn v2_agent_global_gates(
     if doc.paused() {
         return Some((403, "当前已暂停，不允许执行 v2 工具".to_string()));
     }
-    if cfg
-        .get("socialV2")
-        .and_then(|social| social.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
+    if !crate::config::social_v2_enabled(cfg) {
         return Some((403, "二代社交功能已停用，禁止调用 v2 工具".to_string()));
     }
     match current_mode_for(context) {
-        Ok(mode) if mode == "reserved2" => None,
+        Ok(crate::config::Mode::Reserved2) => None,
         Ok(_) => Some((403, "当前接口仅限 reserved2 模式调用".to_string())),
         Err((status, message)) => Some((status, message)),
     }

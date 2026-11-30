@@ -82,6 +82,7 @@ mod release_store;
 mod update;
 use her_memory::parity_clock;
 mod config;
+mod mode;
 mod inbound;
 mod send_outbox;
 mod recorded_send;

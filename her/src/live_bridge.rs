@@ -409,12 +409,9 @@ pub(crate) fn sync_wake_configs(
 ) {
     // Finite sleeps must work after restart even before the first inbound event.
     // The live reserved2 hub owns general driver creation and turn lifecycle.
-    if cfg.get("socialV2")
-        .and_then(|s| s.get("enabled"))
-        .and_then(Value::as_bool)
-        != Some(false)
+    if crate::config::social_v2_enabled(cfg)
         && state.get("paused").and_then(Value::as_bool) != Some(true)
-        && social_state::mode(context) == "reserved2"
+        && social_state::mode(context) == crate::config::Mode::Reserved2
     {
         if let Some(conversations) = state.get("conversations").and_then(Value::as_object) {
             for (key, conversation) in conversations {
@@ -953,11 +950,10 @@ pub(crate) fn parse_target(
     if let Some(id) = spec.strip_prefix("group:") {
         return Ok(onebot::Target::Group(id.parse()?));
     }
-    let owner = cfg.get("ownerQQ").and_then(|o| o.as_i64()).unwrap_or(0);
-    if owner == 0 {
+    let Some(owner) = crate::config::owner_id(cfg) else {
         return Err("target 格式错误且读不到 ownerQQ".into());
-    }
-    Ok(onebot::Target::Private(owner))
+    };
+    Ok(onebot::Target::Private(owner.as_i64()))
 }
 
 /// Second-generation simulation (`reserved2`) wake orchestration inside the live bridge.
@@ -1009,7 +1005,7 @@ impl SimulationBridge {
         self_nick: &str,
         self_cards: &HashMap<i64, String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if social_state::mode(context) == "reserved2" {
+        if social_state::mode(context) == crate::config::Mode::Reserved2 {
             let handled = match event_cfg {
                 Some(cfg) => {
                     self.hub
@@ -1785,7 +1781,7 @@ pub(crate) async fn run(
             // #192 (F3): read config once here; while unreadable, reserved2 holds served events in order.
             let event_cfg = {
                 let read = runtime_context.load_config();
-                let reserved2_now = social_state::mode(runtime_context) == "reserved2";
+                let reserved2_now = social_state::mode(runtime_context) == crate::config::Mode::Reserved2;
                 let key = held_conversation(&ev).unwrap_or_default();
                 let served = reserved2_serves(&live_groups, &key);
                 let refusable =
@@ -1907,10 +1903,7 @@ pub(crate) async fn run(
             }
 
             if let Some(hub) = chat_hub.as_mut() {
-                if matches!(
-                    social_state::mode(runtime_context).as_str(),
-                    "chat" | "reserved" | "closed-agent"
-                ) {
+                if social_state::mode(runtime_context) != crate::config::Mode::Reserved2 {
                     if !is_message {
                         continue;
                     }
@@ -1936,11 +1929,8 @@ pub(crate) async fn run(
                             continue;
                         }
                     };
-                    if !chat::allowed_in_mode(
-                        &chat_cfg,
-                        &social_state::mode(runtime_context),
-                        &key,
-                    ) {
+                    let current_mode = social_state::mode(runtime_context);
+                    if !chat::allowed_in_mode(&chat_cfg, current_mode, &key) {
                         continue;
                     }
                     let inbound_key = inbound::event_key(
@@ -1987,7 +1977,7 @@ pub(crate) async fn run(
                         message_id: event_message_id(&ev),
                         message: ev.message.clone(),
                     };
-                    if social_state::mode(runtime_context) == "reserved" {
+                    if current_mode == crate::config::Mode::Reserved {
                         if let Err(error) = reserved_hub.handle(&inb, &inbound_key, &self_nick).await {
                             println!("[reserved] ingress error: {error}");
                         }

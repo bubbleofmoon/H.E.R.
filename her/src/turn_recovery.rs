@@ -465,7 +465,7 @@ fn validity(context: &RuntimeContext, cfg: &Value, turn: &Turn) -> Result<(), St
     } else if turn.reason.starts_with("reserved") {
         crate::chat::allowed_key(cfg, &turn.key)
     } else {
-        crate::chat::allowed_in_mode(cfg, &crate::social_state::mode(context), &turn.key)
+        crate::chat::allowed_in_mode(cfg, crate::social_state::mode(context), &turn.key)
     };
     if !admitted {
         return Err("会话已不在允许范围内".to_string());
@@ -523,8 +523,8 @@ fn hand_back(journal: &Journal, keys: &[String]) {
 }
 
 fn allowed(context: &RuntimeContext, cfg: &Value, event: &Replayable) -> bool {
-    match crate::social_state::mode(context).as_str() {
-        "reserved2" => crate::social_state::inbound_admitted(cfg, &event.conversation),
+    match crate::social_state::mode(context) {
+        crate::config::Mode::Reserved2 => crate::social_state::inbound_admitted(cfg, &event.conversation),
         mode => crate::chat::allowed_in_mode(cfg, mode, &event.conversation),
     }
 }
@@ -1102,7 +1102,7 @@ impl Pass<'_> {
                 if keys.is_empty() {
                     continue;
                 }
-                if crate::social_state::mode(self.context) == "reserved"
+                if crate::social_state::mode(self.context) == crate::config::Mode::Reserved
                     && validity(self.context, self.cfg, turn).is_ok()
                 {
                     if Recorder::attach(self.context, &turn.id, &turn.key)
@@ -1826,7 +1826,14 @@ mod tests {
             profile: mode.into(),
             route: crate::harness::ModelRoute::from_runtime(&context, &cfg).unwrap(),
             deadline: Duration::from_secs(10),
-            tools: crate::harness::Tools::capture(&context, &cfg, mode, key, &epoch).unwrap(),
+            tools: crate::harness::Tools::capture(
+                &context,
+                &cfg,
+                crate::config::Mode::parse(mode).expect("fixture mode"),
+                key,
+                &epoch,
+            )
+            .unwrap(),
             limits: crate::harness::Limits::from_config(&cfg),
         };
         store.admit(&request).unwrap();
@@ -1883,7 +1890,7 @@ mod tests {
             profile: "reserved2".into(),
             route: crate::harness::ModelRoute::from_runtime(&fx.context, &fx.cfg).unwrap(),
             deadline: Duration::from_secs(10),
-            tools: crate::harness::Tools::capture(&fx.context, &fx.cfg, "reserved2", "group:1", &generation).unwrap(),
+            tools: crate::harness::Tools::capture(&fx.context, &fx.cfg, crate::config::Mode::Reserved2, "group:1", &generation).unwrap(),
             limits: crate::harness::Limits::from_config(&fx.cfg),
         };
         fx.store.admit(&request).map(|_| ())

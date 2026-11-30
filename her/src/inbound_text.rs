@@ -111,11 +111,7 @@ pub fn stored_texts(text: &str, plain: &str) -> (String, String, String) {
 /// `socialV2.context.fullTextMaxChars` (default 4000, 200..=20000): the most UTF-16 units of one
 /// message the bridge keeps readable in full.
 pub fn full_text_cap(cfg: &Value) -> i64 {
-    cfg.pointer("/socialV2/context/fullTextMaxChars")
-        .filter(|v| !v.is_null())
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-        .filter(|n| n.is_finite())
-        .map_or(4000, |n| n.round().clamp(200.0, 20000.0) as i64)
+    crate::config::social_v2(cfg).context.full_text_max_chars
 }
 
 /// For a message longer than its preview: the readable full text (cut at `cap` units) and the

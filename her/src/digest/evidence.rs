@@ -28,7 +28,7 @@ pub(super) struct Batch {
 }
 
 pub(super) fn space(context: &RuntimeContext) -> &'static str {
-    if crate::social_state::mode(context) == "reserved2" { "msg" } else { "inbound" }
+    if crate::social_state::mode(context) == crate::config::Mode::Reserved2 { "msg" } else { "inbound" }
 }
 
 pub(super) fn conversations(context: &RuntimeContext) -> Result<Vec<String>, String> {
@@ -214,7 +214,7 @@ fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCurso
     let journal = crate::inbound::Journal::open(context)?;
     // A recreated journal restarts its sequence below the cursor: read it from the start.
     let after = if journal.last_seq(key)? < cursor.through { 0 } else { cursor.through };
-    let owner = cfg.get("ownerQQ").filter(|v| !v.is_null()).map(crate::aux_text::js_string).unwrap_or_default();
+    let owner = crate::config::owner_id(cfg).map(|id| id.as_str().to_string()).unwrap_or_default();
     let line_of = |seq: i64, stage: &str, raw: &str| {
         if stage == "handled" || stage == "backfilled" { journal_line(raw, &owner, seq, view) } else { None }
     };

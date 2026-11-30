@@ -689,7 +689,11 @@ fn id_list(cfg: &Value, a: &str, b: &str) -> Vec<String> {
 /// Legacy read tools have no session token: they are only for the closed agent (administrator private chat).
 fn legacy_read_allowed(api: &Api<'_>) -> Result<bool, String> {
     let status = api.call(ApiCall::get("/api/status".to_string()))?;
-    Ok(status.get("mode").map(js_text).unwrap_or_default() == "closed-agent")
+    Ok(status
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(crate::config::Mode::parse)
+        == Some(crate::config::Mode::ClosedAgent))
 }
 
 const LEGACY_DENIED: &str = "旧只读工具只开放给封闭通道（管理端私聊）；其他模式请调用带会话令牌的新读工具";

@@ -1,17 +1,16 @@
 //! The owner id kind (#154): `ownerQQ`.
 
-use super::id_list::qq_id;
 use super::SettingKind;
 use serde_json::{json, Value};
 
-/// The owner's QQ id: a positive safe integer (`id_list::qq_id`; a string of ASCII digits is taken as its number). The
+/// The owner's QQ id: a positive safe integer (`crate::config::OwnerId`; a string of ASCII digits is taken as its number). The
 /// default is `null`, no owner, which a reset stores. In `config.json` a value that is not an id reads as no owner.
 #[derive(Clone, Copy)]
 pub(crate) struct OwnerId;
 
 impl SettingKind for OwnerId {
     fn normalize(&self, value: &Value) -> Option<Value> {
-        qq_id(value).map(|id| json!(id))
+        crate::config::OwnerId::from_json(value).map(|id| json!(id.as_i64()))
     }
 
     fn default_value(&self) -> Value {

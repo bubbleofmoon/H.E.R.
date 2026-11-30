@@ -460,9 +460,8 @@ fn known_tokens(context: &RuntimeContext) -> Vec<String> {
 
 /// `shouldAuditKey`: closed-agent skips the audit only for the owner's private chat.
 fn should_audit_key(context: &RuntimeContext, cfg: &Value, key: &str) -> bool {
-    if current_mode_for(context).map(|m| m == "closed-agent").unwrap_or(false) {
-        let owner = cfg.get("ownerQQ").map(social_policy_js_string).unwrap_or_default();
-        return key != format!("private:{owner}");
+    if current_mode_for(context) == Ok(crate::config::Mode::ClosedAgent) {
+        return !crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key));
     }
     true
 }
@@ -705,7 +704,7 @@ pub(super) fn operator_send(
         Ok(mode) => mode,
         Err((status, message)) => return err(status, message),
     };
-    if !agent::mode_allowed(cfg, &mode, &key) {
+    if !agent::mode_allowed(cfg, mode, &key) {
         let list = |name: &str| {
             let joined = cfg
                 .pointer(&format!("/allow/{name}"))
@@ -794,7 +793,7 @@ pub(super) fn ai_send(context: &RuntimeContext, cfg: &Value, headers: &HashMap<S
         return err(400, "请求体缺少会话标识（须按群组或私聊规范写明）");
     }
     match current_mode_for(context) {
-        Ok(mode) if mode == "reserved2" => {}
+        Ok(crate::config::Mode::Reserved2) => {}
         Ok(_) => return err(403, "仅在 reserved2 模式下开放此端点"),
         Err((status, message)) => return err(status, message),
     }
@@ -820,7 +819,7 @@ pub(super) fn ai_send(context: &RuntimeContext, cfg: &Value, headers: &HashMap<S
     let Some((kind, id_s, id)) = agent::parse_key(&key) else {
         return err(400, "会话标识格式有误，群聊需写 group:<群ID>，单聊需写 private:<账号>");
     };
-    if id <= 0 || !agent::mode_allowed(cfg, "reserved2", &key) {
+    if id <= 0 || !agent::mode_allowed(cfg, crate::config::Mode::Reserved2, &key) {
         return err(403, "目标会话未被当前运行模式放行");
     }
     let lib = match open_library(context, &vc) {

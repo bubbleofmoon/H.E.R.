@@ -8,6 +8,7 @@
 //! Adapters: the harness (`Adapter::Harness`, `harness.rs`) and, in tests, the scripted adapter
 //! (`Script`).
 
+use crate::config::Mode;
 use crate::conversation_state::ConversationState;
 use crate::onebot::OneBot;
 use crate::pipeline::Reserved2Budget;
@@ -88,7 +89,7 @@ pub enum Engine {
 }
 
 impl Engine {
-    pub fn selected(_context: &RuntimeContext, _cfg: &Value, _conversation: &str, _mode: &str) -> Result<Self, String> {
+    pub fn selected(_context: &RuntimeContext, _cfg: &Value, _conversation: &str, _mode: Mode) -> Result<Self, String> {
         Ok(Self::Harness)
     }
 
@@ -100,9 +101,9 @@ impl Engine {
         }
     }
 
-    pub(crate) fn supports(self, mode: &str) -> bool {
+    pub(crate) fn supports(self, _mode: Mode) -> bool {
         let Self::Harness = self;
-        matches!(mode, "chat" | "closed-agent" | "reserved" | "reserved2")
+        true
     }
 
     pub fn id(self) -> &'static str {
@@ -147,10 +148,10 @@ impl Adapter {
     }
 
     /// The scripted adapter also supports all participation modes.
-    pub(crate) fn supports(&self, mode: &str) -> bool {
+    pub(crate) fn supports(&self, mode: Mode) -> bool {
         match self {
             Self::Harness => Engine::Harness.supports(mode),
-            Self::PinnedCli { .. } => mode == "reserved2",
+            Self::PinnedCli { .. } => mode == Mode::Reserved2,
             #[cfg(test)]
             Self::Scripted(_) => true,
         }
@@ -462,7 +463,7 @@ pub(crate) type CliTestProvider =
 pub(crate) enum TurnPayload {
     Chat {
         prompt: crate::chat::Prompt,
-        mode: String,
+        mode: Mode,
         media: Vec<Value>,
         ack: Option<String>,
         before_turn: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
@@ -748,7 +749,7 @@ impl TurnEngine {
     async fn admit_turn_adapter(
         &self,
         key: &str,
-        mode: &str,
+        mode: Mode,
         control: &TurnControl,
     ) -> Result<(Adapter, Option<TurnGates>, Option<Value>), String> {
         let release = crate::release::turn_guard(&self.context).await?;
@@ -765,7 +766,7 @@ impl TurnEngine {
             .context
             .load_config()
             .map_err(|error| error.to_string())?;
-        if mode == "reserved2" && !stored_harness_override(&self.context, key) {
+        if mode == Mode::Reserved2 && !stored_harness_override(&self.context, key) {
             if let Some(backend_id) = crate::pipeline::pinned_cli_backend(&cfg, key) {
                 return Ok((
                     Adapter::PinnedCli {
@@ -777,7 +778,7 @@ impl TurnEngine {
             }
         }
         let engine = Engine::selected(&self.context, &cfg, key, mode)?;
-        let simulation = mode == "reserved2";
+        let simulation = mode == Mode::Reserved2;
         Ok((
             Adapter::for_engine(engine),
             Some(gates),
@@ -858,7 +859,7 @@ impl TurnEngine {
                 if let Err(error) = authority.check(&self.context, &active.key) {
                     return TurnOutcome::cancelled("none", None, None, error);
                 }
-                active.mode = "reserved".into();
+                active.mode = Mode::Reserved;
                 active.silent = silent;
                 active.retries_remaining = Some(retries_remaining);
                 active.ack = if authority.social() || silent {
@@ -896,7 +897,7 @@ impl TurnEngine {
         #[cfg(test)] cli_provider: Option<CliTestProvider>,
     ) -> TurnOutcome {
         let admission = self
-            .admit_turn_adapter(&active.key, "reserved2", &active.control)
+            .admit_turn_adapter(&active.key, Mode::Reserved2, &active.control)
             .await;
 
         let expired_or_route = active.control.route() == TurnRoute::ExpiredBeforeAdmission
@@ -1147,9 +1148,9 @@ impl TurnEngine {
         raw_prompt: &str,
         before_turn: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
     ) -> TurnOutcome {
-        let mode = active.mode.clone();
+        let mode = active.mode;
         let (adapter, _gates, _) = match self
-            .admit_turn_adapter(&active.key, &mode, &active.control)
+            .admit_turn_adapter(&active.key, mode, &active.control)
             .await
         {
             Ok(ok) => ok,
@@ -1253,7 +1254,7 @@ impl TurnEngine {
         dispatch_token: String,
     ) -> TurnOutcome {
         let (adapter, _gates, _) = match self
-            .admit_turn_adapter(&active.key, "reserved", &active.control)
+            .admit_turn_adapter(&active.key, Mode::Reserved, &active.control)
             .await
         {
             Ok(ok) => ok,
@@ -1546,7 +1547,7 @@ impl TurnEngine {
     }
 
     fn check_authority_probe(&self, probe: &TurnProbe) -> Result<Value, AuthorityCheckError> {
-        if probe.mode == "reserved2" {
+        if probe.mode == Mode::Reserved2 {
             let cfg = self
                 .context
                 .load_config()
@@ -1559,9 +1560,9 @@ impl TurnEngine {
             let conv_token = doc
                 .conversation(&probe.key)
                 .and_then(|c| c.token().map(str::to_string));
-            if current_mode != "reserved2"
+            if current_mode != Mode::Reserved2
                 || !crate::social_state::inbound_admitted(&cfg, &probe.key)
-                || cfg.pointer("/socialV2/enabled") == Some(&serde_json::json!(false))
+                || !crate::config::social_v2_enabled(&cfg)
                 || doc.paused()
                 || conv_token.as_deref() != Some(probe.turn_token.as_str())
             {
@@ -1575,11 +1576,10 @@ impl TurnEngine {
             .context
             .load_config()
             .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
-        let raw_mode = crate::social_state::mode_checked(&self.context)
+        let mode = crate::social_state::mode_checked(&self.context)
             .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
-        let mode = crate::social_state::normalize_mode(&raw_mode).unwrap_or_default();
         if let Some(authority) = probe.reserved_authority.as_ref() {
-            if mode != "reserved" {
+            if mode != Mode::Reserved {
                 return Err(AuthorityCheckError::Revoked("模式已变化".to_string()));
             }
             authority
@@ -1832,7 +1832,7 @@ impl TurnEngine {
         if active.recorder.is_none()
             || !self.live
             || active.turn_final
-            || active.mode == "closed-agent"
+            || active.mode == Mode::ClosedAgent
             || active.reason == "wakeReminder"
             || active.silent
             || active.control.is_cancelled()
@@ -1841,8 +1841,8 @@ impl TurnEngine {
             return false;
         }
         if active.unsubmitted {
-            match active.mode.as_str() {
-                "reserved2" | "reserved" if active.retries_remaining == Some(true) => return false,
+            match active.mode {
+                Mode::Reserved2 | Mode::Reserved if active.retries_remaining == Some(true) => return false,
                 _ => {}
             }
         }
@@ -1881,7 +1881,7 @@ impl TurnEngine {
         }
         let guard = || {
             let cfg = self.context.load_config().map_err(str::to_string)?;
-            if probe.mode == "reserved2" {
+            if probe.mode == Mode::Reserved2 {
                 if !crate::social_state::inbound_admitted(&cfg, key) {
                     return Err("conversation access changed".into());
                 }
@@ -2187,7 +2187,7 @@ impl TurnEngine {
         }
         let reply_cfg = self.context.load_config().unwrap_or_else(|_| cfg.clone());
         let audit = crate::pipeline::outbound_guard_enabled(&reply_cfg)
-            && (active.mode != "closed-agent" || !crate::chat::is_owner_key(cfg, key));
+            && (active.mode != Mode::ClosedAgent || !crate::chat::is_owner_key(cfg, key));
         let mut secrets = self.secrets.clone();
         if let Ok(Some(token)) = crate::social_state::token(&self.context, key) {
             secrets.push(token);
@@ -3234,7 +3234,7 @@ impl TurnEngine {
             ..Default::default()
         };
 
-        let (prompt, layers) = if active.mode == "reserved2" && active.reason != "wakeReminder" {
+        let (prompt, layers) = if active.mode == Mode::Reserved2 && active.reason != "wakeReminder" {
             let prep = async {
                 let mut record = harness.wake_briefing(&key, &active.turn_epoch)?;
                 let (context, config, wake_key, token, reason, prebuilt) = (
@@ -3318,7 +3318,7 @@ impl TurnEngine {
                     );
                 }
             }
-        } else if active.mode == "reserved2" {
+        } else if active.mode == Mode::Reserved2 {
             (
                 prompt
                     .lines()
@@ -3393,7 +3393,7 @@ impl TurnEngine {
         let tools = match crate::harness::Tools::capture(
             &self.context,
             cfg,
-            &active.mode,
+            active.mode,
             &key,
             &active.turn_epoch,
         ) {
@@ -3431,10 +3431,9 @@ impl TurnEngine {
                 generation: active.turn_epoch.clone(),
                 prompt,
                 media: active.media_parts.clone(),
-                profile: if matches!(active.mode.as_str(), "closed-agent" | "reserved2") {
-                    active.mode.clone()
-                } else {
-                    active.preset_chat.clone()
+                profile: match active.mode {
+                    Mode::ClosedAgent | Mode::Reserved2 => active.mode.as_str().to_string(),
+                    Mode::Chat | Mode::Reserved => active.preset_chat.clone(),
                 },
                 route,
                 limits: crate::harness::Limits::from_config(cfg),
@@ -3796,11 +3795,11 @@ impl TurnEngine {
         }
 
         let sent_tool_reply = turn.sent_tool_reply();
-        if active.mode == "reserved2" {
+        if active.mode == Mode::Reserved2 {
             let trimmed = text.trim();
             let n = trimmed.chars().count();
             let preview = crate::pipeline::internal_output_preview(&self.context, trimmed);
-            if crate::social_state::mode(&self.context) == "reserved2" {
+            if crate::social_state::mode(&self.context) == Mode::Reserved2 {
                 self.log_internal_output(&key, trimmed);
             }
             let before_reply = last_ai_reply_at(&self.context, &key);
@@ -4248,9 +4247,9 @@ impl TurnEngine {
                     total_ms,
                 };
                 self.record_facts(&active.key, Some(&recorder.id), &facts);
-                if active.mode == "reserved2" {
+                if active.mode == Mode::Reserved2 {
                     let trimmed = text.trim();
-                    if crate::social_state::mode(&self.context) == "reserved2" {
+                    if crate::social_state::mode(&self.context) == Mode::Reserved2 {
                         self.log_internal_output(&active.key, trimmed);
                     }
                     let observation_sleep = self.finish_turn(active, "completed", "ok");
@@ -4330,7 +4329,7 @@ enum DeliveryOutcome {
 #[derive(Clone)]
 struct TurnProbe {
     key: String,
-    mode: String,
+    mode: Mode,
     turn_began: i64,
     turn_token: String,
     turn_epoch: String,
@@ -4342,7 +4341,7 @@ struct TurnProbe {
 
 struct ActiveTurn {
     key: String,
-    mode: String,
+    mode: Mode,
     reason: String,
     silent: bool,
     preset_chat: String,
@@ -4378,9 +4377,9 @@ impl ActiveTurn {
         control: TurnControl,
     ) -> Self {
         let mode = match payload {
-            TurnPayload::Chat { mode, .. } => mode.clone(),
-            TurnPayload::Reserved { .. } => "reserved".into(),
-            TurnPayload::Reserved2 { .. } => "reserved2".into(),
+            TurnPayload::Chat { mode, .. } => *mode,
+            TurnPayload::Reserved { .. } => Mode::Reserved,
+            TurnPayload::Reserved2 { .. } => Mode::Reserved2,
         };
         Self {
             key: key.to_string(),
@@ -4428,7 +4427,7 @@ impl ActiveTurn {
     fn probe(&self) -> TurnProbe {
         TurnProbe {
             key: self.key.clone(),
-            mode: self.mode.clone(),
+            mode: self.mode,
             turn_began: self.turn_began,
             turn_token: self.turn_token.clone(),
             turn_epoch: self.turn_epoch.clone(),
@@ -4748,17 +4747,20 @@ mod tests {
         assert!(Engine::parse(&json!("other")).is_err(), "unknown selections fail closed");
         let harness = Adapter::for_engine(Engine::Harness);
         assert_eq!(harness.id(), "harness");
-        for mode in ["chat", "closed-agent", "reserved", "reserved2"] {
+        for mode in [Mode::Chat, Mode::ClosedAgent, Mode::Reserved, Mode::Reserved2] {
             assert!(harness.supports(mode), "the harness runs {mode}");
         }
-        assert!(
-            !harness.supports("simulation") && !harness.supports("") && !harness.supports("Chat"),
-            "unknown or unnormalized mode spellings are refused"
-        );
+        let cli = Adapter::PinnedCli {
+            backend_id: "fake".into(),
+        };
+        assert!(cli.supports(Mode::Reserved2));
+        assert!(!cli.supports(Mode::Chat) && !cli.supports(Mode::Reserved) && !cli.supports(Mode::ClosedAgent));
         let scripted = Adapter::Scripted(Script::answering("ok"));
         assert_eq!(scripted.id(), "scripted");
         assert!(
-            ["chat", "closed-agent", "reserved", "reserved2"].iter().all(|mode| scripted.supports(mode)),
+            [Mode::Chat, Mode::ClosedAgent, Mode::Reserved, Mode::Reserved2]
+                .into_iter()
+                .all(|mode| scripted.supports(mode)),
             "the scripted adapter runs every mode"
         );
     }
@@ -4858,7 +4860,7 @@ mod tests {
         .unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
         assert_eq!(
-            Engine::selected(&context, &cfg, "group:1", "chat"),
+            Engine::selected(&context, &cfg, "group:1", Mode::Chat),
             Ok(Engine::Harness),
             "retired DSH must resolve every conversation to Harness"
         );
@@ -4958,7 +4960,7 @@ mod tests {
                         control,
                         payload: TurnPayload::Chat {
                             prompt: "hello".into(),
-                            mode: "chat".into(),
+                            mode: Mode::Chat,
                             media: vec![],
                             ack: None,
                             before_turn: None,
@@ -5416,7 +5418,7 @@ mod tests {
         );
         let engine = TurnEngine::new(&fix.context, &fix.cfg(), false).unwrap();
         let (adapter, _gates, _) = engine
-            .admit_turn_adapter("group:42", "reserved2", &TurnControl::default_harness())
+            .admit_turn_adapter("group:42", Mode::Reserved2, &TurnControl::default_harness())
             .await
             .unwrap();
         assert!(
@@ -6116,7 +6118,7 @@ mod tests {
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Chat {
                     prompt: crate::chat::Prompt::from("hi"),
-                    mode: "chat".into(),
+                    mode: Mode::Chat,
                     media: vec![],
                     ack: None,
                     before_turn: None,
@@ -6208,7 +6210,7 @@ mod tests {
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Chat {
                     prompt: crate::chat::Prompt::from(format!("leak {other_tok}").as_str()),
-                    mode: "chat".into(),
+                    mode: Mode::Chat,
                     media: vec![],
                     ack: None,
                     before_turn: None,
@@ -6411,7 +6413,7 @@ mod tests {
             let outcome = engine.run(TurnRequest {
                 key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
                 cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: Some("thinking".into()), before_turn: None },
+                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: Some("thinking".into()), before_turn: None },
                 cli_provider: None,
             }).await;
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6430,7 +6432,7 @@ mod tests {
             let outcome = engine.run(TurnRequest {
                 key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
                 cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: Some("thinking".into()), before_turn: None },
+                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: Some("thinking".into()), before_turn: None },
                 cli_provider: None,
             }).await;
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6449,7 +6451,7 @@ mod tests {
             let outcome = engine.run(TurnRequest {
                 key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
                 cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: None, before_turn: None },
+                payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: None, before_turn: None },
                 cli_provider: None,
             }).await;
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6538,7 +6540,7 @@ mod tests {
             control: TurnControl::default_harness(),
             payload: TurnPayload::Chat {
                 prompt: crate::chat::Prompt::from("hi"),
-                mode: "chat".into(),
+                mode: Mode::Chat,
                 media: vec![],
                 ack: None,
                 before_turn: None,
@@ -6559,7 +6561,7 @@ mod tests {
         let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
         let payload = TurnPayload::Chat {
             prompt: crate::chat::Prompt::from("hi"),
-            mode: "chat".into(),
+            mode: Mode::Chat,
             media: vec![],
             ack: None,
             before_turn: None,
@@ -6724,7 +6726,7 @@ mod tests {
         let outcome = engine.run(TurnRequest {
             key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
             cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
-            payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: "chat".into(), media: vec![], ack: None, before_turn: None },
+            payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: None, before_turn: None },
             cli_provider: None,
         }).await;
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6783,7 +6785,7 @@ mod tests {
             control: TurnControl::default_harness(),
             payload: TurnPayload::Chat {
                 prompt: crate::chat::Prompt::from("hi"),
-                mode: "chat".into(),
+                mode: Mode::Chat,
                 media: vec![],
                 ack: None,
                 before_turn: None,
