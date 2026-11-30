@@ -334,10 +334,15 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const hasMemoryDraft =
     memInput.trim().length > 0 || memTargetInput.trim().length > 0 || editingMemory !== null;
 
+  const saveAllRef = useRef<() => Promise<void>>(async () => {});
+  const stableSaveAll = useCallback(() => saveAllRef.current(), []);
+
   useEffect(() => {
-    setInspectorDirty(hasAnyDirty || hasMemoryDraft);
+    setInspectorDirty(hasAnyDirty || hasMemoryDraft, {
+      onSave: hasAnyDirty || hasMemoryDraft ? stableSaveAll : undefined,
+    });
     return () => setInspectorDirty(false);
-  }, [hasAnyDirty, hasMemoryDraft, setInspectorDirty]);
+  }, [hasAnyDirty, hasMemoryDraft, setInspectorDirty, stableSaveAll]);
 
   const handleSaveAll = async () => {
     if (busy || !hasAnyDirty) return;
@@ -415,6 +420,10 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
     if (mountedRef.current) setBusy(false);
   };
+
+  useEffect(() => {
+    saveAllRef.current = handleSaveAll;
+  });
 
   const handleDiscardAll = () => {
     setInitialPromptDraft(initialPromptSaved);

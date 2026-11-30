@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useConsole } from '../stores/consoleStore';
 import { formatAppliesLabel } from '../utils/format';
@@ -74,21 +74,8 @@ export const InspectorDrawer: React.FC = () => {
     setDraftValue(next);
   };
 
-  useEffect(() => {
-    if (inspector?.kind === 'setting') {
-      setInspectorDirty(isSettingDirty);
-      return () => setInspectorDirty(false);
-    }
-    if (!inspector) {
-      setInspectorDirty(false);
-    }
-    return undefined;
-  }, [inspector, isSettingDirty, setInspectorDirty]);
-
-  if (!inspector) return null;
-
   const handleSaveSetting = async () => {
-    if (!settingItem) return;
+    if (!settingItem || busy) return;
     let parsedValue: unknown;
     try {
       parsedValue = parseSettingDraftForSave(settingItem, draftValue);
@@ -140,6 +127,27 @@ export const InspectorDrawer: React.FC = () => {
     }
     await executeSave(false);
   };
+
+  const saveSettingRef = useRef<() => Promise<void>>(async () => {});
+  useEffect(() => {
+    saveSettingRef.current = handleSaveSetting;
+  });
+  const stableSaveSetting = useCallback(() => saveSettingRef.current(), []);
+
+  useEffect(() => {
+    if (inspector?.kind === 'setting') {
+      setInspectorDirty(isSettingDirty, {
+        onSave: isSettingDirty ? stableSaveSetting : undefined,
+      });
+      return () => setInspectorDirty(false);
+    }
+    if (!inspector) {
+      setInspectorDirty(false);
+    }
+    return undefined;
+  }, [inspector, isSettingDirty, setInspectorDirty, stableSaveSetting]);
+
+  if (!inspector) return null;
 
   const handleResetSetting = async () => {
     if (!settingItem) return;
