@@ -146,17 +146,6 @@ pub(crate) fn execute_tool_action_with_store(
     execute_memory_op(context, store, op)
 }
 
-#[allow(dead_code)]
-pub(crate) fn tool_action_with_store(
-    context: &RuntimeContext,
-    store: &MemoryStore,
-    action: &str,
-    args: &Value,
-) -> Result<Value, (u16, String)> {
-    let op = prepare_tool_action(context, action, args, false)?;
-    execute_tool_action_with_store(context, store, op)
-}
-
 #[derive(Default)]
 pub(crate) enum ConsoleCapability {
     #[default]
@@ -243,7 +232,7 @@ fn handle_inner(
 ) -> Result<Value, (u16, String)> {
     // Block/defer unstopped memory.db and chat-tool settings.db/config.json writers during an
     // active restore before acquiring the social/configuration gate.
-    let _restore_gate = if browser_acl.is_some() || action != "settings-get" {
+    let mut restore_gate = if browser_acl.is_some() || action != "settings-get" {
         Some(crate::restore::writer_gate_shared(context).map_err(|error| (503, error))?)
     } else {
         None
@@ -273,7 +262,10 @@ fn handle_inner(
     )? {
         Ok(value) => Ok(value),
         Err(op) => {
-            let store = open_store(context, cfg)?;
+            let guard = restore_gate
+                .take()
+                .ok_or_else(|| (500, "missing restore gate for memory action".to_string()))?;
+            let store = open_store_under_gate(context, cfg, guard)?;
             execute_memory_op(context, &store, op)
         }
     }
@@ -592,8 +584,13 @@ fn execute_memory_op(
     }
 }
 
-fn open_store(context: &RuntimeContext, cfg: &Value) -> Result<MemoryStore, (u16, String)> {
-    crate::memory::open_store(context, cfg).map_err(|e| (500, format!("打开记忆库失败：{e}")))
+fn open_store_under_gate(
+    context: &RuntimeContext,
+    cfg: &Value,
+    restore_gate: Option<std::fs::File>,
+) -> Result<MemoryStore, (u16, String)> {
+    crate::memory::open_store_under_gate(context, cfg, restore_gate)
+        .map_err(|e| (500, format!("打开记忆库失败：{e}")))
 }
 
 /// Use plain incoming text so a quoted reply cannot acquire the quoting sender's authority.

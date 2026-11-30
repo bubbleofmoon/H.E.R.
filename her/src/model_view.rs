@@ -10,6 +10,8 @@ const BLACKLIST_MAX_ENTRIES: usize = 500;
 const BLACKLIST_MAX_CHARS: usize = 64;
 
 fn read_blacklist(context: &crate::runtime::RuntimeContext) -> (&'static str, Vec<Value>) {
+    #[cfg(test)]
+    blacklist_probe::record_read(context);
     use crate::runtime::{PathIntent, RuntimeArea};
     use std::io::Read;
     let read = || -> Result<Option<Vec<u8>>, &'static str> {
@@ -61,6 +63,53 @@ fn warn_blacklist_state(state: &'static str) {
 std::thread_local! {
     static TEST_WARNINGS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// Test hook: counts `read_blacklist` calls for `context`.
+#[cfg(test)]
+mod blacklist_probe {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{LazyLock, Mutex};
+
+    use crate::runtime::RuntimeContext;
+
+    static READ_COUNTS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) struct BlacklistReadProbe(PathBuf);
+
+    impl BlacklistReadProbe {
+        pub(crate) fn reads(&self) -> usize {
+            READ_COUNTS
+                .lock()
+                .unwrap()
+                .get(&self.0)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl Drop for BlacklistReadProbe {
+        fn drop(&mut self) {
+            READ_COUNTS.lock().unwrap().remove(&self.0);
+        }
+    }
+
+    pub(crate) fn install_blacklist_read_probe(context: &RuntimeContext) -> BlacklistReadProbe {
+        let path = context.runtime_root().to_owned();
+        READ_COUNTS.lock().unwrap().insert(path.clone(), 0);
+        BlacklistReadProbe(path)
+    }
+
+    pub(super) fn record_read(context: &RuntimeContext) {
+        if let Some(count) = READ_COUNTS.lock().unwrap().get_mut(context.runtime_root()) {
+            *count += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use blacklist_probe::install_blacklist_read_probe;
 
 /// Test hook: this runtime's in-process record is forgotten, as a new process would have none.
 #[cfg(test)]
@@ -144,6 +193,45 @@ pub(crate) fn redact_snapshot(text: &str, cfg: &Value) -> Option<String> {
     redact_snapshot_with_instructions(text, cfg, &[])
 }
 
+/// Strip `text` with `cfg`, preserving validated static `instruction_spans` covering
+/// `BRIEFING_RETRIEVAL_TEXT`.
+pub(crate) fn strip_from_model_text_with_instructions(
+    text: &str,
+    cfg: &Value,
+    instruction_spans: &[(usize, usize)],
+) -> String {
+    if instruction_spans.is_empty() {
+        return strip_from_model_text(text, cfg);
+    }
+    let mut cursor = 0usize;
+    let valid = instruction_spans.iter().all(|&(start, end)| {
+        let ok = start >= cursor
+            && start <= end
+            && end <= text.len()
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
+            && text.get(start..end) == Some(crate::prompt::BRIEFING_RETRIEVAL_TEXT);
+        cursor = end;
+        ok
+    });
+    if !valid {
+        return strip_from_model_text(text, cfg);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    for &(start, end) in instruction_spans {
+        if pos < start {
+            out.push_str(&strip_from_model_text(&text[pos..start], cfg));
+        }
+        out.push_str(&text[start..end]);
+        pos = end;
+    }
+    if pos < text.len() {
+        out.push_str(&strip_from_model_text(&text[pos..], cfg));
+    }
+    out
+}
+
 /// Filter a rendered wake snapshot (`Value::Object` required), redacting surrounding prose
 /// outside validated static `instruction_spans` and filtering `&packet[consumed..]`.
 pub(crate) fn redact_snapshot_with_instructions(
@@ -159,38 +247,7 @@ pub(crate) fn redact_snapshot_with_instructions(
         return None;
     }
     let consumed = values.byte_offset();
-    let redacted_before = if instruction_spans.is_empty() {
-        strip_from_model_text(before, cfg)
-    } else {
-        let mut cursor = 0usize;
-        let valid = instruction_spans.iter().all(|&(start, end)| {
-            let ok = start >= cursor
-                && start <= end
-                && end <= before.len()
-                && before.is_char_boundary(start)
-                && before.is_char_boundary(end)
-                && before.get(start..end) == Some(crate::prompt::BRIEFING_RETRIEVAL_TEXT);
-            cursor = end;
-            ok
-        });
-        if !valid {
-            strip_from_model_text(before, cfg)
-        } else {
-            let mut out = String::with_capacity(before.len());
-            let mut pos = 0usize;
-            for &(start, end) in instruction_spans {
-                if pos < start {
-                    out.push_str(&strip_from_model_text(&before[pos..start], cfg));
-                }
-                out.push_str(&before[start..end]);
-                pos = end;
-            }
-            if pos < before.len() {
-                out.push_str(&strip_from_model_text(&before[pos..], cfg));
-            }
-            out
-        }
-    };
+    let redacted_before = strip_from_model_text_with_instructions(before, cfg, instruction_spans);
     Some(format!(
         "{redacted_before}{HEADER}{}{}",
         strip_model_chat_data(&value, cfg),

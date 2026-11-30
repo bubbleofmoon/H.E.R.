@@ -755,12 +755,15 @@ fn apply_persona_bump(
     persona
 }
 
-/// Assemble a wake briefing, check persona generation races, hold the pending briefing in `record`,
-/// and emit at-most-once empty protected-layer owner alerts. Recall hits are NOT counted here; callers
-/// must call `record_recall_hits` only once delivery is accepted.
-pub(crate) fn assemble_wake(
+fn assemble_wake_with_hold(
     req: &WakeRequest<'_>,
     record: &mut Value,
+    hold: impl FnOnce(
+        &mut Value,
+        &crate::briefing_delivery::WakePlan,
+        &CoreAssembly,
+        &Option<String>,
+    ) -> Result<bool, String>,
 ) -> Result<AssembledWake, String> {
     let persona = apply_persona_bump(req.context, req.key, record);
     let delivery = crate::briefing_delivery::plan(record);
@@ -792,14 +795,7 @@ pub(crate) fn assemble_wake(
     if crate::persona::briefing_identity(req.context, req.key) != persona {
         return Err(WAKE_BRIEFING_CHANGED.into());
     }
-    if !crate::briefing_delivery::hold(
-        record,
-        &delivery,
-        req.receipt_id,
-        &out.revision,
-        &out.hashes,
-        &out.carried,
-    ) {
+    if !hold(record, &delivery, &out, &persona)? {
         return Err(WAKE_BRIEFING_CHANGED.into());
     }
     let alerted = alert_empty(
@@ -827,80 +823,46 @@ pub(crate) fn assemble_wake(
     })
 }
 
-/// Assemble a wake briefing against `session_map` for unit/seam tests without fake turn-ledger setup.
-#[cfg(test)]
-pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake, String> {
-    let mut record = crate::session_map::context_record(req.context, req.key, req.sid, req.token)?;
-    let persona = apply_persona_bump(req.context, req.key, &mut record);
-    let delivery = crate::briefing_delivery::plan(&record);
-    let conv = crate::conversation_state::ConversationState::for_runtime(req.context)
-        .read_optional_document()
-        .map_err(|(_, e)| e)?
-        .conversation(req.key)
-        .unwrap_or_default();
-    if conv.token() != Some(req.token) {
-        return Err("wake epoch changed before briefing".into());
-    }
-    let out = assemble_core(
-        req.context,
-        req.cfg,
-        req.key,
-        req.token,
-        req.turn_id,
-        req.reason,
-        req.prebuilt,
-        &conv,
-        &delivery,
-        req.include_token,
-        true,
-        req.include_token,
-        req.snapshot,
-        req.memory_store.map(RecallStore::Turn),
-        true,
-    )?;
-    if crate::persona::briefing_identity(req.context, req.key) != persona {
-        return Err(WAKE_BRIEFING_CHANGED.into());
-    }
-    let mut held_ok = false;
-    if !crate::session_map::update_context(req.context, req.key, req.sid, req.token, |rec| {
-        if rec["installed"].is_object() && rec["persona"] != json!(persona) {
-            crate::briefing_delivery::next_generation(rec);
-        }
-        rec["persona"] = json!(persona);
-        held_ok = crate::briefing_delivery::hold(
-            rec,
-            &delivery,
+/// Assemble a wake briefing, check persona generation races, hold the pending briefing in `record`,
+/// and emit at-most-once empty protected-layer owner alerts. Recall hits are NOT counted here; callers
+/// must call `record_recall_hits` only once delivery is accepted.
+pub(crate) fn assemble_wake(
+    req: &WakeRequest<'_>,
+    record: &mut Value,
+) -> Result<AssembledWake, String> {
+    assemble_wake_with_hold(req, record, |record, delivery, out, _| {
+        Ok(crate::briefing_delivery::hold(
+            record,
+            delivery,
             req.receipt_id,
             &out.revision,
             &out.hashes,
             &out.carried,
-        );
-    })? || !held_ok
-    {
-        return Err(WAKE_BRIEFING_CHANGED.into());
-    }
-    let alerted = alert_empty(
-        req.context,
-        &out.delivery_cfg,
-        req.key,
-        req.sid,
-        req.alert_epoch,
-        delivery.generation,
-        &out.layers,
-    );
-    Ok(AssembledWake {
-        text: out.text,
-        full_text: out.full_text,
-        has_snapshot: out.has_snapshot,
-        instruction_spans: out.instruction_spans,
-        full_instruction_spans: out.full_instruction_spans,
-        recalled: out.recalled,
-        recall_block: out.recall_block,
-        layers: out.layers,
-        cut: out.cut,
-        alerted,
-        generation: delivery.generation,
-        full: delivery.full,
+        ))
+    })
+}
+
+/// Assemble a wake briefing against `session_map` for unit/seam tests without fake turn-ledger setup.
+#[cfg(test)]
+pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake, String> {
+    let mut record = crate::session_map::context_record(req.context, req.key, req.sid, req.token)?;
+    assemble_wake_with_hold(req, &mut record, |_, delivery, out, persona| {
+        let mut held_ok = false;
+        let updated = crate::session_map::update_context(req.context, req.key, req.sid, req.token, |rec| {
+            if rec["installed"].is_object() && rec["persona"] != json!(persona) {
+                crate::briefing_delivery::next_generation(rec);
+            }
+            rec["persona"] = json!(persona);
+            held_ok = crate::briefing_delivery::hold(
+                rec,
+                delivery,
+                req.receipt_id,
+                &out.revision,
+                &out.hashes,
+                &out.carried,
+            );
+        })?;
+        Ok(updated && held_ok)
     })
 }
 

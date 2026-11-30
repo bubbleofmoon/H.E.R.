@@ -221,6 +221,7 @@ fn v2_card_lines(raw: &str) -> String {
 }
 
 /// Operator-configured initial prompt, injected only on the first bootstrap wake so it is not repeated every turn.
+#[cfg(test)]
 pub fn initial_prompt_line_with_runtime(
     context: &RuntimeContext,
     cfg: &Value,
@@ -271,6 +272,7 @@ pub(crate) fn recommendation_line(cfg: &Value, group: &str, label: &str) -> Stri
     format!("【{label}】{hint}\n\n")
 }
 
+#[cfg(test)]
 pub fn sticker_line_with_runtime(context: &RuntimeContext, cfg: &Value) -> String {
     let delivery = crate::model_view::with_blacklist(context, cfg);
     sticker_line_with_view(context, cfg, &delivery)
@@ -471,6 +473,7 @@ pub(crate) fn wait_limit_line(cfg: &Value) -> String {
 /// A live OneBot message retained by the Rust process until its next prompt is built.
 /// `message_id` is the stable cross-writer identity used to merge this window with selected
 /// social state without collapsing separate messages that happen to contain the same text.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeRecentMessage {
     pub message_id: Option<String>,
@@ -491,6 +494,7 @@ pub struct RuntimeRecentMessage {
 ///
 /// 状态文件里本来就有 100 条 `recentMessages` 窗口，Rust 直接喂进去，
 /// 模型既不用猜也不用调工具，就不会再出现"被 @ 了却看不见"的情况。
+#[cfg(test)]
 fn recent_block(st: &Value, view: &Value) -> String {
     let recent = st
         .get("recentMessages")
@@ -500,6 +504,7 @@ fn recent_block(st: &Value, view: &Value) -> String {
     recent_block_from_messages(recent, view)
 }
 
+#[cfg(test)]
 fn recent_block_from_messages(recent: &[Value], view: &Value) -> String {
     if recent.is_empty() {
         return String::new();
@@ -535,6 +540,7 @@ fn recent_block_from_messages(recent: &[Value], view: &Value) -> String {
     out
 }
 
+#[cfg(test)]
 fn message_identity(message: &Value) -> Option<String> {
     message.get("messageId").and_then(|value| match value {
         Value::String(id) if !id.is_empty() => Some(id.clone()),
@@ -546,6 +552,7 @@ fn message_identity(message: &Value) -> Option<String> {
 /// Build a prompt-only view of the selected social state with process-local events merged in.
 /// Persisted metadata is preserved, while live event fields replace stale copies with the same
 /// message ID. This view is never written back to social-v2.json.
+#[cfg(test)]
 fn state_with_runtime_recent(
     st: &Value,
     runtime_recent: &[RuntimeRecentMessage],
@@ -666,6 +673,7 @@ pub(crate) fn recall_top_k(cfg: &Value) -> usize {
     crate::settings::RELATED_TOP_K.integer(cfg) as usize
 }
 
+#[cfg(test)]
 fn keep_all(items: &[String]) -> usize { items.len() }
 
 /// The header line of the recall block (`recall_block_with`), before its items.
@@ -993,6 +1001,7 @@ pub(crate) fn participation_block_at(conv: &Conversation, now: i64) -> String {
 }
 
 /// 此刻状态行。
+#[cfg(test)]
 fn status_line(conv: &Conversation, view: &Value) -> String {
     let unread = conv.unread_count();
     let mut bits: Vec<String> = vec![format!("未读 {unread} 条")];
@@ -1198,6 +1207,7 @@ pub fn build_with_runtime(
 }
 
 /// Build a full wake prompt and return its explicit message references without global side channels.
+#[cfg(test)]
 pub fn build_with_runtime_refs(
     context: &RuntimeContext,
     key: &str,
@@ -1226,6 +1236,7 @@ pub fn build_with_runtime_and_recent(
     build_inner_with_refs(context, key, reason, self_name, self_qq, runtime_recent).0
 }
 
+#[cfg(test)]
 fn build_inner_with_refs(
     context: &RuntimeContext,
     key: &str,

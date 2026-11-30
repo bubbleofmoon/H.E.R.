@@ -561,6 +561,7 @@ mod tests {
                     harness_prompt: "hi".into(),
                     cli_prompt: String::new(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: Some(before.clone()),
                     dispatch_deadline: None,
                     dispatch_wake: None,

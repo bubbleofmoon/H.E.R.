@@ -505,69 +505,6 @@ pub(crate) fn plain_text(msg: &Value, self_id: i64) -> (String, bool, Option<i64
     (text, at_self, reply_id)
 }
 
-/// ASCII word character (`[A-Za-z0-9_]`) used for short-ASCII keyword boundaries so Han characters
-/// adjacent to short ASCII tokens (e.g. `ds好`) still count as word boundaries (pinned by
-/// `keyword_short_ascii_needs_boundary`).
-fn js_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
-fn find_matching_keyword<'a>(text_lower: &str, keywords: &'a [String]) -> Option<&'a str> {
-    struct Entry<'a> {
-        original: &'a str,
-        short_ascii: bool,
-    }
-    let mut entries: Vec<Entry<'a>> = Vec::with_capacity(keywords.len());
-    let mut patterns: Vec<String> = Vec::with_capacity(keywords.len());
-    for kw in keywords {
-        let lower = kw.to_lowercase();
-        if lower.is_empty() {
-            continue;
-        }
-        // Pure-ASCII keywords of length <= 4 require ASCII word boundaries so substrings like
-        // `ads`/`bdsm` do not fire (pinned by `keyword_short_ascii_needs_boundary`).
-        entries.push(Entry {
-            original: kw.as_str(),
-            short_ascii: lower.is_ascii() && lower.len() <= 4,
-        });
-        patterns.push(lower);
-    }
-    if patterns.is_empty() {
-        return None;
-    }
-    let ac = aho_corasick::AhoCorasick::new(&patterns).ok()?;
-    let mut best: Option<usize> = None;
-    for m in ac.find_overlapping_iter(text_lower) {
-        let idx = m.pattern().as_usize();
-        if best.is_some_and(|b| b <= idx) {
-            continue;
-        }
-        if entries[idx].short_ascii {
-            let before_ok = text_lower[..m.start()]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !js_word_char(c));
-            let after_ok = text_lower[m.end()..]
-                .chars()
-                .next()
-                .is_none_or(|c| !js_word_char(c));
-            if !(before_ok && after_ok) {
-                continue;
-            }
-        }
-        best = Some(idx);
-        if idx == 0 {
-            break;
-        }
-    }
-    best.map(|idx| entries[idx].original)
-}
-
-#[cfg(test)]
-fn keyword_hit(text_lower: &str, kw: &str) -> bool {
-    find_matching_keyword(text_lower, &[kw.to_string()]).is_some()
-}
-
 /// Her current nickname, or in a group her group card, appears in the lowercased text.
 pub(crate) fn names_self(
     ev: &Event,
@@ -648,7 +585,7 @@ pub(crate) fn decide(
     if tr.name_mention && names_self(ev, &lower, self_nick, self_cards) {
         return (true, "nameMention".into());
     }
-    if let Some(kw) = find_matching_keyword(&lower, &tr.keywords) {
+    if let Some(kw) = crate::wake_words::find_matching_keyword(&lower, &tr.keywords) {
         return (true, format!("keyword:{kw}"));
     }
     // Direction is established from conversation evidence before this decision.
@@ -2745,6 +2682,10 @@ mod tests {
         }
     }
 
+    fn keyword_hit(text_lower: &str, kw: &str) -> bool {
+        crate::wake_words::find_matching_keyword(text_lower, &[kw.to_string()]).is_some()
+    }
+
     #[test]
     fn keyword_short_ascii_needs_boundary() {
         assert!(keyword_hit("ds 说的", "DS"));
@@ -3042,13 +2983,19 @@ mod tests {
 
     #[test]
     fn wake_keyword_scan_uses_aho_corasick() {
-        let src = include_str!("live_bridge.rs")
+        let wake_words_src = include_str!("wake_words.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let live_bridge_src = include_str!("live_bridge.rs")
             .split("#[cfg(test)]")
             .next()
             .unwrap();
         assert!(
-            src.contains("AhoCorasick") && src.contains("find_overlapping_iter"),
-            "live_bridge.rs must scan wake keywords via aho_corasick::AhoCorasick::find_overlapping_iter"
+            wake_words_src.contains("AhoCorasick")
+                && wake_words_src.contains("find_overlapping_iter")
+                && live_bridge_src.contains("wake_words::find_matching_keyword"),
+            "wake_words.rs must scan wake keywords via aho_corasick::AhoCorasick::find_overlapping_iter and live_bridge.rs must delegate to it"
         );
         assert!(
             include_str!("../Cargo.toml").contains("aho-corasick = \"1.1.5\""),

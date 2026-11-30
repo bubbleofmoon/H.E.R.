@@ -479,6 +479,7 @@ pub(crate) enum TurnPayload {
         harness_prompt: String,
         cli_prompt: String,
         cli_prompt_refs: Vec<Value>,
+        self_identity: Option<(String, String)>,
         dispatch_token: Option<String>,
         dispatch_deadline: Option<i64>,
         dispatch_wake: Option<(i64, Value)>,
@@ -806,6 +807,7 @@ impl TurnEngine {
                 harness_prompt,
                 cli_prompt,
                 cli_prompt_refs,
+                self_identity,
                 dispatch_token,
                 dispatch_deadline,
                 dispatch_wake,
@@ -822,6 +824,7 @@ impl TurnEngine {
                     &harness_prompt,
                     &cli_prompt,
                     cli_prompt_refs,
+                    self_identity,
                     dispatch_token,
                     #[cfg(test)]
                     cli_provider,
@@ -893,6 +896,7 @@ impl TurnEngine {
         harness_prompt: &str,
         cli_prompt: &str,
         cli_prompt_refs: Vec<Value>,
+        self_identity: Option<(String, String)>,
         dispatch_token: Option<String>,
         #[cfg(test)] cli_provider: Option<CliTestProvider>,
     ) -> TurnOutcome {
@@ -1086,22 +1090,149 @@ impl TurnEngine {
             );
         }
 
-        if matches!(&adapter, Adapter::PinnedCli { .. }) {
-            let refs = if !cli_prompt_refs.is_empty() {
-                cli_prompt_refs
-            } else {
-                crate::model_failure::snapshot_refs(cli_prompt).unwrap_or_default()
-            };
-            if !refs.is_empty() {
-                active.carried_messages = refs;
+        let (harness_prompt, cli_prompt) = match &adapter {
+            Adapter::PinnedCli { .. } => {
+                let (built_cli, built_refs) = if cli_prompt.is_empty() {
+                    if let Some((nick, self_id)) = self_identity.as_ref() {
+                        let context = self.context.clone();
+                        let key = active.key.clone();
+                        let reason = active.reason.clone();
+                        let nick = nick.clone();
+                        let self_id = self_id.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            crate::prompt::build_text_only_for_wake_with_refs(
+                                &context, &key, &reason, &nick, &self_id,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                let error = "cli wake prompt worker stopped".to_owned();
+                                self.finish_turn(active, "failed", &error);
+                                return TurnOutcome::bridge_failure(
+                                    adapter_id,
+                                    active.turn_id(),
+                                    Some(token),
+                                    active.unsubmitted,
+                                    error,
+                                );
+                            }
+                        }
+                    } else {
+                        (String::new(), Vec::new())
+                    }
+                } else {
+                    (cli_prompt.to_owned(), Vec::new())
+                };
+                let refs = if !cli_prompt_refs.is_empty() {
+                    cli_prompt_refs
+                } else if !built_refs.is_empty() {
+                    built_refs
+                } else {
+                    crate::model_failure::snapshot_refs(&built_cli).unwrap_or_default()
+                };
+                if !refs.is_empty() {
+                    active.carried_messages = refs;
+                }
+                let _ = cli_cfg;
+                (harness_prompt.to_owned(), built_cli)
             }
-            let _ = cli_cfg;
-        } else if !prompt_refs.is_empty() {
-            active.carried_messages = prompt_refs;
-        }
+            Adapter::Harness => {
+                if !prompt_refs.is_empty() {
+                    active.carried_messages = prompt_refs;
+                }
+                let built = if harness_prompt.is_empty() {
+                    if let Some((nick, self_id)) = self_identity.as_ref() {
+                        if active.reason == "wakeReminder" {
+                            let context = self.context.clone();
+                            let key = active.key.clone();
+                            let nick = nick.clone();
+                            let self_id = self_id.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                crate::prompt::build_reminder_with_runtime(
+                                    &context, &key, &nick, &self_id,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(p) => p,
+                                Err(_) => {
+                                    let error = "wake reminder prompt worker stopped".to_owned();
+                                    if active.unsubmitted
+                                        && !active.turn_final
+                                        && self.admission_expired(active)
+                                    {
+                                        let _ = self.expire_unadmitted_harness(active);
+                                        return TurnOutcome {
+                                            disposition: TurnDisposition::ExpiredBeforeAdmission,
+                                            adapter: adapter_id,
+                                            turn_id: active.turn_id(),
+                                            admitted_token: Some(token),
+                                            end_kind: None,
+                                        };
+                                    }
+                                    self.finish_turn(active, "failed", &error);
+                                    return TurnOutcome::bridge_failure(
+                                        adapter_id,
+                                        active.turn_id(),
+                                        Some(token),
+                                        active.unsubmitted,
+                                        error,
+                                    );
+                                }
+                            }
+                        } else {
+                            crate::prompt::identity_line(nick, self_id)
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    harness_prompt.to_owned()
+                };
+                (built, cli_prompt.to_owned())
+            }
+            #[cfg(test)]
+            Adapter::Scripted(_) => {
+                let (built, built_refs) = if harness_prompt.is_empty() {
+                    if let Some((nick, self_id)) = self_identity.as_ref() {
+                        if active.reason == "wakeReminder" {
+                            (
+                                crate::prompt::build_reminder_with_runtime(
+                                    &self.context,
+                                    &active.key,
+                                    nick,
+                                    self_id,
+                                ),
+                                Vec::new(),
+                            )
+                        } else {
+                            crate::prompt::build_with_runtime_refs(
+                                &self.context,
+                                &active.key,
+                                &active.reason,
+                                nick,
+                                self_id,
+                            )
+                        }
+                    } else {
+                        (String::new(), Vec::new())
+                    }
+                } else {
+                    (harness_prompt.to_owned(), Vec::new())
+                };
+                if !prompt_refs.is_empty() {
+                    active.carried_messages = prompt_refs;
+                } else if !built_refs.is_empty() {
+                    active.carried_messages = built_refs;
+                }
+                (built, cli_prompt.to_owned())
+            }
+        };
 
-        let harness_prompt = crate::pipeline::patch_token_line(harness_prompt, &token);
-        let delivered = if matches!(&adapter, Adapter::Harness) {
+        let harness_prompt = crate::pipeline::patch_token_line(&harness_prompt, &token);
+        let delivered = if matches!(&adapter, Adapter::Harness | Adapter::PinnedCli { .. }) {
             harness_prompt
         } else {
             crate::prompt::wrap_for_delivery_with_runtime(
@@ -1117,7 +1248,7 @@ impl TurnEngine {
                 active,
                 &adapter,
                 &delivered,
-                cli_prompt,
+                &cli_prompt,
                 Duration::ZERO,
                 cli_cfg,
                 #[cfg(test)]
@@ -3224,6 +3355,7 @@ impl TurnEngine {
                     .map_or(
                         crate::harness::PromptSource::Rendered {
                             snapshot: false,
+                            briefing: false,
                             instruction_spans: Vec::new(),
                         },
                         crate::harness::PromptSource::Chat,
@@ -3289,6 +3421,7 @@ impl TurnEngine {
                 delivery.full_instruction_spans = wake.full_instruction_spans;
                 delivery.prompt = Some(crate::harness::PromptSource::Rendered {
                     snapshot: wake.has_snapshot,
+                    briefing: true,
                     instruction_spans: wake.instruction_spans,
                 });
                 delivery.recalled = wake.recalled;
@@ -5028,6 +5161,7 @@ mod tests {
                             harness_prompt: "wake".into(),
                             cli_prompt: String::new(),
                             cli_prompt_refs: vec![],
+                            self_identity: None,
                             dispatch_token: Some(token),
                             dispatch_deadline: Some(2_000),
                             dispatch_wake: None,
@@ -5113,6 +5247,7 @@ mod tests {
                     harness_prompt: "wake".into(),
                     cli_prompt: String::new(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5178,6 +5313,7 @@ mod tests {
                 harness_prompt: "wake".into(),
                 cli_prompt: String::new(),
                 cli_prompt_refs: vec![],
+                self_identity: None,
                 dispatch_token: None,
                 dispatch_deadline: None,
                 dispatch_wake: None,
@@ -5249,6 +5385,7 @@ mod tests {
                     harness_prompt: "unused harness".into(),
                     cli_prompt: "cli prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5346,6 +5483,7 @@ mod tests {
                             harness_prompt: "unused".into(),
                             cli_prompt: "hello slow cli".into(),
                             cli_prompt_refs: vec![],
+                            self_identity: None,
                             dispatch_token: None,
                             dispatch_deadline: None,
                             dispatch_wake: None,
@@ -5463,6 +5601,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "should never run".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5505,6 +5644,7 @@ mod tests {
                     harness_prompt: "wake".into(),
                     cli_prompt: String::new(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5624,6 +5764,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "draft 0".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5678,6 +5819,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "draft 0".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5743,6 +5885,7 @@ mod tests {
                         harness_prompt: "unused".into(),
                         cli_prompt: "prompt".into(),
                         cli_prompt_refs: vec![],
+                        self_identity: None,
                         dispatch_token: None,
                         dispatch_deadline: None,
                         dispatch_wake: None,
@@ -5815,6 +5958,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5879,6 +6023,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5927,6 +6072,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -5983,6 +6129,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -6048,6 +6195,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -6275,6 +6423,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: format!("init {other_tok}"),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -6328,6 +6477,7 @@ mod tests {
                     harness_prompt: "unused".into(),
                     cli_prompt: "prompt".into(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: Some(dispatch_tok),
                     dispatch_deadline: None,
                     dispatch_wake: None,
@@ -6650,6 +6800,7 @@ mod tests {
             harness_prompt: "hi".into(),
             cli_prompt: "hi".into(),
             cli_prompt_refs: vec![],
+            self_identity: None,
             dispatch_token: None,
             dispatch_deadline: None,
             dispatch_wake: None,
@@ -6960,6 +7111,7 @@ mod tests {
                     harness_prompt: "wake".into(),
                     cli_prompt: String::new(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: Some(token),
                     dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
                     dispatch_wake: None,
@@ -7016,5 +7168,257 @@ mod tests {
             opens, 1,
             "reserved2 harness turn must open MemoryStore once across recall, memory tools, and hit count"
         );
+    }
+
+    #[tokio::test]
+    async fn reserved2_briefing_without_snapshot_preserves_spans_and_strips_cfg_on_replay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned()
+        }
+
+        let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console_port = console_listener.local_addr().unwrap().port();
+        let console_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(10), console_listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let _ = read_http_body(&mut socket).await;
+                let body = "null";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_port = model_listener.local_addr().unwrap().port();
+        let model_srv = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let c1 = json!({"id":"fake-snap0","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
+                let c2 = json!({"id":"fake-snap0","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}});
+                let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                requests.push(read_http_body(&mut socket).await);
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+            requests
+        });
+
+        let fix = EngineFixture::new(
+            "briefing-no-snapshot-replay",
+            "reserved2",
+            json!({
+                "consoleToken": "synthetic-console-token-snap0",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]},
+                "harness": {"model": "fake-m", "summaries": false},
+                "socialV2": {"context": {"inlineWakeMessages": false, "stripFromModelText": []}},
+                "memory": {"enabled": false}
+            }),
+        );
+        std::fs::write(
+            fix.root.join("config/model-text-blacklist.json"),
+            r#"{"strip":["不能"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fix.root.join("dependencies.json"),
+            json!({
+                "model": format!("http://127.0.0.1:{model_port}"),
+                "onebot": "http://127.0.0.1:1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            fix.root.join("config/harness-api-key"),
+            "synthetic-api-key-snap0",
+        )
+        .unwrap();
+        let key = "group:42";
+        let token = crate::social_state::ensure_or_rotate(&fix.context, key, false).unwrap();
+        let ctx = RuntimeContext::from_root(&fix.root)
+            .unwrap()
+            .with_console_port(console_port);
+        let cfg1 = ctx.load_config().unwrap();
+        let engine = TurnEngine::new(&ctx, &cfg1, true).unwrap();
+        let outcome1 = engine
+            .run(TurnRequest {
+                key: key.into(),
+                reason: "CFGSECRET".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: cfg1,
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: "wake".into(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    self_identity: None,
+                    dispatch_token: Some(token.clone()),
+                    dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+                cli_provider: None,
+            })
+            .await;
+        assert!(
+            matches!(outcome1.disposition, TurnDisposition::Completed { .. }),
+            "first turn must complete: {outcome1:?}"
+        );
+
+        let mut cfg2 = ctx.load_config().unwrap();
+        cfg2["socialV2"]["context"]["stripFromModelText"] = json!(["CFGSECRET"]);
+        ctx.write_atomic(
+            crate::runtime::RuntimeArea::Config,
+            "config.json",
+            cfg2.to_string().as_bytes(),
+        )
+        .unwrap();
+        let engine2 = TurnEngine::new(&ctx, &cfg2, true).unwrap();
+        let outcome2 = engine2
+            .run(TurnRequest {
+                key: key.into(),
+                reason: "atMention".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: cfg2,
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: "wake".into(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    self_identity: None,
+                    dispatch_token: Some(token),
+                    dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+                cli_provider: None,
+            })
+            .await;
+        assert!(
+            matches!(outcome2.disposition, TurnDisposition::Completed { .. }),
+            "second turn must complete: {outcome2:?}"
+        );
+
+        let _ = console_srv.await;
+        let requests = model_srv.await.unwrap();
+        let req2: Value = serde_json::from_str(&requests[1]).unwrap();
+        let user_texts: Vec<&str> = req2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert_eq!(user_texts.len(), 2, "expected replayed + current user message: {req2}");
+        assert!(
+            user_texts[0].contains(crate::prompt::BRIEFING_RETRIEVAL_TEXT),
+            "replayed reserved2 briefing without snapshot must preserve instruction_spans: {}",
+            user_texts[0]
+        );
+        assert!(
+            !user_texts[0].contains("CFGSECRET"),
+            "replayed reserved2 briefing without snapshot must apply config stripFromModelText: {}",
+            user_texts[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn reserved2_pinned_cli_builds_text_only_prompt_only_when_selected() {
+        let fix = EngineFixture::new(
+            "pinned-cli-lazy-prompt",
+            "reserved2",
+            json!({
+                "consoleToken": "synthetic-console-token-cli-lazy",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]},
+                "backends": {"sessions": {"group:42": "fixture-cli"}}
+            }),
+        );
+        let key = "group:42";
+        let store_probe = crate::memory::install_open_probe(&fix.context);
+        let bl_probe = crate::model_view::install_blacklist_read_probe(&fix.context);
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_ref = captured.clone();
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
+        let outcome = engine
+            .run(TurnRequest {
+                key: key.into(),
+                reason: "atMention".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: fix.cfg(),
+                control: TurnControl::new(TurnRoute::Cli),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: String::new(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    self_identity: Some(("FixtureBot".into(), "9001".into())),
+                    dispatch_token: None,
+                    dispatch_deadline: None,
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+                cli_provider: Some(Arc::new(Mutex::new(Box::new(move |prompt| {
+                    *captured_ref.lock().unwrap() = prompt.to_string();
+                    Ok(("fixture-cli".into(), "[SILENT]".into()))
+                })))),
+            })
+            .await;
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Completed { .. }),
+            "expected completed pinned CLI wake: {outcome:?}"
+        );
+        assert_eq!(outcome.adapter, "cli");
+        let seen = captured.lock().unwrap().clone();
+        assert!(seen.contains("FixtureBot"), "CLI prompt must carry identity: {seen}");
+        assert!(seen.contains("【这次怎么做】"), "CLI prompt must carry text-only instructions: {seen}");
+        assert!(seen.contains("【输出要求】"), "CLI prompt must carry output rules: {seen}");
+        assert_eq!(store_probe.opens(), 0, "pinned CLI wake must not open MemoryStore");
+        assert_eq!(bl_probe.reads(), 1, "pinned CLI wake must read blacklist once");
     }
 }

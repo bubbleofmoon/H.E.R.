@@ -176,6 +176,64 @@ pub(crate) fn view(context: &RuntimeContext, conversation: &str) -> Result<Value
         "log": conv["wakeWordLog"].as_array().cloned().unwrap_or_default()}))
 }
 
+/// ASCII word character (`[A-Za-z0-9_]`) used for short-ASCII keyword boundaries so Han characters
+/// adjacent to short ASCII tokens (e.g. `ds好`) still count as word boundaries (pinned by
+/// `keyword_short_ascii_needs_boundary`).
+fn js_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+pub(crate) fn find_matching_keyword<'a>(text_lower: &str, keywords: &'a [String]) -> Option<&'a str> {
+    struct Entry<'a> {
+        original: &'a str,
+        short_ascii: bool,
+    }
+    let mut entries: Vec<Entry<'a>> = Vec::with_capacity(keywords.len());
+    let mut patterns: Vec<String> = Vec::with_capacity(keywords.len());
+    for kw in keywords {
+        let lower = kw.to_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        // Pure-ASCII keywords of length <= 4 require ASCII word boundaries so substrings like
+        // `ads`/`bdsm` do not fire (pinned by `keyword_short_ascii_needs_boundary`).
+        entries.push(Entry {
+            original: kw.as_str(),
+            short_ascii: lower.is_ascii() && lower.len() <= 4,
+        });
+        patterns.push(lower);
+    }
+    if patterns.is_empty() {
+        return None;
+    }
+    let ac = aho_corasick::AhoCorasick::new(&patterns).ok()?;
+    let mut best: Option<usize> = None;
+    for m in ac.find_overlapping_iter(text_lower) {
+        let idx = m.pattern().as_usize();
+        if best.is_some_and(|b| b <= idx) {
+            continue;
+        }
+        if entries[idx].short_ascii {
+            let before_ok = text_lower[..m.start()]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !js_word_char(c));
+            let after_ok = text_lower[m.end()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !js_word_char(c));
+            if !(before_ok && after_ok) {
+                continue;
+            }
+        }
+        best = Some(idx);
+        if idx == 0 {
+            break;
+        }
+    }
+    best.map(|idx| entries[idx].original)
+}
+
 /// The briefing's `【名字唤醒】` rule section: which persona names wake her in `key`, which she turned
 /// off and how to change them; empty in private chats (the section is for group conversations) and when her
 /// persona declares no names.

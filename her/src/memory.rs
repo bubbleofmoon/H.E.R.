@@ -118,9 +118,19 @@ pub fn open_ready_for_runtime(context: &RuntimeContext) -> Result<Connection, St
 }
 
 pub fn open_store(context: &RuntimeContext, cfg: &Value) -> Result<MemoryStore, String> {
+    let restore_gate = crate::restore::writer_gate_shared(context)?;
+    open_store_under_gate(context, cfg, restore_gate)
+}
+
+/// Open `MemoryStore` using a `locks/restore-writers.lock` shared guard already acquired by the
+/// caller before taking inner locks such as `locks/social-v2.lock`.
+pub(crate) fn open_store_under_gate(
+    context: &RuntimeContext,
+    cfg: &Value,
+    restore_gate: Option<std::fs::File>,
+) -> Result<MemoryStore, String> {
     #[cfg(test)]
     fixture::record_open(context);
-    let restore_gate = crate::restore::writer_gate_shared(context)?;
     let store = MemoryStore::open_prepared(
         open_for_runtime_unlocked(context)?,
         crate::social_state::owner_conversation(cfg),

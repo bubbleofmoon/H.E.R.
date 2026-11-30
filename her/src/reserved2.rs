@@ -1,6 +1,6 @@
 //! Live selected-runtime owner of the existing wake driver. Turns run independently of ingress.
 use crate::{
-    chat, inbound, inbound_text, pipeline, prompt,
+    chat, inbound, inbound_text, pipeline,
     runtime::{RuntimeArea, RuntimeContext},
     session, social_state, turn_engine, wake_sm,
 };
@@ -768,14 +768,15 @@ impl Hub {
         tr.keywords = crate::wake_words::effective(&self.context, &key, &tr.keywords, &tr.drop_names);
         // Do not even evaluate probability or question triggers for an active conversation.
         // Urgent candidates survive only if no later read covers them before completion.
-        let (mut wake, mut reason) = in_turn_decision(in_turn, at_self, is_owner && ev.post_type == "message", owner_qq)
+        let owner_message = is_owner && ev.post_type == "message";
+        let (mut wake, mut reason) = in_turn_decision(in_turn, at_self, owner_message, owner_qq)
             .unwrap_or_else(|| crate::decide(ev, &body, at_self || quote_self, nick, cards, &tr,
                 crate::question::directed(ev, &body, quote_self, conv, &cfg, now)));
         if !in_turn && social_state::claim_first_wake(&self.context, &cfg, &key)? {
             wake = true;
             reason = "bootstrap".into();
         }
-        if !in_turn && (is_owner || at_self) && !wake {
+        if !in_turn && ev.post_type == "message" && (is_owner || at_self) && !wake {
             wake = true;
             reason = if at_self {"atMention".into()} else {format!("speaker:{owner_qq}")};
         }
@@ -812,7 +813,7 @@ impl Hub {
         }
         let (events, preempted) = {
             let driver = self.drivers.get_mut(&key).unwrap();
-            let events = driver.apply(session::Input::Incoming { reason: wake.then_some(reason), seq, at_ms: now, neutral, urgent: is_owner || at_self });
+            let events = driver.apply(session::Input::Incoming { reason: wake.then_some(reason), seq, at_ms: now, neutral, urgent: owner_message || at_self });
             (events, driver.preempted.take().is_some())
         };
         for event in events { self.route_driver_event(&cfg, &key, event); }
@@ -1206,7 +1207,6 @@ impl Hub {
                         started,
                         crate::parity_clock::now_ms() as i64,
                         rand,
-                        None,
                         suppress_reminder,
                     )?;
                     // A failed text-only CLI cannot configure its wake through MCP. Its failed
@@ -1401,21 +1401,11 @@ impl Hub {
                     claimed = Some(claim.clone());
                     claim
                 };
-                let (prompt, prompt_refs) = if reason == "wakeReminder" {
-                    (
-                        prompt::build_reminder_with_runtime(&self.context, &key, nick, &self_id.to_string()),
-                        Vec::new(),
-                    )
-                } else {
-                    prompt::build_with_runtime_refs(&self.context, &key, &reason, nick, &self_id.to_string())
-                };
-                let (cli_prompt, cli_prompt_refs) =
-                    prompt::build_text_only_for_wake_with_refs(&self.context, &key, &reason, nick, &self_id.to_string());
                 let _ = crate::parse_target(&key, &cfg).map_err(|e| e.to_string())?;
                 self.record("logs/rbridge-live-wakes.jsonl", &json!({"ts":now,"key":key,"reason":reason,"shadow":false}))?;
-                Ok::<_, String>((previous, dispatch_token, prompt, prompt_refs, cli_prompt, cli_prompt_refs))
+                Ok::<_, String>((previous, dispatch_token))
             }.await;
-            let (previous, dispatch_token, prompt, prompt_refs, cli_prompt, cli_prompt_refs) = match prepared {
+            let (previous, dispatch_token) = match prepared {
                 Ok(prepared) => {
                     self.timeout_deadlines.remove(&key);
                     prepared
@@ -1562,6 +1552,7 @@ impl Hub {
             let control = turn_engine::TurnControl::new(queued_route);
             let control_shared = control.clone();
             let retries_remaining = self.failures.get(&key).copied().unwrap_or_default() < MAX_WAKE_RETRIES;
+            let self_identity = (nick.to_string(), self_id.to_string());
             #[cfg(test)]
             let cap_clock = self.cap_clock.clone();
             let task = tokio::spawn(async move {
@@ -1584,13 +1575,14 @@ impl Hub {
                             key: key2,
                             reason: reason2.clone(),
                             inbound: keys2,
-                            prompt_refs,
+                            prompt_refs: Vec::new(),
                             cfg: cfg2,
                             control: control_shared,
                             payload: turn_engine::TurnPayload::Reserved2 {
-                                harness_prompt: prompt,
-                                cli_prompt,
-                                cli_prompt_refs,
+                                harness_prompt: String::new(),
+                                cli_prompt: String::new(),
+                                cli_prompt_refs: Vec::new(),
+                                self_identity: Some(self_identity),
                                 dispatch_token: Some(dispatch_token),
                                 dispatch_deadline: Some(now.saturating_add(hard_cap_ms)),
                                 dispatch_wake: (reason2 != "wakeReminder").then_some((now, wake_claim)),
@@ -2074,6 +2066,7 @@ mod tests {
                 harness_prompt: "cap fixture wake".into(),
                 cli_prompt: String::new(),
                 cli_prompt_refs: vec![],
+                self_identity: None,
                 dispatch_token: Some(token.clone()),
                 dispatch_deadline: Some(now - 1),
                 dispatch_wake: None,
@@ -4114,6 +4107,7 @@ mod tests {
                         harness_prompt: "timeout".into(),
                         cli_prompt: String::new(),
                         cli_prompt_refs: vec![],
+                        self_identity: None,
                         dispatch_token: Some(tok2.clone()),
                         dispatch_deadline: Some(now2 - 1),
                         dispatch_wake: Some((now2, prev2)),
@@ -4175,6 +4169,7 @@ mod tests {
                         harness_prompt: "timeout".into(),
                         cli_prompt: String::new(),
                         cli_prompt_refs: vec![],
+                        self_identity: None,
                         dispatch_token: Some(tok_held),
                         dispatch_deadline: Some(now_held - 1),
                         dispatch_wake: Some((now_held, prev_held)),
@@ -4744,6 +4739,7 @@ mod tests {
                 harness_prompt: "first harness wake".into(),
                 cli_prompt: "unused CLI wake".into(),
                 cli_prompt_refs: vec![],
+                self_identity: None,
                 dispatch_token: Some(token.clone()),
                 dispatch_deadline: None,
                 dispatch_wake: None,
@@ -5941,6 +5937,258 @@ mod tests {
         assert_eq!(refused.unwrap_err().message(), social_state::WAKE_ACCESS_REFUSED);
         drop(hub);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserved2_harness_dispatch_opens_store_once_and_avoids_eager_prompt_builds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned()
+        }
+
+        let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console_port = console_listener.local_addr().unwrap().port();
+        let console_srv = tokio::spawn(async move {
+            let (mut socket, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), console_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let _ = read_http_body(&mut socket).await;
+            let body = "null";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_port = model_listener.local_addr().unwrap().port();
+        let model_srv = tokio::spawn(async move {
+            let c1 = json!({"id":"fake-dispatch-once","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
+            let c2 = json!({"id":"fake-dispatch-once","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}});
+            let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (mut socket, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), model_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let req = read_http_body(&mut socket).await;
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            req
+        });
+
+        let (root, mut hub) = queued_hub("dispatch-single-store").await;
+        let _cleanup = CleanupRoot(root.clone());
+        let key = "group:420042";
+        hub.ready.retain(|(ready, _)| ready == key);
+        let mut cfg = hub.context.load_config().unwrap();
+        cfg["harness"] = json!({"model": "fake-m", "summaries": false});
+        cfg["memory"] = json!({"enabled": true});
+        hub.context
+            .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+            .unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            json!({
+                "model": format!("http://127.0.0.1:{model_port}"),
+                "onebot": "http://127.0.0.1:1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config/harness-api-key"),
+            "synthetic-api-key-dispatch",
+        )
+        .unwrap();
+        conversation_state::update_raw(&hub.context, |state| {
+            state["conversations"][key]["unread"] = json!([{"text": "recalled seed memory"}]);
+            Ok(())
+        })
+        .unwrap();
+        {
+            let seed_store = crate::memory::open_store(&hub.context, &cfg).unwrap();
+            seed_store
+                .for_reader(key)
+                .write(&crate::memory::NewMemory {
+                    owner_type: "session",
+                    scope: Some("group"),
+                    kind: "fact",
+                    subject: Some("seed"),
+                    content: "recalled seed memory",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.8,
+                })
+                .unwrap();
+        }
+
+        hub.context = RuntimeContext::from_root(&root)
+            .unwrap()
+            .with_console_port(console_port);
+        let store_probe = crate::memory::install_open_probe(&hub.context);
+        let bl_probe = crate::model_view::install_blacklist_read_probe(&hub.context);
+        let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
+        hub.tick("FixtureBot", 9001).await.unwrap();
+        assert!(hub.active.contains_key(key), "wake must be queued for turn execution");
+        assert_eq!(
+            store_probe.opens(),
+            0,
+            "Hub::dispatch must not eagerly open MemoryStore before adapter selection"
+        );
+        assert_eq!(
+            bl_probe.reads(),
+            0,
+            "Hub::dispatch must not eagerly load with_blacklist before adapter selection"
+        );
+
+        drop(gate);
+        let active = hub.active.remove(key).unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), active.task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome.disposition, turn_engine::TurnDisposition::Completed { .. }),
+            "expected completed harness wake: {outcome:?}"
+        );
+        let _ = console_srv.await;
+        let model_req = model_srv.await.unwrap();
+        assert!(
+            model_req.contains("recalled seed memory"),
+            "briefing must recall memory: {model_req}"
+        );
+        assert!(
+            model_req.contains("FixtureBot"),
+            "live identity fallback must keep bot nick when identity.json is absent: {model_req}"
+        );
+        assert_eq!(
+            store_probe.opens(),
+            1,
+            "reserved2 Harness wake from Hub::dispatch must open MemoryStore exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_owner_poke_targeting_other_member_does_not_wake_with_poke_target_only() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-owner-poke-target-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        let _cleanup = CleanupRoot(root.clone());
+        for dir in ["config", "data", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let config = json!({
+            "consoleToken": "synthetic-poke-token",
+            "ownerQQ": 8808,
+            "allow": {"groups": [420042]},
+            "socialV2": {"wake": {"pokeTargetOnly": true}},
+            "slang": {"enabled": false}
+        });
+        std::fs::write(root.join("config/config.json"), config.to_string()).unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1","onebot_ws":"ws://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let state = json!({
+            "conversations": {
+                "group:420042": {
+                    "agentToken": "test-token",
+                    "bootstrapSent": true,
+                    "unread": [],
+                    "recentMessages": [],
+                    "wakeConfig": {
+                        "confirmedAt": 1,
+                        "mode": "diving",
+                        "infinite": true,
+                        "triggers": {"poke": true, "atMention": true}
+                    }
+                }
+            }
+        });
+        std::fs::write(root.join("data/social-v2.json"), state.to_string()).unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let mut hub = Hub::new(&context, journal, vec!["group:420042".into()]);
+        hub.tick("bot", 9001).await.unwrap();
+
+        let poke_other = json!({
+            "post_type": "notice",
+            "sub_type": "poke",
+            "group_id": 420042,
+            "user_id": 8808,
+            "sender_id": 8808,
+            "target_id": 7001,
+            "self_id": 9001
+        });
+        let ev: crate::Event = serde_json::from_value(poke_other.clone()).unwrap();
+        hub.handle(&ev, &poke_other.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+
+        assert!(
+            hub.ready.is_empty() && !hub.awaiting.contains_key("group:420042"),
+            "idle owner poking another member must not queue a wake: ready={:?}, awaiting={:?}",
+            hub.ready,
+            hub.awaiting
+        );
+        let log = std::fs::read_to_string(root.join("data/logs/rbridge-live.jsonl")).unwrap();
+        let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(last["shouldWake"], json!(false), "{last}");
+        assert_eq!(last["reason"], json!("poke:other-target"), "{last}");
+
+        // Control: idle owner group message still wakes as speaker:<owner_qq>.
+        let owner_msg = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 8808,
+            "message_id": 9901,
+            "message": [{"type": "text", "data": {"text": "hello"}}]
+        });
+        let ev_msg: crate::Event = serde_json::from_value(owner_msg.clone()).unwrap();
+        hub.handle(&ev_msg, &owner_msg.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        let log2 = std::fs::read_to_string(root.join("data/logs/rbridge-live.jsonl")).unwrap();
+        let last2: Value = serde_json::from_str(log2.lines().last().unwrap()).unwrap();
+        assert_eq!(last2["shouldWake"], json!(true), "{last2}");
+        assert_eq!(last2["reason"], json!("speaker:8808"), "{last2}");
     }
 
     mod ticket24_base { include!("reserved2_ticket24_base_tests.rs"); }

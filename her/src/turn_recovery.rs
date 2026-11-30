@@ -1553,6 +1553,7 @@ mod tests {
                     harness_prompt: String::new(),
                     cli_prompt: String::new(),
                     cli_prompt_refs: vec![],
+                    self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: Some(10),
                     dispatch_wake: None,

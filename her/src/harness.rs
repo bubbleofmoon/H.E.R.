@@ -174,6 +174,8 @@ pub(crate) struct TurnDelivery {
 pub(crate) enum PromptSource {
     Rendered {
         snapshot: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        briefing: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         instruction_spans: Vec<(usize, usize)>,
     },
@@ -1117,8 +1119,9 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 let mut with_full = self.messages.to_vec();
                 let user = user_message(full, &self.request.media);
                 let full_source = self.delivery.prompt.as_ref().map(|source| match source {
-                    PromptSource::Rendered { snapshot, .. } => PromptSource::Rendered {
+                    PromptSource::Rendered { snapshot, briefing, .. } => PromptSource::Rendered {
                         snapshot: *snapshot,
+                        briefing: *briefing,
                         instruction_spans: self.delivery.full_instruction_spans.clone(),
                     },
                     PromptSource::Chat(chat) => PromptSource::Chat(chat.clone()),
@@ -1564,17 +1567,34 @@ fn filter_model_messages(
                 ContentPart::Text(text) if message.role == ChatRole::User && index == 0 => {
                     let delivered = match &source {
                         Some(PromptSource::Chat(prompt)) => prompt.render(&cfg),
-                        Some(PromptSource::Rendered { snapshot: true, instruction_spans }) => {
+                        Some(PromptSource::Rendered { snapshot: true, instruction_spans, .. }) => {
                             crate::model_view::redact_snapshot_with_instructions(
                                 &text,
                                 &cfg,
                                 instruction_spans,
                             )
-                            .unwrap_or_else(|| crate::model_view::strip_from_model_text(&text, &cfg))
+                            .unwrap_or_else(|| {
+                                crate::model_view::strip_from_model_text_with_instructions(
+                                    &text,
+                                    &cfg,
+                                    instruction_spans,
+                                )
+                            })
                         }
-                        Some(PromptSource::Rendered { snapshot: false, .. }) => {
-                            crate::model_view::strip_from_model_text(&text, &blacklist_only)
-                        }
+                        Some(PromptSource::Rendered {
+                            snapshot: false,
+                            briefing: true,
+                            instruction_spans,
+                        }) => crate::model_view::strip_from_model_text_with_instructions(
+                            &text,
+                            &cfg,
+                            instruction_spans,
+                        ),
+                        Some(PromptSource::Rendered {
+                            snapshot: false,
+                            briefing: false,
+                            ..
+                        }) => crate::model_view::strip_from_model_text(&text, &blacklist_only),
                         None => crate::model_view::strip_text(&text, &cfg),
                     };
                     ContentPart::Text(mask(&delivered))
@@ -1944,7 +1964,7 @@ mod tests {
             ),
             bridge_user_message(
                 ChatMessage::user("【别像客服】D\n\nSH"),
-                &PromptSource::Rendered { snapshot: false, instruction_spans: Vec::new() },
+                &PromptSource::Rendered { snapshot: false, briefing: false, instruction_spans: Vec::new() },
             ),
             ChatMessage::assistant("a鲸鱼b"),
         ];
@@ -2292,7 +2312,7 @@ mod tests {
         // PromptSource::Rendered { snapshot: false } preserves "\n\n" in role_prefix while stripping blacklist terms.
         let rendered_msg = bridge_user_message(
             ChatMessage::user("role_prefix\n\nBLACKLISTED"),
-            &PromptSource::Rendered { snapshot: false, instruction_spans: Vec::new() },
+            &PromptSource::Rendered { snapshot: false, briefing: false, instruction_spans: Vec::new() },
         );
         let filtered = filter_model_messages(&context, vec![rendered_msg]).unwrap();
         let text = filtered[0].content.joined_texts().unwrap_or_default();
@@ -2372,7 +2392,7 @@ mod tests {
         let context = RuntimeContext::from_root(&root).unwrap();
         let msg = bridge_user_message(
             ChatMessage::user("header CFGSECRET\n【本次消息快照】\n12345 CFGSECRET"),
-            &PromptSource::Rendered { snapshot: true, instruction_spans: Vec::new() },
+            &PromptSource::Rendered { snapshot: true, briefing: true, instruction_spans: Vec::new() },
         );
         let filtered = filter_model_messages(&context, vec![msg]).unwrap();
         let text = filtered[0].content.joined_texts().unwrap_or_default();
@@ -2431,6 +2451,7 @@ mod tests {
             ChatMessage::user(&redacted),
             &PromptSource::Rendered {
                 snapshot: true,
+                briefing: true,
                 instruction_spans: spans,
             },
         );
@@ -2439,6 +2460,70 @@ mod tests {
         assert!(out.contains(instr), "remapped retrieval instruction must survive: {out}");
         assert!(!out.contains("不能msg"), "chat packet must still strip 不能: {out}");
         assert!(!out.contains(tok) && !out.contains(cred), "tokens and credentials must be masked: {out}");
+    }
+
+    #[test]
+    fn rendered_briefing_without_snapshot_preserves_spans_and_strips_cfg() {
+        let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-briefing-nosnap-{}",
+            crate::turn_ledger::mint_id("")
+        )));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-console-token-nosnap",
+            "socialV2": { "context": { "stripFromModelText": ["不能", "CFGSECRET"] } }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(
+            root.join("config/model-text-blacklist.json"),
+            r#"{"strip":["BLACKLISTED","不能"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+
+        let instr = crate::prompt::BRIEFING_RETRIEVAL_TEXT;
+        let prefix = "CFGSECRET BLACKLISTED\n";
+        let raw = format!("{prefix}{instr}tail 不能 CFGSECRET");
+        let start = prefix.len();
+        let end = start + instr.len();
+        let full_msg = bridge_user_message(
+            ChatMessage::user(&raw),
+            &PromptSource::Rendered {
+                snapshot: false,
+                briefing: true,
+                instruction_spans: vec![(start, end)],
+            },
+        );
+        let delta_msg = bridge_user_message(
+            ChatMessage::user("delta CFGSECRET BLACKLISTED"),
+            &PromptSource::Rendered {
+                snapshot: false,
+                briefing: true,
+                instruction_spans: Vec::new(),
+            },
+        );
+        let delivered = filter_model_messages(&context, vec![full_msg, delta_msg]).unwrap();
+        let full_out = delivered[0].content.joined_texts().unwrap_or_default();
+        let delta_out = delivered[1].content.joined_texts().unwrap_or_default();
+        assert!(full_out.contains(instr), "instruction_spans must survive without snapshot: {full_out}");
+        assert!(!full_out.contains("CFGSECRET") && !full_out.contains("BLACKLISTED"), "{full_out}");
+        assert!(!full_out.contains("tail 不能"), "outside spans must still strip 不能: {full_out}");
+        assert_eq!(delta_out, "delta 【已隐藏】 【已隐藏】");
     }
 }
 

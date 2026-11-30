@@ -1537,7 +1537,7 @@ pub(crate) fn complete_reserved2_turn(
     miss: u32,
 ) -> Result<(bool, Value), SocialError> {
     let store = crate::wake_sm::RuntimeWakeStore::new(context);
-    let outcome = crate::wake_sm::complete_turn(
+    let outcome = crate::wake_sm::complete_turn_with_baseline(
         &store,
         cfg,
         key,
@@ -1545,7 +1545,7 @@ pub(crate) fn complete_reserved2_turn(
         started,
         crate::parity_clock::now_ms() as i64,
         rand01(),
-        Some((closing_seen, miss)),
+        (closing_seen, miss),
         false,
     )?;
     Ok((outcome.remind, outcome.confirmed_at))

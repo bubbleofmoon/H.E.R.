@@ -669,6 +669,56 @@ pub(crate) fn complete_turn(
     started: Option<i64>,
     now: i64,
     rand01: f64,
+    suppress_reminder: bool,
+) -> Result<CompleteTurnOutcome, SocialError> {
+    complete_turn_inner(
+        store,
+        cfg,
+        key,
+        expected_token,
+        started,
+        now,
+        rand01,
+        None,
+        suppress_reminder,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_turn_with_baseline(
+    store: &impl WakeStateStore,
+    cfg: &Value,
+    key: &str,
+    expected_token: &str,
+    started: Option<i64>,
+    now: i64,
+    rand01: f64,
+    baseline_override: (&Value, u32),
+    suppress_reminder: bool,
+) -> Result<CompleteTurnOutcome, SocialError> {
+    complete_turn_inner(
+        store,
+        cfg,
+        key,
+        expected_token,
+        started,
+        now,
+        rand01,
+        Some(baseline_override),
+        suppress_reminder,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_turn_inner(
+    store: &impl WakeStateStore,
+    cfg: &Value,
+    key: &str,
+    expected_token: &str,
+    started: Option<i64>,
+    now: i64,
+    rand01: f64,
     baseline_override: Option<(&Value, u32)>,
     suppress_reminder: bool,
 ) -> Result<CompleteTurnOutcome, SocialError> {
@@ -1317,7 +1367,6 @@ mod tests {
             Some(20_000),
             clock.advance(1_000),
             0.5,
-            None,
             false,
         )
         .unwrap();
@@ -1339,7 +1388,6 @@ mod tests {
             None,
             clock.advance(1_000),
             0.5,
-            None,
             false,
         )
         .unwrap();
