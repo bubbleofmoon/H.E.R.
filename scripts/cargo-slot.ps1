@@ -90,12 +90,27 @@ $targetMaintenance = New-Object Threading.Mutex($false, 'Global\HER.CargoSlot.Ta
 function Enter-TargetMaintenance {
   try { $null = $targetMaintenance.WaitOne() } catch [Threading.AbandonedMutexException] { }
 }
+function Test-OwnerProcessAlive([string]$OwnerText) {
+  if (-not $OwnerText -or $OwnerText -notmatch '\bpid=(\d+)') { return $false }
+  $ownerPid = [int]$Matches[1]
+  $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+  if (-not $proc) { return $false }
+  if ($OwnerText -match '\s(\d{4}-\d{2}-\d{2}T\S+)\s+pid=') {
+    $claimedAt = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$claimedAt)) {
+      try {
+        if ($proc.StartTime.ToUniversalTime() -gt $claimedAt.UtcDateTime.AddSeconds(5)) { return $false }
+      } catch { }
+    }
+  }
+  return $true
+}
 function Test-Stale([string]$Candidate) {
   if (-not (Test-Path -LiteralPath $Candidate)) { return $false }
   $owner = Join-Path $Candidate 'owner.txt'
   if (Test-Path -LiteralPath $owner) {
     $text = Get-Content -LiteralPath $owner -Raw -ErrorAction SilentlyContinue
-    if ($text -match 'pid=(\d+)') { return -not (Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue) }
+    if ($text -match '\bpid=(\d+)') { return ([int]$Matches[1] -eq $PID) -or (-not (Test-OwnerProcessAlive $text)) }
     # An empty owner.txt means the owner was stopped between creating the lock and writing it.
     return ((Get-Date) - (Get-Item -LiteralPath $owner).LastWriteTime).TotalSeconds -gt 60
   }
@@ -185,8 +200,7 @@ function Test-TargetLocked([string]$Name) {
       $owner = Get-Content -LiteralPath (Join-Path $slot 'owner.txt') -Raw -ErrorAction Stop
       if ($owner -match '^(\S+)\s+.*\bpid=(\d+)') {
         $ownerTicket = $Matches[1]
-        $ownerPid = [int]$Matches[2]
-        if ($ownerTicket -eq $Name -and (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue)) { return $true }
+        if ($ownerTicket -eq $Name -and (Test-OwnerProcessAlive $owner)) { return $true }
       } else {
         # Owner publication is not atomic with mkdir. An unknown owner protects every target.
         return $true
