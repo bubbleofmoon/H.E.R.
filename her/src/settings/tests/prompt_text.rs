@@ -36,17 +36,6 @@ fn prompt_text_edit_is_live_on_the_next_wake_as_a_section_replacement() {
         .unwrap()["id"].as_str().unwrap().to_string();
     crate::persona::approve(&context, &json!({"id": id, "version": 1}), open).unwrap();
     crate::persona::assign(&context, &json!({"default": id}), open).unwrap();
-    // Each wake's message packet comes from the console route, served here twice.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let context = context.with_console_port(listener.local_addr().unwrap().port());
-    let (served, served_cfg) = (context.clone(), context.load_config().unwrap());
-    let server = std::thread::spawn(move || {
-        let startup = std::sync::Arc::new(std::sync::Mutex::new(true));
-        for _ in 0..2 {
-            let (stream, _) = listener.accept().unwrap();
-            handle_conn(stream, served_cfg.clone(), served.clone(), startup.clone());
-        }
-    });
     let briefing = crate::prompt::prepare_test_wake(&context, &context.load_config().unwrap(), key, "sid-140", "epoch-140",
         "atMention", "rpc-140-1", "").unwrap().text;
     assert!(briefing.contains("【简报节 behaviour】\n【在群里怎么说话】"), "{briefing}");
@@ -55,7 +44,6 @@ fn prompt_text_edit_is_live_on_the_next_wake_as_a_section_replacement() {
     crate::settings::apply(&context, "prompt.notAClerk", &json!(edited), "administrator", "console").unwrap();
     let delta = crate::prompt::prepare_test_wake(&context, &context.load_config().unwrap(), key, "sid-140", "epoch-140",
         "atMention", "rpc-140-2", "").unwrap().text;
-    server.join().unwrap();
     assert!(delta.contains("【唤醒增量】"), "{delta}");
     assert!(delta.contains(&format!("【替换简报节 behaviour】完整替换旧节：\n{edited}\n\n【在群里怎么说话】")), "{delta}");
     assert!(!delta.contains("【积极性】"), "participation defaults to empty: {delta}");

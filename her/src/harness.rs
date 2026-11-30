@@ -390,6 +390,62 @@ impl Harness {
         self.store.wake_briefing(conversation, generation)
     }
 
+    /// Read the latest persisted `wake_briefing` record only when `conversations.db` already exists
+    /// (used by read-only previews so they never create `conversations.db`).
+    pub(crate) fn wake_briefing_if_present(
+        context: &RuntimeContext,
+        conversation: &str,
+        generation: &str,
+    ) -> Result<Option<Value>, String> {
+        let Ok(path) = context.resolve_path(
+            crate::runtime::RuntimeArea::Data,
+            store::DB,
+            crate::runtime::PathIntent::ReadOptionalFile,
+        ) else {
+            return Ok(None);
+        };
+        if !path.exists() {
+            return Ok(None);
+        }
+        Self::open(context)?.wake_briefing(conversation, generation).map(Some)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_test_wake_briefing(
+        &self,
+        cfg: &Value,
+        conversation: &str,
+        generation: &str,
+        id: &str,
+        prompt: &str,
+        briefing: Value,
+    ) -> Result<(), String> {
+        let route = ModelRoute::for_conversation(&self.context, cfg, conversation)?;
+        let req = TurnRequest {
+            id: id.into(),
+            conversation: conversation.into(),
+            generation: generation.into(),
+            prompt: prompt.into(),
+            media: Vec::new(),
+            profile: "reserved2".into(),
+            route,
+            deadline: Duration::from_secs(30),
+            tools: Tools::empty(),
+            limits: Limits::from_config(cfg),
+        };
+        self.store
+            .admit_with_briefing(&req, &req.user_message(), Some(briefing))?;
+        self.store.finish(
+            id,
+            &Status::Completed("done".into()),
+            Some(&Event::Assistant {
+                text: "done".into(),
+                raw: Value::Null,
+                message: ChatMessage::assistant("done"),
+            }),
+        )
+    }
+
     pub(crate) fn admit_with_delivery(&self, mut request: TurnRequest, mut delivery: TurnDelivery) -> Result<Turn, String> {
         if request.id.is_empty() || request.conversation.is_empty() || request.generation.is_empty()
         {
@@ -1366,6 +1422,30 @@ fn model_request_refs(messages: &[ChatMessage]) -> Vec<Value> {
         }
     }
     crate::model_failure::message_refs(&Value::Array(refs))
+}
+
+#[cfg(test)]
+pub(crate) fn filter_tool_outcome_for_model(
+    context: &RuntimeContext,
+    tool: &str,
+    outcome: &Value,
+) -> Result<Value, String> {
+    let call = ToolCall {
+        call_id: "test-call".into(),
+        fn_name: tool.into(),
+        fn_arguments: Value::Object(Default::default()),
+        thought_signatures: None,
+    };
+    let filtered = filter_model_messages(context, vec![tool_message(&call, outcome)])?;
+    let content = filtered[0]
+        .content
+        .iter()
+        .find_map(|part| match part {
+            ContentPart::ToolResponse(resp) => Some(resp.content.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| "missing filtered tool response".to_string())?;
+    serde_json::from_str(content).map_err(|e| e.to_string())
 }
 
 /// Filter delivery copies after history replay; never rewrite canonical conversation facts.

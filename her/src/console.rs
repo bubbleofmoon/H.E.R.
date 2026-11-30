@@ -25,7 +25,7 @@ mod agent;
 mod reply_timing;
 #[path = "console_send_guard.rs"]
 mod repeat_guard;
-pub(crate) use agent::build_wake_snapshot;
+pub(crate) use agent::{build_wake_snapshot, build_wake_snapshot_conv};
 #[path = "console_feedback.rs"]
 mod feedback_routes;
 #[path = "console_voice.rs"]

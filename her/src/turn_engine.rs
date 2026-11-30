@@ -3235,13 +3235,6 @@ impl TurnEngine {
         let (prompt, layers) = if active.mode == "reserved2" && active.reason != "wakeReminder" {
             let prep = async {
                 let mut record = harness.wake_briefing(&key, &active.turn_epoch)?;
-                let persona = crate::persona::briefing_identity(&self.context, &key);
-                let identity = serde_json::json!(persona);
-                if record["installed"].is_object() && record["persona"] != identity {
-                    crate::briefing_delivery::next_generation(&mut record);
-                }
-                record["persona"] = identity;
-                let plan = crate::briefing_delivery::plan(&record);
                 let (context, config, wake_key, token, reason, prebuilt) = (
                     self.context.clone(),
                     cfg.clone(),
@@ -3251,28 +3244,33 @@ impl TurnEngine {
                     prompt.to_owned(),
                 );
                 let turn = recorder.id.clone();
-                let (wake, plan) = tokio::task::spawn_blocking(move || {
-                    let wake = crate::prompt::render_wake(
-                        &context,
-                        &config,
-                        &wake_key,
-                        &token,
-                        &reason,
-                        &prebuilt,
-                        &plan,
-                        false,
-                        &turn,
+                let alert_epoch = active.turn_epoch.clone();
+                let (wake, record) = tokio::task::spawn_blocking(move || {
+                    let snapshot = crate::briefing::ConsoleHttpWakeSnapshot {
+                        context: &context,
+                        cfg: &config,
+                    };
+                    let wake = crate::briefing::assemble_wake(
+                        &crate::briefing::WakeRequest {
+                            context: &context,
+                            cfg: &config,
+                            key: &wake_key,
+                            sid: &alert_epoch,
+                            alert_epoch: &alert_epoch,
+                            token: &token,
+                            turn_id: &turn,
+                            receipt_id: &turn,
+                            reason: &reason,
+                            prebuilt: &prebuilt,
+                            include_token: false,
+                            snapshot: &snapshot,
+                        },
+                        &mut record,
                     )?;
-                    if crate::persona::briefing_identity(&context, &wake_key) != persona {
-                        return Err(crate::prompt::WAKE_BRIEFING_CHANGED.to_owned());
-                    }
-                    Ok::<_, String>((wake, plan))
+                    Ok::<_, String>((wake, record))
                 })
                 .await
                 .map_err(|_| "wake briefing worker stopped".to_owned())??;
-                if !wake.hold(&mut record, &plan, &recorder.id) {
-                    return Err(crate::prompt::WAKE_BRIEFING_CHANGED.to_owned());
-                }
                 active.carried_messages.clear();
                 crate::model_failure::merge_refs(
                     &mut active.carried_messages,
@@ -3282,16 +3280,6 @@ impl TurnEngine {
                     "injected": wake.layers.to_json(),
                     "cut": wake.cut.to_json(),
                 });
-                let authority_epoch = active.turn_epoch.as_str();
-                crate::briefing::alert_empty(
-                    &self.context,
-                    cfg,
-                    &key,
-                    authority_epoch,
-                    authority_epoch,
-                    plan.generation,
-                    &wake.layers,
-                );
                 delivery.briefing = Some(record);
                 delivery.full_prompt = wake.full_text;
                 delivery.full_instruction_spans = wake.full_instruction_spans;
