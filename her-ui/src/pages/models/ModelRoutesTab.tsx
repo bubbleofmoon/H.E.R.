@@ -77,10 +77,13 @@ export const ModelRoutesTab: React.FC = () => {
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const settingsMutationSeqRef = useRef(settingsMutationSeq);
-  settingsMutationSeqRef.current = settingsMutationSeq;
   const lastObservedMutationSeqRef = useRef(settingsMutationSeq);
   const secretDraftsRef = useRef(secretDrafts);
-  secretDraftsRef.current = secretDrafts;
+
+  useEffect(() => {
+    settingsMutationSeqRef.current = settingsMutationSeq;
+    secretDraftsRef.current = secretDrafts;
+  }, [settingsMutationSeq, secretDrafts]);
 
   const loadModels = useCallback(
     async (opts?: { syncSettings?: boolean }): Promise<DetailedModelsResponse | null> => {
@@ -113,8 +116,14 @@ export const ModelRoutesTab: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadModels({ syncSettings: true });
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadModels({ syncSettings: true });
+      }
+    });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
     };
   }, [loadModels]);
@@ -332,9 +341,7 @@ export const ModelRoutesTab: React.FC = () => {
       activeEndpoint: activeEndpointInfo.endpoint,
     },
   );
-  savingRef.current = saving;
   const draftsRef = useRef(drafts);
-  draftsRef.current = drafts;
 
   const modelSaveTargetEndpoint = useMemo<string | null>(() => {
     if (dirtyKeys.includes(MODEL_ENDPOINT_KEY)) {
@@ -348,7 +355,12 @@ export const ModelRoutesTab: React.FC = () => {
     }
     return activeEndpointInfo.endpoint;
   }, [dirtyKeys, apiBaseUrlItem, drafts, settings, activeEndpointInfo.endpoint]);
-  modelSaveTargetEndpointRef.current = modelSaveTargetEndpoint;
+
+  useEffect(() => {
+    savingRef.current = saving;
+    draftsRef.current = drafts;
+    modelSaveTargetEndpointRef.current = modelSaveTargetEndpoint;
+  }, [saving, drafts, modelSaveTargetEndpoint]);
 
   const handleSaveSecret = useCallback(
     async (item: SettingItemView) => {

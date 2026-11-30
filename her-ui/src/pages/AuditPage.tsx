@@ -130,11 +130,18 @@ export const AuditPage: React.FC = () => {
   );
 
   useEffect(() => {
-    if (currentTab === 'audit-log') {
-      void loadAudits(auditLimit);
-    } else {
-      void loadRecoveryTab(componentFilter, outcomeFilter);
-    }
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      if (currentTab === 'audit-log') {
+        void loadAudits(auditLimit);
+      } else {
+        void loadRecoveryTab(componentFilter, outcomeFilter);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [auditLimit, componentFilter, currentTab, loadAudits, loadRecoveryTab, outcomeFilter]);
 
   useEffect(() => {

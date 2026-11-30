@@ -10,6 +10,8 @@ Vite, React, TypeScript and Tailwind CSS v4 SPA embedded into `her` via `her/bui
 - **Cross-mount state:** Shared settings baselines, write fences and in-flight save locks across pages/tabs or remounts live in `src/api/` or `src/stores/`, not component-local refs.
 - **Local checks:** Before pushing UI changes, run:
   - `npm --prefix her-ui run typecheck`
+  - `npm --prefix her-ui run lint`
+  - `npm --prefix her-ui run test`
   - `npm --prefix her-ui run build`
   - `npm --prefix her/tests/ui test -- --validate-catalogue`
   - `git grep -n -E 'style=\{' -- her-ui/src` (expect 0 matches)

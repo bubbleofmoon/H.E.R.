@@ -95,16 +95,25 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const savedRef = useRef({ prompt: '', persona: '', route: '' });
   const draftRef = useRef({ prompt: '', persona: '', route: '' });
 
-  savedRef.current = {
-    prompt: initialPromptSaved,
-    persona: savedPersona,
-    route: savedRoute,
-  };
-  draftRef.current = {
-    prompt: initialPromptDraft,
-    persona: draftPersona,
-    route: draftRoute,
-  };
+  useEffect(() => {
+    savedRef.current = {
+      prompt: initialPromptSaved,
+      persona: savedPersona,
+      route: savedRoute,
+    };
+    draftRef.current = {
+      prompt: initialPromptDraft,
+      persona: draftPersona,
+      route: draftRoute,
+    };
+  }, [
+    initialPromptSaved,
+    savedPersona,
+    savedRoute,
+    initialPromptDraft,
+    draftPersona,
+    draftRoute,
+  ]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -307,7 +316,15 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   );
 
   useEffect(() => {
-    void loadAll();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadAll]);
 
   const promptDirty = initialPromptDraft !== initialPromptSaved;

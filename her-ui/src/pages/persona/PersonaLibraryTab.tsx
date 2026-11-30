@@ -63,7 +63,7 @@ export const PersonaLibraryTab: React.FC = () => {
   const [dupName, setDupName] = useState('');
 
   // Wake words
-  const [wakeConv, setWakeConv] = useState('');
+  const [manualWakeConv, setManualWakeConv] = useState('');
   const [wakeLoading, setWakeLoading] = useState(false);
   const [wakeError, setWakeError] = useState<string | null>(null);
   const [wakeData, setWakeData] = useState<WakeWordsResponse | null>(null);
@@ -115,7 +115,15 @@ export const PersonaLibraryTab: React.FC = () => {
   }, [loadRolesSummary]);
 
   useEffect(() => {
-    void loadAll();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadAll]);
 
   useEffect(() => {
@@ -139,11 +147,7 @@ export const PersonaLibraryTab: React.FC = () => {
     return Array.from(keys);
   }, [conversations, personaData]);
 
-  useEffect(() => {
-    if (!wakeConv && conversationOptions.length > 0) {
-      setWakeConv(conversationOptions[0]);
-    }
-  }, [wakeConv, conversationOptions]);
+  const wakeConv = manualWakeConv || conversationOptions[0] || '';
 
   const loadWakeWords = useCallback(async (conv: string) => {
     const target = conv.trim();
@@ -171,9 +175,16 @@ export const PersonaLibraryTab: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (wakeConv) {
-      void loadWakeWords(wakeConv);
-    }
+    if (!wakeConv) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadWakeWords(wakeConv);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [wakeConv, loadWakeWords]);
 
   const overrideCounts = useMemo(() => {
@@ -789,7 +800,7 @@ export const PersonaLibraryTab: React.FC = () => {
                 aria-label="选择查看唤醒词的会话"
                 onChange={(e) => {
                   setWakeData(null);
-                  setWakeConv(e.target.value);
+                  setManualWakeConv(e.target.value);
                 }}
                 className={INPUT_CLASS}
               >

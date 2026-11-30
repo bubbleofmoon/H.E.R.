@@ -159,7 +159,12 @@ export const OverviewPage: React.FC = () => {
   );
 
   useEffect(() => {
-    void loadAll(false, true);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll(false, true);
+      }
+    });
     const timer = window.setInterval(() => {
       if (!document.hidden) {
         void refreshAll(true, false);
@@ -172,6 +177,7 @@ export const OverviewPage: React.FC = () => {
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      cancelled = true;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };

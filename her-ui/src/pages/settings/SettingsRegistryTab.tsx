@@ -75,16 +75,23 @@ export const SettingsRegistryTab: React.FC = () => {
 
   useEffect(() => {
     if (!highlightedKey) return;
-    setSearch('');
-    setSelectedGroup('all');
-    setNonDefaultOnly(false);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      setSearch('');
+      setSelectedGroup('all');
+      setNonDefaultOnly(false);
+    });
     const timer = window.setTimeout(() => {
       const target = rowRefs.current[highlightedKey];
       if (target) {
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     }, 60);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [highlightedKey]);
 
   const filteredSettings = useMemo(() => {

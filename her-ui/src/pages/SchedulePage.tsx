@@ -119,7 +119,9 @@ export const SchedulePage: React.FC = () => {
 
   const [taskFilter, setTaskFilter] = useState('');
   const taskFilterRef = useRef(taskFilter);
-  taskFilterRef.current = taskFilter;
+  useEffect(() => {
+    taskFilterRef.current = taskFilter;
+  }, [taskFilter]);
   const [runs, setRuns] = useState<RunView[]>([]);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [runsLoading, setRunsLoading] = useState(false);
@@ -275,13 +277,28 @@ export const SchedulePage: React.FC = () => {
   );
 
   useEffect(() => {
-    void loadUpcoming();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadUpcoming();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadUpcoming]);
 
   useEffect(() => {
-    if (tab === 'runs') {
-      void loadRuns({ task: taskFilter || undefined, append: false });
-    }
+    if (tab !== 'runs') return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadRuns({ task: taskFilter || undefined, append: false });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [tab, taskFilter, loadRuns]);
 
   const handleSelectRunLog = useCallback((runId: string | null) => {

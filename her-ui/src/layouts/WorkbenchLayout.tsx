@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Archive,
   ArrowUpCircle,
@@ -13,7 +13,7 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import { NAV_GROUPS, NAV_ITEMS } from '../catalog/navigation';
+import { NAV_GROUPS, NAV_ITEMS, PageId } from '../catalog/navigation';
 import { useConsole } from '../stores/consoleStore';
 import { NavIcon } from '../components/NavIcons';
 import { InspectorDrawer } from '../components/InspectorDrawer';
@@ -38,12 +38,8 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
     signOut,
   } = useConsole();
 
-  const [showLegacy, setShowLegacy] = useState(page === 'legacy');
-  useEffect(() => {
-    if (page === 'legacy') {
-      setShowLegacy(true);
-    }
-  }, [page]);
+  const [legacyToggled, setLegacyToggled] = useState<{ forPage: PageId; open: boolean } | null>(null);
+  const showLegacy = legacyToggled?.forPage === page ? legacyToggled.open : page === 'legacy';
   const firstConversationId = conversations[0]?.key ?? 'private:owner';
 
   const sidebarContent = (
@@ -97,7 +93,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
         <button
           type="button"
           aria-expanded={showLegacy}
-          onClick={() => setShowLegacy((v) => !v)}
+          onClick={() => setLegacyToggled({ forPage: page, open: !showLegacy })}
           className={`flex w-full items-center justify-between rounded px-2 py-1 text-[11.5px] ${
             page === 'legacy'
               ? 'font-semibold text-[var(--accent)]'
@@ -145,7 +141,13 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
           <div className="w-[210px] border-r border-[var(--border-hairline)] shadow-2xl">
             {sidebarContent}
           </div>
-          <div className="flex-1 bg-black/40" onClick={() => setNavDrawerOpen(false)} />
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="关闭菜单"
+            className="flex-1 bg-black/40"
+            onClick={() => setNavDrawerOpen(false)}
+          />
         </div>
       )}
 

@@ -174,8 +174,14 @@ export const SpendTab: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadAll(windowOpt);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll(windowOpt);
+      }
+    });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
     };
   }, [loadAll, windowOpt]);

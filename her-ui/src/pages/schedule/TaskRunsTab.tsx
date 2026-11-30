@@ -89,11 +89,17 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
       activeRunIdRef.current = null;
       logSeqRef.current += 1;
       logLastNRef.current = null;
-      setLogRunState('');
-      setLogLines([]);
-      setLogNextAfter(null);
-      setStdoutHidden(false);
-      return undefined;
+      let cancelled = false;
+      void Promise.resolve().then(() => {
+        if (cancelled || !tabMountedRef.current || activeRunIdRef.current !== null) return;
+        setLogRunState('');
+        setLogLines([]);
+        setLogNextAfter(null);
+        setStdoutHidden(false);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
 
     const targetRunId = expandedRunId;
@@ -102,11 +108,6 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
     logLastNRef.current = null;
     let pollingStopped = false;
     let pollTimer: number | null = null;
-
-    setLogRunState('');
-    setLogLines([]);
-    setLogNextAfter(null);
-    setStdoutHidden(false);
 
     const isStale = () =>
       pollingStopped ||
@@ -183,6 +184,12 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
     };
 
     void (async () => {
+      await Promise.resolve();
+      if (isStale()) return;
+      setLogRunState('');
+      setLogLines([]);
+      setLogNextAfter(null);
+      setStdoutHidden(false);
       try {
         const initRes = await fetchTaskRunLog(targetRunId, { limit: 200 });
         if (isStale() || initRes.runId !== targetRunId) return;

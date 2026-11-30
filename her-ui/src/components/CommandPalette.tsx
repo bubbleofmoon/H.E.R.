@@ -50,8 +50,13 @@ function settingSearchBlob(key: string, label: string, group: string): string {
 }
 
 export const CommandPalette: React.FC = () => {
+  const { paletteOpen } = useConsole();
+  if (!paletteOpen) return null;
+  return <CommandPaletteDialog />;
+};
+
+const CommandPaletteDialog: React.FC = () => {
   const {
-    paletteOpen,
     setPaletteOpen,
     navigate,
     settings,
@@ -69,12 +74,9 @@ export const CommandPalette: React.FC = () => {
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (paletteOpen) {
-      setQuery('');
-      setActiveIndex(0);
-      window.setTimeout(() => inputRef.current?.focus(), 20);
-    }
-  }, [paletteOpen]);
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const allItems = useMemo<PaletteItem[]>(() => {
     const pages: PaletteItem[] = [];
@@ -164,12 +166,6 @@ export const CommandPalette: React.FC = () => {
     return allItems.filter((item) => tokens.every((t) => item.searchBlob.includes(t))).slice(0, 18);
   }, [allItems, query]);
 
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [query]);
-
-  if (!paletteOpen) return null;
-
   const categories: PaletteItem['category'][] = ['页面与标签页', '会话', '实时设置项', '常用快捷操作'];
   const grouped = categories
     .map((cat) => ({
@@ -185,22 +181,29 @@ export const CommandPalette: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 px-4 pt-[12vh]"
+      className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
       role="dialog"
       aria-modal="true"
       aria-label="全局命令搜索"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) setPaletteOpen(false);
-      }}
     >
-      <div className="w-full max-w-xl overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl">
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="关闭全局命令搜索"
+        onClick={() => setPaletteOpen(false)}
+        className="fixed inset-0 bg-black/45"
+      />
+      <div className="relative z-10 w-full max-w-xl overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl">
         <div className="flex items-center gap-2.5 border-b border-[var(--border-hairline)] px-3.5 py-2.5">
           <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
           <input
             ref={inputRef}
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveIndex(0);
+            }}
             onKeyDown={(e) => {
               if (e.key === 'ArrowDown') {
                 e.preventDefault();

@@ -491,10 +491,18 @@ export const SecurityPage: React.FC = () => {
         setLoading(activeLoadsRef.current > 0);
       }
     }
-  }, []);
+  }, [applyWhitelistBaseline, updateWlDirty]);
 
   useEffect(() => {
-    void loadAll();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadAll]);
 
   const effectiveWhitelist = useMemo<WhitelistDraft>(
@@ -515,16 +523,17 @@ export const SecurityPage: React.FC = () => {
 
   const whitelistDirty = dirtyFieldNames.length > 0;
 
+  const stateRequirePw = securityState?.security.requirePasswordLocally;
+  const authRequirePw = authStatus?.requirePasswordLocally;
   const requirePwEffective = useMemo<boolean | null>(() => {
-    const fromState = securityState?.security.requirePasswordLocally;
-    if (typeof fromState === 'boolean') return fromState;
+    if (typeof stateRequirePw === 'boolean') return stateRequirePw;
     const item = settings.find((s) => s.key === 'security.requirePasswordLocally');
     if (typeof item?.value === 'boolean') return item.value;
-    if (typeof authStatus?.requirePasswordLocally === 'boolean') {
-      return authStatus.requirePasswordLocally;
+    if (typeof authRequirePw === 'boolean') {
+      return authRequirePw;
     }
     return null;
-  }, [authStatus?.requirePasswordLocally, securityState, settings]);
+  }, [authRequirePw, settings, stateRequirePw]);
 
   const commitWhitelist = useCallback(
     async (spec: DirtyWhitelistSpec) => {
@@ -940,10 +949,14 @@ export const SecurityPage: React.FC = () => {
             ) : (
               <form onSubmit={(e) => void handleChangePassword(e)} className="space-y-2.5">
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                  <label
+                    htmlFor="sec-current-password"
+                    className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+                  >
                     当前密码
                   </label>
                   <input
+                    id="sec-current-password"
                     type="password"
                     autoComplete="current-password"
                     value={currentPassword}
@@ -954,10 +967,14 @@ export const SecurityPage: React.FC = () => {
                 </div>
                 <div className="grid gap-2.5 sm:grid-cols-2">
                   <div>
-                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    <label
+                      htmlFor="sec-new-password"
+                      className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+                    >
                       新密码
                     </label>
                     <input
+                      id="sec-new-password"
                       type="password"
                       autoComplete="new-password"
                       value={newPassword}
@@ -967,10 +984,14 @@ export const SecurityPage: React.FC = () => {
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    <label
+                      htmlFor="sec-confirm-password"
+                      className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+                    >
                       确认新密码
                     </label>
                     <input
+                      id="sec-confirm-password"
                       type="password"
                       autoComplete="new-password"
                       value={confirmPassword}

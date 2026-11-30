@@ -65,9 +65,12 @@ export const BehaviorParamsTab: React.FC = () => {
   const statusDetailRef = useRef<StatusDetail | null>(null);
   const modeDraftRef = useRef(modeDraft);
   const presetDraftRef = useRef(presetDraft);
-  statusDetailRef.current = statusDetail;
-  modeDraftRef.current = modeDraft;
-  presetDraftRef.current = presetDraft;
+
+  useEffect(() => {
+    statusDetailRef.current = statusDetail;
+    modeDraftRef.current = modeDraft;
+    presetDraftRef.current = presetDraft;
+  }, [statusDetail, modeDraft, presetDraft]);
 
   const loadRuntimeState = useCallback(
     async (opts?: { preserveDrafts?: boolean }) => {
@@ -127,8 +130,14 @@ export const BehaviorParamsTab: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadRuntimeState({ preserveDrafts: false });
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadRuntimeState({ preserveDrafts: false });
+      }
+    });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
     };
   }, [loadRuntimeState]);
@@ -391,10 +400,14 @@ export const BehaviorParamsTab: React.FC = () => {
 
               {modeDraft === 'closed-agent' && (
                 <div>
-                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                  <label
+                    htmlFor="behavior-closed-agent-preset"
+                    className="mb-1 block text-[11px] text-[var(--text-muted)]"
+                  >
                     closed-agent 预设
                   </label>
                   <input
+                    id="behavior-closed-agent-preset"
                     type="text"
                     value={presetDraft}
                     disabled={savingMode || statusDetail === null}
