@@ -1015,11 +1015,10 @@ fn status_line(conv: &Conversation, view: &Value) -> String {
         let clipped = crate::model_view::strip_from_model_text(&head, view);
         bits.push(format!("最近一条来自 {sender}：{clipped}"));
     }
-    if let Some(ts) = conv.field("lastAiReplyAt").and_then(|v| v.as_i64()) {
-        if ts > 0 {
-            let mins = ((now_ms() - ts).max(0) as f64 / 60_000.0).round() as i64;
-            bits.push(format!("你上次发言 {mins} 分钟前"));
-        }
+    let ts = conv.wake_lifecycle().last_ai_reply_at();
+    if ts > 0 {
+        let mins = ((now_ms() - ts).max(0) as f64 / 60_000.0).round() as i64;
+        bits.push(format!("你上次发言 {mins} 分钟前"));
     }
     format!("【此刻状态】{}\n\n", bits.join("；"))
 }

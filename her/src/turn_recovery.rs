@@ -2150,11 +2150,10 @@ mod tests {
             .unwrap();
         crate::conversation_state::ConversationState::for_runtime(&fx_obs.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["sleepUntil"] = Value::Null;
-                wc["confirmedAt"] = json!(1);
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_sleep_until_null();
+                wc.set_confirmed_at(1);
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();
@@ -2176,11 +2175,10 @@ mod tests {
             .unwrap();
         crate::conversation_state::ConversationState::for_runtime(&fx_ok.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["sleepUntil"] = Value::Null;
-                wc["confirmedAt"] = json!(1);
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_sleep_until_null();
+                wc.set_confirmed_at(1);
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();
@@ -2277,12 +2275,11 @@ mod tests {
         let unclaimed_cutoff = crate::turn_ledger::now_ms() + 500;
         crate::conversation_state::ConversationState::for_runtime(&fx_unclaimed_abandoned.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["lastWakeAt"] = json!(unclaimed_cutoff - 10);
-                wc["confirmedAt"] = json!(unclaimed_cutoff + 100);
-                wc["sleepUntil"] = Value::Null;
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_last_wake_at(unclaimed_cutoff - 10);
+                wc.set_confirmed_at(unclaimed_cutoff + 100);
+                wc.set_sleep_until_null();
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();
@@ -2308,12 +2305,11 @@ mod tests {
         let resume_cutoff = crate::turn_ledger::now_ms() + 500;
         crate::conversation_state::ConversationState::for_runtime(&fx_prov_resume.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["lastWakeAt"] = json!(resume_cutoff - 10);
-                wc["confirmedAt"] = json!(1);
-                wc["sleepUntil"] = Value::Null;
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_last_wake_at(resume_cutoff - 10);
+                wc.set_confirmed_at(1);
+                wc.set_sleep_until_null();
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();
@@ -2345,12 +2341,11 @@ mod tests {
         let startup_cutoff = crate::turn_ledger::now_ms() + 500;
         crate::conversation_state::ConversationState::for_runtime(&fx_prov.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["lastWakeAt"] = json!(startup_cutoff - 10);
-                wc["confirmedAt"] = json!(1);
-                wc["sleepUntil"] = Value::Null;
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_last_wake_at(startup_cutoff - 10);
+                wc.set_confirmed_at(1);
+                wc.set_sleep_until_null();
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();
@@ -2391,12 +2386,11 @@ mod tests {
         let live_cutoff = crate::turn_ledger::now_ms() + 500;
         crate::conversation_state::ConversationState::for_runtime(&fx.context)
             .update("group:1", |conv| {
-                let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                wc["lastWakeAt"] = json!(live_cutoff + 50);
-                wc["confirmedAt"] = json!(1);
-                wc["sleepUntil"] = Value::Null;
-                wc["infinite"] = json!(false);
-                conv.set_field("wakeConfig", wc);
+                let wc = conv.wake_config_mut();
+                wc.set_last_wake_at(live_cutoff + 50);
+                wc.set_confirmed_at(1);
+                wc.set_sleep_until_null();
+                wc.set_infinite(false);
                 Ok(())
             })
             .unwrap();

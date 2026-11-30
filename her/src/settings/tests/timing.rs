@@ -354,7 +354,12 @@ fn social_save_keeps_omitted_batch_without_adoption() {
     write_config(&root, |cfg| cfg["socialV2"]["wake"] = json!({"batchWindowMs": 4500}));
     let mut plan = crate::wake::default_wake_config(&context.load_config().unwrap(), now_ms(), 0.5);
     plan.as_object_mut().unwrap().remove("batchWindowMs").unwrap();
-    let seen = crate::session::WakeSync::of(&plan);
+    let initial_record = crate::conversation_state::WakeConfigRecord::from_value(&plan).unwrap();
+    let mut driver = crate::session::Driver::new(crate::wake::WakeScheduler::new(Default::default(), initial_record.to_wake_config()), 42);
+    assert_eq!(
+        crate::wake_sm::sync_driver_wake_config(&mut driver, &initial_record, now_ms()),
+        crate::wake_sm::WakeSyncOutcome::Initialized
+    );
     store_group_plan(&context, plan);
     let path = root.0.join("data/social-v2.json");
     let before = std::fs::read(&path).unwrap();
@@ -363,7 +368,12 @@ fn social_save_keeps_omitted_batch_without_adoption() {
     assert_eq!(status, 200, "{reply}");
     let saved = group_plan(&context);
     assert!(saved.get("batchWindowMs").is_none(), "the inherited batch window must stay omitted");
-    assert!(crate::session::WakeSync::changed(Some(&seen), &saved).is_none(), "the running driver keeps pending wakes");
+    let saved_record = crate::conversation_state::WakeConfigRecord::from_value(&saved).unwrap();
+    assert_eq!(
+        crate::wake_sm::sync_driver_wake_config(&mut driver, &saved_record, now_ms()),
+        crate::wake_sm::WakeSyncOutcome::Unchanged,
+        "the running driver keeps pending wakes"
+    );
     assert_eq!(std::fs::read(path).unwrap(), before, "an unchanged plan does not rewrite social state");
 }
 

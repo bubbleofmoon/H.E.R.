@@ -272,25 +272,24 @@ fn set_sleep(caller: front::AdminCaller<'_>, key: &str, fields: Option<&serde_js
             Ok(at)
         }).transpose()?;
         let mut conversation_wake = conv
-            .field("wakeConfig")
-            .filter(|w| w.is_object())
+            .wake_config()
             .cloned()
             .ok_or((404, "该会话没有唤醒配置".to_string()))?;
-        if conversation_wake.get("infinite").and_then(Value::as_bool) == Some(true) || !conversation_wake.get("sleepUntil").is_some_and(Value::is_string) {
+        if conversation_wake.is_infinite() || !conversation_wake.sleep_until_is_string() {
             return Err((409, "该会话没有有限潜水".to_string()));
         }
         match until {
             Some(at) => {
-                conversation_wake["sleepUntil"] = json!(crate::sticker::iso_at(at));
-                crate::wake::clear_sleep_retired(&mut conversation_wake);
+                conversation_wake.set_sleep_until(crate::sticker::iso_at(at));
+                conversation_wake.clear_sleep_retired();
             }
             None => {
-                conversation_wake["infinite"] = json!(true);
-                conversation_wake["sleepUntil"] = Value::Null;
-                crate::wake::clear_sleep_retired(&mut conversation_wake);
+                conversation_wake.set_infinite(true);
+                conversation_wake.set_sleep_until_null();
+                conversation_wake.clear_sleep_retired();
             }
         }
-        conv.set_field("wakeConfig", conversation_wake);
+        conv.set_wake_config(conversation_wake);
         Ok(())
     })?;
     Ok((200, json!({"ok": true, "id": format!("sleep:{key}")})))
