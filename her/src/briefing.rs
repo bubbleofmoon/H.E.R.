@@ -350,6 +350,12 @@ impl WakeSnapshot for PreviewWakeSnapshot<'_> {
     }
 }
 
+/// Optional shared memory-store source for recall during wake assembly or preview.
+pub(crate) enum RecallStore<'a> {
+    Turn(&'a crate::harness::TurnMemoryStore),
+    Borrowed(&'a crate::memory::MemoryStore),
+}
+
 /// Inputs for live or in-memory wake briefing assembly.
 pub(crate) struct WakeRequest<'a> {
     pub context: &'a RuntimeContext,
@@ -364,6 +370,7 @@ pub(crate) struct WakeRequest<'a> {
     pub prebuilt: &'a str,
     pub include_token: bool,
     pub snapshot: &'a dyn WakeSnapshot,
+    pub memory_store: Option<&'a crate::harness::TurnMemoryStore>,
 }
 
 /// Inputs for a side-effect-free prompt/recall preview.
@@ -377,6 +384,7 @@ pub(crate) struct WakePreviewRequest<'a> {
     pub include_token: bool,
     pub redact_model_view: bool,
     pub snapshot: &'a dyn WakeSnapshot,
+    pub recall_store: Option<RecallStore<'a>>,
 }
 
 /// Assembled wake briefing or preview output.
@@ -430,6 +438,7 @@ fn assemble_core(
     redact_model_view: bool,
     redact_snapshot_in_assembler: bool,
     snapshot: &dyn WakeSnapshot,
+    recall_store: Option<RecallStore<'_>>,
     run_after_sections_hook: bool,
 ) -> Result<CoreAssembly, String> {
     use sha2::{Digest, Sha256};
@@ -637,18 +646,42 @@ fn assemble_core(
     let overhead = estimate_tokens(crate::prompt::RECALL_HEADER)
         + estimate_tokens(crate::prompt::RECALL_FOOTER)
         + crate::prompt::RECALL_HINT_MAX;
-    let (recall_block, recalled) = crate::prompt::recall_block_with_conversation(
-        context,
-        cfg,
-        conv,
-        key,
-        &held,
-        &|items: &[String]| {
-            offered.set(items.len());
-            assembly.material_fit(items, overhead)
-        },
-        cfg,
-    );
+    let fit = |items: &[String]| {
+        offered.set(items.len());
+        assembly.material_fit(items, overhead)
+    };
+    let (recall_block, recalled) = if cfg
+        .get("memory")
+        .and_then(|m| m.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        (String::new(), Vec::new())
+    } else {
+        match recall_store {
+            Some(RecallStore::Turn(turn_store)) => {
+                match turn_store.with_store(context, cfg, |store| {
+                    crate::prompt::recall_block_with_conversation_and_store(
+                        context, cfg, store, conv, key, &held, &fit, cfg,
+                    )
+                }) {
+                    Ok(res) => res,
+                    Err(_) => {
+                        eprintln!("memory recall open failed (database unavailable)");
+                        (String::new(), Vec::new())
+                    }
+                }
+            }
+            Some(RecallStore::Borrowed(store)) => {
+                crate::prompt::recall_block_with_conversation_and_store(
+                    context, cfg, store, conv, key, &held, &fit, cfg,
+                )
+            }
+            None => crate::prompt::recall_block_with_conversation(
+                context, cfg, conv, key, &held, &fit, cfg,
+            ),
+        }
+    };
     let mut layers = assembly.counts;
     layers.material = recalled.len();
     let mut cut = assembly.cut;
@@ -753,6 +786,7 @@ pub(crate) fn assemble_wake(
         true,
         req.include_token,
         req.snapshot,
+        req.memory_store.map(RecallStore::Turn),
         true,
     )?;
     if crate::persona::briefing_identity(req.context, req.key) != persona {
@@ -821,6 +855,7 @@ pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake,
         true,
         req.include_token,
         req.snapshot,
+        req.memory_store.map(RecallStore::Turn),
         true,
     )?;
     if crate::persona::briefing_identity(req.context, req.key) != persona {
@@ -916,6 +951,10 @@ pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake
         req.redact_model_view,
         req.redact_model_view,
         req.snapshot,
+        req.recall_store.as_ref().map(|s| match s {
+            RecallStore::Turn(t) => RecallStore::Turn(t),
+            RecallStore::Borrowed(b) => RecallStore::Borrowed(b),
+        }),
         false,
     )?;
     let alerted = empty_protected(&out.layers, req.key, &out.delivery_cfg);
@@ -937,11 +976,33 @@ pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake
 
 /// Render the recall block that the next wake would inject for `st` using the shared assembler
 /// budgets and held-memory rules, without granting receipts or counting search hits.
+#[cfg(test)]
 pub(crate) fn preview_recall_block(
     context: &RuntimeContext,
     cfg: &Value,
     st: &Value,
     key: &str,
+) -> String {
+    preview_recall_block_inner(context, cfg, st, key, None)
+}
+
+/// Render the recall block using an already-opened `MemoryStore`.
+pub(crate) fn preview_recall_block_with_store(
+    context: &RuntimeContext,
+    cfg: &Value,
+    store: &crate::memory::MemoryStore,
+    st: &Value,
+    key: &str,
+) -> String {
+    preview_recall_block_inner(context, cfg, st, key, Some(RecallStore::Borrowed(store)))
+}
+
+fn preview_recall_block_inner(
+    context: &RuntimeContext,
+    cfg: &Value,
+    st: &Value,
+    key: &str,
+    recall_store: Option<RecallStore<'_>>,
 ) -> String {
     struct EmptyWakeSnapshot;
     impl WakeSnapshot for EmptyWakeSnapshot {
@@ -960,21 +1021,34 @@ pub(crate) fn preview_recall_block(
         include_token: false,
         redact_model_view: false,
         snapshot: &EmptyWakeSnapshot,
+        recall_store,
     })
     .map(|preview| preview.recall_block)
     .unwrap_or_default()
 }
 
 /// Count one use of each memory an accepted wake prompt carried.
+#[cfg(test)]
 pub(crate) fn record_recall_hits(context: &RuntimeContext, ids: &[i64]) {
     if ids.is_empty() {
         return;
     }
-    let counted = crate::memory::open_ready_guarded_for_runtime(context).and_then(|(conn, _gate)| {
-        crate::memory::record_hits(&conn, ids)
+    let counted = crate::memory::open_store(context, &Value::Null).and_then(|store| {
+        store
+            .record_hits(ids)
             .map_err(|error| crate::memory::search_error_message(&error))
     });
     if counted.is_err() {
+        eprintln!("memory recall hit count failed (database unavailable or update refused)");
+    }
+}
+
+/// Count one use of each memory an accepted wake prompt carried using an already-opened `MemoryStore`.
+pub(crate) fn record_recall_hits_with_store(store: &crate::memory::MemoryStore, ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    if store.record_hits(ids).is_err() {
         eprintln!("memory recall hit count failed (database unavailable or update refused)");
     }
 }

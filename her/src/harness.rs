@@ -86,6 +86,74 @@ impl Limits {
     }
 }
 
+/// Turn-scoped `MemoryStore` shared lazily across wake recall, in-turn `memory_*` tools, and
+/// delivery hit counting.
+///
+/// Lock order (`restore.rs`):
+/// 1. `locks/restore-writers.lock` (shared, acquired inside `memory::open_store` and held by
+///    the opened `MemoryStore`'s `_guard` for the remainder of the turn)
+/// 2. `locks/social-v2.lock` (NEVER acquired while holding this `Mutex`; callers must release
+///    `locks/social-v2.lock` before locking `TurnMemoryStore`)
+/// 3. `TurnMemoryStore` (`Arc<std::sync::Mutex<Option<MemoryStore>>>`): synchronous SQLite
+///    reads/writes only; NEVER held across `.await`, network I/O, or `locks/social-v2.lock`.
+#[derive(Clone, Default)]
+pub(crate) struct TurnMemoryStore {
+    inner: Arc<std::sync::Mutex<Option<crate::memory::MemoryStore>>>,
+}
+
+impl TurnMemoryStore {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn ensure_open(&self, context: &RuntimeContext, cfg: &Value) -> Result<(), String> {
+        {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let store = crate::memory::open_store(context, cfg)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            *guard = Some(store);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_opened<T>(&self, f: impl FnOnce(&crate::memory::MemoryStore) -> T) -> T {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let store = guard
+            .as_ref()
+            .expect("TurnMemoryStore must be opened before calling with_opened");
+        f(store)
+    }
+
+    pub(crate) fn with_store<T>(
+        &self,
+        context: &RuntimeContext,
+        cfg: &Value,
+        f: impl FnOnce(&crate::memory::MemoryStore) -> T,
+    ) -> Result<T, String> {
+        self.ensure_open(context, cfg)?;
+        Ok(self.with_opened(f))
+    }
+
+    fn record_recall_hits(&self, context: &RuntimeContext, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        if self
+            .with_store(context, &Value::Null, |store| {
+                crate::prompt::record_recall_hits_with_store(store, ids);
+            })
+            .is_err()
+        {
+            eprintln!("memory recall hit count failed (database unavailable or update refused)");
+        }
+    }
+}
+
 /// Reserved2 keeps the current wake's full form available if replay loses its base briefing.
 #[derive(Default)]
 pub(crate) struct TurnDelivery {
@@ -96,6 +164,7 @@ pub(crate) struct TurnDelivery {
     pub prompt: Option<PromptSource>,
     pub recalled: Vec<i64>,
     pub reserved2_budget: Option<crate::pipeline::Reserved2Budget>,
+    pub memory_store: Option<TurnMemoryStore>,
     #[cfg(test)]
     pub cap_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
 }
@@ -501,6 +570,10 @@ impl Harness {
         }
         let history = self.store.admit_with_briefing(&request, &user, delivery.briefing.take())?;
         let instruction = request.tools.instruction();
+        let memory_store = delivery
+            .memory_store
+            .take()
+            .unwrap_or_else(|| request.tools.memory_store());
         let store = self.store.clone();
         let (status_tx, status) = watch::channel(Status::Running);
         let (cancel, cancelled) = watch::channel(false);
@@ -532,6 +605,7 @@ impl Harness {
                 history,
                 user,
                 &delivery,
+                &memory_store,
                 instruction,
                 &sent_flag,
                 &progress_for_task,
@@ -596,7 +670,7 @@ impl Harness {
             }
             if assistant.is_some() {
                 // Final text counts only after the runner accepts and persists completion.
-                crate::prompt::record_recall_hits(&context, recalled);
+                memory_store.record_recall_hits(&context, recalled);
             }
             let _ = status_tx.send(result);
         });
@@ -734,6 +808,7 @@ async fn tool_loop(
     history: store::History,
     user: ChatMessage,
     delivery: &TurnDelivery,
+    memory_store: &TurnMemoryStore,
     instruction: String,
     sent: &AtomicBool,
     progress: &std::sync::Mutex<Progress>,
@@ -836,7 +911,7 @@ async fn tool_loop(
             check_bound(request, &cancelled, deadline)?;
             delivery.check_deadline(context, &request.conversation)?;
             let run = store.tool_start(&request.id, &attempt, &call)?;
-            crate::prompt::record_recall_hits(context, std::mem::take(recalled));
+            memory_store.record_recall_hits(context, std::mem::take(recalled));
             // Once a validated handler is scheduled, its effects may escape even if
             // it reports an error. Never retry a later model stream in this turn.
             if prepared.is_ok() {

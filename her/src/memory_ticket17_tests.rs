@@ -567,6 +567,7 @@ fn a_wake_whose_snapshot_cannot_be_fetched_counts_no_recall_hit() {
         prebuilt: "",
         include_token: true,
         snapshot: &failing,
+        memory_store: None,
     })
     .err()
     .unwrap();

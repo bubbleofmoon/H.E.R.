@@ -629,6 +629,7 @@ fn state_with_runtime_recent(
 /// session generation already carries (`briefing_delivery::WakePlan::held`) are left out, as in the wake. Rendering reads memory without
 /// counting search hits: a hit is counted by `record_recall_hits` once the prompt carrying the recall
 /// has been delivered.
+#[cfg(test)]
 pub fn recall_block_with_runtime(
     context: &RuntimeContext,
     cfg: &Value,
@@ -638,10 +639,26 @@ pub fn recall_block_with_runtime(
     crate::briefing::preview_recall_block(context, cfg, st, key)
 }
 
+pub(crate) fn recall_block_with_store(
+    context: &RuntimeContext,
+    cfg: &Value,
+    store: &crate::memory::MemoryStore,
+    st: &Value,
+    key: &str,
+) -> String {
+    crate::briefing::preview_recall_block_with_store(context, cfg, store, st, key)
+}
+
 /// Count one use of each memory a delivered prompt carried (`recall_block_with`'s ids). A failure is
 /// logged without payload and never fails the turn.
+#[cfg(test)]
 pub(crate) fn record_recall_hits(context: &RuntimeContext, ids: &[i64]) {
     crate::briefing::record_recall_hits(context, ids)
+}
+
+/// Count one use of each memory a delivered prompt carried using an already-opened `MemoryStore`.
+pub(crate) fn record_recall_hits_with_store(store: &crate::memory::MemoryStore, ids: &[i64]) {
+    crate::briefing::record_recall_hits_with_store(store, ids)
 }
 
 /// Requested automatic recall depth from `memory.inject.relatedTopK` (default 3, 1..=20).
@@ -733,6 +750,30 @@ pub(crate) fn recall_block_with_conversation(
     if cfg.get("memory").and_then(|m| m.get("enabled")).and_then(|v| v.as_bool()) == Some(false) {
         return (String::new(), Vec::new());
     }
+    let store = match crate::memory::open_store(context, cfg) {
+        Ok(store) => store,
+        Err(_) => {
+            eprintln!("memory recall open failed (database unavailable)");
+            return (String::new(), Vec::new());
+        }
+    };
+    recall_block_with_conversation_and_store(context, cfg, &store, conv, key, held, keep, view)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recall_block_with_conversation_and_store(
+    context: &RuntimeContext,
+    cfg: &Value,
+    store: &crate::memory::MemoryStore,
+    conv: &Conversation,
+    key: &str,
+    held: &[i64],
+    keep: &dyn Fn(&[String]) -> usize,
+    view: &Value,
+) -> (String, Vec<i64>) {
+    if cfg.get("memory").and_then(|m| m.get("enabled")).and_then(|v| v.as_bool()) == Some(false) {
+        return (String::new(), Vec::new());
+    }
     let top_k = recall_top_k(cfg);
 
     let unread_text = conv
@@ -750,13 +791,6 @@ pub(crate) fn recall_block_with_conversation(
     let query_src = if unread_text.is_empty() { recent_text } else { unread_text };
     let query: String = query_src.chars().take(200).collect();
 
-    let store = match crate::memory::open_store(context, cfg) {
-        Ok(store) => store,
-        Err(_) => {
-            eprintln!("memory recall open failed (database unavailable)");
-            return (String::new(), Vec::new());
-        }
-    };
     let reader = store.for_reader(key);
     let rows = if query.is_empty() {
         Vec::new()
@@ -1996,6 +2030,7 @@ mod tests {
                 prebuilt: "【你的身份】你是 SECRETBOT（12345）",
                 include_token: false,
                 snapshot: &snapshot,
+                memory_store: None,
             },
             &mut record,
         )
@@ -2114,6 +2149,7 @@ pub(crate) fn prepare_test_wake(
         prebuilt,
         include_token: true,
         snapshot: &snapshot,
+        memory_store: None,
     })
 }
 

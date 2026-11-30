@@ -106,6 +106,7 @@ fn numeric_strip_entry_keeps_read_through_seq_and_message_seq_intact() {
         prebuilt: "",
         include_token: true,
         snapshot: &snapshot,
+        memory_store: None,
     })
     .unwrap();
 
@@ -442,6 +443,7 @@ fn console_http_wake_snapshot_transport_applies_single_pass_blacklist() {
             prebuilt: "",
             include_token: true,
             snapshot: &http_snapshot,
+            memory_store: None,
         },
         &mut record,
     )
@@ -496,6 +498,7 @@ fn preview_wake_shares_delta_fallback_alert_and_recall_rules_without_receipts_or
         include_token: true,
         redact_model_view: true,
         snapshot: &preview_snapshot,
+        recall_store: None,
     })
     .unwrap();
     assert!(preview.full);
@@ -525,6 +528,7 @@ fn preview_wake_shares_delta_fallback_alert_and_recall_rules_without_receipts_or
         include_token: true,
         redact_model_view: true,
         snapshot: &preview_snapshot,
+        recall_store: None,
     })
     .unwrap();
     assert!(!delta_preview.full, "preview must switch to delta after delivered wake");
@@ -546,6 +550,7 @@ fn preview_wake_shares_delta_fallback_alert_and_recall_rules_without_receipts_or
         include_token: true,
         redact_model_view: true,
         snapshot: &preview_snapshot,
+        recall_store: None,
     })
     .unwrap();
     assert!(gap_preview.full, "history gap must trigger full fallback in preview");
@@ -575,6 +580,7 @@ fn preview_wake_shares_delta_fallback_alert_and_recall_rules_without_receipts_or
         include_token: true,
         redact_model_view: true,
         snapshot: &preview_snapshot,
+        recall_store: None,
     })
     .unwrap();
     assert!(persona_preview.full);
@@ -611,6 +617,7 @@ fn preview_wake_reads_harness_briefing_and_resets_on_persona_switch() {
             prebuilt: "",
             include_token: false,
             snapshot: &empty_snapshot,
+            memory_store: None,
         },
         &mut record,
     )
@@ -635,6 +642,7 @@ fn preview_wake_reads_harness_briefing_and_resets_on_persona_switch() {
         include_token: false,
         redact_model_view: true,
         snapshot: &preview_snapshot,
+        recall_store: None,
     })
     .unwrap();
     assert!(!delta_preview.full, "preview reads persisted Harness wake_briefing");
@@ -662,6 +670,7 @@ fn preview_wake_reads_harness_briefing_and_resets_on_persona_switch() {
         include_token: false,
         redact_model_view: true,
         snapshot: &preview_snapshot,
+        recall_store: None,
     })
     .unwrap();
     assert!(persona_preview.full);
