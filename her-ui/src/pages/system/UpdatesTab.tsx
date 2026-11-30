@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import { ArrowUpCircle, PackageCheck } from 'lucide-react';
 import { ApiRequestError } from '../../api/client';
 import {
@@ -41,6 +41,46 @@ export function pruneRevertedReleaseDirty(
   }
   return changed ? next : prev;
 }
+
+interface DependencyRowProps {
+  name: string;
+  view: DependenciesResponse['dependencies'][string];
+  disabled: boolean;
+  depApprovalPending: boolean;
+  onApprove: (name: string, version: string) => void;
+}
+
+const DependencyRow: React.FC<DependencyRowProps> = ({
+  name,
+  view,
+  disabled,
+  depApprovalPending,
+  onApprove,
+}) => (
+  <div className="flex items-center justify-between gap-2 p-3">
+    <div className="min-w-0 space-y-0.5">
+      <div className="flex items-center gap-2">
+        <span className="font-mono font-semibold">{name}</span>
+        <Badge tone="neutral">当前 {view.current || '未知'}</Badge>
+        {view.available && <Badge tone="accent">可升级 {view.available}</Badge>}
+      </div>
+      <div className="text-[11px] text-[var(--text-muted)]">
+        最新：{view.latest || '—'} · 来源：{view.source || view.sourceUnavailable || '—'}
+      </div>
+      {view.error && <div className="text-[11px] text-[var(--danger)]">{view.error}</div>}
+    </div>
+    {view.available && (
+      <Button
+        size="sm"
+        variant="primary"
+        disabled={disabled}
+        onClick={() => onApprove(name, view.available!)}
+      >
+        {depApprovalPending ? '升级执行/待切中' : '批准升级'}
+      </Button>
+    )}
+  </div>
+);
 
 interface UpdatesTabProps {
   mountId: number;
@@ -87,7 +127,9 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
 }) => {
   const { openConfirm, pushToast, refreshLiveData } = useConsole();
   const releasesStaleRef = useRef(releasesStale);
-  releasesStaleRef.current = releasesStale;
+  useEffect(() => {
+    releasesStaleRef.current = releasesStale;
+  }, [releasesStale]);
 
   const releasesReady = releases !== null && !releasesStale && !releasesLoading;
   const effectivePolicy =
@@ -186,39 +228,42 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
     }
   };
 
-  const verifyLiveReleasePolicy = async (forDepAction = false): Promise<boolean> => {
-    const readGen = ++releasesGenRef.current;
-    let latestReleases: ReleasesStatusResponse;
-    try {
-      latestReleases = await fetchReleases();
-    } catch (err) {
-      if (mountedRef.current && releasesGenRef.current === readGen) {
-        setReleasesStale(true);
+  const verifyLiveReleasePolicy = useCallback(
+    async (forDepAction = false): Promise<boolean> => {
+      const readGen = ++releasesGenRef.current;
+      let latestReleases: ReleasesStatusResponse;
+      try {
+        latestReleases = await fetchReleases();
+      } catch (err) {
+        if (mountedRef.current && releasesGenRef.current === readGen) {
+          setReleasesStale(true);
+        }
+        throw err;
       }
-      throw err;
-    }
-    if (!mountedRef.current) return false;
-    if (releasesGenRef.current !== readGen) {
-      pushToast('更新策略状态已刷新，请确认当前状态后再试', 'info');
-      return false;
-    }
-    setReleases(latestReleases);
-    setReleasesStale(false);
-    if (latestReleases.settings?.policy === 'off') {
-      pushToast(
-        forDepAction
-          ? '当前更新策略已为 off，已取消依赖操作'
-          : '当前更新策略已关闭，未提交审批',
-        'warn',
-      );
-      return false;
-    }
-    if (!forDepAction && latestReleases.approval) {
-      pushToast('当前已有待切换审批，未提交', 'warn');
-      return false;
-    }
-    return true;
-  };
+      if (!mountedRef.current) return false;
+      if (releasesGenRef.current !== readGen) {
+        pushToast('更新策略状态已刷新，请确认当前状态后再试', 'info');
+        return false;
+      }
+      setReleases(latestReleases);
+      setReleasesStale(false);
+      if (latestReleases.settings?.policy === 'off') {
+        pushToast(
+          forDepAction
+            ? '当前更新策略已为 off，已取消依赖操作'
+            : '当前更新策略已关闭，未提交审批',
+          'warn',
+        );
+        return false;
+      }
+      if (!forDepAction && latestReleases.approval) {
+        pushToast('当前已有待切换审批，未提交', 'warn');
+        return false;
+      }
+      return true;
+    },
+    [mountedRef, pushToast, releasesGenRef, setReleases, setReleasesStale],
+  );
 
   const handleApproveRelease = (tag: string) => {
     if (releaseApprovalPending || serverPolicyOff) return;
@@ -263,29 +308,42 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
     }
   };
 
-  const handleApproveDep = (name: string, version: string) => {
-    if (depApprovalPending || serverPolicyOff) return;
-    openConfirm({
-      title: `批准升级依赖 ${name} -> ${version}？`,
-      description: `将更新锁定版本（Pinned version）并按监督进程流程切换 ${name}。`,
-      confirmLabel: '批准升级',
-      danger: false,
-      onConfirm: async () => {
-        setBusy(true);
-        try {
-          if (!(await verifyLiveReleasePolicy(true))) return;
-          const res = await approveDependency(name, version);
-          depsGenRef.current += 1;
-          pushToast(`已批准 ${res.name} 升级至 ${res.approved}`, 'success');
-          if (mountedRef.current) await onRefreshAll();
-        } catch (err) {
-          pushToast(formatErrorMessage(err, '批准依赖升级失败'), 'danger');
-        } finally {
-          if (mountedRef.current) setBusy(false);
-        }
-      },
-    });
-  };
+  const handleApproveDep = useCallback(
+    (name: string, version: string) => {
+      if (depApprovalPending || serverPolicyOff) return;
+      openConfirm({
+        title: `批准升级依赖 ${name} -> ${version}？`,
+        description: `将更新锁定版本（Pinned version）并按监督进程流程切换 ${name}。`,
+        confirmLabel: '批准升级',
+        danger: false,
+        onConfirm: async () => {
+          setBusy(true);
+          try {
+            if (!(await verifyLiveReleasePolicy(true))) return;
+            const res = await approveDependency(name, version);
+            depsGenRef.current += 1;
+            pushToast(`已批准 ${res.name} 升级至 ${res.approved}`, 'success');
+            if (mountedRef.current) await onRefreshAll();
+          } catch (err) {
+            pushToast(formatErrorMessage(err, '批准依赖升级失败'), 'danger');
+          } finally {
+            if (mountedRef.current) setBusy(false);
+          }
+        },
+      });
+    },
+    [
+      depApprovalPending,
+      depsGenRef,
+      mountedRef,
+      onRefreshAll,
+      openConfirm,
+      pushToast,
+      serverPolicyOff,
+      setBusy,
+      verifyLiveReleasePolicy,
+    ],
+  );
 
   return (
     <div className="grid gap-4 lg:grid-cols-2">
@@ -429,33 +487,14 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
               <div className="p-4 text-center text-[var(--text-muted)]">暂无依赖信息</div>
             ) : (
               Object.entries(deps.dependencies).map(([name, view]) => (
-                <div key={name} className="flex items-center justify-between gap-2 p-3">
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono font-semibold">{name}</span>
-                      <Badge tone="neutral">当前 {view.current || '未知'}</Badge>
-                      {view.available && (
-                        <Badge tone="accent">可升级 {view.available}</Badge>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      最新：{view.latest || '—'} · 来源：{view.source || view.sourceUnavailable || '—'}
-                    </div>
-                    {view.error && (
-                      <div className="text-[11px] text-[var(--danger)]">{view.error}</div>
-                    )}
-                  </div>
-                  {view.available && (
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      disabled={busy || depApprovalPending || serverPolicyOff}
-                      onClick={() => handleApproveDep(name, view.available!)}
-                    >
-                      {depApprovalPending ? '升级执行/待切中' : '批准升级'}
-                    </Button>
-                  )}
-                </div>
+                <DependencyRow
+                  key={name}
+                  name={name}
+                  view={view}
+                  disabled={busy || depApprovalPending || serverPolicyOff}
+                  depApprovalPending={depApprovalPending}
+                  onApprove={handleApproveDep}
+                />
               ))
             )}
           </div>

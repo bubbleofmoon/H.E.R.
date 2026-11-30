@@ -152,7 +152,15 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
 
   useEffect(() => {
     deletedRef.current = false;
-    void loadPersona(false);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadPersona(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadPersona]);
 
   useEffect(() => {

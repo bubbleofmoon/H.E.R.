@@ -41,7 +41,7 @@ export const MediaVoiceTab: React.FC = () => {
   const [stickersError, setStickersError] = useState<string | null>(null);
   const [stickerBusy, setStickerBusy] = useState(false);
 
-  const [previewKey, setPreviewKey] = useState('');
+  const [manualPreviewKey, setManualPreviewKey] = useState('');
   const [previewSticker, setPreviewSticker] = useState<StickerImageResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
@@ -57,7 +57,7 @@ export const MediaVoiceTab: React.FC = () => {
   } | null>(null);
 
   const [collectOpen, setCollectOpen] = useState(false);
-  const [collectKey, setCollectKey] = useState('');
+  const [manualCollectKey, setManualCollectKey] = useState('');
   const [collectMessageId, setCollectMessageId] = useState('');
   const [collectSeq, setCollectSeq] = useState('');
   const [collectRemark, setCollectRemark] = useState('');
@@ -68,7 +68,7 @@ export const MediaVoiceTab: React.FC = () => {
   const [voicesError, setVoicesError] = useState<string | null>(null);
   const [voiceBusy, setVoiceBusy] = useState(false);
 
-  const [voiceTarget, setVoiceTarget] = useState('');
+  const [manualVoiceTarget, setManualVoiceTarget] = useState('');
   const [voiceCustomTarget, setVoiceCustomTarget] = useState('');
   const [voiceFile, setVoiceFile] = useState('');
   const [voiceVolume, setVoiceVolume] = useState('1');
@@ -119,18 +119,19 @@ export const MediaVoiceTab: React.FC = () => {
     return Array.from(keys);
   }, [settings, globalMode]);
 
-  useEffect(() => {
-    if (allowlistedDestinations.length > 0) {
-      const first = allowlistedDestinations[0];
-      if (!previewKey || !allowlistedDestinations.includes(previewKey)) setPreviewKey(first);
-      if (!collectKey || !allowlistedDestinations.includes(collectKey)) setCollectKey(first);
-      if (!voiceTarget || (voiceTarget !== '__custom__' && !allowlistedDestinations.includes(voiceTarget))) {
-        setVoiceTarget(first);
-      }
-    } else if (!voiceTarget) {
-      setVoiceTarget('__custom__');
-    }
-  }, [allowlistedDestinations, previewKey, collectKey, voiceTarget]);
+  const previewKey =
+    manualPreviewKey && allowlistedDestinations.includes(manualPreviewKey)
+      ? manualPreviewKey
+      : (allowlistedDestinations[0] ?? '');
+  const collectKey =
+    manualCollectKey && allowlistedDestinations.includes(manualCollectKey)
+      ? manualCollectKey
+      : (allowlistedDestinations[0] ?? '');
+  const voiceTarget =
+    manualVoiceTarget &&
+    (manualVoiceTarget === '__custom__' || allowlistedDestinations.includes(manualVoiceTarget))
+      ? manualVoiceTarget
+      : (allowlistedDestinations[0] ?? '__custom__');
 
   const mediaSettings = useMemo(
     () =>
@@ -194,8 +195,15 @@ export const MediaVoiceTab: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void loadStickers('');
-    void loadVoices(true);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      void loadStickers('');
+      void loadVoices(true);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadStickers, loadVoices]);
 
   const handleSyncStickers = async () => {
@@ -420,7 +428,7 @@ export const MediaVoiceTab: React.FC = () => {
               <select
                 value={previewKey}
                 aria-label="选择表情包预览鉴权会话"
-                onChange={(e) => setPreviewKey(e.target.value)}
+                onChange={(e) => setManualPreviewKey(e.target.value)}
                 className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs"
               >
                 <option value="">选择预览鉴权会话…</option>
@@ -452,7 +460,7 @@ export const MediaVoiceTab: React.FC = () => {
                 <select
                   value={collectKey}
                   aria-label="选择收藏表情来源会话"
-                  onChange={(e) => setCollectKey(e.target.value)}
+                  onChange={(e) => setManualCollectKey(e.target.value)}
                   className={INPUT_CLASS}
                 >
                   {allowlistedDestinations.map((key) => {
@@ -830,7 +838,7 @@ export const MediaVoiceTab: React.FC = () => {
               <select
                 value={voiceTarget}
                 aria-label="选择语音发送目标会话"
-                onChange={(e) => setVoiceTarget(e.target.value)}
+                onChange={(e) => setManualVoiceTarget(e.target.value)}
                 className={INPUT_CLASS}
               >
                 {allowlistedDestinations.map((key) => {

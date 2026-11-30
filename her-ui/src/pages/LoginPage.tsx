@@ -19,23 +19,27 @@ export const LoginPage: React.FC = () => {
 
   const [password, setPassword] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [cooldownSeconds, setCooldownSeconds] = useState(0);
+  const serverRetry = authStatus?.retryAfterSeconds ?? 0;
+  const [cooldownOverride, setCooldownOverride] = useState<{
+    source: number;
+    value: number;
+  } | null>(null);
+  const cooldownSeconds =
+    cooldownOverride && cooldownOverride.source === serverRetry
+      ? cooldownOverride.value
+      : serverRetry;
   const [submitting, setSubmitting] = useState(false);
-
-  useEffect(() => {
-    const initial = authStatus?.retryAfterSeconds ?? 0;
-    if (initial > 0) {
-      setCooldownSeconds(initial);
-    }
-  }, [authStatus?.retryAfterSeconds]);
 
   useEffect(() => {
     if (cooldownSeconds <= 0) return;
     const timer = window.setInterval(() => {
-      setCooldownSeconds((prev) => (prev > 1 ? prev - 1 : 0));
+      setCooldownOverride((prev) => {
+        const current = prev && prev.source === serverRetry ? prev.value : serverRetry;
+        return { source: serverRetry, value: current > 1 ? current - 1 : 0 };
+      });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [cooldownSeconds]);
+  }, [cooldownSeconds, serverRetry]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -61,7 +65,7 @@ export const LoginPage: React.FC = () => {
         }
         const retry = Number(err.payload.retryAfterSeconds ?? 0);
         if (Number.isFinite(retry) && retry > 0) {
-          setCooldownSeconds(Math.ceil(retry));
+          setCooldownOverride({ source: serverRetry, value: Math.ceil(retry) });
         }
         setErrorMessage(err.message);
       } else {

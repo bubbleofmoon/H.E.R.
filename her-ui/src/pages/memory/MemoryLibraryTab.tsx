@@ -34,7 +34,8 @@ import { INPUT_CLASS, useSettingsDrafts } from '../../utils/herHelpers';
 export const MemoryLibraryTab: React.FC = () => {
   const { settings, conversations, setInspector, openConfirm, pushToast } = useConsole();
 
-  const [selectedKey, setSelectedKey] = useState('');
+  const [manualSelectedKey, setManualSelectedKey] = useState('');
+  const selectedKey = manualSelectedKey || conversations[0]?.key || '';
   const [searchQuery, setSearchQuery] = useState('');
   const [provenanceFilter, setProvenanceFilter] = useState<'all' | 'fact' | 'inference'>('all');
   const [scopeFilter, setScopeFilter] = useState<string>('all');
@@ -74,12 +75,6 @@ export const MemoryLibraryTab: React.FC = () => {
     };
   }, []);
 
-  useEffect(() => {
-    if (!selectedKey && conversations.length > 0) {
-      setSelectedKey(conversations[0].key);
-    }
-  }, [selectedKey, conversations]);
-
   const memorySettings = useMemo(
     () =>
       settings.filter(
@@ -103,7 +98,7 @@ export const MemoryLibraryTab: React.FC = () => {
     if (nextKey === selectedKey) return;
     searchGenRef.current += 1;
     lightGenRef.current += 1;
-    setSelectedKey(nextKey);
+    setManualSelectedKey(nextKey);
     setLongTermBusy(false);
     setHits(null);
     setPreviewBlock(null);
@@ -146,9 +141,16 @@ export const MemoryLibraryTab: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (selectedKey) {
-      void loadLight(selectedKey);
-    }
+    if (!selectedKey) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadLight(selectedKey);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedKey, loadLight]);
 
   const explainLongTermRestriction = (err: unknown, fallback: string) => {

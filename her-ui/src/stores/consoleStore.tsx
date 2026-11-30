@@ -450,7 +450,15 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [navigate]);
 
   useEffect(() => {
-    void refreshAuthAndShell();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void refreshAuthAndShell();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [refreshAuthAndShell]);
 
   useEffect(() => {

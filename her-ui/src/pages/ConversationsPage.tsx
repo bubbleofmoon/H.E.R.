@@ -247,7 +247,12 @@ export const ConversationsPage: React.FC = () => {
   }, [nameByKey]);
 
   useEffect(() => {
-    void loadAll();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll();
+      }
+    });
     const onScopeUpdated = (ev: Event) => {
       const detail = (ev as CustomEvent<{ liveRestart?: LiveRestartInfo }>).detail;
       if (detail?.liveRestart?.state === 'required') {
@@ -257,7 +262,10 @@ export const ConversationsPage: React.FC = () => {
       void refreshLiveData();
     };
     window.addEventListener(SCOPE_EVENT, onScopeUpdated);
-    return () => window.removeEventListener(SCOPE_EVENT, onScopeUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(SCOPE_EVENT, onScopeUpdated);
+    };
   }, [loadAll, refreshLiveData]);
 
   const handleAdmitConversation = () => {

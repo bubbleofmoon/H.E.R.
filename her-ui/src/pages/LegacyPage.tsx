@@ -274,10 +274,12 @@ export const LegacyPage: React.FC = () => {
   const keywordsDraftRef = useRef<string[]>([]);
   const fieldGenRef = useRef<Record<keyof SocialV1Config, number>>(createFieldGenMap());
 
-  snapshotRef.current = snapshot;
-  boolDraftRef.current = boolDraft;
-  numberInputsRef.current = numberInputs;
-  keywordsDraftRef.current = keywordsDraft;
+  useEffect(() => {
+    snapshotRef.current = snapshot;
+    boolDraftRef.current = boolDraft;
+    numberInputsRef.current = numberInputs;
+    keywordsDraftRef.current = keywordsDraft;
+  }, [snapshot, boolDraft, numberInputs, keywordsDraft]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -397,7 +399,15 @@ export const LegacyPage: React.FC = () => {
   );
 
   useEffect(() => {
-    void loadAll({ preserveDirty: false });
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll({ preserveDirty: false });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadAll]);
 
   const dirtyCount = useMemo(() => {
@@ -660,9 +670,10 @@ export const LegacyPage: React.FC = () => {
         {boolDraft && numberInputs ? (
           <div className="space-y-4 p-4">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <label className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
-                <span>启用一代仿真</span>
+              <div className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
+                <label htmlFor="legacy-switch-enabled">启用一代仿真</label>
                 <Switch
+                  id="legacy-switch-enabled"
                   checked={boolDraft.enabled}
                   onChange={(next) => {
                     bumpFieldGen('enabled');
@@ -670,10 +681,11 @@ export const LegacyPage: React.FC = () => {
                   }}
                   label="启用一代仿真"
                 />
-              </label>
-              <label className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
-                <span>启用活跃持续上限</span>
+              </div>
+              <div className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
+                <label htmlFor="legacy-switch-active-duration">启用活跃持续上限</label>
                 <Switch
+                  id="legacy-switch-active-duration"
                   checked={boolDraft.activeDurationEnabled}
                   onChange={(next) => {
                     bumpFieldGen('activeDurationEnabled');
@@ -681,10 +693,11 @@ export const LegacyPage: React.FC = () => {
                   }}
                   label="启用活跃持续上限"
                 />
-              </label>
-              <label className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
-                <span>启用分条发送（Burst）</span>
+              </div>
+              <div className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
+                <label htmlFor="legacy-switch-burst">启用分条发送（Burst）</label>
                 <Switch
+                  id="legacy-switch-burst"
                   checked={boolDraft.burstEnabled}
                   onChange={(next) => {
                     bumpFieldGen('burstEnabled');
@@ -692,10 +705,11 @@ export const LegacyPage: React.FC = () => {
                   }}
                   label="启用分条发送"
                 />
-              </label>
-              <label className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
-                <span>启用主动开话题</span>
+              </div>
+              <div className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
+                <label htmlFor="legacy-switch-proactive">启用主动开话题</label>
                 <Switch
+                  id="legacy-switch-proactive"
                   checked={boolDraft.proactiveEnabled}
                   onChange={(next) => {
                     bumpFieldGen('proactiveEnabled');
@@ -703,7 +717,7 @@ export const LegacyPage: React.FC = () => {
                   }}
                   label="启用主动开话题"
                 />
-              </label>
+              </div>
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">

@@ -248,6 +248,8 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("install-node.py", ui_build)
         self.assertIn("npm ci", ui_build)
         self.assertIn("npm run typecheck", ui_build)
+        self.assertIn("npm run lint", ui_build)
+        self.assertIn("npm run test", ui_build)
         self.assertIn("npm run build", ui_build)
         self.assertIn("actions/upload-artifact@v4", ui_build)
         self.assertIn("name: her-ui-dist", ui_build)

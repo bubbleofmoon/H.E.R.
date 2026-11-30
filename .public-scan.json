@@ -5947,6 +5947,12 @@
       "reason": "caniuse-lite semver patch number in npm lockfile"
     },
     {
+      "path": "her-ui/package-lock.json",
+      "value": "2-0-2-6-1-0-0-9",
+      "line_sha256": "a7ea-d51c-3c6f-ee09-638c-2d72-78cf-29d9-7601-b485-577a-d5ff-8075-92e7-5da1-1758",
+      "reason": "typescript-eslint optional @typescript/native peerDependency prerelease tag in npm lockfile"
+    },
+    {
       "path": "her/Cargo.lock",
       "value": "6-4-8-0-7-6-6",
       "line_sha256": "319f-c2d6-14f6-5a8e-13c4-cf4b-c684-6493-fc8e-9735-5c31-1039-8fb3-5b2c-4596-6e5a",

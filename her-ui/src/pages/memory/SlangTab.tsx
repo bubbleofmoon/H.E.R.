@@ -193,7 +193,15 @@ export const SlangTab: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void loadSlang(false);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadSlang(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadSlang]);
 
   const parsedThresholds = useMemo(() => parseThresholds(thresholdsInput), [thresholdsInput]);

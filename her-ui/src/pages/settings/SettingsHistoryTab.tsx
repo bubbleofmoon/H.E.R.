@@ -43,8 +43,11 @@ export const SettingsHistoryTab: React.FC = () => {
   const seqRef = useRef(0);
   const settingFilterRef = useRef(debouncedSettingFilter);
   const conversationFilterRef = useRef(conversationFilter);
-  settingFilterRef.current = debouncedSettingFilter;
-  conversationFilterRef.current = conversationFilter;
+
+  useEffect(() => {
+    settingFilterRef.current = debouncedSettingFilter;
+    conversationFilterRef.current = conversationFilter;
+  }, [debouncedSettingFilter, conversationFilter]);
 
   const isFilterPending = settingFilterInput !== debouncedSettingFilter;
 
@@ -108,8 +111,14 @@ export const SettingsHistoryTab: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadHistory({ append: false, before: null });
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadHistory({ append: false, before: null });
+      }
+    });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
     };
   }, [loadHistory, debouncedSettingFilter, conversationFilter]);

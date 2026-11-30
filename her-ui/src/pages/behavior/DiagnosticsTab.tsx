@@ -28,7 +28,9 @@ export const DiagnosticsTab: React.FC = () => {
   const [toolQuery, setToolQuery] = useState('');
   const [loadingTools, setLoadingTools] = useState(true);
 
-  const [selectedOutboxKey, setSelectedOutboxKey] = useState<string>('');
+  const [outboxKeyDraft, setOutboxKeyDraft] = useState<string | null>(null);
+  const selectedOutboxKey = outboxKeyDraft ?? (conversations[0]?.key ?? '');
+  const setSelectedOutboxKey = setOutboxKeyDraft;
   const [outboxBatches, setOutboxBatches] = useState<SendOutboxBatch[]>([]);
   const [outboxError, setOutboxError] = useState<string | null>(null);
   const [loadingOutbox, setLoadingOutbox] = useState(false);
@@ -110,25 +112,46 @@ export const DiagnosticsTab: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadFeedback();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadFeedback();
+      }
+    });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
     };
   }, [loadFeedback]);
 
   useEffect(() => {
-    void loadToolLog(toolLimit);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadToolLog(toolLimit);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadToolLog, toolLimit]);
 
   useEffect(() => {
-    if (autoSelectedOutboxRef.current || selectedOutboxKey) return;
-    if (conversations.length > 0) {
-      autoSelectedOutboxRef.current = true;
-      const firstKey = conversations[0].key;
-      setSelectedOutboxKey(firstKey);
-      void loadOutbox(firstKey);
+    if (autoSelectedOutboxRef.current || outboxKeyDraft !== null || conversations.length === 0) {
+      return;
     }
-  }, [conversations, selectedOutboxKey, loadOutbox]);
+    autoSelectedOutboxRef.current = true;
+    const firstKey = conversations[0].key;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadOutbox(firstKey);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [conversations, outboxKeyDraft, loadOutbox]);
 
   const handleClearFeedback = () => {
     openConfirm({

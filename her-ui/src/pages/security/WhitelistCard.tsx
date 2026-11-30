@@ -91,10 +91,14 @@ export const WhitelistCard: React.FC<WhitelistCardProps> = ({
                 </div>
               )}
           <div className="max-w-sm">
-            <label className="mb-1 block text-xs font-medium text-[var(--text-primary)]">
+            <label
+              htmlFor="wl-owner-qq"
+              className="mb-1 block text-xs font-medium text-[var(--text-primary)]"
+            >
               主人 QQ 号 (ownerQQ)
             </label>
             <input
+              id="wl-owner-qq"
               type="text"
               disabled={!ready || saving}
               value={draft.ownerQQ}
@@ -106,10 +110,14 @@ export const WhitelistCard: React.FC<WhitelistCardProps> = ({
 
           <div className="grid gap-4 md:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-primary)]">
+              <label
+                htmlFor="wl-allow-private"
+                className="mb-1 block text-xs font-medium text-[var(--text-primary)]"
+              >
                 允许私聊列表 (allow.private)
               </label>
               <textarea
+                id="wl-allow-private"
                 rows={4}
                 disabled={!ready || saving}
                 value={draft.allowPrivate}
@@ -119,10 +127,14 @@ export const WhitelistCard: React.FC<WhitelistCardProps> = ({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-primary)]">
+              <label
+                htmlFor="wl-allow-groups"
+                className="mb-1 block text-xs font-medium text-[var(--text-primary)]"
+              >
                 允许群聊列表 (allow.groups)
               </label>
               <textarea
+                id="wl-allow-groups"
                 rows={4}
                 disabled={!ready || saving}
                 value={draft.allowGroups}
@@ -132,10 +144,14 @@ export const WhitelistCard: React.FC<WhitelistCardProps> = ({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-primary)]">
+              <label
+                htmlFor="wl-deny-private"
+                className="mb-1 block text-xs font-medium text-[var(--text-primary)]"
+              >
                 拒绝私聊黑名单 (deny.private)
               </label>
               <textarea
+                id="wl-deny-private"
                 rows={3}
                 disabled={!ready || saving}
                 value={draft.denyPrivate}
@@ -145,10 +161,14 @@ export const WhitelistCard: React.FC<WhitelistCardProps> = ({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-primary)]">
+              <label
+                htmlFor="wl-deny-groups"
+                className="mb-1 block text-xs font-medium text-[var(--text-primary)]"
+              >
                 拒绝群聊黑名单 (deny.groups)
               </label>
               <textarea
+                id="wl-deny-groups"
                 rows={3}
                 disabled={!ready || saving}
                 value={draft.denyGroups}

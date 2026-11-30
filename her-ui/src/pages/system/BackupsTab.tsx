@@ -433,15 +433,16 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
                 />
               </label>
             </div>
-            <label className="flex items-center justify-between rounded border border-[var(--border-hairline)] px-3 py-2">
-              <span>包含运行状态文件（完整快照）</span>
+            <div className="flex items-center justify-between rounded border border-[var(--border-hairline)] px-3 py-2">
+              <label htmlFor="backup-include-state">包含运行状态文件（完整快照）</label>
               <Switch
+                id="backup-include-state"
                 disabled={!settingsReady}
                 checked={effectiveIncludeState}
                 onChange={(next) => updateBackupField('includeState', { includeState: next })}
                 label="包含运行状态文件"
               />
-            </label>
+            </div>
             {backupSettings?.resolvedDir && (
               <div className="text-[11px] text-[var(--text-muted)] break-all">
                 实际目录：<code>{backupSettings.resolvedDir}</code>
@@ -464,9 +465,10 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
             title="备份归档清单"
             subtitle="选择归档进行还原预览；勾选「仅还原记忆」可避免覆盖系统配置与凭据"
             actions={
-              <label className="inline-flex items-center gap-2 text-xs">
-                <span>仅还原记忆</span>
+              <div className="inline-flex items-center gap-2 text-xs">
+                <label htmlFor="backup-restore-memory-only">仅还原记忆</label>
                 <Switch
+                  id="backup-restore-memory-only"
                   checked={restoreMemoryOnly}
                   onChange={(next) => {
                     setRestoreMemoryOnly(next);
@@ -474,7 +476,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
                   }}
                   label="仅还原记忆"
                 />
-              </label>
+              </div>
             }
           />
           {backupsStale && (

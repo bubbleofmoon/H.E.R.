@@ -90,7 +90,8 @@ export const SimPromptTab: React.FC = () => {
   const [backupsError, setBackupsError] = useState<string | null>(null);
 
   // Effective prompt preview
-  const [previewKey, setPreviewKey] = useState('');
+  const [manualPreviewKey, setManualPreviewKey] = useState('');
+  const previewKey = manualPreviewKey || conversations[0]?.key || '';
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewData, setPreviewData] = useState<SocialV2PromptPreview | null>(null);
@@ -205,14 +206,16 @@ export const SimPromptTab: React.FC = () => {
   );
 
   useEffect(() => {
-    void loadPreset(preset);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadPreset(preset);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [preset, loadPreset]);
-
-  useEffect(() => {
-    if (!previewKey && conversations.length > 0) {
-      setPreviewKey(conversations[0].key);
-    }
-  }, [previewKey, conversations]);
 
   const loadPreview = useCallback(async (key: string) => {
     const trimmed = key.trim();
@@ -614,7 +617,7 @@ export const SimPromptTab: React.FC = () => {
               <select
                 value={previewKey}
                 aria-label="选择提示词预览会话"
-                onChange={(e) => setPreviewKey(e.target.value)}
+                onChange={(e) => setManualPreviewKey(e.target.value)}
                 className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
               >
                 {conversations.length === 0 && <option value="">暂无会话</option>}

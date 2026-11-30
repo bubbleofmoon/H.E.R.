@@ -50,12 +50,14 @@ export const Button: React.FC<
 };
 
 export const Switch: React.FC<{
+  id?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
   label?: string;
   disabled?: boolean;
-}> = ({ checked, onChange, label, disabled }) => (
+}> = ({ id, checked, onChange, label, disabled }) => (
   <button
+    id={id}
     type="button"
     role="switch"
     aria-checked={checked}

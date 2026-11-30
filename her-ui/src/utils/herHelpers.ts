@@ -162,8 +162,18 @@ export function utf16Length(value: string): number {
   return value.length;
 }
 
+function hasControlOrLineSeparator(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isSingleLineWithin(value: string, maxUnits: number): boolean {
-  return !/[\u0000-\u001F\u007F\u2028\u2029]/.test(value) && utf16Length(value) <= maxUnits;
+  return !hasControlOrLineSeparator(value) && utf16Length(value) <= maxUnits;
 }
 
 export function unicodeScalarLength(value: string): number {
@@ -217,14 +227,17 @@ export function useSettingsDrafts(
   const [saving, setSaving] = useState(false);
   const mountedRef = useRef(true);
   const itemsRef = useRef(items);
-  itemsRef.current = items;
   const activeEndpointRef = useRef(options.activeEndpoint);
-  activeEndpointRef.current = options.activeEndpoint;
   const draftRevRef = useRef<Record<string, number>>({});
   const manageDirtyBar = options.manageDirtyBar !== false;
   const extraDirty = options.extraDirty ?? null;
   const onSettledRef = useRef(options.onSettled);
-  onSettledRef.current = options.onSettled;
+
+  useEffect(() => {
+    itemsRef.current = items;
+    activeEndpointRef.current = options.activeEndpoint;
+    onSettledRef.current = options.onSettled;
+  }, [items, options.activeEndpoint, options.onSettled]);
 
   useEffect(() => {
     mountedRef.current = true;
