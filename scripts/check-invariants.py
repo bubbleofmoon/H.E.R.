@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check static Rust architectural invariants in non-test code under her/src.
+"""Check static Rust architectural invariants and panic/unsafe ratchet in non-test code.
 
 Enforces:
 1. mode-string-comparison: no == or != against raw mode strings outside her/src/mode.rs.
@@ -7,17 +7,25 @@ Enforces:
    outside her/src/config.rs, her/src/config_tx.rs, and her/src/settings/registry/access.rs.
 3. memory-db-direct-open: no Connection::open* on memory.db outside her/src/memory.rs
    and her/src/backup.rs.
+4. shrinking per-file ratchet (scripts/invariants-ratchet.json) across her/src and
+   her-memory/src for non-test `.unwrap()`, `.expect()`, and undocumented `unsafe {`
+   blocks (blocks lacking a `SAFETY:` comment on the same line or within 5 preceding lines).
 
-Run: python -I scripts/check-invariants.py [--root PATH]
+Run: python -I scripts/check-invariants.py [--root PATH] [--update-ratchet]
 """
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import re
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+RUST_SCAN_ROOTS = ("her/src", "her-memory/src")
+RATCHET_REL = "scripts/invariants-ratchet.json"
+RATCHET_METRICS = ("unwrap", "expect", "undocumented_unsafe")
+SAFETY_LOOKBACK_LINES = 5
 
 MODE_ALLOWLIST = frozenset({"her/src/mode.rs"})
 OWNER_QQ_ALLOWLIST = frozenset({
@@ -39,6 +47,10 @@ OWNER_QQ_READ_RE = re.compile(
 )
 CONN_OPEN_RE = re.compile(r"\bConnection::open\w*\s*\(")
 MEMORY_DB_CTX_RE = re.compile(r"memory\.db|RuntimeArea::Memory|\bmemory_db_path\b")
+UNWRAP_RE = re.compile(r"\.unwrap\s*\(")
+EXPECT_RE = re.compile(r"\.expect\s*\(")
+UNSAFE_BLOCK_RE = re.compile(r"\bunsafe\s*\{")
+SAFETY_COMMENT_RE = re.compile(r"\bSAFETY:")
 CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*(?:test|all\([^)]*\btest\b[^)]*\))\s*\)\s*\]")
 _ITEM_OR_STMT_START_RE = re.compile(
     r"(?:(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+|extern\s+(?:\"[^\"]*\"\s+)?|default\s+)*"
@@ -130,57 +142,93 @@ def _match_char_literal(text: str, pos: int) -> int | None:
     return None
 
 
-def strip_comments_preserving_lines(text: str) -> str:
-    """Replace Rust // and /* ... */ comments with spaces while keeping newlines and literals intact."""
+def _match_any_literal(text: str, pos: int) -> int | None:
+    """If text[pos:] begins a Rust raw/normal/byte string or char literal, return end index."""
+    ch = text[pos]
+    at_prefix_boundary = pos == 0 or not (text[pos - 1].isalnum() or text[pos - 1] == "_")
+    if at_prefix_boundary and ch in ("r", "b"):
+        raw_end = _match_raw_string(text, pos)
+        if raw_end is not None:
+            return raw_end
+    if ch == "'" or (at_prefix_boundary and ch == "b"):
+        char_end = _match_char_literal(text, pos)
+        if char_end is not None:
+            return char_end
+    if ch == '"' or (at_prefix_boundary and ch == "b" and pos + 1 < len(text) and text[pos + 1] == '"'):
+        return _match_string_literal(text, pos)
+    return None
+
+
+def _split_code_and_comments(text: str) -> tuple[str, str]:
+    """Split Rust source into `(code_only, comments_only)` while preserving 1-based line numbers."""
     n = len(text)
-    out: list[str] = []
+    code_out: list[str] = []
+    comment_out: list[str] = []
     i = 0
     while i < n:
         ch = text[i]
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
             while i < n and text[i] != "\n":
-                out.append(" ")
+                code_out.append(" ")
+                comment_out.append(text[i])
                 i += 1
             continue
         if ch == "/" and i + 1 < n and text[i + 1] == "*":
             depth = 1
-            out.extend((" ", " "))
+            code_out.extend((" ", " "))
+            comment_out.extend((" ", " "))
             i += 2
             while i < n and depth > 0:
                 if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
                     depth += 1
-                    out.extend((" ", " "))
+                    code_out.extend((" ", " "))
+                    comment_out.extend((" ", " "))
                     i += 2
                 elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
                     depth -= 1
-                    out.extend((" ", " "))
+                    code_out.extend((" ", " "))
+                    comment_out.extend((" ", " "))
                     i += 2
                 elif text[i] == "\n":
-                    out.append("\n")
+                    code_out.append("\n")
+                    comment_out.append("\n")
                     i += 1
                 else:
-                    out.append(" ")
+                    code_out.append(" ")
+                    comment_out.append(text[i])
                     i += 1
             continue
-        if ch in ("r", "b"):
-            raw_end = _match_raw_string(text, i)
-            if raw_end is not None:
-                out.append(text[i:raw_end])
-                i = raw_end
-                continue
-        if ch in ("'", "b"):
-            char_end = _match_char_literal(text, i)
-            if char_end is not None:
-                out.append(text[i:char_end])
-                i = char_end
-                continue
-        if ch == '"' or (ch == "b" and i + 1 < n and text[i + 1] == '"'):
-            str_end = _match_string_literal(text, i)
-            assert str_end is not None
-            out.append(text[i:str_end])
-            i = str_end
+        lit_end = _match_any_literal(text, i)
+        if lit_end is not None:
+            lit = text[i:lit_end]
+            code_out.append(lit)
+            comment_out.append("".join("\n" if c == "\n" else " " for c in lit))
+            i = lit_end
             continue
-        out.append(ch)
+        code_out.append(ch)
+        comment_out.append("\n" if ch == "\n" else " ")
+        i += 1
+    return "".join(code_out), "".join(comment_out)
+
+
+def strip_comments_preserving_lines(text: str) -> str:
+    """Replace Rust // and /* ... */ comments with spaces while keeping newlines and literals intact."""
+    code_only, _ = _split_code_and_comments(text)
+    return code_only
+
+
+def mask_literals_preserving_lines(text: str) -> str:
+    """Replace Rust string, raw-string, and char literals with spaces while keeping newlines intact."""
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        lit_end = _match_any_literal(text, i)
+        if lit_end is not None:
+            out.append("".join("\n" if c == "\n" else " " for c in text[i:lit_end]))
+            i = lit_end
+            continue
+        out.append(text[i])
         i += 1
     return "".join(out)
 
@@ -327,9 +375,8 @@ def _cfg_test_attribute_spans(uncommented: str) -> list[tuple[int, int]]:
     return spans
 
 
-def extract_non_test_lines(text: str) -> list[tuple[int, str]]:
-    """Return `(line_no, code_line)` pairs for non-test, uncommented Rust source."""
-    uncommented = strip_comments_preserving_lines(text)
+def _strip_cfg_test_items(uncommented: str) -> str:
+    """Remove #[cfg(test)] items while preserving exact 1-based line numbers."""
     chunks: list[str] = []
     pos = 0
     for attr_start, attr_end in _cfg_test_attribute_spans(uncommented):
@@ -342,47 +389,143 @@ def extract_non_test_lines(text: str) -> list[tuple[int, str]]:
         chunks.append("\n" * skipped.count("\n"))
         pos = end
     chunks.append(uncommented[pos:])
-    filtered = "".join(chunks)
+    return "".join(chunks)
+
+
+def extract_non_test_lines(text: str) -> list[tuple[int, str]]:
+    """Return `(line_no, code_line)` pairs for non-test, uncommented Rust source."""
+    filtered = _strip_cfg_test_items(strip_comments_preserving_lines(text))
     return [(idx, line) for idx, line in enumerate(filtered.splitlines(), 1)]
 
 
+def _iter_non_test_rust_files(root: Path) -> list[tuple[str, Path]]:
+    """Return sorted `(rel_posix, path)` pairs for non-test Rust sources across workspace crates."""
+    collected: list[tuple[str, Path]] = []
+    for crate_src in RUST_SCAN_ROOTS:
+        src_root = root / crate_src
+        if not src_root.is_dir():
+            continue
+        for path in src_root.rglob("*.rs"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if is_test_file(rel):
+                continue
+            collected.append((rel, path))
+    collected.sort(key=lambda item: item[0])
+    return collected
+
+
+def _collect_file_ratchet_lines(raw_text: str) -> dict[str, list[int]]:
+    """Return 1-based line numbers for each ratchet metric in non-test Rust code."""
+    code_only, comments_only = _split_code_and_comments(raw_text)
+    non_test_code = _strip_cfg_test_items(code_only)
+    masked = mask_literals_preserving_lines(non_test_code)
+    comment_lines = comments_only.splitlines()
+
+    unwrap_lines = [masked.count("\n", 0, m.start()) + 1 for m in UNWRAP_RE.finditer(masked)]
+    expect_lines = [masked.count("\n", 0, m.start()) + 1 for m in EXPECT_RE.finditer(masked)]
+    undocumented_unsafe_lines: list[int] = []
+    for m in UNSAFE_BLOCK_RE.finditer(masked):
+        lineno = masked.count("\n", 0, m.start()) + 1
+        start_idx = max(0, lineno - 1 - SAFETY_LOOKBACK_LINES)
+        window = "\n".join(comment_lines[start_idx:lineno])
+        if not SAFETY_COMMENT_RE.search(window):
+            undocumented_unsafe_lines.append(lineno)
+
+    return {
+        "unwrap": unwrap_lines,
+        "expect": expect_lines,
+        "undocumented_unsafe": undocumented_unsafe_lines,
+    }
+
+
+def load_ratchet(root: Path) -> dict[str, dict[str, int]]:
+    """Load per-file ratchet baselines under root; missing file defaults to empty baseline."""
+    ratchet_path = root / RATCHET_REL
+    if not ratchet_path.is_file():
+        return {}
+    raw = json.loads(ratchet_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{RATCHET_REL} must contain a JSON object")
+    baseline: dict[str, dict[str, int]] = {}
+    for rel, counts in raw.items():
+        if not isinstance(rel, str) or not isinstance(counts, dict):
+            raise ValueError(f"{RATCHET_REL}: invalid entry for {rel!r}")
+        baseline[rel] = {metric: int(counts.get(metric, 0)) for metric in RATCHET_METRICS}
+    return baseline
+
+
+def write_ratchet(root: Path) -> Path:
+    """Scan non-test Rust sources under root and write sorted non-zero ratchet counts."""
+    entries: dict[str, dict[str, int]] = {}
+    for rel, path in _iter_non_test_rust_files(root):
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        metric_lines = _collect_file_ratchet_lines(raw_text)
+        counts = {metric: len(metric_lines[metric]) for metric in RATCHET_METRICS}
+        if any(counts[metric] > 0 for metric in RATCHET_METRICS):
+            entries[rel] = counts
+    ratchet_path = root / RATCHET_REL
+    ratchet_path.parent.mkdir(parents=True, exist_ok=True)
+    ratchet_path.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return ratchet_path
+
+
 def scan_repository(root: Path = ROOT) -> list[str]:
-    """Scan non-test Rust files under root/her/src and return formatted invariant findings."""
-    src_root = root / "her" / "src"
-    if not src_root.is_dir():
-        return []
+    """Scan non-test Rust files under her/src and her-memory/src and return invariant findings."""
     findings: list[str] = []
-    for path in sorted(src_root.rglob("*.rs")):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(root).as_posix()
-        if is_test_file(rel):
-            continue
-        lines = extract_non_test_lines(path.read_text(encoding="utf-8", errors="replace"))
-        for idx, (lineno, line) in enumerate(lines):
-            if rel not in MODE_ALLOWLIST and MODE_EQ_RE.search(line):
-                findings.append(
-                    f"{rel}:{lineno}: mode-string-comparison: raw mode string comparison belongs in her/src/mode.rs"
-                )
-            if rel not in OWNER_QQ_ALLOWLIST and OWNER_QQ_READ_RE.search(line):
-                findings.append(
-                    f"{rel}:{lineno}: owner-qq-direct-read: read ownerQQ via config::owner_id / config_tx / settings registry"
-                )
-            if rel not in MEMORY_DB_OPEN_ALLOWLIST and CONN_OPEN_RE.search(line):
-                window = "\n".join(wline for _, wline in lines[max(0, idx - 12) : min(len(lines), idx + 7)])
-                if MEMORY_DB_CTX_RE.search(window):
+    baseline = load_ratchet(root)
+    for rel, path in _iter_non_test_rust_files(root):
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        if rel.startswith("her/src/"):
+            lines = extract_non_test_lines(raw_text)
+            for idx, (lineno, line) in enumerate(lines):
+                if rel not in MODE_ALLOWLIST and MODE_EQ_RE.search(line):
                     findings.append(
-                        f"{rel}:{lineno}: memory-db-direct-open: open memory.db only via her/src/memory.rs or her/src/backup.rs"
+                        f"{rel}:{lineno}: mode-string-comparison: raw mode string comparison belongs in her/src/mode.rs"
                     )
+                if rel not in OWNER_QQ_ALLOWLIST and OWNER_QQ_READ_RE.search(line):
+                    findings.append(
+                        f"{rel}:{lineno}: owner-qq-direct-read: read ownerQQ via config::owner_id / config_tx / settings registry"
+                    )
+                if rel not in MEMORY_DB_OPEN_ALLOWLIST and CONN_OPEN_RE.search(line):
+                    window = "\n".join(wline for _, wline in lines[max(0, idx - 12) : min(len(lines), idx + 7)])
+                    if MEMORY_DB_CTX_RE.search(window):
+                        findings.append(
+                            f"{rel}:{lineno}: memory-db-direct-open: open memory.db only via her/src/memory.rs or her/src/backup.rs"
+                        )
+
+        file_baseline = baseline.get(rel, {})
+        metric_lines = _collect_file_ratchet_lines(raw_text)
+        for metric in RATCHET_METRICS:
+            occur_lines = metric_lines[metric]
+            actual = len(occur_lines)
+            allowed = file_baseline.get(metric, 0)
+            if actual > allowed:
+                first_line = occur_lines[0]
+                lines_csv = ", ".join(str(n) for n in occur_lines)
+                findings.append(
+                    f"{rel}:{first_line}: ratchet-{metric}: found {actual} > baseline {allowed} (lines: {lines_csv})"
+                )
     return findings
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Scan her/src for static architectural invariant violations.")
+    parser = argparse.ArgumentParser(description="Scan her/src and her-memory/src for static invariant violations.")
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root directory")
+    parser.add_argument(
+        "--update-ratchet",
+        action="store_true",
+        help="Recompute and write scripts/invariants-ratchet.json from current non-test sources",
+    )
     args = parser.parse_args(argv)
+    resolved_root = args.root.resolve()
 
-    findings = scan_repository(args.root.resolve())
+    if args.update_ratchet:
+        ratchet_path = write_ratchet(resolved_root)
+        print(f"Updated ratchet: {ratchet_path.relative_to(resolved_root).as_posix()}")
+
+    findings = scan_repository(resolved_root)
     for finding in findings:
         print(finding)
     print(f"Invariant scan: {len(findings)} findings")
