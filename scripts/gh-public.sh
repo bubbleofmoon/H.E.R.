@@ -6,11 +6,11 @@
 #   scripts/gh-public.sh --body-file note.md issue create --repo bubbleofmoon/H.E.R. \
 #       --title "Ticket 166" --label windows
 #
-# Supported: `gh issue create|comment` and `gh pr create|comment`, one body file given with
+# Supported: `gh issue create|comment` and `gh pr create|comment|edit`, one body file given with
 # --body-file (every --body-file in the call must name that same existing regular file), a
 # repository selector (--repo, --repo=, -R, -R=, -R<attached>) that must name the public
-# repository, a --title (required for create), optional --draft (for `pr create` only), and
-# any number of --label values. Everything else is
+# repository, a --title (required for create, optional for `pr edit`), optional --draft (for `pr create` only), and
+# any number of --label values (for create/comment). Everything else is
 # refused before anything runs: a body typed on the command line, a body on stdin, a second
 # body file, -F/-f fields, attachments, --web, --editor, --fill, any other command and any
 # other repository. The text of a title or a label is scanned like the body, because it is
@@ -100,7 +100,11 @@ while [ $index -lt $# ]; do
       if [ -z "$command_word" ]; then
         case "$token" in issue | pr) command_word=$token ;; *) refuse unsupported-command "$index" ;; esac
       elif [ -z "$subcommand" ]; then
-        case "$token" in create | comment) subcommand=$token ;; *) refuse unsupported-command "$index" ;; esac
+        case "$token" in
+          create | comment) subcommand=$token ;;
+          edit) [ "$command_word" = 'pr' ] || refuse unsupported-command "$index"; subcommand=$token ;;
+          *) refuse unsupported-command "$index" ;;
+        esac
       else
         case "$token" in '' | *[!0-9]*) refuse unsupported-argument "$index" ;; esac
         [ -z "$number" ] || refuse unsupported-argument "$index"
@@ -146,8 +150,15 @@ done
 if [ "$draft_seen" -gt 0 ] && { [ "$command_word" != 'pr' ] || [ "$subcommand" != 'create' ]; }; then
   refuse unsupported-argument 0
 fi
+if [ "$subcommand" = 'edit' ]; then
+  i=0
+  while [ $i -lt ${#field_names[@]} ]; do
+    [ "${field_names[$i]}" != 'label' ] || refuse unsupported-argument 0
+    i=$((i + 1))
+  done
+fi
 case "$subcommand" in
-  comment) [ -n "$number" ] || refuse unsupported-argument 0 ;;
+  comment | edit) [ -n "$number" ] || refuse unsupported-argument 0 ;;
   create) [ -z "$number" ] || refuse unsupported-argument 0
     [ -n "$title_text" ] || refuse missing-title 0 ;;      # gh would prompt for an unscanned title
 esac

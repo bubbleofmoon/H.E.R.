@@ -8,7 +8,9 @@ Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 core
 2. Implement directly or via Antigravity subagents (`docs/agents/implementer-protocol.md`), test-first (`tdd` / `diagnosing-bugs`).
 3. Gate every diff with two-axis `code-review`: Standards (`CODING_STANDARDS.md` via `research` subagent) + Spec/Rust-contract (separate `research` subagent with `Model: "pro"`), plus optional Codex second review when needed.
 4. For `her-ui/` edits, run `npm --prefix her-ui run typecheck`, `npm --prefix her-ui run build` (persist `ui-build.log`), inline-style `git grep`, `python scripts/check-repo.py --eol-base origin/main`, and `python scripts/scan-public.py --root .`.
-5. Merge `origin/main` (`python -I scripts/merge-check.py` with no flags during an active `MERGE_HEAD` merge; `--ours`/`--theirs`/`--base` only post-merge), push cleanly, open PR via `scripts/gh-public.ps1` from the branch worktree (no `--base`/`--head`), wait via `scripts/ci-wait.py`, run required native/elevated checks via `scripts/cargo-slot.ps1`, dispatch `quick.yml` (`os=windows`, `target=unit` or the touched test target) pre-merge whenever a PR edits `#[cfg(windows)]` code, subprocess/CLI spawn fixtures, or poll-timing unit tests, merge, remove both the worktree (`C:/her-wt/<n>`) and target directory (`C:/her-targets/<n>`), and close issue.
+5. Merge `origin/main` (`python -I scripts/merge-check.py` with no flags during an active `MERGE_HEAD` merge; `--ours`/`--theirs`/`--base` only post-merge), push cleanly, open PR via `scripts/gh-public.ps1` from the branch worktree (no `--base`/`--head`), and wait via `scripts/ci-wait.py`.
+6. Run required native/elevated checks via `scripts/cargo-slot.ps1`, and dispatch `quick.yml` (`os=windows`, using `python -I scripts/ci/affected-targets.py --base origin/main --windows-only` or `unit` / touched target) pre-merge whenever a PR edits `#[cfg(windows)]` code, subprocess/CLI spawn fixtures, wake/settings defaults, or poll-timing tests.
+7. Merge on green gates, remove both `C:/her-wt/<n>` and `C:/her-targets/<n>`, close the issue, and verify the `main` push `checks.yml` run via `scripts/ci-wait.py --workflow checks.yml --event push --sha <merge sha>`.
 
 ## Model and review routing
 
@@ -24,7 +26,7 @@ Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 core
 ## Staged tracks (`implement-spec`)
 
 - Staged multi-ticket track specs and the index live at `C:/her-vault/.scratch/tracks/INDEX.md` (`<NN>-<slug>/spec.md`).
-- When picking up a track with `implement-spec`: cut integration branch `her/<track-slug>` from `origin/main` in `C:/her-wt/<track-slug>`, run per-ticket implementer subagents in sibling worktrees (`tdd`), merge into the integration branch, gate with two-axis `code-review`, open PR via `scripts/gh-public.ps1` (`Refs #...`), wait via `scripts/ci-wait.py`, merge on green `checks.yml`, clean worktrees, and close each resolved issue via `scripts/gh-public.ps1` + `gh issue close`.
+- When picking up a track with `implement-spec`: cut integration branch `her/<track-slug>` from `origin/main` in `C:/her-wt/<track-slug>`, run per-ticket implementer subagents in sibling worktrees (`tdd`; parallel wave implementers can commit on their ticket branches and leave merging into the moving integration branch to the coordinator's ordered merge sequence to avoid redundant rebuilds), merge into the integration branch, gate with two-axis `code-review`, open PR via `scripts/gh-public.ps1` (`Refs #...`), wait via `scripts/ci-wait.py`, merge on green `checks.yml` (then verify the `main` push run), clean worktrees, and close each resolved issue via `scripts/gh-public.ps1` + `gh issue close`.
 
 ## Native checks
 

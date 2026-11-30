@@ -444,7 +444,7 @@ impl Rig {
             "harness": {"model": "ticket11-model", "summaries": false, "fallbacks": []},
             "snowluma": {"accessToken": ONEBOT_TOKEN, "httpUrl": ob_url, "wsUrl": ws_url},
             "socialV2": {
-                "wake": {"batchWindowMs": 1000, "maxWakePerMinute": 30, "maxWakePerHour": 100},
+                "wake": {"batchWindowMs": 1000, "maxWakePerMinute": 30, "maxWakePerHour": 100, "directedMaxWakePerMinute": 30, "directedMaxWakePerHour": 100},
                 "social": {"skipProbability": 0.0},
                 "tools": {"sendMessage": true, "getPrompt": true},
                 "sticker": {"enabled": false},

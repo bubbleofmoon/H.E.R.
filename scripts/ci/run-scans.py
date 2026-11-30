@@ -30,6 +30,8 @@ HEAVY_TEST_SUITES: tuple[str, ...] = (
 )
 
 FAST_TEST_SUITES: tuple[str, ...] = (
+    "test_affected_targets.py",
+    "test_check_invariants.py",
     "test_check_repo.py",
     "test_ci_suite.py",
     "test_codex_task.py",
@@ -45,6 +47,7 @@ TEST_SUITES: tuple[str, ...] = HEAVY_TEST_SUITES + FAST_TEST_SUITES
 SUITES: tuple[str, ...] = (
     *(f"scripts/tests/{name}" for name in HEAVY_TEST_SUITES),
     "scripts/check-repo.py",
+    "scripts/check-invariants.py",
     *(f"scripts/tests/{name}" for name in FAST_TEST_SUITES),
 )
 
@@ -222,8 +225,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--timeout must be > 0")
 
     problems = check_completeness(ROOT)
-    if not (ROOT / "scripts" / "check-repo.py").is_file():
-        problems.append("scripts/check-repo.py: missing on disk")
+    for required_script in ("scripts/check-repo.py", "scripts/check-invariants.py"):
+        if not (ROOT / required_script).is_file():
+            problems.append(f"{required_script}: missing on disk")
     if problems:
         print("\n".join(problems), file=sys.stderr, flush=True)
         return 2

@@ -19,7 +19,7 @@ checkout does not excuse a dirty branch, tag or ancestor, and a clean tree does 
 dirty commit or annotated-tag message. Every issue, comment or pull-request body
 goes through `scripts/gh-public.ps1` or `scripts/gh-public.sh`, which scan the body file and
 any published title or label and call `gh` only when all of it is clean; they accept only
-`gh issue|pr create|comment` on the public repository with one real body-file option, and
+`gh issue create|comment` and `gh pr create|comment|edit` on the public repository with one real body-file option, and
 refuse an inline body, a stdin body, a second body file, `-F`/`-f` fields, attachments,
 `--web`, `--editor`, `--fill` and any other command. The arguments are parsed once and an
 option keeps its own value, so a title that looks like a flag (`--title --body-file=notes.md`)
