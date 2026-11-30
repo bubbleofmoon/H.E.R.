@@ -65,9 +65,12 @@ export const BehaviorParamsTab: React.FC = () => {
   const statusDetailRef = useRef<StatusDetail | null>(null);
   const modeDraftRef = useRef(modeDraft);
   const presetDraftRef = useRef(presetDraft);
-  statusDetailRef.current = statusDetail;
-  modeDraftRef.current = modeDraft;
-  presetDraftRef.current = presetDraft;
+
+  useEffect(() => {
+    statusDetailRef.current = statusDetail;
+    modeDraftRef.current = modeDraft;
+    presetDraftRef.current = presetDraft;
+  }, [statusDetail, modeDraft, presetDraft]);
 
   const loadRuntimeState = useCallback(
     async (opts?: { preserveDrafts?: boolean }) => {
@@ -127,8 +130,14 @@ export const BehaviorParamsTab: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadRuntimeState({ preserveDrafts: false });
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadRuntimeState({ preserveDrafts: false });
+      }
+    });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
     };
   }, [loadRuntimeState]);
@@ -350,7 +359,7 @@ export const BehaviorParamsTab: React.FC = () => {
               disabled={loadingRuntime}
               onClick={() => void loadRuntimeState({ preserveDrafts: true })}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingRuntime ? 'animate-spin' : ''}`} />
               刷新状态
             </Button>
           }
@@ -391,10 +400,14 @@ export const BehaviorParamsTab: React.FC = () => {
 
               {modeDraft === 'closed-agent' && (
                 <div>
-                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                  <label
+                    htmlFor="behavior-closed-agent-preset"
+                    className="mb-1 block text-[11px] text-[var(--text-muted)]"
+                  >
                     closed-agent 预设
                   </label>
                   <input
+                    id="behavior-closed-agent-preset"
                     type="text"
                     value={presetDraft}
                     disabled={savingMode || statusDetail === null}
@@ -538,7 +551,24 @@ export const BehaviorParamsTab: React.FC = () => {
           />
         </div>
         {toolSettings.length === 0 ? (
-          <EmptyState title="没有匹配的工具开关" description="尝试清空搜索词或切换状态筛选。" />
+          <EmptyState
+            title="没有匹配的工具开关"
+            description="尝试清空搜索词或切换状态筛选。"
+            action={
+              toolSearch || toolFilter !== 'all' ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setToolSearch('');
+                    setToolFilter('all');
+                  }}
+                >
+                  清空筛选
+                </Button>
+              ) : undefined
+            }
+          />
         ) : (
           <div className="grid gap-3 md:grid-cols-2">
             {toolSettings.map(renderSettingCardItem)}

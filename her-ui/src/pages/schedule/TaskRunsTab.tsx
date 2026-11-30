@@ -7,6 +7,7 @@ import {
   TaskRow,
   fetchTaskRunLog,
 } from '../../api/system';
+import { EmptyState, SkeletonRows } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import {
@@ -89,11 +90,17 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
       activeRunIdRef.current = null;
       logSeqRef.current += 1;
       logLastNRef.current = null;
-      setLogRunState('');
-      setLogLines([]);
-      setLogNextAfter(null);
-      setStdoutHidden(false);
-      return undefined;
+      let cancelled = false;
+      void Promise.resolve().then(() => {
+        if (cancelled || !tabMountedRef.current || activeRunIdRef.current !== null) return;
+        setLogRunState('');
+        setLogLines([]);
+        setLogNextAfter(null);
+        setStdoutHidden(false);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
 
     const targetRunId = expandedRunId;
@@ -102,11 +109,6 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
     logLastNRef.current = null;
     let pollingStopped = false;
     let pollTimer: number | null = null;
-
-    setLogRunState('');
-    setLogLines([]);
-    setLogNextAfter(null);
-    setStdoutHidden(false);
 
     const isStale = () =>
       pollingStopped ||
@@ -183,6 +185,12 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
     };
 
     void (async () => {
+      await Promise.resolve();
+      if (isStale()) return;
+      setLogRunState('');
+      setLogLines([]);
+      setLogNextAfter(null);
+      setStdoutHidden(false);
       try {
         const initRes = await fetchTaskRunLog(targetRunId, { limit: 200 });
         if (isStale() || initRes.runId !== targetRunId) return;
@@ -312,6 +320,7 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
           actions={
             <div className="flex flex-wrap items-center gap-2">
               <select
+                aria-label="按任务筛选运行记录"
                 value={taskFilter}
                 onChange={(e) => setTaskFilter(e.target.value)}
                 className="h-8 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
@@ -353,10 +362,22 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {runs.length === 0 ? (
+              {runsLoading && runs.length === 0 ? (
+                <SkeletonRows rows={4} cols={6} />
+              ) : runs.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                    {runsLoading ? '读取运行记录中…' : '暂无运行记录'}
+                  <td colSpan={6} className="p-4">
+                    <EmptyState
+                      title={taskFilter ? '当前任务暂无运行记录' : '暂无运行记录'}
+                      description={taskFilter ? '可清空任务筛选查看全部后台任务运行记录。' : undefined}
+                      action={
+                        taskFilter ? (
+                          <Button size="sm" variant="secondary" onClick={() => setTaskFilter('')}>
+                            清空筛选
+                          </Button>
+                        ) : undefined
+                      }
+                    />
                   </td>
                 </tr>
               ) : (

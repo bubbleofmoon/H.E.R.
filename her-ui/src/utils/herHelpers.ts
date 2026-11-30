@@ -2,6 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
+import {
+  containsRedactedMarker,
+  parseSafePositiveIntToken,
+  unicodeScalarLength,
+  utf8ByteLength,
+  validateSettingDraft,
+} from './settingValidation';
+
+export { unicodeScalarLength, utf8ByteLength };
 
 export const INPUT_CLASS =
   'w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50';
@@ -67,19 +76,6 @@ export function localizeSettingItem(item: SettingItemView): SettingItemView {
   };
 }
 
-function containsRedactedMarker(value: unknown): boolean {
-  if (typeof value === 'string') {
-    return value.includes('[REDACTED]');
-  }
-  if (Array.isArray(value)) {
-    return value.some(containsRedactedMarker);
-  }
-  if (value && typeof value === 'object') {
-    return Object.values(value as Record<string, unknown>).some(containsRedactedMarker);
-  }
-  return false;
-}
-
 export function normalizeEndpointDraftValue(
   item: Pick<SettingItemView, 'key' | 'kind'> | undefined,
   rawValue: unknown,
@@ -98,6 +94,21 @@ export function parseSettingDraftForSave(item: SettingItemView | undefined, rawV
   if (!item) return rawValue;
   if (item.kind.type === 'model endpoint' || item.key === MODEL_ENDPOINT_KEY) {
     return normalizeEndpointDraftValue(item, rawValue);
+  }
+  if (
+    (item.kind.type === 'integer' ||
+      item.kind.type === 'number' ||
+      item.kind.type === 'probability') &&
+    typeof rawValue === 'string'
+  ) {
+    const trimmed = rawValue.trim();
+    if (!trimmed) return rawValue;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : rawValue;
+  }
+  if (item.kind.type === 'owner id' && typeof rawValue === 'string') {
+    const parsed = parseSafePositiveIntToken(rawValue.trim());
+    return parsed !== null ? parsed : rawValue;
   }
   if (item.kind.type === 'route list') {
     let resolved: unknown = rawValue;
@@ -120,18 +131,69 @@ export function parseSettingDraftForSave(item: SettingItemView | undefined, rawV
     }
     return resolved;
   }
-  if ((item.kind.type === 'id list' || item.kind.type === 'conversation list') && typeof rawValue === 'string') {
+  if (item.kind.type === 'id list' && typeof rawValue === 'string') {
+    return rawValue
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((token) => parseSafePositiveIntToken(token) ?? token);
+  }
+  if (item.kind.type === 'conversation list' && typeof rawValue === 'string') {
     return rawValue
       .split(/[\s,]+/)
       .map((s) => s.trim())
       .filter(Boolean);
   }
+  if (item.kind.type === 'route tokens') {
+    let resolved: unknown = rawValue;
+    if (typeof rawValue === 'string') {
+      const text = rawValue.trim();
+      if (!text) {
+        throw new Error('请输入合法的 JSON 对象（如 {}）');
+      }
+      try {
+        resolved = JSON.parse(text);
+      } catch {
+        throw new Error('上下文窗口配置必须是合法的 JSON 对象 {...}');
+      }
+    }
+    if (!resolved || typeof resolved !== 'object' || Array.isArray(resolved)) {
+      throw new Error('上下文窗口配置必须是路由 ID 到整数的 JSON 对象 {...}');
+    }
+    return resolved;
+  }
   return rawValue;
+}
+
+export function isSettingDraftDirty(item: SettingItemView, draftValue: unknown): boolean {
+  if (draftValue === undefined) return false;
+  if (item.redacted && item.kind.type === 'route list') {
+    return typeof draftValue === 'string' ? draftValue.trim().length > 0 : true;
+  }
+  if (item.kind.type === 'route tokens') {
+    try {
+      return !settingValuesEqual(parseSettingDraftForSave(item, draftValue), item.value);
+    } catch {
+      return true;
+    }
+  }
+  if (
+    item.kind.type === 'id list' ||
+    item.kind.type === 'conversation list' ||
+    item.kind.type === 'integer' ||
+    item.kind.type === 'number' ||
+    item.kind.type === 'probability' ||
+    item.kind.type === 'owner id'
+  ) {
+    return !settingValuesEqual(parseSettingDraftForSave(item, draftValue), item.value);
+  }
+  return !settingValuesEqual(draftValue, item.value);
 }
 
 export interface ExtraDirtySource {
   count: number;
   label: string;
+  hasValidationErrors?: boolean;
   prepareSave?: () => ((resolvedEndpoint?: string | null) => Promise<void>) | null;
   onSave: (resolvedEndpoint?: string | null) => Promise<void>;
   onDiscard: () => void;
@@ -162,16 +224,28 @@ export function utf16Length(value: string): number {
   return value.length;
 }
 
+function hasControlOrLineSeparator(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isSingleLineWithin(value: string, maxUnits: number): boolean {
-  return !/[\u0000-\u001F\u007F\u2028\u2029]/.test(value) && utf16Length(value) <= maxUnits;
+  return !hasControlOrLineSeparator(value) && utf16Length(value) <= maxUnits;
 }
 
-export function unicodeScalarLength(value: string): number {
-  return Array.from(value).length;
-}
-
-export function utf8ByteLength(value: string): number {
-  return new TextEncoder().encode(value).length;
+export function useLatestCallback<Args extends unknown[], R>(
+  fn: (...args: Args) => R,
+): (...args: Args) => R {
+  const fnRef = useRef(fn);
+  useEffect(() => {
+    fnRef.current = fn;
+  });
+  return useCallback((...args: Args) => fnRef.current(...args), []);
 }
 
 function normalizeForSettingCompare(value: unknown): unknown {
@@ -215,16 +289,20 @@ export function useSettingsDrafts(
   const { resetSetting, openConfirm, pushToast, refreshLiveData, setDirtyEntry } = useConsole();
   const [drafts, setDrafts] = useState<Record<string, unknown>>({});
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const mountedRef = useRef(true);
   const itemsRef = useRef(items);
-  itemsRef.current = items;
   const activeEndpointRef = useRef(options.activeEndpoint);
-  activeEndpointRef.current = options.activeEndpoint;
   const draftRevRef = useRef<Record<string, number>>({});
   const manageDirtyBar = options.manageDirtyBar !== false;
   const extraDirty = options.extraDirty ?? null;
   const onSettledRef = useRef(options.onSettled);
-  onSettledRef.current = options.onSettled;
+
+  useEffect(() => {
+    itemsRef.current = items;
+    activeEndpointRef.current = options.activeEndpoint;
+    onSettledRef.current = options.onSettled;
+  }, [items, options.activeEndpoint, options.onSettled]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -241,21 +319,26 @@ export function useSettingsDrafts(
       Object.entries(drafts)
         .filter(([key, val]) => {
           const item = items.find((s) => s.key === key);
-          if (!item) return false;
-          if (item.redacted && item.kind.type === 'route list') {
-            return typeof val === 'string' ? val.trim().length > 0 : true;
-          }
-          if (
-            (item.kind.type === 'id list' || item.kind.type === 'conversation list') &&
-            typeof val === 'string'
-          ) {
-            return !settingValuesEqual(parseSettingDraftForSave(item, val), item.value);
-          }
-          return !settingValuesEqual(val, item.value);
+          return item ? isSettingDraftDirty(item, val) : false;
         })
         .map(([key]) => key),
     [drafts, items],
   );
+
+  const validationErrors = useMemo(() => {
+    const errors: Record<string, string> = {};
+    for (const key of dirtyKeys) {
+      const item = items.find((s) => s.key === key);
+      if (!item) continue;
+      const err = validateSettingDraft(item, drafts[key]);
+      if (err) {
+        errors[key] = err;
+      }
+    }
+    return errors;
+  }, [dirtyKeys, drafts, items]);
+
+  const hasValidationErrors = Object.keys(validationErrors).length > 0;
 
   const setDraft = useCallback((key: string, value: unknown) => {
     draftRevRef.current[key] = (draftRevRef.current[key] ?? 0) + 1;
@@ -288,7 +371,11 @@ export function useSettingsDrafts(
         confirm: boolean;
         item?: SettingItemView;
       }[],
-      captured?: { initialEndpoint: string | null; defaultEndpoint: string | null },
+      captured?: {
+        initialEndpoint: string | null;
+        defaultEndpoint: string | null;
+        suppressErrorToast?: boolean;
+      },
     ): Promise<{ saved: number; failed: string[]; resolvedEndpoint?: string | null }> => {
       if (snapshots.length === 0) {
         return { saved: 0, failed: [] };
@@ -315,6 +402,17 @@ export function useSettingsDrafts(
         expectedEndpoint?: string;
       }) => {
         try {
+          if (item) {
+            const validationError = validateSettingDraft(item, value);
+            if (validationError) {
+              return {
+                key,
+                rev,
+                ok: false as const,
+                error: `${key}: ${validationError}`,
+              };
+            }
+          }
           const parsedValue = parseSettingDraftForSave(item, value);
           const isClearedEndpoint =
             (item?.kind.type === 'model endpoint' || key === MODEL_ENDPOINT_KEY) &&
@@ -356,7 +454,9 @@ export function useSettingsDrafts(
         const epOutcome = await saveOne(endpointEntry);
         outcomes.push(epOutcome);
         if (!epOutcome.ok) {
-          pushToast(`部分${labelPrefix}保存失败：${epOutcome.error}`, 'danger');
+          if (!captured?.suppressErrorToast) {
+            pushToast(`部分${labelPrefix}保存失败：${epOutcome.error}`, 'danger');
+          }
           return { saved: 0, failed: [epOutcome.error], resolvedEndpoint };
         }
         resolvedEndpoint =
@@ -427,7 +527,9 @@ export function useSettingsDrafts(
       }
 
       if (failed.length > 0) {
-        pushToast(`部分${labelPrefix}保存失败：${failed[0]}`, 'danger');
+        if (!captured?.suppressErrorToast) {
+          pushToast(`部分${labelPrefix}保存失败：${failed[0]}`, 'danger');
+        }
       } else if (warnings.length > 0) {
         pushToast(
           `已保存 ${savedEntries.length} 项${labelPrefix}（写回警告：${warnings.join('；')}）`,
@@ -453,6 +555,18 @@ export function useSettingsDrafts(
     }> => {
       if (dirtyKeys.length === 0) {
         return { saved: 0, failed: [] };
+      }
+      const invalidMessages: string[] = [];
+      for (const key of dirtyKeys) {
+        const item = itemsRef.current.find((s) => s.key === key);
+        const err = item ? validateSettingDraft(item, drafts[key]) : null;
+        if (err) {
+          invalidMessages.push(`${key}: ${err}`);
+        }
+      }
+      if (invalidMessages.length > 0) {
+        pushToast(`存在无效设置草稿：${invalidMessages[0]}`, 'warn');
+        return { saved: 0, failed: invalidMessages };
       }
       const capturedEndpoint: string | null =
         activeEndpointRef.current !== undefined
@@ -483,8 +597,12 @@ export function useSettingsDrafts(
               const batch = await executeSaveBatch(snapshots, {
                 initialEndpoint: capturedEndpoint,
                 defaultEndpoint: capturedDefaultEndpoint,
+                suppressErrorToast: true,
               });
-              if (batch.failed.length === 0 && afterExtraSave) {
+              if (batch.failed.length > 0) {
+                throw new Error(batch.failed.join('；'));
+              }
+              if (afterExtraSave) {
                 await afterExtraSave(batch.resolvedEndpoint);
               }
             } finally {
@@ -499,7 +617,7 @@ export function useSettingsDrafts(
         defaultEndpoint: capturedDefaultEndpoint,
       });
     },
-    [dirtyKeys, drafts, executeSaveBatch, openConfirm],
+    [dirtyKeys, drafts, executeSaveBatch, openConfirm, pushToast],
   );
 
   useEffect(() => {
@@ -516,7 +634,9 @@ export function useSettingsDrafts(
       setDirtyEntry({
         count: totalCount,
         label,
+        hasValidationErrors: hasValidationErrors || Boolean(extraDirty?.hasValidationErrors),
         onSave: async () => {
+          if (savingRef.current) return;
           const runExtra = extraDirty?.prepareSave
             ? extraDirty.prepareSave()
             : extraDirty && extraDirty.count > 0
@@ -525,6 +645,7 @@ export function useSettingsDrafts(
           if (extraDirty?.prepareSave && !runExtra) {
             return;
           }
+          savingRef.current = true;
           if (mountedRef.current) setSaving(true);
           try {
             let resolvedEndpoint: string | null | undefined;
@@ -539,6 +660,7 @@ export function useSettingsDrafts(
               await runExtra(resolvedEndpoint);
             }
           } finally {
+            savingRef.current = false;
             if (mountedRef.current) setSaving(false);
           }
         },
@@ -550,7 +672,16 @@ export function useSettingsDrafts(
     } else {
       setDirtyEntry(null);
     }
-  }, [manageDirtyBar, dirtyKeys.length, labelPrefix, extraDirty, setDirtyEntry, saveAll, discardAll]);
+  }, [
+    manageDirtyBar,
+    dirtyKeys.length,
+    hasValidationErrors,
+    labelPrefix,
+    extraDirty,
+    setDirtyEntry,
+    saveAll,
+    discardAll,
+  ]);
 
   const handleReset = useCallback(
     (key: string) => {
@@ -583,7 +714,7 @@ export function useSettingsDrafts(
               return next;
             });
           } catch (err) {
-            pushToast(formatErrorMessage(err, `恢复 ${key} 默认值失败`), 'danger');
+            throw new Error(formatErrorMessage(err, `恢复 ${key} 默认值失败`));
           } finally {
             if (mountedRef.current) setSaving(false);
           }
@@ -596,6 +727,8 @@ export function useSettingsDrafts(
   return {
     drafts,
     dirtyKeys,
+    validationErrors,
+    hasValidationErrors,
     saving,
     setDraft,
     clearDraft,

@@ -6,6 +6,7 @@ Run: python -I scripts/tests/test_check_invariants.py
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -31,6 +32,12 @@ class InvariantCheckTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="check-invariants-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         (self.tmp / "her" / "src" / "settings" / "registry").mkdir(parents=True)
+        (self.tmp / "her-memory" / "src").mkdir(parents=True)
+        (self.tmp / "scripts").mkdir(parents=True)
+
+    def write_ratchet(self, data: dict):
+        path = self.tmp / "scripts" / "invariants-ratchet.json"
+        path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
     def write_src(self, rel: str, content: str):
         path = self.tmp / rel
@@ -136,6 +143,234 @@ class InvariantCheckTests(unittest.TestCase):
         self.assertEqual(len(findings), 2, joined)
         self.assertIn("her/src/bleed.rs:5: mode-string-comparison:", joined)
         self.assertIn("her/src/bleed.rs:13: owner-qq-direct-read:", joined)
+
+    def test_ratchet_baseline_pass_and_count_reduction(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/a.rs",
+            "\n".join([
+                "fn f(x: Option<i32>, y: Result<i32, ()>) -> i32 {",
+                "    x.unwrap() + y.expect(\"ok\") + x.unwrap()",
+                "}",
+            ]) + "\n",
+        )
+        self.write_src(
+            "her-memory/src/b.rs",
+            "fn g() {\n    unsafe { std::hint::unreachable_unchecked() }\n}\n",
+        )
+        self.write_ratchet({
+            "her/src/a.rs": {"unwrap": 2, "expect": 1, "undocumented_unsafe": 0},
+            "her-memory/src/b.rs": {"unwrap": 0, "expect": 0, "undocumented_unsafe": 1},
+        })
+        self.assertEqual(mod.scan_repository(self.tmp), [])
+
+        # Lowering counts below baseline (including to 0) passes without updating baseline yet.
+        self.write_src("her/src/a.rs", "fn f(x: Option<i32>) -> i32 { x.unwrap() }\n")
+        self.write_src("her-memory/src/b.rs", "fn g() {}\n")
+        self.assertEqual(mod.scan_repository(self.tmp), [])
+
+    def test_ratchet_count_increase_fails_with_file_line_and_metric(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/a.rs",
+            "\n".join([
+                "fn f(x: Option<i32>, y: Result<i32, ()>) -> i32 {",
+                "    let a = x.unwrap();",
+                "    let b = x.unwrap();",
+                "    let c = y.expect(\"e1\");",
+                "    let d = y.expect(\"e2\");",
+                "    a + b + c + d",
+                "}",
+            ]) + "\n",
+        )
+        self.write_src(
+            "her-memory/src/b.rs",
+            "\n".join([
+                "fn g() {",
+                "    unsafe { }",
+                "    unsafe { }",
+                "}",
+            ]) + "\n",
+        )
+        self.write_ratchet({
+            "her/src/a.rs": {"unwrap": 1, "expect": 1, "undocumented_unsafe": 0},
+            "her-memory/src/b.rs": {"unwrap": 0, "expect": 0, "undocumented_unsafe": 1},
+        })
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertEqual(len(findings), 3, joined)
+        self.assertIn("her/src/a.rs:", joined)
+        self.assertIn("unwrap", joined)
+        self.assertIn("2", joined)
+        self.assertIn("1", joined)
+        self.assertIn("expect", joined)
+        self.assertIn("her-memory/src/b.rs:", joined)
+        self.assertIn("undocumented_unsafe", joined)
+        # Line numbers of the offending occurrences must be surfaced.
+        self.assertRegex(joined, r"her/src/a\.rs:2\b|her/src/a\.rs:.*2, 3")
+        self.assertRegex(joined, r"her-memory/src/b\.rs:2\b|her-memory/src/b\.rs:.*2, 3")
+
+        done = subprocess.run(
+            [sys.executable, "-I", str(CHECK_SCRIPT), "--root", str(self.tmp)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+
+    def test_unlisted_file_and_missing_ratchet_treat_baseline_as_zero(self):
+        mod = load_module()
+        self.write_src("her/src/new_mod.rs", "fn f(x: Option<i32>) -> i32 { x.unwrap() }\n")
+        self.write_src("her-memory/src/new_mem.rs", "fn g(x: Option<i32>) -> i32 { x.expect(\"boom\") }\n")
+        self.write_src("her/src/new_unsafe.rs", "fn h() { unsafe { } }\n")
+
+        # Without invariants-ratchet.json (default 0 for all files)
+        findings_no_file = mod.scan_repository(self.tmp)
+        self.assertEqual(len(findings_no_file), 3, findings_no_file)
+
+        # With invariants-ratchet.json present, unlisted files still default to 0
+        self.write_ratchet({"her/src/other.rs": {"unwrap": 5, "expect": 0, "undocumented_unsafe": 0}})
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertEqual(len(findings), 3, joined)
+        self.assertIn("her/src/new_mod.rs:1:", joined)
+        self.assertIn("unwrap", joined)
+        self.assertIn("her-memory/src/new_mem.rs:1:", joined)
+        self.assertIn("expect", joined)
+        self.assertIn("her/src/new_unsafe.rs:1:", joined)
+        self.assertIn("undocumented_unsafe", joined)
+
+    def test_safety_comment_exempts_unsafe_within_five_preceding_lines_or_same_line(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/ok_safety.rs",
+            "\n".join([
+                "fn same_line() {",
+                "    unsafe { } // SAFETY: same line",
+                "}",
+                "fn one_above() {",
+                "    // SAFETY: one line above",
+                "    unsafe { }",
+                "}",
+                "fn five_above() {",
+                "    // SAFETY: five lines above",
+                "    let a = 1;",
+                "    let b = 2;",
+                "    let c = 3;",
+                "    let d = 4;",
+                "    unsafe { let _ = a + b + c + d; }",
+                "}",
+                "fn block_comment() {",
+                "    /* SAFETY: block comment */",
+                "    unsafe { }",
+                "}",
+            ]) + "\n",
+        )
+        self.assertEqual(mod.scan_repository(self.tmp), [])
+
+        self.write_src(
+            "her/src/bad_safety.rs",
+            "\n".join([
+                "fn six_above() {",
+                "    // SAFETY: too far away",
+                "    let a = 1;",
+                "    let b = 2;",
+                "    let c = 3;",
+                "    let d = 4;",
+                "    let e = 5;",
+                "    unsafe { let _ = a + b + c + d + e; }",
+                "}",
+                "fn string_spoof() {",
+                "    let _ = \"SAFETY: not a comment\";",
+                "    unsafe { }",
+                "}",
+            ]) + "\n",
+        )
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertEqual(len(findings), 1, joined)
+        self.assertIn("her/src/bad_safety.rs:", joined)
+        self.assertIn("undocumented_unsafe", joined)
+        self.assertIn("2", joined)
+
+    def test_ratchet_ignores_cfg_test_test_files_comments_and_string_literals(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/clean_ratchet.rs",
+            "\n".join([
+                "// x.unwrap(); y.expect(\"a\"); unsafe { }",
+                "/* multi.unwrap() line.expect(\"b\") unsafe { } */",
+                "fn prod() -> &'static str {",
+                "    let _a = \"foo.unwrap() bar.expect(\\\"c\\\") unsafe { }\";",
+                "    let _b = r#\"raw.unwrap() raw.expect(\"d\") unsafe { }\"#;",
+                "    let _c = b\"bytes.unwrap()\";",
+                "    let _d = br#\"rawbytes.expect(\"e\") unsafe { }\"#;",
+                "    let _e = ['\"', '\\'', '{'];",
+                "    \"ok\"",
+                "}",
+                "#[cfg(test)]",
+                "mod tests {",
+                "    #[test]",
+                "    fn test_only() {",
+                "        Some(1).unwrap();",
+                "        Ok::<_, ()>(1).expect(\"ok\");",
+                "        unsafe { }",
+                "    }",
+                "}",
+            ]) + "\n",
+        )
+        self.write_src("her/src/foo_tests.rs", "fn t() { Some(1).unwrap(); unsafe { } }\n")
+        self.write_src("her-memory/src/bar_tests.rs", "fn t() { Some(1).expect(\"x\"); unsafe { } }\n")
+        self.write_src("her/src/tests/sub.rs", "fn t() { Some(1).unwrap(); }\n")
+        self.write_src("her-memory/src/tests/sub.rs", "fn t() { unsafe { } }\n")
+        self.assertEqual(mod.scan_repository(self.tmp), [])
+
+    def test_update_ratchet_writes_sorted_non_zero_baseline_and_omits_zeroes(self):
+        self.write_src("her/src/clean.rs", "fn ok() -> i32 { 1 }\n")
+        self.write_src("her/src/z_mod.rs", "fn f(x: Option<i32>) -> i32 { x.unwrap() }\n")
+        self.write_src(
+            "her-memory/src/a_mem.rs",
+            "fn g(x: Option<i32>) -> i32 { unsafe { } x.expect(\"m\") }\n",
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", str(CHECK_SCRIPT), "--root", str(self.tmp), "--update-ratchet"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+        ratchet_path = self.tmp / "scripts" / "invariants-ratchet.json"
+        self.assertTrue(ratchet_path.is_file())
+        data = json.loads(ratchet_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            list(data.keys()),
+            ["her-memory/src/a_mem.rs", "her/src/z_mod.rs"],
+        )
+        self.assertNotIn("her/src/clean.rs", data)
+        self.assertEqual(
+            data["her-memory/src/a_mem.rs"],
+            {"unwrap": 0, "expect": 1, "undocumented_unsafe": 1},
+        )
+        self.assertEqual(
+            data["her/src/z_mod.rs"],
+            {"unwrap": 1, "expect": 0, "undocumented_unsafe": 0},
+        )
+
+        verify = subprocess.run(
+            [sys.executable, "-I", str(CHECK_SCRIPT), "--root", str(self.tmp)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.assertIn("Invariant scan: 0 findings", verify.stdout)
 
 
 if __name__ == "__main__":

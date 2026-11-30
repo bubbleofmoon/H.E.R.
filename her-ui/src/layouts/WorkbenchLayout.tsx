@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Archive,
   ArrowUpCircle,
@@ -13,11 +13,12 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import { NAV_GROUPS, NAV_ITEMS } from '../catalog/navigation';
+import { NAV_GROUPS, NAV_ITEMS, PageId } from '../catalog/navigation';
 import { useConsole } from '../stores/consoleStore';
 import { NavIcon } from '../components/NavIcons';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { InspectorDrawer } from '../components/InspectorDrawer';
-import { Badge, QqLoginBar } from '../components/Primitives';
+import { Badge, QqLoginBar, ReconnectBanner } from '../components/Primitives';
 
 export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
@@ -38,12 +39,8 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
     signOut,
   } = useConsole();
 
-  const [showLegacy, setShowLegacy] = useState(page === 'legacy');
-  useEffect(() => {
-    if (page === 'legacy') {
-      setShowLegacy(true);
-    }
-  }, [page]);
+  const [legacyToggled, setLegacyToggled] = useState<{ forPage: PageId; open: boolean } | null>(null);
+  const showLegacy = legacyToggled?.forPage === page ? legacyToggled.open : page === 'legacy';
   const firstConversationId = conversations[0]?.key ?? 'private:owner';
 
   const sidebarContent = (
@@ -76,6 +73,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
                   <button
                     key={item.id}
                     type="button"
+                    aria-current={active ? 'page' : undefined}
                     onClick={() => navigate(item.id)}
                     className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-[12px] transition-colors ${
                       active
@@ -97,7 +95,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
         <button
           type="button"
           aria-expanded={showLegacy}
-          onClick={() => setShowLegacy((v) => !v)}
+          onClick={() => setLegacyToggled({ forPage: page, open: !showLegacy })}
           className={`flex w-full items-center justify-between rounded px-2 py-1 text-[11.5px] ${
             page === 'legacy'
               ? 'font-semibold text-[var(--accent)]'
@@ -118,6 +116,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
           <div className="mt-1 pl-2">
             <button
               type="button"
+              aria-current={page === 'legacy' ? 'page' : undefined}
               onClick={() => navigate('legacy')}
               className={`flex w-full items-center justify-between rounded px-2 py-1.5 text-[11.5px] transition-colors ${
                 page === 'legacy'
@@ -145,11 +144,18 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
           <div className="w-[210px] border-r border-[var(--border-hairline)] shadow-2xl">
             {sidebarContent}
           </div>
-          <div className="flex-1 bg-black/40" onClick={() => setNavDrawerOpen(false)} />
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="关闭菜单"
+            className="flex-1 bg-black/40"
+            onClick={() => setNavDrawerOpen(false)}
+          />
         </div>
       )}
 
       <div className="flex min-w-0 flex-1 flex-col">
+        <ReconnectBanner />
         <QqLoginBar />
 
         <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5">
@@ -239,7 +245,15 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
         </header>
 
         <main className="flex-1 overflow-y-auto px-4 py-4 pb-20 sm:px-6">
-          <div className="mx-auto max-w-6xl">{children}</div>
+          <div className="mx-auto max-w-6xl">
+            <ErrorBoundary
+              scope="page"
+              resetKey={page}
+              onGoOverview={() => navigate('overview')}
+            >
+              {children}
+            </ErrorBoundary>
+          </div>
         </main>
       </div>
 

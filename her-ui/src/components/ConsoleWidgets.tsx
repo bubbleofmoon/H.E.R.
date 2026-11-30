@@ -19,6 +19,39 @@ export const EmptyState: React.FC<{
   </div>
 );
 
+export const SkeletonLines: React.FC<{
+  lines?: number;
+  className?: string;
+}> = ({ lines = 3, className = '' }) => (
+  <div className={`space-y-2 ${className}`} aria-busy="true" aria-label="加载中">
+    {Array.from({ length: lines }).map((_, idx) => (
+      <div
+        key={idx}
+        className={`h-3 animate-pulse rounded bg-[var(--bg-subtle)] ${
+          idx === lines - 1 && lines > 1 ? 'w-2/3' : 'w-full'
+        }`}
+      />
+    ))}
+  </div>
+);
+
+export const SkeletonRows: React.FC<{
+  rows?: number;
+  cols?: number;
+}> = ({ rows = 4, cols = 5 }) => (
+  <>
+    {Array.from({ length: rows }).map((_, rIdx) => (
+      <tr key={rIdx} aria-busy={rIdx === 0 ? true : undefined} aria-hidden={rIdx > 0 ? true : undefined}>
+        {Array.from({ length: cols }).map((__, cIdx) => (
+          <td key={cIdx} className="px-3 py-2.5">
+            <div className="h-3 animate-pulse rounded bg-[var(--bg-subtle)]" />
+          </td>
+        ))}
+      </tr>
+    ))}
+  </>
+);
+
 export const KeyValueRow: React.FC<{
   label: string;
   value: React.ReactNode;

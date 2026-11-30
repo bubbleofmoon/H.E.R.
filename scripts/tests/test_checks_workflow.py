@@ -18,10 +18,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "checks.yml"
+AUDIT_CONFIG = ROOT / ".cargo" / "audit.toml"
 CLASSIFY_SCRIPT = ROOT / "scripts" / "ci" / "classify-changes.py"
 GIT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -248,6 +250,8 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("install-node.py", ui_build)
         self.assertIn("npm ci", ui_build)
         self.assertIn("npm run typecheck", ui_build)
+        self.assertIn("npm run lint", ui_build)
+        self.assertIn("npm run test", ui_build)
         self.assertIn("npm run build", ui_build)
         self.assertIn("actions/upload-artifact@v4", ui_build)
         self.assertIn("name: her-ui-dist", ui_build)
@@ -310,6 +314,31 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn('if [ "$UI_BUILD_RESULT" != "success" ]; then', gate)
         self.assertIn('if [ "$LINT_RESULT" != "success" ]; then', gate)
         self.assertIn('if [ "$TESTS_RESULT" != "success" ]; then', gate)
+
+    def test_scans_job_runs_cargo_audit_on_linux_against_both_lockfiles(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        scans = self.job_block(text, "scans")
+
+        step_match = re.search(
+            r"      - name: RustSec vulnerability audit\n"
+            r"        if: runner\.os == 'Linux'\n"
+            r"        run: \|\n((?:          .*\n|\n)*)",
+            scans,
+        )
+        self.assertIsNotNone(step_match, "missing Linux RustSec vulnerability audit step in scans")
+        audit_step = step_match.group(1)
+        self.assertIn('python -I scripts/ci/install-cargo-audit.py "$RUNNER_TEMP/her-cargo-audit"', audit_step)
+        self.assertIn("audit --file her/Cargo.lock", audit_step)
+        self.assertIn("audit --file her-memory/Cargo.lock", audit_step)
+        self.assertNotIn("--deny", audit_step)
+        self.assertNotIn("--config", audit_step)
+
+        self.assertTrue(AUDIT_CONFIG.is_file(), f"missing {AUDIT_CONFIG}")
+        config = tomllib.loads(AUDIT_CONFIG.read_text(encoding="utf-8"))
+        self.assertIsInstance(config["advisories"]["ignore"], list)
+        self.assertEqual(config["advisories"]["informational_warnings"], [])
+        self.assertEqual(config["output"]["deny"], [])
+        self.assertFalse(config["yanked"]["enabled"])
 
 
 if __name__ == "__main__":

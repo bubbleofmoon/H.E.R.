@@ -78,7 +78,7 @@ export const SystemPage: React.FC = () => {
   const [releaseDirty, setReleaseDirty] = useState<ReleaseDirtyPatch>({});
   const [deps, setDeps] = useState<DependenciesResponse | null>(null);
 
-  const mountIdRef = useRef<number>(nextSystemMountId());
+  const [mountId] = useState<number>(() => nextSystemMountId());
   const mountedRef = useRef(true);
   const activeLoadsRef = useRef(0);
   const loadSeqRef = useRef(0);
@@ -223,8 +223,18 @@ export const SystemPage: React.FC = () => {
   }, [refreshLiveData]);
 
   useEffect(() => {
-    void loadAll();
-    const unsub = subscribeSystemSync(mountIdRef.current, {
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      void loadAll();
+      // Reconcile immediately after subscribing so settlements between render and effect mount are never missed.
+      setBackupSaveActive(hasActiveBackupSaves());
+      setReleaseSaveActive(hasActiveReleaseSaves());
+      setBackupSettingsStale(hasActiveBackupSaves());
+      setBackupsStale(hasPendingBackupDirSaves());
+      setReleasesStale(hasActiveReleaseSaves());
+    });
+    const unsub = subscribeSystemSync(mountId, {
       onBackupDirStarted: () => {
         if (!mountedRef.current) return;
         previewSeqRef.current += 1;
@@ -250,14 +260,11 @@ export const SystemPage: React.FC = () => {
         setReleaseSaveActive(hasActiveReleaseSaves());
       },
     });
-    // Reconcile immediately after subscribing so settlements between render and effect mount are never missed.
-    setBackupSaveActive(hasActiveBackupSaves());
-    setReleaseSaveActive(hasActiveReleaseSaves());
-    setBackupSettingsStale(hasActiveBackupSaves());
-    setBackupsStale(hasPendingBackupDirSaves());
-    setReleasesStale(hasActiveReleaseSaves());
-    return unsub;
-  }, [loadAll]);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [loadAll, mountId]);
 
   // Reconcile reverted drafts whenever a verified baseline refresh lands or a save attempt finishes.
   useEffect(() => {
@@ -295,7 +302,7 @@ export const SystemPage: React.FC = () => {
         }
         actions={
           <Button size="sm" variant="secondary" disabled={loading} onClick={() => void loadAll()}>
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新
           </Button>
         }
@@ -335,7 +342,7 @@ export const SystemPage: React.FC = () => {
         />
       ) : tab === 'backups' ? (
         <BackupsTab
-          mountId={mountIdRef.current}
+          mountId={mountId}
           busy={busy}
           backupSaveActive={backupSaveActive}
           setBusy={setBusy}
@@ -362,7 +369,7 @@ export const SystemPage: React.FC = () => {
         />
       ) : (
         <UpdatesTab
-          mountId={mountIdRef.current}
+          mountId={mountId}
           busy={busy}
           releaseSaveActive={releaseSaveActive}
           setBusy={setBusy}

@@ -90,7 +90,8 @@ export const SimPromptTab: React.FC = () => {
   const [backupsError, setBackupsError] = useState<string | null>(null);
 
   // Effective prompt preview
-  const [previewKey, setPreviewKey] = useState('');
+  const [manualPreviewKey, setManualPreviewKey] = useState('');
+  const previewKey = manualPreviewKey || conversations[0]?.key || '';
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewData, setPreviewData] = useState<SocialV2PromptPreview | null>(null);
@@ -127,6 +128,7 @@ export const SimPromptTab: React.FC = () => {
   const {
     drafts: settingDrafts,
     dirtyKeys: dirtySettingKeys,
+    hasValidationErrors: hasSettingValidationErrors,
     setDraft: setSettingDraft,
     discardAll: discardSettings,
     saveAll: saveSettings,
@@ -205,14 +207,16 @@ export const SimPromptTab: React.FC = () => {
   );
 
   useEffect(() => {
-    void loadPreset(preset);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadPreset(preset);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [preset, loadPreset]);
-
-  useEffect(() => {
-    if (!previewKey && conversations.length > 0) {
-      setPreviewKey(conversations[0].key);
-    }
-  }, [previewKey, conversations]);
 
   const loadPreview = useCallback(async (key: string) => {
     const trimmed = key.trim();
@@ -316,6 +320,10 @@ export const SimPromptTab: React.FC = () => {
         }
       }
       if (dirtySettingKeys.length > 0) {
+        if (hasSettingValidationErrors) {
+          pushToast('存在无效的模式/行为提示词设置草稿，请修正后再保存', 'warn');
+          return;
+        }
         await saveSettings();
       }
     } catch (err) {
@@ -336,6 +344,7 @@ export const SimPromptTab: React.FC = () => {
     draftContent,
     loadPreset,
     dirtySettingKeys.length,
+    hasSettingValidationErrors,
     saveSettings,
     pushToast,
   ]);
@@ -352,13 +361,14 @@ export const SimPromptTab: React.FC = () => {
       setDirtyEntry({
         count: totalDirtyCount,
         label: `仿真提示词与规则文本有 ${totalDirtyCount} 项未保存更改`,
+        hasValidationErrors: hasSettingValidationErrors,
         onSave: handleSaveAll,
         onDiscard: handleDiscardAll,
       });
     } else {
       setDirtyEntry(null);
     }
-  }, [totalDirtyCount, setDirtyEntry, handleSaveAll, handleDiscardAll]);
+  }, [totalDirtyCount, hasSettingValidationErrors, setDirtyEntry, handleSaveAll, handleDiscardAll]);
 
   const handleSwitchPreset = (nextPreset: SimPromptPreset) => {
     if (nextPreset === preset) return;
@@ -614,7 +624,7 @@ export const SimPromptTab: React.FC = () => {
               <select
                 value={previewKey}
                 aria-label="选择提示词预览会话"
-                onChange={(e) => setPreviewKey(e.target.value)}
+                onChange={(e) => setManualPreviewKey(e.target.value)}
                 className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
               >
                 {conversations.length === 0 && <option value="">暂无会话</option>}

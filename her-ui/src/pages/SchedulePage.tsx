@@ -34,6 +34,8 @@ import {
 } from '../api/system';
 import { Badge, Button, Card, PageHeader, Tabs } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
+import { isSettingDraftDirty, parseSettingDraftForSave } from '../utils/herHelpers';
+import { validateSettingDraft } from '../utils/settingValidation';
 import { RuntimeZoneInfo, formatErrorMessage } from '../utils/systemFormat';
 import { TaskRunsTab } from './schedule/TaskRunsTab';
 import { UpcomingScheduleTab } from './schedule/UpcomingScheduleTab';
@@ -119,7 +121,9 @@ export const SchedulePage: React.FC = () => {
 
   const [taskFilter, setTaskFilter] = useState('');
   const taskFilterRef = useRef(taskFilter);
-  taskFilterRef.current = taskFilter;
+  useEffect(() => {
+    taskFilterRef.current = taskFilter;
+  }, [taskFilter]);
   const [runs, setRuns] = useState<RunView[]>([]);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [runsLoading, setRunsLoading] = useState(false);
@@ -172,7 +176,7 @@ export const SchedulePage: React.FC = () => {
       const next = { ...prev };
       for (const k of Object.keys(prev)) {
         const serverItem = scheduleSettings.find((s) => s.key === k);
-        if (serverItem && settingValuesEqual(prev[k], serverItem.value)) {
+        if (serverItem && !isSettingDraftDirty(serverItem, prev[k])) {
           delete next[k];
           changed = true;
         }
@@ -186,9 +190,14 @@ export const SchedulePage: React.FC = () => {
       scheduleSettings.filter(
         (s) =>
           Object.prototype.hasOwnProperty.call(dirtyDrafts, s.key) &&
-          (scheduleBaselineStale || !settingValuesEqual(dirtyDrafts[s.key], s.value)),
+          (scheduleBaselineStale || isSettingDraftDirty(s, dirtyDrafts[s.key])),
       ),
     [dirtyDrafts, scheduleBaselineStale, scheduleSettings],
+  );
+
+  const hasScheduleValidationErrors = useMemo(
+    () => dirtySettings.some((s) => validateSettingDraft(s, dirtyDrafts[s.key]) !== null),
+    [dirtyDrafts, dirtySettings],
   );
 
   const loadUpcoming = useCallback(async () => {
@@ -275,13 +284,28 @@ export const SchedulePage: React.FC = () => {
   );
 
   useEffect(() => {
-    void loadUpcoming();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadUpcoming();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadUpcoming]);
 
   useEffect(() => {
-    if (tab === 'runs') {
-      void loadRuns({ task: taskFilter || undefined, append: false });
-    }
+    if (tab !== 'runs') return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadRuns({ task: taskFilter || undefined, append: false });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [tab, taskFilter, loadRuns]);
 
   const handleSelectRunLog = useCallback((runId: string | null) => {
@@ -353,7 +377,7 @@ export const SchedulePage: React.FC = () => {
           shared.activeWrites === 0 &&
           !shared.stale &&
           serverItem &&
-          settingValuesEqual(val, serverItem.value)
+          !isSettingDraftDirty(serverItem, val)
         ) {
           delete next[key];
         } else {
@@ -437,7 +461,8 @@ export const SchedulePage: React.FC = () => {
       busy ||
       inFlightWritesRef.current > 0 ||
       hasActiveScheduleWrites() ||
-      dirtySettings.length === 0
+      dirtySettings.length === 0 ||
+      hasScheduleValidationErrors
     ) {
       return;
     }
@@ -484,7 +509,7 @@ export const SchedulePage: React.FC = () => {
       let pending = dirtySettings
         .map((s) => ({
           setting: s,
-          value: dirtyDrafts[s.key],
+          value: parseSettingDraftForSave(s, dirtyDrafts[s.key]),
           startGen: clickGenByKey[s.key] ?? 0,
         }))
         .filter((item) => {
@@ -755,7 +780,15 @@ export const SchedulePage: React.FC = () => {
         setBusy(false);
       }
     }
-  }, [busy, dirtyDrafts, dirtySettings, pushToast, scheduleSettings, verifyLiveScheduleBaseline]);
+  }, [
+    busy,
+    dirtyDrafts,
+    dirtySettings,
+    hasScheduleValidationErrors,
+    pushToast,
+    scheduleSettings,
+    verifyLiveScheduleBaseline,
+  ]);
 
   const handleDiscardScheduleSettings = useCallback(() => {
     for (const s of dirtySettings) {
@@ -773,12 +806,14 @@ export const SchedulePage: React.FC = () => {
     setDirtyEntry({
       count: dirtySettings.length,
       label: `日程设置：${dirtySettings.length} 项未保存更改`,
+      hasValidationErrors: hasScheduleValidationErrors,
       onSave: handleSaveScheduleSettings,
       onDiscard: handleDiscardScheduleSettings,
     });
   }, [
     tab,
     dirtySettings.length,
+    hasScheduleValidationErrors,
     handleSaveScheduleSettings,
     handleDiscardScheduleSettings,
     setDirtyEntry,
@@ -801,7 +836,7 @@ export const SchedulePage: React.FC = () => {
                 if (tab === 'runs') void loadRuns({ task: taskFilter || undefined });
               }}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${loading || runsLoading ? 'animate-spin' : ''}`} />
               刷新
             </Button>
             {tab === 'upcoming' && (

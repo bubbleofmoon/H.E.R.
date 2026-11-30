@@ -325,10 +325,14 @@ export const AccessToolsSection: React.FC<AccessToolsSectionProps> = ({
           />
           <form onSubmit={(e) => void handleReadCheck(e)} className="space-y-3 p-4">
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+              <label
+                htmlFor="access-read-check-key"
+                className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+              >
                 会话 Key
               </label>
               <input
+                id="access-read-check-key"
                 type="text"
                 value={readKey}
                 onChange={(e) => setReadKey(e.target.value)}
@@ -337,10 +341,14 @@ export const AccessToolsSection: React.FC<AccessToolsSectionProps> = ({
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+              <label
+                htmlFor="access-read-check-token"
+                className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+              >
                 Agent Token（仅单次诊断使用，不落盘）
               </label>
               <input
+                id="access-read-check-token"
                 type="password"
                 value={readToken}
                 onChange={(e) => setReadToken(e.target.value)}

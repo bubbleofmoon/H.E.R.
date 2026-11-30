@@ -10,7 +10,7 @@ import {
   SocialV2FeedbackEntry,
   ToolLogEntry,
 } from '../../api/config';
-import { EmptyState, SearchInput, SegmentedControl } from '../../components/ConsoleWidgets';
+import { EmptyState, SearchInput, SegmentedControl, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatDateTimeValue, formatErrorMessage } from '../../utils/format';
@@ -28,7 +28,9 @@ export const DiagnosticsTab: React.FC = () => {
   const [toolQuery, setToolQuery] = useState('');
   const [loadingTools, setLoadingTools] = useState(true);
 
-  const [selectedOutboxKey, setSelectedOutboxKey] = useState<string>('');
+  const [outboxKeyDraft, setOutboxKeyDraft] = useState<string | null>(null);
+  const selectedOutboxKey = outboxKeyDraft ?? (conversations[0]?.key ?? '');
+  const setSelectedOutboxKey = setOutboxKeyDraft;
   const [outboxBatches, setOutboxBatches] = useState<SendOutboxBatch[]>([]);
   const [outboxError, setOutboxError] = useState<string | null>(null);
   const [loadingOutbox, setLoadingOutbox] = useState(false);
@@ -110,25 +112,46 @@ export const DiagnosticsTab: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadFeedback();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadFeedback();
+      }
+    });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
     };
   }, [loadFeedback]);
 
   useEffect(() => {
-    void loadToolLog(toolLimit);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadToolLog(toolLimit);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadToolLog, toolLimit]);
 
   useEffect(() => {
-    if (autoSelectedOutboxRef.current || selectedOutboxKey) return;
-    if (conversations.length > 0) {
-      autoSelectedOutboxRef.current = true;
-      const firstKey = conversations[0].key;
-      setSelectedOutboxKey(firstKey);
-      void loadOutbox(firstKey);
+    if (autoSelectedOutboxRef.current || outboxKeyDraft !== null || conversations.length === 0) {
+      return;
     }
-  }, [conversations, selectedOutboxKey, loadOutbox]);
+    autoSelectedOutboxRef.current = true;
+    const firstKey = conversations[0].key;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadOutbox(firstKey);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [conversations, outboxKeyDraft, loadOutbox]);
 
   const handleClearFeedback = () => {
     openConfirm({
@@ -227,7 +250,7 @@ export const DiagnosticsTab: React.FC = () => {
                 disabled={loadingFeedback}
                 onClick={() => void loadFeedback()}
               >
-                <RefreshCw className="h-3.5 w-3.5" />
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingFeedback ? 'animate-spin' : ''}`} />
                 刷新
               </Button>
               <Button
@@ -243,9 +266,19 @@ export const DiagnosticsTab: React.FC = () => {
           }
         />
 
-        {filteredFeedback.length === 0 ? (
+        {loadingFeedback && feedback.length === 0 ? (
+          <SkeletonLines lines={3} />
+        ) : feedback.length === 0 ? (
+          <EmptyState title="暂无运行反馈" description="社交状态机与自动调度循环暂未产生反馈事件。" />
+        ) : filteredFeedback.length === 0 ? (
           <EmptyState
-            title={loadingFeedback ? '加载反馈日志中…' : '暂无符合条件的运行反馈'}
+            title="没有匹配的运行反馈"
+            description="当前级别筛选下没有运行反馈。"
+            action={
+              <Button size="sm" variant="secondary" onClick={() => setFeedbackLevel('all')}>
+                清空筛选
+              </Button>
+            }
           />
         ) : (
           <div className="divide-y divide-[var(--border-hairline)]">
@@ -296,7 +329,7 @@ export const DiagnosticsTab: React.FC = () => {
                 disabled={loadingTools}
                 onClick={() => void loadToolLog(toolLimit)}
               >
-                <RefreshCw className="h-3.5 w-3.5" />
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingTools ? 'animate-spin' : ''}`} />
                 刷新
               </Button>
               <Button
@@ -320,9 +353,19 @@ export const DiagnosticsTab: React.FC = () => {
           />
         </div>
 
-        {filteredToolLog.length === 0 ? (
+        {loadingTools && toolLog.length === 0 ? (
+          <SkeletonLines lines={3} />
+        ) : toolLog.length === 0 ? (
+          <EmptyState title="暂无工具调用记录" description="运行时发生工具调用后将在此记录参数与耗时。" />
+        ) : filteredToolLog.length === 0 ? (
           <EmptyState
-            title={loadingTools ? '加载工具日志中…' : '暂无匹配的工具调用记录'}
+            title="没有匹配的工具调用记录"
+            description="当前搜索关键字下没有命中记录。"
+            action={
+              <Button size="sm" variant="secondary" onClick={() => setToolQuery('')}>
+                清空筛选
+              </Button>
+            }
           />
         ) : (
           <div className="divide-y divide-[var(--border-hairline)]">
@@ -389,7 +432,7 @@ export const DiagnosticsTab: React.FC = () => {
               disabled={loadingOutbox || !selectedOutboxKey.trim()}
               onClick={() => void loadOutbox(selectedOutboxKey)}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingOutbox ? 'animate-spin' : ''}`} />
               查询批次
             </Button>
           }
@@ -457,14 +500,17 @@ export const DiagnosticsTab: React.FC = () => {
 
         {!selectedOutboxKey.trim() ? (
           <EmptyState title="请先选择或输入会话键" description="send-outbox 按会话维查询最近发送批次。" />
+        ) : loadingOutbox && outboxBatches.length === 0 ? (
+          <SkeletonLines lines={3} />
         ) : outboxBatches.length === 0 ? (
           <EmptyState
-            title={
-              loadingOutbox
-                ? '查询发件箱中…'
-                : outboxError
-                  ? '查询发件箱失败'
-                  : '该会话暂无发送批次记录'
+            title={outboxError ? '查询发件箱失败' : '该会话暂无发送批次记录'}
+            action={
+              outboxError ? (
+                <Button size="sm" variant="secondary" onClick={() => void loadOutbox(selectedOutboxKey)}>
+                  重试
+                </Button>
+              ) : undefined
             }
           />
         ) : (

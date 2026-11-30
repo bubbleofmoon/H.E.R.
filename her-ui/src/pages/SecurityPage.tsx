@@ -29,7 +29,7 @@ import {
   revokeBrowserSession,
   saveSecuritySwitches,
 } from '../api/security';
-import { EmptyState } from '../components/ConsoleWidgets';
+import { EmptyState, SkeletonLines } from '../components/ConsoleWidgets';
 import {
   Badge,
   Button,
@@ -178,6 +178,8 @@ interface WhitelistSettingWrite {
 interface DirtyWhitelistSpec {
   dirtyFields: (keyof WhitelistDraft)[];
   writes: WhitelistSettingWrite[];
+  fieldErrors: Partial<Record<keyof WhitelistDraft, string>>;
+  formError: string | null;
   invalidEntries: string[];
 }
 
@@ -187,6 +189,8 @@ function buildDirtyWhitelistSpec(
   fieldGens: Partial<Record<keyof WhitelistDraft, number>>,
 ): DirtyWhitelistSpec {
   const dirtyFields = getDirtyWhitelistFields(baseline, dirty);
+  const fieldErrors: Partial<Record<keyof WhitelistDraft, string>> = {};
+  let formError: string | null = null;
   const invalidEntries: string[] = [];
   const writes: WhitelistSettingWrite[] = [];
 
@@ -231,7 +235,11 @@ function buildDirtyWhitelistSpec(
     .filter((item) => dirtyFields.includes(item.field))
     .map((item) => {
       const parsed = parseValidatedIdList(dirty[item.field] ?? '', item.label);
-      invalidEntries.push(...parsed.invalid);
+      if (parsed.invalid.length > 0) {
+        fieldErrors[item.field] =
+          `存在无效条目（须为不含前导零的正整数 QQ/群号）：${parsed.invalid.join('、')}`;
+        invalidEntries.push(...parsed.invalid);
+      }
       const prevIds = baseline ? parseValidatedIdList(baseline[item.field], '').ids : [];
       const nextIds = parsed.ids;
       const hasAdditions = nextIds.some((id) => !prevIds.includes(id));
@@ -254,9 +262,9 @@ function buildDirtyWhitelistSpec(
       (e) => e.channel === channel && e.kind === 'deny',
     );
     if (channelAllow && channelDeny && (channelAllow.isMixed || channelDeny.isMixed)) {
-      invalidEntries.push(
-        `同一通道（私聊/群聊）同时修改允许列表与拒绝列表且其中包含增删混合改动时无法保证跨接口原子顺序，请先单独保存其中一个列表后再保存另一个`,
-      );
+      formError =
+        '同一通道（私聊/群聊）同时修改允许列表与拒绝列表且其中包含增删混合改动时无法保证跨接口原子顺序，请先单独保存其中一个列表后再保存另一个';
+      invalidEntries.push(formError);
     }
   }
 
@@ -295,6 +303,7 @@ function buildDirtyWhitelistSpec(
   if (dirtyFields.includes('ownerQQ')) {
     const ownerTrimmed = (dirty.ownerQQ ?? '').trim();
     if (ownerTrimmed && !isSingleValidQqId(ownerTrimmed)) {
+      fieldErrors.ownerQQ = '主人 QQ 号必须是正整数（不可含前导零），留空表示取消绑定';
       invalidEntries.push(`ownerQQ: "${ownerTrimmed}"`);
     } else {
       const ownerNum = ownerTrimmed ? Number(ownerTrimmed) : null;
@@ -317,6 +326,8 @@ function buildDirtyWhitelistSpec(
   return {
     dirtyFields,
     writes,
+    fieldErrors,
+    formError,
     invalidEntries,
   };
 }
@@ -491,10 +502,18 @@ export const SecurityPage: React.FC = () => {
         setLoading(activeLoadsRef.current > 0);
       }
     }
-  }, []);
+  }, [applyWhitelistBaseline, updateWlDirty]);
 
   useEffect(() => {
-    void loadAll();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadAll]);
 
   const effectiveWhitelist = useMemo<WhitelistDraft>(
@@ -508,23 +527,25 @@ export const SecurityPage: React.FC = () => {
     [whitelistBaseline, wlDirty],
   );
 
-  const dirtyFieldNames = useMemo(
-    () => getDirtyWhitelistFields(whitelistBaseline, wlDirty),
+  const wlValidation = useMemo(
+    () => buildDirtyWhitelistSpec(whitelistBaseline, wlDirty, {}),
     [whitelistBaseline, wlDirty],
   );
-
+  const dirtyFieldNames = wlValidation.dirtyFields;
   const whitelistDirty = dirtyFieldNames.length > 0;
+  const hasWlValidationErrors = wlValidation.invalidEntries.length > 0;
 
+  const stateRequirePw = securityState?.security.requirePasswordLocally;
+  const authRequirePw = authStatus?.requirePasswordLocally;
   const requirePwEffective = useMemo<boolean | null>(() => {
-    const fromState = securityState?.security.requirePasswordLocally;
-    if (typeof fromState === 'boolean') return fromState;
+    if (typeof stateRequirePw === 'boolean') return stateRequirePw;
     const item = settings.find((s) => s.key === 'security.requirePasswordLocally');
     if (typeof item?.value === 'boolean') return item.value;
-    if (typeof authStatus?.requirePasswordLocally === 'boolean') {
-      return authStatus.requirePasswordLocally;
+    if (typeof authRequirePw === 'boolean') {
+      return authRequirePw;
     }
     return null;
-  }, [authStatus?.requirePasswordLocally, securityState, settings]);
+  }, [authRequirePw, settings, stateRequirePw]);
 
   const commitWhitelist = useCallback(
     async (spec: DirtyWhitelistSpec) => {
@@ -697,12 +718,14 @@ export const SecurityPage: React.FC = () => {
     setDirtyEntry({
       count: dirtyFieldNames.length,
       label: `白名单 / 主人配置（${dirtyFieldNames.length} 项未保存）`,
+      hasValidationErrors: hasWlValidationErrors,
       onSave: requestSaveWhitelist,
       onDiscard: discardWhitelist,
     });
   }, [
     dirtyFieldNames.length,
     discardWhitelist,
+    hasWlValidationErrors,
     requestSaveWhitelist,
     setDirtyEntry,
     whitelistDirty,
@@ -940,10 +963,14 @@ export const SecurityPage: React.FC = () => {
             ) : (
               <form onSubmit={(e) => void handleChangePassword(e)} className="space-y-2.5">
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                  <label
+                    htmlFor="sec-current-password"
+                    className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+                  >
                     当前密码
                   </label>
                   <input
+                    id="sec-current-password"
                     type="password"
                     autoComplete="current-password"
                     value={currentPassword}
@@ -954,10 +981,14 @@ export const SecurityPage: React.FC = () => {
                 </div>
                 <div className="grid gap-2.5 sm:grid-cols-2">
                   <div>
-                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    <label
+                      htmlFor="sec-new-password"
+                      className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+                    >
                       新密码
                     </label>
                     <input
+                      id="sec-new-password"
                       type="password"
                       autoComplete="new-password"
                       value={newPassword}
@@ -967,10 +998,14 @@ export const SecurityPage: React.FC = () => {
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    <label
+                      htmlFor="sec-confirm-password"
+                      className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+                    >
                       确认新密码
                     </label>
                     <input
+                      id="sec-confirm-password"
                       type="password"
                       autoComplete="new-password"
                       value={confirmPassword}
@@ -1147,9 +1182,11 @@ export const SecurityPage: React.FC = () => {
                 </Button>
               }
             />
+          ) : loading && sessions.length === 0 ? (
+            <SkeletonLines lines={3} />
           ) : sessions.length === 0 ? (
             <EmptyState
-              title={loading ? '正在加载浏览器会话…' : '暂无活跃浏览器会话'}
+              title="暂无活跃浏览器会话"
               description="当前未发现有效的浏览器会话记录。"
             />
           ) : (
@@ -1219,6 +1256,8 @@ export const SecurityPage: React.FC = () => {
         error={whitelistError}
         ignoredCount={whitelistIgnoredCount}
         draft={effectiveWhitelist}
+        fieldErrors={wlValidation.fieldErrors}
+        formError={wlValidation.formError}
         dirty={whitelistDirty}
         saving={wlSaving}
         onUpdateField={updateWlField}

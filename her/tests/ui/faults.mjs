@@ -1,0 +1,552 @@
+import assert from 'node:assert/strict';
+import { GROUP2_KEY, GROUP_KEY } from './fixture.mjs';
+
+const LIVE_POLL_PATHS = new Set([
+  '/api/status',
+  '/api/pending',
+  '/api/settings',
+  '/api/socialV2/states',
+  '/api/qq/login',
+  '/api/releases',
+]);
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(res => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function errorMessage(error) {
+  const msg = error instanceof Error ? error.message : String(error);
+  return msg.replace(/([?&]token=)[^\s&"'#]+/g, '$1[redacted]');
+}
+
+async function runCheck(results, page, watcher, id, label, fn) {
+  await watcher.reset();
+  try {
+    await fn();
+    const issues = await watcher.drain();
+    assert.equal(issues.length, 0, issues.join('; '));
+    results.push({ id, label, status: 'pass' });
+  } catch (error) {
+    await watcher.drain().catch(() => []);
+    results.push({ id, label, status: 'fail', detail: errorMessage(error) });
+  }
+}
+
+export async function runFaultSuite({
+  browser,
+  viewport,
+  fixture,
+  canonical,
+  withPage,
+  attachIssueWatchers,
+  restrictToConsole,
+  allowHttpErrors,
+  allowNetworkAborts,
+  openPage,
+  pages,
+  CONSOLE_TOKEN,
+}) {
+  const results = [];
+  let authState;
+
+  await withPage(browser, viewport, fixture.origin, async (page, context) => {
+    await page.goto(`${canonical}/setup`, { waitUntil: 'domcontentloaded' });
+    await page.locator('#setup-console-token').fill(CONSOLE_TOKEN);
+    await page.locator('#setup-password').fill('fixture-phrase-one');
+    await page.locator('#setup-password-confirm').fill('fixture-phrase-one');
+    await Promise.all([
+      page.waitForResponse(res => new URL(res.url()).pathname === '/api/auth/first-run' && res.status() === 200),
+      page.getByRole('button', { name: '完成设置并进入控制台' }).click(),
+    ]);
+    await page.waitForURL(url => url.pathname === '/');
+    authState = await context.storageState();
+  }, { theme: 'light' });
+
+  await withPage(browser, viewport, fixture.origin, async page => {
+    const watcher = attachIssueWatchers(page);
+    try {
+      await openPage(page, canonical, '/', pages.overview);
+
+      await runCheck(results, page, watcher, 'delayed-out-of-order',
+        'Delayed earlier /api/status response is discarded when newer response arrives first', async () => {
+          const modeSelect = page.locator('label', { hasText: '全局参与模式' }).locator('select');
+          await page.waitForFunction(el => el.value === 'reserved2', await modeSelect.elementHandle());
+
+          let reqCount = 0;
+          const wave1Gate = deferred();
+          const wave1Captured = [];
+          const wave1Ready = deferred();
+          let wave1ResSeen = 0;
+          const wave1ResponsesDone = deferred();
+          const onWave1Response = res => {
+            if (new URL(res.url()).pathname === '/api/status') {
+              wave1ResSeen += 1;
+              if (wave1ResSeen >= 4) {
+                wave1ResponsesDone.resolve();
+              }
+            }
+          };
+          const handler = async route => {
+            reqCount += 1;
+            const seq = reqCount;
+            if (seq <= 2) {
+              wave1Captured.push(seq);
+              if (wave1Captured.length === 2) wave1Ready.resolve();
+              await wave1Gate.promise;
+              await route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({
+                  ok: true,
+                  mode: 'reserved',
+                  role: null,
+                  roleMode: 'active',
+                  socialV2Paused: true,
+                  activity: '',
+                }),
+              });
+              return;
+            }
+            if (seq <= 4) {
+              await route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({
+                  ok: true,
+                  mode: 'chat',
+                  role: null,
+                  roleMode: 'active',
+                  socialV2Paused: false,
+                  activity: '',
+                }),
+              });
+              return;
+            }
+            await route.continue();
+          };
+          page.on('response', onWave1Response);
+          await page.route('**/api/status', handler);
+          try {
+            await page.getByRole('button', { name: '立即刷新' }).click();
+            await wave1Ready.promise;
+            await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+            await page.waitForFunction(el => el.value === 'chat', await modeSelect.elementHandle(), { timeout: 8000 });
+            await page.locator('header').getByText('chat', { exact: true }).waitFor({ state: 'visible', timeout: 8000 });
+
+            wave1Gate.resolve();
+            await wave1ResponsesDone.promise;
+            await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+            assert.equal(await modeSelect.inputValue(), 'chat', 'Stale delayed /api/status overwrote newer modeDraft');
+            assert.equal(await page.locator('header').getByText('chat', { exact: true }).isVisible(), true);
+            assert.equal(await page.locator('header').getByText('已暂停').count(), 0);
+          } finally {
+            page.off('response', onWave1Response);
+            await page.unroute('**/api/status', handler);
+          }
+          await page.getByRole('button', { name: '立即刷新' }).click();
+          await page.waitForFunction(el => el.value === 'reserved2', await modeSelect.elementHandle(), { timeout: 8000 });
+        });
+
+      await runCheck(results, page, watcher, 'partial-500-malformed-json',
+        'Partial HTTP 500 + malformed JSON render graceful error notices without pageerror/CSP', async () => {
+          const pendingHandler = route => route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: false, error: 'injected pending 500' }),
+          });
+          const summaryHandler = route => route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: '{bad-json',
+          });
+          await page.route('**/api/pending', pendingHandler);
+          await page.route('**/api/tokens/summary*', summaryHandler);
+          try {
+            await allowHttpErrors(page, [500], async () => {
+              await page.getByRole('button', { name: '立即刷新' }).click();
+              await page.getByText(/部分监控数据读取失败.*待处理队列.*累计花费/).waitFor({ state: 'visible', timeout: 8000 });
+              assert.equal(await page.locator('h1').filter({ hasText: '总览' }).isVisible(), true);
+              assert.equal(await page.getByText('快捷运行控制').isVisible(), true);
+            });
+          } finally {
+            await page.unroute('**/api/pending', pendingHandler);
+            await page.unroute('**/api/tokens/summary*', summaryHandler);
+          }
+          await page.getByRole('button', { name: '立即刷新' }).click();
+          await page.getByText(/部分监控数据读取失败/).waitFor({ state: 'hidden', timeout: 8000 });
+        });
+
+      await runCheck(results, page, watcher, 'disconnect-reconnect-banner',
+        'Reconnect banner stays hidden after 1 poll failure, shows after 2, and clears on retry', async () => {
+          let abortEnabled = true;
+          let failedLiveCount = 0;
+          const firstPollAborted = deferred();
+          const onLiveRequestFailed = req => {
+            const { pathname } = new URL(req.url());
+            if (abortEnabled && LIVE_POLL_PATHS.has(pathname)) {
+              failedLiveCount += 1;
+              if (failedLiveCount >= LIVE_POLL_PATHS.size) {
+                firstPollAborted.resolve();
+              }
+            }
+          };
+          const liveHandler = route => {
+            const { pathname } = new URL(route.request().url());
+            if (abortEnabled && LIVE_POLL_PATHS.has(pathname)) {
+              return route.abort('failed');
+            }
+            return route.continue();
+          };
+          page.on('requestfailed', onLiveRequestFailed);
+          await page.route('**/*', liveHandler);
+          try {
+            const refreshBtn = page.getByRole('button', { name: '立即刷新' });
+            const banner = page.getByText('与本地控制台的连接暂时中断');
+            await allowNetworkAborts(page, async () => {
+              await refreshBtn.click();
+              await firstPollAborted.promise;
+              await page.waitForFunction(btn => !btn.disabled, await refreshBtn.elementHandle(), { timeout: 8000 });
+              await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+              assert.equal(await banner.isVisible(), false, 'Reconnect banner appeared after only 1 failed poll');
+
+              await refreshBtn.click();
+              await banner.waitFor({ state: 'visible', timeout: 8000 });
+            });
+            abortEnabled = false;
+            await page.getByRole('button', { name: '立即重试' }).click();
+            await banner.waitFor({ state: 'hidden', timeout: 8000 });
+          } finally {
+            page.off('requestfailed', onLiveRequestFailed);
+            await page.unroute('**/*', liveHandler);
+          }
+        });
+
+      await openPage(page, canonical, '/conversations', pages.conversations);
+
+      await runCheck(results, page, watcher, 'keyboard-row-activation',
+        'Conversation table row opens InspectorDrawer on Enter and Space without mouse click', async () => {
+          const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
+          const row1 = page.locator('table tbody tr').filter({ hasText: GROUP_KEY }).first();
+          await row1.focus();
+          await page.keyboard.press('Enter');
+          await drawer.waitFor({ state: 'visible', timeout: 8000 });
+          assert.equal(await drawer.getByText(GROUP_KEY).first().isVisible(), true);
+          await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+          await drawer.waitFor({ state: 'hidden', timeout: 8000 });
+
+          const row2 = page.locator('table tbody tr').filter({ hasText: GROUP2_KEY }).first();
+          await row2.focus();
+          await page.keyboard.press('Space');
+          await drawer.waitFor({ state: 'visible', timeout: 8000 });
+          assert.equal(await drawer.getByText(GROUP2_KEY).first().isVisible(), true);
+          await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+          await drawer.waitFor({ state: 'hidden', timeout: 8000 });
+        });
+
+      await openPage(page, canonical, '/settings', pages.settings);
+
+      await runCheck(results, page, watcher, 'setting-label-focus',
+        'Clicking a setting <label> focuses its associated input via htmlFor', async () => {
+          const card = page.locator('[data-setting-key="harness.model"]').first();
+          const label = card.locator('label').first();
+          const htmlFor = await label.getAttribute('for');
+          assert(htmlFor, 'Setting label missing htmlFor attribute');
+          await label.click();
+          const activeId = await page.evaluate(() => document.activeElement?.id ?? '');
+          assert.equal(activeId, htmlFor);
+        });
+
+      await runCheck(results, page, watcher, 'inline-validation',
+        'Invalid numeric/endpoint settings and Add Conversation ID set aria-invalid, inline alert, and disable Save', async () => {
+          const saveBarBtn = page.getByRole('button', { name: '保存', exact: true });
+          const quietCard = page.locator('[data-setting-key="reply.wakeQuietMs"]').first();
+          const quietInput = quietCard.locator('input[type="number"]').first();
+          await quietInput.fill('0');
+          assert.equal(await quietInput.getAttribute('aria-invalid'), 'true');
+          await quietCard.getByRole('alert').waitFor({ state: 'visible', timeout: 5000 });
+          assert.equal(await saveBarBtn.isDisabled(), true);
+
+          const epCard = page.locator('[data-setting-key="harness.apiBaseUrl"]').first();
+          const epInput = epCard.locator('input[type="text"]').first();
+          await epInput.fill('http://example.com/v1');
+          assert.equal(await epInput.getAttribute('aria-invalid'), 'true');
+          await epCard.getByRole('alert').waitFor({ state: 'visible', timeout: 5000 });
+          assert.equal(await saveBarBtn.isDisabled(), true);
+
+          await page.getByRole('button', { name: '放弃', exact: true }).click();
+          await saveBarBtn.waitFor({ state: 'hidden', timeout: 5000 });
+
+          await openPage(page, canonical, '/conversations', pages.conversations);
+          await page.getByRole('button', { name: '添加会话' }).click();
+          const convInput = page.getByPlaceholder('输入纯数字 ID，例如 123456');
+          await convInput.fill('abc');
+          assert.equal(await convInput.getAttribute('aria-invalid'), 'true');
+          await convInput.locator('..').getByRole('alert').waitFor({ state: 'visible', timeout: 5000 });
+          assert.equal(await page.getByRole('button', { name: '确认接入' }).isDisabled(), true);
+          await page.getByRole('button', { name: '取消', exact: true }).click();
+          await openPage(page, canonical, '/settings', pages.settings);
+        });
+
+      await runCheck(results, page, watcher, 'confirm-modal-hardening',
+        'ConfirmModal focuses Cancel, traps Tab, locks/shows 执行中… while busy, and keeps modal open with alert on HTTP 500', async () => {
+          const resetGate = deferred();
+          const resetHandler = async route => {
+            await resetGate.promise;
+            await route.fulfill({
+              status: 500,
+              contentType: 'application/json',
+              body: JSON.stringify({ ok: false, error: 'injected reset 500' }),
+            });
+          };
+          await page.route('**/api/settings/reset', resetHandler);
+          try {
+            await allowHttpErrors(page, [500], async () => {
+              const card = page.locator('[data-setting-key="reply.wakeQuietMs"]').first();
+              await card.getByRole('button', { name: '恢复默认' }).click();
+
+              const dialog = page.getByRole('dialog');
+              await dialog.waitFor({ state: 'visible', timeout: 5000 });
+              const cancelBtn = dialog.getByRole('button', { name: '取消' });
+              const confirmBtn = dialog.getByRole('button', { name: '确认恢复' });
+
+              assert.equal(await cancelBtn.evaluate(el => el === document.activeElement), true, 'Cancel not auto-focused');
+              await page.keyboard.press('Tab');
+              assert.equal(await confirmBtn.evaluate(el => el === document.activeElement), true, 'Tab did not move to Confirm');
+              await page.keyboard.press('Tab');
+              assert.equal(await cancelBtn.evaluate(el => el === document.activeElement), true, 'Tab did not wrap to Cancel');
+              await page.keyboard.press('Shift+Tab');
+              assert.equal(await confirmBtn.evaluate(el => el === document.activeElement), true, 'Shift+Tab did not wrap to Confirm');
+
+              await confirmBtn.click();
+              const busyBtn = dialog.getByRole('button', { name: '执行中…' });
+              await busyBtn.waitFor({ state: 'visible', timeout: 5000 });
+              assert.equal(await busyBtn.isDisabled(), true);
+              assert.equal(await cancelBtn.isDisabled(), true);
+
+              await page.keyboard.press('Escape');
+              assert.equal(await dialog.isVisible(), true, 'Escape dismissed busy ConfirmModal');
+
+              resetGate.resolve();
+              const alertBox = dialog.getByRole('alert');
+              await alertBox.waitFor({ state: 'visible', timeout: 8000 });
+              assert.match(await alertBox.textContent() ?? '', /injected reset 500/);
+              assert.equal(await dialog.isVisible(), true);
+              assert.equal(await cancelBtn.isEnabled(), true);
+              assert.equal(await confirmBtn.isEnabled(), true);
+
+              await cancelBtn.click();
+              await dialog.waitFor({ state: 'hidden', timeout: 5000 });
+            }, '/api/settings/reset');
+          } finally {
+            await page.unroute('**/api/settings/reset', resetHandler);
+          }
+        });
+
+      await runCheck(results, page, watcher, 'ctrl-s-precedence',
+        'Ctrl+S saves dirty setting InspectorDrawer before page StickySaveBar and calls preventDefault', async () => {
+          const modelCard = page.locator('[data-setting-key="harness.model"]').first();
+          await modelCard.locator('input[type="text"]').first().fill('ctrl-s-page-draft');
+          const stickySaveLabel = page.getByText('全局设置有 1 项未保存更改');
+          await stickySaveLabel.waitFor({ state: 'visible', timeout: 5000 });
+
+          const quietCard = page.locator('[data-setting-key="reply.wakeQuietMs"]').first();
+          await quietCard.getByRole('button', { name: '详情抽屉' }).click();
+          const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
+          await drawer.waitFor({ state: 'visible', timeout: 5000 });
+          await drawer.locator('input[type="number"]').first().fill('3005');
+
+          const posted = [];
+          const onRequest = req => {
+            if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/settings/set') {
+              posted.push(req.postDataJSON());
+            }
+          };
+          page.on('request', onRequest);
+          try {
+            await page.evaluate(() => {
+              window.__herCtrlSPrevented = false;
+              window.__herCtrlSListener = ev => {
+                if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+                  window.__herCtrlSPrevented = ev.defaultPrevented;
+                }
+              };
+              window.addEventListener('keydown', window.__herCtrlSListener, false);
+            });
+            await Promise.all([
+              page.waitForResponse(res => res.request().method() === 'POST'
+                && new URL(res.url()).pathname === '/api/settings/set' && res.status() === 200),
+              page.keyboard.press('Control+s'),
+            ]);
+            const prevented = await page.evaluate(() => {
+              window.removeEventListener('keydown', window.__herCtrlSListener, false);
+              return window.__herCtrlSPrevented;
+            });
+            assert.equal(prevented, true, 'Ctrl+S did not call preventDefault()');
+            assert.deepEqual(posted, [{ setting: 'reply.wakeQuietMs', value: 3005 }]);
+            assert.equal(await stickySaveLabel.isVisible(), true, 'Page StickySaveBar should still be dirty');
+            await drawer.getByText('与服务端同步').waitFor({ state: 'visible', timeout: 5000 });
+          } finally {
+            page.off('request', onRequest);
+          }
+
+          await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+          await drawer.waitFor({ state: 'hidden', timeout: 5000 });
+          await fixture.api('/api/settings/reset', { setting: 'reply.wakeQuietMs' });
+        });
+
+      await runCheck(results, page, watcher, 'toast-lifted',
+        'ToastHost uses bottom-16 and sits above StickySaveBar without overlap', async () => {
+          const quietCard = page.locator('[data-setting-key="reply.wakeQuietMs"]').first();
+          await quietCard.getByRole('button', { name: '详情抽屉' }).click();
+          const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
+          await drawer.waitFor({ state: 'visible', timeout: 5000 });
+          await drawer.locator('input[type="number"]').first().fill('3007');
+          const drawerSaveBtn = drawer.getByRole('button', { name: '保存', exact: true });
+          await page.waitForFunction(btn => !btn.disabled, await drawerSaveBtn.elementHandle(), { timeout: 5000 });
+          await Promise.all([
+            page.waitForResponse(res => res.request().method() === 'POST'
+              && new URL(res.url()).pathname === '/api/settings/set' && res.status() === 200),
+            drawerSaveBtn.click(),
+          ]);
+
+          const toastHost = page.locator('[aria-live="polite"]').first();
+          await toastHost.waitFor({ state: 'visible', timeout: 5000 });
+          const saveBar = page.locator('div.fixed.bottom-0').filter({ hasText: '放弃' }).first();
+          await saveBar.waitFor({ state: 'visible', timeout: 5000 });
+
+          const cls = await toastHost.getAttribute('class') ?? '';
+          assert(cls.includes('bottom-16'), `Expected bottom-16 on ToastHost, got: ${cls}`);
+          const toastBox = await toastHost.boundingBox();
+          const saveBarBox = await saveBar.boundingBox();
+          assert(toastBox && saveBarBox, 'Missing boundingBox for ToastHost or StickySaveBar');
+          assert(toastBox.y + toastBox.height <= saveBarBox.y + 1,
+            `ToastHost (${toastBox.y + toastBox.height}) overlaps StickySaveBar (${saveBarBox.y})`);
+
+          await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+          await drawer.waitFor({ state: 'hidden', timeout: 5000 });
+          await page.getByRole('button', { name: '放弃', exact: true }).click();
+          await saveBar.waitFor({ state: 'hidden', timeout: 5000 });
+          await fixture.api('/api/settings/reset', { setting: 'reply.wakeQuietMs' });
+        });
+
+      await runCheck(results, page, watcher, 'command-palette-scroll',
+        'Ctrl+K palette exposes combobox/listbox/aria-activedescendant and scrolls active option into view', async () => {
+          await page.keyboard.press('Control+k');
+          const dialog = page.getByRole('dialog', { name: '全局命令搜索' });
+          await dialog.waitFor({ state: 'visible', timeout: 5000 });
+          const combobox = dialog.getByRole('combobox');
+          const listbox = dialog.getByRole('listbox');
+          await combobox.waitFor({ state: 'visible', timeout: 5000 });
+          await listbox.waitFor({ state: 'visible', timeout: 5000 });
+
+          assert.equal(await combobox.getAttribute('aria-controls'), await listbox.getAttribute('id'));
+          assert(await combobox.getAttribute('aria-activedescendant'), 'Missing initial aria-activedescendant');
+
+          for (let i = 0; i < 11; i++) {
+            await page.keyboard.press('ArrowDown');
+          }
+          const activeId = await combobox.getAttribute('aria-activedescendant');
+          assert(activeId, 'Missing aria-activedescendant after ArrowDown');
+          const metrics = await listbox.evaluate((lb, id) => {
+            const opt = document.getElementById(id);
+            if (!opt) return null;
+            const lbRect = lb.getBoundingClientRect();
+            const optRect = opt.getBoundingClientRect();
+            return {
+              scrollTop: lb.scrollTop,
+              scrollHeight: lb.scrollHeight,
+              clientHeight: lb.clientHeight,
+              lbTop: lbRect.top,
+              lbBottom: lbRect.bottom,
+              optTop: optRect.top,
+              optBottom: optRect.bottom,
+            };
+          }, activeId);
+          assert(metrics, `Active option #${activeId} not found in DOM`);
+          assert(metrics.scrollHeight > metrics.clientHeight, 'Listbox did not overflow for scroll check');
+          assert(metrics.scrollTop > 0, `Expected listbox scrollTop > 0, got ${metrics.scrollTop}`);
+          assert(metrics.optTop >= metrics.lbTop - 1 && metrics.optBottom <= metrics.lbBottom + 1,
+            `Active option (${metrics.optTop}..${metrics.optBottom}) outside listbox (${metrics.lbTop}..${metrics.lbBottom})`);
+
+          await page.keyboard.press('Escape');
+          await dialog.waitFor({ state: 'hidden', timeout: 5000 });
+        });
+
+      await runCheck(results, page, watcher, 'mid-edit-401-expiry',
+        'HTTP 401 during settings save redirects to /login?next=... with expiry notice and 0 pageerror', async () => {
+          await openPage(page, canonical, '/settings', pages.settings);
+          await page.locator('[data-setting-key="harness.model"] input[type="text"]').first().fill('mid-edit-401-draft');
+          const saveBtn = page.getByRole('button', { name: '保存', exact: true });
+          await saveBtn.waitFor({ state: 'visible', timeout: 5000 });
+
+          const unauthHandler = route => route.fulfill({
+            status: 401,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: false, error: 'unauthorized' }),
+          });
+          await page.route('**/api/settings/set', unauthHandler);
+          try {
+            await allowHttpErrors(page, [401], async () => {
+              await saveBtn.click();
+              await page.waitForURL(url => url.pathname === '/login', { timeout: 8000 });
+              const current = new URL(page.url());
+              assert.equal(current.searchParams.get('next'), '/settings');
+              await page.getByText('会话已过期，请重新登录').waitFor({ state: 'visible', timeout: 8000 });
+            }, '/api/settings/set');
+          } finally {
+            await page.unroute('**/api/settings/set', unauthHandler);
+          }
+        });
+    } finally {
+      watcher.detach();
+    }
+  }, { theme: 'light', storageState: authState });
+
+  // os-theme-init: fresh context with dark OS colorScheme and NO localStorage.herTheme preset.
+  const darkContext = await browser.newContext({
+    viewport,
+    colorScheme: 'dark',
+    timezoneId: 'UTC',
+    serviceWorkers: 'block',
+    storageState: { cookies: authState.cookies, origins: [] },
+  });
+  try {
+    await restrictToConsole(darkContext, fixture.origin);
+    await darkContext.addInitScript(() => {
+      if (!window.__herCspHooked) {
+        window.__herCspHooked = true;
+        window.__herCspViolations = [];
+        document.addEventListener('securitypolicyviolation', ev => {
+          window.__herCspViolations.push(`${ev.violatedDirective}:${ev.blockedURI}`);
+        });
+      }
+    });
+    const darkPage = await darkContext.newPage();
+    darkPage.setDefaultTimeout(8000);
+    darkPage.setDefaultNavigationTimeout(8000);
+    const watcher = attachIssueWatchers(darkPage);
+    try {
+      await runCheck(results, darkPage, watcher, 'os-theme-init',
+        'Fresh dark OS colorScheme context with unset localStorage.herTheme initializes html.dark', async () => {
+          const nav = await darkPage.goto(`${canonical}/`, { waitUntil: 'domcontentloaded' });
+          assert.equal(nav?.status(), 200);
+          await darkPage.locator('h1').filter({ hasText: '总览' }).waitFor({ state: 'visible', timeout: 8000 });
+          const storedTheme = await darkPage.evaluate(() => window.localStorage.getItem('herTheme'));
+          assert.equal(storedTheme, null, `Expected unset localStorage.herTheme, got ${storedTheme}`);
+          const hasDark = await darkPage.evaluate(() => document.documentElement.classList.contains('dark'));
+          assert.equal(hasDark, true, 'Expected documentElement.classList.contains("dark") === true');
+        });
+    } finally {
+      watcher.detach();
+    }
+  } finally {
+    await darkContext.close();
+  }
+
+  return results;
+}

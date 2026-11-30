@@ -28,7 +28,7 @@ import {
   undoWakeWords,
   updateRoleInjectLimit,
 } from '../../api/her';
-import { EmptyState, SearchInput } from '../../components/ConsoleWidgets';
+import { EmptyState, SearchInput, SkeletonLines, SkeletonRows } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
@@ -63,7 +63,7 @@ export const PersonaLibraryTab: React.FC = () => {
   const [dupName, setDupName] = useState('');
 
   // Wake words
-  const [wakeConv, setWakeConv] = useState('');
+  const [manualWakeConv, setManualWakeConv] = useState('');
   const [wakeLoading, setWakeLoading] = useState(false);
   const [wakeError, setWakeError] = useState<string | null>(null);
   const [wakeData, setWakeData] = useState<WakeWordsResponse | null>(null);
@@ -115,7 +115,15 @@ export const PersonaLibraryTab: React.FC = () => {
   }, [loadRolesSummary]);
 
   useEffect(() => {
-    void loadAll();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadAll]);
 
   useEffect(() => {
@@ -139,11 +147,7 @@ export const PersonaLibraryTab: React.FC = () => {
     return Array.from(keys);
   }, [conversations, personaData]);
 
-  useEffect(() => {
-    if (!wakeConv && conversationOptions.length > 0) {
-      setWakeConv(conversationOptions[0]);
-    }
-  }, [wakeConv, conversationOptions]);
+  const wakeConv = manualWakeConv || conversationOptions[0] || '';
 
   const loadWakeWords = useCallback(async (conv: string) => {
     const target = conv.trim();
@@ -171,9 +175,16 @@ export const PersonaLibraryTab: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (wakeConv) {
-      void loadWakeWords(wakeConv);
-    }
+    if (!wakeConv) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadWakeWords(wakeConv);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [wakeConv, loadWakeWords]);
 
   const overrideCounts = useMemo(() => {
@@ -432,7 +443,7 @@ export const PersonaLibraryTab: React.FC = () => {
             disabled={busy || loading}
             onClick={() => void handleSetDefault(personaData.default ?? null, '重试重新简报')}
           >
-            <RefreshCw className="h-3 w-3" />
+            <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
             重试重新简报
           </Button>
         </div>
@@ -646,10 +657,26 @@ export const PersonaLibraryTab: React.FC = () => {
             </div>
           )}
 
-          {!loading && filteredPersonas.length === 0 ? (
+          {!loading && (personaData?.personas.length ?? 0) === 0 ? (
             <EmptyState
               title="暂无人设"
-              description="可点击右上角「新建人设」或从已有角色卡一次性导入。"
+              description="可点击下方按钮新建人设，或从已有角色卡一次性导入。"
+              action={
+                <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
+                  <Plus className="h-3.5 w-3.5" />
+                  创建首份人设
+                </Button>
+              }
+            />
+          ) : !loading && filteredPersonas.length === 0 ? (
+            <EmptyState
+              title="没有匹配的人设"
+              description="当前搜索关键字下没有匹配的人设。"
+              action={
+                <Button size="sm" variant="secondary" onClick={() => setSearch('')}>
+                  清空筛选
+                </Button>
+              }
             />
           ) : (
             <div className="overflow-x-auto rounded-md border border-[var(--border-hairline)]">
@@ -665,22 +692,25 @@ export const PersonaLibraryTab: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {filteredPersonas.map((p) => {
-                    const isDefault = personaData?.default === p.id;
-                    const overrideCount = overrideCounts[p.id] ?? 0;
-                    return (
-                      <tr
-                        key={p.id}
-                        tabIndex={0}
-                        onClick={() => setInspector({ kind: 'persona', id: p.id })}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            setInspector({ kind: 'persona', id: p.id });
-                          }
-                        }}
-                        className="cursor-pointer hover:bg-[var(--bg-hover)]/60 focus:bg-[var(--bg-hover)]/60 focus:outline-none"
-                      >
+                  {loading && (personaData?.personas.length ?? 0) === 0 ? (
+                    <SkeletonRows rows={4} cols={6} />
+                  ) : (
+                    filteredPersonas.map((p) => {
+                      const isDefault = personaData?.default === p.id;
+                      const overrideCount = overrideCounts[p.id] ?? 0;
+                      return (
+                        <tr
+                          key={p.id}
+                          tabIndex={0}
+                          onClick={() => setInspector({ kind: 'persona', id: p.id })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setInspector({ kind: 'persona', id: p.id });
+                            }
+                          }}
+                          className="cursor-pointer hover:bg-[var(--bg-hover)]/60 focus-visible:bg-[var(--bg-hover)]/60"
+                        >
                         <td className="px-3 py-2 font-medium text-[var(--text-primary)]">{p.name}</td>
                         <td className="px-3 py-2 font-mono text-[11px] text-[var(--text-muted)]">
                           {p.id}
@@ -755,7 +785,8 @@ export const PersonaLibraryTab: React.FC = () => {
                         </td>
                       </tr>
                     );
-                  })}
+                  })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -789,7 +820,7 @@ export const PersonaLibraryTab: React.FC = () => {
                 aria-label="选择查看唤醒词的会话"
                 onChange={(e) => {
                   setWakeData(null);
-                  setWakeConv(e.target.value);
+                  setManualWakeConv(e.target.value);
                 }}
                 className={INPUT_CLASS}
               >
@@ -811,9 +842,7 @@ export const PersonaLibraryTab: React.FC = () => {
               </div>
             )}
 
-            {wakeLoading && !wakeMatched && (
-              <div className="text-[11px] text-[var(--text-muted)]">正在加载 {wakeConv} 的唤醒词…</div>
-            )}
+            {wakeLoading && !wakeMatched && <SkeletonLines lines={3} />}
 
             {wakeMatched && wakeData && (
               <>

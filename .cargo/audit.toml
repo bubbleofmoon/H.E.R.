@@ -1,0 +1,38 @@
+# cargo-audit configuration (auto-loaded from ./.cargo/audit.toml when invoked from repo root).
+#
+# Security vulnerability advisories (RUSTSEC-*) fail CI by default.
+# Unmaintained/informational advisories and yanked crates are disabled below so
+# transitive ecosystem churn does not break PRs.
+#
+# Adding an owner-reviewed transitive exception:
+# - Only ignore an advisory under [advisories] ignore when a transitive dependency
+#   has no patched upgrade or the vulnerable code path is unreachable here.
+# - Add a comment on the entry naming the crate, why the exception is safe, and
+#   the follow-up condition or tracking issue for removing it.
+
+[advisories]
+ignore = [
+  # zip 0.6.6: compiled with default-features = false, features = ["deflate"] (AES disabled);
+  # her only reads entries via by_name/by_index with manual path checks and never calls
+  # ZipArchive::extract() or ZipStreamReader. Tracked for >=9.0.5 upgrade in #501.
+  "RUSTSEC-2026-0367",
+  "RUSTSEC-2026-0368",
+  "RUSTSEC-2026-0369",
+  "RUSTSEC-2026-0429",
+  "RUSTSEC-2026-0545",
+  "RUSTSEC-2026-0548",
+  # libsqlite3-sys 0.30.1 (via rusqlite 0.32.1 in her & her-memory): breaking multi-major
+  # rusqlite + sqlite-vec upgrade; her opens only trusted local SQLite DBs with parameterized
+  # queries. Tracked for rusqlite upgrade in #502.
+  "RUSTSEC-2026-0459",
+]
+informational_warnings = []
+
+[output]
+deny = []
+quiet = false
+show_tree = true
+
+[yanked]
+enabled = false
+update_index = false

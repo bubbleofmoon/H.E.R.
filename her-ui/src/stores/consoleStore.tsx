@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
+  ApiRequestError,
   AuthStatusResponse,
   ConversationStateSummary,
   SettingItemView,
@@ -36,6 +37,7 @@ export interface ToastItem {
   id: string;
   message: string;
   tone: ToastTone;
+  durationMs: number;
   undoLabel?: string;
   onUndo?: () => void;
 }
@@ -51,6 +53,7 @@ export interface ConfirmRequest {
 export interface DirtyEntry {
   count: number;
   label: string;
+  hasValidationErrors?: boolean;
   onSave: () => Promise<void> | void;
   onDiscard: () => void;
 }
@@ -68,6 +71,7 @@ interface ConsoleContextValue {
   clearExpiredNotice: () => void;
   refreshAuthAndShell: () => Promise<void>;
   refreshLiveData: () => Promise<void>;
+  liveDisconnected: boolean;
   signOut: () => Promise<void>;
   theme: ThemeMode;
   toggleTheme: () => void;
@@ -77,7 +81,10 @@ interface ConsoleContextValue {
   setPaletteOpen: (open: boolean) => void;
   inspector: InspectorTarget;
   setInspector: (target: InspectorTarget) => void;
-  setInspectorDirty: (dirty: boolean) => void;
+  setInspectorDirty: (
+    dirty: boolean,
+    opts?: { hasValidationErrors?: boolean; onSave?: () => Promise<void> | void },
+  ) => void;
   highlightedKey: string | null;
   jumpToSetting: (key: string, openDrawer?: boolean) => void;
   runState: string;
@@ -100,6 +107,8 @@ interface ConsoleContextValue {
   pushToast: (message: string, tone?: ToastTone, undo?: { label: string; run: () => void }) => void;
   dismissToast: (id: string) => void;
   confirmRequest: ConfirmRequest | null;
+  confirmBusy: boolean;
+  setConfirmBusy: (busy: boolean) => void;
   openConfirm: (req: ConfirmRequest) => void;
   closeConfirm: () => void;
   dirtyEntry: DirtyEntry | null;
@@ -132,7 +141,7 @@ function readInitialTheme(): ThemeMode {
   } catch {
     // Ignore storage read failure.
   }
-  return 'light';
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
 function defaultTabsMap(): Record<string, string> {
@@ -154,8 +163,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [inspector, setInspectorState] = useState<InspectorTarget>(null);
+  const [inspectorDirty, setInspectorDirtyState] = useState(false);
   const inspectorRef = useRef<InspectorTarget>(null);
   const inspectorDirtyRef = useRef(false);
+  const inspectorHasErrorsRef = useRef(false);
+  const inspectorSaveRef = useRef<(() => Promise<void> | void) | null>(null);
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
 
   useEffect(() => {
@@ -169,11 +181,18 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [pendingCount, setPendingCount] = useState(0);
   const [updateAvailable, setUpdateAvailable] = useState<string | null>(null);
   const [qqLoginState, setQqLoginState] = useState('unknown');
+  const [liveDisconnected, setLiveDisconnected] = useState(false);
   const [settings, setSettings] = useState<SettingItemView[]>([]);
   const [settingsMutationSeq, setSettingsMutationSeq] = useState(0);
   const [conversations, setConversations] = useState<ConversationStateSummary[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
+  const [confirmBusy, setConfirmBusyState] = useState(false);
+  const confirmBusyRef = useRef(false);
+  const setConfirmBusy = useCallback((busy: boolean) => {
+    confirmBusyRef.current = busy;
+    setConfirmBusyState(busy);
+  }, []);
   const [dirtyEntry, setDirtyEntry] = useState<DirtyEntry | null>(null);
   const dirtyEntryRef = useRef<DirtyEntry | null>(null);
   const pageRef = useRef<PageId>(initialPage);
@@ -189,6 +208,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const suppressPopRef = useRef(0);
   const bypassGuardOnceRef = useRef(false);
   const liveSeqRef = useRef(0);
+  const consecutiveLiveFailuresRef = useRef(0);
   const qqEventSeqRef = useRef(0);
 
   useEffect(() => {
@@ -204,16 +224,22 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [dirtyEntry]);
 
   useEffect(() => {
+    const hasUnsavedEdits = Boolean((dirtyEntry && dirtyEntry.count > 0) || inspectorDirty);
+    if (!hasUnsavedEdits) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirtyEntry, inspectorDirty]);
+
+  useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
-    }
-    try {
-      window.localStorage.setItem('herTheme', theme);
-    } catch {
-      // Ignore storage write failure.
     }
   }, [theme]);
 
@@ -224,13 +250,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const pushToast = useCallback(
     (message: string, tone: ToastTone = 'info', undo?: { label: string; run: () => void }) => {
       const id = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+      const durationMs = tone === 'warn' || tone === 'danger' || Boolean(undo) ? 8000 : 4500;
       setToasts((prev) => [
         ...prev.slice(-3),
-        { id, message, tone, undoLabel: undo?.label, onUndo: undo?.run },
+        { id, message, tone, durationMs, undoLabel: undo?.label, onUndo: undo?.run },
       ]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, 4500);
     },
     [],
   );
@@ -326,17 +350,38 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const refreshLiveData = useCallback(async () => {
     const seq = ++liveSeqRef.current;
     const qqEpoch = qqEventSeqRef.current;
-    const [statusRes, pendingRes, settingsRes, statesRes, qqRes, releasesRes] =
-      await Promise.allSettled([
-        fetchConsoleStatus(),
-        fetchPendingItems(),
-        fetchSettingsList(),
-        fetchConversationStates(),
-        fetchQqLoginState(),
-        fetchReleaseStatus(),
-      ]);
+    const results = await Promise.allSettled([
+      fetchConsoleStatus(),
+      fetchPendingItems(),
+      fetchSettingsList(),
+      fetchConversationStates(),
+      fetchQqLoginState(),
+      fetchReleaseStatus(),
+    ]);
+    const [statusRes, pendingRes, settingsRes, statesRes, qqRes, releasesRes] = results;
 
     if (seq !== liveSeqRef.current) return;
+
+    const hasUnauthorized = results.some(
+      (res) =>
+        res.status === 'rejected' &&
+        res.reason instanceof ApiRequestError &&
+        res.reason.status === 401,
+    );
+    const anyFulfilled = results.some((res) => res.status === 'fulfilled');
+
+    if (hasUnauthorized) {
+      consecutiveLiveFailuresRef.current = 0;
+      setLiveDisconnected(false);
+    } else if (anyFulfilled) {
+      consecutiveLiveFailuresRef.current = 0;
+      setLiveDisconnected(false);
+    } else {
+      consecutiveLiveFailuresRef.current += 1;
+      if (consecutiveLiveFailuresRef.current >= 2) {
+        setLiveDisconnected(true);
+      }
+    }
 
     let fallbackUpdate: string | null = null;
     if (statusRes.status === 'fulfilled') {
@@ -427,6 +472,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const dest = sanitizeNextPath(new URLSearchParams(window.location.search).get('next')) ?? '/';
         navigatePath(dest);
       }
+      consecutiveLiveFailuresRef.current = 0;
+      setLiveDisconnected(false);
       await refreshLiveData();
     } catch {
       // Load live data when a desktop bearer token is already available.
@@ -440,6 +487,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      consecutiveLiveFailuresRef.current = 0;
+      setLiveDisconnected(false);
       const current = `${window.location.pathname}${window.location.search}`;
       const safe = sanitizeNextPath(current) ?? '/';
       setNextPathAfterAuth(safe);
@@ -449,8 +498,40 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => setUnauthorizedHandler(null);
   }, [navigate]);
 
+  const isAuthenticated = authStatus?.authenticated === true;
+  const isAuthRoute = page === 'login' || page === 'setup';
+
   useEffect(() => {
-    void refreshAuthAndShell();
+    if (!isAuthenticated || isAuthRoute) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void refreshLiveData();
+      }
+    }, 15_000);
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void refreshLiveData();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isAuthenticated, isAuthRoute, refreshLiveData]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void refreshAuthAndShell();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [refreshAuthAndShell]);
 
   useEffect(() => {
@@ -468,7 +549,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return;
       }
 
-      setConfirmRequest(null);
+      if (!confirmBusyRef.current) {
+        setConfirmRequest(null);
+      }
 
       const raw = window.location.pathname || '/';
       const redirected = LEGACY_REDIRECTS[raw];
@@ -513,26 +596,31 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ? curDirty?.label || '当前页面存在未保存更改'
           : '右侧抽屉中有未保存的设置修改';
 
-        setConfirmRequest({
-          title: '丢弃未保存的更改？',
-          description: `${label}，浏览器后退/前进将会丢失这些修改。`,
-          confirmLabel: '放弃并离开',
-          danger: true,
-          onConfirm: () => {
-            if (histIdxRef.current !== currentIdx) return;
-            if (hasPageDirty && curDirty) {
-              curDirty.onDiscard();
-              dirtyEntryRef.current = null;
-              setDirtyEntry(null);
-            }
-            if (hasDrawerDirty) {
-              inspectorDirtyRef.current = false;
-              setInspectorState(null);
-            }
-            bypassGuardOnceRef.current = true;
-            window.history.go(-deltaToCurrent);
-          },
-        });
+        if (!confirmBusyRef.current) {
+          setConfirmRequest({
+            title: '丢弃未保存的更改？',
+            description: `${label}，浏览器后退/前进将会丢失这些修改。`,
+            confirmLabel: '放弃并离开',
+            danger: true,
+            onConfirm: () => {
+              if (histIdxRef.current !== currentIdx) return;
+              if (hasPageDirty && curDirty) {
+                curDirty.onDiscard();
+                dirtyEntryRef.current = null;
+                setDirtyEntry(null);
+              }
+              if (hasDrawerDirty) {
+                inspectorDirtyRef.current = false;
+                inspectorHasErrorsRef.current = false;
+                inspectorSaveRef.current = null;
+                setInspectorDirtyState(false);
+                setInspectorState(null);
+              }
+              bypassGuardOnceRef.current = true;
+              window.history.go(-deltaToCurrent);
+            },
+          });
+        }
         return;
       }
 
@@ -569,16 +657,29 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const openConfirm = useCallback((req: ConfirmRequest) => {
+    confirmBusyRef.current = false;
+    setConfirmBusyState(false);
     setConfirmRequest(req);
   }, []);
 
   const closeConfirm = useCallback(() => {
+    confirmBusyRef.current = false;
+    setConfirmBusyState(false);
     setConfirmRequest(null);
   }, []);
 
-  const setInspectorDirty = useCallback((dirty: boolean) => {
-    inspectorDirtyRef.current = dirty;
-  }, []);
+  const setInspectorDirty = useCallback(
+    (
+      dirty: boolean,
+      opts?: { hasValidationErrors?: boolean; onSave?: () => Promise<void> | void },
+    ) => {
+      inspectorDirtyRef.current = dirty;
+      setInspectorDirtyState(dirty);
+      inspectorHasErrorsRef.current = Boolean(opts?.hasValidationErrors);
+      inspectorSaveRef.current = opts?.onSave ?? null;
+    },
+    [],
+  );
 
   const setInspector = useCallback((target: InspectorTarget) => {
     const cur = inspectorRef.current;
@@ -601,28 +702,57 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         danger: true,
         onConfirm: () => {
           inspectorDirtyRef.current = false;
+          inspectorHasErrorsRef.current = false;
+          inspectorSaveRef.current = null;
+          setInspectorDirtyState(false);
           setInspectorState(target);
         },
       });
       return;
     }
     inspectorDirtyRef.current = false;
+    inspectorHasErrorsRef.current = false;
+    inspectorSaveRef.current = null;
+    setInspectorDirtyState(false);
     setInspectorState(target);
   }, [openConfirm]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      const key = event.key.toLowerCase();
+      if ((event.ctrlKey || event.metaKey) && key === 'k') {
         if (pageRef.current === 'login' || pageRef.current === 'setup') {
           return;
         }
         event.preventDefault();
         setPaletteOpen((prev) => !prev);
+      } else if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 's') {
+        if (pageRef.current === 'login' || pageRef.current === 'setup') {
+          return;
+        }
+        event.preventDefault();
+        if (confirmRequest || paletteOpen) {
+          return;
+        }
+        if (inspectorRef.current !== null && inspectorDirtyRef.current) {
+          if (!inspectorHasErrorsRef.current) {
+            void inspectorSaveRef.current?.();
+          }
+          return;
+        }
+        const curDirty = dirtyEntryRef.current;
+        if (curDirty && curDirty.count > 0 && !curDirty.hasValidationErrors) {
+          void curDirty.onSave();
+        }
       } else if (event.key === 'Escape') {
         if (paletteOpen) {
           setPaletteOpen(false);
         } else if (confirmRequest) {
-          setConfirmRequest(null);
+          if (!confirmBusy) {
+            if (!confirmBusyRef.current) {
+        setConfirmRequest(null);
+      }
+          }
         } else if (inspector) {
           setInspector(null);
         } else if (navDrawerOpen) {
@@ -632,10 +762,18 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmRequest, inspector, navDrawerOpen, paletteOpen, setInspector]);
+  }, [confirmBusy, confirmRequest, inspector, navDrawerOpen, paletteOpen, setInspector]);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+    setTheme((prev) => {
+      const next: ThemeMode = prev === 'light' ? 'dark' : 'light';
+      try {
+        window.localStorage.setItem('herTheme', next);
+      } catch {
+        // Ignore storage write failure.
+      }
+      return next;
+    });
   }, []);
 
   const clearExpiredNotice = useCallback(() => {
@@ -655,8 +793,13 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
     clearDesktopBearer();
+    consecutiveLiveFailuresRef.current = 0;
+    setLiveDisconnected(false);
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, authKind: null } : prev));
     inspectorDirtyRef.current = false;
+    inspectorHasErrorsRef.current = false;
+    inspectorSaveRef.current = null;
+    setInspectorDirtyState(false);
     setInspectorState(null);
     pushToast('已退出浏览器会话', 'info');
     navigate('login');
@@ -746,6 +889,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         clearExpiredNotice,
         refreshAuthAndShell,
         refreshLiveData,
+        liveDisconnected,
         signOut,
         theme,
         toggleTheme,
@@ -773,6 +917,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         pushToast,
         dismissToast,
         confirmRequest,
+        confirmBusy,
+        setConfirmBusy,
         openConfirm,
         closeConfirm,
         dirtyEntry,

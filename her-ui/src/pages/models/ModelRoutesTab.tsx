@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, KeyRound, RefreshCw, Star } from 'lucide-react';
 import { SettingItemView } from '../../api/client';
 import {
@@ -6,7 +6,7 @@ import {
   DetailedModelsResponse,
   fetchDetailedModelRoutes,
 } from '../../api/config';
-import { EmptyState } from '../../components/ConsoleWidgets';
+import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import {
@@ -18,7 +18,6 @@ import {
 } from '../../utils/format';
 import {
   ExtraDirtySource,
-  INPUT_CLASS,
   MODEL_CREDENTIAL_KEYS,
   MODEL_ENDPOINT_KEY,
   canonicalModelEndpoint,
@@ -27,6 +26,7 @@ import {
   resolveActiveModelEndpoint,
   useSettingsDrafts,
 } from '../../utils/herHelpers';
+import { validateSettingDraft } from '../../utils/settingValidation';
 
 const MODEL_SETTING_KEYS = new Set([
   'harness.apiBaseUrl',
@@ -37,21 +37,8 @@ const MODEL_SETTING_KEYS = new Set([
   'webSearch.model',
 ]);
 
-function isValidSecretValue(value: string): string | null {
-  const bytes = new TextEncoder().encode(value);
-  if (bytes.length < 8 || bytes.length > 4096) {
-    return '密钥长度需在 8 到 4096 字节之间';
-  }
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 0x21 || code > 0x7e) {
-      return '密钥只能包含可打印 ASCII 字符且不能含空格/空白符';
-    }
-  }
-  return null;
-}
-
 export const ModelRoutesTab: React.FC = () => {
+  const secretIdPrefix = useId();
   const {
     settings,
     settingsMutationSeq,
@@ -77,10 +64,13 @@ export const ModelRoutesTab: React.FC = () => {
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const settingsMutationSeqRef = useRef(settingsMutationSeq);
-  settingsMutationSeqRef.current = settingsMutationSeq;
   const lastObservedMutationSeqRef = useRef(settingsMutationSeq);
   const secretDraftsRef = useRef(secretDrafts);
-  secretDraftsRef.current = secretDrafts;
+
+  useEffect(() => {
+    settingsMutationSeqRef.current = settingsMutationSeq;
+    secretDraftsRef.current = secretDrafts;
+  }, [settingsMutationSeq, secretDrafts]);
 
   const loadModels = useCallback(
     async (opts?: { syncSettings?: boolean }): Promise<DetailedModelsResponse | null> => {
@@ -113,8 +103,14 @@ export const ModelRoutesTab: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadModels({ syncSettings: true });
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadModels({ syncSettings: true });
+      }
+    });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
     };
   }, [loadModels]);
@@ -238,7 +234,7 @@ export const ModelRoutesTab: React.FC = () => {
       const item = secretSettings.find((s) => s.key === key);
       if (!item) continue;
       const raw = secretDraftsRef.current[key] ?? '';
-      const validationErr = isValidSecretValue(raw);
+      const validationErr = validateSettingDraft(item, raw);
       if (validationErr) {
         pushToast(`${key}: ${validationErr}`, 'warn');
         return null;
@@ -299,16 +295,33 @@ export const ModelRoutesTab: React.FC = () => {
     setSecretDrafts({});
   }, []);
 
+  const hasSecretValidationErrors = useMemo(
+    () =>
+      dirtySecretKeys.some((key) => {
+        const item = secretSettings.find((s) => s.key === key);
+        if (!item) return false;
+        return validateSettingDraft(item, secretDrafts[key] ?? '') !== null;
+      }),
+    [dirtySecretKeys, secretDrafts, secretSettings],
+  );
+
   const extraSecretDirty = useMemo<ExtraDirtySource | null>(() => {
     if (dirtySecretKeys.length === 0) return null;
     return {
       count: dirtySecretKeys.length,
       label: `${dirtySecretKeys.length} 项未保存 API 密钥草稿`,
+      hasValidationErrors: hasSecretValidationErrors,
       prepareSave: prepareSecretSave,
       onSave: saveAllSecrets,
       onDiscard: discardAllSecrets,
     };
-  }, [dirtySecretKeys.length, prepareSecretSave, saveAllSecrets, discardAllSecrets]);
+  }, [
+    dirtySecretKeys.length,
+    hasSecretValidationErrors,
+    prepareSecretSave,
+    saveAllSecrets,
+    discardAllSecrets,
+  ]);
 
   const onModelSettingSettled = useCallback(
     async (keys: string[]) => {
@@ -332,9 +345,7 @@ export const ModelRoutesTab: React.FC = () => {
       activeEndpoint: activeEndpointInfo.endpoint,
     },
   );
-  savingRef.current = saving;
   const draftsRef = useRef(drafts);
-  draftsRef.current = drafts;
 
   const modelSaveTargetEndpoint = useMemo<string | null>(() => {
     if (dirtyKeys.includes(MODEL_ENDPOINT_KEY)) {
@@ -348,13 +359,18 @@ export const ModelRoutesTab: React.FC = () => {
     }
     return activeEndpointInfo.endpoint;
   }, [dirtyKeys, apiBaseUrlItem, drafts, settings, activeEndpointInfo.endpoint]);
-  modelSaveTargetEndpointRef.current = modelSaveTargetEndpoint;
+
+  useEffect(() => {
+    savingRef.current = saving;
+    draftsRef.current = drafts;
+    modelSaveTargetEndpointRef.current = modelSaveTargetEndpoint;
+  }, [saving, drafts, modelSaveTargetEndpoint]);
 
   const handleSaveSecret = useCallback(
     async (item: SettingItemView) => {
       if (secretBusyKey !== null || saving) return;
       const raw = secretDraftsRef.current[item.key] ?? '';
-      const validationErr = isValidSecretValue(raw);
+      const validationErr = validateSettingDraft(item, raw);
       if (validationErr) {
         pushToast(`${item.key}: ${validationErr}`, 'warn');
         return;
@@ -601,7 +617,7 @@ export const ModelRoutesTab: React.FC = () => {
                 disabled={loading}
                 onClick={() => void loadModels({ syncSettings: true })}
               >
-                <RefreshCw className="h-3.5 w-3.5" />
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
                 刷新路由
               </Button>
             </div>
@@ -632,8 +648,10 @@ export const ModelRoutesTab: React.FC = () => {
             </div>
           )}
 
-        {!modelsData || modelsData.routes.length === 0 ? (
-          <EmptyState title={loading ? '加载模型路由中…' : '暂无配置模型路由'} />
+        {loading && !modelsData ? (
+          <SkeletonLines lines={3} />
+        ) : !modelsData || modelsData.routes.length === 0 ? (
+          <EmptyState title="暂无配置模型路由" />
         ) : (
           <div className="space-y-2">
             {modelsData.routes.map((route, idx) => {
@@ -787,6 +805,12 @@ export const ModelRoutesTab: React.FC = () => {
               const draft = secretDrafts[item.key] ?? '';
               const anySecretBusy = secretBusyKey !== null || saving;
               const isFileFallback = item.key === 'harness.apiKey' && !item.isSet && item.source === 'file';
+              const secretErr = draft.length > 0 ? validateSettingDraft(item, draft) : null;
+              const inputId = `${secretIdPrefix}-${item.key}`;
+              const errorId = `${secretIdPrefix}-${item.key}-err`;
+              const borderClass = secretErr
+                ? 'border-[var(--danger)] focus:border-[var(--danger)]'
+                : 'border-[var(--border-strong)] focus:border-[var(--accent)]';
               return (
                 <div
                   key={item.key}
@@ -795,7 +819,12 @@ export const ModelRoutesTab: React.FC = () => {
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-[var(--text-primary)]">{item.label}</span>
+                        <label
+                          htmlFor={inputId}
+                          className="font-semibold text-[var(--text-primary)]"
+                        >
+                          {item.label}
+                        </label>
                         {item.isSet ? (
                           <Badge tone="success">已设置（设置库绑定）</Badge>
                         ) : isFileFallback ? (
@@ -817,11 +846,13 @@ export const ModelRoutesTab: React.FC = () => {
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <input
+                      id={inputId}
                       type="password"
-                      aria-label={item.label}
                       autoComplete="new-password"
                       value={draft}
                       disabled={anySecretBusy}
+                      aria-invalid={secretErr ? 'true' : undefined}
+                      aria-describedby={secretErr ? errorId : undefined}
                       onChange={(e) =>
                         setSecretDrafts((prev) => ({ ...prev, [item.key]: e.target.value }))
                       }
@@ -834,7 +865,7 @@ export const ModelRoutesTab: React.FC = () => {
                               ? '端点已变更，请重新输入当前端点密钥（8-4096 ASCII）'
                               : '输入新密钥（8-4096 ASCII）'
                       }
-                      className={`${INPUT_CLASS} min-w-[240px] flex-1`}
+                      className={`min-w-[240px] flex-1 rounded-md border bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50 ${borderClass}`}
                     />
                     <Button
                       size="sm"
@@ -842,6 +873,7 @@ export const ModelRoutesTab: React.FC = () => {
                       disabled={
                         anySecretBusy ||
                         draft.length === 0 ||
+                        Boolean(secretErr) ||
                         (MODEL_CREDENTIAL_KEYS.has(item.key) && modelSaveTargetEndpoint === null)
                       }
                       onClick={() => void handleSaveSecret(item)}
@@ -857,6 +889,11 @@ export const ModelRoutesTab: React.FC = () => {
                       清空凭据
                     </Button>
                   </div>
+                  {secretErr && (
+                    <p id={errorId} role="alert" className="mt-1.5 text-[11.5px] text-[var(--danger)]">
+                      {secretErr}
+                    </p>
+                  )}
                   <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">{item.hint}</p>
                 </div>
               );

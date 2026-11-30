@@ -1,0 +1,95 @@
+import React from 'react';
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ConsoleProvider } from '../stores/consoleStore';
+import { CommandPalette } from './CommandPalette';
+
+function stubConsoleFetch() {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      let body: unknown = { ok: true };
+      if (url.startsWith('/api/auth/status')) {
+        body = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
+      } else if (url.startsWith('/api/status')) {
+        body = { ok: true, mode: 'reserved2', socialV2Paused: false };
+      } else if (url.startsWith('/api/pending')) {
+        body = { ok: true, pending: [] };
+      } else if (url.startsWith('/api/settings')) {
+        body = { ok: true, settings: [] };
+      } else if (url.startsWith('/api/socialV2/states')) {
+        body = { ok: true, conversations: [] };
+      } else if (url.startsWith('/api/qq/login-state')) {
+        body = { ok: true, state: 'ready' };
+      } else if (url.startsWith('/api/releases')) {
+        body = { ok: true, available: null };
+      }
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }),
+  );
+}
+
+describe('CommandPalette combobox ARIA and active item scrolling', () => {
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+
+  afterEach(() => {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    vi.restoreAllMocks();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('exposes combobox/listbox/option ARIA semantics and scrolls active option into view on arrow navigation', async () => {
+    stubConsoleFetch();
+    const scrollSpy = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    const user = userEvent.setup();
+
+    render(
+      <ConsoleProvider>
+        <CommandPalette />
+      </ConsoleProvider>,
+    );
+
+    await user.keyboard('{Control>}k{/Control}');
+
+    const combobox = await screen.findByRole('combobox');
+    const listbox = screen.getByRole('listbox');
+    const options = screen.getAllByRole('option');
+
+    expect(combobox).toHaveAttribute('aria-expanded', 'true');
+    expect(combobox).toHaveAttribute('aria-autocomplete', 'list');
+    expect(combobox).toHaveAttribute('aria-controls', listbox.id);
+    expect(listbox.id).not.toBe('');
+
+    expect(options.length).toBeGreaterThan(2);
+    expect(options[0].id).not.toBe('');
+    expect(options[1].id).not.toBe('');
+    expect(options[0].id).not.toBe(options[1].id);
+    expect(options[0]).toHaveAttribute('aria-selected', 'true');
+    expect(options[1]).toHaveAttribute('aria-selected', 'false');
+    expect(combobox).toHaveAttribute('aria-activedescendant', options[0].id);
+
+    scrollSpy.mockClear();
+    combobox.focus();
+    await user.keyboard('{ArrowDown}');
+
+    expect(options[0]).toHaveAttribute('aria-selected', 'false');
+    expect(options[1]).toHaveAttribute('aria-selected', 'true');
+    expect(combobox).toHaveAttribute('aria-activedescendant', options[1].id);
+    expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });
+    expect(scrollSpy.mock.instances).toContain(options[1]);
+
+    scrollSpy.mockClear();
+    await user.keyboard('{ArrowUp}');
+
+    expect(options[0]).toHaveAttribute('aria-selected', 'true');
+    expect(combobox).toHaveAttribute('aria-activedescendant', options[0].id);
+    expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });
+    expect(scrollSpy.mock.instances).toContain(options[0]);
+  });
+});

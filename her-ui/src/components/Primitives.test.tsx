@@ -1,0 +1,681 @@
+import React, { useState } from 'react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ConsoleProvider, useConsole } from '../stores/consoleStore';
+import { ConfirmModal, SettingField, StickySaveBar, Tabs, ToastHost } from './Primitives';
+import type { SettingItemView } from '../api/client';
+
+function mockConsoleFetch() {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const payload =
+        url === '/api/auth/status'
+          ? { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }
+          : { ok: true };
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }),
+  );
+}
+
+const StickyBarProbe: React.FC<{ hasValidationErrors?: boolean }> = ({
+  hasValidationErrors = false,
+}) => {
+  const { setDirtyEntry } = useConsole();
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={() =>
+          setDirtyEntry({
+            count: 1,
+            label: '待保存更改',
+            hasValidationErrors,
+            onSave: () => {},
+            onDiscard: () => {},
+          })
+        }
+      >
+        set-dirty
+      </button>
+      <StickySaveBar />
+    </div>
+  );
+};
+
+describe('StickySaveBar', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+    mockConsoleFetch();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('disables the Save button when dirtyEntry.hasValidationErrors is true', async () => {
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <StickyBarProbe hasValidationErrors={true} />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'set-dirty' }).click();
+    });
+
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '放弃' })).toBeEnabled();
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const ConfirmProbe: React.FC<{ onConfirm: () => Promise<void> | void }> = ({ onConfirm }) => {
+  const { openConfirm } = useConsole();
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={() =>
+          openConfirm({
+            title: '确认重置会话？',
+            description: '此操作将清除当前上下文。',
+            danger: true,
+            onConfirm,
+          })
+        }
+      >
+        trigger-confirm
+      </button>
+      <ConfirmModal />
+    </div>
+  );
+};
+
+describe('ConfirmModal', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+    mockConsoleFetch();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('sets aria-labelledby/aria-describedby, focuses Cancel on open, traps Tab/Shift+Tab, and restores focus on close', async () => {
+    const user = userEvent.setup();
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ConfirmProbe onConfirm={() => {}} />
+        </ConsoleProvider>,
+      );
+    });
+
+    const trigger = screen.getByRole('button', { name: 'trigger-confirm' });
+    trigger.focus();
+    await user.click(trigger);
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    const labelledBy = dialog.getAttribute('aria-labelledby');
+    const describedBy = dialog.getAttribute('aria-describedby');
+    expect(labelledBy).toBeTruthy();
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(labelledBy!)?.textContent).toBe('确认重置会话？');
+    expect(document.getElementById(describedBy!)?.textContent).toBe('此操作将清除当前上下文。');
+
+    const cancelBtn = screen.getByRole('button', { name: '取消' });
+    const confirmBtn = screen.getByRole('button', { name: '确认执行' });
+    expect(document.activeElement).toBe(cancelBtn);
+
+    await user.tab();
+    expect(document.activeElement).toBe(confirmBtn);
+
+    await user.tab();
+    expect(document.activeElement).toBe(cancelBtn);
+
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(confirmBtn);
+
+    await user.click(cancelBtn);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('shows 执行中… and blocks Cancel, backdrop click, and Escape while onConfirm is in flight', async () => {
+    const user = userEvent.setup();
+    const pending = deferred<void>();
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ConfirmProbe onConfirm={() => pending.promise} />
+        </ConsoleProvider>,
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: 'trigger-confirm' }));
+    await user.click(screen.getByRole('button', { name: '确认执行' }));
+
+    const busyConfirm = screen.getByRole('button', { name: '执行中…' });
+    const cancelBtn = screen.getByRole('button', { name: '取消' });
+    expect(busyConfirm).toBeDisabled();
+    expect(cancelBtn).toBeDisabled();
+
+    // Backdrop click and Escape must NOT close while busy.
+    fireEvent.click(screen.getByRole('button', { name: '关闭确认对话框' }));
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    await act(async () => {
+      pending.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+  });
+
+  it('keeps modal open, re-enables controls, and renders inline alert when onConfirm throws', async () => {
+    const user = userEvent.setup();
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ConfirmProbe
+            onConfirm={async () => {
+              throw new Error('后端连接超时');
+            }}
+          />
+        </ConsoleProvider>,
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: 'trigger-confirm' }));
+    await user.click(screen.getByRole('button', { name: '确认执行' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('后端连接超时');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '取消' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '确认执行' })).toBeEnabled();
+
+    // Backdrop click now dismisses once no longer busy.
+    fireEvent.click(screen.getByRole('button', { name: '关闭确认对话框' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+const ToastProbe: React.FC = () => {
+  const { pushToast, setDirtyEntry } = useConsole();
+  return (
+    <div>
+      <button type="button" onClick={() => pushToast('普通消息', 'info')}>
+        push-info
+      </button>
+      <button type="button" onClick={() => pushToast('保存成功', 'success')}>
+        push-success
+      </button>
+      <button type="button" onClick={() => pushToast('注意警告', 'warn')}>
+        push-warn
+      </button>
+      <button type="button" onClick={() => pushToast('发生错误', 'danger')}>
+        push-danger
+      </button>
+      <button
+        type="button"
+        onClick={() => pushToast('可撤销操作', 'info', { label: '撤销', run: () => {} })}
+      >
+        push-undo
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          setDirtyEntry({ count: 1, label: '有修改', onSave: () => {}, onDiscard: () => {} })
+        }
+      >
+        set-dirty
+      </button>
+      <button type="button" onClick={() => setDirtyEntry(null)}>
+        clear-dirty
+      </button>
+      <ToastHost />
+    </div>
+  );
+};
+
+describe('ToastHost', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    window.history.replaceState(null, '', '/');
+    mockConsoleFetch();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('lifts position to bottom-16 when dirtyEntry is active and returns to bottom-4 when clean', async () => {
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ToastProbe />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'push-info' }).click();
+    });
+
+    const host = screen.getByText('普通消息').closest('[aria-live="polite"]');
+    expect(host?.className).toContain('bottom-4');
+    expect(host?.className).not.toContain('bottom-16');
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'set-dirty' }).click();
+    });
+    expect(host?.className).toContain('bottom-16');
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'clear-dirty' }).click();
+    });
+    expect(host?.className).toContain('bottom-4');
+  });
+
+  it('gives danger toasts role="alert" with danger tokens and non-danger toasts role="status"', async () => {
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ToastProbe />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'push-info' }).click();
+      screen.getByRole('button', { name: 'push-danger' }).click();
+    });
+
+    const infoToast = screen.getByRole('status');
+    expect(infoToast.textContent).toContain('普通消息');
+
+    const dangerToast = screen.getByRole('alert');
+    expect(dangerToast.textContent).toContain('发生错误');
+    expect(dangerToast.className).toContain('border-[var(--danger)]');
+    expect(dangerToast.className).toContain('bg-[var(--danger-soft)]');
+    const icon = dangerToast.querySelector('svg');
+    expect(icon?.getAttribute('class')).toContain('text-[var(--danger)]');
+  });
+
+  it('auto-dismisses info/success at 4500ms and warn/danger/undo at 8000ms', async () => {
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ToastProbe />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'push-info' }).click();
+      screen.getByRole('button', { name: 'push-warn' }).click();
+      screen.getByRole('button', { name: 'push-danger' }).click();
+      screen.getByRole('button', { name: 'push-undo' }).click();
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(4499);
+    });
+    expect(screen.getByText('普通消息')).toBeInTheDocument();
+    expect(screen.getByText('注意警告')).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(screen.queryByText('普通消息')).toBeNull();
+    expect(screen.getByText('注意警告')).toBeInTheDocument();
+    expect(screen.getByText('发生错误')).toBeInTheDocument();
+    expect(screen.getByText('可撤销操作')).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(3499);
+    });
+    expect(screen.getByText('注意警告')).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(screen.queryByText('注意警告')).toBeNull();
+    expect(screen.queryByText('发生错误')).toBeNull();
+    expect(screen.queryByText('可撤销操作')).toBeNull();
+  });
+
+  it('pauses countdown on pointer hover and keyboard focus and resumes remaining duration', async () => {
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ToastProbe />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'push-success' }).click();
+    });
+
+    const toast = screen.getByRole('status');
+    // 2000ms elapsed -> 2500ms remaining
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(screen.getByText('保存成功')).toBeInTheDocument();
+
+    // Hover pauses timer
+    await act(async () => {
+      fireEvent.mouseEnter(toast);
+      vi.advanceTimersByTime(10000);
+    });
+    expect(screen.getByText('保存成功')).toBeInTheDocument();
+
+    // Mouse leave resumes remaining 2500ms
+    await act(async () => {
+      fireEvent.mouseLeave(toast);
+      vi.advanceTimersByTime(1000);
+    });
+    expect(screen.getByText('保存成功')).toBeInTheDocument();
+
+    // Focus inside toast pauses remaining 1500ms
+    const closeBtn = screen.getByRole('button', { name: '关闭通知' });
+    await act(async () => {
+      fireEvent.focus(closeBtn);
+      vi.advanceTimersByTime(10000);
+    });
+    expect(screen.getByText('保存成功')).toBeInTheDocument();
+
+    // Blur outside toast resumes remaining 1500ms
+    await act(async () => {
+      fireEvent.blur(closeBtn, { relatedTarget: null });
+      vi.advanceTimersByTime(1499);
+    });
+    expect(screen.getByText('保存成功')).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(screen.queryByText('保存成功')).toBeNull();
+  });
+});
+
+function ControlledTabs({ initial = 'first' }: { initial?: string }) {
+  const [active, setActive] = useState(initial);
+  return (
+    <Tabs
+      tabs={[
+        { id: 'first', label: '第一项' },
+        { id: 'second', label: '第二项', count: 2 },
+        { id: 'third', label: '第三项' },
+      ]}
+      active={active}
+      onChange={setActive}
+    />
+  );
+}
+
+describe('Tabs WAI-ARIA keyboard navigation', () => {
+  it('uses roving tabIndex and switches tabs with ArrowRight, ArrowLeft, Home, and End while moving focus', async () => {
+    const user = userEvent.setup();
+    render(<ControlledTabs />);
+
+    const first = screen.getByRole('tab', { name: '第一项' });
+    const second = screen.getByRole('tab', { name: /第二项/ });
+    const third = screen.getByRole('tab', { name: '第三项' });
+
+    expect(first).toHaveAttribute('aria-selected', 'true');
+    expect(first).toHaveAttribute('tabindex', '0');
+    expect(second).toHaveAttribute('aria-selected', 'false');
+    expect(second).toHaveAttribute('tabindex', '-1');
+    expect(third).toHaveAttribute('tabindex', '-1');
+
+    first.focus();
+    expect(first).toHaveFocus();
+
+    await user.keyboard('{ArrowRight}');
+    expect(second).toHaveAttribute('aria-selected', 'true');
+    expect(second).toHaveAttribute('tabindex', '0');
+    expect(first).toHaveAttribute('tabindex', '-1');
+    expect(second).toHaveFocus();
+
+    await user.keyboard('{End}');
+    expect(third).toHaveAttribute('aria-selected', 'true');
+    expect(third).toHaveFocus();
+
+    await user.keyboard('{ArrowRight}');
+    expect(first).toHaveAttribute('aria-selected', 'true');
+    expect(first).toHaveFocus();
+
+    await user.keyboard('{ArrowLeft}');
+    expect(third).toHaveAttribute('aria-selected', 'true');
+    expect(third).toHaveFocus();
+
+    await user.keyboard('{Home}');
+    expect(first).toHaveAttribute('aria-selected', 'true');
+    expect(first).toHaveFocus();
+  });
+});
+
+function makeSettingItem(
+  overrides: Partial<SettingItemView> & { kind: SettingItemView['kind'] },
+): SettingItemView {
+  return {
+    key: 'test.key',
+    label: '测试配置项',
+    hint: '配置提示说明',
+    group: 'test',
+    applies: 'live',
+    ...overrides,
+  };
+}
+
+function StatefulSettingField({ setting }: { setting: SettingItemView }) {
+  const [draft, setDraft] = useState<unknown>(undefined);
+  return (
+    <SettingField
+      setting={setting}
+      draftValue={draft}
+      onDraftChange={setDraft}
+      onReset={() => setDraft(undefined)}
+    />
+  );
+}
+
+describe('SettingField label association, inline validation, and default previews', () => {
+  it('associates visible <label htmlFor> with every editable control kind so getByLabelText and label-click focus work', async () => {
+    const user = userEvent.setup();
+    const cases: SettingItemView[] = [
+      makeSettingItem({ key: 'k.switch', label: '开关项', kind: { type: 'switch' }, value: false }),
+      makeSettingItem({ key: 'k.text', label: '文本项', kind: { type: 'text', maxChars: 100 }, value: 'hi' }),
+      makeSettingItem({ key: 'k.routes', label: '路由链项', kind: { type: 'route list' }, value: [] }),
+      makeSettingItem({ key: 'k.pw', label: '密钥项', kind: { type: 'password' } }),
+      makeSettingItem({ key: 'k.ep', label: '端点项', kind: { type: 'model endpoint' }, value: null }),
+      makeSettingItem({ key: 'k.int', label: '整数项', kind: { type: 'integer', min: 1, max: 64 }, value: 8 }),
+      makeSettingItem({
+        key: 'k.choice',
+        label: '选项项',
+        kind: { type: 'choice', options: ['a', 'b'] },
+        value: 'a',
+      }),
+      makeSettingItem({ key: 'k.time', label: '时间项', kind: { type: 'daily time' }, value: '03:00' }),
+      makeSettingItem({ key: 'k.ids', label: '群号列表项', kind: { type: 'id list' }, value: [1001] }),
+    ];
+
+    render(
+      <div>
+        {cases.map((s) => (
+          <StatefulSettingField key={s.key} setting={s} />
+        ))}
+      </div>,
+    );
+
+    for (const s of cases) {
+      const control = screen.getByLabelText(s.label);
+      expect(control).toBeInTheDocument();
+      const labelEl = screen.getByText(s.label, { selector: 'label' });
+      expect(labelEl).toHaveAttribute('for', control.getAttribute('id'));
+      await user.click(labelEl);
+      expect(control).toHaveFocus();
+    }
+  });
+
+  it('shows inline validation alert with aria-invalid="true" immediately on invalid edits across kinds and preserves raw numeric input', () => {
+    const intSetting = makeSettingItem({
+      key: 'harness.maxSteps',
+      label: '最大步数',
+      kind: { type: 'integer', min: 1, max: 64 },
+      value: 8,
+      default: 8,
+    });
+    const { rerender } = render(<StatefulSettingField setting={intSetting} />);
+
+    const numInput = screen.getByLabelText('最大步数') as HTMLInputElement;
+    expect(numInput).not.toHaveAttribute('aria-invalid');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Out of bounds
+    fireEvent.change(numInput, { target: { value: '999' } });
+    expect(numInput).toHaveAttribute('aria-invalid', 'true');
+    const alert1 = screen.getByRole('alert');
+    expect(numInput.getAttribute('aria-describedby')).toBe(alert1.getAttribute('id'));
+    expect(numInput.value).toBe('999');
+
+    // Empty when current server value is non-null (8)
+    fireEvent.change(numInput, { target: { value: '' } });
+    expect(numInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    // Valid edit clears error
+    fireEvent.change(numInput, { target: { value: '16' } });
+    expect(numInput).not.toHaveAttribute('aria-invalid');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Nullable integer untouched/empty shows no false error
+    const nullableInt = makeSettingItem({
+      key: 'wake.turnHardCapMs',
+      label: '硬上限',
+      kind: { type: 'integer', min: 1, max: 7_200_000 },
+      value: null,
+      default: null,
+    });
+    rerender(<StatefulSettingField setting={nullableInt} />);
+    const nullableInput = screen.getByLabelText('硬上限');
+    expect(nullableInput).not.toHaveAttribute('aria-invalid');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Route list [REDACTED] check
+    const routeSetting = makeSettingItem({
+      key: 'harness.routes',
+      label: '模型路由链',
+      kind: { type: 'route list' },
+      redacted: true,
+      value: [{ id: 'a', model: '[REDACTED]' }],
+      default: null,
+    });
+    rerender(<StatefulSettingField setting={routeSetting} />);
+    const routeBox = screen.getByLabelText('模型路由链');
+    fireEvent.change(routeBox, {
+      target: { value: '[{"id":"a","model":"[REDACTED]"}]' },
+    });
+    expect(routeBox).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert').textContent).toContain('[REDACTED]');
+
+    // Model endpoint check
+    const epSetting = makeSettingItem({
+      key: 'harness.apiBaseUrl',
+      label: '模型接口地址',
+      kind: { type: 'model endpoint', maxChars: 2048 },
+      value: null,
+      default: null,
+    });
+    rerender(<StatefulSettingField setting={epSetting} />);
+    const epInput = screen.getByLabelText('模型接口地址');
+    fireEvent.change(epInput, { target: { value: 'http://example.com/v1' } });
+    expect(epInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    // Conversation list check
+    const convSetting = makeSettingItem({
+      key: 'rollout.rustGroups',
+      label: '实时服务会话',
+      kind: { type: 'conversation list' },
+      value: [],
+      default: [],
+    });
+    rerender(<StatefulSettingField setting={convSetting} />);
+    const convInput = screen.getByLabelText('实时服务会话');
+    fireEvent.change(convInput, { target: { value: 'invalid_key' } });
+    expect(convInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+  });
+
+  it('renders non-secret default-value preview near 恢复默认 and hides previews for secret/redacted settings', () => {
+    const { rerender } = render(
+      <SettingField
+        setting={makeSettingItem({
+          key: 'harness.maxSteps',
+          label: '最大步数',
+          kind: { type: 'integer', min: 1, max: 64 },
+          value: 16,
+          default: 8,
+        })}
+        onReset={() => {}}
+      />,
+    );
+    expect(screen.getByText('默认：8')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '恢复默认' })).toBeInTheDocument();
+
+    rerender(
+      <SettingField
+        setting={makeSettingItem({
+          key: 'harness.apiKey',
+          label: 'API 密钥',
+          kind: { type: 'password' },
+          isSet: true,
+          default: 'never-show-this',
+        })}
+        onReset={() => {}}
+      />,
+    );
+    expect(screen.queryByText(/默认：/)).toBeNull();
+    expect(screen.queryByText(/never-show-this/)).toBeNull();
+
+    rerender(
+      <SettingField
+        setting={makeSettingItem({
+          key: 'harness.routes',
+          label: '模型路由链',
+          kind: { type: 'route list' },
+          redacted: true,
+          default: [{ id: 'a', model: 'secret-model' }],
+        })}
+        onReset={() => {}}
+      />,
+    );
+    expect(screen.queryByText(/默认：/)).toBeNull();
+    expect(screen.queryByText(/secret-model/)).toBeNull();
+  });
+});

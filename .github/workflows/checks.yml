@@ -95,6 +95,22 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             powershell.exe -NoProfile -File scripts/lifecycle/test-ps-count.ps1
           fi
+      - name: RustSec vulnerability audit
+        if: runner.os == 'Linux'
+        run: |
+          cd "$PUBLIC_TREE"
+          python -I scripts/ci/install-cargo-audit.py "$RUNNER_TEMP/her-cargo-audit"
+          CARGO_AUDIT="$RUNNER_TEMP/her-cargo-audit/cargo-audit"
+          status=0
+          if ! "$CARGO_AUDIT" audit --file her/Cargo.lock; then
+            echo "::error::cargo-audit failed for her/Cargo.lock"
+            status=1
+          fi
+          if ! "$CARGO_AUDIT" audit --file her-memory/Cargo.lock; then
+            echo "::error::cargo-audit failed for her-memory/Cargo.lock"
+            status=1
+          fi
+          exit "$status"
   ui-build:
     name: ui-build (ubuntu-24.04)
     needs: changes
@@ -126,6 +142,8 @@ jobs:
           cd "$PUBLIC_TREE/her-ui"
           npm ci
           npm run typecheck
+          npm run lint
+          npm run test
           npm run build
       - name: Upload console UI (her-ui)
         uses: actions/upload-artifact@v4

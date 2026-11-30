@@ -15,7 +15,7 @@ import {
   TokenTurnRow,
   UsageAttributionResponse,
 } from '../../api/config';
-import { EmptyState, KeyValueRow, SegmentedControl } from '../../components/ConsoleWidgets';
+import { EmptyState, KeyValueRow, SegmentedControl, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader, Switch } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import {
@@ -174,8 +174,14 @@ export const SpendTab: React.FC = () => {
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadAll(windowOpt);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll(windowOpt);
+      }
+    });
     return () => {
+      cancelled = true;
       mountedRef.current = false;
     };
   }, [loadAll, windowOpt]);
@@ -257,7 +263,7 @@ export const SpendTab: React.FC = () => {
             disabled={loading}
             onClick={() => void loadAll(windowOpt)}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新数据
           </Button>
         </div>
@@ -526,7 +532,7 @@ export const SpendTab: React.FC = () => {
               </Button>
             </div>
             {loadingTurns ? (
-              <EmptyState title="加载回合花费明细中…" />
+              <SkeletonLines lines={3} />
             ) : turnsError ? (
               <EmptyState title="加载回合明细失败" description={turnsError} />
             ) : turns.length === 0 ? (

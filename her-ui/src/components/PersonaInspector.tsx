@@ -17,7 +17,7 @@ import {
 } from '../api/her';
 import { useConsole } from '../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../utils/format';
-import { INPUT_CLASS, isSingleLineWithin, utf16Length } from '../utils/herHelpers';
+import { INPUT_CLASS, isSingleLineWithin, useLatestCallback, utf16Length } from '../utils/herHelpers';
 import { Badge, Button, Card, Switch, Tabs } from './Primitives';
 
 const AUTO_PARTS: { id: PersonaAutoPart; label: string }[] = [
@@ -152,7 +152,15 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
 
   useEffect(() => {
     deletedRef.current = false;
-    void loadPersona(false);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadPersona(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadPersona]);
 
   useEffect(() => {
@@ -168,11 +176,6 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
     if (!savedDraft || !draft) return false;
     return normalizeDraftForCompare(savedDraft) !== normalizeDraftForCompare(draft);
   }, [savedDraft, draft]);
-
-  useEffect(() => {
-    dirtyRef.current = isDirty;
-    setInspectorDirty(isDirty);
-  }, [isDirty, setInspectorDirty]);
 
   const updateDraft = (updater: (prev: PersonaDraft) => PersonaDraft) => {
     draftGenRef.current += 1;
@@ -279,6 +282,13 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
       if (mountedRef.current) setBusy(false);
     }
   };
+
+  const stableSave = useLatestCallback(handleSave);
+
+  useEffect(() => {
+    dirtyRef.current = isDirty;
+    setInspectorDirty(isDirty, { onSave: isDirty ? stableSave : undefined });
+  }, [isDirty, setInspectorDirty, stableSave]);
 
   const handleApprove = (version: number, alreadyApproved: boolean) => {
     openConfirm({

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Plus, RefreshCw, RotateCcw, Search } from 'lucide-react';
 import {
   LiveRestartInfo,
@@ -15,8 +15,10 @@ import {
   readPersistedLiveRestart,
   triggerWatchdogTask,
 } from '../api/run';
+import { EmptyState, SkeletonRows } from '../components/ConsoleWidgets';
 import { Badge, Button, Card, PageHeader } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
+import { validateAddConversationId } from '../utils/settingValidation';
 
 interface MergedConversationRow {
   key: string;
@@ -58,7 +60,14 @@ export const ConversationsPage: React.FC = () => {
   const [addingOpen, setAddingOpen] = useState(false);
   const [newKind, setNewKind] = useState<'group' | 'private'>('group');
   const [newId, setNewId] = useState('');
+  const [newIdTouched, setNewIdTouched] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+
+  const addKindId = useId();
+  const addIdInputId = useId();
+  const addIdErrorId = useId();
+  const addIdValidationError = validateAddConversationId(newId);
+  const showAddIdError = newIdTouched ? addIdValidationError : null;
 
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
@@ -247,7 +256,12 @@ export const ConversationsPage: React.FC = () => {
   }, [nameByKey]);
 
   useEffect(() => {
-    void loadAll();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll();
+      }
+    });
     const onScopeUpdated = (ev: Event) => {
       const detail = (ev as CustomEvent<{ liveRestart?: LiveRestartInfo }>).detail;
       if (detail?.liveRestart?.state === 'required') {
@@ -257,15 +271,19 @@ export const ConversationsPage: React.FC = () => {
       void refreshLiveData();
     };
     window.addEventListener(SCOPE_EVENT, onScopeUpdated);
-    return () => window.removeEventListener(SCOPE_EVENT, onScopeUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(SCOPE_EVENT, onScopeUpdated);
+    };
   }, [loadAll, refreshLiveData]);
 
   const handleAdmitConversation = () => {
-    const cleanId = newId.trim();
-    if (!/^[1-9][0-9]*$/.test(cleanId)) {
-      pushToast('请输入有效的正整数 QQ 号或群号', 'warn');
+    setNewIdTouched(true);
+    if (addIdValidationError) {
+      pushToast(addIdValidationError, 'warn');
       return;
     }
+    const cleanId = newId.trim();
     const targetKey = `${newKind}:${cleanId}`;
     openConfirm({
       title: `确认接入会话 ${targetKey}`,
@@ -286,6 +304,7 @@ export const ConversationsPage: React.FC = () => {
           }
           setAddingOpen(false);
           setNewId('');
+          setNewIdTouched(false);
           await Promise.all([loadAll(), refreshLiveData()]);
           setInspector({ kind: 'conversation', id: targetKey });
         } catch (err) {
@@ -359,7 +378,7 @@ export const ConversationsPage: React.FC = () => {
               disabled={loading}
               onClick={() => void loadAll()}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               刷新
             </Button>
             <Button
@@ -416,10 +435,13 @@ export const ConversationsPage: React.FC = () => {
 
       {addingOpen && (
         <Card className="p-4">
-          <div className="flex flex-wrap items-end gap-3 text-xs">
-            <label className="w-36 space-y-1">
-              <span className="block text-[var(--text-secondary)]">会话类型</span>
+          <div className="flex flex-wrap items-start gap-3 text-xs">
+            <div className="w-36 space-y-1">
+              <label htmlFor={addKindId} className="block text-[var(--text-secondary)]">
+                会话类型
+              </label>
               <select
+                id={addKindId}
                 value={newKind}
                 onChange={(e) => setNewKind(e.target.value === 'private' ? 'private' : 'group')}
                 className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
@@ -427,25 +449,50 @@ export const ConversationsPage: React.FC = () => {
                 <option value="group">QQ 群 (group)</option>
                 <option value="private">QQ 私聊 (private)</option>
               </select>
-            </label>
-            <label className="min-w-[200px] flex-1 space-y-1">
-              <span className="block text-[var(--text-secondary)]">QQ 群号 / 用户 QQ 号</span>
+            </div>
+            <div className="min-w-[200px] flex-1 space-y-1">
+              <label htmlFor={addIdInputId} className="block text-[var(--text-secondary)]">
+                QQ 群号 / 用户 QQ 号
+              </label>
               <input
+                id={addIdInputId}
                 type="text"
+                aria-invalid={showAddIdError ? 'true' : undefined}
+                aria-describedby={showAddIdError ? addIdErrorId : undefined}
                 value={newId}
-                onChange={(e) => setNewId(e.target.value)}
+                onChange={(e) => {
+                  setNewIdTouched(true);
+                  setNewId(e.target.value);
+                }}
+                onBlur={() => setNewIdTouched(true)}
                 placeholder="输入纯数字 ID，例如 123456"
-                className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none ${
+                  showAddIdError
+                    ? 'border-[var(--danger)] focus:border-[var(--danger)]'
+                    : 'border-[var(--border-strong)] focus:border-[var(--accent)]'
+                }`}
               />
-            </label>
-            <div className="flex items-center gap-2">
-              <Button size="sm" variant="secondary" onClick={() => setAddingOpen(false)}>
+              {showAddIdError && (
+                <p id={addIdErrorId} role="alert" className="text-[11.5px] text-[var(--danger)]">
+                  {showAddIdError}
+                </p>
+              )}
+            </div>
+            <div className="flex items-center gap-2 pt-5">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setAddingOpen(false);
+                  setNewIdTouched(false);
+                }}
+              >
                 取消
               </Button>
               <Button
                 size="sm"
                 variant="primary"
-                disabled={busyAction}
+                disabled={busyAction || Boolean(addIdValidationError)}
                 onClick={handleAdmitConversation}
               >
                 确认接入
@@ -506,18 +553,57 @@ export const ConversationsPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {filteredRows.length === 0 ? (
+              {loading && rows.length === 0 ? (
+                <SkeletonRows rows={5} cols={6} />
+              ) : rows.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                    {loading ? '加载会话列表中…' : '暂无匹配的会话记录'}
+                  <td colSpan={6} className="p-4">
+                    <EmptyState
+                      title="暂无会话记录"
+                      description="当前尚未配置或同步任何会话，可点击下方按钮添加 QQ 群或私聊会话。"
+                      action={
+                        <Button size="sm" variant="primary" onClick={() => setAddingOpen(true)}>
+                          <Plus className="h-3.5 w-3.5" />
+                          添加会话
+                        </Button>
+                      }
+                    />
+                  </td>
+                </tr>
+              ) : filteredRows.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="p-4">
+                    <EmptyState
+                      title="没有匹配的会话"
+                      description="当前搜索条件或分类筛选下没有会话记录。"
+                      action={
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setSearch('');
+                            setFilterKind('all');
+                          }}
+                        >
+                          清空筛选
+                        </Button>
+                      }
+                    />
                   </td>
                 </tr>
               ) : (
                 filteredRows.map((row) => (
                   <tr
                     key={row.key}
+                    tabIndex={0}
                     onClick={() => setInspector({ kind: 'conversation', id: row.key })}
-                    className="cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setInspector({ kind: 'conversation', id: row.key });
+                      }
+                    }}
+                    className="cursor-pointer transition-colors hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)]"
                   >
                     <td className="px-4 py-2.5">
                       <div className="font-medium text-[var(--text-primary)]">

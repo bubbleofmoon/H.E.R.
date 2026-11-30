@@ -38,6 +38,7 @@ import {
 } from '../api/run';
 import { Badge, Button, Card, Tabs } from './Primitives';
 import { useConsole } from '../stores/consoleStore';
+import { useLatestCallback } from '../utils/herHelpers';
 
 type MemoryCategory = 'activeTopic' | 'pendingThought' | 'memberImpression';
 
@@ -95,16 +96,25 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const savedRef = useRef({ prompt: '', persona: '', route: '' });
   const draftRef = useRef({ prompt: '', persona: '', route: '' });
 
-  savedRef.current = {
-    prompt: initialPromptSaved,
-    persona: savedPersona,
-    route: savedRoute,
-  };
-  draftRef.current = {
-    prompt: initialPromptDraft,
-    persona: draftPersona,
-    route: draftRoute,
-  };
+  useEffect(() => {
+    savedRef.current = {
+      prompt: initialPromptSaved,
+      persona: savedPersona,
+      route: savedRoute,
+    };
+    draftRef.current = {
+      prompt: initialPromptDraft,
+      persona: draftPersona,
+      route: draftRoute,
+    };
+  }, [
+    initialPromptSaved,
+    savedPersona,
+    savedRoute,
+    initialPromptDraft,
+    draftPersona,
+    draftRoute,
+  ]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -307,7 +317,15 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   );
 
   useEffect(() => {
-    void loadAll();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        void loadAll();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadAll]);
 
   const promptDirty = initialPromptDraft !== initialPromptSaved;
@@ -316,11 +334,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const hasAnyDirty = promptDirty || personaDirty || routeDirty;
   const hasMemoryDraft =
     memInput.trim().length > 0 || memTargetInput.trim().length > 0 || editingMemory !== null;
-
-  useEffect(() => {
-    setInspectorDirty(hasAnyDirty || hasMemoryDraft);
-    return () => setInspectorDirty(false);
-  }, [hasAnyDirty, hasMemoryDraft, setInspectorDirty]);
 
   const handleSaveAll = async () => {
     if (busy || !hasAnyDirty) return;
@@ -398,6 +411,15 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
     if (mountedRef.current) setBusy(false);
   };
+
+  const stableSaveAll = useLatestCallback(handleSaveAll);
+
+  useEffect(() => {
+    setInspectorDirty(hasAnyDirty || hasMemoryDraft, {
+      onSave: hasAnyDirty || hasMemoryDraft ? stableSaveAll : undefined,
+    });
+    return () => setInspectorDirty(false);
+  }, [hasAnyDirty, hasMemoryDraft, setInspectorDirty, stableSaveAll]);
 
   const handleDiscardAll = () => {
     setInitialPromptDraft(initialPromptSaved);
@@ -825,6 +847,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
               <div className="space-y-1.5">
                 <div className="flex gap-1.5">
                   <select
+                    aria-label="轻记忆分类"
                     value={memCategory}
                     onChange={(e) => {
                       const val = e.target.value;
