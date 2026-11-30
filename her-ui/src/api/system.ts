@@ -1,4 +1,10 @@
-import { ApiRequestError, SettingItemView, apiRequest, fetchSettingsList } from './client';
+import {
+  ApiRequestError,
+  SLOW_API_TIMEOUT_MS,
+  SettingItemView,
+  apiRequest,
+  fetchSettingsList,
+} from './client';
 
 export interface OptionalResult<T> {
   available: boolean;
@@ -307,6 +313,7 @@ export function runTaskNow(
   return apiRequest(`/api/tasks/${encodeURIComponent(task)}/run`, {
     method: 'POST',
     body: { requestId },
+    timeoutMs: SLOW_API_TIMEOUT_MS,
   });
 }
 
@@ -368,9 +375,13 @@ export function queueRestart(
   });
 }
 
-async function optionalPost<T>(path: string, body: unknown): Promise<OptionalResult<T>> {
+async function optionalPost<T>(
+  path: string,
+  body: unknown,
+  timeoutMs?: number,
+): Promise<OptionalResult<T>> {
   try {
-    const data = await apiRequest<T>(path, { method: 'POST', body });
+    const data = await apiRequest<T>(path, { method: 'POST', body, timeoutMs });
     return { available: true, data };
   } catch (err) {
     if (err instanceof ApiRequestError && (err.status === 404 || err.status === 503)) {
@@ -385,11 +396,11 @@ export function optionalTestSend(payload: {
   id: number;
   message: string;
 }): Promise<OptionalResult<{ ok: boolean; kind: string; id: number; message_id?: unknown }>> {
-  return optionalPost('/api/test-send', payload);
+  return optionalPost('/api/test-send', payload, SLOW_API_TIMEOUT_MS);
 }
 
 export function optionalWorkspaceReset(): Promise<OptionalResult<{ ok: boolean }>> {
-  return optionalPost('/api/workspace/reset', { confirm: true });
+  return optionalPost('/api/workspace/reset', { confirm: true }, SLOW_API_TIMEOUT_MS);
 }
 
 export function fetchBackups(): Promise<{
@@ -420,6 +431,7 @@ export function previewBackupRestore(
   return apiRequest('/api/backups/restore/preview', {
     method: 'POST',
     body: { archive, memoryOnly },
+    timeoutMs: SLOW_API_TIMEOUT_MS,
   });
 }
 
@@ -431,6 +443,7 @@ export function executeBackupRestore(
   return apiRequest('/api/backups/restore', {
     method: 'POST',
     body: { archive, memoryOnly, confirmation },
+    timeoutMs: SLOW_API_TIMEOUT_MS,
   });
 }
 
@@ -462,6 +475,7 @@ export function checkDependencies(): Promise<DependenciesResponse> {
   return apiRequest<DependenciesResponse>('/api/dependencies/check', {
     method: 'POST',
     body: {},
+    timeoutMs: SLOW_API_TIMEOUT_MS,
   });
 }
 

@@ -521,6 +521,43 @@ export const ConfirmModal: React.FC = () => {
   );
 };
 
+export const ReconnectBanner: React.FC = () => {
+  const { liveDisconnected, refreshLiveData } = useConsole();
+  const [retrying, setRetrying] = useState(false);
+
+  if (!liveDisconnected) return null;
+
+  const handleRetry = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await refreshLiveData();
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  return (
+    <div
+      role="status"
+      className="flex items-center justify-between gap-3 border-b border-amber-300 bg-[var(--warn-soft)] px-4 py-1.5 text-xs text-[var(--warn)] dark:border-amber-900"
+    >
+      <div className="flex items-center gap-2 font-medium">
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+        <span>与本地控制台的连接暂时中断，正在尝试重新连接…</span>
+      </div>
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={retrying}
+        onClick={() => void handleRetry()}
+      >
+        {retrying ? '重试中…' : '立即重试'}
+      </Button>
+    </div>
+  );
+};
+
 export const QqLoginBar: React.FC = () => {
   const { qqLoginState, triggerQqLoginWindow } = useConsole();
   if (qqLoginState !== 'needs-login') return null;

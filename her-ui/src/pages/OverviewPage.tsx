@@ -167,12 +167,12 @@ export const OverviewPage: React.FC = () => {
     });
     const timer = window.setInterval(() => {
       if (!document.hidden) {
-        void refreshAll(true, false);
+        void loadAll(true, false);
       }
     }, 15_000);
     const onVisibility = () => {
       if (!document.hidden) {
-        void refreshAll(true, false);
+        void loadAll(true, false);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -181,7 +181,7 @@ export const OverviewPage: React.FC = () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadAll, refreshAll]);
+  }, [loadAll]);
 
   const handleSaveMode = async () => {
     if (busyAction) return;

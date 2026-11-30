@@ -16,8 +16,9 @@ import {
 import { NAV_GROUPS, NAV_ITEMS, PageId } from '../catalog/navigation';
 import { useConsole } from '../stores/consoleStore';
 import { NavIcon } from '../components/NavIcons';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { InspectorDrawer } from '../components/InspectorDrawer';
-import { Badge, QqLoginBar } from '../components/Primitives';
+import { Badge, QqLoginBar, ReconnectBanner } from '../components/Primitives';
 
 export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
@@ -152,6 +153,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
       )}
 
       <div className="flex min-w-0 flex-1 flex-col">
+        <ReconnectBanner />
         <QqLoginBar />
 
         <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5">
@@ -241,7 +243,15 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
         </header>
 
         <main className="flex-1 overflow-y-auto px-4 py-4 pb-20 sm:px-6">
-          <div className="mx-auto max-w-6xl">{children}</div>
+          <div className="mx-auto max-w-6xl">
+            <ErrorBoundary
+              scope="page"
+              resetKey={page}
+              onGoOverview={() => navigate('overview')}
+            >
+              {children}
+            </ErrorBoundary>
+          </div>
         </main>
       </div>
 

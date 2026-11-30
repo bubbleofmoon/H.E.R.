@@ -1,10 +1,30 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  ApiRequestError,
+  DEFAULT_API_TIMEOUT_MS,
+  SLOW_API_TIMEOUT_MS,
   apiRequest,
   isSettingWriteLocked,
   resetSettingValue,
   saveSettingValue,
 } from './client';
+import {
+  checkDependencies,
+  executeBackupRestore,
+  optionalTestSend,
+  optionalWorkspaceReset,
+  previewBackupRestore,
+  runTaskNow,
+} from './system';
+import {
+  collectSticker,
+  extractSlang,
+  fetchStickerImage,
+  fetchVoices,
+  researchSlang,
+  sendVoice,
+  syncStickers,
+} from './her';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -164,5 +184,126 @@ describe('apiRequest quoteNonIntegerNumbers', () => {
 
     const parsed = await apiRequest<{ ok: boolean; ratio: number; sci: number }>('/api/test');
     expect(parsed).toEqual({ ok: true, ratio: 0.1, sci: 1e-5 });
+  });
+});
+
+function abortablePendingFetch() {
+  const signals: AbortSignal[] = [];
+  const fetchMock = vi.fn<typeof fetch>((_input, init) => {
+    const signal = init?.signal as AbortSignal | undefined;
+    if (signal) signals.push(signal);
+    return new Promise<Response>((_resolve, reject) => {
+      if (!signal) return;
+      if (signal.aborted) {
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
+      signal.addEventListener('abort', () => {
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      });
+    });
+  });
+  return { fetchMock, signals };
+}
+
+describe('apiRequest AbortController timeouts', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('aborts after 15s by default and throws ApiRequestError(408)', async () => {
+    vi.useFakeTimers();
+    expect(DEFAULT_API_TIMEOUT_MS).toBe(15_000);
+    expect(SLOW_API_TIMEOUT_MS).toBe(60_000);
+
+    const { fetchMock, signals } = abortablePendingFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const req = apiRequest('/api/status');
+    const caught = req.catch((err: unknown) => err);
+
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(signals[0]?.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signals[0]?.aborted).toBe(true);
+
+    const err = await caught;
+    expect(err).toBeInstanceOf(ApiRequestError);
+    expect(err).toMatchObject({
+      status: 408,
+      message: '请求超时，请检查本地控制台连接后重试',
+      payload: { ok: false, timeout: true, timeoutMs: 15_000 },
+    });
+  });
+
+  it('honors custom 60s timeoutMs override without aborting at 15s', async () => {
+    vi.useFakeTimers();
+    const { fetchMock, signals } = abortablePendingFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const req = apiRequest('/api/slow', { timeoutMs: SLOW_API_TIMEOUT_MS });
+    const caught = req.catch((err: unknown) => err);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(signals[0]?.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(signals[0]?.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signals[0]?.aborted).toBe(true);
+
+    const err = await caught;
+    expect(err).toBeInstanceOf(ApiRequestError);
+    expect(err).toMatchObject({
+      status: 408,
+      message: '请求超时，请检查本地控制台连接后重试',
+      payload: { ok: false, timeout: true, timeoutMs: 60_000 },
+    });
+  });
+
+  it('applies 60s SLOW_API_TIMEOUT_MS to all slow I/O endpoints', async () => {
+    vi.useFakeTimers();
+    const { fetchMock, signals } = abortablePendingFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const calls = [
+      checkDependencies(),
+      previewBackupRestore('archive.tar.gz', false),
+      executeBackupRestore('archive.tar.gz', false, 'CONFIRM'),
+      optionalTestSend({ kind: 'private', id: 1, message: 'hi' }),
+      optionalWorkspaceReset(),
+      runTaskNow('backup'),
+      syncStickers(),
+      fetchStickerImage('private:1', 's1'),
+      collectSticker({ key: 'private:1', messageId: 'm1' }),
+      fetchVoices(),
+      sendVoice({ target: 'private:1', file: 'a.wav' }),
+      researchSlang(['id1']),
+      extractSlang('private:1'),
+    ];
+    const settled = Promise.allSettled(calls);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(signals).toHaveLength(13);
+    expect(signals.every((s) => !s.aborted)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(signals.every((s) => s.aborted)).toBe(true);
+
+    const results = await settled;
+    for (const res of results) {
+      expect(res.status).toBe('rejected');
+      if (res.status === 'rejected') {
+        expect(res.reason).toBeInstanceOf(ApiRequestError);
+        expect((res.reason as ApiRequestError).status).toBe(408);
+        expect((res.reason as ApiRequestError).payload).toMatchObject({
+          timeout: true,
+          timeoutMs: 60_000,
+        });
+      }
+    }
   });
 });

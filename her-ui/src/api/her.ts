@@ -1,4 +1,4 @@
-import { apiRequest } from './client';
+import { SLOW_API_TIMEOUT_MS, apiRequest } from './client';
 export {
   appendLightMemory,
   clearLightMemory,
@@ -610,6 +610,7 @@ export async function researchSlang(ids?: string[]): Promise<{ ok: boolean; coun
   return apiRequest('/api/slang/research', {
     method: 'POST',
     body: ids && ids.length > 0 ? { ids } : {},
+    timeoutMs: SLOW_API_TIMEOUT_MS,
   });
 }
 
@@ -617,6 +618,7 @@ export async function extractSlang(key?: string): Promise<{ ok: boolean; key: st
   return apiRequest('/api/slang/extract', {
     method: 'POST',
     body: key ? { key } : {},
+    timeoutMs: SLOW_API_TIMEOUT_MS,
   });
 }
 
@@ -646,7 +648,11 @@ export async function fetchStickers(
 }
 
 export async function syncStickers(): Promise<{ ok: boolean; total: number; syncedAt: number }> {
-  return apiRequest('/api/stickers/sync', { method: 'POST', body: {} });
+  return apiRequest('/api/stickers/sync', {
+    method: 'POST',
+    body: {},
+    timeoutMs: SLOW_API_TIMEOUT_MS,
+  });
 }
 
 export async function saveStickerNote(payload: {
@@ -674,7 +680,7 @@ export async function fetchStickerImage(
 ): Promise<StickerImageResponse> {
   return apiRequest<StickerImageResponse>(
     `/api/socialV2/sticker-image?key=${encodeURIComponent(key)}&stickerId=${encodeURIComponent(stickerId)}`,
-    { method: 'GET' },
+    { method: 'GET', timeoutMs: SLOW_API_TIMEOUT_MS },
   );
 }
 
@@ -684,12 +690,17 @@ export async function collectSticker(payload: {
   seq?: string;
   remark?: string;
 }): Promise<{ ok: boolean; sticker: StickerView | null; emojiId: string; remark: string }> {
-  return apiRequest('/api/socialV2/collect-sticker', { method: 'POST', body: payload });
+  return apiRequest('/api/socialV2/collect-sticker', {
+    method: 'POST',
+    body: payload,
+    timeoutMs: SLOW_API_TIMEOUT_MS,
+  });
 }
 
 export async function fetchVoices(probe = true): Promise<VoiceListResponse> {
   return apiRequest<VoiceListResponse>(`/api/voice/list?probe=${probe ? '1' : '0'}`, {
     method: 'GET',
+    timeoutMs: SLOW_API_TIMEOUT_MS,
   });
 }
 
@@ -706,5 +717,6 @@ export async function sendVoice(payload: {
   return apiRequest<VoiceSendResponse>('/api/voice/send', {
     method: 'POST',
     body: payload,
+    timeoutMs: SLOW_API_TIMEOUT_MS,
   });
 }
