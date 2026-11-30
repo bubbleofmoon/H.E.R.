@@ -1726,13 +1726,18 @@ fn get_prompt_recommends_effective_proactive_settings() {
             None,
             json!({
                 "enabled": true, "checkIntervalMinMs": 1_800_000, "checkIntervalMaxMs": 5_400_000,
-                "idleThresholdMs": 900_000, "probability": 0.4
+                "idleThresholdMs": 900_000, "probability": 0.4,
+                "quietStartHour": 23, "quietEndHour": 8, "maxSelfMsgsPerHour": 5
             }),
         ),
         (
             "explicit",
             Some(json!({"enabled": false, "probability": 0.7})),
-            json!({"enabled": false, "checkIntervalMinMs": 1_800_000, "checkIntervalMaxMs": 5_400_000, "idleThresholdMs": 900_000, "probability": 0.7}),
+            json!({
+                "enabled": false, "checkIntervalMinMs": 1_800_000, "checkIntervalMaxMs": 5_400_000,
+                "idleThresholdMs": 900_000, "probability": 0.7,
+                "quietStartHour": 23, "quietEndHour": 8, "maxSelfMsgsPerHour": 5
+            }),
         ),
     ] {
         let mut extra = json!({"sticker": {"enabled": false}, "voice": {"enabled": false}});

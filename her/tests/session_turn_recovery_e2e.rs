@@ -1590,12 +1590,19 @@ fn scheduling_unclosed_wake_gets_one_reminder_then_resets_its_counter() {
         0
     );
     assert_eq!(
-        state["conversations"][GROUP_KEY]["wakeTimes"]
+        state["conversations"][GROUP_KEY]["directedWakeTimes"]
             .as_array()
             .unwrap()
             .len(),
         1,
         "a reminder is not another wake"
+    );
+    assert!(
+        state["conversations"][GROUP_KEY]
+            .get("wakeTimes")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.is_empty()),
+        "directed wake must not consume opportunistic wakeTimes"
     );
     thread::sleep(Duration::from_secs(1));
     assert_eq!(rig.model.applied().len(), 2, "reminders must be bounded");
