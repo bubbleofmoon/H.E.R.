@@ -99,7 +99,11 @@ pub fn run(context: &RuntimeContext, def: &TaskDef, log: &mut RunHandle, cancel:
         Ok(model) => model,
         Err(error) => return failed(&format!("digest model unavailable: {}", error.0)),
     };
-    let digest = Digest::new(context, &cfg, model.as_ref());
+    let store = match crate::memory::open_store(context, &cfg) {
+        Ok(store) => store,
+        Err(_) => return failed("digest storage unavailable"),
+    };
+    let digest = Digest::new(context, &cfg, model.as_ref(), &store);
     let keys = match digest.conversations() {
         Ok(keys) => keys,
         Err(_) => return failed("digest evidence unavailable"),

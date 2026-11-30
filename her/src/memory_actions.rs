@@ -24,6 +24,12 @@ pub(crate) fn tool_action_with_status(
     args: &Value,
 ) -> Result<Value, (u16, String)> {
     let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
+    let (body, headers) = normalize_tool_call(action, args);
+    handle_inner(action, &headers, &HashMap::new(), &body, &cfg, context,
+        ConsoleCapability::Conversation, None, &mut None)
+}
+
+fn normalize_tool_call(action: &str, args: &Value) -> (String, HashMap<String, String>) {
     let mut body = args.clone();
     if let Some(obj) = body.as_object_mut() {
         // Keep old Rust callers usable while exposing the frozen JS parameter names.
@@ -36,8 +42,119 @@ pub(crate) fn tool_action_with_status(
         }
     }
     let headers = HashMap::from([("x-agent-token".to_string(), args["token"].as_str().unwrap_or("").to_string())]);
-    handle_inner(action, &headers, &HashMap::new(), &body.to_string(), &cfg, context,
-        ConsoleCapability::Conversation, None, &mut None)
+    (body.to_string(), headers)
+}
+
+struct VerifiedWrite {
+    id: String,
+    text: String,
+    author_id: String,
+    position: (i64, i64),
+}
+
+pub(crate) struct PreparedMemoryOp(MemoryOpKind);
+
+enum MemoryOpKind {
+    Acl {
+        action: Option<AclAction>,
+        reader_type: String,
+        reader_id: String,
+        read_type: String,
+        read_id: String,
+        level: String,
+    },
+    Archive {
+        id: i64,
+        archived: bool,
+    },
+    Write {
+        key: String,
+        owner_type: String,
+        scope: Option<String>,
+        kind: String,
+        subject: Option<String>,
+        content: String,
+        tags: Option<String>,
+        source: String,
+        importance: f64,
+        supersedes: Option<i64>,
+        verified: Option<VerifiedWrite>,
+    },
+    History {
+        key: String,
+        id: i64,
+    },
+    Search {
+        key: String,
+        query: String,
+        kinds: Vec<String>,
+        limit: usize,
+    },
+    Forget {
+        key: String,
+        id: i64,
+    },
+    Preview {
+        key: String,
+        conv: Value,
+        cfg: Value,
+    },
+    Index {
+        key: String,
+    },
+}
+
+/// Authorize and parse a `memory_*` tool action under `locks/social-v2.lock`, releasing the
+/// lock before returning so callers can subsequently lock a turn-scoped `MemoryStore` without
+/// holding it across `locks/social-v2.lock`.
+pub(crate) fn prepare_tool_action(
+    context: &RuntimeContext,
+    action: &str,
+    args: &Value,
+    acquire_restore_gate: bool,
+) -> Result<PreparedMemoryOp, (u16, String)> {
+    let _restore_gate = if acquire_restore_gate {
+        Some(crate::restore::writer_gate_shared(context).map_err(|error| (503, error))?)
+    } else {
+        None
+    };
+    let _gate = crate::conversation_state::acquire(context)?;
+    let fresh_cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
+    let (body, headers) = normalize_tool_call(action, args);
+    match parse_and_authorize(
+        action,
+        &headers,
+        &HashMap::new(),
+        &body,
+        &fresh_cfg,
+        context,
+        ConsoleCapability::Conversation,
+        None,
+        &mut None,
+        Some(&_gate),
+    )? {
+        Ok(_) => Err((404, format!("未知动作: {action}"))),
+        Err(op) => Ok(op),
+    }
+}
+
+pub(crate) fn execute_tool_action_with_store(
+    context: &RuntimeContext,
+    store: &MemoryStore,
+    op: PreparedMemoryOp,
+) -> Result<Value, (u16, String)> {
+    execute_memory_op(context, store, op)
+}
+
+#[allow(dead_code)]
+pub(crate) fn tool_action_with_store(
+    context: &RuntimeContext,
+    store: &MemoryStore,
+    action: &str,
+    args: &Value,
+) -> Result<Value, (u16, String)> {
+    let op = prepare_tool_action(context, action, args, false)?;
+    execute_tool_action_with_store(context, store, op)
 }
 
 #[derive(Default)]
@@ -142,12 +259,45 @@ fn handle_inner(
         }
     })?;
     let cfg = &fresh_cfg;
+    match parse_and_authorize(
+        action,
+        headers,
+        query,
+        body,
+        cfg,
+        context,
+        capability,
+        browser_acl,
+        config_diff,
+        Some(&_gate),
+    )? {
+        Ok(value) => Ok(value),
+        Err(op) => {
+            let store = open_store(context, cfg)?;
+            execute_memory_op(context, &store, op)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_and_authorize(
+    action: &str,
+    headers: &HashMap<String, String>,
+    query: &HashMap<String, String>,
+    body: &str,
+    cfg: &Value,
+    context: &RuntimeContext,
+    capability: ConsoleCapability,
+    browser_acl: Option<BrowserAcl>,
+    config_diff: &mut Option<crate::config_tx::ConfigDiff>,
+    gate: Option<&crate::conversation_state::Gate>,
+) -> Result<Result<Value, PreparedMemoryOp>, (u16, String)> {
     if let Some(browser_acl) = browser_acl {
         let (action, fields) = match browser_acl {
             BrowserAcl::List => (None, Value::Null),
             BrowserAcl::Write(action, fields) => (Some(action), fields),
         };
-        return acl_action(context, cfg, action, &fields);
+        return Ok(Err(parse_acl_op(action, &fields)));
     }
     // JS 的写法：POST 读 body、其它方法用 query 参数。两边都合进来，body 优先。
     let mut merged = serde_json::Map::new();
@@ -190,7 +340,7 @@ fn handle_inner(
             Some("revoke") => Some(AclAction::Revoke),
             _ => None,
         };
-        return acl_action(context, cfg, sub, &b);
+        return Ok(Err(parse_acl_op(sub, &b)));
     }
     // `settings-*` 允许管理员私聊调用；控制台令牌拥有管理全权，不能从聊天上下文借用。
     if action == "settings-get" || action == "settings-set" {
@@ -205,11 +355,11 @@ fn handle_inner(
             &b,
             cfg,
             context,
-            Some(&_gate),
+            gate,
         ) {
             Ok(outcome) => {
                 *config_diff = outcome.config_diff;
-                return Ok(outcome.value);
+                return Ok(Ok(outcome.value));
             }
             Err(err) => {
                 *config_diff = err.config_diff;
@@ -226,9 +376,7 @@ fn handle_inner(
         }
         let id = b.get("id").and_then(Value::as_i64).filter(|id| *id > 0).ok_or((400, "id 无效".to_string()))?;
         let archived = b.get("archived").and_then(Value::as_bool).unwrap_or(true);
-        let store = crate::memory::open_store(context, cfg).map_err(|e| (500, e))?;
-        let changed = store.admin().archive(id, archived, "console").map_err(|e| (500, e.to_string()))?;
-        return Ok(json!({"ok":true,"changed":changed,"id":id,"archived":archived}));
+        return Ok(Err(PreparedMemoryOp(MemoryOpKind::Archive { id, archived })));
     }
     let key = b.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if key.is_empty() {
@@ -240,8 +388,6 @@ fn handle_inner(
     {
         return Err((403, "会话令牌校验失败（须附上该对话的专属 token）".to_string()));
     }
-    let store = open_store(context, cfg)?;
-    let reader = store.for_reader(&key);
     match action {
         "write" => {
             let content = b.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -256,8 +402,7 @@ fn handle_inner(
             let supersedes = b.get("supersedes").map(|value| {
                 value.as_i64().filter(|id| *id > 0).ok_or((400, "supersedes 无效".to_string()))
             }).transpose()?;
-            let write_failed = |error| (500, format!("写入记忆失败：{}", crate::memory::search_error_message(&error)));
-            let out = if let Some(message_id) = b.get("messageId") {
+            let verified = if let Some(message_id) = b.get("messageId") {
                 let message_id = message_id.as_str().filter(|id| !id.is_empty())
                     .ok_or((400, "messageId 无效".to_string()))?;
                 let conversation = crate::conversation_state::ConversationState::for_runtime(context)
@@ -268,39 +413,36 @@ fn handle_inner(
                     .unwrap_or_else(|| json!({}));
                 let message = verified_message(&conversation, &key, message_id, &content)
                     .ok_or((400, "内容必须与本会话的原消息一致".to_string()))?;
-                reader.write_message(message, supersedes).map_err(write_failed)?
-                    .ok_or((409, "该记忆无法由此消息更正".to_string()))?
+                Some(VerifiedWrite {
+                    id: message.id.to_string(),
+                    text: message.text.to_string(),
+                    author_id: message.author_id.to_string(),
+                    position: message.position,
+                })
             } else {
                 if supersedes.is_some() {
                     return Err((400, "更正需要原消息".to_string()));
                 }
-                reader.write(&NewMemory {
-                    owner_type: b.get("ownerType").and_then(|v| v.as_str()).unwrap_or("session"),
-                    scope: b.get("scope").and_then(|v| v.as_str()),
-                    kind: &kind,
-                    subject: subject.as_deref(),
-                    content: &content,
-                    tags: tags.as_deref(),
-                    source: &source,
-                    importance,
-                }).map_err(write_failed)?
+                None
             };
-            use sha1::{Digest, Sha1};
-            let hash = format!("{:x}", Sha1::digest(content.as_bytes()));
-            Ok(json!({
-                "ok": true,
-                "id": out.id,
-                "deduped": out.deduped,
-                "archived": out.archived,
-                "hash": hash
-            }))
+            Ok(Err(PreparedMemoryOp(MemoryOpKind::Write {
+                key,
+                owner_type: b.get("ownerType").and_then(|v| v.as_str()).unwrap_or("session").to_string(),
+                scope: b.get("scope").and_then(|v| v.as_str()).map(str::to_string),
+                kind,
+                subject,
+                content,
+                tags,
+                source,
+                importance,
+                supersedes,
+                verified,
+            })))
         }
         "history" => {
             let id = b.get("id").and_then(Value::as_i64).filter(|id| *id > 0)
                 .ok_or((400, "id 无效".to_string()))?;
-            reader.correction_history(id)
-                .map_err(|e| (500, crate::memory::search_error_message(&e)))?
-                .ok_or((404, "没有找到已更正的记忆".to_string()))
+            Ok(Err(PreparedMemoryOp(MemoryOpKind::History { key, id })))
         }
         "search" => {
             let query = b.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -319,44 +461,134 @@ fn handle_inner(
                 .filter(|n| n.is_finite())
                 .unwrap_or(8.0)
                 .clamp(1.0, 50.0) as usize;
-            let hits = reader.search(&query, &kinds, limit)
-                .map_err(|e| (500, format!("检索失败：{}", crate::memory::search_error_message(&e))))?;
-            Ok(json!({ "ok": true, "count": hits.len(), "memories": hits }))
+            Ok(Err(PreparedMemoryOp(MemoryOpKind::Search { key, query, kinds, limit })))
         }
         "forget" => {
             let Some(number) = b.get("id").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))).filter(|n| n.is_finite()) else {
                 return Err((400, "id 无效".to_string()));
             };
             if number.fract() != 0.0 { return Err((403, "无权操作该条目（不在当前授权范围）".to_string())); }
-            let id = number as i64;
-            // 先按可见范围确认这条确实看得见，看不见就当无权删（不是"不存在"）
-            match reader.forget(id) {
-                Ok(Some(ok)) => Ok(json!({ "ok": ok })),
-                Ok(None) => Err((403, "无权操作该条目（不在当前授权范围）".to_string())),
-                Err(ForgetError::Check(e)) => Err((500, format!("检索失败：{e}"))),
-                Err(ForgetError::Delete(e)) => Err((500, format!("删除失败：{e}"))),
-            }
+            Ok(Err(PreparedMemoryOp(MemoryOpKind::Forget { key, id: number as i64 })))
         }
         "preview" => {
-            // 原样返回唤醒时会注入的记忆段落，并视情况补算缺失向量缓存。
-            // 用的是唤醒提示词里同一个 recall_block（不是另写一份），
-            // 否则"预览"和"实际注入"会慢慢走偏，而这个接口的全部意义就是验证后者。
-            // 传的是**该会话的** state（同提示词那条链），不是根 state ——
-            // 传错会让 recall 拿不到 unread/recentMessages，检索词为空，第一层直接空掉。
             let conv = crate::conversation_state::ConversationState::for_runtime(context)
                 .read(&key)
                 .map_err(|(_, e)| e)
                 .map_err(unavailable)?
                 .map(|c| c.to_value())
                 .unwrap_or_else(|| json!({}));
-            let block = crate::prompt::recall_block_with_runtime(context, cfg, &conv, &key);
+            Ok(Err(PreparedMemoryOp(MemoryOpKind::Preview { key, conv, cfg: cfg.clone() })))
+        }
+        "index" => Ok(Err(PreparedMemoryOp(MemoryOpKind::Index { key }))),
+        _ => Err((404, format!("未知动作: {action}"))),
+    }
+}
+
+fn parse_acl_op(action: Option<AclAction>, b: &Value) -> PreparedMemoryOp {
+    PreparedMemoryOp(MemoryOpKind::Acl {
+        action,
+        reader_type: b.get("readerType").and_then(Value::as_str).unwrap_or("session").to_string(),
+        reader_id: b.get("readerId").and_then(Value::as_str).unwrap_or("").to_string(),
+        read_type: b.get("readType").and_then(Value::as_str).unwrap_or("*").to_string(),
+        read_id: b.get("readId").and_then(Value::as_str).unwrap_or("*").to_string(),
+        level: b.get("level").and_then(Value::as_str).unwrap_or("read").to_string(),
+    })
+}
+
+fn execute_memory_op(
+    context: &RuntimeContext,
+    store: &MemoryStore,
+    op: PreparedMemoryOp,
+) -> Result<Value, (u16, String)> {
+    match op.0 {
+        MemoryOpKind::Acl { action, reader_type, reader_id, read_type, read_id, level } => {
+            let admin = store.admin();
+            let error = |e: rusqlite::Error| (500, e.to_string());
+            let mut result = json!({ "ok": true });
+            match action {
+                Some(AclAction::Grant) => {
+                    result["id"] = json!(admin.grant(&reader_type, &reader_id, &read_type, &read_id, &level, "console").map_err(error)?);
+                }
+                Some(AclAction::Revoke) => {
+                    result["removed"] = json!(admin.revoke(&reader_type, &reader_id, &read_type, &read_id, "console").map_err(error)?);
+                }
+                None => {}
+            }
+            result["acl"] = json!(admin.acl().map_err(error)?);
+            Ok(result)
+        }
+        MemoryOpKind::Archive { id, archived } => {
+            let changed = store.admin().archive(id, archived, "console").map_err(|e| (500, e.to_string()))?;
+            Ok(json!({"ok":true,"changed":changed,"id":id,"archived":archived}))
+        }
+        MemoryOpKind::Write {
+            key, owner_type, scope, kind, subject, content, tags, source, importance, supersedes, verified,
+        } => {
+            let reader = store.for_reader(&key);
+            let write_failed = |error| (500, format!("写入记忆失败：{}", crate::memory::search_error_message(&error)));
+            let out = if let Some(v) = verified {
+                let message = VerifiedMessage {
+                    id: &v.id,
+                    text: &v.text,
+                    author_id: &v.author_id,
+                    position: v.position,
+                };
+                reader.write_message(message, supersedes).map_err(write_failed)?
+                    .ok_or((409, "该记忆无法由此消息更正".to_string()))?
+            } else {
+                reader.write(&NewMemory {
+                    owner_type: &owner_type,
+                    scope: scope.as_deref(),
+                    kind: &kind,
+                    subject: subject.as_deref(),
+                    content: &content,
+                    tags: tags.as_deref(),
+                    source: &source,
+                    importance,
+                }).map_err(write_failed)?
+            };
+            use sha1::{Digest, Sha1};
+            let hash = format!("{:x}", Sha1::digest(content.as_bytes()));
+            Ok(json!({
+                "ok": true,
+                "id": out.id,
+                "deduped": out.deduped,
+                "archived": out.archived,
+                "hash": hash
+            }))
+        }
+        MemoryOpKind::History { key, id } => {
+            store.for_reader(&key).correction_history(id)
+                .map_err(|e| (500, crate::memory::search_error_message(&e)))?
+                .ok_or((404, "没有找到已更正的记忆".to_string()))
+        }
+        MemoryOpKind::Search { key, query, kinds, limit } => {
+            let hits = store.for_reader(&key).search(&query, &kinds, limit)
+                .map_err(|e| (500, format!("检索失败：{}", crate::memory::search_error_message(&e))))?;
+            Ok(json!({ "ok": true, "count": hits.len(), "memories": hits }))
+        }
+        MemoryOpKind::Forget { key, id } => {
+            // 先按可见范围确认这条确实看得见，看不见就当无权删（不是"不存在"）
+            match store.for_reader(&key).forget(id) {
+                Ok(Some(ok)) => Ok(json!({ "ok": ok })),
+                Ok(None) => Err((403, "无权操作该条目（不在当前授权范围）".to_string())),
+                Err(ForgetError::Check(e)) => Err((500, format!("检索失败：{e}"))),
+                Err(ForgetError::Delete(e)) => Err((500, format!("删除失败：{e}"))),
+            }
+        }
+        MemoryOpKind::Preview { key, conv, cfg } => {
+            // 原样返回唤醒时会注入的记忆段落，并视情况补算缺失向量缓存。
+            // 用的是唤醒提示词里同一个 recall_block（不是另写一份），
+            // 否则"预览"和"实际注入"会慢慢走偏，而这个接口的全部意义就是验证后者。
+            // 传的是**该会话的** state（同提示词那条链），不是根 state ——
+            // 传错会让 recall 拿不到 unread/recentMessages，检索词为空，第一层直接空掉。
+            let block = crate::prompt::recall_block_with_store(context, &cfg, store, &conv, &key);
             Ok(json!({ "ok": true, "chars": block.encode_utf16().count(), "block": block }))
         }
-        "index" => {
-            let (total, terms) = reader.index(12).map_err(|e| (500, format!("生成索引失败：{e}")))?;
+        MemoryOpKind::Index { key } => {
+            let (total, terms) = store.for_reader(&key).index(12).map_err(|e| (500, format!("生成索引失败：{e}")))?;
             Ok(json!({ "ok": true, "total": total, "terms": terms }))
         }
-        _ => Err((404, format!("未知动作: {action}"))),
     }
 }
 
@@ -380,29 +612,4 @@ fn verified_message<'a>(
     }
     let position = (message["time"].as_i64()?, message["seq"].as_i64().unwrap_or_default());
     Some(VerifiedMessage { id, text, author_id: user, position })
-}
-
-fn acl_action(
-    context: &RuntimeContext, cfg: &Value, action: Option<AclAction>, b: &Value,
-) -> Result<Value, (u16, String)> {
-    let store = open_store(context, cfg)?;
-    let admin = store.admin();
-    let rt = b.get("readerType").and_then(Value::as_str).unwrap_or("session");
-    let rid = b.get("readerId").and_then(Value::as_str).unwrap_or("");
-    let wt = b.get("readType").and_then(Value::as_str).unwrap_or("*");
-    let wid = b.get("readId").and_then(Value::as_str).unwrap_or("*");
-    let error = |e: rusqlite::Error| (500, e.to_string());
-    let mut result = json!({ "ok": true });
-    match action {
-        Some(AclAction::Grant) => {
-            let level = b.get("level").and_then(Value::as_str).unwrap_or("read");
-            result["id"] = json!(admin.grant(rt, rid, wt, wid, level, "console").map_err(error)?);
-        }
-        Some(AclAction::Revoke) => {
-            result["removed"] = json!(admin.revoke(rt, rid, wt, wid, "console").map_err(error)?);
-        }
-        None => {}
-    }
-    result["acl"] = json!(admin.acl().map_err(error)?);
-    Ok(result)
 }
