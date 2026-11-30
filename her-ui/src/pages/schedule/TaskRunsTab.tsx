@@ -320,6 +320,7 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
           actions={
             <div className="flex flex-wrap items-center gap-2">
               <select
+                aria-label="按任务筛选运行记录"
                 value={taskFilter}
                 onChange={(e) => setTaskFilter(e.target.value)}
                 className="h-8 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"

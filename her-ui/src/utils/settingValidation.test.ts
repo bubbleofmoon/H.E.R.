@@ -253,8 +253,9 @@ describe('validateSettingDraft', () => {
       default: 'host',
     });
 
-    it('validates daily time HH:MM or empty', () => {
-      expect(validateSettingDraft(dailyTimeItem, '')).toBeNull();
+    it('validates daily time HH:MM and rejects empty or null', () => {
+      expect(validateSettingDraft(dailyTimeItem, '')).not.toBeNull();
+      expect(validateSettingDraft(dailyTimeItem, null)).not.toBeNull();
       expect(validateSettingDraft(dailyTimeItem, '00:00')).toBeNull();
       expect(validateSettingDraft(dailyTimeItem, '23:59')).toBeNull();
       expect(validateSettingDraft(dailyTimeItem, '24:00')).not.toBeNull();

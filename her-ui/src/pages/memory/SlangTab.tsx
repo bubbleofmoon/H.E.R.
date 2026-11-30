@@ -979,7 +979,7 @@ export const SlangTab: React.FC = () => {
                 writable ? (
                   <Button size="sm" variant="primary" onClick={() => setAddOpen(true)}>
                     <Plus className="h-3.5 w-3.5" />
-                    新增黑话
+                    立即新增黑话
                   </Button>
                 ) : undefined
               }

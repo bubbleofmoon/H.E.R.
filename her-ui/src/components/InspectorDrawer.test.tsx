@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InspectorTarget } from '../catalog/navigation';
 import { ConsoleProvider, useConsole } from '../stores/consoleStore';
 import { InspectorDrawer } from './InspectorDrawer';
+import { ConfirmModal } from './Primitives';
 
 const InspectorProbe: React.FC<{ target: InspectorTarget }> = ({ target }) => {
   const { setInspector } = useConsole();
@@ -13,6 +14,7 @@ const InspectorProbe: React.FC<{ target: InspectorTarget }> = ({ target }) => {
         open
       </button>
       <InspectorDrawer />
+      <ConfirmModal />
     </div>
   );
 };
@@ -354,5 +356,77 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
       expect(personaSaves[0].id).toBe('p1');
       expect(personaSaves[0].notes).toBe('更新后的人设资料');
     });
+  });
+
+  it('keeps ConfirmModal open with inline role="alert" when a confirmed setting save fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return new Response(
+            JSON.stringify({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/settings') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              settings: [
+                {
+                  key: 'ownerQQ',
+                  label: '主人 QQ',
+                  hint: '所有者 QQ 号',
+                  group: 'security',
+                  applies: 'immediate',
+                  confirm: true,
+                  value: 10001,
+                  kind: { type: 'owner id' },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/settings/set') {
+          return new Response(JSON.stringify({ ok: false, error: 'drawer confirm save 500' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <InspectorProbe target={{ kind: 'setting', key: 'ownerQQ' }} />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'open' }).click();
+    });
+
+    const input = await screen.findByLabelText('主人 QQ');
+    await act(async () => {
+      fireEvent.change(input, { target: { value: '10002' } });
+    });
+    await act(async () => {
+      screen.getByRole('button', { name: '保存' }).click();
+    });
+    await act(async () => {
+      screen.getByRole('button', { name: '确认保存' }).click();
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('drawer confirm save 500');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 });

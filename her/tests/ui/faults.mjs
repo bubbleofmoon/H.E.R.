@@ -80,6 +80,16 @@ export async function runFaultSuite({
           const wave1Gate = deferred();
           const wave1Captured = [];
           const wave1Ready = deferred();
+          let wave1ResSeen = 0;
+          const wave1ResponsesDone = deferred();
+          const onWave1Response = res => {
+            if (new URL(res.url()).pathname === '/api/status') {
+              wave1ResSeen += 1;
+              if (wave1ResSeen >= 4) {
+                wave1ResponsesDone.resolve();
+              }
+            }
+          };
           const handler = async route => {
             reqCount += 1;
             const seq = reqCount;
@@ -118,6 +128,7 @@ export async function runFaultSuite({
             }
             await route.continue();
           };
+          page.on('response', onWave1Response);
           await page.route('**/api/status', handler);
           try {
             await page.getByRole('button', { name: '立即刷新' }).click();
@@ -127,12 +138,14 @@ export async function runFaultSuite({
             await page.locator('header').getByText('chat', { exact: true }).waitFor({ state: 'visible', timeout: 8000 });
 
             wave1Gate.resolve();
-            await page.waitForTimeout(150);
+            await wave1ResponsesDone.promise;
+            await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
 
             assert.equal(await modeSelect.inputValue(), 'chat', 'Stale delayed /api/status overwrote newer modeDraft');
             assert.equal(await page.locator('header').getByText('chat', { exact: true }).isVisible(), true);
             assert.equal(await page.locator('header').getByText('已暂停').count(), 0);
           } finally {
+            page.off('response', onWave1Response);
             await page.unroute('**/api/status', handler);
           }
           await page.getByRole('button', { name: '立即刷新' }).click();
@@ -152,7 +165,7 @@ export async function runFaultSuite({
             body: '{bad-json',
           });
           await page.route('**/api/pending', pendingHandler);
-          await page.route('**/api/tokens/summary', summaryHandler);
+          await page.route('**/api/tokens/summary*', summaryHandler);
           try {
             await allowHttpErrors(page, [500], async () => {
               await page.getByRole('button', { name: '立即刷新' }).click();
@@ -162,7 +175,7 @@ export async function runFaultSuite({
             });
           } finally {
             await page.unroute('**/api/pending', pendingHandler);
-            await page.unroute('**/api/tokens/summary', summaryHandler);
+            await page.unroute('**/api/tokens/summary*', summaryHandler);
           }
           await page.getByRole('button', { name: '立即刷新' }).click();
           await page.getByText(/部分监控数据读取失败/).waitFor({ state: 'hidden', timeout: 8000 });
@@ -171,6 +184,17 @@ export async function runFaultSuite({
       await runCheck(results, page, watcher, 'disconnect-reconnect-banner',
         'Reconnect banner stays hidden after 1 poll failure, shows after 2, and clears on retry', async () => {
           let abortEnabled = true;
+          let failedLiveCount = 0;
+          const firstPollAborted = deferred();
+          const onLiveRequestFailed = req => {
+            const { pathname } = new URL(req.url());
+            if (abortEnabled && LIVE_POLL_PATHS.has(pathname)) {
+              failedLiveCount += 1;
+              if (failedLiveCount >= LIVE_POLL_PATHS.size) {
+                firstPollAborted.resolve();
+              }
+            }
+          };
           const liveHandler = route => {
             const { pathname } = new URL(route.request().url());
             if (abortEnabled && LIVE_POLL_PATHS.has(pathname)) {
@@ -178,14 +202,16 @@ export async function runFaultSuite({
             }
             return route.continue();
           };
+          page.on('requestfailed', onLiveRequestFailed);
           await page.route('**/*', liveHandler);
           try {
             const refreshBtn = page.getByRole('button', { name: '立即刷新' });
             const banner = page.getByText('与本地控制台的连接暂时中断');
             await allowNetworkAborts(page, async () => {
               await refreshBtn.click();
+              await firstPollAborted.promise;
               await page.waitForFunction(btn => !btn.disabled, await refreshBtn.elementHandle(), { timeout: 8000 });
-              await page.waitForTimeout(100);
+              await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
               assert.equal(await banner.isVisible(), false, 'Reconnect banner appeared after only 1 failed poll');
 
               await refreshBtn.click();
@@ -195,6 +221,7 @@ export async function runFaultSuite({
             await page.getByRole('button', { name: '立即重试' }).click();
             await banner.waitFor({ state: 'hidden', timeout: 8000 });
           } finally {
+            page.off('requestfailed', onLiveRequestFailed);
             await page.unroute('**/*', liveHandler);
           }
         });
@@ -378,11 +405,13 @@ export async function runFaultSuite({
           await quietCard.getByRole('button', { name: '详情抽屉' }).click();
           const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
           await drawer.waitFor({ state: 'visible', timeout: 5000 });
-          await drawer.locator('input[type="number"]').first().fill('3006');
+          await drawer.locator('input[type="number"]').first().fill('3007');
+          const drawerSaveBtn = drawer.getByRole('button', { name: '保存', exact: true });
+          await page.waitForFunction(btn => !btn.disabled, await drawerSaveBtn.elementHandle(), { timeout: 5000 });
           await Promise.all([
             page.waitForResponse(res => res.request().method() === 'POST'
               && new URL(res.url()).pathname === '/api/settings/set' && res.status() === 200),
-            drawer.getByRole('button', { name: '保存', exact: true }).click(),
+            drawerSaveBtn.click(),
           ]);
 
           const toastHost = page.locator('[aria-live="polite"]').first();

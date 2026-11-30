@@ -408,4 +408,61 @@ describe('ConsoleProvider global Ctrl+S / Cmd+S shortcut', () => {
     });
     expect(onPageSave).toHaveBeenCalledTimes(1);
   });
+
+  it('does not clear an in-flight ConfirmModal on popstate while confirmBusy is true', async () => {
+    const BusyConfirmProbe: React.FC = () => {
+      const { confirmRequest, confirmBusy, openConfirm, setConfirmBusy } = useConsole();
+      return (
+        <div>
+          <span data-testid="confirm-title">{confirmRequest?.title ?? 'none'}</span>
+          <span data-testid="confirm-busy">{String(confirmBusy)}</span>
+          <button
+            type="button"
+            onClick={() =>
+              openConfirm({
+                title: '正在执行的操作',
+                description: '请稍候',
+                onConfirm: () => {},
+              })
+            }
+          >
+            open
+          </button>
+          <button type="button" onClick={() => setConfirmBusy(true)}>
+            mark-busy
+          </button>
+          <button type="button" onClick={() => setConfirmBusy(false)}>
+            mark-idle
+          </button>
+        </div>
+      );
+    };
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <BusyConfirmProbe />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'open' }).click();
+      screen.getByRole('button', { name: 'mark-busy' }).click();
+    });
+    expect(screen.getByTestId('confirm-title')).toHaveTextContent('正在执行的操作');
+
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(screen.getByTestId('confirm-title')).toHaveTextContent('正在执行的操作');
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'mark-idle' }).click();
+    });
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(screen.getByTestId('confirm-title')).toHaveTextContent('none');
+  });
 });

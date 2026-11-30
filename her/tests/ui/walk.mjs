@@ -191,7 +191,7 @@ export const walks = {
       const extraId = String(OWNER + 1);
       const extraKey = `private:${extraId}`;
       await page.getByRole('button', { name: '添加会话' }).click();
-      await page.locator('label', { hasText: '会话类型' }).locator('select').selectOption('private');
+      await page.getByLabel('会话类型').selectOption('private');
       await page.getByPlaceholder('输入纯数字 ID，例如 123456').fill(extraId);
       await clickConfirm(page, page.getByRole('button', { name: '确认接入' }), 'POST', '/api/conversations/scope', 200, /确认接入/);
       const row = page.locator('table tbody tr').filter({ hasText: extraKey }).first();

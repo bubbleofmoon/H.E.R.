@@ -317,6 +317,7 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
               </div>
               <div className="grid gap-2 sm:grid-cols-[120px_1fr]">
                 <select
+                  aria-label="测试发送目标类型"
                   value={testKind}
                   onChange={(e) =>
                     setTestKind(e.target.value === 'group' ? 'group' : 'private')

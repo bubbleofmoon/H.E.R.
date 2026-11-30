@@ -31,8 +31,9 @@ export const Button: React.FC<
   React.ButtonHTMLAttributes<HTMLButtonElement> & {
     variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
     size?: 'sm' | 'md';
+    ref?: React.Ref<HTMLButtonElement>;
   }
-> = ({ variant = 'secondary', size = 'md', className = '', children, ...rest }) => {
+> = ({ variant = 'secondary', size = 'md', className = '', children, ref, ...rest }) => {
   const base =
     'inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors disabled:opacity-45 disabled:pointer-events-none whitespace-nowrap';
   const sizing = size === 'sm' ? 'h-7 px-2.5 text-xs' : 'h-8 px-3 text-[13px]';
@@ -42,10 +43,15 @@ export const Button: React.FC<
       'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)]',
     ghost:
       'bg-transparent text-[var(--text-secondary)] border border-transparent hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-    danger: 'bg-[var(--danger)] text-white border border-transparent hover:opacity-90',
+    danger: 'bg-[var(--danger-solid)] text-white border border-transparent hover:opacity-90',
   };
   return (
-    <button type="button" className={`${base} ${sizing} ${variants[variant]} ${className}`} {...rest}>
+    <button
+      ref={ref}
+      type="button"
+      className={`${base} ${sizing} ${variants[variant]} ${className}`}
+      {...rest}
+    >
       {children}
     </button>
   );
@@ -753,15 +759,15 @@ export const ConfirmModal: React.FC = () => {
             </div>
           )}
           <div className="mt-5 flex justify-end gap-2">
-            <button
+            <Button
               ref={cancelBtnRef}
-              type="button"
+              size="sm"
+              variant="secondary"
               disabled={busy}
               onClick={closeConfirm}
-              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium whitespace-nowrap text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:pointer-events-none disabled:opacity-45"
             >
               取消
-            </button>
+            </Button>
             <Button
               size="sm"
               variant={confirmRequest.danger ? 'danger' : 'primary'}

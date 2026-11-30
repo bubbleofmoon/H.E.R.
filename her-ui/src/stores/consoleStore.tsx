@@ -187,7 +187,12 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [conversations, setConversations] = useState<ConversationStateSummary[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
-  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [confirmBusy, setConfirmBusyState] = useState(false);
+  const confirmBusyRef = useRef(false);
+  const setConfirmBusy = useCallback((busy: boolean) => {
+    confirmBusyRef.current = busy;
+    setConfirmBusyState(busy);
+  }, []);
   const [dirtyEntry, setDirtyEntry] = useState<DirtyEntry | null>(null);
   const dirtyEntryRef = useRef<DirtyEntry | null>(null);
   const pageRef = useRef<PageId>(initialPage);
@@ -544,7 +549,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return;
       }
 
-      setConfirmRequest(null);
+      if (!confirmBusyRef.current) {
+        setConfirmRequest(null);
+      }
 
       const raw = window.location.pathname || '/';
       const redirected = LEGACY_REDIRECTS[raw];
@@ -589,29 +596,31 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ? curDirty?.label || '当前页面存在未保存更改'
           : '右侧抽屉中有未保存的设置修改';
 
-        setConfirmRequest({
-          title: '丢弃未保存的更改？',
-          description: `${label}，浏览器后退/前进将会丢失这些修改。`,
-          confirmLabel: '放弃并离开',
-          danger: true,
-          onConfirm: () => {
-            if (histIdxRef.current !== currentIdx) return;
-            if (hasPageDirty && curDirty) {
-              curDirty.onDiscard();
-              dirtyEntryRef.current = null;
-              setDirtyEntry(null);
-            }
-            if (hasDrawerDirty) {
-              inspectorDirtyRef.current = false;
-              inspectorHasErrorsRef.current = false;
-              inspectorSaveRef.current = null;
-              setInspectorDirtyState(false);
-              setInspectorState(null);
-            }
-            bypassGuardOnceRef.current = true;
-            window.history.go(-deltaToCurrent);
-          },
-        });
+        if (!confirmBusyRef.current) {
+          setConfirmRequest({
+            title: '丢弃未保存的更改？',
+            description: `${label}，浏览器后退/前进将会丢失这些修改。`,
+            confirmLabel: '放弃并离开',
+            danger: true,
+            onConfirm: () => {
+              if (histIdxRef.current !== currentIdx) return;
+              if (hasPageDirty && curDirty) {
+                curDirty.onDiscard();
+                dirtyEntryRef.current = null;
+                setDirtyEntry(null);
+              }
+              if (hasDrawerDirty) {
+                inspectorDirtyRef.current = false;
+                inspectorHasErrorsRef.current = false;
+                inspectorSaveRef.current = null;
+                setInspectorDirtyState(false);
+                setInspectorState(null);
+              }
+              bypassGuardOnceRef.current = true;
+              window.history.go(-deltaToCurrent);
+            },
+          });
+        }
         return;
       }
 
@@ -648,12 +657,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const openConfirm = useCallback((req: ConfirmRequest) => {
-    setConfirmBusy(false);
+    confirmBusyRef.current = false;
+    setConfirmBusyState(false);
     setConfirmRequest(req);
   }, []);
 
   const closeConfirm = useCallback(() => {
-    setConfirmBusy(false);
+    confirmBusyRef.current = false;
+    setConfirmBusyState(false);
     setConfirmRequest(null);
   }, []);
 
@@ -738,7 +749,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setPaletteOpen(false);
         } else if (confirmRequest) {
           if (!confirmBusy) {
-            setConfirmRequest(null);
+            if (!confirmBusyRef.current) {
+        setConfirmRequest(null);
+      }
           }
         } else if (inspector) {
           setInspector(null);

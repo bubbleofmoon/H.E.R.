@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useConsole } from '../stores/consoleStore';
-import { formatAppliesLabel } from '../utils/format';
+import { formatAppliesLabel, formatErrorMessage } from '../utils/format';
 import {
   MODEL_CREDENTIAL_KEYS,
   MODEL_ENDPOINT_KEY,
@@ -9,6 +9,7 @@ import {
   localizeSettingItem,
   parseSettingDraftForSave,
   resolveActiveModelEndpoint,
+  useLatestCallback,
 } from '../utils/herHelpers';
 import { validateSettingDraft } from '../utils/settingValidation';
 import { AuditInspector } from './AuditInspector';
@@ -101,6 +102,9 @@ export const InspectorDrawer: React.FC = () => {
           setDraftValue(undefined);
         }
       } catch (err) {
+        if (confirm) {
+          throw new Error(formatErrorMessage(err, '保存设置失败'));
+        }
         pushToast(err instanceof Error ? err.message : '保存设置失败', 'danger');
       } finally {
         setBusy(false);
@@ -121,11 +125,7 @@ export const InspectorDrawer: React.FC = () => {
     await executeSave(false);
   };
 
-  const saveSettingRef = useRef<() => Promise<void>>(async () => {});
-  useEffect(() => {
-    saveSettingRef.current = handleSaveSetting;
-  });
-  const stableSaveSetting = useCallback(() => saveSettingRef.current(), []);
+  const stableSaveSetting = useLatestCallback(handleSaveSetting);
 
   useEffect(() => {
     if (inspector?.kind === 'setting') {
@@ -159,6 +159,9 @@ export const InspectorDrawer: React.FC = () => {
           setDraftValue(undefined);
         }
       } catch (err) {
+        if (confirm) {
+          throw new Error(formatErrorMessage(err, '恢复默认值失败'));
+        }
         pushToast(err instanceof Error ? err.message : '恢复默认值失败', 'danger');
       } finally {
         setBusy(false);
@@ -181,7 +184,7 @@ export const InspectorDrawer: React.FC = () => {
   return (
     <aside
       aria-label="右侧详情检视抽屉"
-      className="fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-2xl"
+      className="fixed inset-y-0 right-0 z-40 flex w-full max-w-[440px] flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-2xl"
     >
       <div className="flex items-start justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-3">
         <div className="min-w-0">

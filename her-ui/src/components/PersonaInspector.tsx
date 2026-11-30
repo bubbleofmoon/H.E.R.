@@ -17,7 +17,7 @@ import {
 } from '../api/her';
 import { useConsole } from '../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../utils/format';
-import { INPUT_CLASS, isSingleLineWithin, utf16Length } from '../utils/herHelpers';
+import { INPUT_CLASS, isSingleLineWithin, useLatestCallback, utf16Length } from '../utils/herHelpers';
 import { Badge, Button, Card, Switch, Tabs } from './Primitives';
 
 const AUTO_PARTS: { id: PersonaAutoPart; label: string }[] = [
@@ -177,14 +177,6 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
     return normalizeDraftForCompare(savedDraft) !== normalizeDraftForCompare(draft);
   }, [savedDraft, draft]);
 
-  const saveRef = useRef<() => Promise<void>>(async () => {});
-  const stableSave = useCallback(() => saveRef.current(), []);
-
-  useEffect(() => {
-    dirtyRef.current = isDirty;
-    setInspectorDirty(isDirty, { onSave: isDirty ? stableSave : undefined });
-  }, [isDirty, setInspectorDirty, stableSave]);
-
   const updateDraft = (updater: (prev: PersonaDraft) => PersonaDraft) => {
     draftGenRef.current += 1;
     setDraft((prev) => (prev ? updater(prev) : prev));
@@ -291,9 +283,12 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
     }
   };
 
+  const stableSave = useLatestCallback(handleSave);
+
   useEffect(() => {
-    saveRef.current = handleSave;
-  });
+    dirtyRef.current = isDirty;
+    setInspectorDirty(isDirty, { onSave: isDirty ? stableSave : undefined });
+  }, [isDirty, setInspectorDirty, stableSave]);
 
   const handleApprove = (version: number, alreadyApproved: boolean) => {
     openConfirm({

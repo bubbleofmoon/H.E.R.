@@ -2,7 +2,7 @@ import React from 'react';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SettingItemView } from '../api/client';
-import { ConfirmModal, StickySaveBar } from '../components/Primitives';
+import { ConfirmModal, StickySaveBar, ToastHost } from '../components/Primitives';
 import { ConsoleProvider } from '../stores/consoleStore';
 import {
   isSettingDraftDirty,
@@ -60,6 +60,18 @@ describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', 
     ]);
     expect(() => parseSettingDraftForSave(routeItem, '   ')).toThrow();
     expect(() => parseSettingDraftForSave(routeItem, '[{"id":"a","model":"[REDACTED]"}]')).toThrow();
+
+    const routeTokensItem = makeSetting({
+      key: 'harness.contextTokens',
+      kind: { type: 'route tokens', min: 1000, max: 2_000_000 },
+    });
+    expect(parseSettingDraftForSave(routeTokensItem, '{"primary": 64000}')).toEqual({
+      primary: 64000,
+    });
+    expect(() => parseSettingDraftForSave(routeTokensItem, '   ')).toThrow();
+    expect(() => parseSettingDraftForSave(routeTokensItem, '{bad json')).toThrow();
+    expect(() => parseSettingDraftForSave(routeTokensItem, '[]')).toThrow();
+    expect(() => parseSettingDraftForSave(routeTokensItem, 'null')).toThrow();
   });
 
   it('compares setting values canonically across missing/null/empty and object key order', () => {
@@ -113,6 +125,16 @@ describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', 
     });
     expect(isSettingDraftDirty(redactedRoute, '   ')).toBe(false);
     expect(isSettingDraftDirty(redactedRoute, '[{"id":"a","model":"m"}]')).toBe(true);
+
+    const routeTokens = makeSetting({
+      key: 'harness.contextTokens',
+      kind: { type: 'route tokens', min: 1000, max: 2_000_000 },
+      value: { primary: 64000 },
+    });
+    expect(isSettingDraftDirty(routeTokens, '{"primary": 64000}')).toBe(false);
+    expect(isSettingDraftDirty(routeTokens, '{"primary": 128000}')).toBe(true);
+    expect(() => isSettingDraftDirty(routeTokens, '{"primary":')).not.toThrow();
+    expect(isSettingDraftDirty(routeTokens, '{"primary":')).toBe(true);
   });
 });
 
@@ -135,6 +157,8 @@ const DraftsProbe: React.FC<{ items: SettingItemView[] }> = ({ items }) => {
         manual-save
       </button>
       <StickySaveBar />
+      <ConfirmModal />
+      <ToastHost />
     </div>
   );
 };
@@ -293,6 +317,133 @@ describe('useSettingsDrafts validation & Ctrl+S guard', () => {
 
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('reset failed 500');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('guards rapid Ctrl+S presses with an in-flight ref so only one save request runs', async () => {
+    let resolveSet!: () => void;
+    const setGate = new Promise<void>((res) => {
+      resolveSet = res;
+    });
+    const savedCalls: Array<{ setting: string; value: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return new Response(
+            JSON.stringify({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/settings/set') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { setting: string; value: unknown };
+          savedCalls.push(body);
+          await setGate;
+          return new Response(JSON.stringify({ ok: true, value: body.value }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const items = [
+      makeSetting({
+        key: 'harness.maxSteps',
+        kind: { type: 'integer', min: 1, max: 64 },
+        value: 8,
+        default: 8,
+      }),
+    ];
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <DraftsProbe items={items} />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'set-valid' }).click();
+    });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true, bubbles: true }),
+      );
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true, bubbles: true }),
+      );
+    });
+
+    expect(savedCalls).toHaveLength(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    await act(async () => {
+      resolveSet();
+    });
+  });
+
+  it('propagates confirmed saveAll HTTP failures to ConfirmModal so inline role="alert" stays visible', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return new Response(
+            JSON.stringify({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/settings/set') {
+          return new Response(JSON.stringify({ ok: false, error: 'confirm save failed 500' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const items = [
+      makeSetting({
+        key: 'harness.maxSteps',
+        kind: { type: 'integer', min: 1, max: 64 },
+        value: 8,
+        default: 8,
+        confirm: true,
+      }),
+    ];
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <DraftsProbe items={items} />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'set-valid' }).click();
+    });
+    await act(async () => {
+      screen.getByRole('button', { name: '保存' }).click();
+    });
+    await act(async () => {
+      screen.getByRole('button', { name: '确认保存' }).click();
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('confirm save failed 500');
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 });

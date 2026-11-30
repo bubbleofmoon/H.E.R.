@@ -1,6 +1,6 @@
 import type { SettingItemView } from '../api/client';
 
-const SAFE_INTEGER_MAX = 9_007_199_254_740_991n;
+export const SAFE_INTEGER_MAX = 9_007_199_254_740_991n;
 const I64_MAX = 9_223_372_036_854_775_807n;
 const DEFAULT_MAX_ROUTES = 8;
 const ROUTE_ID_MAX_CHARS = 64;
@@ -21,11 +21,11 @@ const REASONING_EFFORT_KEYWORDS = new Set([
   'max',
 ]);
 
-function scalarLength(value: string): number {
+export function unicodeScalarLength(value: string): number {
   return Array.from(value).length;
 }
 
-function utf8Length(value: string): number {
+export function utf8ByteLength(value: string): number {
   return new TextEncoder().encode(value).length;
 }
 
@@ -55,7 +55,7 @@ export function containsRedactedMarker(value: unknown): boolean {
   return false;
 }
 
-function isPositiveCanonicalInt(token: string, maxBigInt: bigint): boolean {
+export function isPositiveCanonicalInt(token: string, maxBigInt = SAFE_INTEGER_MAX): boolean {
   if (!/^[1-9][0-9]*$/.test(token)) {
     return false;
   }
@@ -64,6 +64,11 @@ function isPositiveCanonicalInt(token: string, maxBigInt: bigint): boolean {
   } catch {
     return false;
   }
+}
+
+export function parseSafePositiveIntToken(token: string): number | null {
+  if (!isPositiveCanonicalInt(token, SAFE_INTEGER_MAX)) return null;
+  return Number(token);
 }
 
 function parseFiniteNumberDraft(raw: unknown): number | null {
@@ -113,10 +118,10 @@ function validateNumericBounds(
   return null;
 }
 
-function isValidRouteId(id: string): boolean {
+export function isValidRouteId(id: string, maxChars = ROUTE_ID_MAX_CHARS): boolean {
   return (
     id.length >= 1 &&
-    id.length <= ROUTE_ID_MAX_CHARS &&
+    id.length <= maxChars &&
     id !== 'default' &&
     /^[A-Za-z0-9._-]+$/.test(id)
   );
@@ -124,7 +129,7 @@ function isValidRouteId(id: string): boolean {
 
 function isValidModelId(raw: string, maxChars = MODEL_ID_MAX_CHARS): boolean {
   const trimmed = raw.trim();
-  const len = scalarLength(trimmed);
+  const len = unicodeScalarLength(trimmed);
   return len >= 1 && len <= maxChars && !hasControlChar(trimmed, false);
 }
 
@@ -226,7 +231,7 @@ function validateModelEndpoint(item: SettingItemView, draftValue: unknown): stri
   ) {
     return '接口地址不能包含空白、控制字符或反斜杠';
   }
-  if (typeof item.kind.maxChars === 'number' && scalarLength(draftValue) > item.kind.maxChars) {
+  if (typeof item.kind.maxChars === 'number' && unicodeScalarLength(draftValue) > item.kind.maxChars) {
     return `接口地址长度不能超过 ${item.kind.maxChars} 个字符`;
   }
   const isHttp = draftValue.startsWith('http://');
@@ -405,7 +410,7 @@ function validatePassword(draftValue: unknown): string | null {
   if (typeof draftValue !== 'string') {
     return '密钥必须是字符串';
   }
-  const bytes = utf8Length(draftValue);
+  const bytes = utf8ByteLength(draftValue);
   if (bytes < PASSWORD_MIN_BYTES || bytes > PASSWORD_MAX_BYTES) {
     return `密钥长度需在 ${PASSWORD_MIN_BYTES} 到 ${PASSWORD_MAX_BYTES} 字节之间`;
   }
@@ -427,7 +432,7 @@ function validateTimeZone(draftValue: unknown): string | null {
   }
   if (
     draftValue.length === 0 ||
-    utf8Length(draftValue) > 128 ||
+    utf8ByteLength(draftValue) > 128 ||
     !/^[A-Za-z0-9/_+-]+$/.test(draftValue)
   ) {
     return '请输入 host 或合法的 IANA 时区名（如 Asia/Shanghai）';
@@ -511,9 +516,6 @@ export function validateSettingDraft(item: SettingItemView, draftValue: unknown)
     case 'conversation list':
       return validateConversationList(draftValue);
     case 'daily time':
-      if (draftValue === null || draftValue === '') {
-        return null;
-      }
       if (typeof draftValue !== 'string' || !/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(draftValue)) {
         return '时间格式须为 HH:MM（00:00–23:59）';
       }
@@ -525,7 +527,7 @@ export function validateSettingDraft(item: SettingItemView, draftValue: unknown)
       if (hasControlChar(draftValue, true)) {
         return '文本除换行和制表符外不能包含控制字符（含 \\r）';
       }
-      if (typeof kind.maxChars === 'number' && scalarLength(draftValue) > kind.maxChars) {
+      if (typeof kind.maxChars === 'number' && unicodeScalarLength(draftValue) > kind.maxChars) {
         return `文本长度不能超过 ${kind.maxChars} 个字符`;
       }
       return null;
@@ -541,13 +543,7 @@ export function validateSettingDraft(item: SettingItemView, draftValue: unknown)
     }
     case 'route id': {
       const maxChars = typeof kind.maxChars === 'number' ? kind.maxChars : ROUTE_ID_MAX_CHARS;
-      if (
-        typeof draftValue !== 'string' ||
-        draftValue.length < 1 ||
-        draftValue.length > maxChars ||
-        draftValue === 'default' ||
-        !/^[A-Za-z0-9._-]+$/.test(draftValue)
-      ) {
+      if (typeof draftValue !== 'string' || !isValidRouteId(draftValue, maxChars)) {
         return `路由 ID 须为 1–${maxChars} 个英文字母、数字、点、下划线或连字符，且不能为 default`;
       }
       return null;

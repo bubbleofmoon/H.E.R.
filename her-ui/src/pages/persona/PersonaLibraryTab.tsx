@@ -664,7 +664,7 @@ export const PersonaLibraryTab: React.FC = () => {
               action={
                 <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
                   <Plus className="h-3.5 w-3.5" />
-                  新建人设
+                  立即新建人设
                 </Button>
               }
             />
