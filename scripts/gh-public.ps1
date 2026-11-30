@@ -6,11 +6,11 @@
 #   powershell -NoProfile -File scripts/gh-public.ps1 --body-file note.md `
 #       issue create --repo bubbleofmoon/H.E.R. --title "Ticket 166" --label windows
 #
-# Supported: `gh issue create|comment` and `gh pr create|comment`, one body file given with
+# Supported: `gh issue create|comment` and `gh pr create|comment|edit`, one body file given with
 # --body-file (every --body-file in the call must name that same existing regular file), a
 # repository selector (--repo, --repo=, -R, -R=, -R<attached>) that must name the public
-# repository, a --title (required for create), optional --draft (for `pr create` only), and
-# any number of --label values. Everything else is
+# repository, a --title (required for create, optional for `pr edit`), optional --draft (for `pr create` only), and
+# any number of --label values (for create/comment). Everything else is
 # refused before anything runs: a body typed on the command line, a body on stdin, a second
 # body file, -F/-f fields, attachments, --web, --editor, --fill, any other command and any
 # other repository. The text of a title or a label is scanned like the body, because it is
@@ -145,7 +145,9 @@ while ($i -lt $args_.Count) {
             if ($token -in 'issue', 'pr') { $commandWord = $token } else { Refuse 'unsupported-command' $position }
         }
         elseif (-not $subcommand) {
-            if ($token -in 'create', 'comment') { $subcommand = $token } else { Refuse 'unsupported-command' $position }
+            if ($token -in 'create', 'comment') { $subcommand = $token }
+            elseif ($token -eq 'edit' -and $commandWord -eq 'pr') { $subcommand = $token }
+            else { Refuse 'unsupported-command' $position }
         }
         elseif ($token -notmatch '^[0-9]+$' -or $number) { Refuse 'unsupported-argument' $position }
         else { $number = $token }
@@ -190,7 +192,8 @@ if ($bodyOptions -lt 1 -or -not $body) { Refuse missing-body-file 0 }
 if (-not $commandWord -or -not $subcommand) { Refuse unsupported-command 0 }
 if ($repoSeen -lt 1) { Refuse repository-selector 0 }
 if ($draftSeen -gt 0 -and ($commandWord -ne 'pr' -or $subcommand -ne 'create')) { Refuse unsupported-argument 0 }
-if ($subcommand -eq 'comment' -and -not $number) { Refuse unsupported-argument 0 }
+if ($subcommand -eq 'edit' -and ($fieldNames -contains 'label')) { Refuse unsupported-argument 0 }
+if ($subcommand -in 'comment', 'edit' -and -not $number) { Refuse unsupported-argument 0 }
 if ($subcommand -eq 'create' -and $number) { Refuse unsupported-argument 0 }
 if ($subcommand -eq 'create' -and -not ($fieldNames -contains 'title')) { Refuse missing-title 0 }  # gh would prompt for an unscanned title
 

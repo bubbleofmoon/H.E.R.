@@ -425,6 +425,56 @@ class WrapperCase(unittest.TestCase):
                 self.assertIn('refusal=unsupported-argument', out, f'{kind} {group}')
                 self.assert_no_gh(out, f'{kind} {group}')
 
+    @REQUIRES_HOST
+    @REQUIRES_SCANNER
+    def test_pr_edit_scans_body_and_optional_title_and_refuses_invalid_flags(self):
+        for kind in KINDS:
+            self.mark.unlink(missing_ok=True)
+            code, out = self.run_wrapper(kind, '--body-file', str(self.body), 'pr', 'edit', '489',
+                                         '--repo', PUBLIC_REPO)
+            self.assertEqual(code, 0, f'{kind}: {out}')
+            self.assertTrue(self.mark.exists(), kind)
+            posted = self.mark.read_text(encoding='utf-8')
+            self.assertIn('pr', posted)
+            self.assertIn('edit', posted)
+            self.assertIn('489', posted)
+            self.assertIn('body.md', posted)
+
+            self.mark.unlink(missing_ok=True)
+            code, out = self.run_wrapper(kind, '--body-file', str(self.body), 'pr', 'edit', '489',
+                                         '--repo', PUBLIC_REPO, '--title', 'clean PR title')
+            self.assertEqual(code, 0, f'{kind}: {out}')
+            posted = self.mark.read_text(encoding='utf-8')
+            self.assertIn('--title', posted)
+            self.assertIn('clean PR title', posted)
+
+            self.mark.unlink(missing_ok=True)
+            code, out = self.run_wrapper(kind, '--body-file', str(self.other), 'pr', 'edit', '489',
+                                         '--repo', PUBLIC_REPO)
+            self.assertEqual(code, 1, f'{kind} dirty pr edit body: {out}')
+            self.assert_no_gh(out, f'{kind} dirty pr edit body')
+            self.assert_clean_output(out, f'{kind} dirty pr edit body')
+
+            self.mark.unlink(missing_ok=True)
+            code, out = self.run_wrapper(kind, '--body-file', str(self.body), 'pr', 'edit', '489',
+                                         '--repo', PUBLIC_REPO, '--title', DIRTY_TITLE.strip())
+            self.assertEqual(code, 1, f'{kind} dirty pr edit title: {out}')
+            self.assertIn('refusal=scan-findings', out)
+            self.assert_no_gh(out, f'{kind} dirty pr edit title')
+            self.assert_clean_output(out, f'{kind} dirty pr edit title')
+
+            for bad_group, with_body in (
+                (['pr', 'edit'], True),
+                (['pr', 'edit', '489', '--draft'], True),
+                (['pr', 'edit', '489', '--label', 'windows'], True),
+                (['pr', 'edit', '489', '--title', 'missing body'], False),
+            ):
+                self.mark.unlink(missing_ok=True)
+                prefix = ['--body-file', str(self.body)] if with_body else []
+                code, out = self.run_wrapper(kind, *prefix, *bad_group, '--repo', PUBLIC_REPO)
+                self.assertEqual(code, 2, f'{kind} {bad_group}: {out}')
+                self.assert_no_gh(out, f'{kind} {bad_group}')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

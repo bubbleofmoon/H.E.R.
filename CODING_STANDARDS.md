@@ -12,12 +12,17 @@ Read by reviewers and merge gates; each rule is a judgement call no automated ch
 - Chat text that reaches a model (prompts, tool results, extraction inputs) goes through `model_view` filtering (`socialV2.context.stripFromModelText` and the model-text blacklist). Stored data, logs, console views and outgoing messages keep the original chat text relative to model-view filtering. Diagnostic and harness model-text record copies still apply session-token masking (`docs/agents/dependency-recovery.md`, `docs/agents/harness.md`).
 - Every model-bound text rule (filtering, masking, length caps, blacklists) holds for the final delivered copy. A review follows the text from its source through each transform that follows (truncation, joining, escaping, templating, re-encoding) to the last string handed to the model and checks that copy; a rule applied only before a later transform is a required finding.
 - Filter or redact every endpoint and every field carrying chat or user text at a model-view or redaction boundary, including unknown or extra object keys; byte or character spans (`instruction_spans`) must index the exact final string after every masking or transform step.
+- Trace every branch of a prompt-source or render enum (including fallback, no-snapshot, and replay paths) so full config + blacklist filtering and accurate `instruction_spans` hold on every path; a fallback branch that skips blacklist loading or strips spans is a required finding.
 
 ## Concurrency
 
 - A new lock states its acquisition order against every existing lock it can be held with, in a comment where it is defined, and each path takes the locks in that order. Nothing waits while holding the store-style gate (the lock that serialises a store's reads and writes): no await, channel receive, other lock, sleep or I/O to another store. A path that can take two locks in opposite orders, or waits under the gate, is a required finding.
 - When a CLI command or route acquires a non-blocking supervisor gate (`launch_gate` or `installation_gate`), verify how the background supervisor loop handles contention while the gate is held; unhandled contention that publishes a false refusal or alert is a required finding.
 - Persist durable or terminal state transitions to the ledger or store before flipping in-memory terminal flags or releasing gates, and leave existing state intact when an operation is skipped or fails (`Outcome::Skipped`, failed `ack`).
+
+## Store access
+
+- When a module exposes a scoped or cached handle (`MemoryStore`, `with_blacklist`), verify single-open / single-read behavior across the full caller chain (hub dispatch -> turn engine -> adapter), not only inside the callee; re-opening the store or re-reading the blacklist file inside a downstream helper when the caller already holds it is a required finding.
 
 ## Comparisons
 

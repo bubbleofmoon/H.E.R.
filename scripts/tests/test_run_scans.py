@@ -37,6 +37,7 @@ class RunScansTests(unittest.TestCase):
         self.assertLessEqual(set(mod.HEAVY_TEST_SUITES), set(mod.TEST_SUITES))
         self.assertEqual(mod.check_completeness(ROOT), [])
         self.assertIn("scripts/check-repo.py", mod.SUITES)
+        self.assertIn("scripts/check-invariants.py", mod.SUITES)
         self.assertIn("scripts/tests/test_run_scans.py", mod.SUITES)
         self.assertIn("scripts/tests/test_checks_workflow.py", mod.SUITES)
 
@@ -164,6 +165,7 @@ class RunScansTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()
         self.assertIn("scripts/check-repo.py", lines)
+        self.assertIn("scripts/check-invariants.py", lines)
         self.assertIn("scripts/tests/test_run_scans.py", lines)
         self.assertIn("scripts/tests/test_checks_workflow.py", lines)
 
