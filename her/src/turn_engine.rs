@@ -4505,7 +4505,7 @@ fn last_ai_reply_at(context: &RuntimeContext, key: &str) -> i64 {
         .read_optional_document()
         .ok()
         .and_then(|doc| doc.conversation(key))
-        .and_then(|conv| conv.field("lastAiReplyAt").and_then(|t| t.as_i64()))
+        .map(|conv| conv.wake_lifecycle().last_ai_reply_at())
         .unwrap_or(0)
 }
 

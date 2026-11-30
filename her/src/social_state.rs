@@ -1108,12 +1108,10 @@ pub(crate) fn reserved2_deadline(
     start: i64,
     conv: &Value,
 ) -> i64 {
-    conv["engagedAt"]
-        .as_i64()
-        .filter(|at| *at > 0 && *at >= start)
-        .map_or(deadline, |at| {
-            deadline.max(at.saturating_add(cap)).min(ceiling.max(deadline))
-        })
+    let engaged_at = crate::conversation_state::Conversation::from_value(conv)
+        .map(|c| c.wake_lifecycle().engaged_at())
+        .unwrap_or_else(|| conv["engagedAt"].as_i64().unwrap_or(0));
+    crate::wake_sm::effective_turn_deadline(deadline, cap, ceiling, start, engaged_at)
 }
 
 fn wait_number(wait_cfg: &Value, key: &str, default: i64) -> i64 {
@@ -1272,8 +1270,7 @@ pub(crate) fn turn_budget_ended(context: &RuntimeContext, key: &str, turn: &str)
         .read(key)
         .ok()
         .flatten()
-        .and_then(|c| c.field("turnBudgetEnded").cloned())
-        .is_some_and(|v| v == turn)
+        .is_some_and(|c| c.wake_lifecycle().turn_budget_ended() == Some(turn))
 }
 
 pub(crate) fn turn_wait_limit_reached(
@@ -1319,18 +1316,8 @@ pub(crate) fn rearm_observation_sleep(
     token: &str,
     now: i64,
 ) -> Result<(), String> {
-    ConversationState::for_runtime(context)
-        .update(key, |conv| {
-            if conv.token() == Some(token) {
-                let mut wake = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-                if wake["infinite"] == false && wake["sleepUntil"].is_null() {
-                    crate::wake::draw_default_sleep(&mut wake, cfg, now, rand01());
-                    conv.set_field("wakeConfig", wake);
-                }
-            }
-            Ok(())
-        })
-        .map_err(|(_, error)| error)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::finish_observation_sleep(&store, cfg, key, token, now, rand01())
 }
 
 /// Repair an interrupted `reserved2` conversation's wake config when neither the model nor an
@@ -1371,63 +1358,18 @@ pub(crate) fn rearm_interrupted_reserved2_wake_for_token(
     {
         return Ok(());
     }
-    let now = now_ms();
-    ConversationState::for_runtime(context)
-        .update_document(|doc| {
-            let Some(mut conv) = doc.conversation(key) else {
-                return Ok(());
-            };
-            if let Some(expected) = expected_token {
-                if !credential_eq(conv.token().unwrap_or(""), expected) {
-                    return Ok(());
-                }
-            }
-            let Some(mut wake) = conv.field("wakeConfig").cloned().filter(Value::is_object) else {
-                return Ok(());
-            };
-            let original = wake.clone();
-            let previous = wake_claim.and_then(|claim| claim.get("previous"));
-            let same_wake = max_live_wake_at
-                .is_none_or(|cutoff| wake["lastWakeAt"].as_i64().is_none_or(|at| at <= cutoff));
-            let same_config = if let Some(prev) = previous {
-                prev["wakeConfig"]["confirmedAt"] == wake["confirmedAt"]
-            } else if let Some(cutoff) = max_confirmed_at {
-                wake["confirmedAt"].as_i64().is_none_or(|at| at <= cutoff)
-            } else {
-                true
-            };
-            if !same_wake || !same_config {
-                return Ok(());
-            }
-            if wake["sleepRetired"] == true
-                || wake["infinite"] == true
-                || wake["sleepUntil"]
-                    .as_str()
-                    .and_then(crate::wake::parse_iso_ms)
-                    .is_some()
-            {
-                return Ok(());
-            }
-            if wake["infinite"] == false {
-                let restored_future = previous
-                    .and_then(|prev| prev["wakeConfig"]["sleepUntil"].as_str())
-                    .filter(|iso| crate::wake::parse_iso_ms(iso).is_some_and(|at| at > now));
-                if let Some(iso) = restored_future {
-                    wake["sleepUntil"] = json!(iso);
-                    crate::wake::clear_sleep_retired(&mut wake);
-                } else {
-                    crate::wake::draw_default_sleep(&mut wake, cfg, now, rand01());
-                }
-            } else {
-                crate::wake::ensure_wakeable(&mut wake, cfg, now, rand01());
-            }
-            if wake != original {
-                conv.set_field("wakeConfig", wake);
-                doc.set_conversation(key, conv);
-            }
-            Ok(())
-        })
-        .map_err(|(_, error)| error)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::rearm_interrupted_wake(
+        &store,
+        cfg,
+        key,
+        wake_claim,
+        max_confirmed_at,
+        max_live_wake_at,
+        expected_token,
+        now_ms(),
+        rand01(),
+    )
 }
 
 // ── Conversation lifecycle, wake bookkeeping & resets ────────────────────────────────────────────
@@ -1481,13 +1423,7 @@ pub(crate) fn record_reserved2_incoming(
                 conv.set_field("lastReplyUrgent", json!(urgent));
             }
             conv.set_field("lastIncomingAt", message["time"].clone());
-            for field in [
-                "preSleepWaitSatisfiedAt",
-                "preSleepWaitObservedAt",
-                "preSleepWaitAccumMs",
-            ] {
-                conv.set_field(field, json!(0));
-            }
+            conv.wake_lifecycle_mut().reset_pre_sleep_wait();
             let limits = crate::config::social_v2(cfg).context;
             let recent_limit = limits.recent_limit;
             let mut recent = conv
@@ -1509,9 +1445,9 @@ pub(crate) fn record_reserved2_incoming(
         .map_err(SocialError::from_http)
 }
 
-pub(crate) const WAKE_ACCESS_REFUSED: &str = "wake refused by current access settings";
-pub(crate) const WAKE_SUSPENDED: &str = "wake suspended by current settings";
-pub(crate) const WAKE_TIMEOUT_STALE: &str = "queued timeout deadline invalidated";
+pub(crate) const WAKE_ACCESS_REFUSED: &str = crate::wake_sm::WAKE_ACCESS_REFUSED;
+pub(crate) const WAKE_SUSPENDED: &str = crate::wake_sm::WAKE_SUSPENDED;
+pub(crate) const WAKE_TIMEOUT_STALE: &str = crate::wake_sm::WAKE_TIMEOUT_STALE;
 
 pub(crate) fn claim_reserved2_wake(
     context: &RuntimeContext,
@@ -1520,7 +1456,8 @@ pub(crate) fn claim_reserved2_wake(
     now: i64,
     expected: Option<&str>,
 ) -> Result<(Value, String), SocialError> {
-    claim_reserved2_wake_inner(context, key, reason, now, expected, None, false)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::claim_wake(&store, key, reason, now, expected)
 }
 
 pub(crate) fn claim_reserved2_wake_for_deadline(
@@ -1531,150 +1468,8 @@ pub(crate) fn claim_reserved2_wake_for_deadline(
     expected: Option<&str>,
     expected_sleep: Option<&str>,
 ) -> Result<(Value, String), SocialError> {
-    claim_reserved2_wake_inner(
-        context,
-        key,
-        reason,
-        now,
-        expected,
-        expected_sleep,
-        reason == "timeout",
-    )
-}
-
-fn claim_reserved2_wake_inner(
-    context: &RuntimeContext,
-    key: &str,
-    reason: &str,
-    now: i64,
-    expected: Option<&str>,
-    expected_sleep: Option<&str>,
-    require_active_deadline: bool,
-) -> Result<(Value, String), SocialError> {
-    ConversationState::for_runtime(context)
-        .update_document(|doc| {
-            let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
-            if !inbound_admitted(&cfg, key) {
-                return Err((403, WAKE_ACCESS_REFUSED.to_string()));
-            }
-            if mode(context) != Mode::Reserved2
-                || doc.paused()
-                || !crate::config::social_v2_enabled(&cfg)
-            {
-                return Err((403, WAKE_SUSPENDED.to_string()));
-            }
-            let Some(mut conv) = doc.conversation(key) else {
-                return Err((503, "wake has no agent token".to_string()));
-            };
-            let previous = conv.to_value();
-            let current_token = conv
-                .token()
-                .ok_or((503, "wake has no agent token".to_string()))?
-                .to_string();
-            if expected.is_some_and(|exp| !credential_eq(exp, &current_token)) {
-                return Err((409, "queued wake token invalidated".to_string()));
-            }
-            if require_active_deadline || expected_sleep.is_some() {
-                let current_wc = conv.field("wakeConfig");
-                let infinite = current_wc
-                    .and_then(|wc| wc.get("infinite"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let retired = current_wc
-                    .and_then(|wc| wc.get("sleepRetired"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let current_sleep = current_wc
-                    .and_then(|wc| wc.get("sleepUntil"))
-                    .and_then(Value::as_str);
-                let matches_expected = expected_sleep.is_none_or(|exp| current_sleep == Some(exp));
-                if infinite || retired || current_sleep.is_none() || !matches_expected {
-                    return Err((409, WAKE_TIMEOUT_STALE.to_string()));
-                }
-            }
-            let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-            wc["lastWakeAt"] = json!(now);
-            wc["wakeCount"] = json!(previous["wakeConfig"]["wakeCount"].as_i64().unwrap_or(0) + 1);
-            conv.set_field("wakeConfig", wc);
-            conv.set_field("lastWakeReason", json!(reason));
-            for field in [
-                "preSleepWaitSatisfiedAt",
-                "preSleepWaitObservedAt",
-                "preSleepWaitAccumMs",
-                "engagedAt",
-            ] {
-                conv.set_field(field, json!(0));
-            }
-            let wake_times_field = if crate::wake::is_directed_reason(reason) {
-                "directedWakeTimes"
-            } else {
-                "wakeTimes"
-            };
-            let mut times = conv
-                .field(wake_times_field)
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            times.push(json!(now));
-            times.retain(|v| v.as_i64().is_some_and(|at| now - at < 3_600_000));
-            if times.len() > 200 {
-                times.drain(..times.len() - 200);
-            }
-            conv.set_field(wake_times_field, Value::Array(times));
-            doc.set_conversation(key, conv);
-            Ok((previous, current_token))
-        })
-        .map_err(SocialError::from_http)
-}
-
-fn clear_reserved2_deadline(
-    context: &RuntimeContext,
-    key: &str,
-    expected_token: Option<&str>,
-    at: i64,
-    previous: &Value,
-    mark_retired: bool,
-) -> Result<(), SocialError> {
-    let state = ConversationState::for_runtime(context);
-    let retire_wc = |conv: &mut Conversation| {
-        if let Some(expected) = expected_token {
-            if !credential_eq(conv.token().unwrap_or(""), expected) {
-                return Err((403, "queued wake token invalidated".into()));
-            }
-        }
-        if let Some(mut wc) = conv.field("wakeConfig").cloned() {
-            let same_wake_at = wc["lastWakeAt"].as_i64() == Some(at);
-            let same_deadline = previous["wakeConfig"]["sleepUntil"].is_string()
-                && wc["sleepUntil"] == previous["wakeConfig"]["sleepUntil"];
-            let owns_deadline = if same_wake_at {
-                wc["sleepUntil"] == previous["wakeConfig"]["sleepUntil"]
-                    || (mark_retired && wc["sleepUntil"].is_null())
-            } else {
-                expected_token.is_none()
-                    && wc["lastWakeAt"].as_i64().is_some_and(|live| live >= at)
-                    && same_deadline
-            };
-            if wc["confirmedAt"] == previous["wakeConfig"]["confirmedAt"]
-                && wc["infinite"] != true
-                && owns_deadline
-            {
-                wc["sleepUntil"] = Value::Null;
-                if mark_retired {
-                    wc["sleepRetired"] = json!(true);
-                }
-                conv.set_field("wakeConfig", wc);
-            }
-        }
-        Ok(())
-    };
-    if expected_token.is_some() {
-        state.update(key, retire_wc).map_err(SocialError::from_http)
-    } else {
-        state
-            .update_existing(key, retire_wc)
-            .map(|_| ())
-            .map_err(SocialError::from_http)
-    }
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::claim_wake_for_deadline(&store, key, reason, now, expected, expected_sleep)
 }
 
 pub(crate) fn consume_reserved2_deadline(
@@ -1684,7 +1479,8 @@ pub(crate) fn consume_reserved2_deadline(
     at: i64,
     previous: &Value,
 ) -> Result<(), SocialError> {
-    clear_reserved2_deadline(context, key, Some(expected_token), at, previous, false)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::consume_deadline(&store, key, expected_token, at, previous)
 }
 
 pub(crate) fn retire_reserved2_deadline(
@@ -1694,7 +1490,8 @@ pub(crate) fn retire_reserved2_deadline(
     at: i64,
     previous: &Value,
 ) -> Result<(), SocialError> {
-    clear_reserved2_deadline(context, key, Some(expected_token), at, previous, true)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::retire_deadline(&store, key, expected_token, at, previous)
 }
 
 pub(crate) fn retire_reserved2_deadline_for_recovery(
@@ -1703,63 +1500,8 @@ pub(crate) fn retire_reserved2_deadline_for_recovery(
     at: i64,
     previous: &Value,
 ) -> Result<(), SocialError> {
-    clear_reserved2_deadline(context, key, None, at, previous, true)
-}
-
-fn rollback_reserved2_wake_inner(
-    context: &RuntimeContext,
-    key: &str,
-    at: i64,
-    previous: &Value,
-    retire_token: Option<&str>,
-) -> Result<(), SocialError> {
-    ConversationState::for_runtime(context)
-        .update(key, |conv| {
-            if let Some(expected_token) = retire_token {
-                if !credential_eq(conv.token().unwrap_or(""), expected_token) {
-                    return Ok(());
-                }
-            }
-            for field in ["wakeTimes", "directedWakeTimes"] {
-                if let Some(mut times) = conv.field(field).and_then(Value::as_array).cloned() {
-                    if let Some(i) = times.iter().rposition(|v| v.as_i64() == Some(at)) {
-                        times.remove(i);
-                    }
-                    conv.set_field(field, Value::Array(times));
-                }
-            }
-            if let Some(mut wc) = conv.field("wakeConfig").cloned() {
-                if wc["lastWakeAt"].as_i64() == Some(at) {
-                    for field in ["lastWakeAt", "wakeCount"] {
-                        wc[field] = previous["wakeConfig"][field].clone();
-                    }
-                    conv.set_field("lastWakeReason", previous["lastWakeReason"].clone());
-                    if wc["confirmedAt"] == previous["wakeConfig"]["confirmedAt"] {
-                        let owns_deadline = wc["sleepUntil"] == previous["wakeConfig"]["sleepUntil"]
-                            || wc["sleepUntil"].is_null();
-                        if retire_token.is_some() && wc["infinite"] != true && owns_deadline {
-                            wc["sleepUntil"] = Value::Null;
-                            wc["sleepRetired"] = json!(true);
-                        } else if retire_token.is_none()
-                            && wc["infinite"] != true
-                            && wc["sleepRetired"] != true
-                            && wc["sleepUntil"]
-                                .as_str()
-                                .and_then(crate::wake::parse_iso_ms)
-                                .is_none()
-                        {
-                            wc["sleepUntil"] = previous["wakeConfig"]["sleepUntil"].clone();
-                            if wc["sleepUntil"].is_string() {
-                                crate::wake::clear_sleep_retired(&mut wc);
-                            }
-                        }
-                    }
-                    conv.set_field("wakeConfig", wc);
-                }
-            }
-            Ok(())
-        })
-        .map_err(SocialError::from_http)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::retire_deadline_for_recovery(&store, key, at, previous)
 }
 
 pub(crate) fn rollback_reserved2_wake(
@@ -1768,9 +1510,11 @@ pub(crate) fn rollback_reserved2_wake(
     at: i64,
     previous: &Value,
 ) -> Result<(), SocialError> {
-    rollback_reserved2_wake_inner(context, key, at, previous, None)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::rollback_wake(&store, key, at, previous)
 }
 
+#[cfg(test)]
 pub(crate) fn rollback_and_retire_reserved2_wake(
     context: &RuntimeContext,
     key: &str,
@@ -1778,9 +1522,11 @@ pub(crate) fn rollback_and_retire_reserved2_wake(
     expected_token: &str,
     previous: &Value,
 ) -> Result<(), SocialError> {
-    rollback_reserved2_wake_inner(context, key, at, previous, Some(expected_token))
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    crate::wake_sm::rollback_and_retire_wake(&store, key, at, expected_token, previous)
 }
 
+#[cfg(test)]
 pub(crate) fn complete_reserved2_turn(
     context: &RuntimeContext,
     cfg: &Value,
@@ -1790,70 +1536,19 @@ pub(crate) fn complete_reserved2_turn(
     closing_seen: &Value,
     miss: u32,
 ) -> Result<(bool, Value), SocialError> {
-    ConversationState::for_runtime(context)
-        .update(key, |conv| {
-            if !credential_eq(conv.token().unwrap_or(""), expected_token) {
-                return Err((403, "completed turn token invalidated".into()));
-            }
-            let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-            let stamp = wc["confirmedAt"].clone();
-            let closed = stamp != *closing_seen
-                && matches!(
-                    wc["confirmedBy"].as_str(),
-                    Some("mark_read" | "set_wake_config")
-                );
-            let now = crate::parity_clock::now_ms() as i64;
-            if let Some(started) = started {
-                let acted = conv
-                    .field("lastActionAt")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    >= started
-                    || conv
-                        .field("lastAiReplyAt")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        >= started;
-                let no_action = if acted {
-                    0
-                } else {
-                    wc["noActionCount"].as_u64().unwrap_or(0) + 1
-                };
-                wc["noActionCount"] = json!(no_action);
-                let limit = crate::settings::wake_timing::NO_ACTION.integer(cfg) as u64;
-                if no_action >= limit {
-                    let keywords = wc["triggers"]["keywords"].clone();
-                    let dropped = wc["triggers"]["dropNames"].clone();
-                    wc = crate::wake::default_wake_config(cfg, now, rand01());
-                    if keywords.as_array().is_some_and(|a| !a.is_empty())
-                        && keywords != wc["triggers"]["keywords"]
-                    {
-                        if let Some(fields) = wc.as_object_mut() {
-                            fields.remove("inheritsKeywords");
-                        }
-                        wc["customKeywordsFor"] = wc["triggers"]["keywords"].clone();
-                        wc["triggers"]["keywords"] = keywords;
-                    }
-                    if dropped.as_array().is_some_and(|a| !a.is_empty()) {
-                        wc["triggers"]["dropNames"] = dropped;
-                    }
-                    conv.set_field("bootstrapSent", json!(true));
-                }
-            }
-            let max = crate::settings::wake_timing::REMINDERS.integer(cfg) as u64;
-            if closed {
-                crate::wake::ensure_wakeable(&mut wc, cfg, now, rand01());
-            } else if u64::from(miss) >= max {
-                let dropped = wc["triggers"]["dropNames"].clone();
-                wc = crate::wake::default_wake_config(cfg, now, rand01());
-                if dropped.as_array().is_some_and(|a| !a.is_empty()) {
-                    wc["triggers"]["dropNames"] = dropped;
-                }
-            }
-            conv.set_field("wakeConfig", wc);
-            Ok((!closed && u64::from(miss) < max, stamp))
-        })
-        .map_err(SocialError::from_http)
+    let store = crate::wake_sm::RuntimeWakeStore::new(context);
+    let outcome = crate::wake_sm::complete_turn(
+        &store,
+        cfg,
+        key,
+        expected_token,
+        started,
+        crate::parity_clock::now_ms() as i64,
+        rand01(),
+        Some((closing_seen, miss)),
+        false,
+    )?;
+    Ok((outcome.remind, outcome.confirmed_at))
 }
 
 pub(crate) fn claim_first_wake(
@@ -1871,7 +1566,7 @@ pub(crate) fn claim_first_wake(
         !doc.paused()
             && doc
                 .conversation(key)
-                .is_some_and(|c| c.field("bootstrapSent").and_then(Value::as_bool) != Some(true))
+                .is_some_and(|c| !c.wake_lifecycle().bootstrap_sent())
     };
     if !pending(
         &ConversationState::for_runtime(context)
@@ -1886,7 +1581,7 @@ pub(crate) fn claim_first_wake(
                 return Ok(false);
             }
             if let Some(mut conv) = doc.conversation(key) {
-                conv.set_field("bootstrapSent", json!(true));
+                conv.wake_lifecycle_mut().set_bootstrap_sent(true);
                 doc.set_conversation(key, conv);
             }
             Ok(true)
@@ -1941,12 +1636,9 @@ pub(crate) fn queue_admin_wake(
             if !access_allowed(&fresh, current_mode, &key) {
                 return Err((403, "目标会话未被当前运行模式放行".to_string()));
             }
-            let first = conversation
-                .field("bootstrapSent")
-                .and_then(Value::as_bool)
-                != Some(true);
+            let first = !conversation.wake_lifecycle().bootstrap_sent();
             if first {
-                conversation.set_field("bootstrapSent", json!(true));
+                conversation.wake_lifecycle_mut().set_bootstrap_sent(true);
             }
             let effective = if first {
                 "bootstrap".to_string()
@@ -2101,7 +1793,7 @@ fn reset_selected_session_record(
             }
             let replacement = if let Some(mut existing) = prev_conv.filter(|_| guard.is_some()) {
                 let token = existing.rotate_token();
-                existing.set_field("bootstrapSent", json!(true));
+                existing.wake_lifecycle_mut().set_bootstrap_sent(true);
                 doc.set_conversation(key, existing);
                 return Ok(Some(token));
             } else {
@@ -2674,7 +2366,7 @@ fn revoke_key_with(
     if let Err((_, error)) =
         ConversationState::for_runtime(context).update_existing(key, |conversation| {
             conversation.rotate_token();
-            conversation.set_field("bootstrapSent", json!(false));
+            conversation.wake_lifecycle_mut().set_bootstrap_sent(false);
             conversation.remove_field("engineHandover");
             Ok(())
         })

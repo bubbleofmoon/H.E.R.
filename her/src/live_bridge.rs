@@ -398,13 +398,12 @@ fn record_unreadable_refusals(context: &runtime::RuntimeContext, count: u64) {
 }
 
 /// Wake configurations written to the state file by a tool or the console (`confirmedAt` changed) reach the
-/// running state machine of the conversation. `synced` remembers the last `session::WakeSync` seen per conversation.
+/// running state machine of the conversation, tracked directly on each `session::Driver`.
 pub(crate) fn sync_wake_configs(
     context: &runtime::RuntimeContext,
     cfg: &Value,
     state: &Value,
     drivers: &mut HashMap<String, session::Driver>,
-    synced: &mut HashMap<String, session::WakeSync>,
     now: i64,
 ) {
     // Finite sleeps must work after restart even before the first inbound event.
@@ -415,14 +414,9 @@ pub(crate) fn sync_wake_configs(
     {
         if let Some(conversations) = state.get("conversations").and_then(Value::as_object) {
             for (key, conversation) in conversations {
-                let finite = conversation.get("wakeConfig").is_some_and(|wc| {
-                    wc.get("infinite").and_then(Value::as_bool) == Some(false)
-                        && wc
-                            .get("sleepUntil")
-                            .and_then(Value::as_str)
-                            .and_then(wake::parse_iso_ms)
-                            .is_some()
-                });
+                let finite = crate::conversation_state::Conversation::from_value(conversation)
+                    .and_then(|c| c.wake_config().cloned())
+                    .is_some_and(|wc| wc.is_infinite_false() && wc.sleep_until_ms().is_some());
                 if finite && social_state::inbound_admitted(cfg, key) {
                     drivers.entry(key.clone()).or_insert_with(|| {
                         session::Driver::new(
@@ -438,23 +432,24 @@ pub(crate) fn sync_wake_configs(
         if !social_state::inbound_admitted(cfg, key) {
             continue;
         }
-        let Some(wc) = state
+        let Some(wc_val) = state
             .get("conversations")
             .and_then(|c| c.get(key))
             .and_then(|c| c.get("wakeConfig"))
         else {
             continue;
         };
-        if let Some(next) = session::WakeSync::changed(synced.get(key), wc) {
-            let announce = synced.contains_key(key);
-            driver.adopt_wake_config(session::wake_config_from_json(Some(wc)), now);
-            synced.insert(key.clone(), next);
-            if announce {
-                println!(
-                    "[her] {key} 已刷新唤醒设定（操作来源 {}）",
-                    wc.get("confirmedBy").and_then(|v| v.as_str()).unwrap_or("?")
-                );
-            }
+        let Some(wc_record) = crate::conversation_state::WakeConfigRecord::from_value(wc_val) else {
+            continue;
+        };
+        if matches!(
+            crate::wake_sm::sync_driver_wake_config(driver, &wc_record, now),
+            crate::wake_sm::WakeSyncOutcome::Adopted
+        ) {
+            println!(
+                "[her] {key} 已刷新唤醒设定（操作来源 {}）",
+                wc_record.confirmed_by().unwrap_or("?")
+            );
         }
     }
 }
@@ -3023,9 +3018,11 @@ mod tests {
         let mut state = json!({"conversations":{(key):timer.clone()}});
         state["conversations"][key]["wakeConfig"]["confirmedAt"] = json!(2);
         let now = now_ms() as i64;
+        let timer_wc = crate::conversation_state::WakeConfigRecord::from_value(&timer["wakeConfig"]).unwrap();
+        let state_wc = crate::conversation_state::WakeConfigRecord::from_value(&state["conversations"][key]["wakeConfig"]).unwrap();
         let due_driver = || {
             let mut driver = session::Driver::new(session::scheduler_from_state(wake_cfg_of(&allowed), &timer), 1);
-            driver.adopt_wake_config(session::wake_config_from_json(timer.get("wakeConfig")), now);
+            crate::wake_sm::sync_driver_wake_config(&mut driver, &timer_wc, now);
             driver
         };
 
@@ -3034,10 +3031,9 @@ mod tests {
             json!({"allow":{"groups":[42]},"deny":{"groups":[42]}}),
         ] {
             let mut drivers = HashMap::from([(key.to_string(), due_driver())]);
-            let mut wake_synced = HashMap::from([(key.to_string(), session::WakeSync::of(&timer["wakeConfig"]))]);
-            sync_wake_configs(&context, &current, &state, &mut drivers, &mut wake_synced, now);
+            sync_wake_configs(&context, &current, &state, &mut drivers, now);
             assert!(
-                session::WakeSync::changed(wake_synced.get(key), &state["conversations"][key]["wakeConfig"]).is_some(),
+                crate::wake_sm::driver_needs_wake_sync(&drivers[key], &state_wc),
                 "a denied driver must not adopt a new wake configuration"
             );
         }

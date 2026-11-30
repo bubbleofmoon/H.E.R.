@@ -2,7 +2,7 @@
 use crate::{
     chat, inbound, inbound_text, pipeline, prompt,
     runtime::{RuntimeArea, RuntimeContext},
-    session, social_state, turn_engine,
+    session, social_state, turn_engine, wake_sm,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -82,38 +82,6 @@ fn rearm_dropped_provisional_sleep(
     )
 }
 
-fn run_wake_rollback(
-    context: &RuntimeContext,
-    key: &str,
-    at: i64,
-    previous: &Value,
-    retire_token: Option<&str>,
-) -> Result<(), social_state::SocialError> {
-    match retire_token {
-        Some(token) => {
-            social_state::rollback_and_retire_reserved2_wake(context, key, at, token, previous)
-        }
-        None => social_state::rollback_reserved2_wake(context, key, at, previous),
-    }
-}
-
-fn sync_persisted_driver_deadline(
-    d: &mut session::Driver,
-    conv: &Value,
-    persisted_wake: crate::wake::WakeConfig,
-    now: i64,
-) {
-    if persisted_wake.infinite || persisted_wake.sleep_until == d.sched.wc.sleep_until {
-        return;
-    }
-    if persisted_wake.sleep_until.is_some() {
-        d.adopt_wake_config(persisted_wake, now);
-    } else if conv["wakeConfig"]["sleepRetired"] == true {
-        d.sched.wc.sleep_until = None;
-        d.sched.sleep_at = None;
-    }
-}
-
 struct Active {
     task: tokio::task::JoinHandle<turn_engine::TurnOutcome>,
     inbound: Vec<String>,
@@ -168,7 +136,7 @@ pub struct Hub {
     context: RuntimeContext,
     journal: inbound::SharedJournal,
     drivers: HashMap<String, session::Driver>,
-    synced: HashMap<String, session::WakeSync>,
+    wake_sm: wake_sm::WakeCoordinator,
     awaiting: HashMap<String, Vec<String>>,
     /// Message wake provenance until dispatch, independent of the bounded recent buffer.
     queued_messages: HashMap<String, Vec<(i64, String)>>,
@@ -186,11 +154,8 @@ pub struct Hub {
     tokens: HashMap<String, String>,
     timeout_deadlines: HashMap<String, String>,
     retries: HashMap<String, (i64, String)>,
-    rollback_pending: HashMap<String, (i64, Value, Option<String>)>,
     rearm_pending: HashMap<String, (i64, String, Value, String)>,
     failures: HashMap<String, u32>,
-    closing_seen: HashMap<String, Value>,
-    closing_misses: HashMap<String, u32>,
     slang: crate::slang_learn::SlangLearning,
     #[cfg(test)]
     slang_catch_up: Option<std::thread::JoinHandle<()>>,
@@ -239,7 +204,7 @@ impl Hub {
             context: context.clone(),
             journal,
             drivers: HashMap::new(),
-            synced: HashMap::new(),
+            wake_sm: wake_sm::WakeCoordinator::new(),
             awaiting: HashMap::new(),
             queued_messages: HashMap::new(),
             active: HashMap::new(),
@@ -256,26 +221,8 @@ impl Hub {
             tokens: HashMap::new(),
             timeout_deadlines: HashMap::new(),
             retries: HashMap::new(),
-            rollback_pending: HashMap::new(),
             rearm_pending: HashMap::new(),
             failures: HashMap::new(),
-            closing_seen: crate::conversation_state::ConversationState::for_runtime(context)
-                .read_optional_document()
-                .map(|s| {
-                    s.conversations()
-                        .map(|(k, c)| {
-                            (
-                                k.to_string(),
-                                c.field("wakeConfig")
-                                    .and_then(|w| w.get("confirmedAt"))
-                                    .cloned()
-                                    .unwrap_or(Value::Null),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            closing_misses: HashMap::new(),
             slang,
             #[cfg(test)]
             slang_catch_up,
@@ -332,15 +279,12 @@ impl Hub {
         self.queued_messages.clear();
         self.held.clear();
         self.drivers.clear();
-        self.synced.clear();
         self.tokens.clear();
         self.timeout_deadlines.clear();
         self.retries.clear();
-        self.rollback_pending.clear();
+        self.wake_sm.clear();
         self.rearm_pending.clear();
         self.failures.clear();
-        self.closing_seen.clear();
-        self.closing_misses.clear();
         let keys = self.awaiting.drain().flat_map(|(_, keys)| keys).collect();
         self.journal.mark_handled(keys, now).await
     }
@@ -349,15 +293,12 @@ impl Hub {
     async fn invalidate_key(&mut self, key: &str, now: i64) -> Result<(), String> {
         self.queued_messages.remove(key);
         self.recovered.remove(key);
-        self.closing_seen.remove(key);
-        self.closing_misses.remove(key);
         self.drivers.remove(key);
-        self.synced.remove(key);
         self.tokens.remove(key);
         self.timeout_deadlines.remove(key);
         self.held.remove(key);
         self.retries.remove(key);
-        self.rollback_pending.remove(key);
+        self.wake_sm.invalidate_key(key);
         self.rearm_pending.remove(key);
         self.failures.remove(key);
         self.ready.retain(|(k, _)| k != key);
@@ -369,20 +310,8 @@ impl Hub {
     }
 
     fn drain_rollback_pending(&mut self) {
-        let keys: Vec<String> = self.rollback_pending.keys().cloned().collect();
-        for key in keys {
-            let Some((at, previous, retire_token)) = self.rollback_pending.get(&key).cloned() else {
-                continue;
-            };
-            match run_wake_rollback(&self.context, &key, at, &previous, retire_token.as_deref()) {
-                Ok(()) => {
-                    self.rollback_pending.remove(&key);
-                }
-                Err(error) => {
-                    println!("[reserved2] {key} deferred wake rollback failed: {error}");
-                }
-            }
-        }
+        let store = wake_sm::RuntimeWakeStore::new(&self.context);
+        self.wake_sm.drain_pending_rollbacks(&store);
     }
 
     fn drain_rearm_pending(&mut self, cfg: &Value) {
@@ -833,10 +762,6 @@ impl Hub {
             self.invalidate_key(&key, now).await?;
         }
         self.tokens.insert(key.clone(), token);
-        self.closing_seen.entry(key.clone()).or_insert_with(|| conv["wakeConfig"]["confirmedAt"].clone());
-        self.synced
-            .entry(key.clone())
-            .or_insert_with(|| session::WakeSync::of(&conv["wakeConfig"]));
         let mut tr: crate::Triggers = serde_json::from_value(conv["wakeConfig"]["triggers"].clone()).unwrap_or_default();
         tr.poke_target_only = crate::settings::wake_timing::POKE_TARGET_ONLY.switch(&cfg);
         // The persona's names wake her like keywords, except the ones she dropped (`wake_words.rs`).
@@ -854,15 +779,19 @@ impl Hub {
             wake = true;
             reason = if at_self {"atMention".into()} else {format!("speaker:{owner_qq}")};
         }
+        let wc_record = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]);
         let driver = self.drivers.entry(key.clone()).or_insert_with(|| {
-            session::Driver::new(
+            let mut created = session::Driver::new(
                 session::scheduler_from_state(crate::wake_cfg_of(&cfg), conv),
                 crate::text_seed(&key, None),
-            )
+            );
+            if let Some(record) = wc_record.as_ref() {
+                created.mark_wake_adopted(record);
+            }
+            created
         });
-        if let Some(next) = session::WakeSync::changed(self.synced.get(&key), &conv["wakeConfig"]) {
-            driver.adopt_wake_config(session::wake_config_from_json(Some(&conv["wakeConfig"])), now);
-            self.synced.insert(key.clone(), next);
+        if let Some(record) = wc_record.as_ref() {
+            wake_sm::sync_driver_wake_config(driver, record, now);
         }
         driver.sched.last_incoming_at = now;
         driver.sched.prompt_running = self.active.contains_key(&key) || self.recovered.contains_key(&key);
@@ -1032,7 +961,6 @@ impl Hub {
             if let Some(conversations) = state["conversations"].as_object() {
                 for (key, conv) in conversations {
                     if self.taken(key) && social_state::inbound_admitted(&cfg, key) {
-                        self.closing_seen.entry(key.clone()).or_insert_with(|| conv["wakeConfig"]["confirmedAt"].clone());
                         self.drivers.entry(key.clone()).or_insert_with(|| {
                             session::Driver::new(
                                 session::scheduler_from_state(crate::wake_cfg_of(&cfg), conv),
@@ -1048,19 +976,19 @@ impl Hub {
             &cfg,
             &state,
             &mut self.drivers,
-            &mut self.synced,
             now,
         );
         for (key, d) in self.drivers.iter_mut() {
             let conv = &state["conversations"][key];
-            let persisted_wake = session::wake_config_from_json(Some(&conv["wakeConfig"]));
             // Recovery may restore a consumed lease after this driver was initialized. This is
             // not a tool configuration change, so confirmedAt alone cannot detect it. Local
             // retries/holds already own their deadline and must retain their bounded backoff.
             if !self.active.contains_key(key) && !self.held.contains_key(key)
                 && !self.retries.contains_key(key)
             {
-                sync_persisted_driver_deadline(d, conv, persisted_wake, now);
+                if let Some(record) = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]) {
+                    wake_sm::sync_driver_deadline(d, &record, now);
+                }
             }
             let mut next_cfg = crate::wake_cfg_of(&cfg);
             if self.active.contains_key(key) {
@@ -1217,18 +1145,15 @@ impl Hub {
                     && active.reason == "timeout"
                     && active.previous["wakeConfig"]["sleepUntil"].is_string())
                 .then(|| current_token.clone());
-                if let Err(error) = run_wake_rollback(
-                    &self.context,
+                let store = wake_sm::RuntimeWakeStore::new(&self.context);
+                if let Err(error) = self.wake_sm.rollback_or_defer(
+                    &store,
                     &key,
                     active.at,
                     &active.previous,
                     retire_token.as_deref(),
                 ) {
                     println!("[reserved2] {key} turn rollback failed: {error}");
-                    self.rollback_pending.insert(
-                        key.clone(),
-                        (active.at, active.previous.clone(), retire_token),
-                    );
                 }
                 if held && !had_inbound {
                     self.remember_timeout_deadline(&key, &active.reason, &active.previous);
@@ -1270,35 +1195,40 @@ impl Hub {
                         .find(|turn| turn.key == key && turn.begun_at >= active.at
                             && turn.epochs.contains(&crate::send_outbox::token_epoch(&admitted_token)))
                         .and_then(|turn| turn.started_at);
-                    let miss = self.closing_misses.get(&key).copied().unwrap_or(0) + 1;
-                    let seen = self.closing_seen.get(&key).cloned().unwrap_or(Value::Null);
-                    let (remind, stamp) = social_state::complete_reserved2_turn(&self.context, &cfg, &key, &current_token, started, &seen, miss)?;
-                    self.closing_seen.insert(key.clone(), stamp);
+                    let store = wake_sm::RuntimeWakeStore::new(&self.context);
+                    let suppress_reminder = !is_ok && uses_cli;
+                    let rand = ((now.unsigned_abs() ^ (now.unsigned_abs() >> 17)) % 1_000_000) as f64 / 1_000_000.0;
+                    let outcome = wake_sm::complete_turn(
+                        &store,
+                        &cfg,
+                        &key,
+                        &current_token,
+                        started,
+                        crate::parity_clock::now_ms() as i64,
+                        rand,
+                        None,
+                        suppress_reminder,
+                    )?;
                     // A failed text-only CLI cannot configure its wake through MCP. Its failed
                     // ledger/input is settled: a closing reminder must not replay that prompt.
-                    if remind && !(!is_ok && uses_cli) {
-                        self.closing_misses.insert(key.clone(), miss);
+                    if outcome.remind && !suppress_reminder {
                         self.ready.push((key.clone(), "wakeReminder".into()));
-                    } else {
-                        self.closing_misses.remove(&key);
                     }
                 }
             }
             self.drain_rollback_pending();
             self.drain_rearm_pending(&cfg);
             let completed_state = self.state()?;
-            if clean_sleep {
-                self.closing_seen.insert(key.clone(), completed_state["conversations"][&key]["wakeConfig"]["confirmedAt"].clone());
-                self.closing_misses.remove(&key);
-            }
             if let Some(d) = self.drivers.get_mut(&key) {
                 let conv = &completed_state["conversations"][&key];
-                let persisted_wake = session::wake_config_from_json(Some(&conv["wakeConfig"]));
-                if let Some(next) = session::WakeSync::changed(self.synced.get(&key), &conv["wakeConfig"]) {
-                    d.adopt_wake_config(persisted_wake, now);
-                    self.synced.insert(key.clone(), next);
-                } else if !self.held.contains_key(&key) && !self.retries.contains_key(&key) {
-                    sync_persisted_driver_deadline(d, conv, persisted_wake, now);
+                if let Some(record) = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]) {
+                    let outcome = wake_sm::sync_driver_wake_config(d, &record, now);
+                    if matches!(outcome, wake_sm::WakeSyncOutcome::Unchanged)
+                        && !self.held.contains_key(&key)
+                        && !self.retries.contains_key(&key)
+                    {
+                        wake_sm::sync_driver_deadline(d, &record, now);
+                    }
                 }
                 d.refresh_observed_state(conv, now);
                 d.sched.prompt_running = false;
@@ -1414,11 +1344,12 @@ impl Hub {
             let mut keys = Vec::new();
             let mut claimed = None;
             // Keep each drained job until a task or a bounded retry owns it.
+            let pending_rollback_drain = {
+                let wake_store = wake_sm::RuntimeWakeStore::new(&self.context);
+                self.wake_sm.drain_for_key(&wake_store, &key)
+            };
             let prepared = async {
-                if let Some((at, previous, retire_token)) = self.rollback_pending.get(&key) {
-                    run_wake_rollback(&self.context, &key, *at, previous, retire_token.as_deref())?;
-                    self.rollback_pending.remove(&key);
-                }
+                pending_rollback_drain?;
                 // Imported conversations can predate agent tokens. Mint their first epoch
                 // before claiming a wake; a previously nonempty epoch still invalidates normally.
                 if self.tokens.get(&key).is_some_and(String::is_empty) {
@@ -1521,18 +1452,17 @@ impl Hub {
                     }
                     if let Ok(fresh_state) = self.state() {
                         let conv = &fresh_state["conversations"][&key];
-                        let persisted_wake = session::wake_config_from_json(Some(&conv["wakeConfig"]));
                         if let Some(d) = self.drivers.get_mut(&key) {
-                            if let Some(next) = session::WakeSync::changed(self.synced.get(&key), &conv["wakeConfig"]) {
-                                d.adopt_wake_config(persisted_wake, now);
-                                self.synced.insert(key.clone(), next);
-                            } else {
-                                sync_persisted_driver_deadline(d, conv, persisted_wake, now);
+                            if let Some(record) = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]) {
+                                let outcome = wake_sm::sync_driver_wake_config(d, &record, now);
+                                if matches!(outcome, wake_sm::WakeSyncOutcome::Unchanged) {
+                                    wake_sm::sync_driver_deadline(d, &record, now);
+                                }
                             }
                             d.refresh_observed_state(conv, now);
                         }
-                    } else {
-                        self.synced.remove(&key);
+                    } else if let Some(d) = self.drivers.get_mut(&key) {
+                        d.adopted_wake = None;
                     }
                     self.record("logs/rbridge-live.jsonl", &json!({"ts":now,"key":key,"reason":"timeout-stale"}))?;
                     continue;
@@ -1546,18 +1476,15 @@ impl Hub {
                             && reason == "timeout"
                             && previous["wakeConfig"]["sleepUntil"].is_string())
                         .then(|| dispatch_token.clone());
-                        if let Err(error) = run_wake_rollback(
-                            &self.context,
+                        let wake_store = wake_sm::RuntimeWakeStore::new(&self.context);
+                        if let Err(error) = self.wake_sm.rollback_or_defer(
+                            &wake_store,
                             &key,
                             now,
                             previous,
                             retire_token.as_deref(),
                         ) {
                             println!("[reserved2] {key} dispatch rollback failed: {error}");
-                            self.rollback_pending.insert(
-                                key.clone(),
-                                (now, previous.clone(), retire_token),
-                            );
                         }
                     }
                     // A failed journal transition may have left the original entry in place.
@@ -3456,7 +3383,7 @@ mod tests {
                 wc["lastWakeAt"].is_null(),
                 "drained atomic rollback-and-retire must roll back lastWakeAt, got {wc}"
             );
-            assert!(hub.rollback_pending.is_empty(), "rollback_pending must drain at top of tick");
+            assert!(!hub.wake_sm.has_pending_rollback(), "pending wake rollback must drain at top of tick");
             assert!(hub.rearm_pending.is_empty(), "exhausted timeout must not queue rearm_pending");
             for tick in 0..2 {
                 hub.tick("bot", 9001).await.unwrap();

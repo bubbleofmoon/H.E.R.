@@ -747,14 +747,12 @@ impl WakeScheduler {
     /// 回合硬上限的截止时刻（只在真的有回合时存在）。
     /// While she is engaged the cap runs from her last send in this turn, never past the ceiling.
     pub fn turn_cap_at(&self) -> Option<i64> {
-        match self.turn_started_at {
-            Some(t) if t > 0 => {
-                let anchor = if self.engaged_at >= t { self.engaged_at } else { t };
-                let ceiling = t.saturating_add(self.cfg.turn_ceiling_ms.max(self.cfg.turn_hard_cap_ms));
-                Some(anchor.saturating_add(self.cfg.turn_hard_cap_ms).min(ceiling))
-            }
-            _ => None,
-        }
+        crate::wake_sm::turn_cap_at(
+            self.turn_started_at,
+            self.engaged_at,
+            self.cfg.turn_hard_cap_ms,
+            self.cfg.turn_ceiling_ms,
+        )
     }
 
     pub fn next_deadline(&self) -> Option<i64> {
@@ -869,8 +867,8 @@ pub fn normalize_speaker_ids(value: Option<&Value>) -> Vec<String> {
 
 /// JS 的 `isSleepingConfigV2`：active 或 anyMessage 都不算「沉睡」。
 pub fn is_sleeping_config(wc: &Value) -> bool {
-    let tr = wc.get("triggers").map(obj_of).unwrap_or_default();
-    !(wc.get("mode").and_then(|v| v.as_str()) == Some("active") || flag_of(&tr, "anyMessage"))
+    crate::conversation_state::WakeConfigRecord::from_value(wc)
+        .is_none_or(|record| record.is_sleeping())
 }
 
 pub const PRE_SLEEP_WAIT_DEFAULT_MS: i64 = timing::PRE_SLEEP_DEFAULT;
@@ -1002,40 +1000,13 @@ pub fn engagement_window_ms(cfg: &Value) -> Option<i64> {
 /// End of her engagement window: `preSleepWaitMs` after her last successful send (`engagedAt`,
 /// cleared at each wake claim). Only her own sends move it; incoming messages never do.
 pub fn engagement_end(st: &Value, cfg: &Value) -> Option<i64> {
-    let window = engagement_window_ms(cfg)?;
-    let at = st.get("engagedAt").and_then(Value::as_i64).filter(|at| *at > 0)?;
-    Some(at.saturating_add(window))
+    crate::wake_sm::engagement_end_value(st, cfg)
 }
 
 /// JS 的 `preSleepWaitBlockedV2`：返回还要等多久（None = 不拦）。
 /// While she is engaged the requirement never outlasts her engagement window.
 pub fn pre_sleep_remaining(st: &Value, cfg: &Value, key: &str, now: i64) -> Option<i64> {
-    let wait_ms = required_pre_sleep_ms(cfg, key);
-    if wait_ms == 0 {
-        return None;
-    }
-    let window_end = engagement_end(st, cfg);
-    if window_end.is_some_and(|end| now >= end) {
-        return None;
-    }
-    let last_incoming = st.get("lastIncomingAt").and_then(|v| v.as_i64()).unwrap_or(0);
-    if last_incoming > 0 && now - last_incoming >= wait_ms {
-        return None;
-    }
-    let satisfied = st.get("preSleepWaitSatisfiedAt").and_then(|v| v.as_i64()).unwrap_or(0);
-    if satisfied > 0 && (last_incoming == 0 || last_incoming <= satisfied) {
-        return None;
-    }
-    let observed = st.get("preSleepWaitObservedAt").and_then(|v| v.as_i64()).unwrap_or(0);
-    if observed > 0 && (last_incoming == 0 || last_incoming <= observed) {
-        return None;
-    }
-    let remaining = if last_incoming > 0 {
-        (wait_ms - (now - last_incoming)).max(0)
-    } else {
-        wait_ms
-    };
-    Some(window_end.map_or(remaining, |end| remaining.min(end - now)))
+    crate::wake_sm::pre_sleep_remaining_value(st, cfg, key, now)
 }
 
 /// A wake configuration keeps at most this many `keywords`.
@@ -1046,15 +1017,8 @@ fn is_infinite(wc: &Value) -> bool {
 }
 
 fn has_any_trigger(wc: &Value) -> bool {
-    let t = wc.get("triggers").map(obj_of).unwrap_or_default();
-    flag_of(&t, "atMention")
-        || flag_of(&t, "nameMention")
-        || flag_of(&t, "poke")
-        || flag_of(&t, "question")
-        || flag_of(&t, "anyMessage")
-        || t.get("keywords").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
-        || t.get("probability").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0
-        || t.get("speakerIds").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
+    crate::conversation_state::WakeConfigRecord::from_value(wc)
+        .is_some_and(|record| record.triggers().has_any_trigger())
 }
 
 /// Remove persisted wake-plan bookkeeping from a copy crossing the tool or prompt boundary.

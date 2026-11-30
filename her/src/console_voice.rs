@@ -629,18 +629,9 @@ fn record_voice_sent(context: &RuntimeContext, key: &str, sent: &Sent, label: &s
                 list.drain(0..excess);
             }
             conv.set_field("recentMessages", Value::Array(list));
-            conv.set_field("lastAiReplyAt", json!(at));
-            conv.set_field("lastActionAt", json!(at));
             // A delivered voice message is her send: it (re)starts her engagement window and, like a
             // text, sticker or poke send, a new pre-sleep observation.
-            for field in ["preSleepWaitSatisfiedAt", "preSleepWaitObservedAt", "preSleepWaitAccumMs"] {
-                conv.set_field(field, json!(0));
-            }
-            conv.set_field("engagedAt", json!(at));
-            if let Some(mut wake) = conv.field("wakeConfig").filter(|w| w.is_object()).cloned() {
-                wake["noActionCount"] = json!(0);
-                conv.set_field("wakeConfig", wake);
-            }
+            crate::wake_sm::record_send_engagement(conv, at, true, true);
             Ok(())
         })?
         .ok_or((404, format!("会话不存在：{key}")))

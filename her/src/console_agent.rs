@@ -555,12 +555,6 @@ fn send_poke_inner(
             let target_id = if target.is_empty() { id_s.to_string() } else { target.clone() };
             ConversationState::for_runtime(context)
                 .update_existing(&storage_key, |conv| {
-                    conv.set_field("lastActionAt", json!(now));
-                    conv.set_field("lastAiReplyAt", json!(now));
-                    if let Some(mut wake) = conv.field("wakeConfig").filter(|w| w.is_object()).cloned() {
-                        wake["noActionCount"] = json!(0);
-                        conv.set_field("wakeConfig", wake);
-                    }
                     let record = json!({
                         "messageId": Value::Null, "sender": "我", "text": poke_text, "plain": poke_text, "tail": poke_text,
                         "kind": "poke", "quoteTargetIsSelf": false, "isOwner": true, "ownerLabel": "我", "isSelf": true,
@@ -579,10 +573,7 @@ fn send_poke_inner(
                         list.drain(0..excess);
                     }
                     conv.set_field("recentMessages", Value::Array(list));
-                    conv.set_field("preSleepWaitSatisfiedAt", json!(0));
-                    conv.set_field("preSleepWaitObservedAt", json!(0));
-                    conv.set_field("preSleepWaitAccumMs", json!(0));
-                    conv.set_field("engagedAt", json!(now_ms()));
+                    crate::wake_sm::record_send_engagement(conv, now_ms(), true, true);
                     Ok(())
                 })?
                 .ok_or((404, format!("会话不存在：{storage_key}")))?;
@@ -1366,8 +1357,7 @@ fn mark_read_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<Stri
         let wait_max = wait_policy(cfg).max_per_turn;
         let exhausted = wait_used >= wait_max;
         let conv_val = conv.to_value();
-        let wake = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-        if crate::wake::is_sleeping_config(&wake) {
+        if conv.wake_config().is_none_or(crate::conversation_state::WakeConfigRecord::is_sleeping) {
             if let Some(error) = pre_sleep_error(context, &storage_key, cfg, &conv, &conv_val, now, "mark_read") {
                 return Err(error);
             }
@@ -1382,21 +1372,25 @@ fn mark_read_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<Stri
         let through = requested_through(requested, &conv, through_of_conv(context, &storage_key, &conv), is_agent)
             .map_err(|(status, error)| (status, if exhausted { format!("{error} {END_TURN}") } else { error }))?;
         let marked = acknowledge(context, &storage_key, &mut conv, through);
-        conv.set_field("lastActionAt", json!(now));
-        let mut wc = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
-        wc["noActionCount"] = json!(0);
-        if wc.get("infinite").and_then(Value::as_bool) != Some(true) && wc.get("sleepUntil").map(Value::is_null).unwrap_or(true) {
-            wc["infinite"] = json!(true);
+        conv.wake_lifecycle_mut().set_last_action_at(now);
+        let mut wc_rec = conv.wake_config().cloned().unwrap_or_default();
+        wc_rec.set_no_action_count(0);
+        if wc_rec.infinite() != Some(true) && wc_rec.sleep_until_is_null() {
+            wc_rec.set_infinite(true);
         }
+        let mut wc = wc_rec.to_value();
         crate::wake::ensure_wakeable(&mut wc, cfg, now, rand01());
-        if wc.get("infinite").and_then(Value::as_bool) == Some(true)
-            || wc.get("sleepUntil").is_some_and(Value::is_string)
-        {
-            crate::wake::clear_sleep_retired(&mut wc);
+        if let Some(mut next_rec) = crate::conversation_state::WakeConfigRecord::from_value(&wc) {
+            if next_rec.infinite() == Some(true) || next_rec.sleep_until_is_string() {
+                next_rec.clear_sleep_retired();
+            }
+            next_rec.set_confirmed_at(now);
+            next_rec.set_confirmed_by("mark_read");
+            wc = next_rec.to_value();
+            conv.set_wake_config(next_rec);
+        } else {
+            conv.set_wake_config_value(wc.clone());
         }
-        wc["confirmedAt"] = json!(now);
-        wc["confirmedBy"] = json!("mark_read");
-        conv.set_field("wakeConfig", wc.clone());
         let unread_count = conv.unread_count();
         let read_through = through_of_conv(context, &storage_key, &conv);
         doc.set_conversation(&storage_key, conv);
@@ -1444,7 +1438,7 @@ fn wake_config_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<St
         let exhausted = wait_used >= wait_max;
         let conv_val = conv.to_value();
 
-        let current = conv.field("wakeConfig").cloned().unwrap_or_else(|| json!({}));
+        let current = conv.wake_config_value();
         let input = b.get("config").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
         let next = crate::wake::normalize_wake_config(&current, &input, cfg, &storage_key, now, rand01())?;
         if crate::wake::is_sleeping_config(&next) {
@@ -1472,11 +1466,9 @@ fn wake_config_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<St
                 conv = updated;
             }
         }
-        conv.set_field("wakeConfig", wc.clone());
-        conv.set_field("lastActionAt", json!(now));
-        conv.set_field("preSleepWaitSatisfiedAt", json!(0));
-        conv.set_field("preSleepWaitObservedAt", json!(0));
-        conv.set_field("preSleepWaitAccumMs", json!(0));
+        conv.set_wake_config_value(wc.clone());
+        conv.wake_lifecycle_mut().set_last_action_at(now);
+        conv.wake_lifecycle_mut().reset_pre_sleep_wait();
         let unread_count = conv.unread_count();
         let read_through = through_of_conv(context, &storage_key, &conv);
         doc.set_conversation(&storage_key, conv);
