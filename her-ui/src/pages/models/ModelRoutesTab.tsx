@@ -6,7 +6,7 @@ import {
   DetailedModelsResponse,
   fetchDetailedModelRoutes,
 } from '../../api/config';
-import { EmptyState } from '../../components/ConsoleWidgets';
+import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import {
@@ -613,7 +613,7 @@ export const ModelRoutesTab: React.FC = () => {
                 disabled={loading}
                 onClick={() => void loadModels({ syncSettings: true })}
               >
-                <RefreshCw className="h-3.5 w-3.5" />
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
                 刷新路由
               </Button>
             </div>
@@ -644,8 +644,10 @@ export const ModelRoutesTab: React.FC = () => {
             </div>
           )}
 
-        {!modelsData || modelsData.routes.length === 0 ? (
-          <EmptyState title={loading ? '加载模型路由中…' : '暂无配置模型路由'} />
+        {loading && !modelsData ? (
+          <SkeletonLines lines={3} />
+        ) : !modelsData || modelsData.routes.length === 0 ? (
+          <EmptyState title="暂无配置模型路由" />
         ) : (
           <div className="space-y-2">
             {modelsData.routes.map((route, idx) => {

@@ -302,7 +302,7 @@ export const SystemPage: React.FC = () => {
         }
         actions={
           <Button size="sm" variant="secondary" disabled={loading} onClick={() => void loadAll()}>
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新
           </Button>
         }

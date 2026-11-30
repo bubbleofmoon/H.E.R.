@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   CornerDownLeft,
   MessageSquare,
@@ -72,6 +72,9 @@ const CommandPaletteDialog: React.FC = () => {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const optionRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const baseId = useId();
+  const listboxId = `${baseId}-listbox`;
 
   useEffect(() => {
     const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
@@ -166,6 +169,15 @@ const CommandPaletteDialog: React.FC = () => {
     return allItems.filter((item) => tokens.every((t) => item.searchBlob.includes(t))).slice(0, 18);
   }, [allItems, query]);
 
+  const safeActiveIndex = filtered.length > 0 ? Math.min(activeIndex, filtered.length - 1) : 0;
+  const activeItem = filtered[safeActiveIndex];
+  const activeOptionId = activeItem ? `${baseId}-opt-${activeItem.id}` : undefined;
+
+  useEffect(() => {
+    if (!activeItem) return;
+    optionRefs.current[activeItem.id]?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeItem]);
+
   const categories: PaletteItem['category'][] = ['页面与标签页', '会话', '实时设置项', '常用快捷操作'];
   const grouped = categories
     .map((cat) => ({
@@ -199,6 +211,12 @@ const CommandPaletteDialog: React.FC = () => {
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded={true}
+            aria-controls={listboxId}
+            aria-autocomplete="list"
+            aria-activedescendant={activeOptionId}
+            aria-label="全局命令搜索"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -213,9 +231,9 @@ const CommandPaletteDialog: React.FC = () => {
                 setActiveIndex((prev) =>
                   filtered.length ? (prev - 1 + filtered.length) % filtered.length : 0,
                 );
-              } else if (e.key === 'Enter' && filtered[activeIndex]) {
+              } else if (e.key === 'Enter' && activeItem) {
                 e.preventDefault();
-                runItem(filtered[activeIndex]);
+                runItem(activeItem);
               }
             }}
             placeholder="搜索页面、拼音缩写（如 hh / bf）、设置键名（如 sendVoice）或会话…"
@@ -231,25 +249,37 @@ const CommandPaletteDialog: React.FC = () => {
           </button>
         </div>
 
-        <div className="max-h-[400px] overflow-y-auto p-2">
-          {grouped.length === 0 ? (
-            <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-              没有找到匹配的页面、设置项或会话。试试输入 <code>hh</code>、<code>bf</code> 或{' '}
-              <code>sendVoice</code>。
-            </div>
-          ) : (
-            grouped.map((g) => (
-              <div key={g.category} className="mb-2 last:mb-0">
-                <div className="px-2.5 py-1 text-[11px] font-semibold text-[var(--text-muted)]">
+        <div
+          id={listboxId}
+          role="listbox"
+          aria-label="搜索结果"
+          hidden={grouped.length === 0}
+          className="max-h-[400px] overflow-y-auto p-2"
+        >
+          {grouped.map((g, gIdx) => {
+            const groupLabelId = `${baseId}-cat-${gIdx}`;
+            return (
+              <div key={g.category} role="group" aria-labelledby={groupLabelId} className="mb-2 last:mb-0">
+                <div
+                  id={groupLabelId}
+                  role="presentation"
+                  className="px-2.5 py-1 text-[11px] font-semibold text-[var(--text-muted)]"
+                >
                   {g.category}
                 </div>
                 {g.items.map((item) => {
                   const flatIdx = filtered.indexOf(item);
-                  const isActive = flatIdx === activeIndex;
+                  const isActive = flatIdx === safeActiveIndex;
                   return (
                     <button
                       key={item.id}
+                      id={`${baseId}-opt-${item.id}`}
+                      ref={(el) => {
+                        optionRefs.current[item.id] = el;
+                      }}
                       type="button"
+                      role="option"
+                      aria-selected={isActive}
                       onMouseEnter={() => setActiveIndex(flatIdx)}
                       onClick={() => runItem(item)}
                       className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors ${
@@ -290,9 +320,16 @@ const CommandPaletteDialog: React.FC = () => {
                   );
                 })}
               </div>
-            ))
-          )}
+            );
+          })}
         </div>
+
+        {grouped.length === 0 && (
+          <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+            没有找到匹配的页面、设置项或会话。试试输入 <code>hh</code>、<code>bf</code> 或{' '}
+            <code>sendVoice</code>。
+          </div>
+        )}
 
         <div className="flex items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 px-3.5 py-1.5 text-[11px] text-[var(--text-muted)]">
           <span>↑↓ 选择 · Enter 跳转高亮 · Esc 关闭</span>

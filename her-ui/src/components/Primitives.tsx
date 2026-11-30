@@ -133,37 +133,66 @@ export const Tabs: React.FC<{
   active: string;
   onChange: (id: string) => void;
   className?: string;
-}> = ({ tabs, active, onChange, className = '' }) => (
-  <div
-    className={`mb-4 flex items-center gap-1 overflow-x-auto border-b border-[var(--border-hairline)] ${className}`}
-    role="tablist"
-  >
-    {tabs.map((tab) => {
-      const isActive = tab.id === active;
-      return (
-        <button
-          key={tab.id}
-          type="button"
-          role="tab"
-          aria-selected={isActive}
-          onClick={() => onChange(tab.id)}
-          className={`relative -mb-px flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-[13px] font-medium transition-colors ${
-            isActive
-              ? 'border-[var(--accent)] text-[var(--accent)]'
-              : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-          }`}
-        >
-          <span>{tab.label}</span>
-          {tab.count !== undefined && (
-            <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
-              {tab.count}
-            </span>
-          )}
-        </button>
-      );
-    })}
-  </div>
-);
+}> = ({ tabs, active, onChange, className = '' }) => {
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (tabs.length === 0) return;
+    let nextIndex: number | null = null;
+    if (e.key === 'ArrowRight') {
+      nextIndex = (index + 1) % tabs.length;
+    } else if (e.key === 'ArrowLeft') {
+      nextIndex = (index - 1 + tabs.length) % tabs.length;
+    } else if (e.key === 'Home') {
+      nextIndex = 0;
+    } else if (e.key === 'End') {
+      nextIndex = tabs.length - 1;
+    }
+    if (nextIndex === null) return;
+    e.preventDefault();
+    const nextTab = tabs[nextIndex];
+    if (!nextTab) return;
+    onChange(nextTab.id);
+    tabRefs.current[nextTab.id]?.focus();
+  };
+
+  return (
+    <div
+      className={`mb-4 flex items-center gap-1 overflow-x-auto border-b border-[var(--border-hairline)] ${className}`}
+      role="tablist"
+    >
+      {tabs.map((tab, idx) => {
+        const isActive = tab.id === active;
+        return (
+          <button
+            key={tab.id}
+            ref={(el) => {
+              tabRefs.current[tab.id] = el;
+            }}
+            type="button"
+            role="tab"
+            tabIndex={isActive ? 0 : -1}
+            aria-selected={isActive}
+            onClick={() => onChange(tab.id)}
+            onKeyDown={(e) => handleKeyDown(e, idx)}
+            className={`relative -mb-px flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-[13px] font-medium transition-colors ${
+              isActive
+                ? 'border-[var(--accent)] text-[var(--accent)]'
+                : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <span>{tab.label}</span>
+            {tab.count !== undefined && (
+              <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+                {tab.count}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+};
 
 function formatSettingDisplay(item: SettingItemView): string {
   if (item.kind.type === 'password') {

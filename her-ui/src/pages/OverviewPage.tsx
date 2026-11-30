@@ -24,6 +24,7 @@ import {
   saveRoleMode,
   saveSocialV2Activity,
 } from '../api/run';
+import { EmptyState, SkeletonLines } from '../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader, PageHeader, Switch } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 
@@ -273,7 +274,7 @@ export const OverviewPage: React.FC = () => {
                 disabled={loading}
                 onClick={() => void refreshAll(false, false)}
               >
-                <RefreshCw className="h-3.5 w-3.5" />
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
                 立即刷新
               </Button>
           </div>
@@ -374,9 +375,16 @@ export const OverviewPage: React.FC = () => {
             actions={<Badge tone={pending.length > 0 ? 'warn' : 'neutral'}>{pending.length} 项</Badge>}
           />
           <div className="divide-y divide-[var(--border-hairline)]">
-            {pending.length === 0 ? (
-              <div className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
-                暂无待处理审批或提问
+            {loading && status === null && pending.length === 0 ? (
+              <div className="p-4">
+                <SkeletonLines lines={3} />
+              </div>
+            ) : pending.length === 0 ? (
+              <div className="p-4">
+                <EmptyState
+                  title="暂无待处理审批或提问"
+                  description="需要管理员确认的操作审批或问答请求会显示在这里。"
+                />
               </div>
             ) : (
               pending.map((item, idx) => {
@@ -639,7 +647,9 @@ export const OverviewPage: React.FC = () => {
           }
         />
         <div className="max-h-72 overflow-y-auto p-3 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-          {activityLines.length === 0 ? (
+          {loading && status === null && activityLines.length === 0 ? (
+            <SkeletonLines lines={3} />
+          ) : activityLines.length === 0 ? (
             <div className="py-4 text-center text-[var(--text-muted)]">暂无活动记录</div>
           ) : (
             activityLines.map((line, idx) => (

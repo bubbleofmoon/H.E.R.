@@ -8,7 +8,7 @@ import {
   resolveGlobalTurn,
   retryGlobalInboundGaps,
 } from '../../api/security';
-import { EmptyState } from '../../components/ConsoleWidgets';
+import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
@@ -185,10 +185,7 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                 }
               />
             ) : turnsData === null ? (
-              <EmptyState
-                icon={<Activity className="h-6 w-6" />}
-                title="正在读取回合账本…"
-              />
+              <SkeletonLines lines={3} />
             ) : mergedTurns.length === 0 ? (
               <EmptyState
                 icon={<CheckCircle2 className="h-6 w-6 text-[var(--success)]" />}
@@ -286,10 +283,7 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                 }
               />
             ) : gapsData === null ? (
-              <EmptyState
-                icon={<Activity className="h-6 w-6" />}
-                title="正在读取入站缺口…"
-              />
+              <SkeletonLines lines={3} />
             ) : orderedGaps.length === 0 ? (
               <EmptyState
                 icon={<CheckCircle2 className="h-6 w-6 text-[var(--success)]" />}
@@ -387,11 +381,35 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                 </Button>
               }
             />
+          ) : loading && recoveryRows.length === 0 ? (
+            <SkeletonLines lines={4} />
           ) : recoveryRows.length === 0 ? (
             <EmptyState
               icon={<Activity className="h-6 w-6" />}
-              title={loading ? '正在加载恢复记录…' : '暂无符合条件的恢复记录'}
-              description="可调整上方组件或结果筛选条件重试。"
+              title={
+                componentFilter || outcomeFilter
+                  ? '没有符合当前筛选的恢复记录'
+                  : '暂无恢复运行记录'
+              }
+              description={
+                componentFilter || outcomeFilter
+                  ? '可清空上方组件与结果筛选条件查看全部恢复记录。'
+                  : undefined
+              }
+              action={
+                componentFilter || outcomeFilter ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setComponentFilter('');
+                      setOutcomeFilter('');
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                ) : undefined
+              }
             />
           ) : (
             <div className="space-y-3">

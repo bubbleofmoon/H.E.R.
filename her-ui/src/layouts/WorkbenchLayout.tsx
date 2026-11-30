@@ -73,6 +73,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
                   <button
                     key={item.id}
                     type="button"
+                    aria-current={active ? 'page' : undefined}
                     onClick={() => navigate(item.id)}
                     className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-[12px] transition-colors ${
                       active
@@ -115,6 +116,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
           <div className="mt-1 pl-2">
             <button
               type="button"
+              aria-current={page === 'legacy' ? 'page' : undefined}
               onClick={() => navigate('legacy')}
               className={`flex w-full items-center justify-between rounded px-2 py-1.5 text-[11.5px] transition-colors ${
                 page === 'legacy'

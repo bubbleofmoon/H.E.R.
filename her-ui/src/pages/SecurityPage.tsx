@@ -29,7 +29,7 @@ import {
   revokeBrowserSession,
   saveSecuritySwitches,
 } from '../api/security';
-import { EmptyState } from '../components/ConsoleWidgets';
+import { EmptyState, SkeletonLines } from '../components/ConsoleWidgets';
 import {
   Badge,
   Button,
@@ -1168,9 +1168,11 @@ export const SecurityPage: React.FC = () => {
                 </Button>
               }
             />
+          ) : loading && sessions.length === 0 ? (
+            <SkeletonLines lines={3} />
           ) : sessions.length === 0 ? (
             <EmptyState
-              title={loading ? '正在加载浏览器会话…' : '暂无活跃浏览器会话'}
+              title="暂无活跃浏览器会话"
               description="当前未发现有效的浏览器会话记录。"
             />
           ) : (

@@ -29,7 +29,7 @@ import {
   researchSlang,
   saveSlangConfig,
 } from '../../api/her';
-import { EmptyState, SearchInput } from '../../components/ConsoleWidgets';
+import { EmptyState, SearchInput, SkeletonLines } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader, Switch, Tabs } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
@@ -969,10 +969,30 @@ export const SlangTab: React.FC = () => {
             </div>
           )}
 
-          {!loading && visibleEntries.length === 0 ? (
+          {loading && entries.length === 0 ? (
+            <SkeletonLines lines={4} />
+          ) : counts[statusTab] === 0 ? (
             <EmptyState
               title="当前分类暂无黑话"
               description="可切换状态标签页、触发「立即提取黑话」或手动新增。"
+              action={
+                writable ? (
+                  <Button size="sm" variant="primary" onClick={() => setAddOpen(true)}>
+                    <Plus className="h-3.5 w-3.5" />
+                    新增黑话
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : visibleEntries.length === 0 ? (
+            <EmptyState
+              title="没有匹配的黑话词条"
+              description="当前搜索关键字下没有匹配的黑话词条。"
+              action={
+                <Button size="sm" variant="secondary" onClick={() => setSearch('')}>
+                  清空筛选
+                </Button>
+              }
             />
           ) : (
             <div className="space-y-2">

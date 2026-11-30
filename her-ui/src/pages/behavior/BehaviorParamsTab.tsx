@@ -359,7 +359,7 @@ export const BehaviorParamsTab: React.FC = () => {
               disabled={loadingRuntime}
               onClick={() => void loadRuntimeState({ preserveDrafts: true })}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingRuntime ? 'animate-spin' : ''}`} />
               刷新状态
             </Button>
           }
@@ -551,7 +551,24 @@ export const BehaviorParamsTab: React.FC = () => {
           />
         </div>
         {toolSettings.length === 0 ? (
-          <EmptyState title="没有匹配的工具开关" description="尝试清空搜索词或切换状态筛选。" />
+          <EmptyState
+            title="没有匹配的工具开关"
+            description="尝试清空搜索词或切换状态筛选。"
+            action={
+              toolSearch || toolFilter !== 'all' ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setToolSearch('');
+                    setToolFilter('all');
+                  }}
+                >
+                  清空筛选
+                </Button>
+              ) : undefined
+            }
+          />
         ) : (
           <div className="grid gap-3 md:grid-cols-2">
             {toolSettings.map(renderSettingCardItem)}

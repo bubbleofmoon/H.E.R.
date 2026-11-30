@@ -7,6 +7,7 @@ import {
   TaskRow,
   fetchTaskRunLog,
 } from '../../api/system';
+import { EmptyState, SkeletonRows } from '../../components/ConsoleWidgets';
 import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import {
@@ -360,10 +361,22 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {runs.length === 0 ? (
+              {runsLoading && runs.length === 0 ? (
+                <SkeletonRows rows={4} cols={6} />
+              ) : runs.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                    {runsLoading ? '读取运行记录中…' : '暂无运行记录'}
+                  <td colSpan={6} className="p-4">
+                    <EmptyState
+                      title={taskFilter ? '当前任务暂无运行记录' : '暂无运行记录'}
+                      description={taskFilter ? '可清空任务筛选查看全部后台任务运行记录。' : undefined}
+                      action={
+                        taskFilter ? (
+                          <Button size="sm" variant="secondary" onClick={() => setTaskFilter('')}>
+                            清空筛选
+                          </Button>
+                        ) : undefined
+                      }
+                    />
                   </td>
                 </tr>
               ) : (
