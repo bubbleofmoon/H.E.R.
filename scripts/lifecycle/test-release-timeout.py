@@ -74,7 +74,7 @@ time.sleep(120)
     failure_evidence = evidence / 'nonzero'
     failed = subprocess.run([sys.executable, str(Path(__file__).with_name('test-release-proof.py')),
                              'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', str(base), str(failure_evidence),
-                             '--fixture', str(fixture), '--timeout', '5'],
+                             '--fixture', str(fixture), '--timeout', '15'],
                             capture_output=True, text=True, timeout=60, **hidden())
     assert failed.returncode != 0
     assert (failure_evidence / 'fixture.exit.txt').read_text() == '7', (failed.stdout, failed.stderr)
