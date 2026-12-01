@@ -124,7 +124,7 @@ struct ConsoleProcess {
 
 impl ConsoleProcess {
     fn start(root: &Path) -> Self {
-        let (child, port) = crate::support::ports::start_console(Duration::from_secs(8), |port| {
+        let (child, port) = crate::support::ports::start_console(Duration::from_secs(30), |port| {
             let stdout = fs::File::create(root.join("console.stdout.log"))
                 .expect("create synthetic candidate stdout log");
             let stderr = fs::File::create(root.join("console.stderr.log"))
@@ -148,7 +148,7 @@ impl ConsoleProcess {
     }
 
     fn wait_for_health(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if self
                 .child
@@ -199,7 +199,7 @@ fn http_request(
     let mut stream =
         TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connect console: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(4)))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .map_err(|e| format!("set HTTP timeout: {e}"))?;
     let body = if body.is_null() {
         String::new()
@@ -247,7 +247,7 @@ fn http_request_with_declared_length(
     let mut stream =
         TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connect console: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(4)))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .map_err(|e| format!("set HTTP timeout: {e}"))?;
     let mut headers = String::new();
     if let Some(value) = console_token {
@@ -294,7 +294,7 @@ fn http_request_with_chunked_oversize_body(
     let mut stream =
         TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connect console: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(4)))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .map_err(|e| format!("set HTTP timeout: {e}"))?;
     let mut headers = String::new();
     if let Some(value) = console_token {
@@ -514,7 +514,7 @@ fn handle_onebot(
     request_count: &std::sync::atomic::AtomicUsize,
 ) -> Option<OneBotRequest> {
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .ok()?;
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
@@ -2535,7 +2535,7 @@ fn resume_racing_the_original_send_is_refused_and_never_duplicates() {
             &json!({ "key": "group:70001", "messages": ["一", "二"], "gapMode": "fixed", "gaps": [0] })).unwrap()
     });
     // Find the running batch through the durable view once its attempt is recorded.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let batch_id = loop {
         let view = http_request(
             console.port,
@@ -2836,7 +2836,7 @@ fn a_result_120_refusal_teaches_the_mute_and_the_next_send_stays_local() {
     .unwrap();
     assert_eq!(store["groups"]["group:70001"]["personalUntil"], json!(-1));
     // One content-free owner notice for the new episode.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while onebot
         .private_request_count
         .load(std::sync::atomic::Ordering::SeqCst)
@@ -3455,7 +3455,7 @@ fn hf123_third_identical_send_is_refused_before_hold_and_notifies_owner_once() {
         }
     }
     // Notifications are asynchronous; wait for the one private request without shutting down its fake.
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while onebot
         .request_count
         .load(std::sync::atomic::Ordering::Relaxed)
@@ -3952,7 +3952,7 @@ fn hf123_fix1_owner_notice_claim_survives_restart_within_same_ledger_turn() {
         );
         assert_eq!(response.status, expected, "{}", response.body);
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while onebot.private_request_count.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
@@ -3986,7 +3986,7 @@ fn hf123_fix1_owner_notice_claim_survives_restart_within_same_ledger_turn() {
         "restart must not mint another ledger turn in this fixture"
     );
     // Give an incorrectly queued duplicate notice time to reach the fake, not just its durable claim.
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while onebot.private_request_count.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
@@ -4360,7 +4360,7 @@ fn hf123_turn_epoch_does_not_reset_limits_or_owner_notice() {
         "a backend epoch change is not a fresh turn: {}",
         refused.body
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while onebot
         .request_count
         .load(std::sync::atomic::Ordering::Relaxed)

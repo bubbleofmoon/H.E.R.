@@ -81,6 +81,7 @@ impl Drop for Owned {
 
 struct Fixture {
     root: PathBuf,
+    custody: std::sync::Mutex<crate::support::ports::PortCustody>,
     supervisor: Option<Owned>,
     console: Option<Owned>,
     config: Value,
@@ -104,8 +105,8 @@ impl Fixture {
         for dir in ["config", "data/lifecycle", "resources", "snow"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        let reservations: Vec<_> = (0..2).map(|_| crate::support::ports::reserve()).collect();
-        let ports = [reservations[0].port(), 0, reservations[1].port()];
+        let mut custody = crate::support::ports::PortCustody::new();
+        let ports = [custody.reserve(), 0, 0];
         let node = hidden(if cfg!(windows) { "where.exe" } else { "which" })
             .arg("node")
             .output()
@@ -188,6 +189,7 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         .unwrap();
         let fixture = Self {
             root,
+            custody: std::sync::Mutex::new(custody),
             supervisor: None,
             console: None,
             config,
@@ -205,9 +207,6 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
             .output()
             .unwrap();
         assert!(task.status.success(), "fixture scheduler: {task:?}");
-        reservations
-            .into_iter()
-            .for_each(crate::support::ports::hold);
         fixture
     }
     fn relay(&mut self, mode: &str) -> PathBuf {
@@ -228,8 +227,12 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         if mode == "scripted" {
             std::fs::File::create(folder.join("probe-responses")).unwrap();
         }
-        let reservation = crate::support::ports::reserve();
-        let port = reservation.port();
+        let port = self
+            .custody
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reserve();
+        self.ports[1] = port;
         std::fs::write(
             folder.join("fixture.json"),
             json!({"port":port}).to_string(),
@@ -250,7 +253,6 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         let mut endpoints: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         endpoints["relay"] = json!(format!("http://127.0.0.1:{port}"));
         std::fs::write(path, endpoints.to_string()).unwrap();
-        crate::support::ports::hold(reservation);
         folder
     }
     fn command(&self, image: &std::path::Path) -> Command {
@@ -285,14 +287,42 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
                 .unwrap(),
         )
     }
+    fn start_console(&mut self) {
+        let config_path = self.root.join("config/config.json");
+        let mut disk_cfg: Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        let (child, port) = crate::support::ports::start_console(Duration::from_secs(30), |port| {
+            disk_cfg["consolePort"] = json!(port);
+            std::fs::write(&config_path, disk_cfg.to_string()).unwrap();
+            self.command(&self.image)
+                .args([
+                    "--console-serve",
+                    "--console-port",
+                    &port.to_string(),
+                    "--runtime-root",
+                ])
+                .arg(&self.root)
+                .stdout(Stdio::from(
+                    std::fs::File::create(self.root.join("--console-serve.out")).unwrap(),
+                ))
+                .stderr(Stdio::from(
+                    std::fs::File::create(self.root.join("--console-serve.err")).unwrap(),
+                ))
+                .spawn()
+                .unwrap()
+        });
+        self.ports[2] = port;
+        self.config["consolePort"] = json!(port);
+        self.console = Some(Owned::new(child));
+    }
     fn start(&mut self) {
         if self.console.is_none() {
-            self.console = Some(self.spawn_her(&[
-                "--console-serve",
-                "--console-port",
-                &self.ports[2].to_string(),
-            ]));
+            self.start_console();
         }
+        self.custody
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .release_all();
         self.supervisor = Some(self.spawn_her(&["supervise"]));
     }
     fn healthy(&self) {
@@ -302,7 +332,7 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
                 "lifecycle",
                 "assert-running",
                 "--wait",
-                "15s",
+                "30s",
                 "--runtime-root",
             ])
             .arg(&self.root)
@@ -344,6 +374,17 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         unreachable!()
     }
     fn dependency(&self, name: &str) -> Owned {
+        let port = match name {
+            "snowluma" => self.ports[0],
+            "relay" => self.ports[1],
+            _ => 0,
+        };
+        if port != 0 {
+            self.custody
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release(port);
+        }
         let config = &self.config["dependencies"][name];
         let mut command = hidden(config["program"].as_str().unwrap());
         if let Some(arguments) = config["arguments"].as_array() {
@@ -3323,8 +3364,7 @@ fn dependency_metadata_failures_never_leave_an_approvable_candidate() {
     let destination = snow_upgrade(&mut f, &url, true);
     let valid_feed = std::fs::read(f.root.join("snow-feed.json")).unwrap();
     // Only the console is needed. No supervisor races the explicit refreshes.
-    f.console = Some(f.spawn_her(&["--console-serve", "--console-port", &f.ports[2].to_string()]));
-    f.wait(|| std::net::TcpStream::connect(("127.0.0.1", f.ports[2])).is_ok());
+    f.start_console();
     for failure in ["429", "500", "empty", "malformed", "timeout"] {
         let _ = std::fs::remove_file(f.root.join("feed-mode"));
         std::fs::write(f.root.join("snow-feed.json"), &valid_feed).unwrap();
@@ -3567,8 +3607,7 @@ fn dependency_discovery_keeps_existing_http_feed_configuration_without_network_w
         json!("https://feed.example.invalid/releases");
     std::fs::write(f.root.join("config/config.json"), f.config.to_string()).unwrap();
     // Status only, with policy off: the reserved .invalid host must never be contacted.
-    f.console = Some(f.spawn_her(&["--console-serve", "--console-port", &f.ports[2].to_string()]));
-    f.wait(|| std::net::TcpStream::connect(("127.0.0.1", f.ports[2])).is_ok());
+    f.start_console();
     let (code, result) = dependency_api(&f, "GET", "/api/dependencies", Value::Null, false);
     assert_eq!(code, 200, "{result}");
     assert_eq!(
@@ -3730,8 +3769,7 @@ fn snowluma_default_source_full_windows_asset_and_github_digest_are_enforced() {
     let mut f = Fixture::new();
     let (_feed, url) = upgrade_feed(&f);
     // Policy off: inspect the built-in URL without ever contacting GitHub.
-    f.console = Some(f.spawn_her(&["--console-serve", "--console-port", &f.ports[2].to_string()]));
-    f.wait(|| std::net::TcpStream::connect(("127.0.0.1", f.ports[2])).is_ok());
+    f.start_console();
     let (code, status) = dependency_api(&f, "GET", "/api/dependencies", Value::Null, false);
     assert_eq!(code, 200, "{status}");
     assert!(

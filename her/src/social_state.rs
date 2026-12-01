@@ -719,7 +719,12 @@ pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<Mode, SocialError>
 /// Active mode, failing explicitly when the selected runtime's `mode.json` is unreadable or invalid.
 pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<Mode, SocialError> {
     let text = context
-        .read_optional_text(RuntimeArea::Data, "mode.json")
+        .read_optional_text_for_wait(
+            RuntimeArea::Data,
+            "mode.json",
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(10),
+        )
         .map_err(|_| SocialError::Storage("runtime mode is unavailable".to_string()))?;
     validate_mode_text(text.as_deref())
 }
@@ -3108,6 +3113,56 @@ mod tests {
         let err = mode_checked(&context).unwrap_err();
         assert_eq!(err.http_status(), 500);
         assert_eq!(err.message(), "runtime mode is invalid");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mode_checked_retries_transient_windows_sharing_and_lock_holds() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = TestDir::new("mode-lock-retry");
+        let cfg = json!({
+            "ownerQQ": 7001,
+            "allow": { "groups": [42], "private": [7001] }
+        });
+        let context = test_context(&root, cfg);
+        let mode_path = root.0.join("data/mode.json");
+        std::fs::write(&mode_path, r#"{"mode":"chat"}"#).unwrap();
+
+        // Hold beyond READ_CONFLICT_WAIT (500 ms) so mode_checked must retry up to 1 s
+        // rather than letting social_state::mode() fall back to Mode::Reserved2.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&mode_path)
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let _ = tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            drop(holder);
+        });
+        rx.recv().unwrap();
+        assert_eq!(mode_checked(&context).unwrap(), Mode::Chat);
+        assert_eq!(mode(&context), Mode::Chat);
+        join.join().unwrap();
+
+        // Mandatory whole-file lock (ERROR_LOCK_VIOLATION, os=33) held for 650 ms.
+        let lock_holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&mode_path)
+            .unwrap();
+        lock_holder.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let _ = tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            drop(lock_holder);
+        });
+        rx.recv().unwrap();
+        assert_eq!(mode_checked(&context).unwrap(), Mode::Chat);
+        join.join().unwrap();
     }
 
     #[test]

@@ -568,12 +568,29 @@ impl RuntimeContext {
         relative: &str,
         optional: bool,
     ) -> Result<Option<Vec<u8>>, &'static str> {
-        let deadline = std::time::Instant::now() + READ_CONFLICT_WAIT;
+        self.read_bytes_retrying_for(
+            area,
+            relative,
+            optional,
+            READ_CONFLICT_WAIT,
+            std::time::Duration::from_millis(5),
+        )
+    }
+
+    fn read_bytes_retrying_for(
+        &self,
+        area: RuntimeArea,
+        relative: &str,
+        optional: bool,
+        wait: std::time::Duration,
+        step: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        let deadline = std::time::Instant::now() + wait;
         loop {
             match self.read_bytes_once(area, relative, optional) {
                 Ok(bytes) => return Ok(bytes),
                 Err(ReadAttemptError::Retry) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    std::thread::sleep(step);
                 }
                 Err(ReadAttemptError::Retry) => return Err("runtime path is unavailable"),
                 Err(ReadAttemptError::Fatal(error)) => return Err(error),
@@ -598,7 +615,24 @@ impl RuntimeContext {
         area: RuntimeArea,
         relative: &str,
     ) -> Result<Option<String>, &'static str> {
-        let result = self.read_bytes_retrying(area, relative, true)?
+        self.read_optional_text_for_wait(
+            area,
+            relative,
+            READ_CONFLICT_WAIT,
+            std::time::Duration::from_millis(5),
+        )
+    }
+
+    /// `read_optional_text` with an explicit Windows transient sharing/lock conflict retry budget.
+    pub(crate) fn read_optional_text_for_wait(
+        &self,
+        area: RuntimeArea,
+        relative: &str,
+        wait: std::time::Duration,
+        step: std::time::Duration,
+    ) -> Result<Option<String>, &'static str> {
+        let result = self
+            .read_bytes_retrying_for(area, relative, true, wait, step)?
             .map(|bytes| String::from_utf8(bytes).map_err(|_| "runtime file is invalid"))
             .transpose();
         #[cfg(test)]

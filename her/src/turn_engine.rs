@@ -1941,7 +1941,7 @@ impl TurnEngine {
         if probe.recorder.is_none() {
             return false;
         }
-        let Ok(records) = crate::send_outbox::read_records(&self.context) else {
+        let Ok(records) = crate::send_outbox::read_records_waiting(&self.context) else {
             return true;
         };
         records.iter().any(|r| {
@@ -2044,7 +2044,7 @@ impl TurnEngine {
             if configured_line().as_deref() != Some(line.as_str()) {
                 return Err("persona failure line changed".into());
             }
-            let records = crate::send_outbox::read_records(&self.context)?;
+            let records = crate::send_outbox::read_records_waiting(&self.context)?;
             if crate::send_outbox::blocks_persona_failure(
                 &records,
                 key,

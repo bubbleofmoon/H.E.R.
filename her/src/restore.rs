@@ -1198,7 +1198,7 @@ fn reconcile_conversations(context: &RuntimeContext) -> Result<(), String> {
         }
     }
     let turns = turn_ledger::read_turns(context)?;
-    let outbox = crate::send_outbox::read_records(context);
+    let outbox = crate::send_outbox::read_records_waiting(context);
     for (id, key, _, _) in unfinished {
         let turn = turns
             .iter()
