@@ -183,6 +183,74 @@ class RunScansTests(unittest.TestCase):
         heavy_prefix = tuple(f"scripts/tests/{name}" for name in mod.HEAVY_TEST_SUITES)
         self.assertEqual(mod.SUITES[: len(heavy_prefix)], heavy_prefix)
 
+    def test_select_suites_filters_by_basename_or_path_in_lpt_order(self):
+        mod = load_run_scans()
+        chosen = mod.select_suites("test_quick_workflow.py, scripts/tests/test_pre_push_hook.py, test_quick_workflow.py")
+        self.assertEqual(
+            chosen,
+            ["scripts/tests/test_pre_push_hook.py", "scripts/tests/test_quick_workflow.py"],
+        )
+        for bad in ("", " , ", "test_quick_workflow.py,", "nonexistent_suite.py"):
+            with self.assertRaises(ValueError):
+                mod.select_suites(bad)
+
+        listed = subprocess.run(
+            [sys.executable, "-I", str(RUN_SCANS_SCRIPT), "--only", "check-repo.py,test_run_scans.py", "--list"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(
+            listed.stdout.splitlines(),
+            ["scripts/check-repo.py", "scripts/tests/test_run_scans.py"],
+        )
+
+        invalid = subprocess.run(
+            [sys.executable, "-I", str(RUN_SCANS_SCRIPT), "--only", "unknown_suite.py"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(invalid.returncode, 2)
+
+    def test_run_suites_streams_completed_results_before_slower_peers_finish(self):
+        mod = load_run_scans()
+        tmp = Path(tempfile.mkdtemp(prefix="run-scans-stream-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+
+        (tmp / "fast.py").write_text("print('fast ok')\n", encoding="utf-8")
+        (tmp / "slow.py").write_text(
+            "from pathlib import Path\nimport time\n"
+            "deadline = time.monotonic() + 5.0\n"
+            "while not Path('seen_fast.txt').exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n",
+            encoding="utf-8",
+        )
+
+        saw_fast_before_slow = False
+
+        class _WatchingStdout(io.StringIO):
+            def write(self, s):
+                nonlocal saw_fast_before_slow
+                n = super().write(s)
+                if "PASS fast.py (" in self.getvalue():
+                    (tmp / "seen_fast.txt").write_text("1", encoding="utf-8")
+                    saw_fast_before_slow = True
+                return n
+
+        buf = _WatchingStdout()
+        with contextlib.redirect_stdout(buf):
+            code = mod.run_suites(["slow.py", "fast.py"], tmp, jobs=2, timeout=15)
+
+        out = buf.getvalue()
+        self.assertEqual(code, 0, out)
+        self.assertTrue(saw_fast_before_slow, f"expected fast.py to stream before slow.py finished:\n{out}")
+
 
 if __name__ == "__main__":
     unittest.main()

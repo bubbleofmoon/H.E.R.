@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -31,6 +31,7 @@ HEAVY_TEST_SUITES: tuple[str, ...] = (
 
 FAST_TEST_SUITES: tuple[str, ...] = (
     "test_affected_targets.py",
+    "test_cargo_slot.py",
     "test_check_invariants.py",
     "test_check_repo.py",
     "test_ci_suite.py",
@@ -173,6 +174,25 @@ def format_result(res: SuiteResult, timeout: float) -> str:
     return f"FAIL {res.rel} (exit {res.returncode}, {res.elapsed:.2f}s)"
 
 
+def select_suites(only: str | None, all_suites: Sequence[str] = SUITES) -> list[str]:
+    """Filter `all_suites` by a comma-separated list of basenames or relative paths in LPT order."""
+    if only is None:
+        return list(all_suites)
+    if not only.strip():
+        raise ValueError("--only requires one or more comma-separated suite names")
+    tokens = [part.strip() for part in only.split(",")]
+    if any(not token for token in tokens):
+        raise ValueError("--only entries must be non-empty")
+
+    selected: set[str] = set()
+    for token in tokens:
+        matched = [rel for rel in all_suites if rel == token or Path(rel).name == token]
+        if not matched:
+            raise ValueError(f"unknown suite in --only: {token}")
+        selected.update(matched)
+    return [rel for rel in all_suites if rel in selected]
+
+
 def run_suites(
     suites: Sequence[str],
     root: Path,
@@ -180,7 +200,7 @@ def run_suites(
     jobs: int | None = None,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> int:
-    """Execute suites concurrently and return 0 iff every suite exits 0."""
+    """Execute suites concurrently, streaming each result on completion, and return 0 iff all pass."""
     if not suites:
         print("Ran 0 suites in 0.00s; failures: none", flush=True)
         return 0
@@ -189,25 +209,26 @@ def run_suites(
     max_workers = max(1, min(len(suites), worker_cap))
     started = time.monotonic()
 
+    failed: list[str] = []
+    results_count = 0
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [pool.submit(_run_one_suite, rel, root, timeout) for rel in suites]
-        results = [future.result() for future in futures]
-
-    failed: list[str] = []
-    for res in sorted(results, key=lambda item: item.rel):
-        print(format_result(res, timeout), flush=True)
-        if res.returncode == 0:
-            continue
-        failed.append(res.rel)
-        for label, text in (("stdout", res.stdout), ("stderr", res.stderr)):
-            if text:
-                print(f"  --- {label} ---", flush=True)
-                for line in text.splitlines():
-                    print(f"  {line}", flush=True)
+        for future in as_completed(futures):
+            res = future.result()
+            results_count += 1
+            print(format_result(res, timeout), flush=True)
+            if res.returncode == 0:
+                continue
+            failed.append(res.rel)
+            for label, text in (("stdout", res.stdout), ("stderr", res.stderr)):
+                if text:
+                    print(f"  --- {label} ---", flush=True)
+                    for line in text.splitlines():
+                        print(f"  {line}", flush=True)
 
     total = time.monotonic() - started
-    summary = ", ".join(failed) or "none"
-    print(f"Ran {len(results)} suites in {total:.2f}s; failures: {summary}", flush=True)
+    summary = ", ".join(sorted(failed)) or "none"
+    print(f"Ran {results_count} suites in {total:.2f}s; failures: {summary}", flush=True)
     return 1 if failed else 0
 
 
@@ -218,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description="Run repository checks and script test suites in parallel.")
     parser.add_argument("--list", action="store_true", help="Print the ordered suite list and exit")
+    parser.add_argument("--only", default=None, help="Comma-separated suite basenames or paths to run")
     parser.add_argument("--jobs", type=int, default=None, help="Maximum concurrent suites")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-suite timeout in seconds")
     args = parser.parse_args(argv)
@@ -235,12 +257,17 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(problems), file=sys.stderr, flush=True)
         return 2
 
+    try:
+        suites = select_suites(args.only, SUITES)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     if args.list:
-        for rel in SUITES:
+        for rel in suites:
             print(rel)
         return 0
 
-    return run_suites(SUITES, ROOT, jobs=args.jobs, timeout=args.timeout)
+    return run_suites(suites, ROOT, jobs=args.jobs, timeout=args.timeout)
 
 
 if __name__ == "__main__":

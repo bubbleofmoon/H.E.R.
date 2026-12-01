@@ -2,11 +2,10 @@
 
 ## Every host
 
-- **Quick commands (Windows PowerShell 5.1):**
-  - `C:\her\scripts\cargo-slot.ps1 <ticket> <worktree> <evidence-dir> <run-name> "<cargo subcommand> [args...]"` (`test -p her --bin her <filter>` for unit tests, `--bin herupdate`, or `--test <stem>`; `her` has no `--lib` target).
-  - `powershell -NoProfile -File scripts/gh-public.ps1 --body-file <path> issue create|comment / pr create|comment|edit ... -R bubbleofmoon/H.E.R.` (always `--body-file`, never `-BodyFile` or `--`; omit `--base`/`--head` on `pr create`).
+- **Quick commands:**
   - `python -I scripts/ci-wait.py --workflow checks.yml --event pull_request|push --sha <sha> --timeout 7200` (or `--branch <ref> --target <name> --os linux|windows --sha <sha>` for `quick.yml`).
   - `python -I scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 25` (packs touched Windows `quick.yml` targets under 25 weight-minutes per dispatch).
+  - `python -I scripts/ci/run-scans.py --only <suite,...>` (streams live `PASS`/`FAIL` per suite; omit `--only` for the full gate).
 - **Binaries (`her/Cargo.toml`):** `her` (Windows GUI) and `her-cli` (console) share `her/src/entry.rs`; `herupdate` uses `her/src/updater.rs`. `unit` -> `--bin her`, `herupdate` -> `--bin herupdate`, integration -> `--test <target>` (never `--lib`). `her_binaries` checks PE headers and app/CLI dispatch.
 - **Build & features:** CI compiles/lints/formats/tests; native checks build offline in a build slot with isolated `CARGO_TARGET_DIR`. `release_install` requires `--features parity-clock,release-test-keys`; `release-test-keys` is rejected in release/optimized/no-debug-assertions builds. Local `rustfmt` and `fmt-patch` hunks apply only to owned files.
 - **Clippy & panic/unsafe ratchet:** Both `her/Cargo.toml` and `her-memory/Cargo.toml` set `await_holding_lock = "deny"` and `await_holding_refcell_ref = "deny"` under `[lints.clippy]` (enforced by blocking `clippy -D warnings`). `scripts/check-invariants.py` (run via `scripts/ci/run-scans.py`) enforces a shrinking per-file baseline in `scripts/invariants-ratchet.json` across non-test Rust sources under `her/src` and `her-memory/src` for `unwrap` (`.unwrap(`), `expect` (`.expect(`), and `undocumented_unsafe` (`unsafe {` without a `SAFETY:` comment on the same line or within 5 preceding lines). Leaving counts at or below baseline passes while any increase or unlisted-file site fails; after removing legacy sites, run `python -I scripts/check-invariants.py --update-ratchet` to lower `scripts/invariants-ratchet.json` (zeroed files are omitted).
@@ -23,9 +22,12 @@
 
 ## Windows host (clone `C:/her`)
 
+- **Quick commands (PowerShell 5.1):**
+  - `C:\her\scripts\cargo-slot.ps1 <ticket> <worktree> <evidence-dir> <run-name> "<cargo subcommand> [args...]"` (`test -p her --bin her <filter>` for unit tests, `--bin herupdate`, or `--test <stem>`; `her` has no `--lib` target).
+  - `powershell -NoProfile -File scripts/gh-public.ps1 --body-file <path> issue create|comment / pr create|comment|edit ... -R bubbleofmoon/H.E.R.` (always `--body-file`, never `-BodyFile` or `--`; omit `--base`/`--head` on `pr create`).
 - **Shell gotchas:**
   - **Git Bash:** use `MSYS_NO_PATHCONV=1` for `git show <rev>:<path>`; avoid inline `python -c` backslash literals (`scripts/check-repo.py` catches control chars; `--eol-base <rev>` checks LF/CRLF parity).
-  - **PowerShell 5.1:** use `git grep` (not `rg`), check `$LASTEXITCODE` only after native executables (`cd` / `Set-Location` never reset it; use `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }` instead of `&&`), and parse `gh ... --json` via `ConvertFrom-Json` rather than `gh ... --jq '... \(.field)'` or piping to `python -c`.
+  - **PowerShell 5.1:** use `git grep` (not `rg`), check `$LASTEXITCODE` only after native executables (`cd` / `Set-Location` never reset it; use `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }` instead of `&&`), parse `gh ... --json` via `ConvertFrom-Json` rather than `gh ... --jq '... \(.field)'` or piping to `python -c`, and remember PS 5.1 strips bare double quotes inside `python -c '...'` passed to `python.exe` (use single quotes inside `python -c "..."`, pipe `@'...'@ | python -I -`, or use `-File`).
   - **PS 5.1 files & quoting:** write UTF-8 without BOM via `[IO.File]::WriteAllText($p, $text, [Text.UTF8Encoding]::new($false))` (`scripts/lifecycle/test-ps-count.ps1` rejects `-Encoding UTF8` or omitted `-Encoding` on `Set-Content`/`Add-Content`/`Out-File`, allowing only `ASCII`/`Byte`); run `gh-public.ps1 pr create` inside the branch worktree without `--base`/`--head`, `-like` / `[regex]::Escape` for paths, and `-File` for non-trivial scripts. Smoke-test release binaries with `install-root layout` rather than `--help`.
 - **Throwaway `HER_INSTALL_ROOT` rehearsals:** keep `HER_TASK_SCHEDULER_FILE` outside `HER_INSTALL_ROOT` (`FileScheduler` uses `check_development_path`), and set `backends.mcpRustBridge: true` when `watchdog` should start `--console-serve`.
 - **Layout:** `C:/her` (integration), `C:/her-wt/<ticket>`, `C:/her-orch`, `C:/her-targets/<ticket>`. Production `C:/qqbot` (plus archived pre-move folders until #127) is read-only.
