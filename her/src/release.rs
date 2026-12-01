@@ -1916,8 +1916,8 @@ mod tests {
             start: 1,
             exe: current_exe.to_string_lossy().into(),
         };
-        assert_eq!(before_supervisor_start_for(&root, &runtime, &me).unwrap(), false);
-        assert_eq!(before_supervisor_start_for(&root, &runtime, &me).unwrap(), false);
+        assert!(!before_supervisor_start_for(&root, &runtime, &me).unwrap());
+        assert!(!before_supervisor_start_for(&root, &runtime, &me).unwrap());
 
         // Start 3 with a brief (~60ms) probe holding update-restore.lock must NOT drop recovery launch.
         let restore_lock = root.root().join("runtime/data/locks/update-restore.lock");
