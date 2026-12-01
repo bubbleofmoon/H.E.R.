@@ -1527,6 +1527,7 @@ class Curl { static int Main(string[] args) {
                 ),
             ),
             ("TICKET19_CURL_INPUT", input.display().to_string()),
+            ("HER_TEST_FAKE_CURL", exe.display().to_string()),
         ],
     );
     let mcp = Mcp::start(&root, port, &[]);

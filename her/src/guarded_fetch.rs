@@ -162,6 +162,44 @@ pub(crate) fn block_public_hosts() -> bool {
     cfg!(test) || cfg!(feature = "parity-clock") || env_truthy("HER_TEST_BLOCK_PUBLIC_HOSTS")
 }
 
+#[cfg(any(test, feature = "parity-clock"))]
+fn validate_fake_curl_path(
+    path: &std::path::Path,
+    temp_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || crate::guarded_file::is_link(&meta) {
+        return None;
+    }
+    let parent = path.parent()?;
+    if !crate::guarded_file::is_plain_directory(parent) {
+        return None;
+    }
+    let canonical_temp = std::fs::canonicalize(temp_root).ok()?;
+    let canonical_path = std::fs::canonicalize(path).ok()?;
+    if !canonical_path.starts_with(&canonical_temp) {
+        return None;
+    }
+    Some(canonical_path)
+}
+
+#[cfg(any(test, feature = "parity-clock"))]
+fn fake_curl_program() -> Option<std::path::PathBuf> {
+    let raw = std::env::var_os("HER_TEST_FAKE_CURL")?;
+    if raw.is_empty() {
+        return None;
+    }
+    validate_fake_curl_path(std::path::Path::new(&raw), &std::env::temp_dir())
+}
+
+#[cfg(not(any(test, feature = "parity-clock")))]
+fn fake_curl_program() -> Option<std::path::PathBuf> {
+    None
+}
+
 // ----- address policy (JS isPrivateIp / resolveSafeAddresses) --------------------------------------------------------
 
 fn is_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
@@ -250,6 +288,9 @@ pub(crate) fn order_addresses(addresses: &[IpAddr]) -> Vec<IpAddr> {
 
 pub(crate) fn system_resolve(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
     if block_public_hosts() && !is_loopback_host_str(&normalize_host(host)) {
+        if fake_curl_program().is_some() {
+            return Ok(vec![IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1))]);
+        }
         return Err(format!("public host blocked in tests: {host}"));
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -408,7 +449,9 @@ pub(crate) fn validate_url_syntax(raw: &str, policy: FetchPolicy) -> Result<Url,
                 );
             }
             let h = normalize_host(host_raw.unwrap_or(""));
-            if !loopback && (is_local_name(&h) || (h.parse::<IpAddr>().is_ok() && is_private_ip(&h))) {
+            if !loopback
+                && (is_local_name(&h) || (h.parse::<IpAddr>().is_ok() && is_private_ip(&h)))
+            {
                 return Err("release URL cannot target a private or local address".to_string());
             }
         }
@@ -438,8 +481,7 @@ pub(crate) fn validate_and_resolve_with(
     let h = normalize_host(host);
     let is_loopback = is_loopback_host_str(&h);
 
-    if policy == FetchPolicy::ReleaseHttpsOrLoopbackFixture && is_loopback
-    {
+    if policy == FetchPolicy::ReleaseHttpsOrLoopbackFixture && is_loopback {
         if initial_is_loopback == Some(false) {
             return Err("redirect to loopback address is refused".to_string());
         }
@@ -563,6 +605,13 @@ impl Drop for ChildGuard {
 pub(crate) fn build_curl_command(
     transfer: &TransferRequest<'_>,
 ) -> Result<(std::process::Command, String), TransferError> {
+    build_curl_command_with(transfer, std::ffi::OsStr::new(curl_program()))
+}
+
+fn build_curl_command_with(
+    transfer: &TransferRequest<'_>,
+    program: &std::ffi::OsStr,
+) -> Result<(std::process::Command, String), TransferError> {
     if has_header_ctl(transfer.url.as_str()) {
         return Err(TransferError::Other("URL 包含非法控制字符".to_string()));
     }
@@ -586,7 +635,7 @@ pub(crate) fn build_curl_command(
         "=http"
     };
 
-    let mut command = crate::subprocess::command_without_console(curl_program());
+    let mut command = crate::subprocess::command_without_console(program);
     for name in CURL_ENV_CLEARED {
         command.env(name, "");
     }
@@ -640,7 +689,12 @@ pub(crate) fn build_curl_command(
 }
 
 fn spawn_curl(transfer: &TransferRequest<'_>) -> Result<ChildGuard, TransferError> {
-    if block_public_hosts() {
+    let fake_curl = if block_public_hosts() {
+        fake_curl_program()
+    } else {
+        None
+    };
+    if block_public_hosts() && fake_curl.is_none() {
         let non_loopback_ip_url = match transfer.url.host() {
             Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => !ip.is_loopback(),
@@ -653,7 +707,10 @@ fn spawn_curl(transfer: &TransferRequest<'_>) -> Result<ChildGuard, TransferErro
             ));
         }
     }
-    let (mut command, config) = build_curl_command(transfer)?;
+    let (mut command, config) = match fake_curl.as_deref() {
+        Some(program) => build_curl_command_with(transfer, program.as_os_str())?,
+        None => build_curl_command(transfer)?,
+    };
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
@@ -960,7 +1017,10 @@ pub(crate) fn fetch_bytes_with(
     for hop in 0..=options.max_redirects {
         let hop_deadline = match options.budget {
             BudgetMode::Total { total_timeout, .. } => {
-                if total_timeout.saturating_sub(overall_start.elapsed()).is_zero() {
+                if total_timeout
+                    .saturating_sub(overall_start.elapsed())
+                    .is_zero()
+                {
                     return Err("请求超出时限".to_string());
                 }
                 overall_start + total_timeout
@@ -1015,7 +1075,10 @@ pub(crate) fn fetch_bytes_with(
             let mut on_body = |chunk: &[u8]| {
                 if body.len().saturating_add(chunk.len()) > options.max_bytes {
                     aborted_by_policy = true;
-                    return Flow::Abort(format!("响应体超过大小上限（> {} 字节）", options.max_bytes));
+                    return Flow::Abort(format!(
+                        "响应体超过大小上限（> {} 字节）",
+                        options.max_bytes
+                    ));
                 }
                 body.extend_from_slice(chunk);
                 Flow::Continue
@@ -1228,7 +1291,10 @@ pub(crate) fn post_json_with(
         let mut on_head = |head: &Head| {
             if (300..400).contains(&head.status) {
                 aborted_by_policy.set(true);
-                Flow::Abort(format!("搜索接口返回跳转状态（HTTP {}），拒绝跟随", head.status))
+                Flow::Abort(format!(
+                    "搜索接口返回跳转状态（HTTP {}），拒绝跟随",
+                    head.status
+                ))
             } else {
                 Flow::Continue
             }
@@ -1243,7 +1309,9 @@ pub(crate) fn post_json_with(
             }
         };
         match transfer.transfer(&req, &mut on_head, &mut on_body) {
-            Ok((head, _)) => return Ok((head.status, String::from_utf8_lossy(&bytes).into_owned())),
+            Ok((head, _)) => {
+                return Ok((head.status, String::from_utf8_lossy(&bytes).into_owned()))
+            }
             Err(TransferError::Timeout) => {
                 last_error = Some(format!(
                     "搜索请求超时（{}s）",
@@ -1487,7 +1555,10 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--max-redirs", "0"]));
         assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]));
         assert!(args.windows(2).any(|w| w == ["-K", "-"]));
-        assert!(args.iter().any(|a| a == "cdn.test:443:[2606:4700::1]"), "{args:?}");
+        assert!(
+            args.iter().any(|a| a == "cdn.test:443:[2606:4700::1]"),
+            "{args:?}"
+        );
         assert!(
             !args
                 .iter()
@@ -1527,7 +1598,9 @@ mod tests {
     fn read_response_rejects_oversized_headers() {
         let huge = vec![b'X'; MAX_HEADER_BYTES + 32];
         let mut cursor = std::io::Cursor::new(huge);
-        let end = read_response(&mut cursor, &mut |_| Flow::Continue, &mut |_| Flow::Continue);
+        let end = read_response(&mut cursor, &mut |_| Flow::Continue, &mut |_| {
+            Flow::Continue
+        });
         assert!(matches!(end, ReadEnd::Aborted(_)));
     }
 
@@ -1544,7 +1617,10 @@ mod tests {
             "64:ff9b::",
             "::2",
         ] {
-            assert!(is_private_ip(blocked), "{blocked} must be blocked as private");
+            assert!(
+                is_private_ip(blocked),
+                "{blocked} must be blocked as private"
+            );
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(!ip_allowed(ip), "ip_allowed({blocked}) must be false");
         }
@@ -1552,7 +1628,13 @@ mod tests {
 
     #[test]
     fn is_private_ip_requires_matched_brackets_on_ipv6_only() {
-        for rejected in ["[8.8.8.8", "8.8.8.8]", "[2606:4700::1", "[8.8.8.8]", "[93.184.216.34]"] {
+        for rejected in [
+            "[8.8.8.8",
+            "8.8.8.8]",
+            "[2606:4700::1",
+            "[8.8.8.8]",
+            "[93.184.216.34]",
+        ] {
             assert!(
                 is_private_ip(rejected),
                 "{rejected} must be rejected as non-public"
@@ -1644,6 +1726,38 @@ mod tests {
         assert!(
             spawn_curl(&req_public_ip_url).is_err(),
             "spawn_curl must refuse non-loopback IP literal URL in tests"
+        );
+    }
+
+    #[test]
+    fn validate_fake_curl_path_accepts_plain_temp_file_and_rejects_outside_paths() {
+        let base = crate::install_root::development_root(std::env::temp_dir());
+        let dir = tempfile::Builder::new()
+            .prefix("her-fake-curl-test-")
+            .tempdir_in(&base)
+            .unwrap();
+        let fake = dir.path().join("curl.exe");
+        std::fs::write(&fake, b"fake").unwrap();
+
+        assert!(
+            validate_fake_curl_path(&fake, &base).is_some(),
+            "plain file inside temp root must be accepted"
+        );
+        assert!(
+            validate_fake_curl_path(std::path::Path::new("curl.exe"), &base).is_none(),
+            "relative path must be rejected"
+        );
+        assert!(
+            validate_fake_curl_path(
+                std::path::Path::new("C:\\Windows\\System32\\curl.exe"),
+                &base
+            )
+            .is_none(),
+            "system path outside temp root must be rejected"
+        );
+        assert!(
+            validate_fake_curl_path(std::path::Path::new("/usr/bin/curl"), &base).is_none(),
+            "unix system path outside temp root must be rejected"
         );
     }
 }

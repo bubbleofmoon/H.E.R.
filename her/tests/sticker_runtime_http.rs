@@ -260,6 +260,14 @@ impl Console {
                 .args(["--console-port", &port.to_string()])
                 .env_remove("HER_RUNTIME_ROOT")
                 .env("PATH", &path)
+                .env(
+                    "HER_TEST_FAKE_CURL",
+                    root.p(if cfg!(windows) {
+                        "fake-bin/curl.exe"
+                    } else {
+                        "fake-bin/curl"
+                    }),
+                )
                 .env("TICKET20_FAKE_ROOT", &root.0)
                 // The JS 800-2000 ms pre-send pause is covered by unit tests; no real seconds here.
                 .env("HER_STICKER_PAUSE_MS", "0")
