@@ -2,8 +2,84 @@
 //! harness memory tools. Conversation authority decides who may act; rows are reached only through
 //! `memory::MemoryStore`, which applies scope and the private rule.
 use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::ops::Add;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
+use governor::clock::{Clock, Reference};
+use governor::middleware::NoOpMiddleware;
+use governor::nanos::Nanos;
+use governor::state::keyed::DashMapStateStore;
+use governor::{Quota, RateLimiter};
 use serde_json::{json, Value};
+
+const CHAT_SETTINGS_MAX_WRITES_PER_MINUTE: NonZeroU32 = match NonZeroU32::new(6) {
+    Some(n) => n,
+    None => unreachable!(),
+};
+const CHAT_SETTINGS_RATE_LIMITED: &str = "配置修改过于频繁，请稍后再试";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ParityInstant(u64);
+
+impl Add<Nanos> for ParityInstant {
+    type Output = Self;
+
+    fn add(self, other: Nanos) -> Self {
+        Self(self.0.saturating_add(other.as_u64()))
+    }
+}
+
+impl Reference for ParityInstant {
+    fn duration_since(&self, earlier: Self) -> Nanos {
+        self.0.saturating_sub(earlier.0).into()
+    }
+
+    fn saturating_sub(&self, duration: Nanos) -> Self {
+        Self(self.0.saturating_sub(duration.as_u64()))
+    }
+}
+
+/// Clock adapter for `governor` backed by `crate::parity_clock::now_ms()` (via
+/// `social_state::now_ms()`, which honors `console::test_clock` in unit tests).
+/// Returns `ParityInstant(0)` on the initial `RateLimiter::new` read so virtual
+/// test clocks at any epoch compare >= start.
+#[derive(Clone, Debug, Default)]
+struct ParityClock {
+    booted: Arc<AtomicBool>,
+}
+
+impl Clock for ParityClock {
+    type Instant = ParityInstant;
+
+    fn now(&self) -> Self::Instant {
+        if !self.booted.swap(true, Ordering::AcqRel) {
+            return ParityInstant(0);
+        }
+        let now_ms = crate::social_state::now_ms().max(0) as u64;
+        ParityInstant(now_ms.saturating_mul(1_000_000))
+    }
+}
+
+/// Per-`(runtime_data_dir, canonical_conv_key)` rate limiter for chat `settings-set` writes.
+///
+/// Lock order (`CODING_STANDARDS.md`): the in-memory `DashMapStateStore` shard lock performs no
+/// I/O, awaits, sleeps, or nested lock acquisitions and is released before `check_key` returns;
+/// it is strictly a leaf inside `locks/restore-writers.lock -> locks/social-v2.lock`.
+static CHAT_SETTINGS_LIMITER: LazyLock<
+    RateLimiter<
+        (String, String),
+        DashMapStateStore<(String, String)>,
+        ParityClock,
+        NoOpMiddleware<ParityInstant>,
+    >,
+> = LazyLock::new(|| {
+    RateLimiter::dashmap_with_clock(
+        Quota::per_minute(CHAT_SETTINGS_MAX_WRITES_PER_MINUTE),
+        ParityClock::default(),
+    )
+});
 
 use crate::console::Request;
 use crate::console_auth::{credential_digest, digests_equal, ConsoleAuthority};
@@ -342,6 +418,17 @@ fn parse_and_authorize(
         {
             return Err((403, "配置调整仅限管理员私聊".to_string()));
         }
+        if action == "settings-set" {
+            let scope = context.data_dir().to_string_lossy().into_owned();
+            let canonical_conv_key =
+                authority::canonical_key(key0).unwrap_or_else(|| key0.to_string());
+            if CHAT_SETTINGS_LIMITER
+                .check_key(&(scope, canonical_conv_key))
+                .is_err()
+            {
+                return Err((429, CHAT_SETTINGS_RATE_LIMITED.to_string()));
+            }
+        }
         match crate::config_tx::commit_chat_settings(
             action,
             &b,
@@ -609,4 +696,67 @@ fn verified_message<'a>(
     }
     let position = (message["time"].as_i64()?, message["seq"].as_i64().unwrap_or_default());
     Some(VerifiedMessage { id, text, author_id: user, position })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[derive(Clone, Debug)]
+    struct FixedStartClock {
+        booted: Arc<AtomicBool>,
+        now_ns: Arc<AtomicU64>,
+    }
+
+    impl Clock for FixedStartClock {
+        type Instant = ParityInstant;
+
+        fn now(&self) -> Self::Instant {
+            if !self.booted.swap(true, Ordering::AcqRel) {
+                return ParityInstant(0);
+            }
+            ParityInstant(self.now_ns.load(Ordering::Acquire))
+        }
+    }
+
+    #[test]
+    fn parity_instant_saturating_sub_clamps_to_zero_and_enforces_cap_near_epoch_zero() {
+        assert_eq!(
+            ParityInstant(1_000).saturating_sub(Nanos::from(60_000_000_000)),
+            ParityInstant(0)
+        );
+
+        let now_ns = Arc::new(AtomicU64::new(1_000 * 1_000_000));
+        let clock = FixedStartClock {
+            booted: Arc::new(AtomicBool::new(false)),
+            now_ns: Arc::clone(&now_ns),
+        };
+        let limiter = RateLimiter::dashmap_with_clock(
+            Quota::per_minute(CHAT_SETTINGS_MAX_WRITES_PER_MINUTE),
+            clock,
+        );
+        let key = ("data".to_string(), "private:1".to_string());
+
+        for attempt in 1..=6 {
+            assert!(
+                limiter.check_key(&key).is_ok(),
+                "write {attempt} within 6/min burst must succeed when clock starts < 60_000 ms"
+            );
+        }
+        assert!(
+            limiter.check_key(&key).is_err(),
+            "7th write within 60_000 ms must be rate-limited even when clock < 60_000 ms"
+        );
+
+        now_ns.store(11_000 * 1_000_000, Ordering::Release);
+        assert!(
+            limiter.check_key(&key).is_ok(),
+            "10_000 ms advance (< 60_000 ms) must replenish 1 write slot"
+        );
+        assert!(
+            limiter.check_key(&key).is_err(),
+            "immediate follow-up write after 1-slot replenish must be rate-limited"
+        );
+    }
 }

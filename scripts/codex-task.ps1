@@ -138,6 +138,41 @@ function Invoke-Cleanup {
   }
 }
 
+$startedAt = [DateTimeOffset]::UtcNow
+$startIso = $startedAt.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+function Invoke-UsageRecord([string]$Outcome) {
+  $prevEap = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'Continue'
+    $defaultUsage = if ($IsWindows -ne $false) { 'C:/her-vault/scripts/agent_usage.py' } else { '/root/her-vault/scripts/agent_usage.py' }
+    $usageScript = if ($env:HER_USAGE_SCRIPT) { $env:HER_USAGE_SCRIPT } else { $defaultUsage }
+    if (-not (Test-Path -LiteralPath $usageScript -PathType Leaf)) { return }
+    $pyCmds = if ($IsWindows -ne $false) {
+      @(Get-Command python -ErrorAction SilentlyContinue)
+    } else {
+      $c = @(Get-Command python3 -ErrorAction SilentlyContinue)
+      if ($c.Count -eq 0) { $c = @(Get-Command python -ErrorAction SilentlyContinue) }
+      $c
+    }
+    if ($pyCmds.Count -eq 0) { return }
+    $hostOs = if ($IsWindows -ne $false) { 'windows' } else { 'linux' }
+    $elapsedMinutes = [Math]::Round(([DateTimeOffset]::UtcNow - $startedAt).TotalMinutes, 2)
+    $minutesArg = $elapsedMinutes.ToString('0.00', [Globalization.CultureInfo]::InvariantCulture)
+    & $pyCmds[0].Source -I $usageScript record-codex `
+      --host $hostOs `
+      --name $Name `
+      --model $Model `
+      --effort $Effort `
+      --outcome $Outcome `
+      --start $startIso `
+      --minutes $minutesArg `
+      --err-log $errLog `
+      --out-log $outLog *>$null
+  } catch { } finally {
+    $ErrorActionPreference = $prevEap
+  }
+}
+
 $start = @{ FilePath = $codex; ArgumentList = $quoted; PassThru = $true; RedirectStandardInput = $promptPath; RedirectStandardOutput = $outLog; RedirectStandardError = $errLog }
 if ($IsWindows -ne $false) { $start.WindowStyle = 'Hidden' }  # PowerShell on Linux (the script tests) has no window style
 $process = Start-Process @start
@@ -170,6 +205,7 @@ while (-not $process.WaitForExit(30000)) {
     # The redirected err log stays locked by this process; record the stop next to the exit file instead.
     Set-Content -LiteralPath (Join-Path $outDir "$Name.stopped.txt") -Value "report written; process stopped after 10 idle minutes" -Encoding ASCII
     Invoke-Cleanup
+    Invoke-UsageRecord 'idle-stop'
     exit 0
   }
   if ((Get-Date) -ge $deadline) {
@@ -177,6 +213,7 @@ while (-not $process.WaitForExit(30000)) {
     $null = $process.WaitForExit(5000)
     Set-Content -LiteralPath $exitFile -Value 'timeout' -Encoding ASCII
     Invoke-Cleanup
+    Invoke-UsageRecord 'timeout'
     exit 124
   }
 }
@@ -191,4 +228,5 @@ if (-not $written -or $written.Length -eq 0) {
 }
 Set-Content -LiteralPath $exitFile -Value $state -Encoding ASCII
 Invoke-Cleanup
+Invoke-UsageRecord $state
 exit $code

@@ -348,7 +348,10 @@ pub fn approve(
             PathIntent::WriteFile,
         )
         .map_err(str::to_string)?;
-    let _installation = crate::release_store::installation_gate(&installation_path)?;
+    let _installation = crate::release_store::installation_gate_with_retry(
+        &installation_path,
+        crate::release_store::UPDATE_RESTORE_RETRY_WAIT,
+    )?;
     let _gate = gate(context)?;
     let mut state = read(context)?;
     if state.approval.is_some() || state.transaction.is_some() {
@@ -2408,5 +2411,67 @@ mod dependency_upgrade_tests {
         );
         assert_eq!(after_reverse["snowluma"]["accessToken"], "keep-access");
         assert_eq!(after_reverse["snowluma"]["baseUrl"], "http://127.0.0.1:3000");
+    }
+
+    #[test]
+    fn issue106_approve_retries_brief_restore_gate_contention_and_refuses_persistent_hold() {
+        let root = unique_temp("approve-gate-retry");
+        let fixture = crate::runtime::tests::runtime_fixture(
+            root,
+            &json!({
+                "consoleToken": "fixture-console",
+                "update": {"policy": "notify"},
+                "dependencies": {
+                    "snowluma": {
+                        "version": "1.14.22",
+                        "feedUrl": "http://127.0.0.1:9999/snowluma.json",
+                        "program": "C:/node.exe",
+                        "script": "C:/snow/index.mjs",
+                        "workingDirectory": "C:/snow"
+                    }
+                }
+            }),
+            &json!({"onebot":"http://127.0.0.1:1","dsh":"http://127.0.0.1:2","model":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let cfg = context.load_config().unwrap();
+        let candidate = Candidate {
+            version: "1.14.23".into(),
+            source: "http://127.0.0.1:9999/snowluma.json".into(),
+            configuration: cfg["dependencies"]["snowluma"].clone(),
+            directory: cfg["dependencies"]["directory"].clone(),
+            current: "1.14.22".into(),
+            archive: Some("http://127.0.0.1:9999/SnowLuma-v1.14.23-win-x64.zip".into()),
+            local_archive: None,
+            digest: Some("0".repeat(64)),
+        };
+        let state = State {
+            dependencies: json!({"snowluma": {"candidate": candidate}}),
+            ..State::default()
+        };
+        save(&context, &state).unwrap();
+
+        let lock_path = context.data_dir().join("locks/update-restore.lock");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder_path = lock_path.clone();
+        let holder = std::thread::spawn(move || {
+            let gate = crate::release_store::installation_gate(&holder_path).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            drop(gate);
+        });
+        locked_rx.recv().unwrap();
+        let approved = approve(&context, &cfg, "snowluma", "1.14.23")
+            .expect("brief probe contention must not refuse dependency upgrade approve");
+        holder.join().unwrap();
+        assert_eq!(approved["ok"], true);
+        assert_eq!(approved["approved"], "1.14.23");
+
+        let held = crate::release_store::installation_gate(&lock_path).unwrap();
+        let started = Instant::now();
+        let err = approve(&context, &cfg, "snowluma", "1.14.23").unwrap_err();
+        assert_eq!(err, "another release installation or restore is running");
+        assert!(started.elapsed() >= Duration::from_millis(450));
+        drop(held);
     }
 }

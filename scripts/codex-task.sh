@@ -23,15 +23,34 @@ if [ "$sandbox" = workspace-write ]; then
          -c 'sandbox_workspace_write.exclude_tmpdir_env_var=true')
   for d in "$@"; do args+=(--add-dir "$d"); done
 fi
+start_iso=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+SECONDS=0
 nice -n 10 timeout --kill-after=60 "$((minutes * 60))" codex "${args[@]}" - < "$prompt" > "$out/$name.out.log" 2> "$out/$name.err.log"
 code=$?
+elapsed_min=$(awk -v s="$SECONDS" 'BEGIN { printf "%.2f", s / 60 }')
 if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+  outcome=timeout
   echo timeout > "$out/$name.exit.txt"
 elif [ ! -s "$out/$name.report.md" ]; then
   # A run that left no report produced nothing: never a pass, whatever codex exited with.
-  if grep -q 'hit your usage limit' "$out/$name.err.log"; then echo quota > "$out/$name.exit.txt"; else echo no-report > "$out/$name.exit.txt"; fi
+  if grep -q 'hit your usage limit' "$out/$name.err.log"; then outcome=quota; else outcome=no-report; fi
+  echo "$outcome" > "$out/$name.exit.txt"
   [ "$code" -eq 0 ] && code=1
 else
+  outcome=$code
   echo "$code" > "$out/$name.exit.txt"
+fi
+usage_script=${HER_USAGE_SCRIPT:-/root/her-vault/scripts/agent_usage.py}
+if [ -f "$usage_script" ] && command -v python3 >/dev/null 2>&1; then
+  python3 -I "$usage_script" record-codex \
+    --host linux \
+    --name "$name" \
+    --model "$model" \
+    --effort "$effort" \
+    --outcome "$outcome" \
+    --start "$start_iso" \
+    --minutes "$elapsed_min" \
+    --err-log "$out/$name.err.log" \
+    --out-log "$out/$name.out.log" >/dev/null 2>&1 || true
 fi
 exit "$code"

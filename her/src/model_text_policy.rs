@@ -1,8 +1,9 @@
-//! The #142 denied-term policy for model-bound text (#243). Text settings, history summaries, the DSH persona guard,
+//! The #142 denied-term policy for model-bound text (#243). Text settings, history summaries,
 //! upstream captures and rendered-surface tests call `denied_terms` on whole texts. The model-view strip calls
 //! `replacement_adds_denied_term` at each redaction boundary. Both checks share the term list and the matcher.
 
 use std::ops::Range;
+use unicode_normalization::UnicodeNormalization;
 
 /// Latin terms, matched case-insensitively as whole words (an ASCII letter or digit on either side is not a match, so
 /// `dshReady` or `qq_send_message` pass while `user/dsh` and `deepseek娘` fail).
@@ -14,12 +15,10 @@ const DENIED_WORDS: [&str; 13] = [
 /// Phrases matched case-insensitively anywhere.
 const DENIED_PHRASES: [&str; 9] = ["cli-proxy", "人工智能", "机器人", "语言模型", "大模型", "模型", "智能体", "助手", "深度求索"];
 
-/// The #142 denied terms in model-bound text, each once. The text is read four ways, and a term any of them finds
-/// counts: with invisible format characters removed, so a split spelling (`D` and `SH` around a zero-width space) is
-/// found; with them read as word boundaries, as the text is shown; with each of them both a boundary and a joiner
-/// so a word split by a mix of the two is found; and as written, so a term beside a character that folding turns into
-/// an ASCII letter (`ｘdsh`, `ﬀAI`) still counts. The first three readings fold full-width ASCII and read letters in
-/// upper case, so `ＤＳＨ` and `ai` are found. Terms appear in the order the readings first find them.
+/// The #142 denied terms in model-bound text, each once. Text is read with NFKC normalization, UTS #39 confusable
+/// skeletons, invisible format stripping (as joiner, boundary, or both), split-letter/Han collapsing, and as-written,
+/// so homoglyphs, compatibility forms, zero-width splits and separator splits are caught without breaking word-boundary
+/// guards. Terms appear in the order the readings first find them.
 pub(crate) fn denied_terms(text: &str) -> Vec<String> {
     let mut denied = Vec::new();
     visit_denied_terms(text, false, |term, _| {
@@ -96,11 +95,34 @@ impl<'a> StripRightContext<'a> {
 /// A visible marker can expose a denied word by creating a word edge. Compare occurrences at
 /// the same source coordinates so a term elsewhere does not authorize that new match.
 pub(crate) fn replacement_adds_denied_term(left: &str, removed: &str, marker: &str, right: &str) -> bool {
-    let context = DENIED_WORDS.iter().chain(&DENIED_PHRASES)
-        .map(|term| term.len()).max().unwrap_or(2) + 1;
-    let visible = |&(_, c): &(usize, char)| !is_invisible_format(c);
-    let start = left.char_indices().rev().filter(visible).nth(context - 1).map_or(0, |(i, _)| i);
-    let end = right.char_indices().filter(visible).nth(context).map_or(right.len(), |(i, _)| i);
+    const MAX_SCAN_CHARS: usize = 512;
+    let context = DENIED_WORDS
+        .iter()
+        .chain(&DENIED_PHRASES)
+        .map(|term| term.chars().count())
+        .max()
+        .unwrap_or(2)
+        + 1;
+    let is_content = |&(_, c): &(usize, char)| !is_invisible_format(c) && !is_latin_split_separator(c);
+    let start = left
+        .char_indices()
+        .rev()
+        .take(MAX_SCAN_CHARS)
+        .filter(is_content)
+        .nth(context - 1)
+        .map_or_else(
+            || left.char_indices().rev().nth(MAX_SCAN_CHARS - 1).map_or(0, |(i, _)| i),
+            |(i, _)| i,
+        );
+    let end = right
+        .char_indices()
+        .take(MAX_SCAN_CHARS)
+        .filter(is_content)
+        .nth(context)
+        .map_or_else(
+            || right.char_indices().nth(MAX_SCAN_CHARS).map_or(right.len(), |(i, _)| i),
+            |(i, _)| i,
+        );
     let (left, right) = (&left[start..], &right[..end]);
     let after = occurrences(&format!("{left}{marker}{right}"));
     if after.is_empty() {
@@ -142,53 +164,243 @@ fn is_invisible_format(c: char) -> bool {
     )
 }
 
-/// One character folded for matching: full-width ASCII becomes ASCII and the ideographic space a space.
-fn fold_char(c: char) -> char {
-    match c {
-        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-        '\u{3000}' => ' ',
-        other => other,
-    }
+fn is_han(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F
+    )
+}
+
+fn is_han_split_separator(c: char) -> bool {
+    (c.is_whitespace() && c != '\n' && c != '\r')
+        || matches!(
+            c,
+            '.' | '-' | '_' | '·' | '•' | '‧' | '・' | '*' | '~'
+        )
+}
+
+fn is_latin_split_separator(c: char) -> bool {
+    is_han_split_separator(c) || matches!(c, '/' | '|' | '+')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Reading {
-    Joined,
-    Separated,
-    Mixed,
+enum Mode {
+    Nfkc,
+    LowerSkeleton,
+    Skeleton,
     Written,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitRunKind {
+    Latin,
+    Han,
+}
+
+enum SplitPiece {
+    Latin { start: usize, end: usize, single_letter: bool },
+    Han { start: usize, end: usize },
+    Sep { start: usize, end: usize, han_ok: bool },
+    Other { start: usize, end: usize },
+}
+
+impl SplitPiece {
+    fn token_bounds(&self, kind: SplitRunKind) -> Option<(usize, usize)> {
+        match (kind, self) {
+            (SplitRunKind::Latin, SplitPiece::Latin { start, end, single_letter: true })
+            | (SplitRunKind::Han, SplitPiece::Han { start, end }) => Some((*start, *end)),
+            _ => None,
+        }
+    }
+
+    fn sep_bounds(&self, kind: SplitRunKind) -> Option<(usize, usize)> {
+        match (kind, self) {
+            (SplitRunKind::Latin, SplitPiece::Sep { start, end, .. })
+            | (SplitRunKind::Han, SplitPiece::Sep { start, end, han_ok: true }) => {
+                Some((*start, *end))
+            }
+            _ => None,
+        }
+    }
+
+    fn bounds(&self) -> (usize, usize) {
+        match *self {
+            SplitPiece::Latin { start, end, .. }
+            | SplitPiece::Han { start, end }
+            | SplitPiece::Sep { start, end, .. }
+            | SplitPiece::Other { start, end } => (start, end),
+        }
+    }
 }
 
 struct MatchText {
     text: String,
     source_spans: Option<Vec<Range<usize>>>,
     format_edges: Vec<usize>,
+    unit_ids: Option<Vec<u32>>,
 }
 
 impl MatchText {
-    fn new(capacity: usize, track_spans: bool) -> Self {
+    fn new(capacity: usize, track_spans: bool, track_units: bool) -> Self {
         Self {
             text: String::with_capacity(capacity),
-            source_spans: track_spans.then(Vec::new),
+            source_spans: track_spans.then(|| Vec::with_capacity(capacity)),
             format_edges: Vec::new(),
+            unit_ids: track_units.then(|| Vec::with_capacity(capacity)),
         }
     }
 
-    fn push(&mut self, c: char, source: &Range<usize>) {
+    fn push(&mut self, c: char, source: &Range<usize>, unit_id: u32) {
+        let len = c.len_utf8();
         self.text.push(c);
         if let Some(spans) = &mut self.source_spans {
-            spans.extend(std::iter::repeat_n(source.clone(), c.len_utf8()));
+            spans.extend(std::iter::repeat_n(source.clone(), len));
         }
+        if let Some(units) = &mut self.unit_ids {
+            units.extend(std::iter::repeat_n(unit_id, len));
+        }
+    }
+
+    fn push_slice_from(&mut self, src: &MatchText, start: usize, end: usize, extra_leading_edge: bool) {
+        let dst_start = self.text.len();
+        self.text.push_str(&src.text[start..end]);
+        if let (Some(dst_spans), Some(src_spans)) = (&mut self.source_spans, &src.source_spans) {
+            dst_spans.extend_from_slice(&src_spans[start..end]);
+        }
+        if let (Some(dst_units), Some(src_units)) = (&mut self.unit_ids, &src.unit_ids) {
+            dst_units.extend_from_slice(&src_units[start..end]);
+        }
+        let lo = src.format_edges.partition_point(|&e| e < start);
+        let hi = src.format_edges.partition_point(|&e| e < end);
+        let mut pushed_leading = false;
+        for &e in &src.format_edges[lo..hi] {
+            if e == start {
+                pushed_leading = true;
+            }
+            self.format_edges.push(dst_start + (e - start));
+        }
+        if extra_leading_edge && !pushed_leading {
+            let insert_at = self.format_edges.partition_point(|&e| e < dst_start);
+            if self.format_edges.get(insert_at) != Some(&dst_start) {
+                self.format_edges.insert(insert_at, dst_start);
+            }
+        }
+    }
+
+    fn has_format_edge_in(&self, start: usize, end: usize) -> bool {
+        let idx = self.format_edges.partition_point(|&e| e < start);
+        self.format_edges.get(idx).is_some_and(|&e| e < end)
+    }
+
+    fn split_pieces(&self) -> Vec<SplitPiece> {
+        let mut pieces = Vec::new();
+        let mut pos = 0;
+        while let Some(ch) = self.text[pos..].chars().next() {
+            if ch.is_ascii_alphanumeric() {
+                let mut end = pos + ch.len_utf8();
+                while let Some(next) = self.text[end..].chars().next() {
+                    if !next.is_ascii_alphanumeric() || self.format_edges.binary_search(&end).is_ok() {
+                        break;
+                    }
+                    end += next.len_utf8();
+                }
+                let all_alpha = self.text[pos..end].chars().all(|c| c.is_ascii_alphabetic());
+                let single_unit = self.unit_ids.as_ref().map_or(end - pos == 1, |units| {
+                    units[pos..end].iter().all(|&id| id == units[pos])
+                });
+                pieces.push(SplitPiece::Latin {
+                    start: pos,
+                    end,
+                    single_letter: all_alpha && single_unit,
+                });
+                pos = end;
+            } else if is_han(ch) {
+                let end = pos + ch.len_utf8();
+                pieces.push(SplitPiece::Han { start: pos, end });
+                pos = end;
+            } else if is_latin_split_separator(ch) {
+                let mut end = pos + ch.len_utf8();
+                let mut han_ok = is_han_split_separator(ch);
+                while let Some(next) = self.text[end..].chars().next() {
+                    if !is_latin_split_separator(next) {
+                        break;
+                    }
+                    han_ok &= is_han_split_separator(next);
+                    end += next.len_utf8();
+                }
+                pieces.push(SplitPiece::Sep { start: pos, end, han_ok });
+                pos = end;
+            } else {
+                let end = pos + ch.len_utf8();
+                pieces.push(SplitPiece::Other { start: pos, end });
+                pos = end;
+            }
+        }
+        pieces
+    }
+
+    fn collapse_run(
+        &self,
+        pieces: &[SplitPiece],
+        index: &mut usize,
+        kind: SplitRunKind,
+        out: &mut MatchText,
+    ) -> bool {
+        let Some((first_s, first_e)) = pieces[*index].token_bounds(kind) else {
+            return false;
+        };
+        if *index + 2 >= pieces.len()
+            || pieces[*index + 1].sep_bounds(kind).is_none()
+            || pieces[*index + 2].token_bounds(kind).is_none()
+        {
+            return false;
+        }
+        out.push_slice_from(self, first_s, first_e, false);
+        while *index + 2 < pieces.len() {
+            let (Some((sep_s, sep_e)), Some((next_s, next_e))) = (
+                pieces[*index + 1].sep_bounds(kind),
+                pieces[*index + 2].token_bounds(kind),
+            ) else {
+                break;
+            };
+            let sep_edge = self.has_format_edge_in(sep_s, sep_e);
+            out.push_slice_from(self, next_s, next_e, sep_edge);
+            *index += 2;
+        }
+        *index += 1;
+        true
+    }
+
+    /// Collapse runs of >= 2 standalone single-letter Latin tokens separated by `is_latin_split_separator`,
+    /// and `is_han_split_separator` runs between Han characters, preserving `source_spans` and `format_edges`.
+    fn collapse_splits(&self) -> Option<Self> {
+        let pieces = self.split_pieces();
+        let mut out = MatchText::new(self.text.len(), self.source_spans.is_some(), false);
+        let mut changed = false;
+        let mut i = 0;
+        while i < pieces.len() {
+            if self.collapse_run(&pieces, &mut i, SplitRunKind::Latin, &mut out)
+                || self.collapse_run(&pieces, &mut i, SplitRunKind::Han, &mut out)
+            {
+                changed = true;
+            } else {
+                let (start, end) = pieces[i].bounds();
+                out.push_slice_from(self, start, end, false);
+                i += 1;
+            }
+        }
+        changed.then_some(out)
     }
 
     fn matches(
         &self,
+        pattern: &str,
         term: &'static str,
         word_char: Option<fn(char) -> bool>,
         visit: &mut impl FnMut(&'static str, Range<usize>) -> bool,
     ) {
-        for (start, _) in self.text.match_indices(term) {
-            let end = start + term.len();
+        for (start, _) in self.text.match_indices(pattern) {
+            let end = start + pattern.len();
             let has_edge = |at, adjacent: Option<char>, is_word: fn(char) -> bool| {
                 !adjacent.is_some_and(is_word) || self.format_edges.binary_search(&at).is_ok()
             };
@@ -207,52 +419,117 @@ impl MatchText {
     }
 }
 
-/// Keep both spellings for each reading. Words and phrases are checked in lower case, but the written
-/// reading checks `AI` as written. Mixed readings allow a removed format run to serve as a word edge.
+fn build_match_texts(text: &str, mode: Mode, track_spans: bool) -> (Option<MatchText>, MatchText) {
+    let track_units = mode != Mode::Written;
+    let mut upper = matches!(mode, Mode::Nfkc | Mode::Written)
+        .then(|| MatchText::new(text.len(), track_spans, track_units));
+    let mut lower = MatchText::new(text.len(), track_spans, track_units);
+    let mut format_run = false;
+    let mut next_unit_id: u32 = 1;
+    let mut buf = [0u8; 4];
+
+    for (start, c) in text.char_indices() {
+        let source = start..start + c.len_utf8();
+        if mode == Mode::Written {
+            if let Some(upper) = &mut upper {
+                upper.push(c, &source, 0);
+            }
+            for l in c.to_lowercase() {
+                lower.push(l, &source, 0);
+            }
+            continue;
+        }
+        if is_invisible_format(c) {
+            format_run = true;
+            continue;
+        }
+        if std::mem::take(&mut format_run) {
+            if let Some(upper) = &mut upper {
+                upper.format_edges.push(upper.text.len());
+            }
+            lower.format_edges.push(lower.text.len());
+        }
+        match mode {
+            Mode::Nfkc => {
+                for nc in c.nfkc() {
+                    let uid = next_unit_id;
+                    next_unit_id = next_unit_id.wrapping_add(1);
+                    if let Some(upper) = &mut upper {
+                        for u in nc.to_uppercase() {
+                            upper.push(u, &source, uid);
+                        }
+                    }
+                    for l in nc.to_lowercase() {
+                        lower.push(l, &source, uid);
+                    }
+                }
+            }
+            Mode::LowerSkeleton => {
+                for nc in c.nfkc() {
+                    for l in nc.to_lowercase() {
+                        let uid = next_unit_id;
+                        next_unit_id = next_unit_id.wrapping_add(1);
+                        let s = l.encode_utf8(&mut buf);
+                        for sc in unicode_security::skeleton(s) {
+                            lower.push(sc, &source, uid);
+                        }
+                    }
+                }
+            }
+            Mode::Skeleton => {
+                for nc in c.nfkc() {
+                    let uid = next_unit_id;
+                    next_unit_id = next_unit_id.wrapping_add(1);
+                    let s = nc.encode_utf8(&mut buf);
+                    for sc in unicode_security::skeleton(s) {
+                        for l in sc.to_lowercase() {
+                            lower.push(l, &source, uid);
+                        }
+                    }
+                }
+            }
+            Mode::Written => unreachable!(),
+        }
+    }
+    (upper, lower)
+}
+
 fn visit_denied_terms(
     text: &str,
     track_spans: bool,
     mut visit: impl FnMut(&'static str, Range<usize>) -> bool,
 ) {
-    for reading in [Reading::Joined, Reading::Separated, Reading::Mixed, Reading::Written] {
-        let mut upper = MatchText::new(text.len(), track_spans);
-        let mut lower = MatchText::new(text.len(), track_spans);
-        let mut format_run = false;
-        for (start, c) in text.char_indices() {
-            let source = start..start + c.len_utf8();
-            let uppercase = match reading {
-                Reading::Written => {
-                    upper.push(c, &source);
-                    for l in c.to_lowercase() {
-                        lower.push(l, &source);
+    for mode in [Mode::Nfkc, Mode::LowerSkeleton, Mode::Skeleton, Mode::Written] {
+        let (upper, lower) = build_match_texts(text, mode, track_spans);
+        let check = |upper: Option<&MatchText>, lower: &MatchText, visit: &mut _| {
+            for word in DENIED_WORDS {
+                lower.matches(word, word, Some(|c| c.is_ascii_alphanumeric()), visit);
+            }
+            match mode {
+                Mode::Nfkc | Mode::Written => {
+                    if let Some(upper) = upper {
+                        upper.matches("AI", "AI", Some(|c| c.is_ascii_alphabetic()), visit);
                     }
-                    continue;
                 }
-                _ if !is_invisible_format(c) => fold_char(c),
-                Reading::Separated => ' ',
-                _ => {
-                    format_run = reading == Reading::Mixed;
-                    continue;
+                Mode::LowerSkeleton => {
+                    lower.matches("ai", "AI", Some(|c| c.is_ascii_alphabetic()), visit);
                 }
-            };
-            if std::mem::take(&mut format_run) {
-                upper.format_edges.push(upper.text.len());
-                lower.format_edges.push(lower.text.len());
+                Mode::Skeleton => {}
             }
-            for u in uppercase.to_uppercase() {
-                upper.push(u, &source);
-                for l in u.to_lowercase() {
-                    lower.push(l, &source);
-                }
-            }
-        }
-        for word in DENIED_WORDS {
-            lower.matches(word, Some(|c| c.is_ascii_alphanumeric()), &mut visit);
-        }
-        upper.matches("AI", Some(|c| c.is_ascii_alphabetic()), &mut visit);
-        if reading != Reading::Mixed {
             for phrase in DENIED_PHRASES {
-                lower.matches(phrase, None, &mut visit);
+                lower.matches(phrase, phrase, None, visit);
+            }
+        };
+        check(upper.as_ref(), &lower, &mut visit);
+        if mode != Mode::Written {
+            let collapsed_upper = upper.as_ref().and_then(MatchText::collapse_splits);
+            let collapsed_lower = lower.collapse_splits();
+            if collapsed_upper.is_some() || collapsed_lower.is_some() {
+                check(
+                    collapsed_upper.as_ref().or(upper.as_ref()),
+                    collapsed_lower.as_ref().unwrap_or(&lower),
+                    &mut visit,
+                );
             }
         }
     }
@@ -303,5 +580,87 @@ mod tests {
         assert_eq!(denied_terms("ｘdsh"), vec!["dsh".to_string()], "as written: a full-width letter beside a term");
         assert_eq!(denied_terms("ﬀAI"), vec!["AI".to_string()], "as written: a ligature beside AI");
         assert_eq!(denied_terms("ＤＳＨ ｘdsh"), vec!["dsh".to_string()], "each term once");
+    }
+
+    #[test]
+    fn denied_term_policy_catches_homoglyphs_nfkc_zero_width_and_split_letters() {
+        // Cyrillic homoglyphs
+        assert_eq!(denied_terms("сlaude"), vec!["claude".to_string()]);
+        assert_eq!(denied_terms("Сlаudе"), vec!["claude".to_string()]);
+        assert_eq!(denied_terms("dееpsееk"), vec!["deepseek".to_string()]);
+        assert_eq!(denied_terms("ореnаi"), vec!["openai".to_string()]);
+        assert_eq!(denied_terms("DЅН"), vec!["dsh".to_string()]);
+
+        // Greek homoglyphs
+        assert_eq!(denied_terms("ΑΙ"), vec!["AI".to_string()]);
+        assert_eq!(denied_terms("οpenai"), vec!["openai".to_string()]);
+        assert_eq!(denied_terms("Αnthropic"), vec!["anthropic".to_string()]);
+
+        // NFKC compatibility / math / ligature / full-width forms
+        assert_eq!(denied_terms("𝐜𝐥𝐚𝐮𝐝𝐞"), vec!["claude".to_string()]);
+        assert_eq!(denied_terms("ﬀAI"), vec!["AI".to_string()]);
+        assert_eq!(denied_terms("dsh²"), vec!["dsh".to_string()]);
+        assert_eq!(denied_terms("AI²"), vec!["AI".to_string()]);
+        assert_eq!(denied_terms("ＡＩ"), vec!["AI".to_string()]);
+        assert_eq!(denied_terms("ｄｅｅｐｓｅｅｋ"), vec!["deepseek".to_string()]);
+
+        // Zero-width / invisible format splits
+        assert_eq!(denied_terms("d\u{200B}e\u{200C}e\u{200D}p\u{FEFF}seek"), vec!["deepseek".to_string()]);
+        assert_eq!(denied_terms("人\u{200B}工\u{200B}智\u{200B}能"), vec!["人工智能".to_string()]);
+
+        // Space / separator splits
+        assert_eq!(denied_terms("d e e p s e e k"), vec!["deepseek".to_string()]);
+        assert_eq!(denied_terms("c.l.a.u.d.e"), vec!["claude".to_string()]);
+        assert_eq!(denied_terms("g-p-t"), vec!["gpt".to_string()]);
+        assert_eq!(denied_terms("c_l_a_u_d_e"), vec!["claude".to_string()]);
+        assert_eq!(denied_terms("A I"), vec!["AI".to_string()]);
+        assert_eq!(denied_terms("人 工 智 能"), vec!["人工智能".to_string()]);
+        assert_eq!(denied_terms("大·模·型"), vec!["大模型".to_string(), "模型".to_string()]);
+        assert_eq!(denied_terms("我 是 A I 助 手"), vec!["AI".to_string(), "助手".to_string()]);
+
+        // Non-regression and false-positive guards
+        for clean in [
+            "²",
+            "API",
+            "EMAIL",
+            "lastAiReplyAt",
+            "dshReady",
+            "qq_send_message",
+            "a idea",
+            "extra info",
+            "A I M",
+            "a.i.m",
+            "x.A.I",
+            "et al.",
+            "Al",
+            "A1",
+            "D\n\nSH",
+            "end of line A\nI am here",
+            "| 智能 | 体验 |",
+        ] {
+            assert!(denied_terms(clean).is_empty(), "{clean:?}: {:?}", denied_terms(clean));
+        }
+    }
+
+    #[test]
+    fn replacement_adds_denied_term_keeps_context_across_split_separators() {
+        assert!(super::replacement_adds_denied_term(
+            "x",
+            "1",
+            "【已隐藏】",
+            "a.n.t.i.g.r.a.v.i.t.y"
+        ));
+        assert!(super::replacement_adds_denied_term(
+            "x",
+            " ",
+            "【已隐藏】",
+            "c.l.a.u.d.e"
+        ));
+        assert!(!super::replacement_adds_denied_term(
+            "x",
+            "鲸",
+            "【已隐藏】",
+            "d.e.e.p.s.e.e.k"
+        ));
     }
 }

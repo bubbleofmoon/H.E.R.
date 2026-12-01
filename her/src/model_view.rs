@@ -678,6 +678,16 @@ mod tests {
     }
 
     #[test]
+    fn redaction_preserves_denied_term_edges_across_homoglyphs_and_splits() {
+        let strip = |text: &str| strip_from_model_text(text, &strip_cfg(&["x", "1", "鲸"]));
+        assert_eq!(strip("x1a.n.t.i.g.r.a.v.i.t.y 鲸"), "【已隐藏】1a.n.t.i.g.r.a.v.i.t.y 【已隐藏】");
+        assert_eq!(strip("x сlaude 鲸"), "【已隐藏】 сlaude 【已隐藏】");
+        assert_eq!(strip("xсlaude 鲸"), "xсlaude 【已隐藏】");
+        assert_eq!(strip("x d.e.e.p.s.e.e.k 鲸"), "x d.e.e.p.s.e.e.k 【已隐藏】");
+        assert_eq!(strip("x鲸d.e.e.p.s.e.e.k"), "【已隐藏】【已隐藏】d.e.e.p.s.e.e.k");
+    }
+
+    #[test]
     fn snapshot_redaction_preserves_the_prompt_and_structural_fields() {
         let cfg = strip_cfg(&["鲸鱼"]);
         let packet = "前D鲸鱼SH\n【本次消息快照】\n{\"messages\":[{\"seq\":1,\"text\":\"D鲸鱼SH 鲸鱼好\"}]}后D鲸鱼SH";

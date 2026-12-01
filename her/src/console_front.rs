@@ -254,6 +254,11 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
         RoutePolicy::console_or_agent(KeyPreflight::None)
             .with_cookie(SessionCookiePolicy::DeleteOnSuccess),
     ),
+    (
+        "POST",
+        "/api/tokens/reset",
+        RoutePolicy::admin_bounded("token reset is restricted to administrators"),
+    ),
     // Pending & tool-log admin-only surfaces with agent-token semantics.
     (
         "GET",
@@ -2559,6 +2564,7 @@ mod tests {
             ("GET", "/api/memory/acl"),
             ("POST", "/api/memory/acl"),
             ("POST", "/api/restart"),
+            ("POST", "/api/tokens/reset"),
             ("POST", "/api/auth/login"),
             ("POST", "/api/roles/create"),
             ("POST", "/api/socialV2/send-message"),
@@ -2831,6 +2837,7 @@ mod tests {
             ("POST", "/api/socialV2/reset"),
             ("POST", "/api/socialV2/wake"),
             ("POST", "/api/desktop/sign-in"),
+            ("POST", "/api/tokens/reset"),
         ] {
             assert!(
                 supports_request(&context, method, path),
@@ -2838,7 +2845,6 @@ mod tests {
             );
         }
         for (method, path) in [
-            ("POST", "/api/tokens/reset"),
             ("POST", "/api/tokens/summary"),
             ("GET", "/api/tokens/summary/"),
             ("GET", "/api/tokens/unknown"),
@@ -2874,6 +2880,15 @@ mod tests {
                 "unexpectedly opened {method} {path}"
             );
         }
+    }
+
+    #[test]
+    fn t45_f33_tokens_reset_is_supported_admin_route() {
+        let (_root, context) =
+            super::super::tests::fixture_runtime("f33-tokens-reset", "fixture-front-token");
+        assert!(supports_request(&context, "POST", "/api/tokens/reset"));
+        let policy = route_policy("POST", "/api/tokens/reset").expect("route policy for POST /api/tokens/reset");
+        assert!(matches!(policy.agent, AgentPolicy::AdminOnly(_)));
     }
 
     #[test]

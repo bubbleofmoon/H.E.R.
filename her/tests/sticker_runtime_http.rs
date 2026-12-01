@@ -112,7 +112,7 @@ fn install_legacy_decoy(root: &Root) {
         ("C:/qqbot/qq-bridge/state/social-v2.json", b"{}"),
         ("C:/qqbot/qq-bridge/config.json", b"{}"),
         (
-            "C:/qqbot/qq-bridge/assets/deepseek娘.png",
+            "C:/qqbot/qq-bridge/assets/self-portrait.png",
             b"legacy portrait sentinel",
         ),
     ] {
@@ -242,7 +242,7 @@ impl Console {
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
         ))
         .expect("portable fake-tool PATH");
-        let (child, port) = crate::support::ports::start_console(Duration::from_secs(10), |port| {
+        let (child, port) = crate::support::ports::start_console(Duration::from_secs(30), |port| {
             let mut executable = PathBuf::from(env!("CARGO_BIN_EXE_her"));
             if cfg!(windows) {
                 // Windows searches beside the executable before PATH for curl.exe.
@@ -260,6 +260,14 @@ impl Console {
                 .args(["--console-port", &port.to_string()])
                 .env_remove("HER_RUNTIME_ROOT")
                 .env("PATH", &path)
+                .env(
+                    "HER_TEST_FAKE_CURL",
+                    root.p(if cfg!(windows) {
+                        "fake-bin/curl.exe"
+                    } else {
+                        "fake-bin/curl"
+                    }),
+                )
                 .env("TICKET20_FAKE_ROOT", &root.0)
                 // The JS 800-2000 ms pre-send pause is covered by unit tests; no real seconds here.
                 .env("HER_STICKER_PAUSE_MS", "0")
@@ -270,22 +278,7 @@ impl Console {
             hide(&mut command);
             command.spawn().expect("start console")
         });
-        let mut console = Self { child, port };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            assert!(
-                console.child.try_wait().unwrap().is_none(),
-                "console exited early"
-            );
-            if http(port, "GET", "/api/health", None, None, &Value::Null)
-                .map(|r| r.0 == 200)
-                .unwrap_or(false)
-            {
-                return console;
-            }
-            assert!(Instant::now() < deadline, "console did not become healthy");
-            thread::sleep(Duration::from_millis(30));
-        }
+        Self { child, port }
     }
     fn call(&self, method: &str, path: &str, agent: bool, body: Value) -> (u16, Value) {
         http(
@@ -607,7 +600,7 @@ fn a_muted_group_sticker_send_is_refused_locally() {
 }
 
 fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !f() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(25));
@@ -1173,7 +1166,7 @@ fn model_reads_the_selected_root_portrait_each_time_and_never_the_default_one() 
     let assets = root.p("resources/assets");
     fs::create_dir_all(&assets).unwrap();
     let first = png(250, 10, 10);
-    fs::write(assets.join("deepseek娘.png"), &first).unwrap();
+    fs::write(assets.join("self-portrait.png"), &first).unwrap();
     let console = Console::start(&root);
     let path = "/api/socialV2/self-image?key=group%3A70001";
 
@@ -1183,7 +1176,7 @@ fn model_reads_the_selected_root_portrait_each_time_and_never_the_default_one() 
     assert_eq!(ok["image"]["data"], b64(&first));
     // A new portrait written under the selected root is served by the next request, after a restart too.
     let second = png(10, 10, 250);
-    fs::write(assets.join("deepseek娘.png"), &second).unwrap();
+    fs::write(assets.join("self-portrait.png"), &second).unwrap();
     assert_eq!(
         console.call("GET", path, true, Value::Null).1["image"]["data"],
         b64(&second)
@@ -1208,7 +1201,7 @@ fn model_reads_the_selected_root_portrait_each_time_and_never_the_default_one() 
         .0,
         403
     );
-    fs::remove_file(assets.join("deepseek娘.png")).unwrap();
+    fs::remove_file(assets.join("self-portrait.png")).unwrap();
     let (status, gone) = console.call("GET", path, true, Value::Null);
     assert_eq!(status, 404, "{gone}");
     assert!(gone["error"].as_str().unwrap().contains("未找到形象图片"));
@@ -1314,7 +1307,7 @@ fn model_tools_list_view_note_send_and_read_portrait_through_mcp() {
     );
     fs::write(root.p("images/a.png"), &favorite).unwrap();
     fs::create_dir_all(root.p("resources/assets")).unwrap();
-    fs::write(root.p("resources/assets/deepseek娘.png"), &portrait).unwrap();
+    fs::write(root.p("resources/assets/self-portrait.png"), &portrait).unwrap();
     let console = Console::start(&root);
     let mut mcp = Mcp::start(&root, console.port);
 

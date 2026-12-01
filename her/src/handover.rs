@@ -288,8 +288,9 @@ fn dispatch(
     if let Some(old) = old {
         return run(root, target, old, platform, recovery);
     }
-    let _gate = release_store::installation_gate(
+    let _gate = release_store::installation_gate_with_retry(
         &root.root().join("runtime/data/locks/update-restore.lock"),
+        release_store::UPDATE_RESTORE_RETRY_WAIT,
     )?;
     prune(root, platform)
 }
@@ -870,5 +871,90 @@ mod native_tests {
             "failed release could not be retired",
             "retire-current must receive the failed tag and propagate CLI refusal"
         );
+    }
+
+    #[test]
+    fn issue106_prune_dispatch_retries_brief_contention_and_refuses_persistent_hold() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        struct MockPlatform {
+            current_tag: String,
+            last_good_tag: String,
+        }
+        impl Platform for MockPlatform {
+            fn current(&mut self, name: &str) -> Result<Option<String>, String> {
+                Ok(Some(if name == "current" {
+                    self.current_tag.clone()
+                } else {
+                    self.last_good_tag.clone()
+                }))
+            }
+            fn trial(&mut self, _: &str) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn wait_old(&mut self, _: &ProcessIdentity) -> Result<(), RetirementFailure> {
+                unreachable!()
+            }
+            fn switch(&mut self, _: &str, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn stop(&mut self, _: &str, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn start(&mut self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn healthy(&mut self, _: &str, _: Duration) -> Result<bool, String> {
+                unreachable!()
+            }
+        }
+
+        let fixture = Fixture(crate::install_root::development_root(
+            std::env::temp_dir().join(format!(
+                "her-handover-prune-{}-{}",
+                std::process::id(),
+                crate::update::wall_clock_ms()
+            )),
+        ));
+        fs::create_dir_all(fixture.0.join("runtime/data/locks")).unwrap();
+        for tag in ["v0.0.0", "v0.0.1", "v0.0.2", "v0.0.3", "v0.0.4"] {
+            fs::create_dir_all(fixture.0.join("releases").join(tag)).unwrap();
+        }
+        let root = InstallRoot::new(&fixture.0).unwrap();
+        let lock_path = root.root().join("runtime/data/locks/update-restore.lock");
+        let mut platform = MockPlatform {
+            current_tag: "v0.0.4".into(),
+            last_good_tag: "v0.0.3".into(),
+        };
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder_path = lock_path.clone();
+        let holder = std::thread::spawn(move || {
+            let gate = release_store::installation_gate(&holder_path).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            drop(gate);
+        });
+        locked_rx.recv().unwrap();
+        dispatch(&root, "", None, &mut platform, false)
+            .expect("brief probe contention must not refuse prune dispatch");
+        holder.join().unwrap();
+        assert!(
+            !fixture.0.join("releases/v0.0.0").exists()
+                && !fixture.0.join("releases/v0.0.1").exists(),
+            "releases older than newest 3 must be pruned"
+        );
+        assert!(fixture.0.join("releases/v0.0.2").exists());
+
+        let held = release_store::installation_gate(&lock_path).unwrap();
+        let started = std::time::Instant::now();
+        let err = dispatch(&root, "", None, &mut platform, false).unwrap_err();
+        assert_eq!(err, "another release installation or restore is running");
+        assert!(started.elapsed() >= Duration::from_millis(450));
+        drop(held);
     }
 }

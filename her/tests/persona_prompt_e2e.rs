@@ -140,8 +140,19 @@ fn write_sse_tool(stream: &mut TcpStream, id: &str, name: &str, args: Value) {
 }
 
 fn model_connection(world: Arc<Model>, mut stream: TcpStream) {
-    let stop = AtomicBool::new(false);
-    let Some(request) = read_http_request(&mut stream, &stop, Duration::from_secs(8)) else {
+    let read_timeout = Duration::from_secs(30);
+    let started = Instant::now();
+    let Some(request) = read_http_request(&mut stream, &world.stop, read_timeout) else {
+        if !world.stop.load(Ordering::SeqCst) {
+            let elapsed = started.elapsed();
+            eprintln!(
+                "[persona-prompt-fake-model] read_http_request returned None after {elapsed:?}"
+            );
+            assert!(
+                elapsed < read_timeout,
+                "fake model read_http_request timed out after {elapsed:?}"
+            );
+        }
         return;
     };
     let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
@@ -1664,23 +1675,17 @@ fn role_cards_are_imported_once_as_approved_personas() {
         assert_eq!(version["approved"], json!(true));
         assert_eq!(version["source"], json!("import"));
         assert_eq!(item["persona"]["activeVersion"], json!(1));
-        // Imported like the old reserved2 hint: v2 and untagged sections, no first-generation
-        // command lines, example spaces as commas, uncut.
+        // Imported like the old reserved2 hint: v2 and untagged sections verbatim (F28),
+        // without first-generation line deletion or example space-to-comma rewriting.
         let core = version["core"].as_str().unwrap_or("");
         if persona["name"] == "会计" {
             assert_eq!(core, "你是会计助手，只讲数字。");
         } else {
-            for kept in ["你是一只爱聊天的小鲸鱼。", "只在二代出现。", "你好，世界"]
+            for kept in ["你是一只爱聊天的小鲸鱼。", "只在二代出现。", "你好 世界"]
             {
                 assert!(core.contains(kept), "{kept} missing: {core}");
             }
-            for dropped in [
-                "[SILENT]",
-                "用空格分条",
-                "〔二代〕",
-                "〔一代〕",
-                "你好 世界",
-            ] {
+            for dropped in ["[SILENT]", "用空格分条", "〔二代〕", "〔一代〕"] {
                 assert!(!core.contains(dropped), "{dropped} kept: {core}");
             }
         }

@@ -687,6 +687,16 @@ fn a_message_that_matches_no_memory_renders_no_recalled_memory() {
 
 #[test]
 fn related_top_k_accepts_only_the_depth_a_wake_executes_and_reads_show_that_depth() {
+    struct ClockGuard;
+    impl Drop for ClockGuard {
+        fn drop(&mut self) {
+            crate::console::test_clock::uninstall();
+        }
+    }
+    let mut now = 1_790_000_000_000_i64;
+    crate::console::test_clock::install(now, |_| {});
+    let _clock = ClockGuard;
+
     let (_root, context) = fixture_runtime("related top k", "fixture-console-token-17");
     context
         .write_atomic(RuntimeArea::Data, "social-v2.json", br#"{"conversations":{"private:7001":{"agentToken":"owner-token"}}}"#)
@@ -698,11 +708,15 @@ fn related_top_k_accepts_only_the_depth_a_wake_executes_and_reads_show_that_dept
     };
     let stored = || context.load_config_document().unwrap().pointer("/memory/inject/relatedTopK").cloned();
     for bad in [json!(0), json!(21), json!(-3), json!(2.5), json!("many"), json!(null), json!(true), json!(1000), json!("7"), json!(" 12 ")] {
+        now += 10_000;
+        crate::console::test_clock::set(now);
         let error = call(&context, "settings-set", json!({"value": bad})).expect_err(&format!("{bad} is outside what a wake executes"));
         assert!(error.contains("1") && error.contains("20"), "the error names the range: {error}");
         assert_eq!(stored(), None, "{bad}: a refused write changes nothing");
     }
     for (given, executed) in [(json!(1), 1), (json!(20), 20)] {
+        now += 10_000;
+        crate::console::test_clock::set(now);
         let reply = call(&context, "settings-set", json!({"value": given})).unwrap();
         assert_eq!(reply["value"], executed);
         assert_eq!(stored(), Some(json!(executed)), "stored as the number the wake executes");

@@ -568,12 +568,29 @@ impl RuntimeContext {
         relative: &str,
         optional: bool,
     ) -> Result<Option<Vec<u8>>, &'static str> {
-        let deadline = std::time::Instant::now() + READ_CONFLICT_WAIT;
+        self.read_bytes_retrying_for(
+            area,
+            relative,
+            optional,
+            READ_CONFLICT_WAIT,
+            std::time::Duration::from_millis(5),
+        )
+    }
+
+    fn read_bytes_retrying_for(
+        &self,
+        area: RuntimeArea,
+        relative: &str,
+        optional: bool,
+        wait: std::time::Duration,
+        step: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        let deadline = std::time::Instant::now() + wait;
         loop {
             match self.read_bytes_once(area, relative, optional) {
                 Ok(bytes) => return Ok(bytes),
                 Err(ReadAttemptError::Retry) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    std::thread::sleep(step);
                 }
                 Err(ReadAttemptError::Retry) => return Err("runtime path is unavailable"),
                 Err(ReadAttemptError::Fatal(error)) => return Err(error),
@@ -598,7 +615,24 @@ impl RuntimeContext {
         area: RuntimeArea,
         relative: &str,
     ) -> Result<Option<String>, &'static str> {
-        let result = self.read_bytes_retrying(area, relative, true)?
+        self.read_optional_text_for_wait(
+            area,
+            relative,
+            READ_CONFLICT_WAIT,
+            std::time::Duration::from_millis(5),
+        )
+    }
+
+    /// `read_optional_text` with an explicit Windows transient sharing/lock conflict retry budget.
+    pub(crate) fn read_optional_text_for_wait(
+        &self,
+        area: RuntimeArea,
+        relative: &str,
+        wait: std::time::Duration,
+        step: std::time::Duration,
+    ) -> Result<Option<String>, &'static str> {
+        let result = self
+            .read_bytes_retrying_for(area, relative, true, wait, step)?
             .map(|bytes| String::from_utf8(bytes).map_err(|_| "runtime file is invalid"))
             .transpose();
         #[cfg(test)]
@@ -612,13 +646,16 @@ impl RuntimeContext {
         result
     }
 
-    /// `read_optional_text` for a caller that holds no lock, gate or chain and can afford to wait: on
-    /// Windows a file another process appends under its exclusive lock (the ledgers) is mandatory-locked
-    /// for each write, and a read that meets the lock fails with a sharing/lock violation (32/33). That is
-    /// retried for `APPEND_CONFLICT_WAIT` per call. Every attempt re-resolves and re-checks the path, as the
-    /// append path does. A failed read names the OS error (`class=read/file kind=… os=…`), never a path.
-    /// The default read stays one-shot: scheduler, cancellation, send-chain, token and gate paths must not
-    /// wait here.
+    /// `read_optional_text` for callers that may wait up to `APPEND_CONFLICT_WAIT` for a leaf
+    /// ledger I/O lock: on Windows a file another process appends under its exclusive whole-file
+    /// OS lock (such as `send-outbox.jsonl`) is mandatory-locked for each write, and a concurrent
+    /// read fails with a sharing/lock violation (32/33), which is retried for
+    /// `APPEND_CONFLICT_WAIT` per call. Every attempt re-resolves and re-checks the path, as the
+    /// append path does. A failed read names the OS error (`class=read/file kind=… os=…`), never a
+    /// path. `send_chain()` / `BatchClaim` callers may wait here, while store-style gates
+    /// (`social-v2.lock`, `settings-store.lock`, `closed-agent.lock`, `conversations.db`
+    /// `BEGIN IMMEDIATE`) and scheduler/cancellation paths must never be held across it and must
+    /// keep using one-shot `read_optional_text`.
     pub(crate) fn read_optional_text_waiting(
         &self,
         area: RuntimeArea,
@@ -886,7 +923,11 @@ impl RuntimeContext {
         let locked_metadata = file
             .metadata()
             .map_err(|error| runtime_io_error("lock/metadata", &error))?;
-        if !still_selected || is_link(&locked_metadata) || !locked_metadata.is_file() {
+        if !still_selected
+            || is_link(&locked_metadata)
+            || !locked_metadata.is_file()
+            || crate::guarded_file::file_link_count(&file).ok() != Some(1)
+        {
             return Err("runtime path is unavailable".to_string());
         }
         Ok(file)
@@ -1749,6 +1790,28 @@ pub(crate) fn model_openai_base_url(model_url: &str) -> String {
     } else {
         format!("{trimmed}/v1")
     }
+}
+
+/// Sweep stale HER atomic-write temporary files across this runtime's write directories.
+pub(crate) fn sweep_stale_temps(context: &RuntimeContext) -> usize {
+    let mut removed = 0usize;
+    let config_dir = context.config_file().parent().unwrap_or(context.runtime_root());
+    let data_dir = context.data_dir();
+    let resources_dir = context.resources_dir();
+    for dir in [
+        context.runtime_root().to_path_buf(),
+        config_dir.to_path_buf(),
+        data_dir.to_path_buf(),
+        data_dir.join("lifecycle"),
+        data_dir.join("tasks"),
+        data_dir.join("logs"),
+        data_dir.join("console-restore-recovery"),
+        resources_dir.to_path_buf(),
+        resources_dir.join("roles"),
+    ] {
+        removed += crate::guarded_file::sweep_stale_temps(&dir);
+    }
+    removed
 }
 
 /// Returns the OpenAI-compatible base URL with a trailing `/` for `genai::resolver::Endpoint`
@@ -3446,6 +3509,47 @@ pub(crate) mod tests {
         let legacy_ctx = RuntimeContext::from_root(&root)
             .expect("legacy dsh field must be ignored without validation");
         assert!(legacy_ctx.dependency_url("dsh").is_none());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn open_locked_file_refuses_hard_linked_gate() {
+        let root = fixture_root("hard-linked-gate");
+        let context = RuntimeContext::from_root(&root).unwrap();
+        fs::create_dir_all(root.join("data/locks")).unwrap();
+        let victim = root.join("data/victim.db");
+        fs::write(&victim, b"victim-db").unwrap();
+        let lock = root.join("data/locks/sample.lock");
+        fs::hard_link(&victim, &lock).unwrap();
+
+        assert_eq!(
+            context
+                .open_locked_file(RuntimeArea::Data, "locks/sample.lock")
+                .unwrap_err(),
+            "runtime path is unavailable"
+        );
+        assert_eq!(
+            context
+                .open_shared_locked_file(RuntimeArea::Data, "locks/sample.lock")
+                .unwrap_err(),
+            "runtime path is unavailable"
+        );
+
+        let authority = root.join("data/locks/authority.lock");
+        fs::hard_link(&victim, &authority).unwrap();
+        let started = std::time::Instant::now();
+        let err = context.authority_gate().err().expect("hard-linked authority gate must fail");
+        assert_eq!(err, "runtime path is unavailable");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "authority_gate must fail immediately without retry: {:?}",
+            started.elapsed()
+        );
+
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-db");
+        let probe = fs::File::open(&victim).unwrap();
+        assert!(probe.try_lock().is_ok());
+        drop(probe);
         cleanup(&root);
     }
 }

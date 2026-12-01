@@ -33,12 +33,22 @@ pub const ISOLATED_OUTBOX_FILE: &str = "send-outbox.jsonl";
 
 /// Read every outbox record in append order. A truncated record (crash mid-append) is skipped with a
 /// warning; any other damaged line is an error (see `runtime::parse_evidence_jsonl`).
+#[cfg(test)]
 pub fn read_records(context: &RuntimeContext) -> Result<Vec<Value>, String> {
     read_records_in(context, false)
 }
 
 /// `read_records` that waits out a Windows lock violation for `APPEND_CONFLICT_WAIT` and names the OS error
-/// when it gives up. Only for a caller that holds no lock, gate or chain (a console read view).
+/// when it gives up.
+///
+/// Lock order (outermost to innermost):
+///   1. `locks/restore-writers.lock` (restore quiesce), `BatchClaim`, or `recorded_send::send_chain()`
+///   2. `send-outbox.jsonl` OS whole-file lock (acquired only inside `append_bytes_durable` / `read_records_waiting`)
+///
+/// `append_record` holds the `send-outbox.jsonl` OS lock strictly as a leaf for one JSONL line write +
+/// `sync_all`, releasing it before `history_log::record_send` and never acquiring any outer lock, gate,
+/// or store. Store-style gates (`social-v2.lock`, `settings-store.lock`, `closed-agent.lock`,
+/// `conversations.db` `BEGIN IMMEDIATE`) and scheduler/cancellation hot paths must not wait here.
 pub fn read_records_waiting(context: &RuntimeContext) -> Result<Vec<Value>, String> {
     read_records_in(context, true)
 }

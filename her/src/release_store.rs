@@ -4,8 +4,13 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
+    time::{Duration, Instant},
 };
 pub(crate) const IMAGES: [&str; 3] = ["her.exe", "her-cli.exe", "herupdate.exe"];
+/// Bounded contention wait shared by real `update-restore.lock` takers so brief non-blocking
+/// probes (`gate_contended`, `rollback_active`) cannot cause false refusals.
+pub(crate) const UPDATE_RESTORE_RETRY_WAIT: Duration = Duration::from_millis(500);
+const UPDATE_RESTORE_RETRY_STEP: Duration = Duration::from_millis(15);
 
 /// Bounded metadata reads for installed checksum lists and detached signatures.
 pub(crate) fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, String> {
@@ -102,6 +107,12 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|_| "release file cannot be saved".into())
 }
 
+/// Non-blocking gate acquisition for `update-restore.lock` and release/install locks.
+///
+/// Lock order: for any blocking/retrying taker, `update-restore.lock` precedes
+/// `update-alert.lock` (`update::handover_gate` and `handover` never acquire `update-alert.lock`
+/// before or while acquiring `update-restore.lock`). Non-blocking probes (`gate_contended`,
+/// `update::rollback_active`) use `try_lock` only and never wait on either lock.
 pub(crate) fn installation_gate(lock: &Path) -> Result<fs::File, String> {
     directory(lock.parent().ok_or("release gate has no directory")?)?;
     if fs::symlink_metadata(lock)
@@ -115,9 +126,52 @@ pub(crate) fn installation_gate(lock: &Path) -> Result<fs::File, String> {
             _ => "release install gate is redirected",
         },
     )?;
-    gate.try_lock()
-        .map_err(|_| "another release installation or restore is running")?;
+    gate.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => "another release installation or restore is running",
+        fs::TryLockError::Error(_) => "release install gate unavailable",
+    })?;
+    if crate::guarded_file::file_link_count(&gate).ok() != Some(1) {
+        return Err("release install gate is redirected".into());
+    }
     Ok(gate)
+}
+
+/// Retry `attempt` in `UPDATE_RESTORE_RETRY_STEP` (15 ms) increments up to `wait` only when it
+/// fails with `busy_error`. Any other error fails closed immediately without sleeping.
+pub(crate) fn retry_on_busy_error<T>(
+    wait: Duration,
+    busy_error: &str,
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match attempt() {
+            Err(error) if error == busy_error => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                std::thread::sleep(UPDATE_RESTORE_RETRY_STEP.min(deadline - now));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Acquire `installation_gate` with bounded retry (15 ms steps up to `wait`) on genuine lock
+/// contention only (`"another release installation or restore is running"`). Redirect, hard-link,
+/// and I/O errors fail closed immediately without sleeping.
+///
+/// Preserves lock ordering: `update-restore.lock` precedes `update-alert.lock`.
+pub(crate) fn installation_gate_with_retry(
+    lock: &Path,
+    wait: Duration,
+) -> Result<fs::File, String> {
+    retry_on_busy_error(
+        wait,
+        "another release installation or restore is running",
+        || installation_gate(lock),
+    )
 }
 
 /// Every ancestor of `path` exists as a plain directory (no link or reparse point). Unlike
@@ -267,5 +321,62 @@ mod gate_claim_tests {
             "a lock under a redirected parent directory is not contention"
         );
         drop(held);
+    }
+
+    #[test]
+    fn installation_gate_refuses_hard_linked_lock() {
+        let scratch = Scratch::new("hard-link");
+        let dir = &scratch.0;
+        let victim = dir.join("victim.dat");
+        fs::write(&victim, b"victim-release").unwrap();
+        let lock = dir.join("gate.lock");
+        fs::hard_link(&victim, &lock).unwrap();
+
+        let err = installation_gate(&lock).unwrap_err();
+        assert_eq!(err, "release install gate is redirected");
+        assert!(!gate_contended(&lock));
+
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-release");
+        let probe = fs::File::open(&victim).unwrap();
+        assert!(probe.try_lock().is_ok());
+    }
+
+    #[test]
+    fn installation_gate_with_retry_retries_contention_only_and_never_retries_hard_link() {
+        let scratch = Scratch::new("retry-gate");
+        let dir = &scratch.0;
+        let lock = dir.join("gate.lock");
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder_path = lock.clone();
+        let holder = std::thread::spawn(move || {
+            let gate = installation_gate(&holder_path).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            drop(gate);
+        });
+        locked_rx.recv().unwrap();
+        let acquired = installation_gate_with_retry(&lock, UPDATE_RESTORE_RETRY_WAIT)
+            .expect("brief contention must succeed within retry window");
+        holder.join().unwrap();
+
+        let started = Instant::now();
+        let err = installation_gate_with_retry(&lock, Duration::from_millis(90)).unwrap_err();
+        assert_eq!(err, "another release installation or restore is running");
+        assert!(started.elapsed() >= Duration::from_millis(75));
+        drop(acquired);
+
+        let _ = fs::remove_file(&lock);
+        let victim = dir.join("victim.dat");
+        fs::write(&victim, b"victim-release").unwrap();
+        fs::hard_link(&victim, &lock).unwrap();
+        let started = Instant::now();
+        let err = installation_gate_with_retry(&lock, UPDATE_RESTORE_RETRY_WAIT).unwrap_err();
+        assert_eq!(err, "release install gate is redirected");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "hard-linked gate must fail immediately without retry: {:?}",
+            started.elapsed()
+        );
     }
 }

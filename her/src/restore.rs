@@ -358,10 +358,22 @@ pub fn preview(
 }
 
 /// The same persistent gate must span every update and restore, including health/rollback.
+/// Retries genuine lock contention (`"runtime file is already locked"`) up to
+/// `UPDATE_RESTORE_RETRY_WAIT`; non-lock errors (such as `"runtime path is unavailable"` for
+/// hard-linked or redirected lock paths) fail closed immediately without masking or retrying.
 pub fn operation_gate(context: &RuntimeContext) -> Result<File, String> {
-    context
-        .open_locked_file(RuntimeArea::Data, "locks/update-restore.lock")
-        .map_err(|_| "an update or another restore is running".into())
+    crate::release_store::retry_on_busy_error(
+        crate::release_store::UPDATE_RESTORE_RETRY_WAIT,
+        "runtime file is already locked",
+        || context.open_locked_file(RuntimeArea::Data, "locks/update-restore.lock"),
+    )
+    .map_err(|error| {
+        if error == "runtime file is already locked" {
+            "an update or another restore is running".into()
+        } else {
+            error
+        }
+    })
 }
 
 /// Persistent OS gate protecting `memory.db` and chat-tool `settings.db`/`config.json`
@@ -1184,7 +1196,7 @@ fn reconcile_conversations(context: &RuntimeContext) -> Result<(), String> {
         }
     }
     let turns = turn_ledger::read_turns(context)?;
-    let outbox = crate::send_outbox::read_records(context);
+    let outbox = crate::send_outbox::read_records_waiting(context);
     for (id, key, _, _) in unfinished {
         let turn = turns
             .iter()
@@ -3959,6 +3971,55 @@ mod tests {
         assert!(
             gate_free.load(Ordering::SeqCst),
             "settings::restore_gate must be released before restore_live_snapshot waits on conversations.db"
+        );
+    }
+
+    #[test]
+    fn issue106_operation_gate_retries_brief_contention_and_fails_immediately_on_hard_link() {
+        let f = Fixture::new();
+        let context = f.context();
+
+        // Brief (~60ms) hold on update-restore.lock must succeed within retry window.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let ctx_holder = context.clone();
+        let holder = std::thread::spawn(move || {
+            let gate = ctx_holder
+                .open_locked_file(RuntimeArea::Data, "locks/update-restore.lock")
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            drop(gate);
+        });
+        locked_rx.recv().unwrap();
+        let gate = operation_gate(&context)
+            .expect("brief probe contention must not refuse restore operation_gate");
+        holder.join().unwrap();
+        drop(gate);
+
+        // Persistent hold (>500ms) refuses with the operation contention error.
+        let held = context
+            .open_locked_file(RuntimeArea::Data, "locks/update-restore.lock")
+            .unwrap();
+        let started = Instant::now();
+        let err = operation_gate(&context).unwrap_err();
+        assert_eq!(err, "an update or another restore is running");
+        assert!(started.elapsed() >= Duration::from_millis(450));
+        drop(held);
+
+        // Hard-linked lock must fail immediately with non-lock error (never masked or retried).
+        let locks_dir = context.data_dir().join("locks");
+        let lock_file = locks_dir.join("update-restore.lock");
+        let _ = fs::remove_file(&lock_file);
+        let victim = context.data_dir().join("victim.dat");
+        fs::write(&victim, b"victim").unwrap();
+        fs::hard_link(&victim, &lock_file).unwrap();
+        let started = Instant::now();
+        let err = operation_gate(&context).unwrap_err();
+        assert_eq!(err, "runtime path is unavailable");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "hard-link refusal must not retry: {:?}",
+            started.elapsed()
         );
     }
 

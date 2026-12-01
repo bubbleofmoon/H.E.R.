@@ -10,9 +10,19 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn current_start_stamp() -> u64 {
+    static START: OnceLock<u64> = OnceLock::new();
+    *START.get_or_init(|| {
+        crate::process_identity::current_identity()
+            .map(|identity| identity.start)
+            .unwrap_or(0)
+    })
+}
 
 #[cfg(test)]
 thread_local! {
@@ -89,6 +99,48 @@ impl From<GateError> for io::Error {
 /// Open a lock/gate file read-write without truncation, refusing links and non-files.
 /// The caller takes the OS lock and keeps the handle; gates are never replaced or unlinked.
 pub(crate) fn open_gate(path: &Path, gate: Gate) -> Result<File, GateError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() || is_link(&meta) {
+                return Err(GateError::Redirected);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(GateError::Unsafe);
+                }
+                // SAFETY: geteuid has no preconditions.
+                if gate == Gate::Private
+                    && (meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0)
+                {
+                    return Err(GateError::Unsafe);
+                }
+            }
+            #[cfg(windows)]
+            {
+                let mut ro_options = OpenOptions::new();
+                ro_options.read(true);
+                no_follow(&mut ro_options);
+                match ro_options.open(path) {
+                    Ok(ro) => {
+                        let ro_meta = ro.metadata().map_err(GateError::Open)?;
+                        if !ro_meta.is_file() || is_link(&ro_meta) {
+                            return Err(GateError::Redirected);
+                        }
+                        if file_link_count(&ro).map_err(GateError::Open)? != 1 {
+                            return Err(GateError::Unsafe);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(GateError::Open(error)),
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(GateError::Open(error)),
+    }
+
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -106,14 +158,14 @@ pub(crate) fn open_gate(path: &Path, gate: Gate) -> Result<File, GateError> {
     if !metadata.is_file() || is_link(&metadata) {
         return Err(GateError::Redirected);
     }
+    if file_link_count(&file).map_err(GateError::Open)? != 1 {
+        return Err(GateError::Unsafe);
+    }
     #[cfg(unix)]
     if gate == Gate::Private {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid has no preconditions.
-        if metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.nlink() != 1
-            || metadata.mode() & 0o077 != 0
-        {
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
             return Err(GateError::Unsafe);
         }
     }
@@ -228,8 +280,9 @@ pub(crate) fn stage_with(
         .ok_or_else(|| Failure::Refused("guarded file has no name".into()))?
         .to_string_lossy();
     let temp = folder(target).join(format!(
-        ".{name}.{}.{}.tmp",
+        ".{name}.her-tmp.{}.{}.{}.tmp",
         std::process::id(),
+        current_start_stamp(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let mut file = open(&temp).map_err(io_failure("temp/create"))?;
@@ -482,18 +535,83 @@ pub(crate) fn publish_atomic_with(
     stage_with(target, input, open)?.commit(before_each)
 }
 
+fn parse_her_temp_name(name: &str) -> Option<(u32, u64)> {
+    let inner = name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (target_name, rest) = inner.rsplit_once(".her-tmp.")?;
+    if target_name.is_empty() {
+        return None;
+    }
+    let mut parts = rest.split('.');
+    let pid_str = parts.next()?;
+    let start_str = parts.next()?;
+    let seq_str = parts.next()?;
+    if parts.next().is_some()
+        || [pid_str, start_str, seq_str]
+            .iter()
+            .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let pid = pid_str.parse::<u32>().ok()?;
+    let start = start_str.parse::<u64>().ok()?;
+    let _seq = seq_str.parse::<u64>().ok()?;
+    Some((pid, start))
+}
+
+/// Remove stale HER atomic-write temporary files in `dir` whose owning process has exited.
+pub(crate) fn sweep_stale_temps(dir: &Path) -> usize {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if !dir_meta.is_dir() || is_link(&dir_meta) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some((pid, start)) = parse_her_temp_name(name) else {
+            continue;
+        };
+        if pid == 0 || start == 0 {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || is_link(&meta) {
+            continue;
+        }
+        match crate::process_identity::check_liveness(pid, start) {
+            crate::process_identity::Liveness::Gone
+            | crate::process_identity::Liveness::Mismatch(_) => {
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+            crate::process_identity::Liveness::Matches
+            | crate::process_identity::Liveness::Unknown(_) => {}
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = crate::install_root::development_root(std::env::temp_dir().join(format!(
-            "her-guarded-{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(name: &str) -> tempfile::TempDir {
+        let base = crate::install_root::development_root(std::env::temp_dir());
+        tempfile::Builder::new()
+            .prefix(&format!("her-guarded-{name}-"))
+            .tempdir_in(base)
+            .unwrap()
     }
 
     fn temps(dir: &Path) -> Vec<String> {
@@ -520,7 +638,8 @@ mod tests {
 
     #[test]
     fn write_atomic_syncs_the_file_then_replaces_then_syncs_the_folder() {
-        let dir = temp_dir("order");
+        let _dir = temp_dir("order");
+        let dir = _dir.path();
         let path = dir.join("state.json");
         fs::write(&path, b"old").unwrap();
         let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -533,13 +652,13 @@ mod tests {
         drop(hook);
         assert_eq!(*steps.borrow(), ["temp/sync", "leaf/replace", "dir/sync"]);
         assert_eq!(fs::read(&path).unwrap(), b"new");
-        assert!(temps(&dir).is_empty());
-        let _ = fs::remove_dir_all(dir);
+        assert!(temps(dir).is_empty());
     }
 
     #[test]
     fn a_failed_file_sync_keeps_the_old_file_and_no_temp() {
-        let dir = temp_dir("file-sync");
+        let _dir = temp_dir("file-sync");
+        let dir = _dir.path();
         let path = dir.join("state.json");
         fs::write(&path, b"old").unwrap();
         let hook = Hook::set(|step| {
@@ -553,13 +672,13 @@ mod tests {
         drop(hook);
         assert_eq!(error.class(), "temp/sync", "{error}");
         assert_eq!(fs::read(&path).unwrap(), b"old");
-        assert!(temps(&dir).is_empty());
-        let _ = fs::remove_dir_all(dir);
+        assert!(temps(dir).is_empty());
     }
 
     #[test]
     fn a_failed_folder_sync_is_reported_after_publication() {
-        let dir = temp_dir("dir-sync");
+        let _dir = temp_dir("dir-sync");
+        let dir = _dir.path();
         let path = dir.join("state.json");
         fs::write(&path, b"old").unwrap();
         let hook = Hook::set(|step| {
@@ -577,25 +696,26 @@ mod tests {
             b"new",
             "the replacement is already published"
         );
-        assert!(temps(&dir).is_empty());
-        let _ = fs::remove_dir_all(dir);
+        assert!(temps(dir).is_empty());
     }
 
     #[test]
     fn a_directory_target_is_refused() {
-        let dir = temp_dir("dir-target");
+        let _dir = temp_dir("dir-target");
+        let dir = _dir.path();
         fs::create_dir(dir.join("state.json")).unwrap();
         let error = write_atomic(&dir.join("state.json"), b"new").unwrap_err();
         assert_eq!(error.class(), "refused", "{error}");
-        assert!(temps(&dir).is_empty());
-        let _ = fs::remove_dir_all(dir);
+        assert!(temps(dir).is_empty());
     }
 
     #[cfg(unix)]
     #[test]
     fn a_linked_target_is_refused_and_its_target_left_alone() {
-        let dir = temp_dir("linked");
-        let outside_dir = temp_dir("linked-outside");
+        let _dir = temp_dir("linked");
+        let dir = _dir.path();
+        let _outside_dir = temp_dir("linked-outside");
+        let outside_dir = _outside_dir.path();
         let outside = outside_dir.join("real.json");
         fs::write(&outside, b"outside").unwrap();
         let path = dir.join("state.json");
@@ -607,16 +727,15 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read(&outside).unwrap(), b"outside");
-        assert!(temps(&dir).is_empty());
-        let _ = fs::remove_dir_all(dir);
-        let _ = fs::remove_dir_all(outside_dir);
+        assert!(temps(dir).is_empty());
     }
 
     #[cfg(unix)]
     #[test]
     fn gates_refuse_links_and_private_gates_refuse_shared_inodes() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("gates");
+        let _dir = temp_dir("gates");
+        let dir = _dir.path();
         let gate = dir.join("a.lock");
         assert!(
             matches!(open_gate(&gate, Gate::Existing), Err(GateError::Open(e)) if e.kind() == io::ErrorKind::NotFound)
@@ -640,14 +759,14 @@ mod tests {
             open_gate(&private, Gate::Private),
             Err(GateError::Unsafe)
         ));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_private_gate_refuses_a_group_or_world_accessible_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("private-mode");
+        let _dir = temp_dir("private-mode");
+        let dir = _dir.path();
         let gate = dir.join("mode.lock");
         fs::write(&gate, b"").unwrap();
         fs::set_permissions(&gate, fs::Permissions::from_mode(0o644)).unwrap();
@@ -657,14 +776,15 @@ mod tests {
         ));
         fs::set_permissions(&gate, fs::Permissions::from_mode(0o600)).unwrap();
         open_gate(&gate, Gate::Private).unwrap();
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_target_replaced_by_a_link_after_staging_is_refused_at_commit() {
-        let dir = temp_dir("commit-link");
-        let outside_dir = temp_dir("commit-link-outside");
+        let _dir = temp_dir("commit-link");
+        let dir = _dir.path();
+        let _outside_dir = temp_dir("commit-link-outside");
+        let outside_dir = _outside_dir.path();
         let outside = outside_dir.join("real.json");
         fs::write(&outside, b"outside").unwrap();
         let path = dir.join("state.json");
@@ -688,14 +808,13 @@ mod tests {
             "the link target is untouched"
         );
         assert!(!temp.exists(), "the staged temporary file is removed");
-        assert!(temps(&dir).is_empty());
-        let _ = fs::remove_dir_all(dir);
-        let _ = fs::remove_dir_all(outside_dir);
+        assert!(temps(dir).is_empty());
     }
 
     #[test]
     fn a_before_each_refusal_is_not_retried_and_leaves_no_temp() {
-        let dir = temp_dir("before-each");
+        let _dir = temp_dir("before-each");
+        let dir = _dir.path();
         let path = dir.join("state.json");
         fs::write(&path, b"old").unwrap();
         let staged = stage(&path, &mut &b"new"[..], None).unwrap();
@@ -709,27 +828,27 @@ mod tests {
         assert_eq!(error.class(), "refused", "{error}");
         assert_eq!(calls.get(), 1, "a refusal is never retried");
         assert_eq!(fs::read(&path).unwrap(), b"old");
-        assert!(temps(&dir).is_empty());
-        let _ = fs::remove_dir_all(dir);
+        assert!(temps(dir).is_empty());
     }
 
     #[cfg(windows)]
     #[test]
     fn a_reader_that_allows_deletion_does_not_block_replacement() {
-        let dir = temp_dir("shared-reader");
+        let _dir = temp_dir("shared-reader");
+        let dir = _dir.path();
         let path = dir.join("state.json");
         fs::write(&path, b"old").unwrap();
         let reader = File::open(&path).unwrap();
         write_atomic(&path, b"new").unwrap();
         drop(reader);
         assert_eq!(fs::read(&path).unwrap(), b"new");
-        assert!(temps(&dir).is_empty());
-        let _ = fs::remove_dir_all(dir);
+        assert!(temps(dir).is_empty());
     }
 
     #[test]
     fn ensure_and_is_plain_directory_create_and_verify_folders() {
-        let dir = temp_dir("plain-dir");
+        let _dir = temp_dir("plain-dir");
+        let dir = _dir.path();
         let nested = dir.join("a").join("b");
         assert!(!is_plain_directory(&nested));
         ensure_plain_directory(&nested).unwrap();
@@ -739,12 +858,12 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         assert!(ensure_plain_directory(&file.join("child")).is_err());
         assert!(!is_plain_directory(&file.join("child")));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn open_and_read_bounded_no_follow_handles_missing_oversized_and_publish() {
-        let dir = temp_dir("bounded-read");
+        let _dir = temp_dir("bounded-read");
+        let dir = _dir.path();
         let missing = dir.join("missing.bin");
         assert!(open_no_follow_regular(&missing, true).unwrap().is_none());
         assert!(read_bounded_no_follow(&missing, 16, true)
@@ -765,13 +884,13 @@ mod tests {
         );
         let oversized = read_bounded_no_follow(&target, 10, true).unwrap_err();
         assert_eq!(oversized.kind(), io::ErrorKind::InvalidData);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn open_no_follow_regular_refuses_symlinks_and_shared_hard_links() {
-        let dir = temp_dir("no-follow-unix");
+        let _dir = temp_dir("no-follow-unix");
+        let dir = _dir.path();
         let real = dir.join("real.txt");
         fs::write(&real, b"secret").unwrap();
         let sym = dir.join("sym.txt");
@@ -781,6 +900,162 @@ mod tests {
         fs::hard_link(&real, &alias).unwrap();
         assert!(open_no_follow_regular(&real, false).unwrap().is_some());
         assert!(open_no_follow_regular(&real, true).is_err());
-        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_gate_refuses_hard_linked_file_across_variants() {
+        let _dir = temp_dir("gate-hard-link");
+        let dir = _dir.path();
+        let victim = dir.join("victim.dat");
+        fs::write(&victim, b"victim-data").unwrap();
+        let gate = dir.join("gate.lock");
+        fs::hard_link(&victim, &gate).unwrap();
+
+        for variant in [Gate::Create, Gate::Existing, Gate::Private] {
+            let err = open_gate(&gate, variant).unwrap_err();
+            assert!(
+                matches!(err, GateError::Unsafe),
+                "expected GateError::Unsafe for {variant:?}, got {err:?}"
+            );
+        }
+
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-data");
+        let probe = File::open(&victim).unwrap();
+        assert!(probe.try_lock().is_ok());
+        drop(probe);
+
+        let private = dir.join("private.lock");
+        drop(open_gate(&private, Gate::Private).unwrap());
+        fs::hard_link(&private, dir.join("private-alias.lock")).unwrap();
+        assert!(matches!(
+            open_gate(&private, Gate::Private),
+            Err(GateError::Unsafe)
+        ));
+    }
+
+    #[test]
+    fn stage_uses_her_tmp_pid_start_seq_naming() {
+        let _dir = temp_dir("stage-name");
+        let dir = _dir.path();
+        let target = dir.join("state.json");
+        let staged = stage(&target, &mut &b"hello"[..], None).unwrap();
+        let temp_name = staged
+            .temp()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(temp_name.starts_with(".state.json.her-tmp."));
+        assert!(temp_name.ends_with(".tmp"));
+        let me = crate::process_identity::current_identity().unwrap();
+        let parsed = parse_her_temp_name(&temp_name).expect("staged temp name must parse");
+        assert_eq!(parsed, (me.pid, me.start));
+    }
+
+    #[test]
+    fn sweep_stale_temps_removes_dead_pid_temps_and_preserves_live_non_her_and_links() {
+        let _dir = temp_dir("sweep-stale");
+        let dir = _dir.path();
+        let _outside = temp_dir("sweep-outside");
+        let outside = _outside.path();
+        let outside_keep = outside.join("keep.txt");
+        fs::write(&outside_keep, b"keep").unwrap();
+
+        let me = crate::process_identity::current_identity().expect("own process identity");
+        let mut child =
+            crate::subprocess::command_without_console(std::env::current_exe().unwrap())
+                .arg("--help")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+
+        let dead_temp = dir.join(format!(".state.json.her-tmp.{dead_pid}.{}.0.tmp", me.start));
+        let mismatch_temp = dir.join(format!(
+            ".state.json.her-tmp.{}.{}.1.tmp",
+            me.pid,
+            me.start.wrapping_add(1).max(1)
+        ));
+        let live_temp = dir.join(format!(".state.json.her-tmp.{}.{}.2.tmp", me.pid, me.start));
+        let zero_start_temp = dir.join(format!(".state.json.her-tmp.{dead_pid}.0.3.tmp"));
+        let non_her_temp = dir.join(format!(".state.json.{dead_pid}.0.tmp"));
+        let plain_temp = dir.join("other.tmp");
+        let empty_name_temp = dir.join(format!(".her-tmp.{dead_pid}.{}.4.tmp", me.start));
+
+        for path in [
+            &dead_temp,
+            &mismatch_temp,
+            &live_temp,
+            &zero_start_temp,
+            &non_her_temp,
+            &plain_temp,
+            &empty_name_temp,
+        ] {
+            fs::write(path, b"tmp").unwrap();
+        }
+
+        let linked_entry = dir.join(format!(".linked.her-tmp.{dead_pid}.{}.5.tmp", me.start));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_keep, &linked_entry).unwrap();
+        #[cfg(windows)]
+        {
+            let out = crate::subprocess::command_without_console("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&linked_entry)
+                .arg(outside)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "mklink /J entry failed: {out:?}");
+        }
+
+        let removed = sweep_stale_temps(dir);
+        assert_eq!(
+            removed, 2,
+            "expected dead-pid and mismatched-start temps removed"
+        );
+        assert!(!dead_temp.exists(), "dead-pid HER temp must be removed");
+        assert!(
+            !mismatch_temp.exists(),
+            "mismatched-start HER temp must be removed"
+        );
+        assert!(live_temp.exists(), "live-pid HER temp must be preserved");
+        assert!(
+            zero_start_temp.exists(),
+            "start==0 HER temp must fail closed"
+        );
+        assert!(non_her_temp.exists(), "non-HER .tmp must be preserved");
+        assert!(plain_temp.exists(), "plain .tmp must be preserved");
+        assert!(
+            empty_name_temp.exists(),
+            "empty-target-name .tmp must be preserved"
+        );
+        assert!(
+            fs::symlink_metadata(&linked_entry).is_ok(),
+            "symlink/reparse temp entry must be preserved"
+        );
+        assert_eq!(fs::read(&outside_keep).unwrap(), b"keep");
+
+        // Passing a symlink/junction directory to sweep_stale_temps must refuse and return 0.
+        let outside_stale = outside.join(format!(".target.her-tmp.{dead_pid}.{}.6.tmp", me.start));
+        fs::write(&outside_stale, b"stale").unwrap();
+        let linked_dir = dir.join("linked-dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside, &linked_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let out = crate::subprocess::command_without_console("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&linked_dir)
+                .arg(outside)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "mklink /J dir failed: {out:?}");
+        }
+        assert_eq!(sweep_stale_temps(&linked_dir), 0);
+        assert!(outside_stale.exists());
     }
 }

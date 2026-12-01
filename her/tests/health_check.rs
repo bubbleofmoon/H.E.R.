@@ -467,7 +467,6 @@ impl Rig {
             "backup",
             "memory-backup",
             "memory-restore-test",
-            "upstream-check",
         ] {
             tasks[task] = json!({"enabled":false});
         }

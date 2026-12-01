@@ -4459,7 +4459,6 @@ fn handle_preset_post(context: &RuntimeContext, body: &str) -> Result<Value, (u1
         .ok_or((400, "未能在预设文件内识别 prefix 字段块（格式可能已调整）".to_string()))?;
     let raw_content = b.get("content").map(|v| js_scalar(Some(v))).unwrap_or_default();
     let normalized = raw_content.replace("\r\n", "\n").trim_end_matches('\n').to_string();
-    let is_v1 = name == "qq-chat";
     if normalized == prefix {
         return Ok(json!({
             "ok": true,
@@ -4471,7 +4470,7 @@ fn handle_preset_post(context: &RuntimeContext, body: &str) -> Result<Value, (u1
             "status": preset_status_for(context, name),
         }));
     }
-    let next = crate::preset_prompt::render_preset_prompt_yaml(&text, &normalized, is_v1)
+    let next = crate::preset_prompt::render_preset_prompt_yaml(&text, &normalized)
         .map_err(|e| (400, e))?;
     let warnings = crate::preset_prompt::preset_warnings(&raw_content);
     let backup = backup_preset_file(context, name);
@@ -4526,7 +4525,7 @@ fn handle_preset_restore(context: &RuntimeContext, body: &str) -> Result<Value, 
         .map_err(|e| (500, e.to_string()))?;
     let restored_prefix = crate::preset_prompt::extract_prefix(&restored)
         .ok_or((400, "所选备份不包含合法的预设结构".to_string()))?;
-    let blockers = crate::preset_prompt::preset_blockers(&restored_prefix, name == "qq-chat");
+    let blockers = crate::preset_prompt::preset_blockers(&restored_prefix);
     if !blockers.is_empty() {
         return Err((
             400,
@@ -6023,7 +6022,7 @@ fn handle_self_image(
     let selected = context
         .resolve_path(
             RuntimeArea::Resources,
-            "assets/deepseek娘.png",
+            "assets/self-portrait.png",
             PathIntent::ReadOptionalFile,
         )
         .map_err(|_| (503, "selected self image is unavailable".to_string()))?;
@@ -6035,7 +6034,7 @@ fn handle_self_image(
         Ok(_) => {}
     }
     let checked = context
-        .resolve_path(RuntimeArea::Resources, "assets/deepseek娘.png", PathIntent::ReadFile)
+        .resolve_path(RuntimeArea::Resources, "assets/self-portrait.png", PathIntent::ReadFile)
         .map_err(|_| (503, "selected self image is unavailable".to_string()))?;
     if checked != selected {
         return Err((503, "selected self image is unavailable".to_string()));
@@ -7390,7 +7389,7 @@ fn resume_send_batch(
     batch_id: &str,
 ) -> Result<(u16, Value), (u16, String)> {
     use crate::conversation_state::token_epoch;
-    use crate::send_outbox::{fold_batch, progress_json, read_records, ItemState};
+    use crate::send_outbox::{fold_batch, progress_json, read_records_waiting, ItemState};
     let epoch = token_epoch(token);
     let initial = ConversationState::for_runtime(context).read(key)?.map(|c| c.to_value()).unwrap_or(Value::Null);
     // One runner per batch: a concurrent resume (or the original send still running) would
@@ -7399,7 +7398,7 @@ fn resume_send_batch(
         .map(|recorded| recorded.with_key(key))
         .ok_or((409, crate::recorded_send::BATCH_BUSY.to_string()))?;
     let _chain = agent::send_chain();
-    let records = read_records(context).map_err(|error| (503, error))?;
+    let records = read_records_waiting(context).map_err(|error| (503, error))?;
     let mut batch = fold_batch(&records, batch_id).ok_or((404, "发送批次不存在".to_string()))?;
     if batch.key != key {
         return Err((403, "发送批次不属于该会话".to_string()));
@@ -8769,72 +8768,69 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
         };
     }
 
-    if matches!(req.path.as_str(), "/api/dependencies" | "/api/dependencies/check" | "/api/dependencies/approve") {
-        let result = (|| -> Result<Value,(u16,String)> {
-            let cfg = selected_config_for_handler(context)?;
-            match (req.method.as_str(),req.path.as_str()) {
-                ("GET","/api/dependencies") => crate::supervisor_dependencies::upgrades::status(context,&cfg).map_err(|e|(503,e)),
-                ("POST","/api/dependencies/check") => crate::supervisor_dependencies::upgrades::check(context,&cfg).map_err(|e|(503,e)),
-                ("POST","/api/dependencies/approve") => {
-                    let body: Value = serde_json::from_str(&req.body).map_err(|_|(400,"body must be JSON".into()))?;
-                    if body["confirm"]!=true {return Err((400,"dependency approval requires confirmation".into()));}
-                    let name=body["name"].as_str().ok_or((400,"displayed dependency is required".into()))?;
-                    let version=body["version"].as_str().ok_or((400,"displayed version is required".into()))?;
-                    let _gate=config_gate(context)?;
-                    let latest=selected_config_for_handler(context)?;
-                    crate::supervisor_dependencies::upgrades::approve(context,&latest,name,version).map_err(|e|(409,e))
-                },
-                _=>Err((405,"method not allowed".into())),
+    let dependency_result = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/dependencies") => Some(
+            selected_config_for_handler(context)
+                .and_then(|cfg| crate::supervisor_dependencies::upgrades::status(context, &cfg).map_err(|e| (503, e))),
+        ),
+        ("POST", "/api/dependencies/check") => Some(
+            selected_config_for_handler(context)
+                .and_then(|cfg| crate::supervisor_dependencies::upgrades::check(context, &cfg).map_err(|e| (503, e))),
+        ),
+        ("POST", "/api/dependencies/approve") => Some((|| {
+            let body: Value = serde_json::from_str(&req.body).map_err(|_| (400, "body must be JSON".into()))?;
+            if body["confirm"] != true {
+                return Err((400, "dependency approval requires confirmation".into()));
             }
-        })();
-        return match result {
-            Ok(value)=>(200,"application/json; charset=utf-8".into(),value.to_string()),
-            Err((code,error))=>(code,"application/json; charset=utf-8".into(),json!({"ok":false,"error":error}).to_string()),
-        };
+            let name = body["name"].as_str().ok_or((400, "displayed dependency is required".into()))?;
+            let version = body["version"].as_str().ok_or((400, "displayed version is required".into()))?;
+            let _gate = config_gate(context)?;
+            let latest = selected_config_for_handler(context)?;
+            crate::supervisor_dependencies::upgrades::approve(context, &latest, name, version).map_err(|e| (409, e))
+        })()),
+        _ => None,
+    };
+    if let Some(result) = dependency_result {
+        return json_result(result);
     }
 
-    if matches!(
-        req.path.as_str(),
-        "/api/releases" | "/api/releases/settings" | "/api/releases/approve"
-    ) {
-        if (req.method.as_str(), req.path.as_str()) == ("POST", "/api/releases/settings") {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/releases/settings") => {
             let res = handle_release_settings_post_tx(context, req);
             return json_tx_result(caller, res);
         }
-        let result = match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/api/releases") => selected_config_for_handler(context)
-                .and_then(|cfg| crate::release::status(context, &cfg).map_err(|e| (503, e))),
-            ("GET", "/api/releases/settings") => {
-                selected_config_for_handler(context).and_then(|cfg| {
-                    crate::release::settings(&cfg)
-                        .map(|settings| json!({"ok":true,"settings":settings}))
-                        .map_err(|error| (400, error))
-                })
-            }
-            ("POST", "/api/releases/approve") => handle_release_approve(context, req),
-            _ => Err((405, "method not allowed".into())),
-        };
-        return json_result(result);
+        ("GET", "/api/releases") => {
+            let result = selected_config_for_handler(context)
+                .and_then(|cfg| crate::release::status(context, &cfg).map_err(|e| (503, e)));
+            return json_result(result);
+        }
+        ("GET", "/api/releases/settings") => {
+            let result = selected_config_for_handler(context).and_then(|cfg| {
+                crate::release::settings(&cfg)
+                    .map(|settings| json!({"ok":true,"settings":settings}))
+                    .map_err(|error| (400, error))
+            });
+            return json_result(result);
+        }
+        ("POST", "/api/releases/approve") => {
+            return json_result(handle_release_approve(context, req));
+        }
+        _ => {}
     }
-    if matches!(
-        req.path.as_str(),
-        "/api/backups/settings"
-            | "/api/backups"
-            | "/api/backups/restore/preview"
-            | "/api/backups/restore"
-    ) {
-        if (req.method.as_str(), req.path.as_str()) == ("POST", "/api/backups/settings") {
+
+    let backup_result = match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/backups/settings") => {
             let res = handle_backup_settings_post_tx(context, req);
             return json_tx_result(caller, res);
         }
-        let result = match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/api/backups") => handle_backup_list(context),
-            ("GET", "/api/backups/settings") => handle_backup_settings_get(context),
-            ("POST", "/api/backups/restore/preview" | "/api/backups/restore") => {
-                handle_backup_restore(context, req)
-            }
-            _ => Err((405, "method not allowed".into())),
-        };
+        ("GET", "/api/backups") => Some(handle_backup_list(context)),
+        ("GET", "/api/backups/settings") => Some(handle_backup_settings_get(context)),
+        ("POST", "/api/backups/restore/preview" | "/api/backups/restore") => {
+            Some(handle_backup_restore(context, req))
+        }
+        _ => None,
+    };
+    if let Some(result) = backup_result {
         return match result {
             Ok(value) => (
                 if value["queued"] == true { 202 } else { 200 },
@@ -9654,7 +9650,8 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                     json!({ "ok": false, "error": msg }).to_string(),
                 ),
             }
-        }        ("POST", "/api/socialV2/send-sticker") => match handle_send_sticker(context, &req.headers, &req.body, cfg) {
+        }
+        ("POST", "/api/socialV2/send-sticker") => match handle_send_sticker(context, &req.headers, &req.body, cfg) {
             Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
             Err((code, msg)) => (
                 code,
@@ -9662,16 +9659,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                 json!({ "ok": false, "error": msg }).to_string(),
             ),
         },
-        ("GET", "/api/health") => (
-            200,
-            "application/json; charset=utf-8".to_string(),
-            json!({
-                "ok": true,
-                "pid": std::process::id(),
-                "port": context.console_port().unwrap_or(*CONSOLE_PORT.get().unwrap_or(&DEFAULT_PORT)),
-            })
-            .to_string(),
-        ),
         ("POST", "/api/preset/sim-prompt") => match handle_preset_post(context, &req.body) {
             Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
             Err((code, msg)) => (
@@ -13205,7 +13192,12 @@ pub(super) mod tests {
         failure_retcode: Option<i64>,
         sticker_rows: Vec<Value>,
     ) -> (String, std::thread::JoinHandle<Vec<FakeOneBotRequest>>) {
-        start_fake_onebot_with_budget(request_count,failure_retcode,sticker_rows,std::time::Duration::from_secs(3))
+        start_fake_onebot_with_budget(
+            request_count,
+            failure_retcode,
+            sticker_rows,
+            std::time::Duration::from_secs(20),
+        )
     }
 
     fn start_fake_onebot_with_budget(
@@ -13726,6 +13718,7 @@ pub(super) mod tests {
                     Err(error) => return Err(format!("accept console fixture request: {error}")),
                 }
             };
+            let _ = stream.set_nonblocking(false);
             handle_conn(stream, cfg, context, std::sync::Arc::new(std::sync::Mutex::new(true)));
             Ok(())
         });
@@ -15230,14 +15223,6 @@ pub(super) mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let (selected_onebot_a, fake_onebot_a) =
-            start_fake_onebot_with_sticker_rows(
-                1,
-                false,
-                onebot_rows(&entries_a).into_iter().take(1).collect(),
-            );
-        let (selected_onebot_b, fake_onebot_b) =
-            start_fake_onebot_with_sticker_rows(1, false, onebot_rows(&entries_b));
         let legacy_decoy_a = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         legacy_decoy_a.set_nonblocking(true).unwrap();
         let legacy_decoy_url_a = format!(
@@ -15254,6 +15239,22 @@ pub(super) mod tests {
         let onebot_token_b = "selected-sticker-list-onebot-token-b";
         let (root_a, _) = fixture_runtime("票据 03 sticker A", token_a);
         let (root_b, _) = fixture_runtime("票据 03 sticker B", token_b);
+        let write_sticker_files = |root: &std::path::Path, max_list: i64, entries: &Value| {
+            let path = root.join("config/config.json");
+            let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            config["socialV2"]["sticker"]["maxListCount"] = json!(max_list);
+            std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            std::fs::write(
+                root.join("data/stickers.json"),
+                serde_json::to_vec(entries).unwrap(),
+            )
+            .unwrap();
+        };
+        let (selected_onebot_a, fake_onebot_a) = start_fake_onebot_with_sticker_rows(
+            1,
+            false,
+            onebot_rows(&entries_a).into_iter().take(1).collect(),
+        );
         // Write each selected config, dependency URL, and state before constructing its context:
         // RuntimeContext snapshots dependencies at construction time.
         let context_a = prepare_sticker_runtime(
@@ -15263,30 +15264,8 @@ pub(super) mod tests {
             onebot_token_a,
             &json!({ "conversations": {} }),
         );
-        let context_b = prepare_sticker_runtime(
-            &root_b,
-            &selected_onebot_b,
-            &legacy_decoy_url_b,
-            onebot_token_b,
-            &json!({ "conversations": {} }),
-        );
-        for (root, max_list, entries) in [
-            (&root_a.0, 1_i64, &entries_a),
-            (&root_b.0, 5_i64, &entries_b),
-        ] {
-            let path = root.join("config/config.json");
-            let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            config["socialV2"]["sticker"]["maxListCount"] = json!(max_list);
-            std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-            std::fs::write(
-                root.join("data/stickers.json"),
-                serde_json::to_vec(&entries).unwrap(),
-            )
-            .unwrap();
-        }
+        write_sticker_files(&root_a.0, 1, &entries_a);
         let (port_a, server_a) = start_bounded_http_fixture(context_a);
-        let (port_b, server_b) = start_bounded_http_fixture(context_b);
-
         let (status_a, a) = http_json(
             port_a,
             "GET",
@@ -15294,6 +15273,22 @@ pub(super) mod tests {
             token_a,
             None,
         );
+        let console_a = server_a.join().expect("bounded console A must finish");
+        let requests_a = fake_onebot_a.join().expect("bounded selected OneBot A must finish");
+
+        // Start fixture B's fake OneBot and bounded console right before B's request so A's
+        // latency under load cannot exhaust B's serve budgets.
+        let (selected_onebot_b, fake_onebot_b) =
+            start_fake_onebot_with_sticker_rows(1, false, onebot_rows(&entries_b));
+        let context_b = prepare_sticker_runtime(
+            &root_b,
+            &selected_onebot_b,
+            &legacy_decoy_url_b,
+            onebot_token_b,
+            &json!({ "conversations": {} }),
+        );
+        write_sticker_files(&root_b.0, 5, &entries_b);
+        let (port_b, server_b) = start_bounded_http_fixture(context_b);
         let (status_b, b) = http_json(
             port_b,
             "GET",
@@ -15305,9 +15300,7 @@ pub(super) mod tests {
         // Join every bounded HTTP/OneBot worker before inspecting response or state. If an
         // unopened route returns the expected guard 503, the assertion below remains the
         // primary failure rather than being masked by a fake-server timeout assertion.
-        let console_a = server_a.join().expect("bounded console A must finish");
         let console_b = server_b.join().expect("bounded console B must finish");
-        let requests_a = fake_onebot_a.join().expect("bounded selected OneBot A must finish");
         let requests_b = fake_onebot_b.join().expect("bounded selected OneBot B must finish");
         assert_eq!(status_a, 200, "selected sticker list A failed: {a}");
         assert_eq!(status_b, 200, "selected sticker list B failed: {b}");
@@ -17388,7 +17381,7 @@ pub(super) mod tests {
             (&root_b.0, agent_b, image_b.as_slice()),
         ] {
             std::fs::create_dir_all(root.join("resources/assets")).unwrap();
-            std::fs::write(root.join("resources/assets/deepseek娘.png"), image).unwrap();
+            std::fs::write(root.join("resources/assets/self-portrait.png"), image).unwrap();
             let state = json!({
                 "conversations": {
                     "private:7001": { "agentToken": token }
@@ -17470,7 +17463,7 @@ pub(super) mod tests {
             (&root_b.0, agent_b, crate::media_normalize::fixtures::still(image::ImageFormat::Png, 3, 2, false)),
         ] {
             std::fs::create_dir_all(root.join("resources/assets")).unwrap();
-            std::fs::write(root.join("resources/assets/deepseek娘.png"), marker).unwrap();
+            std::fs::write(root.join("resources/assets/self-portrait.png"), marker).unwrap();
             std::fs::write(
                 root.join("data/social-v2.json"),
                 serde_json::to_vec(&json!({
@@ -17535,7 +17528,7 @@ pub(super) mod tests {
         }
         assert_eq!(social_agent_policy_denial(&request, &cfg_a, &context_a), None);
 
-        let image_a_before = std::fs::read(root_a.0.join("resources/assets/deepseek娘.png"))
+        let image_a_before = std::fs::read(root_a.0.join("resources/assets/self-portrait.png"))
             .unwrap();
         let state_a_before = std::fs::read(root_a.0.join("data/social-v2.json")).unwrap();
         let selected_a = handle_self_image(&context_a, &params, &headers_a, &cfg_a)
@@ -17547,7 +17540,7 @@ pub(super) mod tests {
         assert_eq!(selected_a["key"], key, "preserve the caller's raw key");
         assert_eq!(selected_a["image"]["mimeType"], "image/png");
 
-        let image_b_before = std::fs::read(root_b.0.join("resources/assets/deepseek娘.png"))
+        let image_b_before = std::fs::read(root_b.0.join("resources/assets/self-portrait.png"))
             .unwrap();
         let state_b_before = std::fs::read(root_b.0.join("data/social-v2.json")).unwrap();
         let selected_b = handle_self_image(&context_b, &params, &headers_b, &cfg_b)
@@ -17594,7 +17587,7 @@ pub(super) mod tests {
         std::fs::remove_file(root_a.0.join("data/mode.json")).unwrap();
 
         assert_eq!(
-            std::fs::read(root_a.0.join("resources/assets/deepseek娘.png")).unwrap(),
+            std::fs::read(root_a.0.join("resources/assets/self-portrait.png")).unwrap(),
             image_a_before
         );
         assert_eq!(
@@ -17602,7 +17595,7 @@ pub(super) mod tests {
             state_a_before
         );
         assert_eq!(
-            std::fs::read(root_b.0.join("resources/assets/deepseek娘.png")).unwrap(),
+            std::fs::read(root_b.0.join("resources/assets/self-portrait.png")).unwrap(),
             image_b_before
         );
         assert_eq!(

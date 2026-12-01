@@ -27,7 +27,7 @@ pub(super) fn admit_in_scope(
     messages: &[String],
     approved_turn: Option<&str>,
 ) -> Result<String, (u16, String)> {
-    use crate::send_outbox::{fold_batch, read_records, ItemState};
+    use crate::send_outbox::{fold_batch, read_records_waiting, ItemState};
     // Re-read after waiting for the send chain; operator edits apply without restarting a turn.
     let fresh = context
         .load_config()
@@ -44,8 +44,8 @@ pub(super) fn admit_in_scope(
     } else {
         wait_usage(context, key, &conv)?
     };
-    let records =
-        read_records(context).map_err(|_| (503, "send guard outbox is unavailable".into()))?;
+    let records = read_records_waiting(context)
+        .map_err(|_| (503, "send guard outbox is unavailable".into()))?;
     let turns = crate::turn_ledger::read_turns(context)
         .map_err(|_| (503, "send guard turn ledger is unavailable".into()))?;
     let current = turns

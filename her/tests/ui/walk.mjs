@@ -393,7 +393,9 @@ export const walks = {
       await drawer.getByPlaceholder('输入新人设名称…').fill('Fixture copy');
       const dup = await click(page, drawer.getByRole('button', { name: '确定复制' }), 'POST', '/api/personas/duplicate');
       state.copy = dup.id;
+      await drawer.getByRole('button', { name: '确定复制' }).waitFor({ state: 'hidden', timeout: 5000 });
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     delete: async ({ page }) => {
       const copyRow = page.getByText('Fixture copy').first();
@@ -725,9 +727,9 @@ export const walks = {
       assert(state.spendData?.summary?.priceTable);
       await usable(page.getByText(/当前计费价目表/).first());
     },
-    'spend-reset': ({ page }) => allowHttpErrors(page, [503], () =>
+    'spend-reset': ({ page }) =>
       clickConfirm(page, page.getByRole('button', { name: '重置用量账本' }),
-        'POST', '/api/tokens/reset', 503, /确认|重置/), '/api/tokens/reset'),
+        'POST', '/api/tokens/reset', 200, /确认|重置/),
   },
 
   settings: {

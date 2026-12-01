@@ -420,7 +420,7 @@ pub fn mutate_for_runtime<T>(
 
 fn acquire_sticker_mutation_gate(context: &RuntimeContext) -> Result<std::fs::File, String> {
     const LOCK_FILE: &str = "locks/stickers.lock";
-    const WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+    const WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
     const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
     let deadline = std::time::Instant::now() + WAIT_BUDGET;
@@ -840,7 +840,7 @@ mod tests {
                     .send(())
                     .map_err(|error| format!("signal A gate ownership: {error}"))?;
                 release_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .recv_timeout(std::time::Duration::from_secs(10))
                     .map_err(|error| format!("wait for A gate release: {error}"))?;
                 Ok(StoreUpdate::Changed(()))
             })
@@ -864,7 +864,7 @@ mod tests {
             });
             let _ = result_b_tx.send((result, started.elapsed()));
         });
-        let busy_while_a_owned = result_b_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let busy_while_a_owned = result_b_rx.recv_timeout(std::time::Duration::from_secs(7));
 
         // Always release and join A before asserting, so a failed observation cannot strand the
         // test thread or race fixture cleanup with an owner that still holds the OS gate.
@@ -873,7 +873,7 @@ mod tests {
         let result_b_after_release = if busy_while_a_owned.is_ok() {
             None
         } else {
-            Some(result_b_rx.recv_timeout(std::time::Duration::from_secs(2)))
+            Some(result_b_rx.recv_timeout(std::time::Duration::from_secs(7)))
         };
         let join_b = update_b.join();
 
@@ -897,9 +897,9 @@ mod tests {
             "B's mutation closure must not run without gate ownership"
         );
         assert!(
-            busy_elapsed >= std::time::Duration::from_millis(250)
-                && busy_elapsed < std::time::Duration::from_secs(2),
-            "B's busy wait was not bounded near the 300 ms gate budget: {busy_elapsed:?}"
+            busy_elapsed >= std::time::Duration::from_millis(4500)
+                && busy_elapsed < std::time::Duration::from_secs(8),
+            "B's busy wait was not bounded near the 5 s gate budget: {busy_elapsed:?}"
         );
 
         mutate_for_runtime(&context_b, |entries| {
@@ -988,11 +988,11 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(result.unwrap_err().contains("already locked"));
         assert!(
-            elapsed >= std::time::Duration::from_millis(250),
+            elapsed >= std::time::Duration::from_millis(4500),
             "elapsed: {elapsed:?}"
         );
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
+            elapsed < std::time::Duration::from_secs(8),
             "elapsed: {elapsed:?}"
         );
     }

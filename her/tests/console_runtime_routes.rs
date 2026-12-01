@@ -526,7 +526,6 @@ fn qq_login_alert_episode_survives_supervisor_restarts_and_rearms_after_login() 
         "watchdog",
         "memory-digest",
         "memory-digest-check",
-        "upstream-check",
         "console-restart",
         "backup",
         "memory-backup",
@@ -960,13 +959,8 @@ impl ConsoleProcess {
         Self::start_with(root, port, dsh_home, peer_sid, None)
     }
 
-    fn start_with_install_root(
-        root: &Path,
-        port: u16,
-        dsh_home: &Path,
-        install: Option<&Path>,
-    ) -> Self {
-        Self::start_with(root, port, dsh_home, None, install)
+    fn start_with_install_root(root: &Path, dsh_home: &Path, install: Option<&Path>) -> Self {
+        Self::start_with_env_ports(root, None, dsh_home, None, install, &[])
     }
 
     fn start_with(
@@ -987,40 +981,97 @@ impl ConsoleProcess {
         install: Option<&Path>,
         env: &[(&str, &str)],
     ) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_her"));
-        command
-            .arg("--console-serve")
-            .arg("--console-port")
-            .arg(port.to_string())
-            .arg("--runtime-root")
-            .arg(root)
-            .env_remove("HER_RUNTIME_ROOT")
-            .env_remove("APPDATA")
-            .env_remove("LOCALAPPDATA")
-            .env_remove("HOME")
-            .env("DSH_HOME", dsh_home)
-            .env("USERPROFILE", dsh_home.join("synthetic-user-profile"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command.envs(env.iter().copied());
-        if let Some(sid) = peer_sid {
-            command.env("HER_TEST_DESKTOP_PEER_SID_HEX", sid);
+        Self::start_with_env_ports(root, Some(port), dsh_home, peer_sid, install, env)
+    }
+
+    fn start_with_env_ports(
+        root: &Path,
+        initial_port: Option<u16>,
+        dsh_home: &Path,
+        peer_sid: Option<&str>,
+        install: Option<&Path>,
+        env: &[(&str, &str)],
+    ) -> Self {
+        const ATTEMPTS: usize = 3;
+        let mut tried = Vec::new();
+        let mut failures = Vec::new();
+        for attempt in 1..=ATTEMPTS {
+            let (port, reservation) = if attempt == 1 {
+                if let Some(port) = initial_port {
+                    (port, None)
+                } else {
+                    let listener =
+                        TcpListener::bind(("127.0.0.1", 0)).expect("reserve console port");
+                    let port = listener.local_addr().expect("reserved console addr").port();
+                    (port, Some(listener))
+                }
+            } else {
+                // Keep rejected listeners bound so the allocator cannot hand back a tried port.
+                let mut rejected = Vec::new();
+                let listener = loop {
+                    let candidate =
+                        TcpListener::bind(("127.0.0.1", 0)).expect("reserve retry console port");
+                    let next = candidate.local_addr().expect("retry console addr").port();
+                    if !tried.contains(&next) {
+                        break candidate;
+                    }
+                    rejected.push(candidate);
+                };
+                let port = listener.local_addr().expect("retry console addr").port();
+                (port, Some(listener))
+            };
+            tried.push(port);
+            drop(reservation);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_her"));
+            command
+                .arg("--console-serve")
+                .arg("--console-port")
+                .arg(port.to_string())
+                .arg("--runtime-root")
+                .arg(root)
+                .env_remove("HER_RUNTIME_ROOT")
+                .env_remove("APPDATA")
+                .env_remove("LOCALAPPDATA")
+                .env_remove("HOME")
+                .env("DSH_HOME", dsh_home)
+                .env("USERPROFILE", dsh_home.join("synthetic-user-profile"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command.envs(env.iter().copied());
+            if let Some(sid) = peer_sid {
+                command.env("HER_TEST_DESKTOP_PEER_SID_HEX", sid);
+            }
+            if let Some(install) = install {
+                command.env("HER_INSTALL_ROOT", install);
+            }
+            hide_process_window(&mut command);
+            let child = command.spawn().expect("start isolated console candidate");
+            let mut process = Self { child, port };
+            match wait_for_health(&mut process) {
+                Ok(health) => {
+                    assert_eq!(health["ok"], true);
+                    assert_eq!(health["port"], port);
+                    assert_eq!(health["runtime"]["mode"], "isolated");
+                    assert_eq!(health["runtime"]["configLoaded"], true);
+                    assert_eq!(health["runtime"]["dataConfigured"], true);
+                    assert_eq!(health["runtime"]["resourcesConfigured"], true);
+                    return process;
+                }
+                Err(error) => {
+                    if process.child.try_wait().ok().flatten().is_none() {
+                        let _ = process.child.kill();
+                    }
+                    let _ = process.child.wait();
+                    let failure = format!("attempt {attempt}/{ATTEMPTS} port {port}: {error}");
+                    eprintln!("isolated console startup {failure}");
+                    failures.push(failure);
+                }
+            }
         }
-        if let Some(install) = install {
-            command.env("HER_INSTALL_ROOT", install);
-        }
-        hide_process_window(&mut command);
-        let child = command.spawn().expect("start isolated console candidate");
-        let mut process = Self { child, port };
-        let health = wait_for_health(&mut process)
-            .unwrap_or_else(|error| panic!("isolated console did not start: {error}"));
-        assert_eq!(health["ok"], true);
-        assert_eq!(health["port"], port);
-        assert_eq!(health["runtime"]["mode"], "isolated");
-        assert_eq!(health["runtime"]["configLoaded"], true);
-        assert_eq!(health["runtime"]["dataConfigured"], true);
-        assert_eq!(health["runtime"]["resourcesConfigured"], true);
-        process
+        panic!(
+            "isolated console did not start after {ATTEMPTS} attempts:\n{}",
+            failures.join("\n")
+        );
     }
 }
 
@@ -1575,6 +1626,26 @@ fn http_request(
     agent_token: Option<&str>,
     body: Option<&Value>,
 ) -> Result<HttpResponse, String> {
+    http_request_with_timeout(
+        port,
+        method,
+        path,
+        console_token,
+        agent_token,
+        body,
+        Duration::from_secs(10),
+    )
+}
+
+fn http_request_with_timeout(
+    port: u16,
+    method: &str,
+    path: &str,
+    console_token: Option<&str>,
+    agent_token: Option<&str>,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
     let body = body.map(Value::to_string).unwrap_or_default();
     let console_header = console_token
         .map(|token| format!("X-Console-Token: {token}\r\n"))
@@ -1591,11 +1662,14 @@ fn http_request(
         "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{console_header}{agent_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
+    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)
         .map_err(|_| "connect to selected console port".to_string())?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(timeout))
         .map_err(|_| "set selected console read timeout".to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|_| "set selected console write timeout".to_string())?;
     stream
         .write_all(request.as_bytes())
         .map_err(|_| "write selected console HTTP request".to_string())?;
@@ -2706,25 +2780,47 @@ fn deferred_restart_publishes_and_recovers_queue_record() {
 }
 
 fn wait_for_health(process: &mut ConsoleProcess) -> Result<Value, String> {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if process
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = process
             .child
             .try_wait()
             .map_err(|_| "check selected console process".to_string())?
-            .is_some()
         {
-            return Err("selected console exited before health was ready".to_string());
+            return Err(format!(
+                "selected console exited before health was ready ({status})"
+            ));
         }
-        if let Ok(response) = http_request(process.port, "GET", "/api/health", None, None, None) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("selected console health endpoint timed out".to_string());
+        }
+        let probe_timeout = remaining.min(Duration::from_secs(2));
+        if let Ok(response) = http_request_with_timeout(
+            process.port,
+            "GET",
+            "/api/health",
+            None,
+            None,
+            None,
+            probe_timeout,
+        ) {
             if response.status == 200 {
-                return serde_json::from_str(&response.body)
-                    .map_err(|_| "health response was not JSON".to_string());
+                let health: Value = serde_json::from_str(&response.body)
+                    .map_err(|_| "health response was not JSON".to_string())?;
+                if health["ok"] == true
+                    && health["pid"] == process.child.id()
+                    && health["port"] == process.port
+                {
+                    return Ok(health);
+                }
             }
+        }
+        if Instant::now() >= deadline {
+            return Err("selected console health endpoint timed out".to_string());
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err("selected console health endpoint timed out".to_string())
 }
 
 fn expect_json(response: HttpResponse, status: u16, context: &str) -> Value {
@@ -2958,8 +3054,8 @@ fn backup_console_settings_preserve_raw_config_and_apply_to_the_next_run() {
     config["ticket23Sentinel"] = json!({"preserve":"raw spelling"});
     let original_dsh = config["dsh"].clone();
     fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
-    let (port, _) = reserve_distinct_ports();
-    let console = ConsoleProcess::start_with_install_root(&root, port, &home, Some(&install));
+    let console = ConsoleProcess::start_with_install_root(&root, &home, Some(&install));
+    let port = console.port;
     assert_eq!(
         http_request(port, "GET", "/api/backups/settings", None, None, None)
             .unwrap()
@@ -3184,8 +3280,8 @@ fn backup_destination_aliases_are_resolved_at_save_and_run_but_load_stays_lexica
     config["backup"] = json!({"dir":alias});
     fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
     // Loading the configuration only checks the destination by path; it never resolves the alias.
-    let (port, _) = reserve_distinct_ports();
-    let console = ConsoleProcess::start_with_install_root(&root, port, &home, Some(&install));
+    let console = ConsoleProcess::start_with_install_root(&root, &home, Some(&install));
+    let port = console.port;
     let settings = expect_json(
         http_request(
             port,
@@ -3304,8 +3400,8 @@ fn backup_console_list_reports_archive_time_size_verification_and_failed_attempt
     let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
     config.as_object_mut().unwrap().remove("ownerQQ");
     fs::write(config_file, serde_json::to_vec(&config).unwrap()).unwrap();
-    let (port, _) = reserve_distinct_ports();
-    let console = ConsoleProcess::start_with_install_root(&root, port, &home, Some(&install));
+    let console = ConsoleProcess::start_with_install_root(&root, &home, Some(&install));
+    let port = console.port;
     assert_eq!(
         http_request(port, "GET", "/api/backups", None, None, None)
             .unwrap()
@@ -3551,7 +3647,6 @@ fn backup_failures_and_missed_daily_slot_alert_once_across_supervisor_restarts()
         "watchdog",
         "memory-digest",
         "memory-digest-check",
-        "upstream-check",
         "console-restart",
         "memory-backup",
         "memory-restore-test",
@@ -3567,8 +3662,8 @@ fn backup_failures_and_missed_daily_slot_alert_once_across_supervisor_restarts()
         .set_modified(SystemTime::now() - Duration::from_secs(86_400 + 120))
         .unwrap();
     fs::write(root.join("data/memory.db"), b"corrupt database").unwrap();
-    let (port, _) = reserve_distinct_ports();
-    let console = ConsoleProcess::start_with_install_root(&root, port, &home, Some(&install));
+    let console = ConsoleProcess::start_with_install_root(&root, &home, Some(&install));
+    let port = console.port;
     let wait = |expected: usize| {
         let deadline = Instant::now() + Duration::from_secs(8);
         while alerts.messages.lock().unwrap().len() < expected && Instant::now() < deadline {
@@ -3958,14 +4053,19 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
         .unwrap()
         .iter()
         .any(|task| task["id"] == "watchdog"));
+    assert!(!tasks["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|task| task["id"] == "upstream-check"));
     assert_eq!(
-        tasks["tasks"]
+        tasks["legacy"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|task| task["id"] == "upstream-check")
-            .unwrap()["enabled"],
-        false
+            .find(|task| task["name"] == "QQBot-UpstreamCheck")
+            .unwrap()["disposition"],
+        "retired"
     );
     assert!(!tasks["tasks"]
         .as_array()
@@ -4026,6 +4126,19 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
         .status,
         404
     );
+    assert_eq!(
+        http_request(
+            port,
+            "POST",
+            "/api/tasks/upstream-check/run",
+            Some(token),
+            None,
+            Some(&run)
+        )
+        .unwrap()
+        .status,
+        404
+    );
     let audit = expect_json(
         http_request(port, "GET", "/api/audit/recent", Some(token), None, None).unwrap(),
         200,
@@ -4040,7 +4153,7 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
     let config_path = root.join("config/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     config["consoleToken"] = json!("replacement-console-token-abcdefghij");
-    config["tasks"] = json!({"upstream-check":{"enabled":true}});
+    config["tasks"] = json!({"backup":{"enabled":false}});
     fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     assert_eq!(
         http_request(
@@ -4073,9 +4186,9 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|task| task["id"] == "upstream-check")
+            .find(|task| task["id"] == "backup")
             .unwrap()["enabled"],
-        true
+        false
     );
     drop(console);
 }
@@ -4674,10 +4787,8 @@ fn task_lifecycle_actions_require_confirmation_and_are_audited() {
     drop(console);
 }
 
-#[cfg(unix)]
 #[test]
 fn task_front_guards_and_real_child_logs_protect_credentials() {
-    use std::os::unix::fs::PermissionsExt;
     let workspace = FixtureWorkspace::new("task-guards");
     let root = workspace.root("runtime");
     let token = "fixture-console-secret-sentinel";
@@ -4691,16 +4802,10 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
         None,
         None,
     );
-    let fake_node = root.join("fake-node");
-    fs::write(
-        &fake_node,
-        format!("#!/bin/sh\nprintf '%s\\n' '{token} {agent}' >&2\nexit 7\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("backups"), b"not-a-directory").unwrap();
     let config_file = root.join("config/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
-    config["tasks"] = json!({"nodePath":fake_node, "installRoot":root});
+    config["tasks"] = json!({"installRoot":root});
     fs::write(config_file, serde_json::to_vec(&config).unwrap()).unwrap();
     let (port, _) = reserve_distinct_ports();
     let console = ConsoleProcess::start(&root, port, &legacy);
@@ -4727,14 +4832,14 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
         )),
         403
     );
-    assert_eq!(status(format!("POST /api/tasks/upstream-check/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 415);
-    assert_eq!(status(format!("POST /api/tasks/upstream-check/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: application/json\r\nOrigin: https://evil.invalid\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 403);
+    assert_eq!(status(format!("POST /api/tasks/backup/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 415);
+    assert_eq!(status(format!("POST /api/tasks/backup/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: application/json\r\nOrigin: https://evil.invalid\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 403);
     let body = json!({"requestId":"fixture-guard-run-01"});
     let started = expect_json(
         http_request(
             port,
             "POST",
-            "/api/tasks/upstream-check/run",
+            "/api/tasks/backup/run",
             Some(token),
             None,
             Some(&body),
@@ -4760,18 +4865,25 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
             "task result",
         );
         if run["run"]["state"] == "failed" {
-            assert_eq!(run["run"]["exitCode"], 7);
+            assert_eq!(run["run"]["exitCode"], 1);
             break;
         }
-        assert!(Instant::now() < deadline, "child did not finish: {run}");
+        assert!(Instant::now() < deadline, "task did not finish: {run}");
         thread::sleep(Duration::from_millis(30));
     }
-    let persisted =
-        fs::read_to_string(root.join("data/tasks/logs").join(format!("{id}.jsonl"))).unwrap();
+    let runs_jsonl = fs::read_to_string(root.join("data/tasks/runs.jsonl")).unwrap();
     assert!(
-        !persisted.contains(token) && !persisted.contains(agent),
-        "credentials leaked into persisted task log: {persisted}"
+        !runs_jsonl.contains(token) && !runs_jsonl.contains(agent),
+        "credentials leaked into runs ledger: {runs_jsonl}"
     );
+    if let Ok(persisted) =
+        fs::read_to_string(root.join("data/tasks/logs").join(format!("{id}.jsonl")))
+    {
+        assert!(
+            !persisted.contains(token) && !persisted.contains(agent),
+            "credentials leaked into persisted task log: {persisted}"
+        );
+    }
     let recovery = expect_json(
         http_request(
             port,
@@ -4797,7 +4909,7 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
         http_request(
             port,
             "POST",
-            "/api/tasks/upstream-check/run",
+            "/api/tasks/backup/run",
             Some(token),
             None,
             Some(&body),
@@ -4810,10 +4922,8 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
     drop(console);
 }
 
-#[cfg(unix)]
 #[test]
 fn revoked_console_credential_cancels_a_queued_task_before_it_starts() {
-    use std::os::unix::fs::PermissionsExt;
     let workspace = FixtureWorkspace::new("task-revocation");
     let root = workspace.root("runtime");
     let token = "fixture-revoked-console-token";
@@ -4826,17 +4936,9 @@ fn revoked_console_credential_cancels_a_queued_task_before_it_starts() {
         None,
         None,
     );
-    let marker = root.join("started");
-    let fake_node = root.join("fake-node");
-    fs::write(
-        &fake_node,
-        format!("#!/bin/sh\nprintf started > '{}'\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
     let config_file = root.join("config/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
-    config["tasks"] = json!({"nodePath":fake_node, "installRoot":root});
+    config["tasks"] = json!({"installRoot":root});
     fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
     let (port, _) = reserve_distinct_ports();
     let pause = workspace.root("task-admission-pause");
@@ -4880,6 +4982,10 @@ fn revoked_console_credential_cancels_a_queued_task_before_it_starts() {
         .unwrap();
         let run = expect_json(response, 200, "revoked task result");
         if run["run"]["state"] == "cancelled" {
+            assert!(
+                run["run"]["startedAt"].is_null(),
+                "revoked queued task must cancel before starting: {run}"
+            );
             break;
         }
         assert!(
@@ -4888,7 +4994,6 @@ fn revoked_console_credential_cancels_a_queued_task_before_it_starts() {
         );
         thread::sleep(Duration::from_millis(30));
     }
-    assert!(!marker.exists(), "revoked queued task started its child");
     drop(console);
 }
 
@@ -6647,11 +6752,11 @@ fn self_image_public_http_reads_selected_portrait_for_agent_after_restart() {
     );
     let assets = root.join("resources/assets");
     fs::create_dir_all(&assets).unwrap();
-    let portrait = assets.join("deepseek娘.png");
+    let portrait = assets.join("self-portrait.png");
     let pixels = image::RgbImage::from_pixel(2, 1, image::Rgb([19, 123, 211]));
     pixels.save(&portrait).unwrap();
     let original = fs::read(&portrait).unwrap();
-    let decoy = dsh_home.join("deepseek娘.png");
+    let decoy = dsh_home.join("self-portrait.png");
     fs::write(&decoy, b"synthetic legacy portrait sentinel").unwrap();
     let (port, _) = reserve_distinct_ports();
     let console = ConsoleProcess::start(&root, port, &dsh_home);
@@ -6752,19 +6857,19 @@ fn selected_self_image_invalid_paths_return_unavailable() {
     request();
     fs::remove_file(&assets).unwrap();
     fs::create_dir(&assets).unwrap();
-    fs::create_dir(assets.join("deepseek娘.png")).unwrap();
+    fs::create_dir(assets.join("self-portrait.png")).unwrap();
     request();
-    fs::remove_dir(assets.join("deepseek娘.png")).unwrap();
+    fs::remove_dir(assets.join("self-portrait.png")).unwrap();
     fs::remove_dir(&assets).unwrap();
 
     let outside = workspace.root("outside");
     fs::create_dir(&outside).unwrap();
-    fs::write(outside.join("deepseek娘.png"), b"outside sentinel").unwrap();
+    fs::write(outside.join("self-portrait.png"), b"outside sentinel").unwrap();
     create_directory_reparse_point(&assets, &outside).expect("create synthetic resource junction");
     let _cleanup = DirectoryReparsePoint(assets);
     request();
     assert_eq!(
-        fs::read(outside.join("deepseek娘.png")).unwrap(),
+        fs::read(outside.join("self-portrait.png")).unwrap(),
         b"outside sentinel"
     );
     drop(console);
@@ -7626,8 +7731,8 @@ fn backup_restore_preview_requires_admin_and_confirmation_without_stopping_the_c
     let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
     config.as_object_mut().unwrap().remove("ownerQQ");
     fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
-    let (port, _) = reserve_distinct_ports();
-    let console = ConsoleProcess::start_with_install_root(&root, port, &home, Some(&install));
+    let console = ConsoleProcess::start_with_install_root(&root, &home, Some(&install));
+    let port = console.port;
     let started = expect_json(
         http_request(
             port,

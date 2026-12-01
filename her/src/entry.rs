@@ -337,6 +337,7 @@ async fn run_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> 
                 std::process::exit(2);
             }
         };
+        runtime::sweep_stale_temps(&runtime_context);
         let cfg = {
             let _config = social_state::acquire_config_gate(&runtime_context)?;
             if restore::recovery_pending(&runtime_context) {
