@@ -69,6 +69,121 @@ class AffectedTargetsTests(unittest.TestCase):
             [],
         )
 
+    def test_guarded_front_handover_and_preset_rules(self):
+        mod = load_module()
+        self.assertEqual(
+            mod.affected_targets(["her/src/guarded_file.rs"], root=ROOT),
+            ["backup_restore_cli", "config_runtime", "herupdate", "install_root", "lifecycle_cli", "release_install", "unit"],
+        )
+        self.assertEqual(
+            mod.affected_targets(["her/src/guarded_fetch.rs"], root=ROOT),
+            ["chat_mode_e2e", "console_runtime_routes", "harness_e2e", "mcp_core_e2e", "release_install", "sticker_runtime_http", "unit"],
+        )
+        self.assertEqual(
+            mod.affected_targets(["her/src/console_front.rs"], root=ROOT),
+            ["console_auth_cli", "console_runtime_routes", "unit"],
+        )
+        self.assertEqual(
+            mod.affected_targets(["her/src/handover.rs"], root=ROOT),
+            ["herupdate", "lifecycle_cli", "release_install"],
+        )
+        self.assertEqual(
+            mod.affected_targets(["her/src/preset_prompt.rs"], root=ROOT),
+            ["console_runtime_routes", "persona_prompt_e2e", "unit"],
+        )
+        self.assertIn("console_runtime_routes", mod.affected_targets(["her/src/memory_actions.rs"], root=ROOT))
+        self.assertIn("health_check", mod.affected_targets(["her/src/restore.rs"], root=ROOT))
+
+    def test_pack_batches_splits_heavy_windows_sets_and_rejects_bad_limits(self):
+        mod = load_module()
+        self.assertEqual(mod.pack_batches([], max_minutes=25), [])
+
+        heavy_eight = [
+            "chat_mode_e2e",
+            "supervisor_dependencies",
+            "console_runtime_routes",
+            "session_turn_recovery_e2e",
+            "release_install",
+            "harness_e2e",
+            "persona_prompt_e2e",
+            "send_message_runtime_http",
+        ]
+        batches = mod.pack_batches(heavy_eight, max_minutes=25.0)
+        self.assertGreaterEqual(len(batches), 3)
+        self.assertEqual(sorted(t for b in batches for t in b), sorted(heavy_eight))
+        weights = mod._load_ci_suite().WEIGHTS
+        default_w = mod._load_ci_suite().DEFAULT_WEIGHT
+        for batch in batches:
+            self.assertEqual(batch, sorted(batch))
+            self.assertLessEqual(sum(weights.get(t, default_w) for t in batch), 25.0 + 1e-9)
+
+        # Single oversized target still gets its own batch.
+        oversized = mod.pack_batches(["session_turn_recovery_e2e", "persona_prompt_e2e"], max_minutes=10.0)
+        self.assertEqual(oversized, [["session_turn_recovery_e2e"], ["persona_prompt_e2e"]])
+
+        for bad in (0, -5, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                mod.pack_batches(["unit"], max_minutes=bad)
+
+    def test_cli_batch_minutes_plain_json_and_validation(self):
+        import json
+        import subprocess
+
+        plain = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(SCRIPT),
+                "--batch-minutes",
+                "25",
+                "her/src/wake.rs",
+                "her/src/guarded_file.rs",
+                "her/src/console_front.rs",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        lines = [ln for ln in plain.stdout.splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(lines), 2)
+        for line in lines:
+            self.assertRegex(line, r"^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$")
+
+        as_json = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(SCRIPT),
+                "--batch-minutes",
+                "25",
+                "--json",
+                "her/src/wake.rs",
+                "her/src/guarded_file.rs",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(as_json.returncode, 0, as_json.stderr)
+        parsed = json.loads(as_json.stdout)
+        self.assertIsInstance(parsed, list)
+        self.assertTrue(all(isinstance(batch, list) and batch for batch in parsed))
+
+        bad = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--batch-minutes", "0", "her/src/wake.rs"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(bad.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -202,6 +202,7 @@ export const walks = {
       await switchTab(drawer, '单会话设置');
       await clickConfirm(page, drawer.getByRole('button', { name: '移出会话' }), 'POST', '/api/conversations/scope', 200, /移出|确认/);
       await drawer.getByRole('button', { name: '关闭抽屉' }).click().catch(() => {});
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'wake-state': async ({ page }) => {
       const row = convRow(page);
@@ -314,6 +315,7 @@ export const walks = {
       const drawer = inspectorDrawer(page);
       await drawer.getByLabel('单会话模型路由').selectOption('second');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/set');
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
     },
     'settings-reset': async ({ page }) => {
       const drawer = inspectorDrawer(page);
@@ -351,6 +353,7 @@ export const walks = {
       const drawer = inspectorDrawer(page);
       await usable(drawer);
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'edit-load': async ({ page }) => {
       const row = page.getByText('Fixture persona').first();
@@ -404,6 +407,8 @@ export const walks = {
       const drawer = inspectorDrawer(page);
       await clickConfirm(page, drawer.getByRole('button', { name: '删除', exact: true }),
         'POST', '/api/personas/delete', 200, /确认删除/);
+      await page.locator('[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 });
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'assign-override': async ({ page, state }) => {
       await page.locator('button[title="打开/关闭右侧详情抽屉"]').click();
@@ -413,9 +418,12 @@ export const walks = {
       const select = drawer.getByLabel('单会话人设覆盖');
       await select.selectOption(state.persona);
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/personas/assign');
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
       await select.selectOption('');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/personas/assign');
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'inject-limit': async ({ page }) => {
       const card = page.locator('section').filter({ hasText: '注入上限' }).first();
@@ -681,12 +689,15 @@ export const walks = {
       await switchTab(drawer, '单会话设置');
       await drawer.getByLabel('单会话模型路由').selectOption('first');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/set');
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
     },
     reset: async ({ page }) => {
       const drawer = inspectorDrawer(page);
       await drawer.getByLabel('单会话模型路由').selectOption('');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/reset');
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'spend-series': async ({ page, state }) => {
       await switchTab(page, '用量与花费');
@@ -741,11 +752,13 @@ export const walks = {
       const card = settingCard(page, 'harness.model');
       await card.locator('input').first().fill('fixture-alt');
       await click(page, page.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/set');
+      await page.locator('div.fixed.bottom-0').filter({ hasText: '放弃' }).waitFor({ state: 'hidden', timeout: 5000 });
     },
     reset: async ({ page }) => {
       const card = settingCard(page, 'harness.model');
       await clickConfirm(page, card.getByRole('button', { name: /恢复默认|重置/ }).first(),
         'POST', '/api/settings/reset', 200, /确认恢复/);
+      await page.locator('[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 });
     },
     'security-confirm': async ({ page }) => {
       await page.getByPlaceholder('搜索设置键名、标签、说明或分组…').fill('ownerQQ');
@@ -753,9 +766,11 @@ export const walks = {
       await card.locator('input').first().fill(String(OWNER + 1));
       await clickConfirm(page, page.getByRole('button', { name: '保存', exact: true }),
         'POST', '/api/settings/set', 200, /确认/);
+      await page.locator('[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 });
       await card.locator('input').first().fill(String(OWNER));
       await clickConfirm(page, page.getByRole('button', { name: '保存', exact: true }),
         'POST', '/api/settings/set', 200, /确认/);
+      await page.locator('[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 });
     },
   },
 
@@ -937,6 +952,7 @@ export const walks = {
       await usable(drawer);
       await clickConfirm(page, drawer.getByRole('button', { name: '撤销该变更' }), 'POST', '/api/audit/undo', 200, /确认撤销/);
       await drawer.getByRole('button', { name: '关闭抽屉' }).click().catch(() => {});
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'turns-stuck': async ({ page }) => {
       await switchTab(page, '恢复与中断记录');
@@ -1073,7 +1089,9 @@ export const walks = {
     'local-password': async ({ page }) => {
       const sw = page.getByRole('switch', { name: '本机回环仍需密码登录' });
       await clickConfirm(page, sw, 'POST', '/api/security', 200, /确认修改/);
+      await page.locator('[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 });
       await clickConfirm(page, sw, 'POST', '/api/security', 200, /确认修改/);
+      await page.locator('[role="dialog"]').waitFor({ state: 'hidden', timeout: 5000 });
     },
     'allow-list': async ({ page }) => {
       await page.getByPlaceholder('每行一个 QQ 号').fill(`${OWNER}\n90002`);

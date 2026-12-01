@@ -24,8 +24,9 @@ param(
 # Production processes are not pinned. A test run past QQBOT_TEST_TIMEOUT_MIN (default 60) or a compile past
 # QQBOT_BUILD_TIMEOUT_MIN (default 90) has its own process tree stopped, exits 124 and writes <run-name>.timeout.txt.
 # Disk refusal exits 123 with <run-name>.disk.txt; QQBOT_MIN_FREE_GB defaults to 40 (GiB).
-# Below that minimum, prune targets older than QQBOT_TARGET_MAX_AGE_DAYS (default 2), oldest first, toward
-# minimum + 20 GiB free. <run-name>.prune.txt records removals, protected targets and nonfatal failures.
+# Below that minimum, prune targets whose worktree under HER_WORKTREE_ROOT (default C:\her-wt when
+# HER_TARGET_ROOT is unset) no longer exists or that are older than QQBOT_TARGET_MAX_AGE_DAYS (default 2),
+# oldest first, toward minimum + 20 GiB free. <run-name>.prune.txt records removals and reason (orphan|age).
 # Run the integration checkout's copy, C:\her\scripts\cargo-slot.ps1 -WorkTree <worktree>; another copy that differs
 # writes <run-name>.stale-slot-script.txt.
 # Overrides: QQBOT_BUILD_SLOT (first build lock, default C:\her-orch\build-slot.lock; slot N>1 adds "-N" before
@@ -34,6 +35,9 @@ param(
 # Each lock holds owner.txt "<ticket> <run> <time> pid=<pid>"; a waiter breaks it only when that pid no longer exists,
 # or when owner.txt is missing or has no pid for over 60 s. Release removes the lock only if it is still ours.
 $ErrorActionPreference = 'Stop'
+if (-not $Ticket -or $Ticket -in @('.', '..') -or $Ticket -match '[/\\:]|\.\.|\s') {
+  throw "cargo-slot: invalid -Ticket '$Ticket' (must be a single safe directory name)"
+}
 $firstLock = if ($env:QQBOT_BUILD_SLOT) { $env:QQBOT_BUILD_SLOT } else { 'C:\her-orch\build-slot.lock' }
 $slotCount = if ($env:QQBOT_BUILD_SLOTS) { [int]$env:QQBOT_BUILD_SLOTS } else { 0 }
 if ($slotCount -lt 0) { throw 'QQBOT_BUILD_SLOTS must be 0 (uncapped) or a positive integer' }
@@ -214,6 +218,26 @@ function Test-TargetLocked([string]$Name) {
 function Append-Utf8Line([string]$Path, [string]$Line) {
   [IO.File]::AppendAllText($Path, $Line + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
 }
+function Get-WorktreeRoot {
+  if ($env:HER_WORKTREE_ROOT) { return $env:HER_WORKTREE_ROOT }
+  $normalizedTarget = [IO.Path]::GetFullPath($targetRoot).TrimEnd([char[]]'\/')
+  if ($normalizedTarget -ieq 'C:\her-targets') { return 'C:\her-wt' }
+  return ''
+}
+function Test-TargetOrphaned([string]$TargetPath) {
+  $name = Split-Path -Leaf $TargetPath
+  if (-not $name -or $name -in @('main', 'her')) { return $false }
+  $marker = Join-Path $TargetPath '.her-worktree.txt'
+  if (Test-Path -LiteralPath $marker -PathType Leaf) {
+    $recorded = (Get-Content -LiteralPath $marker -Raw -ErrorAction SilentlyContinue)
+    if ($recorded -and $recorded.Trim()) {
+      return -not (Test-Path -LiteralPath $recorded.Trim() -PathType Container)
+    }
+  }
+  $wtRoot = Get-WorktreeRoot
+  if (-not $wtRoot -or -not (Test-Path -LiteralPath $wtRoot -PathType Container)) { return $false }
+  return -not (Test-Path -LiteralPath (Join-Path $wtRoot $name))
+}
 function Invoke-TargetPrune([double]$MinimumBytes) {
   $receipt = Join-Path $EvidenceDir "$RunName.prune.txt"
   $maxAge = if ($env:QQBOT_TARGET_MAX_AGE_DAYS) { [double]$env:QQBOT_TARGET_MAX_AGE_DAYS } else { 2.0 }
@@ -224,20 +248,22 @@ function Invoke-TargetPrune([double]$MinimumBytes) {
   Assert-PlainTargetPath $root
   $ownTarget = [IO.Path]::GetFullPath((Join-Path $root $Ticket))
   $goal = $MinimumBytes + 20GB
-  Append-Utf8Line $receipt "prune root=$root max_age_days=$maxAge goal_bytes=$goal"
+  $wtRoot = Get-WorktreeRoot
+  Append-Utf8Line $receipt "prune root=$root worktree_root=$wtRoot max_age_days=$maxAge goal_bytes=$goal"
   if (-not (Test-Path -LiteralPath $root)) { return }
   $candidates = @(
     foreach ($directory in Get-ChildItem -LiteralPath $root -Directory -Force) {
       if ($ownTarget -eq $directory.FullName -or $ownTarget.StartsWith($directory.FullName + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
       try {
         if (Test-TargetLocked $directory.Name) {
-          Append-Utf8Line $receipt "skipped locked path=$($directory.FullName)"
+          Append-Utf8Line $receipt "skipped locked path=""$($directory.FullName)"""
           continue
         }
         $tree = Get-TargetTree $directory.FullName
-        if (([DateTime]::UtcNow - $tree.LastWrite).TotalDays -gt $maxAge) { $tree }
+        $orphaned = Test-TargetOrphaned $directory.FullName
+        if ($orphaned -or (([DateTime]::UtcNow - $tree.LastWrite).TotalDays -gt $maxAge)) { $tree }
       } catch {
-        Append-Utf8Line $receipt "skipped path=$($directory.FullName) error=$($_.Exception.Message)"
+        Append-Utf8Line $receipt "skipped path=""$($directory.FullName)"" error=$($_.Exception.Message)"
       }
     }
   )
@@ -247,12 +273,13 @@ function Invoke-TargetPrune([double]$MinimumBytes) {
       $name = Split-Path -Leaf $candidate.Path
       # Recheck after scanning/sorting: the tree may have been written or claimed in the meantime.
       if (Test-TargetLocked $name) {
-        Append-Utf8Line $receipt "skipped locked path=$($candidate.Path)"
+        Append-Utf8Line $receipt "skipped locked path=""$($candidate.Path)"""
         continue
       }
       $tree = Get-TargetTree $candidate.Path
       $age = ([DateTime]::UtcNow - $tree.LastWrite).TotalDays
-      if ($age -le $maxAge) { continue }
+      $orphaned = Test-TargetOrphaned $candidate.Path
+      if (-not $orphaned -and $age -le $maxAge) { continue }
       # Never use recursive deletion: PS 5.1 can traverse junctions. Delete checked leaves then empty parents.
       foreach ($file in $tree.Files) {
         Assert-PlainTargetPath $file
@@ -264,9 +291,10 @@ function Invoke-TargetPrune([double]$MinimumBytes) {
         Assert-PlainTargetPath $directory
         [IO.Directory]::Delete($directory, $false)
       }
-      Append-Utf8Line $receipt "removed path=$($tree.Path) size_bytes=$($tree.Size) age_days=$([math]::Round($age, 3))"
+      $reason = if ($orphaned) { 'orphan' } else { 'age' }
+      Append-Utf8Line $receipt "removed path=""$($tree.Path)"" size_bytes=$($tree.Size) age_days=$([math]::Round($age, 3)) reason=$reason"
     } catch {
-      Append-Utf8Line $receipt "failed path=$($candidate.Path) size_bytes=$($candidate.Size) age_days=$([math]::Round(([DateTime]::UtcNow - $candidate.LastWrite).TotalDays, 3)) error=$($_.Exception.Message)"
+      Append-Utf8Line $receipt "failed path=""$($candidate.Path)"" size_bytes=$($candidate.Size) age_days=$([math]::Round(([DateTime]::UtcNow - $candidate.LastWrite).TotalDays, 3)) error=$($_.Exception.Message)"
     }
   }
 }
@@ -311,6 +339,8 @@ function Invoke-Cargo([string[]]$Slots, [string]$Line, [long[]]$Cpus, [Diagnosti
     }
     $env:CARGO_HOME = Join-Path $env:USERPROFILE '.cargo'
     $env:CARGO_TARGET_DIR = Join-Path $targetRoot $Ticket
+    [IO.Directory]::CreateDirectory($env:CARGO_TARGET_DIR) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $env:CARGO_TARGET_DIR '.her-worktree.txt'), [IO.Path]::GetFullPath($WorkTree), [Text.UTF8Encoding]::new($false))
     $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
     $cmd = '"' + $vcvars + '" >nul && "' + $cargo + '" +stable-x86_64-pc-windows-msvc ' + $Line
     $p = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/d', '/s', '/c', '"' + $cmd + '"') -WorkingDirectory (Join-Path $WorkTree 'her') `

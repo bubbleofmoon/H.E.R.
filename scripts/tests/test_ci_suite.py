@@ -284,5 +284,58 @@ class Counts(unittest.TestCase):
         self.assertEqual(ci_suite.tests_run(lines), 3)
 
 
+class FetchBytesTests(unittest.TestCase):
+    def test_retries_timeout_http_exception_and_connection_reset_with_capped_backoff(self):
+        import http.client
+        import urllib.error
+
+        class _OkResp:
+            def __init__(self, data):
+                self._data = data
+
+            def read(self):
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return None
+
+        calls = 0
+        sleeps = []
+
+        def flaky(url, timeout=60):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise TimeoutError('timed out')
+            if calls == 2:
+                raise http.client.IncompleteRead(b'part')
+            if calls == 3:
+                raise ConnectionResetError('reset')
+            if calls == 4:
+                raise urllib.error.HTTPError(url, 503, 'unavailable', {}, None)
+            if calls == 5:
+                raise urllib.error.URLError('transient')
+            return _OkResp(b'payload')
+
+        got = ci_suite.fetch_bytes('https://example.invalid/x', opener=flaky, attempts=6, sleep=sleeps.append)
+        self.assertEqual(got, b'payload')
+        self.assertEqual(sleeps, [1.0, 2.0, 4.0, 8.0, 10.0])
+
+    def test_rejects_bad_attempts_and_reraises_on_exhaustion(self):
+        with self.assertRaises(ValueError):
+            ci_suite.fetch_bytes('https://example.invalid/x', attempts=0)
+
+        with self.assertRaises(TimeoutError):
+            ci_suite.fetch_bytes(
+                'https://example.invalid/x',
+                opener=lambda url, timeout=60: (_ for _ in ()).throw(TimeoutError('slow')),
+                attempts=2,
+                sleep=lambda _: None,
+            )
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -4,11 +4,33 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-from pathlib import Path, PurePosixPath
+import http.client
+import importlib.util
+from pathlib import Path
 import platform
 import sys
 import tarfile
+import time
 import urllib.request
+
+
+def _load_ci_suite():
+    if "ci_suite" in sys.modules:
+        return sys.modules["ci_suite"]
+    suite_path = Path(__file__).resolve().with_name("ci_suite.py")
+    spec = importlib.util.spec_from_file_location("ci_suite", suite_path)
+    assert spec is not None and spec.loader is not None, f"missing {suite_path}"
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["ci_suite"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_CI_SUITE = _load_ci_suite()
+RETRYABLE_HTTP_CODES = _CI_SUITE.RETRYABLE_HTTP_CODES
+DEFAULT_TIMEOUT = _CI_SUITE.DEFAULT_FETCH_TIMEOUT
+DEFAULT_ATTEMPTS = _CI_SUITE.DEFAULT_FETCH_ATTEMPTS
+fetch_bytes = _CI_SUITE.fetch_bytes
 
 VERSION = "0.23.0"
 TAG = f"cargo-audit/v{VERSION}"
@@ -35,20 +57,7 @@ def verify_sha256(payload: bytes, expected_hex: str) -> None:
 
 def extract_cargo_audit_binary(archive_path: Path, dest_dir: Path) -> Path:
     """Extract the `cargo-audit` executable from a release tarball into `dest_dir`."""
-    with tarfile.open(archive_path, "r:gz") as archive:
-        for member in archive.getmembers():
-            member_path = PurePosixPath(member.name)
-            if member_path.is_absolute() or ".." in member_path.parts:
-                raise ValueError(f"Unsafe archive member: {member.name}")
-            if member.isfile() and member_path.name == "cargo-audit":
-                extracted = archive.extractfile(member)
-                if extracted is None:
-                    continue
-                target = dest_dir / "cargo-audit"
-                target.write_bytes(extracted.read())
-                target.chmod(0o755)
-                return target
-    raise FileNotFoundError(f"cargo-audit binary not found in {archive_path}")
+    return _CI_SUITE.extract_tar_binary(archive_path, dest_dir, "cargo-audit")
 
 
 def install_cargo_audit(
@@ -57,13 +66,15 @@ def install_cargo_audit(
     opener=urllib.request.urlopen,
     system: str | None = None,
     machine: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    attempts: int = DEFAULT_ATTEMPTS,
+    sleep=time.sleep,
 ) -> Path:
     """Download, checksum-verify, and install pinned `cargo-audit` into `dest_dir`."""
     asset_name, url, expected_sha = asset_spec(system=system, machine=machine)
     dest = dest_dir.resolve()
     dest.mkdir(parents=True, exist_ok=True)
-    with opener(url, timeout=60) as response:
-        payload = response.read()
+    payload = fetch_bytes(url, opener=opener, timeout=timeout, attempts=attempts, sleep=sleep)
     verify_sha256(payload, expected_sha)
     archive_path = dest / asset_name
     archive_path.write_bytes(payload)
@@ -78,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         install_cargo_audit(args.dest_dir)
-    except (OSError, ValueError, FileNotFoundError, tarfile.TarError) as exc:
+    except (OSError, http.client.HTTPException, ValueError, FileNotFoundError, tarfile.TarError) as exc:
         print(f"cargo-audit install failed: {exc}", file=sys.stderr)
         return 1
     print(f"Installed cargo-audit {VERSION}; SHA256 verified")

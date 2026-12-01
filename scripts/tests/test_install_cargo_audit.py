@@ -181,6 +181,61 @@ class InstallCargoAuditTests(unittest.TestCase):
         self.assertEqual(installed, good_dest / "cargo-audit")
         self.assertEqual(installed.read_bytes(), binary_bytes)
 
+    def test_retries_transient_http_and_url_errors_but_fails_fast_on_404(self):
+        import urllib.error
+
+        mod = load_installer()
+        tmp = Path(tempfile.mkdtemp(prefix="cargo-audit-retry-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+
+        binary_bytes = b"ELF-fake-binary"
+        archive_bytes = build_tgz(
+            {
+                f"cargo-audit-x86_64-unknown-linux-musl-v{mod.VERSION}/cargo-audit": binary_bytes,
+            }
+        )
+        actual_sha = hashlib.sha256(archive_bytes).hexdigest()
+        sleeps: list[float] = []
+        attempts = 0
+
+        def flaky_opener(url: str, timeout: float = 60):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.HTTPError(url, 618, "jwt:expired", {}, None)
+            if attempts == 2:
+                raise urllib.error.URLError("transient reset")
+            return _FakeResponse(archive_bytes)
+
+        with mock.patch.object(mod, "EXPECTED_SHA256", actual_sha):
+            installed = mod.install_cargo_audit(
+                tmp / "retry",
+                opener=flaky_opener,
+                system="Linux",
+                machine="x86_64",
+                sleep=sleeps.append,
+            )
+        self.assertEqual(attempts, 3)
+        self.assertEqual(sleeps, [1.0, 2.0])
+        self.assertEqual(installed.read_bytes(), binary_bytes)
+
+        nf_attempts = 0
+
+        def not_found(url: str, timeout: float = 60):
+            nonlocal nf_attempts
+            nf_attempts += 1
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+        with self.assertRaises(urllib.error.HTTPError):
+            mod.install_cargo_audit(
+                tmp / "nf",
+                opener=not_found,
+                system="Linux",
+                machine="x86_64",
+                sleep=lambda _: None,
+            )
+        self.assertEqual(nf_attempts, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

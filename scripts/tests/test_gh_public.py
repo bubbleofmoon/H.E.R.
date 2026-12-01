@@ -295,6 +295,7 @@ class WrapperCase(unittest.TestCase):
             self.assert_clean_output(out, f'{kind} missing wrapper body')
             self.assertIn('refusal=missing-file', out)
             self.assertIn('argument-position=2', out)
+            self.assertIn('usage:', out)
             # the gh-level --body-file value is missing while the wrapper-level one exists
             self.mark.unlink(missing_ok=True)
             code, out = self.run_wrapper(kind, '--body-file', str(self.body), 'issue', 'comment', '166',

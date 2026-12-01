@@ -7,7 +7,61 @@ libtest name exactly as printed in `test <name> ... FAILED`; there are no wildca
 error, timeout or count mismatch is never known. ticket: the open issue that tracks the failure. Blank
 lines and lines starting with '#' are ignored; any other malformed line is an error.
 """
+import http.client
+from pathlib import PurePosixPath
 import re
+import tarfile
+import time
+import urllib.error
+import urllib.request
+
+RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504, 618})
+DEFAULT_FETCH_TIMEOUT = 60.0
+DEFAULT_FETCH_ATTEMPTS = 3
+
+
+def fetch_bytes(
+    url,
+    *,
+    opener=urllib.request.urlopen,
+    timeout=DEFAULT_FETCH_TIMEOUT,
+    attempts=DEFAULT_FETCH_ATTEMPTS,
+    sleep=time.sleep,
+):
+    """Fetch URL payload bytes with bounded retry/backoff on transient network or HTTP errors."""
+    if attempts < 1:
+        raise ValueError("attempts must be >= 1")
+    for attempt in range(1, attempts + 1):
+        try:
+            with opener(url, timeout=timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            # HTTPError subclasses URLError; check status codes first so 4xx fails fast.
+            if exc.code not in RETRYABLE_HTTP_CODES or attempt >= attempts:
+                raise
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ConnectionResetError):
+            if attempt >= attempts:
+                raise
+        sleep(min(2.0 ** (attempt - 1), 10.0))
+    raise AssertionError("unreachable")
+
+
+def extract_tar_binary(archive_path, dest_dir, executable):
+    """Safely extract `executable` from a `.tar.gz` archive into `dest_dir`."""
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for member in archive.getmembers():
+            member_path = PurePosixPath(member.name)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                raise ValueError(f"Unsafe archive member: {member.name}")
+            if member.isfile() and member_path.name == executable:
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    continue
+                target = dest_dir / executable
+                target.write_bytes(extracted.read())
+                target.chmod(0o755)
+                return target
+    raise FileNotFoundError(f"{executable} binary not found in {archive_path}")
 
 OS_NAMES = ('linux', 'windows', 'any')
 TEST_FAILURE_EXIT = 101  # cargo test's exit code when tests failed; anything else is a crash or a harness failure
@@ -17,9 +71,9 @@ FAILED_SUMMARY = re.compile(r'^test result: FAILED\. \d+ passed; (\d+) failed;')
 ANY_SUMMARY = re.compile(r'^test result: \w+\. (\d+) passed; (\d+) failed;')
 # Minutes per target on the hosted Windows runner; unlisted targets weigh DEFAULT_WEIGHT.
 WEIGHTS = {'session_turn_recovery_e2e': 17, 'chat_mode_e2e': 12, 'unit': 12, 'supervisor_dependencies': 9,
-           'release_install': 7, 'console_runtime_routes': 4, 'dependency_recovery_e2e': 4, 'health_check': 3,
-           'harness_e2e': 2, 'mcp_core_e2e': 2, 'inbound_durable_e2e': 2, 'scripts': 2, 'dependency_versions': 1.5,
-           'persona_prompt_e2e': 1.5}
+           'release_install': 7, 'console_runtime_routes': 5, 'dependency_recovery_e2e': 4, 'harness_e2e': 4,
+           'health_check': 3, 'mcp_core_e2e': 2, 'inbound_durable_e2e': 2, 'scripts': 2,
+           'dependency_versions': 1.5, 'persona_prompt_e2e': 1.5}
 DEFAULT_WEIGHT = 0.5
 
 
