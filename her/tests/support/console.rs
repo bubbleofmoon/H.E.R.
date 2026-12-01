@@ -34,7 +34,12 @@ pub fn wait_for_console(
             if exit.is_some() {
                 break exit;
             }
-            health = probe_health(*port, token).unwrap_or((0, Value::Null));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break None;
+            }
+            health = probe_health(*port, token, remaining.min(Duration::from_millis(2_000)))
+                .unwrap_or((0, Value::Null));
             if health.0 == 200
                 && health.1["ok"] == true
                 && health.1["pid"] == child.id()
@@ -81,9 +86,8 @@ pub fn wait_for_console(
         failures.join("\n"), fs::read_to_string(root.join("console-err.log")).unwrap_or_default());
 }
 
-fn probe_health(port: u16, token: &str) -> Option<(u16, Value)> {
+fn probe_health(port: u16, token: &str, timeout: Duration) -> Option<(u16, Value)> {
     // A foreign listener can accept and never answer. Bound each readiness probe.
-    let timeout = Duration::from_millis(200);
     let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;

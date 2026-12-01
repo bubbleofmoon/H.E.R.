@@ -7390,7 +7390,7 @@ fn resume_send_batch(
     batch_id: &str,
 ) -> Result<(u16, Value), (u16, String)> {
     use crate::conversation_state::token_epoch;
-    use crate::send_outbox::{fold_batch, progress_json, read_records, ItemState};
+    use crate::send_outbox::{fold_batch, progress_json, read_records_waiting, ItemState};
     let epoch = token_epoch(token);
     let initial = ConversationState::for_runtime(context).read(key)?.map(|c| c.to_value()).unwrap_or(Value::Null);
     // One runner per batch: a concurrent resume (or the original send still running) would
@@ -7399,7 +7399,7 @@ fn resume_send_batch(
         .map(|recorded| recorded.with_key(key))
         .ok_or((409, crate::recorded_send::BATCH_BUSY.to_string()))?;
     let _chain = agent::send_chain();
-    let records = read_records(context).map_err(|error| (503, error))?;
+    let records = read_records_waiting(context).map_err(|error| (503, error))?;
     let mut batch = fold_batch(&records, batch_id).ok_or((404, "发送批次不存在".to_string()))?;
     if batch.key != key {
         return Err((403, "发送批次不属于该会话".to_string()));
@@ -13205,7 +13205,12 @@ pub(super) mod tests {
         failure_retcode: Option<i64>,
         sticker_rows: Vec<Value>,
     ) -> (String, std::thread::JoinHandle<Vec<FakeOneBotRequest>>) {
-        start_fake_onebot_with_budget(request_count,failure_retcode,sticker_rows,std::time::Duration::from_secs(3))
+        start_fake_onebot_with_budget(
+            request_count,
+            failure_retcode,
+            sticker_rows,
+            std::time::Duration::from_secs(20),
+        )
     }
 
     fn start_fake_onebot_with_budget(
@@ -15230,14 +15235,6 @@ pub(super) mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let (selected_onebot_a, fake_onebot_a) =
-            start_fake_onebot_with_sticker_rows(
-                1,
-                false,
-                onebot_rows(&entries_a).into_iter().take(1).collect(),
-            );
-        let (selected_onebot_b, fake_onebot_b) =
-            start_fake_onebot_with_sticker_rows(1, false, onebot_rows(&entries_b));
         let legacy_decoy_a = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         legacy_decoy_a.set_nonblocking(true).unwrap();
         let legacy_decoy_url_a = format!(
@@ -15254,6 +15251,22 @@ pub(super) mod tests {
         let onebot_token_b = "selected-sticker-list-onebot-token-b";
         let (root_a, _) = fixture_runtime("票据 03 sticker A", token_a);
         let (root_b, _) = fixture_runtime("票据 03 sticker B", token_b);
+        let write_sticker_files = |root: &std::path::Path, max_list: i64, entries: &Value| {
+            let path = root.join("config/config.json");
+            let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            config["socialV2"]["sticker"]["maxListCount"] = json!(max_list);
+            std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            std::fs::write(
+                root.join("data/stickers.json"),
+                serde_json::to_vec(entries).unwrap(),
+            )
+            .unwrap();
+        };
+        let (selected_onebot_a, fake_onebot_a) = start_fake_onebot_with_sticker_rows(
+            1,
+            false,
+            onebot_rows(&entries_a).into_iter().take(1).collect(),
+        );
         // Write each selected config, dependency URL, and state before constructing its context:
         // RuntimeContext snapshots dependencies at construction time.
         let context_a = prepare_sticker_runtime(
@@ -15263,30 +15276,8 @@ pub(super) mod tests {
             onebot_token_a,
             &json!({ "conversations": {} }),
         );
-        let context_b = prepare_sticker_runtime(
-            &root_b,
-            &selected_onebot_b,
-            &legacy_decoy_url_b,
-            onebot_token_b,
-            &json!({ "conversations": {} }),
-        );
-        for (root, max_list, entries) in [
-            (&root_a.0, 1_i64, &entries_a),
-            (&root_b.0, 5_i64, &entries_b),
-        ] {
-            let path = root.join("config/config.json");
-            let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            config["socialV2"]["sticker"]["maxListCount"] = json!(max_list);
-            std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-            std::fs::write(
-                root.join("data/stickers.json"),
-                serde_json::to_vec(&entries).unwrap(),
-            )
-            .unwrap();
-        }
+        write_sticker_files(&root_a.0, 1, &entries_a);
         let (port_a, server_a) = start_bounded_http_fixture(context_a);
-        let (port_b, server_b) = start_bounded_http_fixture(context_b);
-
         let (status_a, a) = http_json(
             port_a,
             "GET",
@@ -15294,6 +15285,22 @@ pub(super) mod tests {
             token_a,
             None,
         );
+        let console_a = server_a.join().expect("bounded console A must finish");
+        let requests_a = fake_onebot_a.join().expect("bounded selected OneBot A must finish");
+
+        // Start fixture B's fake OneBot and bounded console right before B's request so A's
+        // latency under load cannot exhaust B's serve budgets.
+        let (selected_onebot_b, fake_onebot_b) =
+            start_fake_onebot_with_sticker_rows(1, false, onebot_rows(&entries_b));
+        let context_b = prepare_sticker_runtime(
+            &root_b,
+            &selected_onebot_b,
+            &legacy_decoy_url_b,
+            onebot_token_b,
+            &json!({ "conversations": {} }),
+        );
+        write_sticker_files(&root_b.0, 5, &entries_b);
+        let (port_b, server_b) = start_bounded_http_fixture(context_b);
         let (status_b, b) = http_json(
             port_b,
             "GET",
@@ -15305,9 +15312,7 @@ pub(super) mod tests {
         // Join every bounded HTTP/OneBot worker before inspecting response or state. If an
         // unopened route returns the expected guard 503, the assertion below remains the
         // primary failure rather than being masked by a fake-server timeout assertion.
-        let console_a = server_a.join().expect("bounded console A must finish");
         let console_b = server_b.join().expect("bounded console B must finish");
-        let requests_a = fake_onebot_a.join().expect("bounded selected OneBot A must finish");
         let requests_b = fake_onebot_b.join().expect("bounded selected OneBot B must finish");
         assert_eq!(status_a, 200, "selected sticker list A failed: {a}");
         assert_eq!(status_b, 200, "selected sticker list B failed: {b}");

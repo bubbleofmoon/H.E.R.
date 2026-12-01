@@ -97,7 +97,16 @@ pub fn wait_owned_health(child: &mut Child, port: u16, timeout: Duration) -> Res
                 child.id()
             ));
         }
-        if let Some((status, body)) = probe_health(port) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "child {} on port {port} had no owned health within {timeout:?}; last health {last:?}",
+                child.id()
+            ));
+        }
+        if let Some((status, body)) =
+            probe_health(port, remaining.min(Duration::from_millis(2_000)))
+        {
             if status == 200
                 && body["ok"] == true
                 && body["pid"] == child.id()
@@ -117,9 +126,8 @@ pub fn wait_owned_health(child: &mut Child, port: u16, timeout: Duration) -> Res
     }
 }
 
-fn probe_health(port: u16) -> Option<(u16, Value)> {
+fn probe_health(port: u16, timeout: Duration) -> Option<(u16, Value)> {
     // A foreign listener can accept and never answer. Bound each probe.
-    let timeout = Duration::from_millis(200);
     let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;

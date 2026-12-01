@@ -140,8 +140,19 @@ fn write_sse_tool(stream: &mut TcpStream, id: &str, name: &str, args: Value) {
 }
 
 fn model_connection(world: Arc<Model>, mut stream: TcpStream) {
-    let stop = AtomicBool::new(false);
-    let Some(request) = read_http_request(&mut stream, &stop, Duration::from_secs(8)) else {
+    let read_timeout = Duration::from_secs(30);
+    let started = Instant::now();
+    let Some(request) = read_http_request(&mut stream, &world.stop, read_timeout) else {
+        if !world.stop.load(Ordering::SeqCst) {
+            let elapsed = started.elapsed();
+            eprintln!(
+                "[persona-prompt-fake-model] read_http_request returned None after {elapsed:?}"
+            );
+            assert!(
+                elapsed < read_timeout,
+                "fake model read_http_request timed out after {elapsed:?}"
+            );
+        }
         return;
     };
     let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {

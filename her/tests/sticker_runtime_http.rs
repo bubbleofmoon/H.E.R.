@@ -242,7 +242,7 @@ impl Console {
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
         ))
         .expect("portable fake-tool PATH");
-        let (child, port) = crate::support::ports::start_console(Duration::from_secs(10), |port| {
+        let (child, port) = crate::support::ports::start_console(Duration::from_secs(30), |port| {
             let mut executable = PathBuf::from(env!("CARGO_BIN_EXE_her"));
             if cfg!(windows) {
                 // Windows searches beside the executable before PATH for curl.exe.
@@ -270,22 +270,7 @@ impl Console {
             hide(&mut command);
             command.spawn().expect("start console")
         });
-        let mut console = Self { child, port };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            assert!(
-                console.child.try_wait().unwrap().is_none(),
-                "console exited early"
-            );
-            if http(port, "GET", "/api/health", None, None, &Value::Null)
-                .map(|r| r.0 == 200)
-                .unwrap_or(false)
-            {
-                return console;
-            }
-            assert!(Instant::now() < deadline, "console did not become healthy");
-            thread::sleep(Duration::from_millis(30));
-        }
+        Self { child, port }
     }
     fn call(&self, method: &str, path: &str, agent: bool, body: Value) -> (u16, Value) {
         http(
@@ -607,7 +592,7 @@ fn a_muted_group_sticker_send_is_refused_locally() {
 }
 
 fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !f() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(25));

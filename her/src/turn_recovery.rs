@@ -1406,7 +1406,7 @@ async fn run_recovery_pass(context: &RuntimeContext, started_at: i64, state: &mu
         } else {
             turns
         };
-        let outbox = crate::send_outbox::read_records(context);
+        let outbox = crate::recorded_send::off_worker(|| crate::send_outbox::read_records_waiting(context));
         let pass = Pass { context, cfg: &cfg };
         rearm_startup_terminal_sleeps(
             context,

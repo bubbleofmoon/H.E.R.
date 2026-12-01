@@ -21,8 +21,10 @@ use serde_json::{json, Map, Value};
 use crate::onebot::{OneBot, SendError};
 use crate::runtime::RuntimeContext;
 use crate::send_outbox::{
-    append_record, claim_batch, new_batch_id, read_records, BatchClaim, ItemState,
+    append_record, claim_batch, new_batch_id, read_records_waiting, BatchClaim, ItemState,
 };
+#[cfg(test)]
+use crate::send_outbox::read_records;
 
 /// Refusal for a batch another caller is running.
 pub const BATCH_BUSY: &str = "该批次正在进行中，请稍后再试";
@@ -310,7 +312,7 @@ impl<'a> Recorded<'a> {
 /// message id (it cannot be excluded by id). `None` when the outbox cannot be read: nothing is then
 /// proven.
 fn confirmed_since(context: &RuntimeContext) -> Option<(Vec<i64>, bool)> {
-    let records = read_records(context).ok()?;
+    let records = read_records_waiting(context).ok()?;
     let confirmed: Vec<&Value> = records.iter().filter(|r| r["k"] == "confirmed").collect();
     let unidentified = confirmed.iter().any(|r| !r["messageId"].is_i64());
     let ids = confirmed
@@ -325,7 +327,7 @@ fn confirmed_since(context: &RuntimeContext) -> Option<(Vec<i64>, bool)> {
 /// counted: they share the target and the send, so one history message proves at most one of them.
 /// `None` when the outbox cannot be read.
 fn other_unresolved_recent(context: &RuntimeContext, batch_id: &str, now_ms: i64) -> Option<bool> {
-    let records = read_records(context).ok()?;
+    let records = read_records_waiting(context).ok()?;
     let mut batch_ids: Vec<&str> = records.iter().filter_map(|r| r["batch"].as_str()).collect();
     batch_ids.sort_unstable();
     batch_ids.dedup();

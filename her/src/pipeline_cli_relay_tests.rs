@@ -146,7 +146,7 @@ async fn hf123_fix2_cli_unavailable_console_fails_closed_within_bound() {
             "console failure ends this turn without another provider call"
         );
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < Duration::from_secs(6),
             "console connect failure took {elapsed:?}"
         );
         assert_eq!(

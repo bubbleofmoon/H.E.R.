@@ -651,10 +651,24 @@ fn portable_rollback_finish_preserves_supervisor_alert_claim_and_completion() {
             });
             let path = fixture.f.root.join("install/update-alert.json");
             let read = || {
-                fs::read(&path)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .unwrap_or(Value::Null)
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let bytes = loop {
+                    match fs::read(&path) {
+                        Ok(bytes) => break bytes,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return Value::Null;
+                        }
+                        Err(error)
+                            if cfg!(windows)
+                                && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("read {}: {error}", path.display()),
+                    }
+                };
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null)
             };
             // Actual supervisor update.rs claim/complete writes these fields.
             fixture.wait(|| {

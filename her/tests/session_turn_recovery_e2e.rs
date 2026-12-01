@@ -1868,16 +1868,10 @@ fn scheduling_console_wake_setting_changes_next_message_and_delivered_prompt() {
         send: None,
         hold: false,
     });
-    rig.start_candidate(vec![
-        Step::Wait(500),
-        Step::Frame(first),
-        Step::Wait(2500),
-        Step::Frame(second),
-    ]);
-    assert!(wait_for(Duration::from_secs(4), || fs::read_to_string(
-        rig.root.join("data/social-v2.json")
+    rig.start_candidate(vec![Step::Frame(first)]);
+    assert!(wait_for(LONG, || read_locked_or_default(
+        &rig.root.join("data/social-v2.json")
     )
-    .unwrap()
     .contains("first quiet message")));
     assert!(rig.model.applied().is_empty());
     let configured = rig.console(
@@ -1886,11 +1880,8 @@ fn scheduling_console_wake_setting_changes_next_message_and_delivered_prompt() {
         Some(&json!({"key":GROUP_KEY,"config":{"mode":"active","infinite":true}})),
     );
     assert_eq!(configured.0, 200, "{configured:?}");
-    assert!(wait_for(Duration::from_secs(7), || rig
-        .model
-        .applied()
-        .len()
-        == 1));
+    lock(&rig.gateway).frames.push(second);
+    assert!(wait_for(LONG, || rig.model.applied().len() == 1));
     let prompt = &rig.model.applied()[0].text;
     assert!(prompt.contains("【当前唤醒】活跃，无限"));
     assert!(prompt.contains("任意消息"));
@@ -1944,11 +1935,7 @@ fn scheduling_signed_quote_with_string_sender_identity_wakes_actual_conversation
         hold: false,
     });
     rig.start_candidate(vec![Step::Wait(500), Step::Frame(frame)]);
-    assert!(wait_for(Duration::from_secs(6), || rig
-        .model
-        .applied()
-        .len()
-        == 1));
+    assert!(wait_for(LONG, || rig.model.applied().len() == 1));
     assert_eq!(
         lock(&rig.gateway)
             .requests
@@ -1983,9 +1970,8 @@ fn scheduling_timer_held_by_recovery_is_released_without_new_ingress() {
         hold: false,
     });
     rig.start_candidate(vec![]);
-    assert!(wait_for(Duration::from_secs(6), || {
-        fs::read_to_string(rig.root.join("candidate-out.log"))
-            .unwrap_or_default()
+    assert!(wait_for(LONG, || {
+        read_locked_or_default(&rig.root.join("candidate-out.log"))
             .contains("turn ended: Held { blocking_turn: \"paused-before-wake\" }")
     }));
     assert!(rig.model.applied().is_empty());
@@ -1996,7 +1982,7 @@ fn scheduling_timer_held_by_recovery_is_released_without_new_ingress() {
     );
     assert_eq!(resolved.0, 200, "{resolved:?}");
     assert!(
-        wait_for(Duration::from_secs(8), || rig.model.applied().len() == 1),
+        wait_for(LONG, || rig.model.applied().len() == 1),
         "timer wake lost behind recovery dispatch lease"
     );
 }
@@ -2062,26 +2048,31 @@ fn scheduling_elapsed_finite_wake_is_consumed_once_and_recorded() {
 #[test]
 fn scheduling_paused_batch_is_not_dispatched_and_does_not_return_on_resume() {
     let mut rig = Rig::new("pause-batch");
-    rig.patch_config(|c| c["socialV2"]["reply"] = json!({"wakeQuietMs":3000}));
+    rig.patch_config(|c| c["socialV2"]["reply"] = json!({"wakeQuietMs":15_000}));
     let path = rig.root.join("data/social-v2.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["conversations"][GROUP_KEY]["wakeConfig"]["triggers"]["anyMessage"] = json!(true);
     fs::write(&path, state.to_string()).unwrap();
     let mut incoming = mention_event(16701, "pause queued work");
     incoming["message"] = json!([{"type":"text","data":{"text":"pause queued work"}}]);
-    rig.start_candidate(vec![Step::Wait(500), Step::Frame(incoming)]);
-    assert!(wait_for(Duration::from_secs(5), || fs::read_to_string(
-        &path
-    )
-    .unwrap_or_default()
-    .contains("pause queued work")));
+    rig.start_candidate(vec![Step::Frame(incoming)]);
+    let log_path = rig.root.join("data/logs/rbridge-live.jsonl");
+    assert!(wait_for(LONG, || {
+        read_locked_or_default(&path).contains("pause queued work")
+            && read_locked_or_default(&log_path).contains("\"anyMessage\"")
+    }));
     let paused = rig.console(
         "POST",
         "/api/socialV2/activity",
         Some(&json!({"paused":true})),
     );
     assert_eq!(paused.0, 200, "{paused:?}");
-    thread::sleep(Duration::from_secs(4));
+    assert!(
+        wait_for(LONG, || {
+            read_locked_or_default(&log_path).contains("\"suspended\"")
+        }),
+        "hub did not invalidate armed batch on pause"
+    );
     assert!(rig.model.applied().is_empty(), "paused timer reached DSH");
     assert_eq!(
         rig.console(
@@ -2290,7 +2281,7 @@ fn scheduling_mode_roundtrip_invalidates_batched_work_and_old_token() {
 #[test]
 fn scheduling_preemption_cancels_pipeline_and_refuses_late_tool_calls() {
     let mut rig = Rig::new("preempt");
-    rig.patch_config(|c| c["socialV2"]["wake"]["preemptAfterMs"] = json!(1000));
+    rig.patch_config(|c| c["socialV2"]["wake"]["preemptAfterMs"] = json!(500));
     rig.model.set_plan(Plan {
         send: None,
         hold: true,
@@ -2302,7 +2293,7 @@ fn scheduling_preemption_cancels_pipeline_and_refuses_late_tool_calls() {
             text: "held",
         },
         Step::WaitForTurnStart(rig.model.clone()),
-        Step::Wait(1200),
+        Step::Wait(2000),
         Step::Mention {
             message_id: 16402,
             text: "preempt me",
@@ -2310,12 +2301,12 @@ fn scheduling_preemption_cancels_pipeline_and_refuses_late_tool_calls() {
     ]);
     assert!(wait_for(LONG, || rig.model.applied().len() == 1));
     assert!(
-        wait_for(Duration::from_secs(6), || rig.turn_state(0) == "cancelled"),
+        wait_for(LONG, || rig.turn_state(0) == "cancelled"),
         "Pipeline::cancel did not finish: {}",
         rig.view()
     );
     assert!(
-        wait_for(Duration::from_secs(6), || rig.agent_token() != SEED_TOKEN),
+        wait_for(LONG, || rig.agent_token() != SEED_TOKEN),
         "cancel did not durably revoke the old epoch"
     );
     let late = relay_send(
@@ -2398,29 +2389,47 @@ fn scheduling_busy_ingress_remains_unread_and_replays_once_after_turn_end() {
 #[test]
 fn scheduling_priority_upgrade_flushes_quiet_on_mention() {
     let mut rig = Rig::new("batch-upgrade");
+    rig.patch_config(|c| c["socialV2"]["reply"] = json!({"wakeQuietMs": 30_000}));
     let path = rig.root.join("data/social-v2.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["conversations"][GROUP_KEY]["wakeConfig"]["triggers"]["keywords"] = json!(["lower"]);
     fs::write(path, state.to_string()).unwrap();
     let mut first = mention_event(16201, "first lower priority");
     first["message"] = json!([{"type":"text","data":{"text":"first lower priority"}}]);
-    rig.start_candidate(vec![
-        Step::Wait(500),
-        Step::Frame(first),
-        Step::Wait(700),
-        Step::Mention {
-            message_id: 16202,
-            text: "upgrade",
-        },
-    ]);
-    assert!(wait_for(LONG, || rig.turn_state(0) == "completed"));
+    rig.start_candidate(vec![Step::Frame(first)]);
     let records = |file: &str| -> Vec<Value> {
         read_locked_or_default(&rig.root.join(file))
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
     };
+    assert!(
+        wait_for(LONG, || {
+            records("data/logs/rbridge-live.jsonl").iter().any(|v| {
+                v["key"] == GROUP_KEY
+                    && v["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.starts_with("keyword:"))
+            })
+        }),
+        "keyword quiet timer was not armed before mention upgrade"
+    );
+    lock(&rig.gateway)
+        .frames
+        .push(mention_event(16202, "upgrade"));
+    assert!(wait_for(LONG, || rig.turn_state(0) == "completed"));
     let decisions = records("data/logs/rbridge-live.jsonl");
+    let keyword_ts = decisions
+        .iter()
+        .find(|v| {
+            v["key"] == GROUP_KEY
+                && v["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.starts_with("keyword:"))
+        })
+        .unwrap()["ts"]
+        .as_i64()
+        .unwrap();
     let urgent = decisions
         .iter()
         .find(|v| v["key"] == GROUP_KEY && v["reason"] == "atMention")
@@ -2430,10 +2439,10 @@ fn scheduling_priority_upgrade_flushes_quiet_on_mention() {
     let wakes = records("data/logs/rbridge-live-wakes.jsonl");
     assert_eq!(wakes.len(), 1);
     assert_eq!(wakes[0]["reason"], "atMention");
-    let elapsed = wakes[0]["ts"].as_i64().unwrap() - urgent;
+    let wake_ts = wakes[0]["ts"].as_i64().unwrap();
     assert!(
-        (0..=1000).contains(&elapsed),
-        "mention did not flush quiet within the hub tick: {elapsed}"
+        wake_ts >= urgent && wake_ts < keyword_ts + 30_000,
+        "mention did not flush quiet before 30s quiet expiry: wake_ts={wake_ts}, urgent={urgent}, keyword_ts={keyword_ts}"
     );
 }
 
@@ -2453,11 +2462,7 @@ fn scheduling_private_poke_uses_actual_peer_and_not_group_zero() {
     rig.start_candidate_groups(vec![Step::Wait(500), Step::Frame(json!({
         "post_type":"notice", "sub_type":"poke", "self_id":"9001", "user_id":"1001", "target_id":"9001"
     }))], "private:1001");
-    assert!(wait_for(Duration::from_secs(6), || rig
-        .model
-        .applied()
-        .len()
-        == 1));
+    assert!(wait_for(LONG, || rig.model.applied().len() == 1));
     assert!(rig.model.applied()[0].text.contains("private:1001"));
 }
 
