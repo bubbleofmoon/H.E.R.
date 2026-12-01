@@ -73,7 +73,7 @@ export async function runFaultSuite({
 
       await runCheck(results, page, watcher, 'delayed-out-of-order',
         'Delayed earlier /api/status response is discarded when newer response arrives first', async () => {
-          const modeSelect = page.locator('label', { hasText: '全局参与模式' }).locator('select');
+          const modeSelect = page.getByLabel('全局参与模式');
           await page.waitForFunction(el => el.value === 'reserved2', await modeSelect.elementHandle());
 
           let reqCount = 0;

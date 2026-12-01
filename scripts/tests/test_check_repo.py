@@ -160,5 +160,39 @@ class EolParityCheck(unittest.TestCase):
         self.assertIn('eol: a.md changed from LF to CRLF', bad.stdout)
 
 
+class PlaywrightWaitCheck(unittest.TestCase):
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp(prefix='check-repo-wait-'))
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        (self.repo / 'scripts').mkdir()
+        shutil.copyfile(CHECK, self.repo / 'scripts' / 'check-repo.py')
+        self.ui_dir = self.repo / 'her' / 'tests' / 'ui'
+        self.ui_dir.mkdir(parents=True)
+
+    def run_check(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        return subprocess.run(
+            [sys.executable, '-I', str(self.repo / 'scripts' / 'check-repo.py')],
+            cwd=self.repo, capture_output=True, text=True, env=env,
+        )
+
+    def test_rejects_wait_for_timeout_and_allows_comments(self):
+        (self.ui_dir / 'clean.mjs').write_text(
+            '// page.waitForTimeout(50)\nawait page.waitForSelector("#ok");\n',
+            encoding='utf-8',
+        )
+        ok = self.run_check()
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn('Playwright wait-timeout scan: 0 findings', ok.stdout)
+
+        (self.ui_dir / 'bad.mjs').write_text(
+            'export async function bad(page) {\n  await page.waitForTimeout(250);\n}\n',
+            encoding='utf-8',
+        )
+        bad = self.run_check()
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn('playwright-wait: her/tests/ui/bad.mjs:2:', bad.stdout)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

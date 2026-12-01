@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 CONTROL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+WAIT_FOR_TIMEOUT = re.compile(r'\bwaitForTimeout\s*\(')
 EXECUTABLE_PATTERNS = ('*.sh', '.githooks/*')
 EXECUTABLE_MODE = '100755'
 
@@ -117,4 +118,19 @@ if args.eol_base and (root / '.git').exists():
         print(finding)
     print(f'EOL-parity scan: {len(eol_findings)} findings')
 
-sys.exit(bool(findings or mode_findings or eol_findings))
+wait_findings = []
+for path in sorted(paths):
+    if not (path.startswith('her/tests/ui/') and path.endswith(('.mjs', '.js', '.ts'))):
+        continue
+    raw = subprocess.check_output(['git', 'show', ':' + path], cwd=root, env=clean_env) if staged else (root / path).read_bytes()
+    text = raw.decode('utf-8-sig')
+    for number, line in enumerate(text.split('\n'), 1):
+        if line.lstrip().startswith('//'):
+            continue
+        if WAIT_FOR_TIMEOUT.search(line):
+            wait_findings.append(f'playwright-wait: {path}:{number}: use observable state instead of waitForTimeout')
+for finding in wait_findings:
+    print(finding)
+print(f'Playwright wait-timeout scan: {len(wait_findings)} findings')
+
+sys.exit(bool(findings or mode_findings or eol_findings or wait_findings))

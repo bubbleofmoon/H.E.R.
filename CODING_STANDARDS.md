@@ -32,3 +32,7 @@ Read by reviewers and merge gates; each rule is a judgement call no automated ch
 
 - A new test's red receipt must show it failing for the reason the ticket names (the assertion or panic message, not a compile error or an unrelated failure); a test that could pass without the fix is a required finding.
 - Synchronize tests on observable state (fake server handlers, held replies, or persisted state flags) rather than wall-clock sleeps; drain stdin in cross-OS CLI test commands to avoid Linux `EPIPE`, and invoke `.cmd` fixtures instead of inner double quotes under `cmd.exe /c` on Windows.
+
+## Console UI
+
+- When changing a shared console UI contract (`SettingField`, `ConfirmModal` error propagation, `setDirtyEntry`, or overlay `z-index` layering), audit every sibling or manual caller that bypasses the shared primitive (such as `ModelRoutesTab` secrets, `WhitelistCard`, drawers, and reset handlers) and verify error, dirty-state, and stacking behavior on every path.

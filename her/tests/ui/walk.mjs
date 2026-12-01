@@ -190,7 +190,7 @@ export const walks = {
     scope: async ({ page }) => {
       const extraId = String(OWNER + 1);
       const extraKey = `private:${extraId}`;
-      await page.getByRole('button', { name: '添加会话' }).click();
+      await page.getByRole('button', { name: '添加会话', exact: true }).click();
       await page.getByLabel('会话类型').selectOption('private');
       await page.getByPlaceholder('输入纯数字 ID，例如 123456').fill(extraId);
       await clickConfirm(page, page.getByRole('button', { name: '确认接入' }), 'POST', '/api/conversations/scope', 200, /确认接入/);
@@ -304,7 +304,7 @@ export const walks = {
     'settings-list': async ({ page }) => {
       const drawer = inspectorDrawer(page);
       await switchTab(drawer, '单会话设置');
-      const routeSelect = drawer.locator('label', { hasText: '单会话模型路由' }).locator('select');
+      const routeSelect = drawer.getByLabel('单会话模型路由');
       await usable(routeSelect);
       await routeSelect.locator('option[value="second"]').waitFor({ state: 'attached', timeout: 8000 });
       assert.equal(await routeSelect.locator('option[value="second"]').count(), 1);
@@ -312,7 +312,7 @@ export const walks = {
     },
     'settings-set': async ({ page }) => {
       const drawer = inspectorDrawer(page);
-      await drawer.locator('label', { hasText: '单会话模型路由' }).locator('select').selectOption('second');
+      await drawer.getByLabel('单会话模型路由').selectOption('second');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/set');
     },
     'settings-reset': async ({ page }) => {
@@ -320,7 +320,7 @@ export const walks = {
       await convRow(page).click();
       await usable(drawer);
       await switchTab(drawer, '单会话设置');
-      const routeSelect = drawer.locator('label', { hasText: '单会话模型路由' }).locator('select');
+      const routeSelect = drawer.getByLabel('单会话模型路由');
       await routeSelect.selectOption('');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
         'POST', '/api/settings/conversation/reset', 200, true,
@@ -337,13 +337,13 @@ export const walks = {
     list: async ({ page }) => {
       const res = await click(page, page.getByRole('button', { name: '刷新', exact: true }).first(), 'GET', '/api/personas');
       assert(Array.isArray(res.personas), `Expected personas array in /api/personas: ${JSON.stringify(res)}`);
-      await usable(page.getByRole('button', { name: '新建人设' }));
+      await usable(page.getByRole('button', { name: '新建人设', exact: true }));
       await usable(page.getByText('暂无人设').first());
     },
     import: ({ page }) => clickConfirm(page, page.getByRole('button', { name: /从角色卡导入|已导入角色卡/ }),
       'POST', '/api/personas/import-roles', 200, /开始导入/),
     create: async ({ page, state }) => {
-      await page.getByRole('button', { name: '新建人设' }).click();
+      await page.getByRole('button', { name: '新建人设', exact: true }).click();
       await page.getByPlaceholder('人设名称（单行，≤ 40 字符）*').fill('Fixture persona');
       await page.getByPlaceholder('人设核心 (core, ≤ 20000 字符) *').fill('A synthetic persona for V3 UI walk.');
       const created = await click(page, page.getByRole('button', { name: '创建人设' }), 'POST', '/api/personas/create');
@@ -408,7 +408,7 @@ export const walks = {
       const drawer = inspectorDrawer(page);
       await usable(drawer);
       await switchTab(drawer, '单会话设置');
-      const select = drawer.locator('label', { hasText: '单会话人设覆盖' }).locator('select');
+      const select = drawer.getByLabel('单会话人设覆盖');
       await select.selectOption(state.persona);
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/personas/assign');
       await select.selectOption('');
@@ -488,7 +488,7 @@ export const walks = {
     },
     'slang-list': ({ page }) => click(page, page.locator('button', { hasText: '刷新' }).first(), 'GET', '/api/slang'),
     'slang-add': async ({ page }) => {
-      await page.getByRole('button', { name: '新增黑话' }).click();
+      await page.getByRole('button', { name: '新增黑话', exact: true }).click();
       await page.getByLabel('新增黑话初始状态').selectOption('candidate');
       await page.getByPlaceholder('词条 (≤ 50 字) *').fill('yyds-fixture');
       await page.getByPlaceholder('含义 (≤ 300 字，已确认必填)').fill('Fixture slang definition');
@@ -506,7 +506,7 @@ export const walks = {
     },
     'slang-reject': async ({ page }) => {
       await switchTab(page, '候选词');
-      await page.getByRole('button', { name: '新增黑话' }).click();
+      await page.getByRole('button', { name: '新增黑话', exact: true }).click();
       await page.getByLabel('新增黑话初始状态').selectOption('candidate');
       await page.getByPlaceholder('词条 (≤ 50 字) *').fill('reject-fixture');
       await page.getByPlaceholder('含义 (≤ 300 字，已确认必填)').fill('Reject candidate');
@@ -677,12 +677,12 @@ export const walks = {
       const drawer = inspectorDrawer(page);
       await usable(drawer);
       await switchTab(drawer, '单会话设置');
-      await drawer.locator('label', { hasText: '单会话模型路由' }).locator('select').selectOption('first');
+      await drawer.getByLabel('单会话模型路由').selectOption('first');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/set');
     },
     reset: async ({ page }) => {
       const drawer = inspectorDrawer(page);
-      await drawer.locator('label', { hasText: '单会话模型路由' }).locator('select').selectOption('');
+      await drawer.getByLabel('单会话模型路由').selectOption('');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/reset');
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
     },
@@ -759,11 +759,11 @@ export const walks = {
 
   schedule: {
     upcoming: async ({ page }) => {
-      await usable(page.getByRole('button', { name: '新建提醒' }));
+      await usable(page.getByRole('button', { name: '新建提醒', exact: true }));
       await usable(page.getByText('system:backup').first());
     },
     'reminder-new': async ({ page, state }) => {
-      await page.getByRole('button', { name: '新建提醒' }).click();
+      await page.getByRole('button', { name: '新建提醒', exact: true }).click();
       await page.getByPlaceholder('group:<群号> 或 private:<QQ号>').fill(GROUP_KEY);
       await page.locator('input[type="datetime-local"]').first().fill(tomorrow());
       await page.getByPlaceholder('输入到期时投递给 HER 的提醒事项…').fill('Fixture V3 reminder');
@@ -778,7 +778,7 @@ export const walks = {
     'reminder-edit': async ({ page }) => {
       const card = page.locator('div.rounded-md, tr').filter({ hasText: 'Fixture V3 reminder' }).first();
       await card.getByRole('button', { name: '编辑', exact: true }).click();
-      await page.locator('label', { hasText: '提醒文本' }).locator('input').fill('Updated V3 reminder');
+      await page.getByLabel(/提醒文本/).fill('Updated V3 reminder');
       await click(page, page.getByRole('button', { name: '保存修改' }), 'POST', /^\/api\/schedule\/item:[^/]+\/edit$/);
     },
     'reminder-cancel': async ({ page }) => {
@@ -856,11 +856,19 @@ export const walks = {
         'POST', '/api/tasks/backup/run', 202, /立即备份/);
       state.backupRunId = started.runId;
       const previewBtn = page.getByRole('button', { name: '预览还原' }).first();
+      const refreshBtn = page.getByRole('button', { name: '刷新', exact: true }).first();
       const deadline = Date.now() + 20_000;
       while (!(await previewBtn.isVisible().catch(() => false))) {
         if (Date.now() > deadline) break;
-        await page.getByRole('button', { name: '刷新', exact: true }).first().click().catch(() => {});
-        await page.waitForTimeout(400);
+        await Promise.all([
+          page.waitForResponse(
+            res => responseMatches(res, 'GET', '/api/backups'),
+            { timeout: 2000 },
+          ).catch(() => {}),
+          refreshBtn.click().catch(() => {}),
+        ]);
+        const visible = await previewBtn.waitFor({ state: 'visible', timeout: 400 }).then(() => true, () => false);
+        if (visible) break;
       }
       await usable(previewBtn);
     },

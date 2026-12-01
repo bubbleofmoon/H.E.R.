@@ -30,8 +30,48 @@ MULTILINE_CLEAN = 'a clean first line\na clean continuation line\nthe last line'
 FLAG_SHAPED = '--body-file=' + 'body.md'
 FAKE_HOME_DIR = 'C:' + chr(92) + 'Users' + chr(92) + 'fakeuser'
 
-BASH = shutil.which('bash') or shutil.which('sh')
+def find_bash():
+    if os.name != 'nt':
+        return shutil.which('bash') or shutil.which('sh')
+    candidates = []
+    git_exe = shutil.which('git')
+    if git_exe:
+        for parent in Path(git_exe).resolve().parents:
+            candidates.append(parent / 'usr' / 'bin' / 'bash.exe')
+    for env_var, default in (('ProgramFiles', r'C:\Program Files'), ('ProgramFiles(x86)', r'C:\Program Files (x86)')):
+        base = Path(os.environ.get(env_var, default))
+        candidates.append(base / 'Git' / 'usr' / 'bin' / 'bash.exe')
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    for name in ('bash', 'sh'):
+        found = shutil.which(name)
+        if found:
+            lowered = found.replace('/', '\\').lower()
+            if '\\windows\\system32\\' not in lowered and '\\windowsapps\\' not in lowered:
+                return found
+    return None
+
+
+BASH = find_bash()
 POWERSHELL = shutil.which('powershell') or shutil.which('powershell.exe')
+
+
+def with_bash_path(path_value):
+    if os.name != 'nt' or not BASH:
+        return path_value
+    bash_dir = str(Path(BASH).parent)
+    norm_bash = os.path.normcase(os.path.normpath(bash_dir))
+    parts = [p for p in path_value.split(os.pathsep) if p and os.path.normcase(os.path.normpath(p)) != norm_bash]
+    sys_root = os.path.normcase(os.path.normpath(os.environ.get('SystemRoot', r'C:\Windows')))
+    insert_at = len(parts)
+    for idx, entry in enumerate(parts):
+        norm = os.path.normcase(os.path.normpath(entry))
+        if norm == sys_root or norm.startswith(sys_root + os.sep) or 'windowsapps' in norm:
+            insert_at = idx
+            break
+    parts.insert(insert_at, bash_dir)
+    return os.pathsep.join(parts)
 # A host runs the wrappers it can start: bash for the .sh, PowerShell for the .ps1.
 KINDS = [kind for kind, path in WRAPPER_FILES.items()
          if path.is_file() and ((kind == 'sh' and BASH) or (kind == 'ps1' and POWERSHELL))]
@@ -85,15 +125,17 @@ class WrapperCase(unittest.TestCase):
 
     def run_wrapper(self, kind, *args):
         wrapper = str(WRAPPER_FILES[kind])
+        env = dict(self.env)
         if kind == 'sh':
             self.assertTrue(BASH, 'bash is not available')
+            env['PATH'] = with_bash_path(env.get('PATH', ''))
             command = [BASH, wrapper, *[str(a) for a in args]]
         else:
             self.assertTrue(POWERSHELL, 'powershell is not available')
             command = [POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', wrapper,
                        *[str(a) for a in args]]
         proc = subprocess.run(command, cwd=str(self.tmp), capture_output=True, text=True,
-                              encoding='utf-8', errors='replace', env=self.env, timeout=600)
+                              encoding='utf-8', errors='replace', env=env, timeout=600)
         return proc.returncode, scrub((proc.stdout or '') + (proc.stderr or ''))
 
     def assert_no_gh(self, out, kind):
