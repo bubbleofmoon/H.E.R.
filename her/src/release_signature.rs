@@ -120,7 +120,7 @@ pub(crate) fn identity(checksum: &[u8], tag: &str) -> Result<Identity, String> {
 
 #[cfg(test)]
 #[path = "../tests/support/release_signing.rs"]
-mod signing;
+pub(crate) mod signing;
 
 #[cfg(test)]
 mod tests {

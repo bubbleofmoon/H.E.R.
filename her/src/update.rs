@@ -132,9 +132,11 @@ fn restore_gate_path(root: &InstallRoot) -> PathBuf {
 }
 /// A rollback holds the update-restore gate throughout, so a `pending` alert is still in
 /// progress only while someone else holds that gate; otherwise its helper died and it is stale.
+/// Strictly non-blocking (`try_lock` via `gate_contended`): never creates directories or treats
+/// redirect/I/O errors as active rollback.
 #[allow(dead_code)] // Used by admission_alert in her/her-cli.
 fn rollback_active(root: &InstallRoot, restore_gate: Option<&fs::File>) -> bool {
-    restore_gate.is_none() && release_store::installation_gate(&restore_gate_path(root)).is_err()
+    restore_gate.is_none() && release_store::gate_contended(&restore_gate_path(root))
 }
 /// Only contention on the update-restore gate means a rollback may still be running; any other
 /// gate failure leaves an alert deliverable, so a broken lock path cannot suppress delivery.
@@ -654,18 +656,14 @@ pub fn wall_clock_ms() -> i64 {
 fn alert_gate(root: &InstallRoot) -> Result<fs::File, String> {
     state_gate(root, "update-alert.lock")
 }
-/// Pending-alert probes hold the alert gate while briefly testing the restore gate.
-/// Retry under that gate after contention so a probe cannot refuse handover. The
-/// restore attempt never waits, since existing restore holders may write alerts.
+/// Acquire `update-restore.lock` with bounded contention retry so a brief non-blocking probe
+/// cannot refuse handover or recovery launch. Never acquires `update-alert.lock` while taking
+/// `update-restore.lock` (lock order: `update-restore.lock` -> `update-alert.lock`).
 pub(crate) fn handover_gate(root: &InstallRoot) -> Result<fs::File, String> {
-    let path = restore_gate_path(root);
-    match release_store::installation_gate(&path) {
-        Err(error) if error == "another release installation or restore is running" => {
-            let _alert = alert_gate(root)?;
-            release_store::installation_gate(&path)
-        }
-        result => result,
-    }
+    release_store::installation_gate_with_retry(
+        &restore_gate_path(root),
+        release_store::UPDATE_RESTORE_RETRY_WAIT,
+    )
 }
 fn read_alert(root: &InstallRoot) -> Result<Option<UpdateAlert>, String> {
     let path = root.root().join("update-alert.json");
@@ -1156,5 +1154,98 @@ mod claim_tests {
             claim_alert(&root.0, 0, Some(RETIRING)).unwrap().is_some(),
             "a gate failure other than contention leaves the alert deliverable"
         );
+    }
+
+    #[test]
+    fn issue106_rollback_active_is_read_only_and_ignores_non_contention_errors() {
+        let path = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-update-claim-ro-{}-{}",
+            std::process::id(),
+            wall_clock_ms()
+        )));
+        fs::create_dir_all(&path).unwrap();
+        let root = Root(InstallRoot::new(&path).unwrap());
+        let locks_dir = root.0.root().join("runtime/data/locks");
+        assert!(
+            !rollback_active(&root.0, None),
+            "missing lock directory is not an active rollback"
+        );
+        assert!(
+            !locks_dir.exists(),
+            "rollback_active probe must not create lock directories"
+        );
+
+        let lock = lock_path(&root.0);
+        fs::create_dir_all(&lock).unwrap();
+        assert!(
+            !rollback_active(&root.0, None),
+            "a directory at the gate path is not an active rollback"
+        );
+        fs::remove_dir(&lock).unwrap();
+
+        let held = hold_restore_gate(&root.0);
+        assert!(
+            rollback_active(&root.0, None),
+            "contended update-restore gate reports active rollback when caller does not hold it"
+        );
+        assert!(
+            !rollback_active(&root.0, Some(&held)),
+            "caller holding update-restore gate does not treat itself as active rollback"
+        );
+    }
+
+    #[test]
+    fn issue106_handover_gate_retries_brief_contention_and_respects_alert_gate_order() {
+        let root = install("handover-gate-retry");
+        let lock = lock_path(&root.0);
+
+        // Brief (~60ms) hold on update-restore.lock (such as a concurrent probe) must succeed.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder_path = lock.clone();
+        let holder = std::thread::spawn(move || {
+            let gate = release_store::installation_gate(&holder_path).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(gate);
+        });
+        locked_rx.recv().unwrap();
+        let gate = handover_gate(&root.0).expect("brief contention must not refuse handover_gate");
+        drop(gate);
+        holder.join().unwrap();
+
+        // Lock-order independence: holding update-alert.lock longer than state_gate's 1s timeout
+        // while update-restore.lock is briefly held must not block or fail handover_gate.
+        let alert_lock = root.0.root().join("runtime/data/locks/update-alert.lock");
+        let (alert_tx, alert_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let alert_holder = std::thread::spawn(move || {
+            let alert = release_store::installation_gate(&alert_lock).unwrap();
+            alert_tx.send(()).unwrap();
+            let _ = done_rx.recv();
+            drop(alert);
+        });
+        alert_rx.recv().unwrap();
+        let (restore_tx, restore_rx) = std::sync::mpsc::channel();
+        let holder_path = lock.clone();
+        let restore_holder = std::thread::spawn(move || {
+            let gate = release_store::installation_gate(&holder_path).unwrap();
+            restore_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(gate);
+        });
+        restore_rx.recv().unwrap();
+        let gate = handover_gate(&root.0);
+        let _ = done_tx.send(());
+        restore_holder.join().unwrap();
+        alert_holder.join().unwrap();
+        drop(gate.expect("handover_gate must not invert lock order onto update-alert.lock"));
+
+        // Persistent hold (>500ms) still fails with contention error.
+        let held = hold_restore_gate(&root.0);
+        let started = std::time::Instant::now();
+        let err = handover_gate(&root.0).unwrap_err();
+        assert_eq!(err, "another release installation or restore is running");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(450));
+        drop(held);
     }
 }
