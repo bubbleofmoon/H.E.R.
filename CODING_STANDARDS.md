@@ -31,7 +31,8 @@ Read by reviewers and merge gates; each rule is a judgement call no automated ch
 ## Tests
 
 - A new test's red receipt must show it failing for the reason the ticket names (the assertion or panic message, not a compile error or an unrelated failure); a test that could pass without the fix is a required finding.
-- Synchronize tests on observable state (fake server handlers, held replies, or persisted state flags) rather than wall-clock sleeps; drain stdin in cross-OS CLI test commands to avoid Linux `EPIPE`, and invoke `.cmd` fixtures instead of inner double quotes under `cmd.exe /c` on Windows.
+- Synchronize tests on observable state (fake server handlers, held replies, persisted state flags, or post-mutation UI settled indicators rather than raw `waitForResponse` alone) instead of wall-clock sleeps; drain stdin in cross-OS CLI test commands to avoid Linux `EPIPE`, and invoke `.cmd` fixtures instead of inner double quotes under `cmd.exe /c` on Windows.
+- When removing or `#[cfg]`-gating a helper's callers, verify remaining callers across both Linux and Windows targets so `clippy -D warnings` stays clean on the opposite OS; when changing a config default or migrating a fixture from implicit `hold()` to explicit `PortCustody`, audit every direct spawn and seed caller in the suite.
 
 ## Console UI
 

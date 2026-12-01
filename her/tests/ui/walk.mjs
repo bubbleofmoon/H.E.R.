@@ -202,6 +202,7 @@ export const walks = {
       await switchTab(drawer, '单会话设置');
       await clickConfirm(page, drawer.getByRole('button', { name: '移出会话' }), 'POST', '/api/conversations/scope', 200, /移出|确认/);
       await drawer.getByRole('button', { name: '关闭抽屉' }).click().catch(() => {});
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'wake-state': async ({ page }) => {
       const row = convRow(page);
@@ -351,6 +352,7 @@ export const walks = {
       const drawer = inspectorDrawer(page);
       await usable(drawer);
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'edit-load': async ({ page }) => {
       const row = page.getByText('Fixture persona').first();
@@ -413,9 +415,12 @@ export const walks = {
       const select = drawer.getByLabel('单会话人设覆盖');
       await select.selectOption(state.persona);
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/personas/assign');
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
       await select.selectOption('');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/personas/assign');
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'inject-limit': async ({ page }) => {
       const card = page.locator('section').filter({ hasText: '注入上限' }).first();
@@ -686,7 +691,9 @@ export const walks = {
       const drawer = inspectorDrawer(page);
       await drawer.getByLabel('单会话模型路由').selectOption('');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/reset');
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'spend-series': async ({ page, state }) => {
       await switchTab(page, '用量与花费');
@@ -937,6 +944,7 @@ export const walks = {
       await usable(drawer);
       await clickConfirm(page, drawer.getByRole('button', { name: '撤销该变更' }), 'POST', '/api/audit/undo', 200, /确认撤销/);
       await drawer.getByRole('button', { name: '关闭抽屉' }).click().catch(() => {});
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     'turns-stuck': async ({ page }) => {
       await switchTab(page, '恢复与中断记录');

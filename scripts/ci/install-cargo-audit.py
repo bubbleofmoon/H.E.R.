@@ -4,11 +4,32 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 from pathlib import Path, PurePosixPath
 import platform
 import sys
 import tarfile
+import time
 import urllib.request
+
+
+def _load_ci_suite():
+    if "ci_suite" in sys.modules:
+        return sys.modules["ci_suite"]
+    suite_path = Path(__file__).resolve().with_name("ci_suite.py")
+    spec = importlib.util.spec_from_file_location("ci_suite", suite_path)
+    assert spec is not None and spec.loader is not None, f"missing {suite_path}"
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["ci_suite"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_CI_SUITE = _load_ci_suite()
+RETRYABLE_HTTP_CODES = _CI_SUITE.RETRYABLE_HTTP_CODES
+DEFAULT_TIMEOUT = _CI_SUITE.DEFAULT_FETCH_TIMEOUT
+DEFAULT_ATTEMPTS = _CI_SUITE.DEFAULT_FETCH_ATTEMPTS
+fetch_bytes = _CI_SUITE.fetch_bytes
 
 VERSION = "0.23.0"
 TAG = f"cargo-audit/v{VERSION}"
@@ -57,13 +78,15 @@ def install_cargo_audit(
     opener=urllib.request.urlopen,
     system: str | None = None,
     machine: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    attempts: int = DEFAULT_ATTEMPTS,
+    sleep=time.sleep,
 ) -> Path:
     """Download, checksum-verify, and install pinned `cargo-audit` into `dest_dir`."""
     asset_name, url, expected_sha = asset_spec(system=system, machine=machine)
     dest = dest_dir.resolve()
     dest.mkdir(parents=True, exist_ok=True)
-    with opener(url, timeout=60) as response:
-        payload = response.read()
+    payload = fetch_bytes(url, opener=opener, timeout=timeout, attempts=attempts, sleep=sleep)
     verify_sha256(payload, expected_sha)
     archive_path = dest / asset_name
     archive_path.write_bytes(payload)

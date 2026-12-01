@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -57,9 +59,11 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/harness/", ("unit", "harness_e2e", "chat_mode_e2e", "session_turn_recovery_e2e")),
     ("her/src/console.rs", ("unit", "console_runtime_routes", "console_auth_cli")),
     ("her/src/console/", ("unit", "console_runtime_routes")),
+    ("her/src/console_front.rs", ("unit", "console_runtime_routes", "console_auth_cli")),
     ("her/src/console_auth.rs", ("unit", "console_runtime_routes", "console_auth_cli")),
     ("her/src/console_auth/", ("unit", "console_runtime_routes", "console_auth_cli")),
     ("her/src/console_access.rs", ("unit", "console_runtime_routes", "console_auth_cli")),
+    ("her/src/preset_prompt.rs", ("unit", "persona_prompt_e2e", "console_runtime_routes")),
     ("her/src/config_tx.rs", ("unit", "console_runtime_routes", "console_auth_cli", "config_runtime")),
     ("her/src/supervisor.rs", ("unit", "supervisor_dependencies", "lifecycle_cli", "health_check")),
     ("her/src/supervisor_dependencies.rs", ("unit", "supervisor_dependencies", "dependency_versions")),
@@ -70,6 +74,9 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/scheduled_task.rs", ("unit", "scheduled_task", "install_root", "release_install")),
     ("her/src/process_identity.rs", ("unit", "process_identity", "supervisor_dependencies")),
     ("her/src/process_tree.rs", ("unit", "process_identity", "supervisor_dependencies", "lifecycle_cli")),
+    ("her/src/guarded_file.rs", ("unit", "install_root", "release_install", "backup_restore_cli", "lifecycle_cli", "config_runtime")),
+    ("her/src/guarded_fetch.rs", ("unit", "sticker_runtime_http", "mcp_core_e2e", "console_runtime_routes")),
+    ("her/src/handover.rs", ("unit", "release_install", "lifecycle_cli")),
     ("her/src/release.rs", ("unit", "release_install")),
     ("her/src/release_signature.rs", ("unit", "release_install")),
     ("her/src/release_store.rs", ("unit", "release_install")),
@@ -160,6 +167,50 @@ def _match_path(rel: str, root: Path) -> set[str]:
     return targets
 
 
+def _load_ci_suite():
+    try:
+        import ci_suite  # type: ignore[import-not-found]
+        return ci_suite
+    except ImportError:
+        suite_path = Path(__file__).resolve().with_name("ci_suite.py")
+        spec = importlib.util.spec_from_file_location("ci_suite", suite_path)
+        assert spec is not None and spec.loader is not None, f"missing {suite_path}"
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["ci_suite"] = module
+        spec.loader.exec_module(module)
+        return module
+
+
+def pack_batches(targets: Sequence[str], *, max_minutes: float = 25.0) -> list[list[str]]:
+    """Pack targets into comma-ready quick.yml batches bounded by ci_suite.WEIGHTS."""
+    if not math.isfinite(max_minutes) or max_minutes <= 0:
+        raise ValueError("max_minutes must be a finite positive number")
+    suite = _load_ci_suite()
+    weights = suite.WEIGHTS
+    default_weight = suite.DEFAULT_WEIGHT
+
+    ordered = sorted(
+        targets,
+        key=lambda target: (-weights.get(target, default_weight), target),
+    )
+    bins: list[tuple[float, list[str]]] = []
+    for target in ordered:
+        weight = weights.get(target, default_weight)
+        placed = False
+        for idx, (used, items) in enumerate(bins):
+            if used + weight <= max_minutes + 1e-9:
+                items.append(target)
+                bins[idx] = (used + weight, items)
+                placed = True
+                break
+        if not placed:
+            bins.append((weight, [target]))
+
+    packed = [(used, sorted(items)) for used, items in bins]
+    packed.sort(key=lambda entry: (-entry[0], entry[1][0]))
+    return [items for _, items in packed]
+
+
 def affected_targets(
     paths: Sequence[str],
     *,
@@ -214,12 +265,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base", default="origin/main", help="Git ref to diff against when PATHS is omitted")
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root directory")
     parser.add_argument("--windows-only", action="store_true", help="Filter to targets with Windows-specific tests")
+    parser.add_argument(
+        "--batch-minutes",
+        type=float,
+        default=None,
+        help="Pack affected targets into quick.yml batches bounded by ci_suite weights (minutes)",
+    )
     parser.add_argument("--json", action="store_true", help="Print JSON array instead of one target per line")
     args = parser.parse_args(argv)
+
+    if args.batch_minutes is not None and (not math.isfinite(args.batch_minutes) or args.batch_minutes <= 0):
+        parser.error("--batch-minutes must be a finite positive number")
 
     root = args.root.resolve()
     paths = list(args.paths) if args.paths else _changed_files_from_git(root, args.base)
     targets = affected_targets(paths, root=root, windows_only=args.windows_only)
+    if args.batch_minutes is not None:
+        batches = pack_batches(targets, max_minutes=args.batch_minutes)
+        if args.json:
+            print(json.dumps(batches))
+        else:
+            for batch in batches:
+                print(",".join(batch))
+        return 0
     if args.json:
         print(json.dumps(targets))
     else:

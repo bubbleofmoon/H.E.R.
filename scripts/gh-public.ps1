@@ -40,6 +40,7 @@ if (-not (Get-Command $py -ErrorAction SilentlyContinue)) { $py = 'python3' }
 
 function Refuse([string]$kind, [int]$position) {
     [Console]::Error.WriteLine("gh-public: refusal=$kind argument-position=$position")
+    [Console]::Error.WriteLine('usage: scripts/gh-public.ps1 --body-file <file> issue|pr comment|create|edit ... -R bubbleofmoon/H.E.R.')
     exit 2
 }
 
