@@ -21,6 +21,8 @@ fn chat_text(context: &RuntimeContext, tool: &str, fields: Value) -> String {
 
 #[test]
 fn chat_settings_set_validates_and_audits_through_the_registry() {
+    let mut now = 1_790_000_000_000_i64;
+    let _clock = TestClockGuard::install(now);
     let (root, context) = chat_fixture("chat settings set");
     let config_path = root.0.join("config/config.json");
     let stored_file = std::fs::read(&config_path).unwrap();
@@ -63,10 +65,16 @@ fn chat_settings_set_validates_and_audits_through_the_registry() {
         json!(u64::MAX),
         json!("x".repeat(100_000)),
     ] {
+        now += 10_000;
+        crate::console::test_clock::set(now);
         let refused = chat(&context, "settings-set", json!({"settingKey": CHAT_NAME, "value": value.clone()}));
         assert_eq!(refused, Err(requirement.clone()), "{}", &value.to_string()[..value.to_string().len().min(40)]);
     }
+    now += 10_000;
+    crate::console::test_clock::set(now);
     assert_eq!(chat(&context, "settings-set", json!({"settingKey": CHAT_NAME})), Err(requirement.clone()), "no value");
+    now += 10_000;
+    crate::console::test_clock::set(now);
     let refusal = chat_text(&context, "settings_set", json!({"settingKey": CHAT_NAME, "value": 0}));
     assert_eq!(refusal, format!("改配置失败：{requirement}"));
     for model_text in [&text, &refusal] {
@@ -74,6 +82,8 @@ fn chat_settings_set_validates_and_audits_through_the_registry() {
     }
     // Only the configuration path names it: not the registry key, the pointer, another case, a parent or a child.
     for name in [QUIET_KEY, "/socialV2/reply/wakeQuietMs", "SOCIALV2.REPLY.WAKEQUIETMS", "socialV2.reply", "socialV2", "socialV2.reply.wakeQuietMs.x"] {
+        now += 10_000;
+        crate::console::test_clock::set(now);
         let refused = chat(&context, "settings-set", json!({"settingKey": name, "value": 4500}));
         assert_eq!(refused, Err(CHAT_WRITE_REFUSED.to_string()), "{name}");
     }
@@ -276,4 +286,231 @@ fn chat_settings_set_reply_carries_a_failed_write_back_as_a_fixed_text() {
     assert_eq!(reply["changed"], false);
     assert!(reply.get("mirrorError").is_none(), "{reply}");
     assert_eq!(file_quiet(&root), Some(6000), "the next settings change finished the write-back");
+}
+
+const CHAT_RATE_LIMITED: &str = "配置修改过于频繁，请稍后再试";
+
+struct TestClockGuard;
+
+impl TestClockGuard {
+    fn install(start_ms: i64) -> Self {
+        crate::console::test_clock::install(start_ms, |_| {});
+        Self
+    }
+}
+
+impl Drop for TestClockGuard {
+    fn drop(&mut self) {
+        crate::console::test_clock::uninstall();
+    }
+}
+
+#[test]
+fn chat_settings_set_rate_limits_rapid_writes_and_isolates_scope_conversation_and_auth() {
+    let t0 = 1_790_000_000_000_i64;
+    let _clock = TestClockGuard::install(t0);
+    let (root, context) = chat_fixture("chat settings rate cap");
+
+    // 1. Unauthorized callers must be rejected with 403 and must NOT consume the owner's write quota.
+    for (key, token) in [
+        ("group:101", GROUP_CHAT_TOKEN),
+        (OWNER_CHAT, GROUP_CHAT_TOKEN),
+        (OWNER_CHAT, ""),
+    ] {
+        for _ in 0..4 {
+            let args = json!({"key": key, "token": token, "settingKey": CHAT_NAME, "value": 4500});
+            assert_eq!(
+                crate::memory_actions::tool_action_with_status(&context, "settings-set", &args),
+                Err((403, CHAT_OWNER_ONLY.to_string())),
+                "{key}"
+            );
+        }
+    }
+
+    // 2. The owner's first 6 rapid writes within the window succeed.
+    for i in 1..=6 {
+        let body = json!({"key": OWNER_CHAT, "settingKey": CHAT_NAME, "value": 4000 + i});
+        let (status, reply) = agent_request(
+            &context,
+            "POST",
+            "/api/memory/settings-set",
+            Some(&body),
+            OWNER_CHAT_TOKEN,
+        );
+        assert_eq!(status, 200, "write {i} should succeed: {reply}");
+    }
+    let db_before = std::fs::read(settings_db(&root)).unwrap();
+    let cfg_before = std::fs::read(root.0.join("config/config.json")).unwrap();
+    let audit_before = audit_rows(&root).len();
+    assert_eq!(audit_before, 6);
+
+    // 3. The 7th rapid write for the same (runtime, conversation) is refused with 429 and fixed message,
+    //    without touching settings.db, config.json, or the audit table.
+    let (status, reply) = agent_request(
+        &context,
+        "POST",
+        "/api/memory/settings-set",
+        Some(&json!({"key": OWNER_CHAT, "settingKey": CHAT_NAME, "value": 4007})),
+        OWNER_CHAT_TOKEN,
+    );
+    assert_eq!(status, 429, "7th write must be rate-limited: {reply}");
+    assert_eq!(reply["error"], CHAT_RATE_LIMITED, "{reply}");
+    assert_eq!(std::fs::read(settings_db(&root)).unwrap(), db_before, "settings.db must remain unchanged");
+    assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), cfg_before, "config.json must remain unchanged");
+    assert_eq!(audit_rows(&root).len(), audit_before, "no audit row on 429");
+    assert_eq!(next_use_quiet(&context), Some(4006));
+
+    // 4. Read and memory actions are NOT throttled when settings-set is rate-limited.
+    assert_eq!(
+        chat(&context, "settings-get", json!({"settingKey": CHAT_NAME})).unwrap()["value"],
+        4006
+    );
+    let mem_write = crate::memory_actions::tool_action_with_status(
+        &context,
+        "write",
+        &json!({"key": OWNER_CHAT, "token": OWNER_CHAT_TOKEN, "content": "rate cap does not block memory"}),
+    );
+    assert!(mem_write.is_ok(), "memory write must not be throttled: {mem_write:?}");
+
+    // 5. Via MCP settings_set, rate limit surfaces as isError: true, structuredContent.class == "refusal", fixed text.
+    let outcome = crate::mcp::call_prepared(
+        "settings_set",
+        &owner_chat_args(json!({"settingKey": CHAT_NAME, "value": 4008})),
+        &context,
+    );
+    assert_eq!(outcome["isError"], true, "{outcome}");
+    assert_eq!(outcome["structuredContent"]["class"], "refusal", "{outcome}");
+    let text = outcome["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, format!("改配置失败：{CHAT_RATE_LIMITED}"), "{outcome}");
+    assert!(crate::model_text_policy::denied_terms(text).is_empty(), "{text}");
+
+    // 6. Another runtime root with the same conversation key is NOT throttled.
+    let (_other_root, other_ctx) = chat_fixture("chat settings rate cap other root");
+    let other_reply = crate::memory_actions::tool_action_with_status(
+        &other_ctx,
+        "settings-set",
+        &owner_chat_args(json!({"settingKey": CHAT_NAME, "value": 4100})),
+    );
+    assert!(other_reply.is_ok(), "other runtime root must not be throttled: {other_reply:?}");
+
+    // 7. Another conversation key on the SAME runtime root is NOT throttled.
+    let other_owner = "private:7002";
+    let other_token = "fixture-owner-chat-token-7002";
+    write_config(&root, |cfg| cfg["ownerQQ"] = json!(7002));
+    let mut state = context.read_social_state().unwrap();
+    state["conversations"][other_owner] = json!({"agentToken": other_token});
+    context
+        .write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes())
+        .unwrap();
+    let other_conv_reply = crate::memory_actions::tool_action_with_status(
+        &context,
+        "settings-set",
+        &json!({"key": other_owner, "token": other_token, "settingKey": CHAT_NAME, "value": 4200}),
+    );
+    assert!(other_conv_reply.is_ok(), "other conversation key must not be throttled: {other_conv_reply:?}");
+
+    // Restore original ownerQQ = 7001 and verify clock advance restores OWNER_CHAT's quota.
+    write_config(&root, |cfg| cfg["ownerQQ"] = json!(7001));
+    crate::console::test_clock::set(t0 + 9_999);
+    assert_eq!(
+        crate::memory_actions::tool_action_with_status(
+            &context,
+            "settings-set",
+            &owner_chat_args(json!({"settingKey": CHAT_NAME, "value": 4300})),
+        ),
+        Err((429, CHAT_RATE_LIMITED.to_string())),
+        "before 10s replenish interval expires, still limited"
+    );
+    crate::console::test_clock::set(t0 + 10_000);
+    assert!(
+        crate::memory_actions::tool_action_with_status(
+            &context,
+            "settings-set",
+            &owner_chat_args(json!({"settingKey": CHAT_NAME, "value": 4301})),
+        )
+        .is_ok(),
+        "advancing clock by 10s replenishes 1 write slot"
+    );
+    assert_eq!(
+        crate::memory_actions::tool_action_with_status(
+            &context,
+            "settings-set",
+            &owner_chat_args(json!({"settingKey": CHAT_NAME, "value": 4302})),
+        ),
+        Err((429, CHAT_RATE_LIMITED.to_string())),
+        "immediate second write after 1-slot replenish is still limited"
+    );
+    crate::console::test_clock::set(t0 + 70_000);
+    for i in 1..=6 {
+        assert!(
+            crate::memory_actions::tool_action_with_status(
+                &context,
+                "settings-set",
+                &owner_chat_args(json!({"settingKey": CHAT_NAME, "value": 4400 + i})),
+            )
+            .is_ok(),
+            "full 60s advance restores full burst (call {i})"
+        );
+    }
+}
+
+#[cfg(feature = "parity-clock")]
+#[test]
+fn chat_settings_set_rate_limit_follows_parity_clock_advance_file() {
+    const WORKER: &str = "HER_CHAT_SETTINGS_PARITY_CLOCK_WORKER";
+    if std::env::var_os(WORKER).is_some() {
+        let advance_file = std::path::PathBuf::from(std::env::var_os("HER_PARITY_ADVANCE_FILE").unwrap());
+        let (_root, context) = chat_fixture("chat settings parity clock worker");
+        for i in 1..=6 {
+            crate::memory_actions::tool_action_with_status(
+                &context,
+                "settings-set",
+                &owner_chat_args(json!({"settingKey": CHAT_NAME, "value": 5000 + i})),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            crate::memory_actions::tool_action_with_status(
+                &context,
+                "settings-set",
+                &owner_chat_args(json!({"settingKey": CHAT_NAME, "value": 5007})),
+            ),
+            Err((429, CHAT_RATE_LIMITED.to_string())),
+        );
+        let tmp = advance_file.with_extension("tmp");
+        std::fs::write(&tmp, b"60000").unwrap();
+        std::fs::rename(&tmp, &advance_file).unwrap();
+        let after = crate::memory_actions::tool_action_with_status(
+            &context,
+            "settings-set",
+            &owner_chat_args(json!({"settingKey": CHAT_NAME, "value": 5008})),
+        );
+        assert!(after.is_ok(), "advancing HER_PARITY_ADVANCE_FILE must restore quota: {after:?}");
+        return;
+    }
+
+    let dir = crate::install_root::development_root(std::env::temp_dir().join(format!(
+        "her-221-parity-clock-{}",
+        crate::turn_ledger::mint_id("")
+    )));
+    std::fs::create_dir_all(&dir).unwrap();
+    let advance_file = dir.join("advance.txt");
+    let output = crate::subprocess::command_without_console(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "console::tests::settings_tests::chat::chat_settings_set_rate_limit_follows_parity_clock_advance_file",
+            "--nocapture",
+        ])
+        .env(WORKER, "1")
+        .env("HER_PARITY_EPOCH_MS", 1_790_000_000_000_i64.to_string())
+        .env("HER_PARITY_ADVANCE_FILE", &advance_file)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
