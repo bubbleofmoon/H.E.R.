@@ -1638,7 +1638,7 @@ fn reserved_quote_only_self_is_a_direct_trigger_and_current_text_is_not_truncate
 fn reserved_selective_silence_is_seeded_and_carried_into_the_next_required_batch() {
     let mut rig = Rig::new(
         "reserved-selective15",
-        reserved_seed(json!({"skipProbability":1})),
+        reserved_seed(json!({"skipProbability":1,"mustReplyKeywords":["在吗"]})),
     );
     rig.start();
     assert_eq!(

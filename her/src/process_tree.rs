@@ -4,7 +4,7 @@
 //! Unix process group (`process_group(0)`), terminates the full tree on stop/exit/drop, and
 //! confirms all members have exited within a bounded grace period.
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use std::process::Child;
 use std::process::{ChildStdin, Command, ExitStatus};
 use std::time::{Duration, Instant};
@@ -53,7 +53,7 @@ impl ProcessTree {
         os::Tree::spawn_with_deadline(command, deadline).map(|inner| Self { inner })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn child_mut(&mut self) -> &mut Child {
         self.inner.child_mut()
     }

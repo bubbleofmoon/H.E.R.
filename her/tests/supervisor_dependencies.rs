@@ -373,18 +373,21 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         }
         unreachable!()
     }
-    fn dependency(&self, name: &str) -> Owned {
-        let port = match name {
-            "snowluma" => self.ports[0],
-            "relay" => self.ports[1],
-            _ => 0,
-        };
+    fn release_port(&self, port: u16) {
         if port != 0 {
             self.custody
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .release(port);
         }
+    }
+    fn dependency(&self, name: &str) -> Owned {
+        let port = match name {
+            "snowluma" => self.ports[0],
+            "relay" => self.ports[1],
+            _ => 0,
+        };
+        self.release_port(port);
         let config = &self.config["dependencies"][name];
         let mut command = hidden(config["program"].as_str().unwrap());
         if let Some(arguments) = config["arguments"].as_array() {
@@ -1504,6 +1507,7 @@ fn foreign_port_holders_are_alerted_and_left_running() {
     for file in ["index.mjs", "fixture.json"] {
         std::fs::copy(fixture.root.join("snow").join(file), foreign_dir.join(file)).unwrap();
     }
+    fixture.release_port(fixture.ports[0]);
     let foreign = Owned::new(
         hidden(
             fixture.config["dependencies"]["snowluma"]["program"]
@@ -2024,6 +2028,7 @@ fn matching_script_from_another_node_installation_is_never_adopted() {
         &other_node,
     )
     .unwrap();
+    fixture.release_port(fixture.ports[0]);
     let foreign = Owned::new(
         hidden(&other_node)
             .arg(fixture.root.join("snow/index.mjs"))
@@ -2940,6 +2945,7 @@ fn relay_crashes_share_backoff_and_one_outage_notice_across_supervisor_replaceme
 fn relay_with_foreign_arguments_is_never_adopted_or_stopped() {
     let mut fixture = Fixture::new();
     let folder = fixture.relay("ready");
+    fixture.release_port(fixture.ports[1]);
     let cfg = &fixture.config["dependencies"]["relay"];
     let foreign = Owned::new(
         hidden(cfg["program"].as_str().unwrap())

@@ -393,7 +393,9 @@ export const walks = {
       await drawer.getByPlaceholder('输入新人设名称…').fill('Fixture copy');
       const dup = await click(page, drawer.getByRole('button', { name: '确定复制' }), 'POST', '/api/personas/duplicate');
       state.copy = dup.id;
+      await drawer.getByRole('button', { name: '确定复制' }).waitFor({ state: 'hidden', timeout: 5000 });
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+      await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
     delete: async ({ page }) => {
       const copyRow = page.getByText('Fixture copy').first();

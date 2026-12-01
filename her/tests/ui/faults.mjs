@@ -413,6 +413,7 @@ export async function runFaultSuite({
               && new URL(res.url()).pathname === '/api/settings/set' && res.status() === 200),
             drawerSaveBtn.click(),
           ]);
+          await drawer.getByText('与服务端同步').waitFor({ state: 'visible', timeout: 5000 });
 
           const toastHost = page.locator('[aria-live="polite"]').first();
           await toastHost.waitFor({ state: 'visible', timeout: 5000 });
