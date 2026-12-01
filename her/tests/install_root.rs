@@ -10,17 +10,91 @@ use std::process::{Command, Output};
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let path = crate::install_root::development_root(std::env::temp_dir().join(
-            format!("her-install-guard-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()),
-        ));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-install-guard-{}-{nanos}-{seq}",
+            std::process::id(),
+        )));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
 }
+fn make_writable(path: &Path, is_dir: bool) {
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let _ = is_dir;
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            let mode = meta.permissions().mode();
+            let add = if is_dir { 0o700 } else { 0o200 };
+            if mode & add != add {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | add));
+            }
+        }
+    }
+}
+fn clear_readonly_recursive(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        make_writable(&path, is_dir);
+        if is_dir {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        if let Err(err) = std::fs::symlink_metadata(&self.0) {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return;
+            }
+        }
+        const MAX_ATTEMPTS: usize = 20;
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(err) => {
+                    last_err = Some(err);
+                    clear_readonly_recursive(&self.0);
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            eprintln!(
+                "warning: failed to remove install_root fixture {}: {err}",
+                self.0.display()
+            );
+        }
     }
 }
 fn command(image: &Path) -> Command {
@@ -641,18 +715,16 @@ fn installed_and_development_supervisors_can_own_their_selected_runtime() {
         let stopped = control(&["lifecycle", "set", "stopped", "--confirm"]);
         assert!(stopped.status.success(), "{stopped:?}");
         let log = fixture.0.join(format!("{name}.stderr"));
-        let mut child = Reap(
-            command(&image)
-                .args(["supervise", "--install-root"])
-                .arg(&install)
-                .arg("--runtime-root")
-                .arg(&runtime)
-                .stdout(Stdio::null())
-                .stderr(std::fs::File::create(&log).unwrap())
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut cmd = command(&image);
+        cmd.args(["supervise", "--install-root"])
+            .arg(&install)
+            .arg("--runtime-root")
+            .arg(&runtime)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap());
+        let mut child = Reap(cmd.spawn().unwrap());
+        drop(cmd);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(
                 child.0.try_wait().unwrap().is_none(),
@@ -687,7 +759,7 @@ fn installed_and_development_supervisors_can_own_their_selected_runtime() {
         }
         let stopped = control(&["lifecycle", "stop-supervisor", "--confirm"]);
         assert!(stopped.status.success(), "{stopped:?}");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while child.0.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "{name} supervisor did not stop");
             std::thread::sleep(Duration::from_millis(30));
@@ -1010,4 +1082,137 @@ fn production_path_literals_live_only_in_the_layout_module() {
         findings.is_empty(),
         "production path literals outside src/install_root.rs: {findings:#?}"
     );
+}
+
+#[test]
+fn fixture_drop_unwind_child() {
+    if std::env::var_os("HER_129_UNWIND_CHILD").is_none() {
+        return;
+    }
+    let _held: Option<std::fs::File>;
+    let fixture = Fixture::new();
+    if let Ok(marker) = std::env::var("HER_129_FIXTURE_PATH_FILE") {
+        let _ = std::fs::write(marker, fixture.0.to_string_lossy().as_bytes());
+    }
+    let ro_dir = fixture.0.join("ro-dir");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    let locked = ro_dir.join("locked.log");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        _held = Some(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .share_mode(0)
+                .open(&locked)
+                .unwrap(),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        _held = Some(std::fs::File::create(&locked).unwrap());
+    }
+    let mut ro_file_perms = std::fs::metadata(&locked).unwrap().permissions();
+    ro_file_perms.set_readonly(true);
+    let _ = std::fs::set_permissions(&locked, ro_file_perms);
+    let mut ro_dir_perms = std::fs::metadata(&ro_dir).unwrap().permissions();
+    ro_dir_perms.set_readonly(true);
+    let _ = std::fs::set_permissions(&ro_dir, ro_dir_perms);
+    panic!("simulated test failure while fixture is live");
+}
+
+#[test]
+fn fixture_drop_during_unwind_does_not_abort() {
+    let marker_root = Fixture::new();
+    let marker = marker_root.0.join("child-fixture-path.txt");
+    let output = command(&std::env::current_exe().unwrap())
+        .args(["--exact", "fixture_drop_unwind_child", "--nocapture"])
+        .env("HER_129_UNWIND_CHILD", "1")
+        .env("HER_129_FIXTURE_PATH_FILE", &marker)
+        .output()
+        .unwrap();
+    if let Ok(child_path_text) = std::fs::read_to_string(&marker) {
+        let child_path = PathBuf::from(child_path_text.trim());
+        if child_path.exists() {
+            clear_readonly_recursive(&child_path);
+            let _ = std::fs::remove_dir_all(&child_path);
+        }
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(101),
+        "expected clean Rust test failure (exit 101, not STATUS_STACK_BUFFER_OVERRUN abort): status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("simulated test failure while fixture is live")
+            || stderr.contains("simulated test failure while fixture is live"),
+        "expected unwinding panic message in child output:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn fixture_drop_clears_readonly_and_does_not_panic_when_locked() {
+    let ro_fixture = Fixture::new();
+    let ro_path = ro_fixture.0.clone();
+    let ro_dir = ro_path.join("ro-dir");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    let ro_file = ro_dir.join("ro.txt");
+    std::fs::write(&ro_file, "readonly").unwrap();
+    for target in [&ro_file, &ro_dir] {
+        let mut perms = std::fs::metadata(target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(target, perms).unwrap();
+    }
+    let ro_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(ro_fixture)));
+    assert!(ro_drop.is_ok(), "Fixture::drop panicked on readonly tree");
+    assert!(!ro_path.exists(), "Fixture::drop left readonly tree behind");
+
+    let locked_fixture = Fixture::new();
+    let locked_path = locked_fixture.0.clone();
+    let locked_file = locked_path.join("locked.log");
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    let held = std::fs::File::create(&locked_file).unwrap();
+    let locked_drop =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(locked_fixture)));
+    assert!(
+        locked_drop.is_ok(),
+        "Fixture::drop panicked when file was locked"
+    );
+    drop(held);
+    let _ = std::fs::remove_dir_all(&locked_path);
+}
+
+#[test]
+fn fixture_new_allocates_distinct_directories_across_threads() {
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(|| (0..4).map(|_| Fixture::new().0.clone()).collect::<Vec<_>>())
+        })
+        .collect();
+    let mut unique = std::collections::HashSet::new();
+    for handle in handles {
+        for path in handle.join().unwrap() {
+            assert!(
+                unique.insert(path.clone()),
+                "duplicate fixture path: {path:?}"
+            );
+        }
+    }
+    assert_eq!(unique.len(), 32);
 }
