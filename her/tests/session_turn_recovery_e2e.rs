@@ -619,16 +619,19 @@ fn model_connection(world: Arc<Model>, mut stream: TcpStream, connection: &Accep
             .and_then(Value::as_str)
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_else(|| raw_parsed.clone());
+        let explicit_ok =
+            raw_parsed["isError"] != true && parsed.get("error").is_none() && parsed["ok"] == true;
         let is_err = raw_parsed["isError"] == true
             || parsed.get("error").is_some()
             || parsed["ok"] == false
-            || content_str.contains("revoked")
-            || content_str.contains("authority")
-            || content_str.contains("rejected")
-            || content_str.contains("refused")
-            || content_str.contains("未发送")
-            || content_str.contains("403")
-            || content_str.contains("500");
+            || (!explicit_ok
+                && (content_str.contains("revoked")
+                    || content_str.contains("authority")
+                    || content_str.contains("rejected")
+                    || content_str.contains("refused")
+                    || content_str.contains("未发送")
+                    || content_str.contains("403")
+                    || content_str.contains("500")));
 
         if call_id == "engage-send" {
             let status = if is_err { 500 } else { 200 };
@@ -644,10 +647,11 @@ fn model_connection(world: Arc<Model>, mut stream: TcpStream, connection: &Accep
             return;
         }
         if call_id == "obs-wait" {
-            let status = if content_str.contains("403")
-                || content_str.contains("authority")
-                || content_str.contains("revoked")
-                || parsed["status"] == 403
+            let status = if parsed["status"] == 403
+                || (!explicit_ok
+                    && (content_str.contains("403")
+                        || content_str.contains("authority")
+                        || content_str.contains("revoked")))
             {
                 403
             } else if is_err {

@@ -227,16 +227,26 @@ fn folder(target: &Path) -> &Path {
 }
 
 fn check_target(target: &Path) -> Result<(), Failure> {
-    match fs::symlink_metadata(target) {
-        Ok(metadata) if metadata.is_file() && !is_link(&metadata) => Ok(()),
-        Ok(_) => Err(Failure::Refused(
-            "guarded file target is a link or not a regular file".into(),
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Failure::Io {
-            class: "leaf/metadata",
-            error,
-        }),
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match fs::symlink_metadata(target) {
+            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => return Ok(()),
+            Ok(_) => {
+                return Err(Failure::Refused(
+                    "guarded file target is a link or not a regular file".into(),
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if transient(&error) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                return Err(Failure::Io {
+                    class: "leaf/metadata",
+                    error,
+                })
+            }
+        }
     }
 }
 
@@ -365,7 +375,7 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn transient(error: &io::Error) -> bool {
-    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 303))
 }
 
 #[cfg(windows)]

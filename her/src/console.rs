@@ -19476,8 +19476,9 @@ pub(super) mod tests {
                 }
             }));
         }
-        for h in handles {
-            h.join().unwrap();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+        for result in results {
+            result.unwrap();
         }
         let text = context.read_text(RuntimeArea::Data, "mode.json").unwrap();
         let v: Value = serde_json::from_str(&text).expect("并发写完之后必须是完整 JSON");

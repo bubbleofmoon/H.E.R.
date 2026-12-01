@@ -985,7 +985,7 @@ impl RuntimeContext {
         } else { None };
         staged.commit(&mut || self.revalidate_atomic_target(area, relative, &target))
             .map_err(|failure| failure.to_string())?;
-        self.resolve_path_detailed(area, relative, PathIntent::ReadFile)?;
+        self.resolve_path_detailed_retrying(area, relative, PathIntent::ReadFile)?;
         Ok(())
     }
 
@@ -996,7 +996,7 @@ impl RuntimeContext {
         input: &mut dyn std::io::Read,
     ) -> Result<(PathBuf, crate::guarded_file::Staged), crate::guarded_file::Failure> {
         use crate::guarded_file::Failure;
-        let target = self.resolve_path_detailed(area, relative, PathIntent::WriteFile)
+        let target = self.resolve_path_detailed_retrying(area, relative, PathIntent::WriteFile)
             .map_err(Failure::Refused)?;
         self.revalidate_atomic_target(area, relative, &target).map_err(Failure::Refused)?;
         let staged = if matches!((area, relative), (RuntimeArea::Data, "settings.db"
@@ -1021,10 +1021,31 @@ impl RuntimeContext {
         Ok((target, staged))
     }
 
+    fn resolve_path_detailed_retrying(
+        &self,
+        area: RuntimeArea,
+        relative: &str,
+        intent: PathIntent,
+    ) -> Result<PathBuf, String> {
+        let deadline = std::time::Instant::now() + READ_CONFLICT_WAIT;
+        loop {
+            match self.resolve_path_detailed(area, relative, intent) {
+                Ok(path) => return Ok(path),
+                Err(error)
+                    if transient_read_resolve(cfg!(windows), &error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub(crate) fn revalidate_atomic_target(
         &self, area: RuntimeArea, relative: &str, target: &Path,
     ) -> Result<(), String> {
-        if self.resolve_path_detailed(area, relative, PathIntent::WriteFile)? != target {
+        if self.resolve_path_detailed_retrying(area, relative, PathIntent::WriteFile)? != target {
             return Err("runtime path changed class=leaf".to_string());
         }
         Ok(())
