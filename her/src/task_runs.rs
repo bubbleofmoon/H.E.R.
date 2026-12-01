@@ -618,6 +618,9 @@ impl TaskStore {
                 return Claim::Unavailable(format!("task lock cannot be taken: {}", error.kind()))
             }
         }
+        if crate::guarded_file::file_link_count(&lock).ok() != Some(1) {
+            return Claim::Unavailable("task lock is redirected or unsafe".to_string());
+        }
         // A free task lock proves the runner is gone, not that its child group exited.
         for stale in runs.iter().filter(|r| r.task_id == task) {
             if surviving_task_group(stale) { return Claim::AlreadyRunning(Some(stale.clone())); }
@@ -1130,6 +1133,27 @@ mod tests {
         drop(file);
         started(s.claim("backup", RunSource::Manual, Some("req-torn-002"), None, "console", 3)).finish(Finish::Succeeded, 4).unwrap();
         assert_eq!(s.list(&RunQuery::default()).unwrap().runs.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn claim_refuses_hard_linked_task_lock() {
+        let dir = temp_dir("hard-link-lock");
+        let s = store(&dir, StoreLimits::default());
+        let victim = dir.join("victim.dat");
+        std::fs::write(&victim, b"victim-task").unwrap();
+        let lock = dir.join("locks").join("backup.lock");
+        std::fs::hard_link(&victim, &lock).unwrap();
+
+        let claim = s.claim("backup", RunSource::Manual, Some("req-hardlink1"), None, "console", 10);
+        assert!(
+            matches!(claim, Claim::Unavailable(_)),
+            "expected Claim::Unavailable, got {claim:?}"
+        );
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim-task");
+        let probe = std::fs::File::open(&victim).unwrap();
+        assert!(probe.try_lock().is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

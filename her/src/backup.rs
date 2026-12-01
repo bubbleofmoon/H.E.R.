@@ -542,6 +542,9 @@ impl DestinationLock {
                 Err(error) => return Err(format!("backup destination lock failed: {error}")),
                 Ok(()) => {}
             }
+            if crate::guarded_file::file_link_count(&file).ok() != Some(1) {
+                return Err("backup destination lock is redirected or invalid".to_string());
+            }
             let mut marker = Vec::new();
             (&mut file)
                 .take(4097)
@@ -3248,5 +3251,32 @@ mod tests {
             );
             assert!(!super::is_transient_snapshot_error(&error), "{code:?}");
         }
+    }
+
+    #[test]
+    fn destination_lock_refuses_hard_linked_lock() {
+        let fixture = Fixture::new("hard-link-lock");
+        let destination = fixture.0.join("dest");
+        fs::create_dir_all(&destination).unwrap();
+        let victim = destination.join("victim.db");
+        fs::write(&victim, b"important-backup-victim").unwrap();
+        let lock = destination.join(super::DESTINATION_LOCK);
+        fs::hard_link(&victim, &lock).unwrap();
+
+        let started = Instant::now();
+        let err = match super::DestinationLock::acquire(&destination, &|| Ok(())) {
+            Ok(_) => panic!("hard-linked destination lock must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "backup destination lock is redirected or invalid");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hard-linked destination lock must fail immediately without retry: {:?}",
+            started.elapsed()
+        );
+
+        assert_eq!(fs::read(&victim).unwrap(), b"important-backup-victim");
+        let probe = fs::File::open(&victim).unwrap();
+        assert!(probe.try_lock().is_ok());
     }
 }

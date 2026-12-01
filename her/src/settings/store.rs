@@ -540,7 +540,7 @@ fn check_gate_file_checked(context: &RuntimeContext) -> Result<(), InspectError>
 
 /// Takes the store gate, waiting until `deadline`. The gate file is opened read-write and locked, so it must be a
 /// plain file with one link before it is opened, and still have one once it is open; a second name for another file
-/// is refused. `Gate::Create`'s other callers keep their own checks.
+/// is refused. `open_gate` now checks hard links for all `Gate` callers too, and `open_file_lock` rechecks after locking.
 fn store_gate(context: &RuntimeContext, deadline: std::time::Instant) -> Result<std::fs::File, String> {
     retry_until(deadline, || check_gate_file_checked(context))?;
     loop {
