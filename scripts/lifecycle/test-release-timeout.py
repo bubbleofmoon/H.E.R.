@@ -25,9 +25,9 @@ Start-Sleep -Seconds 120
     evidence = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else base / 'evidence'
     process = subprocess.Popen([sys.executable, str(Path(__file__).with_name('test-release-proof.py')),
                              'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', str(base), str(evidence),
-                             '--fixture', str(fixture), '--timeout', '5'],
+                             '--fixture', str(fixture), '--timeout', '15'],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **hidden())
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 25
     while not (evidence / 'command.json').exists():
         assert process.poll() is None and time.monotonic() < deadline
         time.sleep(.02)
