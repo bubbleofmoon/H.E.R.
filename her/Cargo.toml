@@ -64,9 +64,13 @@ rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 url = "2"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+unicode-normalization = "0.1"
+unicode-security = "0.1"
+governor = "0.8"
 
 [dev-dependencies]
 minisign = "=0.10.0"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
