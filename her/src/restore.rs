@@ -362,20 +362,18 @@ pub fn preview(
 /// `UPDATE_RESTORE_RETRY_WAIT`; non-lock errors (such as `"runtime path is unavailable"` for
 /// hard-linked or redirected lock paths) fail closed immediately without masking or retrying.
 pub fn operation_gate(context: &RuntimeContext) -> Result<File, String> {
-    let deadline = Instant::now() + crate::release_store::UPDATE_RESTORE_RETRY_WAIT;
-    loop {
-        match context.open_locked_file(RuntimeArea::Data, "locks/update-restore.lock") {
-            Ok(file) => return Ok(file),
-            Err(error) if error == "runtime file is already locked" => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err("an update or another restore is running".into());
-                }
-                std::thread::sleep(Duration::from_millis(15).min(deadline - now));
-            }
-            Err(error) => return Err(error),
+    crate::release_store::retry_on_busy_error(
+        crate::release_store::UPDATE_RESTORE_RETRY_WAIT,
+        "runtime file is already locked",
+        || context.open_locked_file(RuntimeArea::Data, "locks/update-restore.lock"),
+    )
+    .map_err(|error| {
+        if error == "runtime file is already locked" {
+            "an update or another restore is running".into()
+        } else {
+            error
         }
-    }
+    })
 }
 
 /// Persistent OS gate protecting `memory.db` and chat-tool `settings.db`/`config.json`

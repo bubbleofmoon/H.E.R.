@@ -191,11 +191,46 @@ enum Mode {
     Written,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitRunKind {
+    Latin,
+    Han,
+}
+
 enum SplitPiece {
     Latin { start: usize, end: usize, single_letter: bool },
     Han { start: usize, end: usize },
     Sep { start: usize, end: usize, han_ok: bool },
     Other { start: usize, end: usize },
+}
+
+impl SplitPiece {
+    fn token_bounds(&self, kind: SplitRunKind) -> Option<(usize, usize)> {
+        match (kind, self) {
+            (SplitRunKind::Latin, SplitPiece::Latin { start, end, single_letter: true })
+            | (SplitRunKind::Han, SplitPiece::Han { start, end }) => Some((*start, *end)),
+            _ => None,
+        }
+    }
+
+    fn sep_bounds(&self, kind: SplitRunKind) -> Option<(usize, usize)> {
+        match (kind, self) {
+            (SplitRunKind::Latin, SplitPiece::Sep { start, end, .. })
+            | (SplitRunKind::Han, SplitPiece::Sep { start, end, han_ok: true }) => {
+                Some((*start, *end))
+            }
+            _ => None,
+        }
+    }
+
+    fn bounds(&self) -> (usize, usize) {
+        match *self {
+            SplitPiece::Latin { start, end, .. }
+            | SplitPiece::Han { start, end }
+            | SplitPiece::Sep { start, end, .. }
+            | SplitPiece::Other { start, end } => (start, end),
+        }
+    }
 }
 
 struct MatchText {
@@ -304,6 +339,38 @@ impl MatchText {
         pieces
     }
 
+    fn collapse_run(
+        &self,
+        pieces: &[SplitPiece],
+        index: &mut usize,
+        kind: SplitRunKind,
+        out: &mut MatchText,
+    ) -> bool {
+        let Some((first_s, first_e)) = pieces[*index].token_bounds(kind) else {
+            return false;
+        };
+        if *index + 2 >= pieces.len()
+            || pieces[*index + 1].sep_bounds(kind).is_none()
+            || pieces[*index + 2].token_bounds(kind).is_none()
+        {
+            return false;
+        }
+        out.push_slice_from(self, first_s, first_e, false);
+        while *index + 2 < pieces.len() {
+            let (Some((sep_s, sep_e)), Some((next_s, next_e))) = (
+                pieces[*index + 1].sep_bounds(kind),
+                pieces[*index + 2].token_bounds(kind),
+            ) else {
+                break;
+            };
+            let sep_edge = self.has_format_edge_in(sep_s, sep_e);
+            out.push_slice_from(self, next_s, next_e, sep_edge);
+            *index += 2;
+        }
+        *index += 1;
+        true
+    }
+
     /// Collapse runs of >= 2 standalone single-letter Latin tokens separated by `is_latin_split_separator`,
     /// and `is_han_split_separator` runs between Han characters, preserving `source_spans` and `format_edges`.
     fn collapse_splits(&self) -> Option<Self> {
@@ -312,58 +379,14 @@ impl MatchText {
         let mut changed = false;
         let mut i = 0;
         while i < pieces.len() {
-            match pieces[i] {
-                SplitPiece::Latin { start, end, single_letter: true }
-                    if i + 2 < pieces.len()
-                        && matches!(pieces[i + 1], SplitPiece::Sep { .. })
-                        && matches!(pieces[i + 2], SplitPiece::Latin { single_letter: true, .. }) =>
-                {
-                    out.push_slice_from(self, start, end, false);
-                    while i + 2 < pieces.len() {
-                        if let (
-                            SplitPiece::Sep { start: sep_s, end: sep_e, .. },
-                            SplitPiece::Latin { start: next_s, end: next_e, single_letter: true },
-                        ) = (&pieces[i + 1], &pieces[i + 2])
-                        {
-                            let sep_edge = self.has_format_edge_in(*sep_s, *sep_e);
-                            out.push_slice_from(self, *next_s, *next_e, sep_edge);
-                            changed = true;
-                            i += 2;
-                        } else {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                SplitPiece::Han { start, end }
-                    if i + 2 < pieces.len()
-                        && matches!(pieces[i + 1], SplitPiece::Sep { han_ok: true, .. })
-                        && matches!(pieces[i + 2], SplitPiece::Han { .. }) =>
-                {
-                    out.push_slice_from(self, start, end, false);
-                    while i + 2 < pieces.len() {
-                        if let (
-                            SplitPiece::Sep { start: sep_s, end: sep_e, han_ok: true },
-                            SplitPiece::Han { start: next_s, end: next_e },
-                        ) = (&pieces[i + 1], &pieces[i + 2])
-                        {
-                            let sep_edge = self.has_format_edge_in(*sep_s, *sep_e);
-                            out.push_slice_from(self, *next_s, *next_e, sep_edge);
-                            changed = true;
-                            i += 2;
-                        } else {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                SplitPiece::Latin { start, end, .. }
-                | SplitPiece::Han { start, end }
-                | SplitPiece::Sep { start, end, .. }
-                | SplitPiece::Other { start, end } => {
-                    out.push_slice_from(self, start, end, false);
-                    i += 1;
-                }
+            if self.collapse_run(&pieces, &mut i, SplitRunKind::Latin, &mut out)
+                || self.collapse_run(&pieces, &mut i, SplitRunKind::Han, &mut out)
+            {
+                changed = true;
+            } else {
+                let (start, end) = pieces[i].bounds();
+                out.push_slice_from(self, start, end, false);
+                i += 1;
             }
         }
         changed.then_some(out)

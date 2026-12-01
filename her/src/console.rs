@@ -13718,6 +13718,7 @@ pub(super) mod tests {
                     Err(error) => return Err(format!("accept console fixture request: {error}")),
                 }
             };
+            let _ = stream.set_nonblocking(false);
             handle_conn(stream, cfg, context, std::sync::Arc::new(std::sync::Mutex::new(true)));
             Ok(())
         });

@@ -126,12 +126,36 @@ pub(crate) fn installation_gate(lock: &Path) -> Result<fs::File, String> {
             _ => "release install gate is redirected",
         },
     )?;
-    gate.try_lock()
-        .map_err(|_| "another release installation or restore is running")?;
+    gate.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => "another release installation or restore is running",
+        fs::TryLockError::Error(_) => "release install gate unavailable",
+    })?;
     if crate::guarded_file::file_link_count(&gate).ok() != Some(1) {
         return Err("release install gate is redirected".into());
     }
     Ok(gate)
+}
+
+/// Retry `attempt` in `UPDATE_RESTORE_RETRY_STEP` (15 ms) increments up to `wait` only when it
+/// fails with `busy_error`. Any other error fails closed immediately without sleeping.
+pub(crate) fn retry_on_busy_error<T>(
+    wait: Duration,
+    busy_error: &str,
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match attempt() {
+            Err(error) if error == busy_error => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                std::thread::sleep(UPDATE_RESTORE_RETRY_STEP.min(deadline - now));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Acquire `installation_gate` with bounded retry (15 ms steps up to `wait`) on genuine lock
@@ -143,19 +167,11 @@ pub(crate) fn installation_gate_with_retry(
     lock: &Path,
     wait: Duration,
 ) -> Result<fs::File, String> {
-    let deadline = Instant::now() + wait;
-    loop {
-        match installation_gate(lock) {
-            Err(error) if error == "another release installation or restore is running" => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(error);
-                }
-                std::thread::sleep(UPDATE_RESTORE_RETRY_STEP.min(deadline - now));
-            }
-            result => return result,
-        }
-    }
+    retry_on_busy_error(
+        wait,
+        "another release installation or restore is running",
+        || installation_gate(lock),
+    )
 }
 
 /// Every ancestor of `path` exists as a plain directory (no link or reparse point). Unlike

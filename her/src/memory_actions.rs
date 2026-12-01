@@ -37,7 +37,7 @@ impl Reference for ParityInstant {
     }
 
     fn saturating_sub(&self, duration: Nanos) -> Self {
-        Self(self.0.checked_sub(duration.as_u64()).unwrap_or(self.0))
+        Self(self.0.saturating_sub(duration.as_u64()))
     }
 }
 
@@ -696,4 +696,67 @@ fn verified_message<'a>(
     }
     let position = (message["time"].as_i64()?, message["seq"].as_i64().unwrap_or_default());
     Some(VerifiedMessage { id, text, author_id: user, position })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[derive(Clone, Debug)]
+    struct FixedStartClock {
+        booted: Arc<AtomicBool>,
+        now_ns: Arc<AtomicU64>,
+    }
+
+    impl Clock for FixedStartClock {
+        type Instant = ParityInstant;
+
+        fn now(&self) -> Self::Instant {
+            if !self.booted.swap(true, Ordering::AcqRel) {
+                return ParityInstant(0);
+            }
+            ParityInstant(self.now_ns.load(Ordering::Acquire))
+        }
+    }
+
+    #[test]
+    fn parity_instant_saturating_sub_clamps_to_zero_and_enforces_cap_near_epoch_zero() {
+        assert_eq!(
+            ParityInstant(1_000).saturating_sub(Nanos::from(60_000_000_000)),
+            ParityInstant(0)
+        );
+
+        let now_ns = Arc::new(AtomicU64::new(1_000 * 1_000_000));
+        let clock = FixedStartClock {
+            booted: Arc::new(AtomicBool::new(false)),
+            now_ns: Arc::clone(&now_ns),
+        };
+        let limiter = RateLimiter::dashmap_with_clock(
+            Quota::per_minute(CHAT_SETTINGS_MAX_WRITES_PER_MINUTE),
+            clock,
+        );
+        let key = ("data".to_string(), "private:1".to_string());
+
+        for attempt in 1..=6 {
+            assert!(
+                limiter.check_key(&key).is_ok(),
+                "write {attempt} within 6/min burst must succeed when clock starts < 60_000 ms"
+            );
+        }
+        assert!(
+            limiter.check_key(&key).is_err(),
+            "7th write within 60_000 ms must be rate-limited even when clock < 60_000 ms"
+        );
+
+        now_ns.store(11_000 * 1_000_000, Ordering::Release);
+        assert!(
+            limiter.check_key(&key).is_ok(),
+            "10_000 ms advance (< 60_000 ms) must replenish 1 write slot"
+        );
+        assert!(
+            limiter.check_key(&key).is_err(),
+            "immediate follow-up write after 1-slot replenish must be rate-limited"
+        );
+    }
 }

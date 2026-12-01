@@ -646,13 +646,16 @@ impl RuntimeContext {
         result
     }
 
-    /// `read_optional_text` for a caller that holds no lock, gate or chain and can afford to wait: on
-    /// Windows a file another process appends under its exclusive lock (the ledgers) is mandatory-locked
-    /// for each write, and a read that meets the lock fails with a sharing/lock violation (32/33). That is
-    /// retried for `APPEND_CONFLICT_WAIT` per call. Every attempt re-resolves and re-checks the path, as the
-    /// append path does. A failed read names the OS error (`class=read/file kind=… os=…`), never a path.
-    /// The default read stays one-shot: scheduler, cancellation, send-chain, token and gate paths must not
-    /// wait here.
+    /// `read_optional_text` for callers that may wait up to `APPEND_CONFLICT_WAIT` for a leaf
+    /// ledger I/O lock: on Windows a file another process appends under its exclusive whole-file
+    /// OS lock (such as `send-outbox.jsonl`) is mandatory-locked for each write, and a concurrent
+    /// read fails with a sharing/lock violation (32/33), which is retried for
+    /// `APPEND_CONFLICT_WAIT` per call. Every attempt re-resolves and re-checks the path, as the
+    /// append path does. A failed read names the OS error (`class=read/file kind=… os=…`), never a
+    /// path. `send_chain()` / `BatchClaim` callers may wait here, while store-style gates
+    /// (`social-v2.lock`, `settings-store.lock`, `closed-agent.lock`, `conversations.db`
+    /// `BEGIN IMMEDIATE`) and scheduler/cancellation paths must never be held across it and must
+    /// keep using one-shot `read_optional_text`.
     pub(crate) fn read_optional_text_waiting(
         &self,
         area: RuntimeArea,

@@ -549,10 +549,6 @@ impl CommandExecutor {
         self.admission = Some(admission);
         self
     }
-
-    pub fn with_running_check(self, _check: Box<dyn Fn(&TaskDef) -> bool + Send + Sync>) -> Self {
-        self
-    }
 }
 
 impl Executor for CommandExecutor {

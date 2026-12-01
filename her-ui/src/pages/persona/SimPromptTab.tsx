@@ -353,8 +353,8 @@ export const SimPromptTab: React.FC = () => {
     openConfirm({
       title: `确认从备份还原「${targetPreset}」？`,
       description: isPromptDirty
-        ? `将先备份当前文件再从 ${file} 还原，并通过预设不变量校验；同时会丢弃当前编辑器中尚未保存的修改。`
-        : `将先备份当前文件再从 ${file} 还原，并通过预设不变量校验。`,
+        ? `将先备份当前文件再从 ${file} 还原，并通过预设格式校验；同时会丢弃当前编辑器中尚未保存的修改。`
+        : `将先备份当前文件再从 ${file} 还原，并通过预设格式校验。`,
       confirmLabel: '确认还原',
       danger: true,
       onConfirm: async () => {

@@ -414,9 +414,7 @@ pub(crate) fn task_api_with_clock(
         }
         Ok(Some(tasks::AdmissionGuard::manual(guard)))
     });
-    let running_context = context.clone();
-    let running_check = Box::new(move |def: &TaskDef| def.runs_when_held || !matches!(desired(&running_context), Effective::Act { wants, .. } if !wants.jobs));
-    let executor = Arc::new(RuntimeExecutor { context: context.clone(), inner: CommandExecutor::new(internal, clock.clone()).with_admission(admission).with_running_check(running_check) });
+    let executor = Arc::new(RuntimeExecutor { context: context.clone(), inner: CommandExecutor::new(internal, clock.clone()).with_admission(admission) });
     let dispatcher = Dispatcher::new(store, executor, clock.clone());
     let mut scheduler = Scheduler::new(|def| enabled_in(context, cfg, def), crate::local_time::configured_zone(cfg), clock.now_ms());
     scheduler.refresh_schedules(cfg, clock.now_ms());
