@@ -697,7 +697,7 @@ impl TaskStore {
         let _gate = store.gate()?;
         let runs = store.fold(&store.load_events().map_err(|e| format!("task history is unreadable: {}", e.kind()))?);
         Ok(runs.iter().any(|run| {
-            if matches!(crate::tasks::TaskId::parse(&run.task_id), Some(id) if crate::tasks::task_def(id).action == crate::tasks::TaskAction::Internal) { return false; }
+            if crate::tasks::TaskId::parse(&run.task_id).is_some() { return false; }
             surviving_task_group(run)
         }))
     }
@@ -797,16 +797,6 @@ impl RunHandle {
 
     pub fn view(&self) -> &RunView {
         &self.view
-    }
-
-    /// The spawned Unix child inherits this same locked open-file description.
-    /// Its lifetime then covers the interval before its PID is recorded as well
-    /// as a runner crash, including descendants that keep the descriptor open.
-    #[cfg(unix)]
-    pub(crate) fn child_gate_fd(&self) -> io::Result<std::os::fd::RawFd> {
-        use std::os::fd::AsRawFd;
-        self.task_lock.as_ref().map(AsRawFd::as_raw_fd)
-            .ok_or_else(|| io::Error::other("task gate is unavailable"))
     }
 
     /// The task process exists now (`pid` when there is one).

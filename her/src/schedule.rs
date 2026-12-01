@@ -44,7 +44,6 @@ pub const PAUSABLE_JOBS: &[&str] = &[
     "backup",
     "memory-backup",
     "memory-restore-test",
-    "upstream-check",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1663,5 +1662,10 @@ mod tests {
         assert_eq!(reminder_line(&context, &format!("reminder:{}", by_her.id)), REMINDER_GONE, "a cancelled reminder is not delivered");
         std::fs::write(fixture.0.join("data/schedule.json"), "not json").unwrap();
         assert_eq!(reminder_line(&context, &format!("reminder:{}", by_owner.id)), "");
+    }
+
+    #[test]
+    fn t45_f40_upstream_check_is_not_pausable() {
+        assert!(!PAUSABLE_JOBS.contains(&"upstream-check"));
     }
 }

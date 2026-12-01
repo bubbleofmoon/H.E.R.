@@ -847,7 +847,7 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
     );
     assert!(role_a.to_string().contains("alpha role body"));
 
-    // 9. Credentials never cross roots, and still-guarded operations fail closed.
+    // 9. Credentials never cross roots, and admin reset stays scoped to its own root.
     let (cross_console, _) = http(
         a.port,
         "GET",
@@ -885,7 +885,33 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         "A MCP accepted B token"
     );
     let ledger_a_before = fs::read(a.root.join("data/token-usage.jsonl")).unwrap();
-    let (guarded, guarded_body) = http(
+    let ledger_b_before = fs::read(b.root.join("data/token-usage.jsonl")).unwrap();
+    assert!(!ledger_a_before.is_empty());
+    let (cross_reset, cross_reset_body) = http(
+        a.port,
+        "POST",
+        "/api/tokens/reset",
+        Some(&b.console_token),
+        None,
+        Some(&json!({})),
+    )
+    .unwrap();
+    assert_eq!(cross_reset, 401, "cross-root reset: {cross_reset_body}");
+    assert_eq!(
+        fs::read(a.root.join("data/token-usage.jsonl")).unwrap(),
+        ledger_a_before
+    );
+    let (agent_reset, agent_reset_body) = http(
+        a.port,
+        "POST",
+        "/api/tokens/reset",
+        Some(&a.agent_token),
+        None,
+        Some(&json!({})),
+    )
+    .unwrap();
+    assert_eq!(agent_reset, 401, "agent token reset: {agent_reset_body}");
+    let (reset_status, reset_body) = http(
         a.port,
         "POST",
         "/api/tokens/reset",
@@ -894,10 +920,16 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         Some(&json!({})),
     )
     .unwrap();
-    assert_eq!(guarded, 503, "guarded reset: {guarded_body}");
+    assert_eq!(reset_status, 200, "admin reset: {reset_body}");
+    assert!(
+        fs::read(a.root.join("data/token-usage.jsonl"))
+            .unwrap()
+            .is_empty(),
+        "A token ledger should be cleared after POST /api/tokens/reset"
+    );
     assert_eq!(
-        fs::read(a.root.join("data/token-usage.jsonl")).unwrap(),
-        ledger_a_before
+        fs::read(b.root.join("data/token-usage.jsonl")).unwrap(),
+        ledger_b_before
     );
 
     // Final on-disk state: each root carries only its own writes.

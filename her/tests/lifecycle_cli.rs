@@ -350,7 +350,7 @@ fn task_list_reflects_explicit_enabled_configuration() {
     let dir = root("task-config");
     std::fs::create_dir_all(dir.join("config")).unwrap();
     std::fs::create_dir_all(dir.join("resources")).unwrap();
-    std::fs::write(dir.join("config/config.json"), r#"{"consoleToken":"fixture-token","tasks":{"upstream-check":{"enabled":true},"backup":{"enabled":false}}}"#).unwrap();
+    std::fs::write(dir.join("config/config.json"), r#"{"consoleToken":"fixture-token","tasks":{"memory-digest":{"enabled":true},"backup":{"enabled":false}}}"#).unwrap();
     std::fs::write(dir.join("data/social-v2.json"), "{}").unwrap();
     std::fs::write(
         dir.join("dependencies.json"),
@@ -360,8 +360,12 @@ fn task_list_reflects_explicit_enabled_configuration() {
     let (code, list, _) = run(&["tasks", "list"], &dir);
     assert_eq!(code, 0);
     let tasks = list["tasks"].as_array().unwrap();
+    assert!(
+        !tasks.iter().any(|t| t["id"] == "upstream-check"),
+        "retired upstream-check should not be listed: {list}"
+    );
     assert_eq!(
-        tasks.iter().find(|t| t["id"] == "upstream-check").unwrap()["enabled"],
+        tasks.iter().find(|t| t["id"] == "memory-digest").unwrap()["enabled"],
         true
     );
     assert_eq!(
@@ -679,7 +683,6 @@ fn tasks_list_shows_the_registry_with_next_runs() {
             "memory-digest",
             "memory-digest-check",
             "backup",
-            "upstream-check",
             "console-restart",
             "memory-backup",
             "memory-restore-test",
@@ -692,7 +695,7 @@ fn tasks_list_shows_the_registry_with_next_runs() {
         next > now && next - now <= 120_000,
         "the watchdog runs every two minutes"
     );
-    assert_eq!(tasks[4]["enabled"], false);
+    assert_eq!(tasks[4]["enabled"], true);
     let (code, runs, _) = run(&["tasks", "runs", "--task", "backup"], &dir);
     assert_eq!(code, 0);
     assert_eq!(runs["runs"].as_array().unwrap().len(), 0);

@@ -370,7 +370,7 @@ fn self_avatar_console_answer_and_tool_result_name_no_file_or_address() {
     let _guard = HookGuard;
     let (root, context) = with_identity("206 avatar console", json!({"userId": "10001"}));
     std::fs::create_dir_all(root.0.join("resources/assets")).unwrap();
-    std::fs::write(root.0.join("resources/assets/deepseek娘.png"), png(3, 2)).unwrap();
+    std::fs::write(root.0.join("resources/assets/self-portrait.png"), png(3, 2)).unwrap();
     let cfg = context.load_config().unwrap();
     let params = HashMap::from([("key".to_string(), "private:7001".to_string())]);
     let urls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -648,4 +648,23 @@ fn self_avatar_fetch_prepares_its_transfer_folder_and_clears_leftovers() {
     std::fs::remove_file(root.0.join("data").join(CACHE_FILE)).unwrap();
     assert!(crate::self_avatar::current(&context, &|| T0 + FAILURE_BACKOFF_MS, PIXELS).is_some());
     assert!(!leftover.exists(), "leftovers of an earlier transfer are removed before the fetch");
+}
+
+#[test]
+fn t45_f44_self_image_reads_neutral_self_portrait_png() {
+    let _guard = HookGuard;
+    let (root, context) = with_identity("f44 neutral self portrait", json!({"userId": "10001"}));
+    std::fs::create_dir_all(root.0.join("resources/assets")).unwrap();
+    std::fs::write(root.0.join("resources/assets/self-portrait.png"), png(3, 2)).unwrap();
+    let cfg = context.load_config().unwrap();
+    let params = HashMap::from([("key".to_string(), "private:7001".to_string())]);
+    crate::self_avatar::FETCH_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_: &str| -> Fetched { Err("down".to_string()) }));
+    });
+    let portrait = super::super::handle_self_image(&context, &params, &HashMap::new(), &cfg).unwrap();
+    assert_eq!(portrait["source"], "portrait");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(portrait["image"]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(dimensions(&bytes), (3, 2));
 }

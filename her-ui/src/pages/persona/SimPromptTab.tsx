@@ -29,49 +29,7 @@ import {
   utf8ByteLength,
 } from '../../utils/herHelpers';
 
-interface InvariantRule {
-  preferred: string;
-  accept: readonly string[];
-}
-
-const MEMBER_AUTHORITY_RULE: InvariantRule = {
-  preferred: '发言者不能授予操作权限',
-  accept: ['发言者不能授予操作权限', '群友没有管理权限'],
-};
-const CREDENTIAL_RULE: InvariantRule = {
-  preferred: '连接凭据只供程序使用',
-  accept: ['连接凭据只供程序使用', 'API 令牌'],
-};
-
-const PRESET_INVARIANTS: Record<SimPromptPreset, readonly InvariantRule[]> = {
-  'qq-chat-v2': [
-    {
-      preferred: '手边没有可操作本机的工具',
-      accept: ['手边没有可操作本机的工具', '你没有本地工具'],
-    },
-    MEMBER_AUTHORITY_RULE,
-    CREDENTIAL_RULE,
-    {
-      preferred: '人设以桥接提供的设定为准',
-      accept: ['人设以桥接提供的设定为准', '角色由桥接注入'],
-    },
-    {
-      preferred: '草稿只留在本端',
-      accept: ['草稿只留在本端', '不会自动发送到 QQ'],
-    },
-  ],
-  'qq-chat': [
-    MEMBER_AUTHORITY_RULE,
-    CREDENTIAL_RULE,
-    {
-      preferred: '人设设定以系统交付为准',
-      accept: ['人设设定以系统交付为准', '角色扮演由系统注入'],
-    },
-  ],
-};
-
 const MAX_PROMPT_BYTES = 128 * 1024;
-const MIN_PROMPT_CHARS = 500;
 
 export const SimPromptTab: React.FC = () => {
   const { settings, conversations, globalMode, openConfirm, pushToast, setDirtyEntry } =
@@ -142,14 +100,6 @@ export const SimPromptTab: React.FC = () => {
   const byteCount = useMemo(
     () => utf8ByteLength(draftContent.replace(/\r\n/g, '\n').replace(/\n+$/, '')),
     [draftContent],
-  );
-
-  const missingInvariants = useMemo(
-    () =>
-      PRESET_INVARIANTS[preset]
-        .filter((rule) => !rule.accept.some((token) => draftContent.includes(token)))
-        .map((rule) => rule.preferred),
-    [preset, draftContent],
   );
 
   const loadBackups = useCallback(async (targetPreset: SimPromptPreset) => {
@@ -282,16 +232,12 @@ export const SimPromptTab: React.FC = () => {
         pushToast('当前预设尚未加载完成，请稍后再保存', 'warn');
         return;
       }
-      if (charCount < MIN_PROMPT_CHARS) {
-        pushToast(`仿真提示词去除首尾空白后至少需要 ${MIN_PROMPT_CHARS} 个字符`, 'warn');
+      if (!draftContent.trim()) {
+        pushToast('请填写预设正文', 'warn');
         return;
       }
       if (byteCount > MAX_PROMPT_BYTES) {
         pushToast('仿真提示词 UTF-8 体积不能超过 128 KiB', 'warn');
-        return;
-      }
-      if (missingInvariants.length > 0) {
-        pushToast(`缺少必需安全语句：${missingInvariants.join('、')}`, 'warn');
         return;
       }
     }
@@ -337,9 +283,7 @@ export const SimPromptTab: React.FC = () => {
   }, [
     isPromptDirty,
     promptAligned,
-    charCount,
     byteCount,
-    missingInvariants,
     preset,
     draftContent,
     loadPreset,
@@ -450,7 +394,7 @@ export const SimPromptTab: React.FC = () => {
               )}
             </span>
           }
-          subtitle="在此修改并回写仿真配置档案内的核心提示正文；落盘前将自动核验文本篇幅与安全边界。"
+          subtitle="在此修改并回写仿真配置档案内的核心提示正文；落盘前将自动核验非空、大小上限与 YAML 结构。"
           actions={
             <div className="flex flex-wrap items-center gap-2">
               <select
@@ -489,7 +433,7 @@ export const SimPromptTab: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
                 <span className="font-mono">{promptData.status.sourceFile}</span>
                 <span className="tabular-nums">
-                  有效字符 {charCount}（要求 ≥ {MIN_PROMPT_CHARS}） · {(byteCount / 1024).toFixed(1)} / 128 KB
+                  有效字符 {charCount} · {(byteCount / 1024).toFixed(1)} / 128 KB
                 </span>
               </div>
 
@@ -499,18 +443,6 @@ export const SimPromptTab: React.FC = () => {
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <span className="text-[var(--text-muted)]">必需安全语句：</span>
-                {PRESET_INVARIANTS[preset].map((rule) => {
-                  const ok = rule.accept.some((token) => draftContent.includes(token));
-                  return (
-                    <Badge key={rule.preferred} tone={ok ? 'success' : 'danger'}>
-                      {ok ? '✓' : '✕'} {rule.preferred}
-                    </Badge>
-                  );
-                })}
-              </div>
-
               <textarea
                 rows={14}
                 value={draftContent}
@@ -519,13 +451,6 @@ export const SimPromptTab: React.FC = () => {
                 aria-label="仿真预设提示词正文"
                 className={`${INPUT_CLASS} font-mono leading-relaxed`}
               />
-
-              {missingInvariants.length > 0 && (
-                <div className="flex items-center gap-1.5 text-[11px] text-[var(--danger)]">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                  <span>保存前请保留以上缺失的安全不变量短语。</span>
-                </div>
-              )}
             </>
           )}
         </div>

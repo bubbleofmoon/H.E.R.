@@ -11,15 +11,12 @@
 #![allow(dead_code)]
 
 use crate::lifecycle::Effective;
-use crate::task_runs::{Claim, Finish, LogStream, RunHandle, RunSource, RunView, TaskStore};
+use crate::task_runs::{Claim, Finish, RunHandle, RunSource, RunView, TaskStore};
 use jiff::{tz::{AmbiguousOffset, TimeZone}, Timestamp};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// The bridge clock shared with ticket 25's retry policy (`parity_clock::now_ms` in production, injected in tests).
 pub use crate::dependency::{Clock, SystemClock};
@@ -107,7 +104,6 @@ pub enum TaskId {
     Backup,
     MemoryBackup,
     MemoryRestoreTest,
-    UpstreamCheck,
 }
 
 impl TaskId {
@@ -120,7 +116,6 @@ impl TaskId {
             TaskId::Backup => "backup",
             TaskId::MemoryBackup => "memory-backup",
             TaskId::MemoryRestoreTest => "memory-restore-test",
-            TaskId::UpstreamCheck => "upstream-check",
         }
     }
 
@@ -129,13 +124,11 @@ impl TaskId {
     }
 }
 
-/// What a task runs. Programs are fixed here; only their installation root is resolved at run time.
+/// What a task runs. Every registered task executes as a Rust job inside this binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskAction {
     /// A Rust job inside this binary.
     Internal,
-    /// `node <root>/<script> <args>` with the installation root as working directory.
-    Node { script: &'static str, args: &'static [&'static str] },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -206,18 +199,6 @@ pub const REGISTRY: &[TaskDef] = &[
         replaces: Some("QQBot-Backup"),
     },
     TaskDef {
-        id: TaskId::UpstreamCheck,
-        title: "上游检查",
-        effect: "检查上游版本，发现更新时私聊管理员（qq-bridge/check-upstream.mjs）",
-        schedule: Schedule::Daily { hour: 5, minute: 0 },
-        action: TaskAction::Node { script: "qq-bridge/check-upstream.mjs", args: &[] },
-        enabled_by_default: false,
-        runs_when_held: false,
-        chat_output: false,
-        timeout: Duration::from_secs(10 * 60),
-        replaces: Some("QQBot-UpstreamCheck"),
-    },
-    TaskDef {
         id: TaskId::ConsoleRestart,
         title: "重启控制台",
         effect: "由监督进程核验所有者后重启控制台",
@@ -284,7 +265,7 @@ pub const LEGACY_TASKS: &[LegacyTask] = &[
     LegacyTask { name: "QQBot-RBridgeShadow", disposition: Disposition::Retired, replacement: None, note: "影子 A/B 已退役（2026-10-27 重复发言事故后停用），不得重新启用" },
     LegacyTask { name: "QQBot-RestartDsh", disposition: Disposition::Retired, replacement: None, note: "2026-10-23 已删除，不得恢复；DSH 重启改由生命周期入口处理" },
     LegacyTask { name: "QQBot-StartAll", disposition: Disposition::Retired, replacement: None, note: "依赖由监督进程直接管理" },
-    LegacyTask { name: "QQBot-UpstreamCheck", disposition: Disposition::Migrated, replacement: Some("upstream-check"), note: "" },
+    LegacyTask { name: "QQBot-UpstreamCheck", disposition: Disposition::Retired, replacement: None, note: "旧上游检查脚本已退役" },
 ];
 
 /// The schedule the current configuration assigns this task.
@@ -532,38 +513,12 @@ pub fn run_scheduler(
 
 // ---- command executor ------------------------------------------------------------------------
 
-/// A resolved program invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandSpec {
-    pub program: PathBuf,
-    pub args: Vec<String>,
-    pub cwd: PathBuf,
-}
-
-pub type Resolver = Box<dyn Fn(&TaskDef) -> Result<CommandSpec, String> + Send + Sync>;
 pub type InternalJob = Box<dyn Fn(&TaskDef, &mut RunHandle, &AtomicBool) -> Finish + Send + Sync>;
 
-/// The production resolver: `node` (an explicit path, normally the installed Node) with the registry's script under
-/// `root`.
-pub fn node_resolver(node: PathBuf, root: PathBuf, _runtime: PathBuf) -> Resolver {
-    Box::new(move |def: &TaskDef| match def.action {
-        TaskAction::Node { script, args } => Ok(CommandSpec {
-            program: crate::subprocess::external_path(&node)?.into(),
-            args: std::iter::once(crate::subprocess::external_path(root.join(script))?)
-                .chain(args.iter().map(|a| a.to_string()))
-                .collect(),
-            cwd: crate::subprocess::external_path(&root)?.into(),
-        }),
-        TaskAction::Internal => Err("internal task has no program".to_string()),
-    })
-}
-
 pub struct CommandExecutor {
-    resolve: Resolver,
     internal: InternalJob,
     clock: Arc<dyn Clock>,
     admission: Option<Admission>,
-    running_allowed: Option<Box<dyn Fn(&TaskDef) -> bool + Send + Sync>>,
 }
 
 pub struct AdmissionGuard(#[allow(dead_code)] AdmissionLock);
@@ -586,8 +541,8 @@ impl AdmissionGuard {
 pub type Admission = Box<dyn Fn(&TaskDef, &RunHandle) -> Result<Option<AdmissionGuard>, String> + Send + Sync>;
 
 impl CommandExecutor {
-    pub fn new(resolve: Resolver, internal: InternalJob, clock: Arc<dyn Clock>) -> Self {
-        Self { resolve, internal, clock, admission: None, running_allowed: None }
+    pub fn new(internal: InternalJob, clock: Arc<dyn Clock>) -> Self {
+        Self { internal, clock, admission: None }
     }
 
     pub fn with_admission(mut self, admission: Admission) -> Self {
@@ -595,8 +550,7 @@ impl CommandExecutor {
         self
     }
 
-    pub fn with_running_check(mut self, check: Box<dyn Fn(&TaskDef) -> bool + Send + Sync>) -> Self {
-        self.running_allowed = Some(check);
+    pub fn with_running_check(self, _check: Box<dyn Fn(&TaskDef) -> bool + Send + Sync>) -> Self {
         self
     }
 }
@@ -610,237 +564,30 @@ impl Executor for CommandExecutor {
             },
             None => None,
         };
-        if def.action == TaskAction::Internal {
-            if let Err(error) = run.mark_running(None, self.clock.now_ms()) {
-                return Finish::Unknown { reason: error };
-            }
-            // Long internal jobs recheck desired state themselves; release the configuration gate
-            // before waiting for dependencies, queuing memory_write work or streaming a backup.
-            if matches!(
-                def.id,
-                TaskId::MemoryDigest | TaskId::MemoryDigestCheck | TaskId::Backup
-                    | TaskId::MemoryBackup | TaskId::MemoryRestoreTest
-            ) {
-                drop(admission);
-            }
-            return (self.internal)(def, run, cancel);
-        }
-        let spec = match (self.resolve)(def) {
-            Ok(spec) => spec,
-            Err(reason) => return Finish::Failed { exit_code: None, reason: format!("task program unavailable: {reason}") },
-        };
-        #[cfg(unix)]
-        if spec.program.is_absolute() || spec.program.components().count() > 1 {
-            let program = if spec.program.is_absolute() { spec.program.clone() } else { spec.cwd.join(&spec.program) };
-            if let Err(error) = std::fs::metadata(program) {
-                return Finish::Failed { exit_code: None, reason: format!("task could not be started: {}", error.kind()) };
-            }
-        }
-        #[cfg(unix)]
-        let mut command = {
-            // The bootstrap execs the job in the same PID/process group only after
-            // its running record is durable. EOF (runner death) starts no job.
-            // Program and arguments are argv entries, never shell source.
-            let mut command = crate::subprocess::command_without_console("/bin/sh");
-            command.args(["-c", "IFS= read -r ready && [ \"$ready\" = her-start ] || exit 125; exec \"$@\" </dev/null", "her-task"])
-                .arg(&spec.program).args(&spec.args).stdin(Stdio::piped());
-            command
-        };
-        #[cfg(not(unix))]
-        let mut command = {
-            let mut command = crate::subprocess::command_without_console(&spec.program);
-            command.args(&spec.args).stdin(Stdio::null());
-            command
-        };
-        command.current_dir(&spec.cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            // The child inherits the locked task gate before it can execute.
-            // A runner dying before it records the child PID cannot free the
-            // gate while that child or an inheriting descendant is still alive.
-            use std::os::unix::process::CommandExt as _;
-            let task_gate = match run.child_gate_fd() {
-                Ok(fd) => fd,
-                Err(error) => return Finish::Unknown { reason: format!("task gate is unavailable: {}", error.kind()) },
-            };
-            #[cfg(target_os = "linux")]
-            let parent = unsafe { libc::getpid() };
-            unsafe {
-                command.pre_exec(move || {
-                    #[cfg(target_os = "linux")]
-                    {
-                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 { return Err(std::io::Error::last_os_error()); }
-                        if libc::getppid() != parent { return Err(std::io::Error::other("task parent has exited")); }
-                    }
-                    let flags = libc::fcntl(task_gate, libc::F_GETFD);
-                    if flags < 0 || libc::fcntl(task_gate, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-        let mut tree = match crate::process_tree::ProcessTree::spawn(command, def.timeout) {
-            Ok(child) => child,
-            Err(error) => return Finish::Failed { exit_code: None, reason: format!("task could not be started: {error}") },
-        };
-        if let Err(error) = run.mark_running(Some(tree.id()), self.clock.now_ms()) {
-            if tree.stop().is_ok() { let _ = tree.child_mut().wait(); }
+        if let Err(error) = run.mark_running(None, self.clock.now_ms()) {
             return Finish::Unknown { reason: error };
         }
-        #[cfg(unix)]
-        {
-            if cancel.load(Ordering::SeqCst) || self.running_allowed.as_ref().is_some_and(|check| !check(def)) {
-                if tree.stop().is_ok() { let _ = tree.child_mut().wait(); }
-                return Finish::Cancelled { reason: "task was cancelled before execution".to_string() };
-            }
-            let started = tree.take_stdin().ok_or_else(|| std::io::Error::other("task startup pipe is unavailable"))
-                .and_then(|mut pipe| std::io::Write::write_all(&mut pipe, b"her-start\n"));
-            if let Err(error) = started {
-                if tree.stop().is_ok() { let _ = tree.child_mut().wait(); }
-                return Finish::Unknown { reason: format!("task startup could not be released: {}", error.kind()) };
-            }
+        // Long internal jobs recheck desired state themselves; release the configuration gate
+        // before waiting for dependencies, queuing memory_write work or streaming a backup.
+        if matches!(
+            def.id,
+            TaskId::MemoryDigest | TaskId::MemoryDigestCheck | TaskId::Backup
+                | TaskId::MemoryBackup | TaskId::MemoryRestoreTest
+        ) {
+            drop(admission);
         }
-        drop(admission);
-        // Bound both the queue and a single unterminated line. A noisy child must not grow the
-        // supervisor's memory while its output is being redacted and persisted.
-        let (tx, rx) = mpsc::sync_channel::<(LogStream, String)>(128);
-        let mut readers = Vec::new();
-        for (stream, pipe) in [
-            (LogStream::Out, tree.child_mut().stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)),
-            (LogStream::Err, tree.child_mut().stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)),
-        ] {
-            let Some(pipe) = pipe else { continue };
-            let tx = tx.clone();
-            readers.push(std::thread::spawn(move || {
-                let mut reader = BufReader::new(pipe);
-                let mut line = Vec::with_capacity(8192);
-                while let Ok(chunk) = reader.fill_buf() {
-                    if chunk.is_empty() {
-                        if !line.is_empty() {
-                            let text = String::from_utf8_lossy(&line).trim_end_matches('\r').to_string();
-                            let _ = tx.send((stream, text));
-                        }
-                        break;
-                    }
-                    let mut disconnected = false;
-                    for &byte in chunk {
-                        if byte == b'\n' {
-                            let text = String::from_utf8_lossy(&line).trim_end_matches('\r').to_string();
-                            line.clear();
-                            if tx.send((stream, text)).is_err() { disconnected = true; break; }
-                        } else if line.len() < 8192 {
-                            line.push(byte);
-                        }
-                    }
-                    let count = chunk.len();
-                    reader.consume(count);
-                    if disconnected { break; }
-                }
-            }));
-        }
-        drop(tx);
-        let deadline = Instant::now() + def.timeout;
-        let mut stopped: Option<Finish> = None;
-        let mut stop_at: Option<Instant> = None;
-        let mut pipes_closed = false;
-        let mut output_withheld = false;
-        let mut exited: Option<(Instant, std::io::Result<std::process::ExitStatus>)> = None;
-        loop {
-            if pipes_closed {
-                std::thread::sleep(Duration::from_millis(25));
-            } else {
-                match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok((stream, text)) if !def.chat_output => run.log(stream, &text),
-                    Ok(_) if !output_withheld => {
-                        run.log(LogStream::Meta, "task output withheld because it may contain chat content");
-                        output_withheld = true;
-                    }
-                    Ok(_) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => pipes_closed = true,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                }
-            }
-            if stopped.is_none() && exited.is_none() {
-                let held = self.running_allowed.as_ref().is_some_and(|check| !check(def));
-                if cancel.load(Ordering::SeqCst) || held {
-                    stop_at = Some(Instant::now());
-                    stopped = Some(match tree.stop() {
-                        Ok(()) => Finish::Cancelled { reason: if held { "desired state no longer permits this task" } else { "cancelled by an administrator" }.to_string() },
-                        Err(reason) => Finish::Unknown { reason },
-                    });
-                } else if Instant::now() >= deadline {
-                    stop_at = Some(Instant::now());
-                    stopped = Some(match tree.stop() {
-                        Ok(()) => Finish::Failed { exit_code: None, reason: format!("timed out after {} s", def.timeout.as_secs()) },
-                        Err(reason) => Finish::Unknown { reason },
-                    });
-                }
-            }
-            if exited.is_none() {
-                match tree.child_mut().try_wait() {
-                    Ok(Some(status)) => exited = Some((Instant::now(), Ok(status))),
-                    Ok(None) => {}
-                    Err(error) => exited = Some((Instant::now(), Err(error))),
-                }
-            }
-            // A descendant that outlives the task keeps its output pipes open: stop reading two seconds after the
-            // task process itself ended (the reader threads end when those pipes close).
-            if matches!(stopped, Some(Finish::Unknown { .. }))
-                || exited.as_ref().is_some_and(|(at, _)| pipes_closed || at.elapsed() >= Duration::from_secs(2))
-                || stop_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
-            {
-                break;
-            }
-        }
-        let finished_readers = readers.into_iter().filter(|r| r.is_finished()).collect::<Vec<_>>();
-        for reader in finished_readers {
-            let _ = reader.join();
-        }
-        let status = match exited {
-            Some((_, status)) => status,
-            None => return match stopped {
-                Some(finish @ Finish::Unknown { .. }) => finish,
-                _ => Finish::Unknown { reason: "task termination could not be confirmed".to_string() },
-            },
-        };
-        #[cfg(unix)]
-        {
-            // SIGKILL and the leader's wait do not witness descendant exit.
-            // Give a signalled tree a bounded interval to finish dying before
-            // retaining an unresolved group; ordinary completion never kills it.
-            let pid = tree.id();
-            let settled = Instant::now() + Duration::from_secs(1);
-            while stopped.is_some() && crate::task_runs::task_group_alive(pid) && Instant::now() < settled {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if crate::task_runs::task_group_alive(pid) {
-                tree.disarm_drop();
-                return Finish::Unknown { reason: "task leader exited but its process group is still running; admission remains held".into() };
-            }
-        }
-        #[cfg(windows)]
-        if let Err(reason) = tree.stop() { return Finish::Unknown { reason }; }
-        if let Some(finish) = stopped {
-            return finish;
-        }
-        match status {
-            Ok(status) if status.success() => Finish::Succeeded,
-            Ok(status) => match status.code() {
-                Some(code) => Finish::Failed { exit_code: Some(code), reason: format!("exit code {code}") },
-                None => Finish::Failed { exit_code: None, reason: "terminated by a signal".to_string() },
-            },
-            Err(error) => Finish::Unknown { reason: format!("task exit status unavailable: {}", error.kind()) },
-        }
+        (self.internal)(def, run, cancel)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::time::Instant;
     use crate::dependency::ManualClock;
     use crate::lifecycle::{DesiredState, Wants};
-    use crate::task_runs::{credential_redactor, RunQuery, RunState, StoreLimits};
+    use crate::task_runs::{credential_redactor, LogStream, RunQuery, RunState, StoreLimits};
 
     const H: i64 = 3_600_000;
     const M: i64 = 60_000;
@@ -920,8 +667,7 @@ mod tests {
         let mut s = Scheduler::new(|d| d.enabled_by_default, crate::local_time::beijing_tariff_zone(), MIDNIGHT + 2 * H + 59 * M);
         assert_eq!(s.next_run(TaskId::MemoryDigest), Some(MIDNIGHT + 3 * H));
         assert_eq!(TaskId::parse("ab-report"), None, "retired tasks cannot be enabled or dispatched");
-        assert!(!s.enabled(TaskId::UpstreamCheck) && s.next_run(TaskId::UpstreamCheck).is_none(), "upstream checks are disabled by default");
-        s.set_enabled(TaskId::UpstreamCheck, true, MIDNIGHT + 2 * H + 59 * M);
+        assert_eq!(TaskId::parse("upstream-check"), None, "retired upstream-check cannot be enabled or dispatched");
         assert!(s.tick(MIDNIGHT + 2 * H + 59 * M + 30_000).is_empty());
         let due = s.tick(MIDNIGHT + 3 * H + 500);
         assert!(due.contains(&Due { task: TaskId::MemoryDigest, slot: MIDNIGHT + 3 * H }));
@@ -931,7 +677,6 @@ mod tests {
         let late = s.tick(MIDNIGHT + 8 * H);
         assert_eq!(late.iter().filter(|d| d.task == TaskId::Watchdog).count(), 1);
         assert!(late.contains(&Due { task: TaskId::Backup, slot: MIDNIGHT + 4 * H }));
-        assert!(late.contains(&Due { task: TaskId::UpstreamCheck, slot: MIDNIGHT + 5 * H }));
         assert_eq!(s.next_run(TaskId::Backup), Some(MIDNIGHT + 28 * H));
         s.set_enabled(TaskId::MemoryDigestCheck, false, MIDNIGHT + 8 * H);
         s.set_enabled(TaskId::MemoryDigestCheck, true, MIDNIGHT + 8 * H);
@@ -946,36 +691,6 @@ mod tests {
         dir
     }
 
-    /// Executes by running a shell script per task id, for tests only.
-    #[cfg(unix)]
-    fn shell_executor(dir: &std::path::Path, clock: Arc<dyn Clock>) -> Arc<dyn Executor> {
-        // These tests exercise external process execution independently of which production
-        // task IDs currently use Rust actions. A task with a shell fixture in `dir` runs it as an
-        // external action; a task without one keeps its real action.
-        struct Shell(CommandExecutor, std::path::PathBuf);
-        impl Executor for Shell {
-            fn execute(&self, def: &TaskDef, run: &mut RunHandle, cancel: &AtomicBool) -> Finish {
-                if !self.1.join(format!("{}.sh", def.id.as_str())).is_file() {
-                    return self.0.execute(def, run, cancel);
-                }
-                let external = TaskDef { action: TaskAction::Node { script: "fixture", args: &[] }, ..*def };
-                self.0.execute(&external, run, cancel)
-            }
-        }
-        let fixtures = dir.to_path_buf();
-        let dir = dir.to_path_buf();
-        Arc::new(Shell(CommandExecutor::new(
-            Box::new(move |def: &TaskDef| {
-                Ok(CommandSpec { program: "/bin/sh".into(), args: vec![dir.join(format!("{}.sh", def.id.as_str())).to_string_lossy().into_owned()], cwd: dir.clone() })
-            }),
-            Box::new(|_, run: &mut RunHandle, _| {
-                run.log(LogStream::Out, "internal tick");
-                Finish::Succeeded
-            }),
-            clock,
-        ), fixtures))
-    }
-
     fn wait_terminal(store: &TaskStore, run_id: &str) -> crate::task_runs::RunView {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -988,40 +703,86 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn real_child_processes_report_exit_codes_logs_timeouts_and_cancellation() {
-        let dir = temp_dir("exec");
+    fn internal_tasks_report_outcomes_redact_logs_and_support_cancellation() {
+        let dir = temp_dir("internal-exec");
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        std::fs::write(dir.join("upstream-check.sh"), "echo starting\necho 'token=hunter2hunter2' >&2\nexit 0\n").unwrap();
-        std::fs::write(dir.join("memory-digest.sh"), "echo working\nexit 7\n").unwrap();
-        std::fs::write(dir.join("memory-digest-check.sh"), "echo before; sleep 30; echo never\n").unwrap();
-        let store = Arc::new(TaskStore::open(dir.join("store"), StoreLimits::default(), credential_redactor(vec![])).unwrap());
-        let dispatcher = Dispatcher::new(store.clone(), shell_executor(&dir, clock.clone()), clock);
+        let store = Arc::new(
+            TaskStore::open(dir.join("store"), StoreLimits::default(), credential_redactor(vec![])).unwrap(),
+        );
+        let started_flag = Arc::new(AtomicBool::new(false));
+        let started_inner = started_flag.clone();
+        let executor = CommandExecutor::new(
+            Box::new(move |def, run, cancel| {
+                match def.id {
+                    TaskId::Backup => {
+                        run.log(LogStream::Out, "starting");
+                        run.log(LogStream::Err, "token=hunter2hunter2");
+                        Finish::Succeeded
+                    }
+                    TaskId::MemoryDigest => Finish::Failed {
+                        exit_code: Some(7),
+                        reason: "exit code 7".into(),
+                    },
+                    TaskId::MemoryDigestCheck => {
+                        started_inner.store(true, Ordering::SeqCst);
+                        while !cancel.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Finish::Cancelled {
+                            reason: "cancelled".into(),
+                        }
+                    }
+                    _ => {
+                        run.log(LogStream::Out, "internal tick");
+                        Finish::Succeeded
+                    }
+                }
+            }),
+            clock.clone(),
+        );
+        let dispatcher = Dispatcher::new(store.clone(), Arc::new(executor), clock);
 
-        let Trigger::Started(run) = dispatcher.manual(TaskId::UpstreamCheck, "req-exec-0001", "console") else { panic!() };
-        assert_eq!(run.state, RunState::Queued, "a trigger answers before the result exists");
+        let Trigger::Started(run) = dispatcher.manual(TaskId::Backup, "req-exec-0001", "console") else {
+            panic!()
+        };
+        assert_eq!(run.state, RunState::Queued);
         let done = wait_terminal(&store, &run.run_id);
-        assert_eq!((done.state, done.exit_code), (RunState::Succeeded, Some(0)));
-        assert!(done.pid.is_some() && done.started_at.is_some());
+        assert_eq!(done.state, RunState::Succeeded);
         let log = store.read_log(&run.run_id, None, None).unwrap().unwrap();
         let lines: Vec<(LogStream, &str)> = log.lines.iter().map(|l| (l.s, l.t.as_str())).collect();
         assert!(lines.contains(&(LogStream::Out, "starting")), "{lines:?}");
         assert!(lines.iter().any(|(s, t)| *s == LogStream::Err && !t.contains("hunter2")), "{lines:?}");
 
-        let Trigger::Started(run) = dispatcher.manual(TaskId::MemoryDigest, "req-exec-0002", "console") else { panic!() };
+        let Trigger::Started(run) = dispatcher.manual(TaskId::MemoryDigest, "req-exec-0002", "console") else {
+            panic!()
+        };
         let done = wait_terminal(&store, &run.run_id);
-        assert_eq!((done.state, done.exit_code, done.reason.as_deref()), (RunState::Failed, Some(7), Some("exit code 7")));
+        assert_eq!(
+            (done.state, done.exit_code, done.reason.as_deref()),
+            (RunState::Failed, Some(7), Some("exit code 7"))
+        );
 
-        let Trigger::Started(run) = dispatcher.manual(TaskId::MemoryDigestCheck, "req-exec-0003", "console") else { panic!() };
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(matches!(dispatcher.manual(TaskId::MemoryDigestCheck, "req-exec-0004", "console"), Trigger::AlreadyRunning(Some(r)) if r.run_id == run.run_id));
+        let Trigger::Started(run) = dispatcher.manual(TaskId::MemoryDigestCheck, "req-exec-0003", "console") else {
+            panic!()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started_flag.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "internal job did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            dispatcher.manual(TaskId::MemoryDigestCheck, "req-exec-0004", "console"),
+            Trigger::AlreadyRunning(Some(r)) if r.run_id == run.run_id
+        ));
         assert!(dispatcher.cancel(&run.run_id));
         let done = wait_terminal(&store, &run.run_id);
         assert_eq!(done.state, RunState::Cancelled);
         assert!(!dispatcher.cancel(&run.run_id), "a finished run is no longer cancellable");
 
-        let Trigger::Started(run) = dispatcher.manual(TaskId::Watchdog, "req-exec-0005", "console") else { panic!() };
+        let Trigger::Started(run) = dispatcher.manual(TaskId::Watchdog, "req-exec-0005", "console") else {
+            panic!()
+        };
         assert_eq!(wait_terminal(&store, &run.run_id).state, RunState::Succeeded);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1055,103 +816,6 @@ mod tests {
             }
             assert!(!dispatcher.cancel(&run.run_id), "a terminal run accepted cancellation");
         }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "synthetic child launched by the Windows process-tree test"]
-    fn windows_task_tree_grandchild() {
-        std::thread::sleep(Duration::from_secs(30));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "synthetic parent launched by the Windows process-tree test"]
-    fn windows_task_tree_parent() {
-        let mut command = crate::subprocess::command_without_console(std::env::current_exe().unwrap());
-        let mut child = command.args(["--ignored", "--exact", "tasks::tests::windows_task_tree_grandchild", "--nocapture"])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        println!("grandchild-pid={}", child.id());
-        let _ = child.wait();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn cancellation_stops_the_windows_task_and_its_grandchild() {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
-        let dir = temp_dir("windows-task-tree");
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let store = Arc::new(TaskStore::open(dir.join("store"), StoreLimits::default(), credential_redactor(vec![])).unwrap());
-        let exe = std::env::current_exe().unwrap();
-        let cwd = dir.clone();
-        let resolve: Resolver = Box::new(move |_| Ok(CommandSpec {
-            program: exe.clone(), cwd: cwd.clone(),
-            args: ["--ignored", "--exact", "tasks::tests::windows_task_tree_parent", "--nocapture"].iter().map(|s| s.to_string()).collect(),
-        }));
-        let internal: InternalJob = Box::new(|_, _, _| Finish::Succeeded);
-        let dispatcher = Dispatcher::new(store.clone(), Arc::new(CommandExecutor::new(resolve, internal, clock.clone())), clock);
-        let Trigger::Started(run) = dispatcher.manual(TaskId::UpstreamCheck, "windows-tree-request", "test") else { panic!() };
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let grandchild = loop {
-            if let Some(page) = store.read_log(&run.run_id, None, None).unwrap() {
-                if let Some(pid) = page.lines.iter().find_map(|line| line.t.split("grandchild-pid=").nth(1).and_then(|s| s.trim().parse::<u32>().ok())) { break pid; }
-            }
-            assert!(Instant::now() < deadline, "grandchild was not reported");
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        let handle = unsafe { OpenProcess(0x0010_0000, 0, grandchild) };
-        assert!(!handle.is_null(), "grandchild must still be running before cancellation");
-        assert!(dispatcher.cancel(&run.run_id));
-        assert_eq!(wait_terminal(&store, &run.run_id).state, RunState::Cancelled);
-        assert_eq!(unsafe { WaitForSingleObject(handle, 3000) }, WAIT_OBJECT_0, "grandchild must stop too");
-        unsafe { CloseHandle(handle); }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_task_that_overruns_its_timeout_fails_and_a_missing_program_fails_to_start() {
-        static SLOW: TaskDef = TaskDef { timeout: Duration::from_millis(300), ..REGISTRY[2] };
-        let dir = temp_dir("timeout");
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        std::fs::write(dir.join("memory-digest-check.sh"), "sleep 30\n").unwrap();
-        let store = Arc::new(TaskStore::open(dir.join("store"), StoreLimits::default(), credential_redactor(vec![])).unwrap());
-        let dispatcher = Dispatcher::new(store.clone(), shell_executor(&dir, clock.clone()), clock.clone());
-        let Trigger::Started(run) = dispatcher.start(&SLOW, RunSource::Manual, Some("req-slow-0001"), None, "console") else { panic!() };
-        let done = wait_terminal(&store, &run.run_id);
-        assert_eq!(done.state, RunState::Failed);
-        assert!(done.reason.unwrap().contains("timed out"));
-
-        let missing = Arc::new(CommandExecutor::new(
-            node_resolver(dir.join("no-such-node"), dir.clone(), dir.clone()),
-            Box::new(|_, _: &mut RunHandle, _| Finish::Succeeded),
-            clock.clone(),
-        ));
-        let dispatcher = Dispatcher::new(store.clone(), missing, clock);
-        let Trigger::Started(run) = dispatcher.manual(TaskId::UpstreamCheck, "req-missing01", "console") else { panic!() };
-        let done = wait_terminal(&store, &run.run_id);
-        assert_eq!((done.state, done.exit_code), (RunState::Failed, None));
-        assert!(done.reason.unwrap().contains("could not be started"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_child_that_closes_output_pipes_is_still_timed_out() {
-        static QUICK_TIMEOUT: TaskDef = TaskDef { timeout: Duration::from_millis(300), ..REGISTRY[2] };
-        let dir = temp_dir("closed-pipes");
-        std::fs::write(dir.join("memory-digest-check.sh"), "exec 1>&- 2>&-\nsleep 3\n").unwrap();
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let store = Arc::new(TaskStore::open(dir.join("store"), StoreLimits::default(), credential_redactor(vec![])).unwrap());
-        let dispatcher = Dispatcher::new(store.clone(), shell_executor(&dir, clock.clone()), clock);
-        let start = Instant::now();
-        let Trigger::Started(run) = dispatcher.start(&QUICK_TIMEOUT, RunSource::Manual, Some("req-closed-pipes"), None, "test") else { panic!() };
-        let done = wait_terminal(&store, &run.run_id);
-        assert_eq!(done.state, RunState::Failed, "closed output pipes do not imply the child exited");
-        assert!(done.reason.unwrap_or_default().contains("timed out"));
-        assert!(start.elapsed() < Duration::from_secs(2), "timeout must remain bounded when both pipes close");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1223,5 +887,17 @@ mod tests {
         assert_eq!((runs[0].task_id.as_str(), runs[0].source), ("backup", RunSource::Scheduled));
         assert_eq!(scheduler.lock().unwrap().next_run(TaskId::Backup), Some(MIDNIGHT + 28 * H));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn t45_f40_upstream_check_is_retired_from_registry_and_legacy() {
+        assert_eq!(TaskId::parse("upstream-check"), None);
+        assert!(!REGISTRY.iter().any(|d| d.id.as_str() == "upstream-check"));
+        let legacy = LEGACY_TASKS
+            .iter()
+            .find(|t| t.name == "QQBot-UpstreamCheck")
+            .expect("QQBot-UpstreamCheck legacy entry");
+        assert_eq!(legacy.disposition, Disposition::Retired);
+        assert_eq!(legacy.replacement, None);
     }
 }

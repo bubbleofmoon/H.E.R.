@@ -30,7 +30,7 @@ pub fn config(cfg: &Value) -> Value {
         "idleWindowMs":360000,"idleRetryProbability":0.25,"idleRetryWaitMs":120000,
         "proactiveEnabled":true,"proactiveIdleThresholdMs":1800000,"proactiveCheckMinMs":2700000,"proactiveCheckMaxMs":5400000,
         "proactiveProbability":0.2,"skipProbability":0.15,"surrenderProbability":0,"maxReplyChars":500,
-        "mustReplyKeywords":["deepseek","小鲸鱼","大肥鱼","鲸鱼","d指导","在吗"],
+        "mustReplyKeywords":[],
         "burstEnabled":true,"burstIntervalMinMs":1000,"burstIntervalMaxMs":3000,"longGapProbability":0.1,"longGapMinMs":2500,"longGapMaxMs":5000});
     if let Some(extra) = cfg.get("social").and_then(Value::as_object) {
         v.as_object_mut().unwrap().extend(extra.clone());
@@ -150,22 +150,16 @@ fn must_reply(text: &str, nick: &str, cfg: &Value) -> bool {
     if !nick.is_empty() && text.contains(&nick.to_lowercase()) {
         return true;
     }
-    if cfg["mustReplyKeywords"].as_array().is_some_and(|ks| {
+    cfg["mustReplyKeywords"].as_array().is_some_and(|ks| {
         ks.iter().any(|k| {
-            text.contains(
-                &k.as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| k.to_string())
-                    .to_lowercase(),
-            )
+            let kw = k
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| k.to_string())
+                .to_lowercase();
+            !kw.is_empty() && text.contains(&kw)
         })
-    }) {
-        return true;
-    }
-    // Frozen JS isDirectedAtAi, including follow-up pressure without a name.
-    static RE: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
-    let r=RE.get_or_init(|| [r"deepseek|claude|chatgpt|gpt|大肥鱼|小鲸鱼|鲸鱼|d指导|d老师|d师傅|深度求索|\bds\b|ai|人工智障|机器人|模型",r"强|弱|行不行|能不能|会不会|是不是|一半|水平|垃圾|废物|白嫖|菜|不如|厉害|赢|输|[?？吗呢吧]|怎么|为什么|哪|谁",r"(你|您).{0,10}(吗|呢|？|\?|怎么|是不是|能不能|行不行|有没有|有|没有|比|不如|强|弱|一半|厉害|垃圾|菜|赢|输)|^(你|您)(是不是|行不行|能不能|会不会|觉得|有|没有)|(你|您)是[^？?。！!]{0,14}(还是|或者|吗|么|？|\?)|怎么不说话|人呢|回我|说话啊|理我|别装死|在不在|装死|说话"].iter().map(|s|regex::Regex::new(s).unwrap()).collect());
-    r[0].is_match(&text) && r[1].is_match(&text) || r[2].is_match(&text)
+    })
 }
 
 fn config_stamp(context: &RuntimeContext) -> Result<String, String> {
@@ -1750,5 +1744,18 @@ mod tests {
         assert!(!hub.active.contains_key(key), "finished turn drains cleanly on subsequent tick");
         drop(hub);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn t45_f44_defaults_and_must_reply_have_no_legacy_identities() {
+        let defaults = config(&json!({}));
+        assert_eq!(defaults["mustReplyKeywords"], json!([]));
+        assert!(!must_reply("deepseek 怎么样？", "小新", &defaults));
+        assert!(!must_reply("小鲸鱼在不在", "小新", &defaults));
+        assert!(!must_reply("claude 强吗", "小新", &defaults));
+        assert!(!must_reply("你在不在", "小新", &defaults));
+        assert!(must_reply("小新在吗", "小新", &defaults));
+        let custom = config(&json!({"social": {"mustReplyKeywords": ["暗号"]}}));
+        assert!(must_reply("对个暗号", "", &custom));
     }
 }

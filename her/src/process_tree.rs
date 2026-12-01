@@ -4,7 +4,9 @@
 //! Unix process group (`process_group(0)`), terminates the full tree on stop/exit/drop, and
 //! confirms all members have exited within a bounded grace period.
 
-use std::process::{Child, ChildStdin, Command, ExitStatus};
+#[cfg(test)]
+use std::process::Child;
+use std::process::{ChildStdin, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 const CLEANUP_GRACE: Duration = Duration::from_millis(1_500);
@@ -33,6 +35,7 @@ pub(crate) struct ProcessTree {
 
 impl ProcessTree {
     /// Start a background child process tree with an overall setup timeout.
+    #[cfg(test)]
     pub(crate) fn spawn(command: Command, timeout: Duration) -> Result<Self, String> {
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -50,6 +53,7 @@ impl ProcessTree {
         os::Tree::spawn_with_deadline(command, deadline).map(|inner| Self { inner })
     }
 
+    #[cfg(test)]
     pub(crate) fn child_mut(&mut self) -> &mut Child {
         self.inner.child_mut()
     }
@@ -58,6 +62,7 @@ impl ProcessTree {
         self.inner.child_mut().stdin.take()
     }
 
+    #[cfg(test)]
     pub(crate) fn id(&self) -> u32 {
         self.inner.id()
     }
@@ -74,11 +79,7 @@ impl ProcessTree {
         self.inner.force_close()
     }
 
-    pub(crate) fn stop(&mut self) -> Result<(), String> {
-        self.terminate_and_reap()
-    }
-
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     pub(crate) fn disarm_drop(&mut self) {
         self.inner.disarm_drop();
     }
@@ -503,6 +504,7 @@ mod os {
             &mut self.child
         }
 
+        #[cfg(test)]
         pub(super) fn id(&self) -> u32 {
             self.child.id()
         }
@@ -890,6 +892,7 @@ mod os {
             &mut self.child
         }
 
+        #[cfg(test)]
         pub(super) fn id(&self) -> u32 {
             self.child.id()
         }
@@ -898,6 +901,7 @@ mod os {
             self.finished
         }
 
+        #[cfg(test)]
         pub(super) fn disarm_drop(&mut self) {
             self.finished = true;
         }

@@ -46,7 +46,7 @@ Read for supervisor startup/stop, desired state, signed releases, dependencies, 
 
 ## Tasks and schedule
 
-- **`TaskStore` (`data/tasks`, 5s `store.lock`, 500 runs / 1 MiB compaction, 256 KiB + 200 lines / 2000 chars / 6-digit mask):** jobs (`watchdog` 2m, `memory-digest`, `memory-digest-check`, `backup`, `memory-backup`, `memory-restore-test`, `upstream-check` 05:00 off, `console-restart` manual; civil `time.zone` refreshed every 1s). Unix bootstrap execs in-group (`disarm_drop` preserves live descendants).
+- **`TaskStore` (`data/tasks`, 5s `store.lock`, 500 runs / 1 MiB compaction, 256 KiB + 200 lines / 2000 chars / 6-digit mask):** jobs (`watchdog` 2m, `memory-digest`, `memory-digest-check`, `backup`, `memory-backup`, `memory-restore-test`, `console-restart` manual; civil `time.zone` refreshed every 1s). `QQBot-UpstreamCheck` is `Disposition::Retired`.
 - **`her/src/schedule.rs` (`data/schedule.json` v1, `data/locks/schedule.lock`, `data/schedule-timers.json` <=60s publish / >120s stale):** stores owner/HER reminders (`reminders.{maxPerConversation:20, maxTotal:200, minRepeatMinutes:60[15..1440], maxAheadDays:365[1..366]}`; owner floor 15m / max 366d), `systemPaused` (pausable jobs only; unreadable store pauses all pausable jobs), timer cancels (120s TTL). Daily digest & backup require `>=30m` circular gap and cannot collide with `memory.digest.checkMinute` (`409` on collision). Console writes hold `config_gate` + recheck auth (`/schedule`, `302` from `/tasks`).
 
 ## Crate contracts

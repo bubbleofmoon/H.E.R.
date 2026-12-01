@@ -112,7 +112,7 @@ fn install_legacy_decoy(root: &Root) {
         ("C:/qqbot/qq-bridge/state/social-v2.json", b"{}"),
         ("C:/qqbot/qq-bridge/config.json", b"{}"),
         (
-            "C:/qqbot/qq-bridge/assets/deepseek娘.png",
+            "C:/qqbot/qq-bridge/assets/self-portrait.png",
             b"legacy portrait sentinel",
         ),
     ] {
@@ -1173,7 +1173,7 @@ fn model_reads_the_selected_root_portrait_each_time_and_never_the_default_one() 
     let assets = root.p("resources/assets");
     fs::create_dir_all(&assets).unwrap();
     let first = png(250, 10, 10);
-    fs::write(assets.join("deepseek娘.png"), &first).unwrap();
+    fs::write(assets.join("self-portrait.png"), &first).unwrap();
     let console = Console::start(&root);
     let path = "/api/socialV2/self-image?key=group%3A70001";
 
@@ -1183,7 +1183,7 @@ fn model_reads_the_selected_root_portrait_each_time_and_never_the_default_one() 
     assert_eq!(ok["image"]["data"], b64(&first));
     // A new portrait written under the selected root is served by the next request, after a restart too.
     let second = png(10, 10, 250);
-    fs::write(assets.join("deepseek娘.png"), &second).unwrap();
+    fs::write(assets.join("self-portrait.png"), &second).unwrap();
     assert_eq!(
         console.call("GET", path, true, Value::Null).1["image"]["data"],
         b64(&second)
@@ -1208,7 +1208,7 @@ fn model_reads_the_selected_root_portrait_each_time_and_never_the_default_one() 
         .0,
         403
     );
-    fs::remove_file(assets.join("deepseek娘.png")).unwrap();
+    fs::remove_file(assets.join("self-portrait.png")).unwrap();
     let (status, gone) = console.call("GET", path, true, Value::Null);
     assert_eq!(status, 404, "{gone}");
     assert!(gone["error"].as_str().unwrap().contains("未找到形象图片"));
@@ -1314,7 +1314,7 @@ fn model_tools_list_view_note_send_and_read_portrait_through_mcp() {
     );
     fs::write(root.p("images/a.png"), &favorite).unwrap();
     fs::create_dir_all(root.p("resources/assets")).unwrap();
-    fs::write(root.p("resources/assets/deepseek娘.png"), &portrait).unwrap();
+    fs::write(root.p("resources/assets/self-portrait.png"), &portrait).unwrap();
     let console = Console::start(&root);
     let mut mcp = Mcp::start(&root, console.port);
 
