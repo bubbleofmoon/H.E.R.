@@ -185,7 +185,9 @@ class RunScansTests(unittest.TestCase):
 
     def test_select_suites_filters_by_basename_or_path_in_lpt_order(self):
         mod = load_run_scans()
-        chosen = mod.select_suites("test_quick_workflow.py, scripts/tests/test_pre_push_hook.py, test_quick_workflow.py")
+        chosen = mod.select_suites(
+            "test_quick_workflow.py, scripts\\tests\\test_pre_push_hook.py, test_quick_workflow.py"
+        )
         self.assertEqual(
             chosen,
             ["scripts/tests/test_pre_push_hook.py", "scripts/tests/test_quick_workflow.py"],
@@ -225,9 +227,12 @@ class RunScansTests(unittest.TestCase):
 
         (tmp / "fast.py").write_text("print('fast ok')\n", encoding="utf-8")
         (tmp / "slow.py").write_text(
-            "from pathlib import Path\nimport time\n"
+            "from pathlib import Path\nimport sys, time\n"
             "deadline = time.monotonic() + 5.0\n"
-            "while not Path('seen_fast.txt').exists() and time.monotonic() < deadline:\n"
+            "while not Path('seen_fast.txt').exists():\n"
+            "    if time.monotonic() >= deadline:\n"
+            "        print('timed out waiting for streamed fast.py', file=sys.stderr)\n"
+            "        sys.exit(1)\n"
             "    time.sleep(0.02)\n",
             encoding="utf-8",
         )
@@ -238,7 +243,8 @@ class RunScansTests(unittest.TestCase):
             def write(self, s):
                 nonlocal saw_fast_before_slow
                 n = super().write(s)
-                if "PASS fast.py (" in self.getvalue():
+                current = self.getvalue()
+                if "PASS fast.py (" in current and "PASS slow.py (" not in current:
                     (tmp / "seen_fast.txt").write_text("1", encoding="utf-8")
                     saw_fast_before_slow = True
                 return n
@@ -250,6 +256,21 @@ class RunScansTests(unittest.TestCase):
         out = buf.getvalue()
         self.assertEqual(code, 0, out)
         self.assertTrue(saw_fast_before_slow, f"expected fast.py to stream before slow.py finished:\n{out}")
+
+    def test_run_suites_sorts_failed_summary(self):
+        mod = load_run_scans()
+        tmp = Path(tempfile.mkdtemp(prefix="run-scans-sort-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for name in ("z_fail.py", "a_fail.py"):
+            (tmp / name).write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = mod.run_suites(["z_fail.py", "a_fail.py"], tmp, jobs=2, timeout=15)
+
+        out = buf.getvalue()
+        self.assertEqual(code, 1, out)
+        self.assertIn("failures: a_fail.py, z_fail.py", out)
 
 
 if __name__ == "__main__":

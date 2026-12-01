@@ -180,7 +180,7 @@ def select_suites(only: str | None, all_suites: Sequence[str] = SUITES) -> list[
         return list(all_suites)
     if not only.strip():
         raise ValueError("--only requires one or more comma-separated suite names")
-    tokens = [part.strip() for part in only.split(",")]
+    tokens = [part.strip().replace("\\", "/") for part in only.split(",")]
     if any(not token for token in tokens):
         raise ValueError("--only entries must be non-empty")
 

@@ -115,6 +115,8 @@ class CargoSlotTests(unittest.TestCase):
         )
 
         env = dict(os.environ)
+        for key in ("QQBOT_BUILD_SLOTS", "QQBOT_TEST_SLOTS", "QQBOT_BUILD_CPUS", "QQBOT_TEST_CPUS", "QQBOT_TEST2_CPUS"):
+            env.pop(key, None)
         env["HER_TARGET_ROOT"] = str(targets)
         env["HER_WORKTREE_ROOT"] = str(worktrees)
         env["QQBOT_BUILD_SLOT"] = str(locks / "build-slot.lock")
