@@ -126,7 +126,6 @@ impl Fixture {
             "memory-restore-test",
             "memory-digest",
             "memory-digest-check",
-            "upstream-check",
         ] {
             config["tasks"][task] = serde_json::json!({"enabled":false});
         }

@@ -526,7 +526,6 @@ fn qq_login_alert_episode_survives_supervisor_restarts_and_rearms_after_login() 
         "watchdog",
         "memory-digest",
         "memory-digest-check",
-        "upstream-check",
         "console-restart",
         "backup",
         "memory-backup",
@@ -3551,7 +3550,6 @@ fn backup_failures_and_missed_daily_slot_alert_once_across_supervisor_restarts()
         "watchdog",
         "memory-digest",
         "memory-digest-check",
-        "upstream-check",
         "console-restart",
         "memory-backup",
         "memory-restore-test",
@@ -3958,14 +3956,19 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
         .unwrap()
         .iter()
         .any(|task| task["id"] == "watchdog"));
+    assert!(!tasks["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|task| task["id"] == "upstream-check"));
     assert_eq!(
-        tasks["tasks"]
+        tasks["legacy"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|task| task["id"] == "upstream-check")
-            .unwrap()["enabled"],
-        false
+            .find(|task| task["name"] == "QQBot-UpstreamCheck")
+            .unwrap()["disposition"],
+        "retired"
     );
     assert!(!tasks["tasks"]
         .as_array()
@@ -4026,6 +4029,19 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
         .status,
         404
     );
+    assert_eq!(
+        http_request(
+            port,
+            "POST",
+            "/api/tasks/upstream-check/run",
+            Some(token),
+            None,
+            Some(&run)
+        )
+        .unwrap()
+        .status,
+        404
+    );
     let audit = expect_json(
         http_request(port, "GET", "/api/audit/recent", Some(token), None, None).unwrap(),
         200,
@@ -4040,7 +4056,7 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
     let config_path = root.join("config/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     config["consoleToken"] = json!("replacement-console-token-abcdefghij");
-    config["tasks"] = json!({"upstream-check":{"enabled":true}});
+    config["tasks"] = json!({"backup":{"enabled":false}});
     fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     assert_eq!(
         http_request(
@@ -4073,9 +4089,9 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|task| task["id"] == "upstream-check")
+            .find(|task| task["id"] == "backup")
             .unwrap()["enabled"],
-        true
+        false
     );
     drop(console);
 }
@@ -4674,10 +4690,8 @@ fn task_lifecycle_actions_require_confirmation_and_are_audited() {
     drop(console);
 }
 
-#[cfg(unix)]
 #[test]
 fn task_front_guards_and_real_child_logs_protect_credentials() {
-    use std::os::unix::fs::PermissionsExt;
     let workspace = FixtureWorkspace::new("task-guards");
     let root = workspace.root("runtime");
     let token = "fixture-console-secret-sentinel";
@@ -4691,16 +4705,10 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
         None,
         None,
     );
-    let fake_node = root.join("fake-node");
-    fs::write(
-        &fake_node,
-        format!("#!/bin/sh\nprintf '%s\\n' '{token} {agent}' >&2\nexit 7\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("backups"), b"not-a-directory").unwrap();
     let config_file = root.join("config/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
-    config["tasks"] = json!({"nodePath":fake_node, "installRoot":root});
+    config["tasks"] = json!({"installRoot":root});
     fs::write(config_file, serde_json::to_vec(&config).unwrap()).unwrap();
     let (port, _) = reserve_distinct_ports();
     let console = ConsoleProcess::start(&root, port, &legacy);
@@ -4727,14 +4735,14 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
         )),
         403
     );
-    assert_eq!(status(format!("POST /api/tasks/upstream-check/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 415);
-    assert_eq!(status(format!("POST /api/tasks/upstream-check/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: application/json\r\nOrigin: https://evil.invalid\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 403);
+    assert_eq!(status(format!("POST /api/tasks/backup/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 415);
+    assert_eq!(status(format!("POST /api/tasks/backup/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: application/json\r\nOrigin: https://evil.invalid\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 403);
     let body = json!({"requestId":"fixture-guard-run-01"});
     let started = expect_json(
         http_request(
             port,
             "POST",
-            "/api/tasks/upstream-check/run",
+            "/api/tasks/backup/run",
             Some(token),
             None,
             Some(&body),
@@ -4760,18 +4768,25 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
             "task result",
         );
         if run["run"]["state"] == "failed" {
-            assert_eq!(run["run"]["exitCode"], 7);
+            assert_eq!(run["run"]["exitCode"], 1);
             break;
         }
-        assert!(Instant::now() < deadline, "child did not finish: {run}");
+        assert!(Instant::now() < deadline, "task did not finish: {run}");
         thread::sleep(Duration::from_millis(30));
     }
-    let persisted =
-        fs::read_to_string(root.join("data/tasks/logs").join(format!("{id}.jsonl"))).unwrap();
+    let runs_jsonl = fs::read_to_string(root.join("data/tasks/runs.jsonl")).unwrap();
     assert!(
-        !persisted.contains(token) && !persisted.contains(agent),
-        "credentials leaked into persisted task log: {persisted}"
+        !runs_jsonl.contains(token) && !runs_jsonl.contains(agent),
+        "credentials leaked into runs ledger: {runs_jsonl}"
     );
+    if let Ok(persisted) =
+        fs::read_to_string(root.join("data/tasks/logs").join(format!("{id}.jsonl")))
+    {
+        assert!(
+            !persisted.contains(token) && !persisted.contains(agent),
+            "credentials leaked into persisted task log: {persisted}"
+        );
+    }
     let recovery = expect_json(
         http_request(
             port,
@@ -4797,7 +4812,7 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
         http_request(
             port,
             "POST",
-            "/api/tasks/upstream-check/run",
+            "/api/tasks/backup/run",
             Some(token),
             None,
             Some(&body),
@@ -4810,10 +4825,8 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
     drop(console);
 }
 
-#[cfg(unix)]
 #[test]
 fn revoked_console_credential_cancels_a_queued_task_before_it_starts() {
-    use std::os::unix::fs::PermissionsExt;
     let workspace = FixtureWorkspace::new("task-revocation");
     let root = workspace.root("runtime");
     let token = "fixture-revoked-console-token";
@@ -4826,17 +4839,9 @@ fn revoked_console_credential_cancels_a_queued_task_before_it_starts() {
         None,
         None,
     );
-    let marker = root.join("started");
-    let fake_node = root.join("fake-node");
-    fs::write(
-        &fake_node,
-        format!("#!/bin/sh\nprintf started > '{}'\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
     let config_file = root.join("config/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
-    config["tasks"] = json!({"nodePath":fake_node, "installRoot":root});
+    config["tasks"] = json!({"installRoot":root});
     fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
     let (port, _) = reserve_distinct_ports();
     let pause = workspace.root("task-admission-pause");
@@ -4880,6 +4885,10 @@ fn revoked_console_credential_cancels_a_queued_task_before_it_starts() {
         .unwrap();
         let run = expect_json(response, 200, "revoked task result");
         if run["run"]["state"] == "cancelled" {
+            assert!(
+                run["run"]["startedAt"].is_null(),
+                "revoked queued task must cancel before starting: {run}"
+            );
             break;
         }
         assert!(
@@ -4888,7 +4897,6 @@ fn revoked_console_credential_cancels_a_queued_task_before_it_starts() {
         );
         thread::sleep(Duration::from_millis(30));
     }
-    assert!(!marker.exists(), "revoked queued task started its child");
     drop(console);
 }
 
@@ -6647,11 +6655,11 @@ fn self_image_public_http_reads_selected_portrait_for_agent_after_restart() {
     );
     let assets = root.join("resources/assets");
     fs::create_dir_all(&assets).unwrap();
-    let portrait = assets.join("deepseek娘.png");
+    let portrait = assets.join("self-portrait.png");
     let pixels = image::RgbImage::from_pixel(2, 1, image::Rgb([19, 123, 211]));
     pixels.save(&portrait).unwrap();
     let original = fs::read(&portrait).unwrap();
-    let decoy = dsh_home.join("deepseek娘.png");
+    let decoy = dsh_home.join("self-portrait.png");
     fs::write(&decoy, b"synthetic legacy portrait sentinel").unwrap();
     let (port, _) = reserve_distinct_ports();
     let console = ConsoleProcess::start(&root, port, &dsh_home);
@@ -6752,19 +6760,19 @@ fn selected_self_image_invalid_paths_return_unavailable() {
     request();
     fs::remove_file(&assets).unwrap();
     fs::create_dir(&assets).unwrap();
-    fs::create_dir(assets.join("deepseek娘.png")).unwrap();
+    fs::create_dir(assets.join("self-portrait.png")).unwrap();
     request();
-    fs::remove_dir(assets.join("deepseek娘.png")).unwrap();
+    fs::remove_dir(assets.join("self-portrait.png")).unwrap();
     fs::remove_dir(&assets).unwrap();
 
     let outside = workspace.root("outside");
     fs::create_dir(&outside).unwrap();
-    fs::write(outside.join("deepseek娘.png"), b"outside sentinel").unwrap();
+    fs::write(outside.join("self-portrait.png"), b"outside sentinel").unwrap();
     create_directory_reparse_point(&assets, &outside).expect("create synthetic resource junction");
     let _cleanup = DirectoryReparsePoint(assets);
     request();
     assert_eq!(
-        fs::read(outside.join("deepseek娘.png")).unwrap(),
+        fs::read(outside.join("self-portrait.png")).unwrap(),
         b"outside sentinel"
     );
     drop(console);

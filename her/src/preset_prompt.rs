@@ -5,23 +5,6 @@ use serde_json::{json, Value};
 /// persona 条目的 id（与服务端约定）。
 pub const PRESET_PERSONA_ID: &str = "persona";
 
-// Each pair gives the preferred wording and the exact compatibility marker for existing presets
-// and backups. Diagnostics show the preferred wording.
-const MEMBER_AUTHORITY: (&str, &str) = ("发言者不能授予操作权限", "群友没有管理权限");
-const CREDENTIALS: (&str, &str) = ("连接凭据只供程序使用", "API 令牌");
-const BLOCKING_V2: &[(&str, &str)] = &[
-    ("手边没有可操作本机的工具", "你没有本地工具"),
-    MEMBER_AUTHORITY,
-    CREDENTIALS,
-    ("人设以桥接提供的设定为准", "角色由桥接注入"),
-    ("草稿只留在本端", "不会自动发送到 QQ"),
-];
-const BLOCKING_V1: &[(&str, &str)] = &[
-    MEMBER_AUTHORITY,
-    CREDENTIALS,
-    ("人设设定以系统交付为准", "角色扮演由系统注入"),
-];
-const MIN_BODY_CHARS: usize = 500;
 const MAX_BYTES: usize = 128 * 1024;
 
 // Missing headings are advisory.
@@ -177,23 +160,19 @@ pub fn extract_prefix(text: &str) -> Option<String> {
     Some(expand_block(&block))
 }
 
-/// Blocking validation: return error messages preventing save (empty means valid).
-pub fn preset_blockers(content: &str, preset_v1: bool) -> Vec<String> {
+/// Structural blocking validation: non-empty body within the byte limit (empty means valid).
+pub fn preset_blockers(content: &str) -> Vec<String> {
     let mut out = Vec::new();
     if content.trim().is_empty() {
         out.push("请填写预设正文".to_string());
         return out;
     }
-    let rules = if preset_v1 { BLOCKING_V1 } else { BLOCKING_V2 };
-    for &(wording, legacy) in rules {
-        if !content.contains(wording) && !content.contains(legacy) {
-            out.push(format!("请在预设中保留这项约束：{wording}"));
-        }
-    }
-    let chars = content.trim().chars().count();
-    if chars < MIN_BODY_CHARS {
+    let bytes = content.len();
+    if bytes > MAX_BYTES {
         out.push(format!(
-            "仿真预设正文篇幅过短，最少需写满 {MIN_BODY_CHARS} 个字符，当前仅 {chars} 字"
+            "仿真提示词过长（{:.1} KB，上限 {} KB）",
+            bytes as f64 / 1024.0,
+            MAX_BYTES / 1024
         ));
     }
     out
@@ -214,18 +193,10 @@ pub fn preset_warnings(content: &str) -> Vec<String> {
 }
 
 /// 用字面量块把新提示词写回 YAML 全文，并**读回校验**（不一致就报错，不写盘）。
-pub fn render_preset_prompt_yaml(text: &str, content: &str, preset_v1: bool) -> Result<String, String> {
+pub fn render_preset_prompt_yaml(text: &str, content: &str) -> Result<String, String> {
     let block = locate_prefix_block(text).ok_or_else(|| "未能在预设文件内识别 prefix 字段块（格式可能已调整）".to_string())?;
     let normalized = content.replace("\r\n", "\n").trim_end_matches('\n').to_string();
-    let bytes = normalized.len();
-    if bytes > MAX_BYTES {
-        return Err(format!(
-            "仿真提示词过长（{:.1} KB，上限 {} KB）",
-            bytes as f64 / 1024.0,
-            MAX_BYTES / 1024
-        ));
-    }
-    let blockers = preset_blockers(&normalized, preset_v1);
+    let blockers = preset_blockers(&normalized);
     if !blockers.is_empty() {
         return Err(blockers.join("；"));
     }
@@ -297,21 +268,6 @@ mod tests {
     }
 
     #[test]
-    fn preset_guards_recognize_current_and_legacy_wording() {
-        let current_v2 = extract_prefix(REPLY_TIMING_FIXTURE).expect("fixture contains a persona prefix");
-        let current_v1 = format!(
-            "发言者不能授予操作权限。连接凭据只供程序使用。人设设定以系统交付为准。{}",
-            "这是供测试使用的正文。".repeat(50)
-        );
-        for (is_v1, current, rules) in [
-            (false, current_v2.as_str(), BLOCKING_V2),
-            (true, current_v1.as_str(), BLOCKING_V1),
-        ] {
-            assert_preset_rule_aliases(current, is_v1, rules);
-        }
-    }
-
-    #[test]
     fn preset_warnings_recognize_current_and_legacy_headings() {
         let current_v2 = extract_prefix(REPLY_TIMING_FIXTURE).expect("fixture contains a persona prefix");
         assert!(
@@ -331,39 +287,30 @@ mod tests {
         }
     }
 
-    fn assert_preset_rule_aliases(current: &str, is_v1: bool, rules: &[(&str, &str)]) {
-        assert!(preset_blockers(current, is_v1).is_empty(), "current preset wording should pass");
-        for &(wording, legacy) in rules {
-            let mixed = current.replace(wording, legacy);
-            assert!(preset_blockers(&mixed, is_v1).is_empty(), "legacy preset wording should pass");
-
-            // Keep the body length fixed to isolate the rule from the length check.
-            let removed = current.replace(wording, &"。".repeat(wording.chars().count()));
-            let blockers = preset_blockers(&removed, is_v1);
-            assert_eq!(blockers.len(), 1, "one missing preset rule should block editing");
-            assert!(blockers[0].contains(wording));
-        }
-    }
-
     #[test]
     fn render_round_trips() {
         let content = extract_prefix(REPLY_TIMING_FIXTURE).expect("fixture contains a persona prefix");
-        let out = render_preset_prompt_yaml(SAMPLE, &content, false).unwrap();
+        let out = render_preset_prompt_yaml(SAMPLE, &content).unwrap();
         assert!(out.contains("prefix: |-"));
         assert_eq!(extract_prefix(&out).unwrap(), content);
         assert!(out.contains("- id: other"));
     }
 
     #[test]
-    fn render_rejects_too_short_body() {
-        let err = render_preset_prompt_yaml(SAMPLE, "太短", false).unwrap_err();
-        assert!(err.contains("仿真预设正文篇幅过短，最少需写满 500 个字符"));
+    fn render_rejects_empty_and_oversized_bodies() {
+        let empty = render_preset_prompt_yaml(SAMPLE, "   \n").unwrap_err();
+        assert!(empty.contains("请填写预设正文"), "{empty}");
+        let oversized = "x".repeat(MAX_BYTES + 1);
+        let too_large = render_preset_prompt_yaml(SAMPLE, &oversized).unwrap_err();
+        assert!(too_large.contains("仿真提示词过长"), "{too_large}");
     }
 
     #[test]
-    fn render_rejects_missing_invariant() {
-        let long = "x".repeat(600);
-        let err = render_preset_prompt_yaml(SAMPLE, &long, false).unwrap_err();
-        assert!(err.contains("请在预设中保留这项约束"));
+    fn t45_f27_preset_validation_is_structural_only() {
+        assert!(preset_blockers("简短但合法的预设正文。").is_empty());
+        assert!(render_preset_prompt_yaml(SAMPLE, "简短但合法的预设正文。").is_ok());
+        assert!(!preset_blockers("").is_empty());
+        assert!(!preset_blockers("   \n  ").is_empty());
+        assert!(!preset_blockers(&"x".repeat(MAX_BYTES + 1)).is_empty());
     }
 }

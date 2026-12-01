@@ -1673,7 +1673,7 @@ fn media_self_image_is_compact_real_mcp_content_and_keeps_original() {
     }))
     .write_to(&mut original, image::ImageFormat::Png)
     .unwrap();
-    let path = f.root.path().join("resources/assets/deepseek娘.png");
+    let path = f.root.path().join("resources/assets/self-portrait.png");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, original.get_ref()).unwrap();
     let answer = f.mcp.call("qq_get_self_image", group(json!({})));

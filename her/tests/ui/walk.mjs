@@ -725,9 +725,9 @@ export const walks = {
       assert(state.spendData?.summary?.priceTable);
       await usable(page.getByText(/当前计费价目表/).first());
     },
-    'spend-reset': ({ page }) => allowHttpErrors(page, [503], () =>
+    'spend-reset': ({ page }) =>
       clickConfirm(page, page.getByRole('button', { name: '重置用量账本' }),
-        'POST', '/api/tokens/reset', 503, /确认|重置/), '/api/tokens/reset'),
+        'POST', '/api/tokens/reset', 200, /确认|重置/),
   },
 
   settings: {

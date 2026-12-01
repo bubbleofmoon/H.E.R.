@@ -205,7 +205,7 @@
     "undocumented_unsafe": 0
   },
   "her/src/reserved.rs": {
-    "unwrap": 7,
+    "unwrap": 6,
     "expect": 0,
     "undocumented_unsafe": 0
   },
@@ -267,7 +267,7 @@
   "her/src/tasks.rs": {
     "unwrap": 0,
     "expect": 1,
-    "undocumented_unsafe": 2
+    "undocumented_unsafe": 0
   },
   "her/src/turn_engine.rs": {
     "unwrap": 2,

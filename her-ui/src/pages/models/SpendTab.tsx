@@ -204,7 +204,7 @@ export const SpendTab: React.FC = () => {
     openConfirm({
       title: '确认清空全部 Token 与花费账本？',
       description:
-        '此操作将调用 POST /api/tokens/reset 重置用量账本。若当前运行于选定运行时模式，后端路由策略会拒绝该请求（HTTP 503）。',
+        '此操作将调用 POST /api/tokens/reset 清空全部 Token 与花费统计账本，清空后无法恢复。',
       confirmLabel: '确认清空账本',
       danger: true,
       onConfirm: async () => {
@@ -663,7 +663,7 @@ export const SpendTab: React.FC = () => {
         />
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-            注意：在选定运行时模式下，POST /api/tokens/reset 属于受限制端点，执行将返回 HTTP 503 并提示不可用。
+            调用 POST /api/tokens/reset 清空统计账本中的全部 Token 与花费记录，操作不可撤销。
           </p>
           <Button size="sm" variant="danger" onClick={handleResetLedger}>
             重置用量账本

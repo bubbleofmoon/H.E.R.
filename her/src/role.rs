@@ -413,37 +413,6 @@ pub fn first_meaningful_line(content: &str) -> String {
     String::new()
 }
 
-/// Matches legacy first-generation role-card instructions (silent markers, space-splitting, auto-forwarding) to strip them.
-pub fn gen1_role_line(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    const NEEDLES: [&str; 7] = [
-        "空格分隔", "按空格", "用空格", "空格分句", "空格代表", "自动转发", "回复会自动",
-    ];
-    lower.contains("[silent]") || NEEDLES.iter().any(|n| lower.contains(n))
-}
-
-fn is_cjk(c: char) -> bool {
-    (0x4e00..=0x9fff).contains(&(c as u32))
-}
-
-/// Match whitespace placed between adjacent Han characters.
-fn has_cjk_space_cjk(text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    for i in 0..chars.len() {
-        if !is_cjk(chars[i]) {
-            continue;
-        }
-        let mut j = i + 1;
-        while j < chars.len() && js_is_space(chars[j]) {
-            j += 1;
-        }
-        if j > i + 1 && chars.get(j).is_some_and(|c| is_cjk(*c)) {
-            return true;
-        }
-    }
-    false
-}
-
 /// `applyRoleInjectLimit`：非有限数回落 6000，否则取整并夹到 1000~20000。
 pub fn apply_inject_limit(value: Option<&Value>) -> usize {
     let Some(n) = value.and_then(|v| v.as_f64()) else {
@@ -463,24 +432,6 @@ pub fn role_warnings(content: &str, mode: &str, inject_max: usize) -> Vec<String
         warnings.push(format!(
             "内容超出最大注入字数：当前正文计 {injected} 字，排在 {inject_max} 字之后的部分将截断不注入（可在角色上限配置里调大）"
         ));
-    }
-    let untagged = parse_role_sections(content)
-        .into_iter()
-        .filter(|s| s.mode == MODE_ALL)
-        .map(|s| s.lines.join("\n"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if gen1_role_line(&untagged) {
-        warnings.push(
-            "发现未标明适用范围的小节含有初代规则词句（[SILENT]、空格分句、自动转发等），当前模式下这些行会被过滤；建议为其加上 〔一代〕 标记"
-                .to_string(),
-        );
-    }
-    if untagged.contains("回复示例") && has_cjk_space_cjk(&untagged) {
-        warnings.push(
-            "「回复示例」小节含中文分隔空格，当前模式会自动转为逗号；建议直接改用逗号或标注 〔一代〕"
-                .to_string(),
-        );
     }
     warnings
 }
@@ -733,17 +684,13 @@ mod tests {
     }
 
     #[test]
-    fn gen1_lines_and_warnings() {
-        assert!(gen1_role_line("输出 [SILENT] 表示不想说"));
-        assert!(gen1_role_line("用空格分条"));
-        assert!(!gen1_role_line("完全正常的二代卡片"));
-        let text = "## 通用\n输出 [SILENT]\n";
-        let w = role_warnings(text, MODE_V2, 6000);
-        assert_eq!(w.len(), 1);
-        assert!(w[0].contains("初代规则词句"));
-        // 标记过的一代小节不该报警
+    fn t45_f28_role_warnings_does_not_warn_on_ordinary_prose() {
+        let text = "## 通用\n输出 [SILENT] 或用空格分条，支持自动转发。\n\n## 回复示例\n你好 世界\n";
+        assert!(role_warnings(text, MODE_V2, 6000).is_empty());
         let tagged = "## 通用\n\n## 分条 〔一代〕\n输出 [SILENT]\n";
         assert!(role_warnings(tagged, MODE_V2, 6000).is_empty());
+        let too_long = "长".repeat(6001);
+        assert_eq!(role_warnings(&too_long, MODE_V2, 6000).len(), 1);
     }
 
     #[test]

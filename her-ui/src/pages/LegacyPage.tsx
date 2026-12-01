@@ -56,7 +56,7 @@ const DEFAULT_SOCIAL_V1_CONFIG: SocialV1Config = {
   skipProbability: 0.15,
   surrenderProbability: 0,
   maxReplyChars: 500,
-  mustReplyKeywords: ['deepseek', '小鲸鱼', '大肥鱼', '鲸鱼', 'd指导', '在吗'],
+  mustReplyKeywords: [],
   burstEnabled: true,
   burstIntervalMinMs: 1000,
   burstIntervalMaxMs: 3000,

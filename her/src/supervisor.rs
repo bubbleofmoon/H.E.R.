@@ -377,8 +377,6 @@ pub(crate) fn task_api_with_clock(
         else if def.id == TaskId::ConsoleRestart { restart_console(&watchdog_context, &state, run) }
         else { watchdog_tick(&watchdog_context, &state, run) }
     });
-    let node = task_config(cfg, "nodePath").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("node"));
     let install = task_config(cfg, "installRoot").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
         .map(PathBuf::from).unwrap_or_else(|| root.clone());
     if !install.is_absolute() { return Err("tasks.installRoot must be absolute".into()); }
@@ -418,7 +416,7 @@ pub(crate) fn task_api_with_clock(
     });
     let running_context = context.clone();
     let running_check = Box::new(move |def: &TaskDef| def.runs_when_held || !matches!(desired(&running_context), Effective::Act { wants, .. } if !wants.jobs));
-    let executor = Arc::new(RuntimeExecutor { context: context.clone(), inner: CommandExecutor::new(tasks::node_resolver(node, install, root), internal, clock.clone()).with_admission(admission).with_running_check(running_check) });
+    let executor = Arc::new(RuntimeExecutor { context: context.clone(), inner: CommandExecutor::new(internal, clock.clone()).with_admission(admission).with_running_check(running_check) });
     let dispatcher = Dispatcher::new(store, executor, clock.clone());
     let mut scheduler = Scheduler::new(|def| enabled_in(context, cfg, def), crate::local_time::configured_zone(cfg), clock.now_ms());
     scheduler.refresh_schedules(cfg, clock.now_ms());
@@ -937,15 +935,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn canonical_task_and_mcp_paths_are_ordinary_and_unsupported_names_fail() {
-        let fixture = Fixture::new();
-        let root = std::fs::canonicalize(&fixture.0).unwrap();
-        let resolve = tasks::node_resolver(root.join("node.exe"), root.clone(), root.clone());
-        for task in tasks::REGISTRY.iter().filter(|def| matches!(def.action, tasks::TaskAction::Node { .. })) {
-            let command = resolve(task).unwrap();
-            for path in std::iter::once(command.program.to_str().unwrap()).chain(command.args.iter().map(String::as_str)).chain(std::iter::once(command.cwd.to_str().unwrap())) {
-                assert!(!path.starts_with(r"\\?\"), "task {} leaked {path}", task.id.as_str());
-            }
-        }
         assert_eq!(crate::subprocess::external_path(r"\\?\UNC\server\share\dir").unwrap(), r"\\server\share\dir");
         for unsupported in [r"\\?\GLOBALROOT\Device\HarddiskVolume1", r"\\?\C:\dir.\file", r"\\?\C:\NUL.txt", r"\\?\C:\file:stream", r"\\?\UNC\server"] {
             assert!(crate::subprocess::external_path(unsupported).is_err(), "unsafe conversion accepted {unsupported}");
