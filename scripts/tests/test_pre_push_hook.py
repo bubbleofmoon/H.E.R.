@@ -51,9 +51,49 @@ def gitleaks():
     return shutil.which('gitleaks')
 
 
+def find_bash():
+    if os.name != 'nt':
+        return shutil.which('bash') or shutil.which('sh')
+    candidates = []
+    git_exe = shutil.which('git')
+    if git_exe:
+        for parent in Path(git_exe).resolve().parents:
+            candidates.append(parent / 'usr' / 'bin' / 'bash.exe')
+    for env_var, default in (('ProgramFiles', r'C:\Program Files'), ('ProgramFiles(x86)', r'C:\Program Files (x86)')):
+        base = Path(os.environ.get(env_var, default))
+        candidates.append(base / 'Git' / 'usr' / 'bin' / 'bash.exe')
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    for name in ('bash', 'sh'):
+        found = shutil.which(name)
+        if found:
+            lowered = found.replace('/', '\\').lower()
+            if '\\windows\\system32\\' not in lowered and '\\windowsapps\\' not in lowered:
+                return found
+    return None
+
+
 REQUIRES_SCANNER = unittest.skipUnless(gitleaks(), 'gitleaks not found: set HER_GITLEAKS or run scripts/ci/install-gitleaks.py')
-BASH = shutil.which('bash') or shutil.which('sh')
+BASH = find_bash()
 REQUIRES_BASH = unittest.skipUnless(BASH, 'bash is not available to run the hook')
+
+
+def with_bash_path(path_value):
+    if os.name != 'nt' or not BASH:
+        return path_value
+    bash_dir = str(Path(BASH).parent)
+    norm_bash = os.path.normcase(os.path.normpath(bash_dir))
+    parts = [p for p in path_value.split(os.pathsep) if p and os.path.normcase(os.path.normpath(p)) != norm_bash]
+    sys_root = os.path.normcase(os.path.normpath(os.environ.get('SystemRoot', r'C:\Windows')))
+    insert_at = len(parts)
+    for idx, entry in enumerate(parts):
+        norm = os.path.normcase(os.path.normpath(entry))
+        if norm == sys_root or norm.startswith(sys_root + os.sep) or 'windowsapps' in norm:
+            insert_at = idx
+            break
+    parts.insert(insert_at, bash_dir)
+    return os.pathsep.join(parts)
 TEMP_ROOT = str(Path(tempfile.gettempdir()))
 
 
@@ -119,6 +159,7 @@ class PushHook(unittest.TestCase):
         if gitleaks():
             env['HER_GITLEAKS'] = gitleaks()
         env.update(extra or {})
+        env['PATH'] = with_bash_path(env.get('PATH', ''))
         proc = subprocess.run([BASH, str(HOOK), remote, remote_url],
                               cwd=self.repo, input='\n'.join(lines) + '\n',
                               capture_output=True, text=True, encoding='utf-8', env=env)
