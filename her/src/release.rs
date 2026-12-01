@@ -1,6 +1,7 @@
 //! Release discovery and verified side-by-side installation. Handover belongs to herupdate.
 use crate::release_store::{
-    directory, installation_gate, sums, version, write_new, IMAGES,
+    directory, installation_gate, installation_gate_with_retry, sums, version, write_new, IMAGES,
+    UPDATE_RESTORE_RETRY_WAIT,
 };
 use crate::{install_root::InstallRoot, runtime::RuntimeContext};
 use crate::release_signature::{self, MAX_CHECKSUM_BYTES, MAX_SIGNATURE_BYTES, SIGNATURE_NAME};
@@ -276,11 +277,22 @@ pub fn install(
     lost_alerted: &mut Option<String>,
 ) -> Result<InstalledRelease, String> {
     let root = installation()?;
+    install_in_root(context, &root, release, lost_alerted)
+}
+
+fn install_in_root(
+    context: &RuntimeContext,
+    root: &InstallRoot,
+    release: &Release,
+    lost_alerted: &mut Option<String>,
+) -> Result<InstalledRelease, String> {
     version(&release.tag).ok_or("release tag must be vX.Y.Z")?;
     required_assets(release)?;
-    let update_gate =
-        installation_gate(&root.root().join("runtime/data/locks/update-restore.lock"))?;
-    install_with_gate(context, &root, release, lost_alerted, &update_gate)
+    let update_gate = installation_gate_with_retry(
+        &root.root().join("runtime/data/locks/update-restore.lock"),
+        UPDATE_RESTORE_RETRY_WAIT,
+    )?;
+    install_with_gate(context, root, release, lost_alerted, &update_gate)
 }
 
 fn install_with_gate(
@@ -514,13 +526,9 @@ fn retry_contended_gate<T>(
 }
 
 fn restore_gate(root: &InstallRoot) -> Result<fs::File, String> {
-    retry_contended_gate(
-        |error| error == "another release installation or restore is running",
-        || {
-            crate::release_store::installation_gate(
-                &root.root().join("runtime/data/locks/update-restore.lock"),
-            )
-        },
+    installation_gate_with_retry(
+        &root.root().join("runtime/data/locks/update-restore.lock"),
+        UPDATE_RESTORE_RETRY_WAIT,
     )
 }
 
@@ -715,8 +723,7 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
     // turn-update.lock (2), both outside release-check.lock (3).
     let (mut update_gate, mut idle) = if need_auto_fence {
         let root = approval_installation(context)?;
-        let gate = match installation_gate(&root.root().join("runtime/data/locks/update-restore.lock"))
-        {
+        let gate = match restore_gate(&root) {
             Ok(gate) => gate,
             Err(error) if error == "another release installation or restore is running" => {
                 return Ok(());
@@ -1427,8 +1434,17 @@ fn retire_current_cli(args: &[String]) -> i32 {
 /// Count installed current starts before parsing runtime config. A duplicate
 /// launch while an owner is held is not an unhealthy supervisor start.
 pub fn before_supervisor_start(runtime: &Path) -> Result<bool, String> {
-    use crate::lifecycle::{LifecycleBackend as _, LiveLifecycle, OwnerProbe, OwnerRole, ProbeMode};
     let root = InstallRoot::configured()?;
+    let me = crate::process_identity::current_identity()?;
+    before_supervisor_start_for(&root, runtime, &me)
+}
+
+fn before_supervisor_start_for(
+    root: &InstallRoot,
+    runtime: &Path,
+    me: &crate::process_identity::ProcessIdentity,
+) -> Result<bool, String> {
+    use crate::lifecycle::{LifecycleBackend as _, LiveLifecycle, OwnerProbe, OwnerRole, ProbeMode};
     let selected = root.root().join("runtime");
     if runtime != selected
         && fs::canonicalize(runtime)
@@ -1438,7 +1454,6 @@ pub fn before_supervisor_start(runtime: &Path) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    let me = crate::process_identity::current_identity()?;
     root.require_release_image(Path::new(&me.exe))?;
     let image = fs::canonicalize(&me.exe).map_err(|_| "supervisor image unavailable")?;
     let own_tag = image
@@ -1450,13 +1465,13 @@ pub fn before_supervisor_start(runtime: &Path) -> Result<bool, String> {
     if own_tag.and_then(version).is_none() {
         return Ok(false);
     }
-    let (current, last_good, now) = crate::update::startup_selection(&root)?;
+    let (current, last_good, now) = crate::update::startup_selection(root)?;
     let Some(tag) = current else {
         return Ok(false);
     };
     if image.parent()
         != Some(
-            fs::canonicalize(crate::update::release_path(&root, &tag)?)
+            fs::canonicalize(crate::update::release_path(root, &tag)?)
                 .map_err(|_| "current release unavailable")?
                 .as_path(),
         )
@@ -1473,11 +1488,11 @@ pub fn before_supervisor_start(runtime: &Path) -> Result<bool, String> {
     ) {
         return Ok(false);
     }
-    let count = crate::update::record_start(&root, &tag, now)?;
+    let count = crate::update::record_start(root, &tag, now)?;
     if count < 3 || last_good.as_deref().is_none_or(|good| good == tag) {
         return Ok(false);
     }
-    match crate::update::launch_recovery(&root, &tag, &me) {
+    match crate::update::launch_recovery(root, &tag, me) {
         Ok(_) => Ok(true),
         Err(error) if error == "another release installation or restore is running" => Ok(true),
         Err(error) => Err(error),
@@ -1753,5 +1768,184 @@ mod tests {
         assert_eq!(fetch(&format!("http://127.0.0.1:{port}/ok"), 16).unwrap(), b"ok");
         assert!(fetch(&format!("http://127.0.0.1:{port}/big"), 4).is_err(), "oversized release response must fail");
         assert!(fetch(&format!("http://127.0.0.1:{port}/redir-private"), 1024).is_err(), "redirect to private IP must fail");
+    }
+
+    fn write_signed_release(dir: &Path, tag: &str) -> (Vec<u8>, Vec<u8>) {
+        fs::create_dir_all(dir).unwrap();
+        let mut sums = format!(
+            "# HER-RELEASE {tag} 1\n{}",
+            crate::release_signature::signing::keys("primary")
+        );
+        for name in IMAGES {
+            let bytes = format!("fixture-{tag}-{name}").into_bytes();
+            fs::write(dir.join(name), &bytes).unwrap();
+            sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&bytes)));
+        }
+        let sums = sums.into_bytes();
+        let sig = crate::release_signature::signing::sign(&sums, "primary");
+        fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
+        fs::write(dir.join(SIGNATURE_NAME), &sig).unwrap();
+        (sums, sig)
+    }
+
+    fn set_release_link(root: &Path, name: &str, tag: &str) {
+        let link = root.join(name);
+        if fs::symlink_metadata(&link).is_ok() {
+            #[cfg(windows)]
+            let _ = fs::remove_dir(&link);
+            #[cfg(not(windows))]
+            let _ = fs::remove_file(&link);
+        }
+        let target = root.join("releases").join(tag);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let out = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn issue106_install_retries_brief_contention_and_refuses_persistent_hold() {
+        use std::io::{Read, Write};
+        let (_guard, root, context) = TempInstall::new("install-gate-retry");
+        write_signed_release(&root.root().join("releases/v0.0.0"), "v0.0.0");
+
+        let mut sums = format!(
+            "# HER-RELEASE v1.2.3 1\n{}",
+            crate::release_signature::signing::keys("primary")
+        );
+        let mut payloads = std::collections::HashMap::new();
+        for name in IMAGES {
+            let bytes = format!("candidate-v1.2.3-{name}").into_bytes();
+            sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&bytes)));
+            payloads.insert(format!("/{name}"), bytes);
+        }
+        let sums_bytes = sums.into_bytes();
+        let sig_bytes = crate::release_signature::signing::sign(&sums_bytes, "primary");
+        payloads.insert("/SHA256SUMS".into(), sums_bytes);
+        payloads.insert(format!("/{SIGNATURE_NAME}"), sig_bytes);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(5) {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                if let Some(body) = payloads.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        let release = Release {
+            tag: "v1.2.3".into(),
+            assets: IMAGES
+                .into_iter()
+                .chain(["SHA256SUMS", SIGNATURE_NAME])
+                .map(|name| Asset {
+                    name: name.into(),
+                    url: format!("http://127.0.0.1:{port}/{name}"),
+                })
+                .collect(),
+        };
+
+        let restore_lock = root.root().join("runtime/data/locks/update-restore.lock");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder_path = restore_lock.clone();
+        let holder = std::thread::spawn(move || {
+            let gate = crate::release_store::installation_gate(&holder_path).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            drop(gate);
+        });
+        locked_rx.recv().unwrap();
+        let mut lost_alerted = None;
+        let installed = install_in_root(&context, &root, &release, &mut lost_alerted)
+            .expect("brief probe contention must not refuse release install");
+        holder.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(installed.tag, "v1.2.3");
+        assert!(root.root().join("releases/v1.2.3/SHA256SUMS.minisig").is_file());
+
+        // Persistent hold (>500ms) still refuses cleanly without staging.
+        let held = crate::release_store::installation_gate(&restore_lock).unwrap();
+        let release_next = Release {
+            tag: "v1.2.4".into(),
+            assets: release.assets,
+        };
+        let started = Instant::now();
+        let err = install_in_root(&context, &root, &release_next, &mut lost_alerted).unwrap_err();
+        assert_eq!(err, "another release installation or restore is running");
+        assert!(started.elapsed() >= Duration::from_millis(450));
+        assert!(!root.root().join("releases/v1.2.4").exists());
+        drop(held);
+    }
+
+    #[test]
+    fn issue106_before_supervisor_start_retries_brief_probe_and_respects_long_contention() {
+        let (_guard, root, _context) = TempInstall::new("before-supervisor-start-retry");
+        write_signed_release(&root.root().join("releases/v0.0.0"), "v0.0.0");
+        fs::create_dir_all(root.root().join("releases/v1.2.3")).unwrap();
+        let current_exe = root.root().join("releases/v1.2.3/her.exe");
+        fs::write(&current_exe, b"fixture-v1.2.3-her").unwrap();
+        set_release_link(root.root(), "last-good", "v0.0.0");
+        set_release_link(root.root(), "current", "v1.2.3");
+
+        let runtime = root.root().join("runtime");
+        let me = crate::process_identity::ProcessIdentity {
+            pid: std::process::id(),
+            start: 1,
+            exe: current_exe.to_string_lossy().into(),
+        };
+        assert_eq!(before_supervisor_start_for(&root, &runtime, &me).unwrap(), false);
+        assert_eq!(before_supervisor_start_for(&root, &runtime, &me).unwrap(), false);
+
+        // Start 3 with a brief (~60ms) probe holding update-restore.lock must NOT drop recovery launch.
+        let restore_lock = root.root().join("runtime/data/locks/update-restore.lock");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder_path = restore_lock.clone();
+        let holder = std::thread::spawn(move || {
+            let gate = crate::release_store::installation_gate(&holder_path).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            drop(gate);
+        });
+        locked_rx.recv().unwrap();
+        let third = before_supervisor_start_for(&root, &runtime, &me);
+        holder.join().unwrap();
+        assert!(
+            root.root().join("herupdate.exe").is_file(),
+            "brief probe contention must not skip recovery helper publication (got {third:?})"
+        );
+        assert_eq!(third.unwrap_err(), "fixed updater could not start");
+
+        // Genuine persistent contention (>500ms) still returns Ok(true) without launching recovery.
+        fs::remove_file(root.root().join("herupdate.exe")).unwrap();
+        let held = crate::release_store::installation_gate(&restore_lock).unwrap();
+        let started = Instant::now();
+        let fourth = before_supervisor_start_for(&root, &runtime, &me);
+        assert_eq!(fourth, Ok(true));
+        assert!(started.elapsed() >= Duration::from_millis(450));
+        assert!(!root.root().join("herupdate.exe").exists());
+        drop(held);
     }
 }
