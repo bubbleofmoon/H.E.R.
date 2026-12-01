@@ -117,6 +117,9 @@ pub(crate) fn installation_gate(lock: &Path) -> Result<fs::File, String> {
     )?;
     gate.try_lock()
         .map_err(|_| "another release installation or restore is running")?;
+    if crate::guarded_file::file_link_count(&gate).ok() != Some(1) {
+        return Err("release install gate is redirected".into());
+    }
     Ok(gate)
 }
 
@@ -267,5 +270,23 @@ mod gate_claim_tests {
             "a lock under a redirected parent directory is not contention"
         );
         drop(held);
+    }
+
+    #[test]
+    fn installation_gate_refuses_hard_linked_lock() {
+        let scratch = Scratch::new("hard-link");
+        let dir = &scratch.0;
+        let victim = dir.join("victim.dat");
+        fs::write(&victim, b"victim-release").unwrap();
+        let lock = dir.join("gate.lock");
+        fs::hard_link(&victim, &lock).unwrap();
+
+        let err = installation_gate(&lock).unwrap_err();
+        assert_eq!(err, "release install gate is redirected");
+        assert!(!gate_contended(&lock));
+
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-release");
+        let probe = fs::File::open(&victim).unwrap();
+        assert!(probe.try_lock().is_ok());
     }
 }

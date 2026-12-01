@@ -89,6 +89,48 @@ impl From<GateError> for io::Error {
 /// Open a lock/gate file read-write without truncation, refusing links and non-files.
 /// The caller takes the OS lock and keeps the handle; gates are never replaced or unlinked.
 pub(crate) fn open_gate(path: &Path, gate: Gate) -> Result<File, GateError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() || is_link(&meta) {
+                return Err(GateError::Redirected);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(GateError::Unsafe);
+                }
+                // SAFETY: geteuid has no preconditions.
+                if gate == Gate::Private
+                    && (meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0)
+                {
+                    return Err(GateError::Unsafe);
+                }
+            }
+            #[cfg(windows)]
+            {
+                let mut ro_options = OpenOptions::new();
+                ro_options.read(true);
+                no_follow(&mut ro_options);
+                match ro_options.open(path) {
+                    Ok(ro) => {
+                        let ro_meta = ro.metadata().map_err(GateError::Open)?;
+                        if !ro_meta.is_file() || is_link(&ro_meta) {
+                            return Err(GateError::Redirected);
+                        }
+                        if file_link_count(&ro).map_err(GateError::Open)? != 1 {
+                            return Err(GateError::Unsafe);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(GateError::Open(error)),
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(GateError::Open(error)),
+    }
+
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -106,14 +148,14 @@ pub(crate) fn open_gate(path: &Path, gate: Gate) -> Result<File, GateError> {
     if !metadata.is_file() || is_link(&metadata) {
         return Err(GateError::Redirected);
     }
+    if file_link_count(&file).map_err(GateError::Open)? != 1 {
+        return Err(GateError::Unsafe);
+    }
     #[cfg(unix)]
     if gate == Gate::Private {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid has no preconditions.
-        if metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.nlink() != 1
-            || metadata.mode() & 0o077 != 0
-        {
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
             return Err(GateError::Unsafe);
         }
     }
@@ -781,6 +823,38 @@ mod tests {
         fs::hard_link(&real, &alias).unwrap();
         assert!(open_no_follow_regular(&real, false).unwrap().is_some());
         assert!(open_no_follow_regular(&real, true).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_gate_refuses_hard_linked_file_across_variants() {
+        let dir = temp_dir("gate-hard-link");
+        let victim = dir.join("victim.dat");
+        fs::write(&victim, b"victim-data").unwrap();
+        let gate = dir.join("gate.lock");
+        fs::hard_link(&victim, &gate).unwrap();
+
+        for variant in [Gate::Create, Gate::Existing, Gate::Private] {
+            let err = open_gate(&gate, variant).unwrap_err();
+            assert!(
+                matches!(err, GateError::Unsafe),
+                "expected GateError::Unsafe for {variant:?}, got {err:?}"
+            );
+        }
+
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-data");
+        let probe = File::open(&victim).unwrap();
+        assert!(probe.try_lock().is_ok());
+        drop(probe);
+
+        let private = dir.join("private.lock");
+        drop(open_gate(&private, Gate::Private).unwrap());
+        fs::hard_link(&private, dir.join("private-alias.lock")).unwrap();
+        assert!(matches!(
+            open_gate(&private, Gate::Private),
+            Err(GateError::Unsafe)
+        ));
+
         let _ = fs::remove_dir_all(dir);
     }
 }

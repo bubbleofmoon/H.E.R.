@@ -535,6 +535,9 @@ impl OwnerGate {
             };
             match file.try_lock() {
                 Ok(()) => {
+                    if crate::guarded_file::file_link_count(&file).ok() != Some(1) {
+                        return Acquire::Unknown("owner lock is redirected or unsafe".to_string());
+                    }
                     let marker = OwnerMarker {
                         v: FORMAT_VERSION,
                         role: role.to_string(),
@@ -1728,7 +1731,12 @@ pub(crate) fn lock_with_wait(path: &Path, wait: Duration) -> Result<File, String
     loop {
         let file = open_lock_file(path).map_err(|e| format!("gate cannot be opened: {}", e.kind()))?;
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => {
+                if crate::guarded_file::file_link_count(&file).ok() != Some(1) {
+                    return Err("gate is redirected or unsafe".to_string());
+                }
+                return Ok(file);
+            }
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 drop(file);
                 std::thread::sleep(Duration::from_millis(20));
@@ -2886,5 +2894,33 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&data);
         }
+    }
+
+    #[test]
+    fn owner_gate_refuses_hard_linked_lock() {
+        let dir = temp_dir("hard-link");
+        let victim = dir.join("victim.dat");
+        std::fs::write(&victim, b"victim-owner").unwrap();
+        let lock = dir.join(LIVE_LOCK);
+        std::fs::hard_link(&victim, &lock).unwrap();
+        let gate = OwnerGate::new(&lock);
+
+        let started = Instant::now();
+        let acquired = gate.acquire("live", me(), None, 5, Duration::from_secs(5));
+        assert!(
+            matches!(acquired, Acquire::Unknown(_)),
+            "expected Acquire::Unknown, got {acquired:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hard-linked owner gate must fail immediately without retry: {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(gate.probe(), OwnerProbe::Unknown(_)));
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim-owner");
+        let probe = std::fs::File::open(&victim).unwrap();
+        assert!(probe.try_lock().is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

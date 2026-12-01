@@ -886,7 +886,11 @@ impl RuntimeContext {
         let locked_metadata = file
             .metadata()
             .map_err(|error| runtime_io_error("lock/metadata", &error))?;
-        if !still_selected || is_link(&locked_metadata) || !locked_metadata.is_file() {
+        if !still_selected
+            || is_link(&locked_metadata)
+            || !locked_metadata.is_file()
+            || crate::guarded_file::file_link_count(&file).ok() != Some(1)
+        {
             return Err("runtime path is unavailable".to_string());
         }
         Ok(file)
@@ -3446,6 +3450,47 @@ pub(crate) mod tests {
         let legacy_ctx = RuntimeContext::from_root(&root)
             .expect("legacy dsh field must be ignored without validation");
         assert!(legacy_ctx.dependency_url("dsh").is_none());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn open_locked_file_refuses_hard_linked_gate() {
+        let root = fixture_root("hard-linked-gate");
+        let context = RuntimeContext::from_root(&root).unwrap();
+        fs::create_dir_all(root.join("data/locks")).unwrap();
+        let victim = root.join("data/victim.db");
+        fs::write(&victim, b"victim-db").unwrap();
+        let lock = root.join("data/locks/sample.lock");
+        fs::hard_link(&victim, &lock).unwrap();
+
+        assert_eq!(
+            context
+                .open_locked_file(RuntimeArea::Data, "locks/sample.lock")
+                .unwrap_err(),
+            "runtime path is unavailable"
+        );
+        assert_eq!(
+            context
+                .open_shared_locked_file(RuntimeArea::Data, "locks/sample.lock")
+                .unwrap_err(),
+            "runtime path is unavailable"
+        );
+
+        let authority = root.join("data/locks/authority.lock");
+        fs::hard_link(&victim, &authority).unwrap();
+        let started = std::time::Instant::now();
+        let err = context.authority_gate().err().expect("hard-linked authority gate must fail");
+        assert_eq!(err, "runtime path is unavailable");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "authority_gate must fail immediately without retry: {:?}",
+            started.elapsed()
+        );
+
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-db");
+        let probe = fs::File::open(&victim).unwrap();
+        assert!(probe.try_lock().is_ok());
+        drop(probe);
         cleanup(&root);
     }
 }
