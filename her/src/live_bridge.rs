@@ -1010,6 +1010,7 @@ pub(crate) async fn run(
         "live bridge process started",
     );
     dependency_watch::install_crash_marker(runtime_context);
+    runtime::sweep_stale_temps(runtime_context);
     // The marker is diagnostic; only the held OS gate decides ownership.
     let mut lock_touched = std::time::Instant::now();
 
@@ -1145,6 +1146,9 @@ pub(crate) async fn run(
             prepare_live_startup(runtime_context, &cfg_raw, args)?
         };
 
+        if crate::guarded_fetch::block_public_hosts() && !is_loopback_ws_url(&ws) {
+            return Err("isolated live runtime requires a loopback onebot_ws dependency".into());
+        }
         let mut request = ws.as_str().into_client_request()?;
         if let Some(t) = &token {
             request

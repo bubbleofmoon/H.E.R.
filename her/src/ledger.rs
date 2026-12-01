@@ -1389,56 +1389,35 @@ mod tests {
         assert_eq!(ledger.file, "data/token-usage.jsonl");
     }
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = crate::install_root::development_root(std::env::temp_dir().join(format!(
-            "her-ledger-{tag}-{}-{}",
-            std::process::id(),
-            now_ms()
-        )));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(tag: &str) -> tempfile::TempDir {
+        let base = crate::install_root::development_root(std::env::temp_dir());
+        tempfile::Builder::new()
+            .prefix(&format!("her-ledger-{tag}-"))
+            .tempdir_in(base)
+            .unwrap()
     }
 
-    struct RuntimeLedgerRoot(std::path::PathBuf);
-
-    impl Drop for RuntimeLedgerRoot {
-        fn drop(&mut self) {
-            let Ok(temp_root) = std::fs::canonicalize(std::env::temp_dir()) else {
-                return;
-            };
-            let Ok(root) = std::fs::canonicalize(&self.0) else {
-                return;
-            };
-            if root.parent() != Some(temp_root.as_path())
-                || !root
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("her-ledger-"))
-            {
-                return;
-            }
-            let _ = std::fs::remove_dir_all(root);
-        }
-    }
+    struct RuntimeLedgerRoot(tempfile::TempDir);
 
     fn runtime_ledger_root(tag: &str) -> (RuntimeLedgerRoot, RuntimeContext) {
         let root = RuntimeLedgerRoot(temp_dir(tag));
-        std::fs::create_dir_all(root.0.join("config")).unwrap();
-        std::fs::create_dir_all(root.0.join("data")).unwrap();
-        std::fs::create_dir_all(root.0.join("resources")).unwrap();
+        let path = root.0.path();
+        std::fs::create_dir_all(path.join("config")).unwrap();
+        std::fs::create_dir_all(path.join("data")).unwrap();
+        std::fs::create_dir_all(path.join("resources")).unwrap();
         std::fs::write(
-            root.0.join("config/config.json"),
+            path.join("config/config.json"),
             br#"{"consoleToken":"fixture-console-token-abcdefghij"}"#,
         )
         .unwrap();
-        std::fs::write(root.0.join("data/social-v2.json"), b"{}")
+        std::fs::write(path.join("data/social-v2.json"), b"{}")
             .unwrap();
         std::fs::write(
-            root.0.join("dependencies.json"),
+            path.join("dependencies.json"),
             br#"{"dsh":"http://127.0.0.1:49101","model":"http://127.0.0.1:49102","onebot":"http://127.0.0.1:49103"}"#,
         )
         .unwrap();
-        let context = RuntimeContext::from_root(&root.0).expect("synthetic runtime root");
+        let context = RuntimeContext::from_root(path).expect("synthetic runtime root");
         (root, context)
     }
 
@@ -1447,12 +1426,12 @@ mod tests {
         let (root_a, context_a) = runtime_ledger_root("selected A 中文 space");
         let (root_b, context_b) = runtime_ledger_root("decoy B 中文 space");
 
-        let a_js = root_a.0.join("data/token-usage.jsonl");
-        let a_rust = root_a.0.join("data/token-usage-rust.jsonl");
-        let a_sessions = root_a.0.join("data/sessions.json");
-        let b_js = root_b.0.join("data/token-usage.jsonl");
-        let b_rust = root_b.0.join("data/token-usage-rust.jsonl");
-        let b_sessions = root_b.0.join("data/sessions.json");
+        let a_js = root_a.0.path().join("data/token-usage.jsonl");
+        let a_rust = root_a.0.path().join("data/token-usage-rust.jsonl");
+        let a_sessions = root_a.0.path().join("data/sessions.json");
+        let b_js = root_b.0.path().join("data/token-usage.jsonl");
+        let b_rust = root_b.0.path().join("data/token-usage-rust.jsonl");
+        let b_sessions = root_b.0.path().join("data/sessions.json");
 
         std::fs::write(
             &a_js,
@@ -1594,7 +1573,8 @@ mod tests {
 
     #[test]
     fn merged_load_reads_both_ledgers_in_ts_order() {
-        let dir = temp_dir("merged");
+        let _dir = temp_dir("merged");
+        let dir = _dir.path();
         let js = dir.join("token-usage.jsonl");
         let rust = dir.join("token-usage-rust.jsonl");
         // 同一个采样键 (s1, turn2, step1, retry0)、seq 都等于 7（重连快照重放）。
@@ -1631,14 +1611,12 @@ mod tests {
         assert_eq!(only_js.samples.len(), 2);
         let turn2_js = only_js.samples.values().find(|s| s.turn == 2).unwrap();
         assert_eq!(turn2_js.buckets.output, 99.0);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn hf84_legacy_notice_sync_errors_are_returned_without_syncing_ordinary_appends() {
         let dir = temp_dir("notice-sync");
-        let path = dir.join("notices.jsonl");
+        let path = dir.path().join("notices.jsonl");
         let path = path.to_str().unwrap();
         crate::runtime::APPEND_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(|stage, _| {
             assert_eq!(stage, "sync");
@@ -1653,12 +1631,13 @@ mod tests {
             assert_eq!(claim, Err("injected notification sync failure".into()));
         }
         append_record_to_durable(path, &json!({"k":"pause_notified"})).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
+        dir.close().unwrap();
     }
 
     #[test]
     fn concurrent_200_appends_are_parseable_and_counted() {
-        let dir = temp_dir("concurrent");
+        let _dir = temp_dir("concurrent");
+        let dir = _dir.path();
         let path = dir.join("token-usage-rust.jsonl");
         let path = path.to_string_lossy().to_string();
 
@@ -1698,8 +1677,6 @@ mod tests {
         assert_eq!(ledger.journal_lines, 200);
         assert_eq!(ledger.dropped_lines, 0, "写出去的每一行都要能被账本读回");
         assert_eq!(ledger.samples.len(), 200, "200 条采样一条都不能丢");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

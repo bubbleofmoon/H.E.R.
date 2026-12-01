@@ -1755,6 +1755,28 @@ pub(crate) fn model_openai_base_url(model_url: &str) -> String {
     }
 }
 
+/// Sweep stale HER atomic-write temporary files across this runtime's write directories.
+pub(crate) fn sweep_stale_temps(context: &RuntimeContext) -> usize {
+    let mut removed = 0usize;
+    let config_dir = context.config_file().parent().unwrap_or(context.runtime_root());
+    let data_dir = context.data_dir();
+    let resources_dir = context.resources_dir();
+    for dir in [
+        context.runtime_root().to_path_buf(),
+        config_dir.to_path_buf(),
+        data_dir.to_path_buf(),
+        data_dir.join("lifecycle"),
+        data_dir.join("tasks"),
+        data_dir.join("logs"),
+        data_dir.join("console-restore-recovery"),
+        resources_dir.to_path_buf(),
+        resources_dir.join("roles"),
+    ] {
+        removed += crate::guarded_file::sweep_stale_temps(&dir);
+    }
+    removed
+}
+
 /// Returns the OpenAI-compatible base URL with a trailing `/` for `genai::resolver::Endpoint`
 /// so relative `chat/completions` joins append to the final segment.
 pub(crate) fn model_openai_endpoint(model_url: &str) -> String {

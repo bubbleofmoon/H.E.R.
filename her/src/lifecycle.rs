@@ -1759,10 +1759,12 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = crate::install_root::development_root(std::env::temp_dir().join(format!("her-lifecycle-{name}-{}-{}", std::process::id(), crate::parity_clock::now_ms())));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(name: &str) -> tempfile::TempDir {
+        let base = crate::install_root::development_root(std::env::temp_dir());
+        tempfile::Builder::new()
+            .prefix(&format!("her-lifecycle-{name}-"))
+            .tempdir_in(base)
+            .unwrap()
     }
 
     fn me() -> ProcessIdentity {
@@ -1782,10 +1784,10 @@ mod tests {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
         let output = cmd.args(["--exact", "lifecycle::tests::source_transition_refuses_redirected_temp_before_allocating", "--nocapture"])
-            .env("HER_04_SOURCE_CHILD", "1").env("HER_INSTALL_ROOT", &base)
-            .env("TEMP", &base).env("TMP", &base).output().unwrap();
-        let wrote = base.join("qqbot-source-transitions-v1").exists();
-        std::fs::remove_dir_all(base).unwrap();
+            .env("HER_04_SOURCE_CHILD", "1").env("HER_INSTALL_ROOT", base.path())
+            .env("TEMP", base.path()).env("TMP", base.path()).output().unwrap();
+        let wrote = base.path().join("qqbot-source-transitions-v1").exists();
+        base.close().unwrap();
         assert!(output.status.success() && !wrote, "{output:?}; wrote={wrote}");
     }
 
@@ -1860,7 +1862,8 @@ mod tests {
 
     #[test]
     fn simultaneous_starts_admit_exactly_one_owner() {
-        let dir = temp_dir("simultaneous");
+        let _dir = temp_dir("simultaneous");
+        let dir = _dir.path();
         let lock = dir.join(LIVE_LOCK);
         let start_at = crate::parity_clock::now_ms() + 1500;
         let children: Vec<_> = (0..8).map(|_| contender(&lock, start_at, 2500, false).spawn().unwrap()).collect();
@@ -1886,12 +1889,12 @@ mod tests {
             OwnerProbe::Free { last: Some(marker) } => assert_eq!(marker.identity.pid, acquired[0]),
             other => panic!("after the owner exited the lock must be free with its marker: {other:?}"),
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_crashed_owner_is_recovered_without_deleting_the_lock() {
-        let dir = temp_dir("crash");
+        let _dir = temp_dir("crash");
+        let dir = _dir.path();
         let lock = dir.join(LIVE_LOCK);
         let mut child = contender(&lock, 0, 0, true).spawn().unwrap();
         let line = wait_for_line(&mut child, "CONTENDER ACQUIRED");
@@ -1913,12 +1916,12 @@ mod tests {
             assert_eq!(std::fs::metadata(&lock).unwrap().ino(), inode_before.ino(), "the lock file is never replaced");
         }
         let _ = (inode_before, crashed_pid);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_living_owner_is_never_displaced_however_old_its_marker() {
-        let dir = temp_dir("hung");
+        let _dir = temp_dir("hung");
+        let dir = _dir.path();
         let lock = dir.join(LIVE_LOCK);
         let mut child = contender(&lock, 0, 4000, false).spawn().unwrap();
         wait_for_line(&mut child, "CONTENDER ACQUIRED");
@@ -1939,23 +1942,23 @@ mod tests {
         assert!(matches!(gate.acquire("live", me(), None, 1, Duration::ZERO), Acquire::Held { marker: None }));
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn an_unopenable_lock_is_unknown_not_free() {
-        let dir = temp_dir("unopenable");
+        let _dir = temp_dir("unopenable");
+        let dir = _dir.path();
         let lock = dir.join("is-a-directory");
         std::fs::create_dir_all(&lock).unwrap();
         let gate = OwnerGate::new(&lock);
         assert!(matches!(gate.probe(), OwnerProbe::Unknown(_)));
         assert!(matches!(gate.acquire("live", me(), None, 1, Duration::ZERO), Acquire::Unknown(_)));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn refresh_republishes_the_marker_while_holding() {
-        let dir = temp_dir("refresh");
+        let _dir = temp_dir("refresh");
+        let dir = _dir.path();
         let gate = OwnerGate::new(dir.join(SUPERVISOR_LOCK));
         let Acquire::Acquired(mut guard) = gate.acquire("supervisor", me(), None, 10, Duration::ZERO) else {
             panic!("free lock")
@@ -1970,7 +1973,6 @@ mod tests {
         }
         drop(guard);
         assert!(matches!(gate.probe(), OwnerProbe::Free { last: Some(_) }));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "linux")]
@@ -2006,7 +2008,8 @@ mod tests {
         impl Drop for Reap {
             fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
         }
-        let dir = temp_dir("windows-pinned-kill");
+        let _dir = temp_dir("windows-pinned-kill");
+        let dir = _dir.path();
         let mut command = contender(&dir.join(LIVE_LOCK), 0, 30_000, false);
         command.creation_flags(0x08000000);
         let mut child = Reap(command.spawn().unwrap());
@@ -2022,13 +2025,14 @@ mod tests {
         assert_eq!(check_identity(&identity), Liveness::Gone);
         assert_eq!(kill_verified(&identity), KillOutcome::Gone);
         drop(child);
-        std::fs::remove_dir_all(dir).unwrap();
+        _dir.close().unwrap();
     }
 
     #[test]
     fn missing_desired_state_means_running_and_unreadable_means_unknown() {
-        let dir = temp_dir("desired-read");
-        let store = DesiredStore::new(&dir);
+        let _dir = temp_dir("desired-read");
+        let dir = _dir.path();
+        let store = DesiredStore::new(dir);
         assert_eq!(store.read(), DesiredRead::Absent);
         assert_eq!(
             effective(&store.read(), 0),
@@ -2039,17 +2043,17 @@ mod tests {
         assert!(matches!(effective(&store.read(), 0), Effective::Unknown(_)));
         std::fs::write(store.path(), br#"{"v":9,"state":"running","by":"x","reason":"","at":1,"revision":1}"#).unwrap();
         assert!(matches!(store.read(), DesiredRead::Unreadable(_)), "a future format is not guessed at");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn stop_and_maintenance_are_persistent_and_maintenance_expires() {
-        let dir = temp_dir("desired-write");
-        let store = DesiredStore::new(&dir);
+        let _dir = temp_dir("desired-write");
+        let dir = _dir.path();
+        let store = DesiredStore::new(dir);
         let stopped = store.write(DesiredState::Stopped, "console", "rollback to JS\nnow", None, 1_000).unwrap();
         assert_eq!((stopped.revision, stopped.reason.as_str()), (1, "rollback to JS now"));
         // A fresh reader (another process, a restart) sees the same decision.
-        let again = DesiredStore::new(&dir);
+        let again = DesiredStore::new(dir);
         assert_eq!(again.read(), DesiredRead::Present(stopped.clone()));
         assert_eq!(
             effective(&again.read(), i64::MAX),
@@ -2069,51 +2073,50 @@ mod tests {
         assert!(store.write(DesiredState::Stopped, "cli", "", Some(10_000), 20).is_err(), "only maintenance ends");
         assert!(store.write(DesiredState::Running, " \n", "", None, 20).is_err(), "author required");
         assert_eq!(store.read(), DesiredRead::Present(maintenance), "refused writes change nothing");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn an_explicit_write_replaces_an_unreadable_record_and_keeps_it_aside() {
-        let dir = temp_dir("desired-corrupt");
-        let store = DesiredStore::new(&dir);
+        let _dir = temp_dir("desired-corrupt");
+        let dir = _dir.path();
+        let store = DesiredStore::new(dir);
         std::fs::write(store.path(), b"garbage").unwrap();
         let record = store.write(DesiredState::Running, "cli", "repair", None, 77).unwrap();
         assert_eq!(record.revision, 1);
         assert_eq!(std::fs::read(dir.join(format!("{DESIRED_FILE}.corrupt-77"))).unwrap(), b"garbage");
         assert_eq!(store.read(), DesiredRead::Present(record));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_linked_desired_state_is_refused_and_left_alone() {
-        let dir = temp_dir("desired-linked");
-        let outside = temp_dir("desired-linked-outside");
-        let elsewhere = DesiredStore::new(&outside);
+        let _dir = temp_dir("desired-linked");
+        let dir = _dir.path();
+        let _outside = temp_dir("desired-linked-outside");
+        let outside = _outside.path();
+        let elsewhere = DesiredStore::new(outside);
         let kept = elsewhere.write(DesiredState::Running, "cli", "elsewhere", None, 1).unwrap();
         let before = std::fs::read(elsewhere.path()).unwrap();
-        let store = DesiredStore::new(&dir);
+        let store = DesiredStore::new(dir);
         std::os::unix::fs::symlink(elsewhere.path(), store.path()).unwrap();
         let error = store.write(DesiredState::Stopped, "cli", "linked", None, 2).unwrap_err();
         assert!(error.contains("desired state cannot be written"), "{error}");
         assert!(std::fs::symlink_metadata(store.path()).unwrap().file_type().is_symlink(), "the link itself stays");
         assert_eq!(std::fs::read(elsewhere.path()).unwrap(), before, "the link target is untouched");
         assert_eq!(elsewhere.read(), DesiredRead::Present(kept));
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(outside);
     }
 
     #[test]
     fn a_busy_lifecycle_gate_refuses_after_its_bound() {
-        let dir = temp_dir("desired-gate");
-        let store = DesiredStore::new(&dir);
+        let _dir = temp_dir("desired-gate");
+        let dir = _dir.path();
+        let store = DesiredStore::new(dir);
         let _held = lock_with_wait(&dir.join(DESIRED_GATE), Duration::ZERO).unwrap();
         let started = Instant::now();
         let error = store.write(DesiredState::Stopped, "cli", "", None, 1).unwrap_err();
         assert!(error.contains("busy"), "{error}");
         assert!(started.elapsed() >= DESIRED_GATE_WAIT);
         assert_eq!(store.read(), DesiredRead::Absent);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn fake_owner_marker(role: OwnerRole, pid: u32, exe: &str, acquired_at: i64, groups: Option<Vec<&str>>) -> OwnerMarker {
@@ -2328,12 +2331,6 @@ mod tests {
 
     #[test]
     fn trial_authority_is_accepted_only_for_health_read_only() {
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         if std::env::var_os("HER_348_TRIAL_CHILD").is_some() {
             let link_dir = |link: &Path, target: &Path| {
                 if std::fs::symlink_metadata(link).is_ok() {
@@ -2436,8 +2433,8 @@ mod tests {
             return;
         }
 
-        let base = temp_dir("trial-policy");
-        let _cleanup = Cleanup(base.clone());
+        let _base = temp_dir("trial-policy");
+        let base = _base.path();
         for rel in [
             base.join("releases").join("v1.0.0"),
             base.join("releases").join("v2.0.0"),
@@ -2484,7 +2481,7 @@ mod tests {
         let output = cmd
             .args(["--exact", "lifecycle::tests::trial_authority_is_accepted_only_for_health_read_only", "--nocapture"])
             .env("HER_348_TRIAL_CHILD", "1")
-            .env("HER_INSTALL_ROOT", &base)
+            .env("HER_INSTALL_ROOT", base)
             .env("HER_TRIAL_CURRENT", base.join("current"))
             .output()
             .unwrap();
@@ -2660,7 +2657,8 @@ mod tests {
 
     #[test]
     fn handover_owner_probe_ignores_unlocked_stale_and_redirected_markers() {
-        let dir = temp_dir("handover-marker");
+        let _dir = temp_dir("handover-marker");
+        let dir = _dir.path();
         let logs = dir.join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         let lock = logs.join(LIVE_LOCK);
@@ -2701,7 +2699,6 @@ mod tests {
         }
         let _ = saved;
         drop(guard);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2882,7 +2879,7 @@ mod tests {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
                     let barrier = std::sync::Arc::clone(&barrier);
-                    let dir = data.clone();
+                    let dir = data.path().to_path_buf();
                     std::thread::spawn(move || {
                         barrier.wait();
                         validate_owner_gate_paths(&dir)
@@ -2892,13 +2889,13 @@ mod tests {
             for handle in handles {
                 assert_eq!(handle.join().unwrap(), Ok(()));
             }
-            let _ = std::fs::remove_dir_all(&data);
         }
     }
 
     #[test]
     fn owner_gate_refuses_hard_linked_lock() {
-        let dir = temp_dir("hard-link");
+        let _dir = temp_dir("hard-link");
+        let dir = _dir.path();
         let victim = dir.join("victim.dat");
         std::fs::write(&victim, b"victim-owner").unwrap();
         let lock = dir.join(LIVE_LOCK);
@@ -2921,6 +2918,5 @@ mod tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"victim-owner");
         let probe = std::fs::File::open(&victim).unwrap();
         assert!(probe.try_lock().is_ok());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

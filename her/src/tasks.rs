@@ -940,10 +940,12 @@ mod tests {
         assert!(!s.tick(MIDNIGHT + 30 * H).iter().any(|d| d.task == TaskId::Backup));
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = crate::install_root::development_root(std::env::temp_dir().join(format!("her-tasks-{name}-{}-{}", std::process::id(), crate::parity_clock::now_ms())));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(name: &str) -> tempfile::TempDir {
+        let base = crate::install_root::development_root(std::env::temp_dir());
+        tempfile::Builder::new()
+            .prefix(&format!("her-tasks-{name}-"))
+            .tempdir_in(base)
+            .unwrap()
     }
 
     /// Executes by running a shell script per task id, for tests only.
@@ -991,13 +993,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn real_child_processes_report_exit_codes_logs_timeouts_and_cancellation() {
-        let dir = temp_dir("exec");
+        let _dir = temp_dir("exec");
+        let dir = _dir.path();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         std::fs::write(dir.join("upstream-check.sh"), "echo starting\necho 'token=hunter2hunter2' >&2\nexit 0\n").unwrap();
         std::fs::write(dir.join("memory-digest.sh"), "echo working\nexit 7\n").unwrap();
         std::fs::write(dir.join("memory-digest-check.sh"), "echo before; sleep 30; echo never\n").unwrap();
         let store = Arc::new(TaskStore::open(dir.join("store"), StoreLimits::default(), credential_redactor(vec![])).unwrap());
-        let dispatcher = Dispatcher::new(store.clone(), shell_executor(&dir, clock.clone()), clock);
+        let dispatcher = Dispatcher::new(store.clone(), shell_executor(dir, clock.clone()), clock);
 
         let Trigger::Started(run) = dispatcher.manual(TaskId::UpstreamCheck, "req-exec-0001", "console") else { panic!() };
         assert_eq!(run.state, RunState::Queued, "a trigger answers before the result exists");
@@ -1023,7 +1026,6 @@ mod tests {
 
         let Trigger::Started(run) = dispatcher.manual(TaskId::Watchdog, "req-exec-0005", "console") else { panic!() };
         assert_eq!(wait_terminal(&store, &run.run_id).state, RunState::Succeeded);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1035,7 +1037,8 @@ mod tests {
                 Finish::Succeeded
             }
         }
-        let dir = temp_dir("cancel-terminal-race");
+        let _dir = temp_dir("cancel-terminal-race");
+        let dir = _dir.path();
         let store = Arc::new(TaskStore::open(dir.join("store"), StoreLimits::default(), credential_redactor(vec![])).unwrap());
         let dispatcher = Dispatcher::new(store.clone(), Arc::new(Fast), Arc::new(SystemClock));
         for i in 0..500 {
@@ -1055,7 +1058,6 @@ mod tests {
             }
             assert!(!dispatcher.cancel(&run.run_id), "a terminal run accepted cancellation");
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(windows)]
@@ -1081,11 +1083,12 @@ mod tests {
     fn cancellation_stops_the_windows_task_and_its_grandchild() {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
-        let dir = temp_dir("windows-task-tree");
+        let _dir = temp_dir("windows-task-tree");
+        let dir = _dir.path();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let store = Arc::new(TaskStore::open(dir.join("store"), StoreLimits::default(), credential_redactor(vec![])).unwrap());
         let exe = std::env::current_exe().unwrap();
-        let cwd = dir.clone();
+        let cwd = dir.to_path_buf();
         let resolve: Resolver = Box::new(move |_| Ok(CommandSpec {
             program: exe.clone(), cwd: cwd.clone(),
             args: ["--ignored", "--exact", "tasks::tests::windows_task_tree_parent", "--nocapture"].iter().map(|s| s.to_string()).collect(),
@@ -1107,25 +1110,25 @@ mod tests {
         assert_eq!(wait_terminal(&store, &run.run_id).state, RunState::Cancelled);
         assert_eq!(unsafe { WaitForSingleObject(handle, 3000) }, WAIT_OBJECT_0, "grandchild must stop too");
         unsafe { CloseHandle(handle); }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_task_that_overruns_its_timeout_fails_and_a_missing_program_fails_to_start() {
         static SLOW: TaskDef = TaskDef { timeout: Duration::from_millis(300), ..REGISTRY[2] };
-        let dir = temp_dir("timeout");
+        let _dir = temp_dir("timeout");
+        let dir = _dir.path();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         std::fs::write(dir.join("memory-digest-check.sh"), "sleep 30\n").unwrap();
         let store = Arc::new(TaskStore::open(dir.join("store"), StoreLimits::default(), credential_redactor(vec![])).unwrap());
-        let dispatcher = Dispatcher::new(store.clone(), shell_executor(&dir, clock.clone()), clock.clone());
+        let dispatcher = Dispatcher::new(store.clone(), shell_executor(dir, clock.clone()), clock.clone());
         let Trigger::Started(run) = dispatcher.start(&SLOW, RunSource::Manual, Some("req-slow-0001"), None, "console") else { panic!() };
         let done = wait_terminal(&store, &run.run_id);
         assert_eq!(done.state, RunState::Failed);
         assert!(done.reason.unwrap().contains("timed out"));
 
         let missing = Arc::new(CommandExecutor::new(
-            node_resolver(dir.join("no-such-node"), dir.clone(), dir.clone()),
+            node_resolver(dir.join("no-such-node"), dir.to_path_buf(), dir.to_path_buf()),
             Box::new(|_, _: &mut RunHandle, _| Finish::Succeeded),
             clock.clone(),
         ));
@@ -1134,25 +1137,24 @@ mod tests {
         let done = wait_terminal(&store, &run.run_id);
         assert_eq!((done.state, done.exit_code), (RunState::Failed, None));
         assert!(done.reason.unwrap().contains("could not be started"));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_child_that_closes_output_pipes_is_still_timed_out() {
         static QUICK_TIMEOUT: TaskDef = TaskDef { timeout: Duration::from_millis(300), ..REGISTRY[2] };
-        let dir = temp_dir("closed-pipes");
+        let _dir = temp_dir("closed-pipes");
+        let dir = _dir.path();
         std::fs::write(dir.join("memory-digest-check.sh"), "exec 1>&- 2>&-\nsleep 3\n").unwrap();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let store = Arc::new(TaskStore::open(dir.join("store"), StoreLimits::default(), credential_redactor(vec![])).unwrap());
-        let dispatcher = Dispatcher::new(store.clone(), shell_executor(&dir, clock.clone()), clock);
+        let dispatcher = Dispatcher::new(store.clone(), shell_executor(dir, clock.clone()), clock);
         let start = Instant::now();
         let Trigger::Started(run) = dispatcher.start(&QUICK_TIMEOUT, RunSource::Manual, Some("req-closed-pipes"), None, "test") else { panic!() };
         let done = wait_terminal(&store, &run.run_id);
         assert_eq!(done.state, RunState::Failed, "closed output pipes do not imply the child exited");
         assert!(done.reason.unwrap_or_default().contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(2), "timeout must remain bounded when both pipes close");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     struct Gate(Mutex<bool>, std::sync::Condvar);
@@ -1172,9 +1174,10 @@ mod tests {
 
     #[test]
     fn scheduled_slots_are_deduplicated_and_held_by_the_desired_state() {
-        let dir = temp_dir("dispatch");
+        let _dir = temp_dir("dispatch");
+        let dir = _dir.path();
         let clock = Arc::new(ManualClock::new(MIDNIGHT + 3 * H));
-        let store = Arc::new(TaskStore::open(&dir, StoreLimits::default(), credential_redactor(vec![])).unwrap());
+        let store = Arc::new(TaskStore::open(dir, StoreLimits::default(), credential_redactor(vec![])).unwrap());
         let gate = Arc::new(Gate(Mutex::new(true), std::sync::Condvar::new()));
         let dispatcher = Dispatcher::new(store.clone(), Arc::new(BlockingExecutor(gate)), clock.clone());
         let slot = Due { task: TaskId::Backup, slot: MIDNIGHT + 4 * H };
@@ -1190,14 +1193,14 @@ mod tests {
         let wd = Due { task: TaskId::Watchdog, slot: MIDNIGHT + 28 * H };
         assert!(matches!(dispatcher.on_due(wd, &stopped), Trigger::Started(_)));
         assert_eq!(store.list(&RunQuery::default()).unwrap().runs.iter().filter(|r| r.task_id == "backup").count(), 1);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn the_scheduler_loop_triggers_due_slots_with_an_injected_clock() {
-        let dir = temp_dir("loop");
+        let _dir = temp_dir("loop");
+        let dir = _dir.path();
         let clock = Arc::new(ManualClock::new(MIDNIGHT + 3 * H + 59 * M));
-        let store = Arc::new(TaskStore::open(&dir, StoreLimits::default(), credential_redactor(vec![])).unwrap());
+        let store = Arc::new(TaskStore::open(dir, StoreLimits::default(), credential_redactor(vec![])).unwrap());
         let gate = Arc::new(Gate(Mutex::new(true), std::sync::Condvar::new()));
         let dispatcher = Dispatcher::new(store.clone(), Arc::new(BlockingExecutor(gate)), clock.clone());
         let scheduler = Arc::new(Mutex::new(Scheduler::new(|d| d.id == TaskId::Backup, crate::local_time::beijing_tariff_zone(), clock.now_ms())));
@@ -1222,6 +1225,5 @@ mod tests {
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert_eq!((runs[0].task_id.as_str(), runs[0].source), ("backup", RunSource::Scheduled));
         assert_eq!(scheduler.lock().unwrap().next_run(TaskId::Backup), Some(MIDNIGHT + 28 * H));
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

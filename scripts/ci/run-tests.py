@@ -64,6 +64,7 @@ if os.name == 'nt':
 env.setdefault('CARGO_TARGET_DIR', str(root.parent / 'her-ci-target'))
 env.setdefault('HER_INSTALL_ROOT', str(ev / 'unused-install-root'))
 env.setdefault('HER_TASK_SCHEDULER_FILE', str(ev / 'task-scheduler.xml'))
+env['HER_TEST_BLOCK_PUBLIC_HOSTS'] = '1'
 commands = [
     ('build', 'build --locked --features parity-clock --bins'),
     ('unit', 'test --locked --features parity-clock --bin her -- --test-threads=1'),

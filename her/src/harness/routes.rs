@@ -434,15 +434,70 @@ pub(crate) fn with_memory<T>(scope: &str, with: impl FnOnce(&mut RouteMemory) ->
     with(memories.entry(scope.to_string()).or_default())
 }
 
+struct LoopbackOnlyResolver;
+
+impl reqwest::dns::Resolve for LoopbackOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().trim_end_matches('.');
+        if host.eq_ignore_ascii_case("localhost") {
+            let addrs: reqwest::dns::Addrs = Box::new(
+                [
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                    std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0)),
+                ]
+                .into_iter(),
+            );
+            return Box::pin(std::future::ready(Ok(addrs)));
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if ip.is_loopback() {
+                let addrs: reqwest::dns::Addrs =
+                    Box::new(std::iter::once(std::net::SocketAddr::new(ip, 0)));
+                return Box::pin(std::future::ready(Ok(addrs)));
+            }
+        }
+        let err: Box<dyn std::error::Error + Send + Sync> =
+            format!("public host blocked in tests: {host}").into();
+        Box::pin(std::future::ready(Err(err)))
+    }
+}
+
+/// Refuses non-loopback model endpoints before HTTP execution when `block_public_hosts()` is enabled.
+pub(crate) fn ensure_endpoint_allowed(base_url: &str) -> Result<(), &'static str> {
+    if !crate::guarded_fetch::block_public_hosts() {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(base_url).map_err(|_| "harness model endpoint is invalid")?;
+    let allowed = match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err("public host blocked in tests")
+    }
+}
+
 /// Process-wide shared `genai::Client` (HTTP connection pool) reused by streaming turns and one-shot jobs.
 pub(crate) fn shared_client() -> Result<Client, &'static str> {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let web_client = genai::WebConfig::default()
+    let mut builder = genai::WebConfig::default()
         .apply_to_builder(reqwest::Client::builder())
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if crate::guarded_fetch::block_public_hosts() {
+        builder = builder
+            .no_proxy()
+            .dns_resolver(Arc::new(LoopbackOnlyResolver));
+    }
+    let web_client = builder
         .build()
         .map_err(|_| "harness model client is unavailable")?;
     let client = Client::builder()
@@ -966,6 +1021,18 @@ impl RouteStep for OneShotStep {
                     };
                 }
             };
+            if ensure_endpoint_allowed(ctx.route.target.endpoint.base_url()).is_err() {
+                return StepResult::Missed {
+                    miss: Miss::Failed { class: "network" },
+                    summary: crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR")
+                        .summary(),
+                    response_usage: None,
+                    tokens_charged: 0,
+                    request_bytes,
+                    message_refs: Vec::new(),
+                    observe_health: true,
+                };
+            }
             let mut options = ChatOptions::default().with_max_tokens(ctx.max_tokens);
             if let Some(effort) = ctx.route.spec.effort.as_deref().and_then(ReasoningEffort::from_keyword) {
                 options = options.with_reasoning_effort(effort);
@@ -2597,5 +2664,77 @@ mod tests {
         );
         assert_eq!(rows[0]["b"]["cacheMiss"], 10);
         assert_eq!(rows[0]["b"]["output"], 5);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shared_client_and_execution_guard_refuse_public_hosts_without_network() {
+        assert!(
+            ensure_endpoint_allowed("https://example.com/v1/").is_err(),
+            "execution guard must refuse public domain endpoint"
+        );
+        assert!(
+            ensure_endpoint_allowed("https://1.1.1.1/v1/").is_err(),
+            "execution guard must refuse public IP endpoint"
+        );
+        assert!(ensure_endpoint_allowed("http://127.0.0.1:8080/v1/").is_ok());
+        assert!(ensure_endpoint_allowed("http://localhost:8080/v1/").is_ok());
+        assert!(ensure_endpoint_allowed("http://[::1]:8080/v1/").is_ok());
+
+        let client = shared_client().unwrap();
+        let target = ServiceTarget {
+            model: ModelIden::new(AdapterKind::OpenAI, "gpt-test"),
+            endpoint: Endpoint::from_static("https://example.com/v1/"),
+            auth: AuthData::Key("test-key".to_string()),
+        };
+        let req = ChatRequest::new(vec![ChatMessage::user("ping")]);
+        let err = client
+            .exec_chat(ModelSpec::Target(target), req, None)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("public host blocked in tests"),
+            "shared_client must refuse example.com in DNS resolver without hitting network: {msg}"
+        );
+
+        let fixture = TestFixture::new("block-public-ip", json!({"routes": [route("a")]}), "secret-207");
+        let mut step = OneShotStep {
+            context: fixture.context.clone(),
+            system: String::new(),
+            input: "ping".to_string(),
+            shortened_by_bound: false,
+            last_model: None,
+        };
+        let ip_route = Route {
+            spec: RouteSpec::implicit("a".to_string()),
+            id: "a".to_string(),
+            model: "gpt-test".to_string(),
+            target: ServiceTarget {
+                model: ModelIden::new(AdapterKind::OpenAI, "gpt-test"),
+                endpoint: Endpoint::from_static("https://1.1.1.1/v1/"),
+                auth: AuthData::Key("test-key".to_string()),
+            },
+        };
+        let result = step
+            .step(StepContext {
+                route_idx: 0,
+                route: &ip_route,
+                credentials: &[],
+                attempt_index: 0,
+                repeats: 0,
+                remaining: Duration::from_secs(5),
+                max_tokens: 64,
+            })
+            .await;
+        assert!(
+            matches!(
+                result,
+                StepResult::Missed {
+                    miss: Miss::Failed { class: "network" },
+                    ..
+                }
+            ),
+            "OneShotStep must refuse literal public IP endpoint before sending"
+        );
     }
 }

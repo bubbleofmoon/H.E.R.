@@ -922,10 +922,12 @@ impl Drop for RunHandle {
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = crate::install_root::development_root(std::env::temp_dir().join(format!("her-task-runs-{name}-{}-{}", std::process::id(), crate::parity_clock::now_ms())));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(name: &str) -> tempfile::TempDir {
+        let base = crate::install_root::development_root(std::env::temp_dir());
+        tempfile::Builder::new()
+            .prefix(&format!("her-task-runs-{name}-"))
+            .tempdir_in(base)
+            .unwrap()
     }
 
     fn store(dir: &Path, limits: StoreLimits) -> TaskStore {
@@ -941,8 +943,9 @@ mod tests {
 
     #[test]
     fn a_run_records_source_state_exit_code_and_reason() {
-        let dir = temp_dir("lifecycle");
-        let s = store(&dir, StoreLimits::default());
+        let _dir = temp_dir("lifecycle");
+        let dir = _dir.path();
+        let s = store(dir, StoreLimits::default());
         let mut run = started(s.claim("backup", RunSource::Manual, Some("req-00000001"), None, "console", 100));
         assert_eq!(s.get(run.run_id()).unwrap().unwrap().state, RunState::Queued);
         run.mark_running(Some(4242), 110).unwrap();
@@ -961,13 +964,13 @@ mod tests {
         assert_eq!(json["state"], "failed");
         assert_eq!(json["source"], "manual");
         assert!(json.get("dedupKey").is_none());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_repeated_request_returns_the_first_run_and_a_running_task_is_not_started_twice() {
-        let dir = temp_dir("dedup");
-        let s = store(&dir, StoreLimits::default());
+        let _dir = temp_dir("dedup");
+        let dir = _dir.path();
+        let s = store(dir, StoreLimits::default());
         let first = started(s.claim("backup", RunSource::Manual, Some("req-aaaaaaaa"), None, "console", 1));
         match s.claim("backup", RunSource::Manual, Some("req-aaaaaaaa"), None, "console", 2) {
             Claim::Duplicate(run) => assert_eq!(run.run_id, first.run_id()),
@@ -991,13 +994,13 @@ mod tests {
         slot.finish(Finish::Succeeded, 9).unwrap();
         assert!(matches!(s.claim("digest", RunSource::Scheduled, None, Some("scheduled:digest:600000"), "scheduler", 10), Claim::Duplicate(_)));
         assert_eq!(s.list(&RunQuery::default()).unwrap().runs.len(), 3);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn concurrent_triggers_start_exactly_one_run() {
-        let dir = temp_dir("concurrent");
-        let s = Arc::new(store(&dir, StoreLimits::default()));
+        let _dir = temp_dir("concurrent");
+        let dir = _dir.path();
+        let s = Arc::new(store(dir, StoreLimits::default()));
         let barrier = Arc::new(std::sync::Barrier::new(8));
         let handles: Vec<_> = (0..8)
             .map(|i| {
@@ -1020,13 +1023,13 @@ mod tests {
         let started: i32 = handles.into_iter().map(|h| h.join().unwrap()).sum();
         assert_eq!(started, 1);
         assert_eq!(s.list(&RunQuery::default()).unwrap().runs.len(), 1);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn unfinished_runs_of_a_lost_process_become_unknown_never_succeeded() {
-        let dir = temp_dir("recover");
-        let s = store(&dir, StoreLimits::default());
+        let _dir = temp_dir("recover");
+        let dir = _dir.path();
+        let s = store(dir, StoreLimits::default());
         let mut lost = started(s.claim("backup", RunSource::Scheduled, None, Some("k1"), "scheduler", 1));
         lost.mark_running(Some(i32::MAX as u32), 2).unwrap();
         let lost_id = lost.run_id().to_string();
@@ -1046,25 +1049,25 @@ mod tests {
         events.push_str(&format!("{{\"v\":1,\"runId\":\"{lost_id}\",\"state\":\"succeeded\",\"at\":20}}\n"));
         std::fs::write(dir.join("runs.jsonl"), events).unwrap();
         assert_eq!(s.get(&lost_id).unwrap().unwrap().state, RunState::Unknown);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_dropped_handle_records_unknown() {
-        let dir = temp_dir("drop");
-        let s = store(&dir, StoreLimits::default());
+        let _dir = temp_dir("drop");
+        let dir = _dir.path();
+        let s = store(dir, StoreLimits::default());
         let run = started(s.claim("backup", RunSource::Manual, Some("req-dropped1"), None, "console", 1));
         let id = run.run_id().to_string();
         drop(run);
         assert_eq!(s.get(&id).unwrap().unwrap().state, RunState::Unknown);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn logs_are_redacted_and_bounded_with_head_and_tail() {
-        let dir = temp_dir("logs");
+        let _dir = temp_dir("logs");
+        let dir = _dir.path();
         let limits = StoreLimits { max_log_bytes: 400, tail_lines: 3, max_line_chars: 40, ..StoreLimits::default() };
-        let s = store(&dir, limits);
+        let s = store(dir, limits);
         let mut run = started(s.claim("backup", RunSource::Manual, Some("req-logs-001"), None, "console", 1));
         run.log(LogStream::Out, "token=supersecret123 at C:\\qqbot\\config.json and sess-token-0001"); // layout-literal: sanitizer fixture
         run.log(LogStream::Err, &"x".repeat(100));
@@ -1094,14 +1097,14 @@ mod tests {
         // unknown or malformed run ids name no file
         assert_eq!(s.read_log("../runs", None, None).unwrap(), None);
         assert_eq!(s.read_log("backup-0-0-0", None, None).unwrap(), None);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn history_pages_newest_first_and_compacts_with_its_logs() {
-        let dir = temp_dir("compact");
+        let _dir = temp_dir("compact");
+        let dir = _dir.path();
         let limits = StoreLimits { max_history_bytes: 4_000, keep_runs: 5, ..StoreLimits::default() };
-        let s = store(&dir, limits);
+        let s = store(dir, limits);
         let mut ids = Vec::new();
         for i in 0..30 {
             let mut run = started(s.claim(if i % 2 == 0 { "backup" } else { "digest" }, RunSource::Manual, Some(&format!("req-page-{i:04}")), None, "console", i));
@@ -1120,26 +1123,26 @@ mod tests {
         assert_eq!(page.runs.iter().map(|r| r.run_id.clone()).collect::<Vec<_>>(), vec![ids[29].clone(), ids[27].clone()]);
         let next = s.list(&RunQuery { task: Some("digest".into()), limit: Some(2), before: page.next_before }).unwrap();
         assert_eq!(next.runs[0].run_id, ids[25]);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_torn_history_line_is_skipped_and_not_glued() {
-        let dir = temp_dir("torn");
-        let s = store(&dir, StoreLimits::default());
+        let _dir = temp_dir("torn");
+        let dir = _dir.path();
+        let s = store(dir, StoreLimits::default());
         started(s.claim("backup", RunSource::Manual, Some("req-torn-001"), None, "console", 1)).finish(Finish::Succeeded, 2).unwrap();
         let mut file = OpenOptions::new().append(true).open(dir.join("runs.jsonl")).unwrap();
         file.write_all(b"{\"v\":1,\"runId\":\"x").unwrap();
         drop(file);
         started(s.claim("backup", RunSource::Manual, Some("req-torn-002"), None, "console", 3)).finish(Finish::Succeeded, 4).unwrap();
         assert_eq!(s.list(&RunQuery::default()).unwrap().runs.len(), 2);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn claim_refuses_hard_linked_task_lock() {
-        let dir = temp_dir("hard-link-lock");
-        let s = store(&dir, StoreLimits::default());
+        let _dir = temp_dir("hard-link-lock");
+        let dir = _dir.path();
+        let s = store(dir, StoreLimits::default());
         let victim = dir.join("victim.dat");
         std::fs::write(&victim, b"victim-task").unwrap();
         let lock = dir.join("locks").join("backup.lock");
@@ -1154,6 +1157,5 @@ mod tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"victim-task");
         let probe = std::fs::File::open(&victim).unwrap();
         assert!(probe.try_lock().is_ok());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

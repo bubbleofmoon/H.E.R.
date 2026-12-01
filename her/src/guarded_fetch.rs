@@ -148,6 +148,20 @@ where
     }
 }
 
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Returns true when tests or parity fixtures require blocking all non-loopback network targets.
+pub(crate) fn block_public_hosts() -> bool {
+    cfg!(test) || cfg!(feature = "parity-clock") || env_truthy("HER_TEST_BLOCK_PUBLIC_HOSTS")
+}
+
 // ----- address policy (JS isPrivateIp / resolveSafeAddresses) --------------------------------------------------------
 
 fn is_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
@@ -235,6 +249,9 @@ pub(crate) fn order_addresses(addresses: &[IpAddr]) -> Vec<IpAddr> {
 }
 
 pub(crate) fn system_resolve(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+    if block_public_hosts() && !is_loopback_host_str(&normalize_host(host)) {
+        return Err(format!("public host blocked in tests: {host}"));
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let host_owned = host.to_string();
     let lookup_host = host_owned.clone();
@@ -623,6 +640,19 @@ pub(crate) fn build_curl_command(
 }
 
 fn spawn_curl(transfer: &TransferRequest<'_>) -> Result<ChildGuard, TransferError> {
+    if block_public_hosts() {
+        let non_loopback_ip_url = match transfer.url.host() {
+            Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => !ip.is_loopback(),
+            Some(url::Host::Domain(_)) => false,
+            None => true,
+        };
+        if !transfer.pin.is_loopback() || non_loopback_ip_url {
+            return Err(TransferError::Other(
+                "public host blocked in tests".to_string(),
+            ));
+        }
+    }
     let (mut command, config) = build_curl_command(transfer)?;
     #[cfg(target_os = "linux")]
     {
@@ -1566,6 +1596,54 @@ mod tests {
         assert!(
             build_curl_command(&nul_req).is_err(),
             "NUL byte in body must be rejected before formatting curl stdin config"
+        );
+    }
+
+    #[test]
+    fn block_public_hosts_refuses_example_com_and_1_1_1_1_in_system_resolve_and_spawn_curl() {
+        let ip_err = system_resolve("1.1.1.1", 443);
+        assert!(
+            ip_err.is_err(),
+            "system_resolve must refuse public IP literal 1.1.1.1 in tests: {ip_err:?}"
+        );
+        assert!(
+            block_public_hosts(),
+            "block_public_hosts() must be true under cargo test"
+        );
+        let domain_err = system_resolve("example.com", 443);
+        assert!(
+            domain_err.is_err(),
+            "system_resolve must refuse public domain example.com in tests: {domain_err:?}"
+        );
+
+        let example_url = Url::parse("https://example.com/test").unwrap();
+        let req_public_pin = TransferRequest {
+            url: &example_url,
+            pin: "93.184.216.34".parse().unwrap(),
+            headers: Vec::new(),
+            body: None,
+            budget: Duration::from_secs(1),
+            connect_timeout: None,
+            max_filesize: None,
+        };
+        assert!(
+            spawn_curl(&req_public_pin).is_err(),
+            "spawn_curl must refuse non-loopback pin in tests"
+        );
+
+        let ip_url = Url::parse("https://1.1.1.1/test").unwrap();
+        let req_public_ip_url = TransferRequest {
+            url: &ip_url,
+            pin: "127.0.0.1".parse().unwrap(),
+            headers: Vec::new(),
+            body: None,
+            budget: Duration::from_secs(1),
+            connect_timeout: None,
+            max_filesize: None,
+        };
+        assert!(
+            spawn_curl(&req_public_ip_url).is_err(),
+            "spawn_curl must refuse non-loopback IP literal URL in tests"
         );
     }
 }

@@ -822,6 +822,12 @@ pub fn run_cli(args: &[String]) -> i32 {
         Acquire::Acquired(owner) => owner,
         other => { eprintln!("[supervisor] ownership unavailable: {other:?}"); return 3; }
     };
+    crate::runtime::sweep_stale_temps(&context);
+    if let Ok(install) = crate::install_root::InstallRoot::configured() {
+        if install.protects(context.runtime_root()).unwrap_or(false) {
+            crate::guarded_file::sweep_stale_temps(install.root());
+        }
+    }
     crate::recovery_log::bind_default(&context);
     crate::scheduled_task::check_at_start(&context, &cfg);
     let api = match task_api(&context, &cfg) {

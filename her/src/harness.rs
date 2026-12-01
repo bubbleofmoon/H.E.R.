@@ -1399,6 +1399,11 @@ async fn model_step(
     if let Some(effort) = route.spec.effort.as_deref().and_then(ReasoningEffort::from_keyword) {
         options = options.with_reasoning_effort(effort);
     }
+    if routes::ensure_endpoint_allowed(route.target.endpoint.base_url()).is_err() {
+        return Err(ModelFailure::Terminal(
+            crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR").summary(),
+        ));
+    }
     // SDK errors may contain provider payloads or URLs. Never format them into HER diagnostics.
     let mut response = client
         .exec_chat_stream(
