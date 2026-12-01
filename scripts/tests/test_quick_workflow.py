@@ -17,7 +17,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOW = ROOT / '.github' / 'workflows' / 'quick.yml'
-BASH = shutil.which('bash')
+BASH = shutil.which('bash') if sys.platform != 'win32' else (
+    r'C:\Program Files\Git\bin\bash.exe' if Path(r'C:\Program Files\Git\bin\bash.exe').is_file() else None
+)
 GIT_ENV = {
     'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
     'GIT_AUTHOR_NAME': 'Quick Test', 'GIT_AUTHOR_EMAIL': 'quick.test@example.invalid',
@@ -60,6 +62,71 @@ class Concurrency(unittest.TestCase):
         block = re.search(r'^      sha:\n((?:        .*\n)+)', text, re.M)
         self.assertIsNotNone(block, 'no sha input')
         self.assertIn('required: false', block.group(1))
+
+    def test_cache_input_defaults_to_on_and_gates_cargo_cache(self):
+        text = WORKFLOW.read_text(encoding='utf-8')
+        block = re.search(r'^      cache:\n((?:        .*\n)+)', text, re.M)
+        self.assertIsNotNone(block, 'no cache input')
+        body = block.group(1)
+        self.assertIn('required: false', body)
+        self.assertRegex(body, r"default:\s*'?on'?")
+        self.assertIn('type: choice', body)
+        self.assertRegex(body, r"options:\s*\['?on'?,\s*'?off'?\]")
+        cache_step = re.search(r'      - name: Cargo cache\n((?:        .*\n)+)', text)
+        self.assertIsNotNone(cache_step, 'no Cargo cache step')
+        step_body = cache_step.group(1)
+        self.assertIn("if: inputs.cache != 'off'", step_body)
+        self.assertIn('key: quick-${{ inputs.os }}-${{ steps.lock_hash.outputs.hash }}', step_body)
+
+
+@unittest.skipUnless(BASH, 'needs bash (POSIX or Git Bash)')
+class LockHash(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='quick-lockhash-test-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.tree = self.tmp / 'tree'
+        (self.tree / 'her').mkdir(parents=True)
+        (self.tree / 'her-memory').mkdir(parents=True)
+        (self.tree / 'her' / 'Cargo.lock').write_text('lock-her-v1\n', encoding='utf-8')
+        (self.tree / 'her-memory' / 'Cargo.lock').write_text('lock-mem-v1\n', encoding='utf-8')
+        self.out = self.tmp / 'github_output.txt'
+
+    def run_lock_hash(self):
+        self.out.write_text('', encoding='utf-8')
+        env = dict(os.environ)
+        env['PUBLIC_TREE'] = self.tree.as_posix()
+        env['GITHUB_OUTPUT'] = self.out.as_posix()
+        py_dir = str(Path(sys.executable).parent)
+        env['PATH'] = f'{py_dir}{os.pathsep}{env.get("PATH", "")}'
+        return subprocess.run([BASH, '-e', '-c', step_script('Hash Cargo.lock files')],
+                              env=env, capture_output=True, text=True)
+
+    def read_hash(self):
+        done = self.run_lock_hash()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = [line for line in self.out.read_text(encoding='utf-8').splitlines() if line.startswith('hash=')]
+        self.assertEqual(len(lines), 1, self.out.read_text(encoding='utf-8'))
+        digest = lines[0].split('=', 1)[1]
+        self.assertRegex(digest, r'^[0-9a-f]{64}$')
+        return digest
+
+    def test_hash_changes_when_either_cargo_lock_changes(self):
+        h1 = self.read_hash()
+        self.assertEqual(h1, self.read_hash())
+
+        (self.tree / 'her' / 'Cargo.lock').write_text('lock-her-v2\n', encoding='utf-8')
+        h2 = self.read_hash()
+        self.assertNotEqual(h2, h1)
+
+        (self.tree / 'her-memory' / 'Cargo.lock').write_text('lock-mem-v2\n', encoding='utf-8')
+        h3 = self.read_hash()
+        self.assertNotEqual(h3, h2)
+        self.assertNotEqual(h3, h1)
+
+    def test_missing_lockfile_fails(self):
+        (self.tree / 'her-memory' / 'Cargo.lock').unlink()
+        done = self.run_lock_hash()
+        self.assertNotEqual(done.returncode, 0)
 
 
 @unittest.skipUnless(sys.platform != 'win32' and BASH, 'needs bash on a POSIX host')

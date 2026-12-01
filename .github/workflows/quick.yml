@@ -28,6 +28,12 @@ on:
         description: 'optional commit to run instead of the ref head; must be an ancestor of the ref head'
         required: false
         default: ''
+      cache:
+        description: 'restore and save the Cargo cache (off skips both)'
+        required: false
+        default: 'on'
+        type: choice
+        options: ['on', 'off']
 permissions:
   contents: read
 concurrency:
@@ -78,6 +84,24 @@ jobs:
             fi
             git -C "$PUBLIC_TREE" checkout --detach "$full"
           fi
+      - name: Hash Cargo.lock files
+        id: lock_hash
+        run: |
+          hash=$(python -I - <<'PY'
+          import hashlib, os, pathlib
+          root = pathlib.Path(os.environ['PUBLIC_TREE'])
+          h = hashlib.sha256()
+          for rel in ('her/Cargo.lock', 'her-memory/Cargo.lock'):
+              p = root / rel
+              if not p.is_file():
+                  raise SystemExit(f'missing lockfile: {p}')
+              h.update(rel.encode('utf-8'))
+              h.update(b':')
+              h.update(p.read_bytes())
+          print(h.hexdigest())
+          PY
+          )
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
       - name: Toolchains
         run: |
           python "$PUBLIC_TREE/scripts/ci/install-node.py" "$RUNNER_TEMP/her-node"
@@ -87,11 +111,12 @@ jobs:
           rustup default stable
           if [ "$QUICK_TARGET" = lint ]; then rustup component add rustfmt clippy; fi
       - name: Cargo cache
+        if: inputs.cache != 'off'
         uses: Swatinem/rust-cache@v2
         with:
           # rust-cache joins workspace and target; relative so it resolves to CARGO_TARGET_DIR on both OSes.
           workspaces: ${{ env.PUBLIC_TREE }}/her -> ${{ inputs.os == 'windows' && '../../her-ci-target' || '../../her-target' }}
-          key: quick-${{ inputs.os }}
+          key: quick-${{ inputs.os }}-${{ steps.lock_hash.outputs.hash }}
           cache-on-failure: true
       - name: Build and run the named target
         if: inputs.target != 'lint' && inputs.target != 'check' && inputs.target != 'console_ui'

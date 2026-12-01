@@ -8,8 +8,10 @@ The sh cases put the fake first on PATH; the ps1 cases run under pwsh with APPDA
 fake package folder that holds the fake as codex.exe. POSIX only: the fake is a shell script.
 Run: python -I scripts/tests/test_codex_task.py
 """
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -85,6 +87,7 @@ case "$FAKE_MODE" in
   plan-fail) printf '# plan\n' > "${adds[0]}/plan.md"; printf 'half\n' > "$report"; exit 3 ;;
   plan-none) printf 'planned nothing\n' > "$report" ;;
   report) printf 'looks fine\nPASS\n' > "$report" ;;
+  report-tokens) printf 'looks fine\nPASS\n' > "$report"; printf 'tokens used\n12,345\n' >&2 ;;
   report-fail) printf 'half done\n' > "$report"; exit 3 ;;
   report-limit) printf 'looks fine\n' > "$report"; echo "$FAKE_LIMIT" >&2 ;;
   empty) : > "$report" ;;
@@ -206,13 +209,100 @@ class Receipts:
         self.assertNotEqual(done.returncode, 0)
         self.assertFalse((out / 'args.txt').exists(), 'codex ran without a sandbox')
 
+    def test_usage_records_tokens_used_from_err_log(self):
+        out = Path(tempfile.mkdtemp(prefix='codex-task-test-'))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        prompt, work, env = prepare(out, 'report-tokens')
+        script, ledger = install_fake_usage(out)
+        env.update(HER_USAGE_SCRIPT=str(script), FAKE_USAGE_LEDGER=str(ledger))
+        done = self.launch_sandbox(out, prompt, work, env, 'read-only')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        rows = [json.loads(line) for line in ledger.read_text(encoding='utf-8').splitlines() if line.strip()]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row['cmd'], 'record-codex')
+        self.assertTrue(row['isolated'])
+        self.assertEqual(row['model'], 'gpt-6.2-sol')
+        self.assertEqual(row['effort'], 'high')
+        self.assertEqual(row['name'], 'case')
+        self.assertEqual(row['outcome'], '0')
+        self.assertRegex(row['start'], r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+        self.assertIsInstance(row['minutes'], float)
+        self.assertTrue(row['tokens_readable'])
+        self.assertEqual(row['total_tokens'], 12345)
+
+    def test_usage_marks_unreadable_counts_on_no_report(self):
+        out = Path(tempfile.mkdtemp(prefix='codex-task-test-'))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        prompt, work, env = prepare(out, 'crash')
+        script, ledger = install_fake_usage(out)
+        env.update(HER_USAGE_SCRIPT=str(script), FAKE_USAGE_LEDGER=str(ledger))
+        done = self.launch_sandbox(out, prompt, work, env, 'read-only')
+        self.assertNotEqual(done.returncode, 0)
+        rows = [json.loads(line) for line in ledger.read_text(encoding='utf-8').splitlines() if line.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['outcome'], 'no-report')
+        self.assertFalse(rows[0]['tokens_readable'])
+        self.assertIsNone(rows[0]['total_tokens'])
+        self.assertEqual(rows[0]['note'], 'tokens unreadable')
+
+    def test_failing_usage_script_does_not_alter_task_exit_code(self):
+        out = Path(tempfile.mkdtemp(prefix='codex-task-test-'))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        prompt, work, env = prepare(out, 'report-tokens')
+        script, ledger = install_fake_usage(out)
+        called = out / 'called.txt'
+        env.update(HER_USAGE_SCRIPT=str(script), FAKE_USAGE_LEDGER=str(ledger),
+                   FAKE_USAGE_FAIL='1', FAKE_USAGE_CALLED=str(called))
+        done = self.launch_sandbox(out, prompt, work, env, 'read-only')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(called.is_file())
+        self.assertFalse(ledger.exists())
+
+
+def install_fake_usage(out):
+    """Write a fake HER_USAGE_SCRIPT that records record-codex invocations into FAKE_USAGE_LEDGER."""
+    script = out / 'fake_usage.py'
+    ledger = out / 'fake-usage.jsonl'
+    script.write_text(
+        "import argparse, json, os, re, sys\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('cmd')\n"
+        "ap.add_argument('--model'); ap.add_argument('--effort'); ap.add_argument('--host')\n"
+        "ap.add_argument('--name'); ap.add_argument('--outcome'); ap.add_argument('--start')\n"
+        "ap.add_argument('--minutes', type=float); ap.add_argument('--err-log'); ap.add_argument('--out-log')\n"
+        "ap.add_argument('--ticket'); ap.add_argument('--role'); ap.add_argument('--ledger')\n"
+        "a = ap.parse_args()\n"
+        "if os.environ.get('FAKE_USAGE_FAIL') == '1':\n"
+        "    if os.environ.get('FAKE_USAGE_CALLED'):\n"
+        "        open(os.environ['FAKE_USAGE_CALLED'], 'w', encoding='utf-8').write('called\\n')\n"
+        "    sys.stderr.write('simulated usage script failure\\n')\n"
+        "    sys.exit(9)\n"
+        "err = open(a.err_log, encoding='utf-8', errors='replace').read() if a.err_log and os.path.isfile(a.err_log) else ''\n"
+        "m = re.findall(r'(?im)^\\s*tokens\\s+used\\s*[:=]?\\s*(?:\\r?\\n[ \\t]*)?([0-9][0-9,]*)\\b', err)\n"
+        "readable = bool(m)\n"
+        "total = int(m[-1].replace(',', '')) if readable else None\n"
+        "row = {\n"
+        "    'cmd': a.cmd, 'source': 'codex', 'model': a.model, 'effort': a.effort, 'host': a.host,\n"
+        "    'name': a.name, 'outcome': a.outcome, 'start': a.start, 'minutes': a.minutes,\n"
+        "    'err_log': a.err_log, 'out_log': a.out_log, 'isolated': bool(sys.flags.isolated),\n"
+        "    'total_tokens': total, 'tokens_readable': readable,\n"
+        "}\n"
+        "if not readable:\n"
+        "    row['note'] = 'tokens unreadable'\n"
+        "with open(os.environ['FAKE_USAGE_LEDGER'], 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(row) + '\\n')\n",
+        encoding='utf-8',
+    )
+    return script, ledger
+
 
 def prepare(out, mode):
     prompt = out / 'prompt.md'
     prompt.write_text('review\n', encoding='utf-8')
     work = out / 'work'
     work.mkdir()
-    env = dict(os.environ, FAKE_MODE=mode, FAKE_LIMIT=LIMIT)
+    env = dict(os.environ, FAKE_MODE=mode, FAKE_LIMIT=LIMIT, HER_USAGE_SCRIPT=str(out / 'absent-usage.py'))
     return prompt, work, env
 
 
@@ -453,6 +543,134 @@ class WinPs1CleanupTests(unittest.TestCase):
         self.assertFalse(raw.startswith(b'\xef\xbb\xbf'), 'cleanup log must not have a UTF-8 BOM')
         log_text = raw.decode('utf-8')
         self.assertIn(f'deleted: {target_dir}', log_text)
+
+
+@unittest.skipUnless(WINDOWS and POWERSHELL, 'needs Windows PowerShell')
+class WinPs1UsageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._bin_tmp = Path(tempfile.mkdtemp(prefix='codex-win-fake-'))
+        cs_path = cls._bin_tmp / 'FakeCodex.cs'
+        cls._fake_exe = cls._bin_tmp / 'codex.exe'
+        cs_path.write_text(
+            'using System;\n'
+            'using System.IO;\n'
+            'public class FakeCodex {\n'
+            '  public static int Main(string[] args) {\n'
+            '    string report = "";\n'
+            '    for (int i = 0; i + 1 < args.Length; i++) {\n'
+            '      if (args[i] == "-o") report = args[i + 1];\n'
+            '    }\n'
+            '    string mode = Environment.GetEnvironmentVariable("FAKE_MODE") ?? "";\n'
+            '    if (mode == "report-tokens") {\n'
+            '      if (!string.IsNullOrEmpty(report)) File.WriteAllText(report, "looks fine\\nPASS\\n");\n'
+            '      Console.Error.WriteLine("tokens used");\n'
+            '      Console.Error.WriteLine("12,345");\n'
+            '      return 0;\n'
+            '    }\n'
+            '    if (mode == "quota") {\n'
+            '      Console.Error.WriteLine(Environment.GetEnvironmentVariable("FAKE_LIMIT") ?? "");\n'
+            '      return 1;\n'
+            '    }\n'
+            '    if (mode == "crash") {\n'
+            '      Console.Error.WriteLine("boom");\n'
+            '      return 2;\n'
+            '    }\n'
+            '    return 0;\n'
+            '  }\n'
+            '}\n',
+            encoding='ascii',
+        )
+        ps_build = cls._bin_tmp / 'build.ps1'
+        ps_build.write_text(
+            f'Add-Type -Path "{cs_path}" -OutputType ConsoleApplication -OutputAssembly "{cls._fake_exe}"\n',
+            encoding='ascii',
+        )
+        done = subprocess.run(
+            [POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ps_build)],
+            capture_output=True, text=True, timeout=60,
+        )
+        if done.returncode != 0 or not cls._fake_exe.is_file():
+            shutil.rmtree(cls._bin_tmp, ignore_errors=True)
+            raise RuntimeError(f'failed to build FakeCodex.exe: {done.stderr}')
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._bin_tmp, ignore_errors=True)
+
+    def run_ps1(self, out, mode, extra_env=()):
+        prompt, work, env = prepare(out, mode)
+        pkg = out / 'appdata' / 'npm' / 'node_modules' / '@openai' / 'codex' / 'node_modules' / '@openai' / \
+            'codex-win32-x64' / 'vendor' / 'x86_64-pc-windows-msvc' / 'bin'
+        pkg.mkdir(parents=True)
+        shutil.copyfile(self._fake_exe, pkg / 'codex.exe')
+        py_dir = str(Path(sys.executable).parent)
+        env['PATH'] = f'{py_dir}{os.pathsep}{env.get("PATH", "")}'
+        env['APPDATA'] = str(out / 'appdata')
+        env['USERPROFILE'] = str(out / 'home')
+        env.update(extra_env)
+        return subprocess.run(
+            [
+                POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(PS1),
+                '-Name', 'case', '-WorkDir', str(work), '-PromptFile', str(prompt),
+                '-Sandbox', 'read-only', '-TimeoutMinutes', '1',
+            ],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+
+    def test_windows_usage_records_tokens_used_from_err_log(self):
+        out = Path(tempfile.mkdtemp(prefix='codex-task-win-usage-'))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        script, ledger = install_fake_usage(out)
+        done = self.run_ps1(out, 'report-tokens', {'HER_USAGE_SCRIPT': str(script), 'FAKE_USAGE_LEDGER': str(ledger)})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        rows = [json.loads(line) for line in ledger.read_text(encoding='utf-8').splitlines() if line.strip()]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row['cmd'], 'record-codex')
+        self.assertTrue(row['isolated'])
+        self.assertEqual(row['host'], 'windows')
+        self.assertEqual(row['model'], 'gpt-6.2-sol')
+        self.assertEqual(row['effort'], 'high')
+        self.assertEqual(row['name'], 'case')
+        self.assertEqual(row['outcome'], '0')
+        self.assertRegex(row['start'], r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+        self.assertIsInstance(row['minutes'], float)
+        self.assertTrue(row['tokens_readable'])
+        self.assertEqual(row['total_tokens'], 12345)
+
+    def test_windows_usage_marks_unreadable_counts_on_no_report_and_quota(self):
+        for mode, expected_outcome in (('crash', 'no-report'), ('quota', 'quota')):
+            with self.subTest(mode=mode):
+                out = Path(tempfile.mkdtemp(prefix='codex-task-win-usage-'))
+                self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+                script, ledger = install_fake_usage(out)
+                done = self.run_ps1(out, mode, {'HER_USAGE_SCRIPT': str(script), 'FAKE_USAGE_LEDGER': str(ledger)})
+                self.assertNotEqual(done.returncode, 0)
+                rows = [json.loads(line) for line in ledger.read_text(encoding='utf-8').splitlines() if line.strip()]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['outcome'], expected_outcome)
+                self.assertFalse(rows[0]['tokens_readable'])
+                self.assertIsNone(rows[0]['total_tokens'])
+                self.assertEqual(rows[0]['note'], 'tokens unreadable')
+
+    def test_windows_failing_usage_script_preserves_exit_code(self):
+        out = Path(tempfile.mkdtemp(prefix='codex-task-win-usage-'))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        script, ledger = install_fake_usage(out)
+        called = out / 'called.txt'
+        done = self.run_ps1(
+            out, 'report-tokens',
+            {
+                'HER_USAGE_SCRIPT': str(script),
+                'FAKE_USAGE_LEDGER': str(ledger),
+                'FAKE_USAGE_FAIL': '1',
+                'FAKE_USAGE_CALLED': str(called),
+            },
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(called.is_file())
+        self.assertFalse(ledger.exists())
 
 
 if __name__ == '__main__':
