@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import importlib.util
+import ntpath
 from pathlib import Path, PurePosixPath
 import platform
 import sys
@@ -66,36 +68,27 @@ def verify_sha256(payload: bytes, expected_hex: str) -> None:
     """Verify SHA-256 hex digest of downloaded archive bytes before writing or extracting."""
     actual = hashlib.sha256(payload).hexdigest()
     if actual != expected_hex.lower():
-        raise AssertionError(f"release checksum mismatch: expected {expected_hex}, got {actual}")
+        raise ValueError(f"release checksum mismatch: expected {expected_hex}, got {actual}")
 
 
 def extract_gitleaks_binary(archive_path: Path, dest_dir: Path, system_key: str) -> Path:
     """Extract the `gitleaks` executable from a `.zip` or `.tar.gz` release into `dest_dir`."""
     executable = "gitleaks.exe" if system_key == "windows" else "gitleaks"
-    target = dest_dir / executable
     if system_key == "windows":
+        target = dest_dir / executable
         with zipfile.ZipFile(archive_path) as zf:
-            for member_name in zf.namelist():
-                member_path = PurePosixPath(member_name.replace("\\", "/"))
-                if member_path.is_absolute() or ".." in member_path.parts:
-                    raise ValueError(f"Unsafe archive member: {member_name}")
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                normalized = info.filename.replace("\\", "/")
+                member_path = PurePosixPath(normalized)
+                if member_path.is_absolute() or ntpath.isabs(info.filename) or ".." in member_path.parts:
+                    raise ValueError(f"Unsafe archive member: {info.filename}")
                 if member_path.name == executable:
-                    target.write_bytes(zf.read(member_name))
+                    target.write_bytes(zf.read(info.filename))
                     return target
-    else:
-        with tarfile.open(archive_path, "r:gz") as tf:
-            for member in tf.getmembers():
-                member_path = PurePosixPath(member.name)
-                if member_path.is_absolute() or ".." in member_path.parts:
-                    raise ValueError(f"Unsafe archive member: {member.name}")
-                if member.isfile() and member_path.name == executable:
-                    extracted = tf.extractfile(member)
-                    if extracted is None:
-                        continue
-                    target.write_bytes(extracted.read())
-                    target.chmod(0o755)
-                    return target
-    raise FileNotFoundError(f"{executable} binary not found in {archive_path}")
+        raise FileNotFoundError(f"{executable} binary not found in {archive_path}")
+    return _CI_SUITE.extract_tar_binary(archive_path, dest_dir, executable)
 
 
 def install_gitleaks(
@@ -132,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         install_gitleaks(args.dest_dir)
-    except (OSError, ValueError, AssertionError, FileNotFoundError, tarfile.TarError, zipfile.BadZipFile) as exc:
+    except (OSError, http.client.HTTPException, ValueError, FileNotFoundError, tarfile.TarError, zipfile.BadZipFile) as exc:
         print(f"gitleaks install failed: {exc}", file=sys.stderr)
         return 1
     print(f"Installed gitleaks {VERSION}; SHA256 verified")

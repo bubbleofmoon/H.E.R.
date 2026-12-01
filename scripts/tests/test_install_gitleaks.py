@@ -156,7 +156,10 @@ class InstallGitleaksTests(unittest.TestCase):
         win_sha = hashlib.sha256(win_zip).hexdigest()
         win_manifest = f"{win_sha}  {win_name}\n".encode("utf-8")
 
+        win_calls: list[str] = []
+
         def win_opener(url: str, timeout: float = 60):
+            win_calls.append(url)
             if url == cs_url:
                 return _FakeResponse(win_manifest)
             self.assertEqual(url, win_url)
@@ -169,8 +172,9 @@ class InstallGitleaksTests(unittest.TestCase):
             sleep=sleeps.append,
         )
         self.assertEqual(installed_win.read_bytes(), win_bin)
+        self.assertEqual(win_calls, [cs_url, win_url])
 
-    def test_fails_fast_on_404_and_stops_on_checksum_or_unsafe_member(self):
+    def test_checksum_mismatch_404_fail_fast_exhaustion_and_unsafe_members(self):
         mod = load_installer()
         tmp = Path(tempfile.mkdtemp(prefix="gitleaks-fail-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -186,10 +190,43 @@ class InstallGitleaksTests(unittest.TestCase):
             mod.install_gitleaks(tmp / "nf", opener=not_found, system="Linux", sleep=lambda _: None)
         self.assertEqual(calls, 1)
 
+        exhausted = 0
+
+        def always_503(url: str, timeout: float = 60):
+            nonlocal exhausted
+            exhausted += 1
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None)
+
+        with self.assertRaises(urllib.error.HTTPError):
+            mod.install_gitleaks(tmp / "exhausted", opener=always_503, system="Linux", sleep=lambda _: None)
+        self.assertEqual(exhausted, mod.DEFAULT_ATTEMPTS)
+
+        # Checksum mismatch raises ValueError before creating archive or executable on disk.
+        _, linux_name, cs_url, linux_url = mod.asset_spec("Linux")
+        bad_manifest = f"{'0' * 64}  {linux_name}\n".encode("utf-8")
+        bad_tgz = build_tgz({"gitleaks": b"bad"})
+
+        def bad_checksum_opener(url: str, timeout: float = 60):
+            if url == cs_url:
+                return _FakeResponse(bad_manifest)
+            self.assertEqual(url, linux_url)
+            return _FakeResponse(bad_tgz)
+
+        bad_dest = tmp / "bad-sha"
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            mod.install_gitleaks(bad_dest, opener=bad_checksum_opener, system="Linux")
+        self.assertFalse((bad_dest / "gitleaks").exists())
+        self.assertFalse((bad_dest / linux_name).exists())
+
         unsafe_zip = tmp / "unsafe.zip"
-        unsafe_zip.write_bytes(build_zip({"../gitleaks.exe": b"bad"}))
+        unsafe_zip.write_bytes(build_zip({"gitleaks.exe/": b"", "../gitleaks.exe": b"bad"}))
         with self.assertRaisesRegex(ValueError, "Unsafe archive member"):
             mod.extract_gitleaks_binary(unsafe_zip, tmp, "windows")
+
+        drive_zip = tmp / "drive.zip"
+        drive_zip.write_bytes(build_zip({"C:/evil/gitleaks.exe": b"bad"}))
+        with self.assertRaisesRegex(ValueError, "Unsafe archive member"):
+            mod.extract_gitleaks_binary(drive_zip, tmp, "windows")
 
         unsafe_tgz = tmp / "unsafe.tgz"
         unsafe_tgz.write_bytes(build_tgz({"../gitleaks": b"bad"}))

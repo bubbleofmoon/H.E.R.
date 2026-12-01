@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import importlib.util
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import platform
 import sys
 import tarfile
@@ -56,20 +57,7 @@ def verify_sha256(payload: bytes, expected_hex: str) -> None:
 
 def extract_cargo_audit_binary(archive_path: Path, dest_dir: Path) -> Path:
     """Extract the `cargo-audit` executable from a release tarball into `dest_dir`."""
-    with tarfile.open(archive_path, "r:gz") as archive:
-        for member in archive.getmembers():
-            member_path = PurePosixPath(member.name)
-            if member_path.is_absolute() or ".." in member_path.parts:
-                raise ValueError(f"Unsafe archive member: {member.name}")
-            if member.isfile() and member_path.name == "cargo-audit":
-                extracted = archive.extractfile(member)
-                if extracted is None:
-                    continue
-                target = dest_dir / "cargo-audit"
-                target.write_bytes(extracted.read())
-                target.chmod(0o755)
-                return target
-    raise FileNotFoundError(f"cargo-audit binary not found in {archive_path}")
+    return _CI_SUITE.extract_tar_binary(archive_path, dest_dir, "cargo-audit")
 
 
 def install_cargo_audit(
@@ -101,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         install_cargo_audit(args.dest_dir)
-    except (OSError, ValueError, FileNotFoundError, tarfile.TarError) as exc:
+    except (OSError, http.client.HTTPException, ValueError, FileNotFoundError, tarfile.TarError) as exc:
         print(f"cargo-audit install failed: {exc}", file=sys.stderr)
         return 1
     print(f"Installed cargo-audit {VERSION}; SHA256 verified")

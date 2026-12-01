@@ -7,7 +7,10 @@ libtest name exactly as printed in `test <name> ... FAILED`; there are no wildca
 error, timeout or count mismatch is never known. ticket: the open issue that tracks the failure. Blank
 lines and lines starting with '#' are ignored; any other malformed line is an error.
 """
+import http.client
+from pathlib import PurePosixPath
 import re
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -36,11 +39,29 @@ def fetch_bytes(
             # HTTPError subclasses URLError; check status codes first so 4xx fails fast.
             if exc.code not in RETRYABLE_HTTP_CODES or attempt >= attempts:
                 raise
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ConnectionResetError):
             if attempt >= attempts:
                 raise
         sleep(min(2.0 ** (attempt - 1), 10.0))
     raise AssertionError("unreachable")
+
+
+def extract_tar_binary(archive_path, dest_dir, executable):
+    """Safely extract `executable` from a `.tar.gz` archive into `dest_dir`."""
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for member in archive.getmembers():
+            member_path = PurePosixPath(member.name)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                raise ValueError(f"Unsafe archive member: {member.name}")
+            if member.isfile() and member_path.name == executable:
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    continue
+                target = dest_dir / executable
+                target.write_bytes(extracted.read())
+                target.chmod(0o755)
+                return target
+    raise FileNotFoundError(f"{executable} binary not found in {archive_path}")
 
 OS_NAMES = ('linux', 'windows', 'any')
 TEST_FAILURE_EXIT = 101  # cargo test's exit code when tests failed; anything else is a crash or a harness failure

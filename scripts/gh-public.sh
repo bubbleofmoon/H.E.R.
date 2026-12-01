@@ -34,7 +34,7 @@ command -v python >/dev/null 2>&1 || py=python3
 
 refuse() {
   echo "gh-public: refusal=$1 argument-position=${2:-0}" >&2
-  echo 'usage: scripts/gh-public.sh --body-file <file> issue|pr comment|create|edit ... -R bubbleofmoon/H.E.R.' >&2
+  echo 'usage: scripts/gh-public.sh --body-file <file> issue create|comment / pr create|comment|edit ... -R bubbleofmoon/H.E.R.' >&2
   exit 2
 }
 resolve() { # prints a comparable path for an existing file, or nothing

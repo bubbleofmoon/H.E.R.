@@ -4,7 +4,7 @@
 
 - **Quick commands (Windows PowerShell 5.1):**
   - `C:\her\scripts\cargo-slot.ps1 <ticket> <worktree> <evidence-dir> <run-name> "<cargo subcommand> [args...]"` (`test -p her --bin her <filter>` for unit tests, `--bin herupdate`, or `--test <stem>`; `her` has no `--lib` target).
-  - `powershell -NoProfile -File scripts/gh-public.ps1 --body-file <path> issue|pr comment|create|edit ... -R bubbleofmoon/H.E.R.` (always `--body-file`, never `-BodyFile` or `--`; omit `--base`/`--head` on `pr create`).
+  - `powershell -NoProfile -File scripts/gh-public.ps1 --body-file <path> issue create|comment / pr create|comment|edit ... -R bubbleofmoon/H.E.R.` (always `--body-file`, never `-BodyFile` or `--`; omit `--base`/`--head` on `pr create`).
   - `python -I scripts/ci-wait.py --workflow checks.yml --event pull_request|push --sha <sha> --timeout 7200` (or `--branch <ref> --target <name> --os linux|windows --sha <sha>` for `quick.yml`).
   - `python -I scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 25` (packs touched Windows `quick.yml` targets under 25 weight-minutes per dispatch).
 - **Binaries (`her/Cargo.toml`):** `her` (Windows GUI) and `her-cli` (console) share `her/src/entry.rs`; `herupdate` uses `her/src/updater.rs`. `unit` -> `--bin her`, `herupdate` -> `--bin herupdate`, integration -> `--test <target>` (never `--lib`). `her_binaries` checks PE headers and app/CLI dispatch.

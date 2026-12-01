@@ -47,14 +47,14 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/console_send_guard.rs", ("unit", "chat_mode_e2e", "send_message_runtime_http", "console_runtime_routes")),
     ("her/src/live_bridge.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e", "isolated_live_e2e")),
     ("her/src/memory.rs", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e")),
-    ("her/src/memory_actions.rs", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e")),
+    ("her/src/memory_actions.rs", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e", "console_runtime_routes", "mcp_runtime", "console_mcp_two_instance_acceptance")),
     ("her/src/digest.rs", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e")),
     ("her/src/digest/", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e")),
     ("her/src/mcp.rs", ("unit", "mcp_core_e2e", "mcp_runtime", "console_mcp_two_instance_acceptance")),
     ("her/src/mcp_validate.rs", ("unit", "mcp_core_e2e", "mcp_runtime")),
     ("her/src/aux_mcp.rs", ("unit", "aux_mcp_e2e", "mcp_core_e2e")),
     ("her/src/backup.rs", ("unit", "backup_restore_cli")),
-    ("her/src/restore.rs", ("unit", "backup_restore_cli")),
+    ("her/src/restore.rs", ("unit", "backup_restore_cli", "health_check", "console_runtime_routes")),
     ("her/src/harness.rs", ("unit", "harness_e2e", "chat_mode_e2e", "session_turn_recovery_e2e")),
     ("her/src/harness/", ("unit", "harness_e2e", "chat_mode_e2e", "session_turn_recovery_e2e")),
     ("her/src/console.rs", ("unit", "console_runtime_routes", "console_auth_cli")),
@@ -74,9 +74,9 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/scheduled_task.rs", ("unit", "scheduled_task", "install_root", "release_install")),
     ("her/src/process_identity.rs", ("unit", "process_identity", "supervisor_dependencies")),
     ("her/src/process_tree.rs", ("unit", "process_identity", "supervisor_dependencies", "lifecycle_cli")),
-    ("her/src/guarded_file.rs", ("unit", "install_root", "release_install", "backup_restore_cli", "lifecycle_cli", "config_runtime")),
-    ("her/src/guarded_fetch.rs", ("unit", "sticker_runtime_http", "mcp_core_e2e", "console_runtime_routes")),
-    ("her/src/handover.rs", ("unit", "release_install", "lifecycle_cli")),
+    ("her/src/guarded_file.rs", ("unit", "herupdate", "install_root", "release_install", "backup_restore_cli", "lifecycle_cli", "config_runtime")),
+    ("her/src/guarded_fetch.rs", ("unit", "sticker_runtime_http", "mcp_core_e2e", "console_runtime_routes", "release_install", "harness_e2e", "chat_mode_e2e")),
+    ("her/src/handover.rs", ("herupdate", "release_install", "lifecycle_cli")),
     ("her/src/release.rs", ("unit", "release_install")),
     ("her/src/release_signature.rs", ("unit", "release_install")),
     ("her/src/release_store.rs", ("unit", "release_install")),
@@ -190,7 +190,7 @@ def pack_batches(targets: Sequence[str], *, max_minutes: float = 25.0) -> list[l
     default_weight = suite.DEFAULT_WEIGHT
 
     ordered = sorted(
-        targets,
+        dict.fromkeys(targets),
         key=lambda target: (-weights.get(target, default_weight), target),
     )
     bins: list[tuple[float, list[str]]] = []

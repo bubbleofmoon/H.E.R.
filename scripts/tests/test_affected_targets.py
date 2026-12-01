@@ -73,11 +73,11 @@ class AffectedTargetsTests(unittest.TestCase):
         mod = load_module()
         self.assertEqual(
             mod.affected_targets(["her/src/guarded_file.rs"], root=ROOT),
-            ["backup_restore_cli", "config_runtime", "install_root", "lifecycle_cli", "release_install", "unit"],
+            ["backup_restore_cli", "config_runtime", "herupdate", "install_root", "lifecycle_cli", "release_install", "unit"],
         )
         self.assertEqual(
             mod.affected_targets(["her/src/guarded_fetch.rs"], root=ROOT),
-            ["console_runtime_routes", "mcp_core_e2e", "sticker_runtime_http", "unit"],
+            ["chat_mode_e2e", "console_runtime_routes", "harness_e2e", "mcp_core_e2e", "release_install", "sticker_runtime_http", "unit"],
         )
         self.assertEqual(
             mod.affected_targets(["her/src/console_front.rs"], root=ROOT),
@@ -85,12 +85,14 @@ class AffectedTargetsTests(unittest.TestCase):
         )
         self.assertEqual(
             mod.affected_targets(["her/src/handover.rs"], root=ROOT),
-            ["lifecycle_cli", "release_install", "unit"],
+            ["herupdate", "lifecycle_cli", "release_install"],
         )
         self.assertEqual(
             mod.affected_targets(["her/src/preset_prompt.rs"], root=ROOT),
             ["console_runtime_routes", "persona_prompt_e2e", "unit"],
         )
+        self.assertIn("console_runtime_routes", mod.affected_targets(["her/src/memory_actions.rs"], root=ROOT))
+        self.assertIn("health_check", mod.affected_targets(["her/src/restore.rs"], root=ROOT))
 
     def test_pack_batches_splits_heavy_windows_sets_and_rejects_bad_limits(self):
         mod = load_module()
