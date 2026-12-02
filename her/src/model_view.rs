@@ -369,7 +369,10 @@ fn redact_occurrences(
 pub fn strip_model_chat_data(data: &Value, cfg: &Value) -> Value {
     match data {
         Value::Array(items) => Value::Array(items.iter().map(|v| strip_model_chat_data(v, cfg)).collect()),
-        Value::Object(obj) => Value::Object(obj.iter().map(|(key, value)| {
+        Value::Object(obj) => Value::Object(obj.iter().filter(|(key, _)| !matches!(
+            key.as_str(),
+            "unansweredReachOuts" | "lastReachOutTarget" | "reachOutPending"
+        )).map(|(key, value)| {
             let filtered = match (key.as_str(), value) {
                 ("text" | "plain" | "tail" | "sender" | "nickname" | "card" | "ownerLabel"
                     | "raw_message" | "message" | "messages" | "content" | "subject" | "query" | "q"
@@ -484,7 +487,10 @@ pub fn compact_model_data(data: &Value) -> Value {
         Value::Object(obj) => {
             let mut out = Map::new();
             for (key, value) in obj {
-                if key == "fullText" {
+                if matches!(
+                    key.as_str(),
+                    "fullText" | "unansweredReachOuts" | "lastReachOutTarget" | "reachOutPending"
+                ) {
                     continue;
                 }
                 let compacted = if (key == "messages" || key == "newMessages") && value.is_array() {
@@ -868,5 +874,23 @@ mod tests {
         assert_eq!(filtered["lastContext"], "【已隐藏】 ctx");
         assert_eq!(filtered["note"], "【已隐藏】 note");
         assert_eq!(filtered["token"], "SECRET-tok");
+
+        let with_bookkeeping = json!({
+            "unansweredReachOuts": 2,
+            "lastReachOutTarget": "阿明",
+            "reachOutPending": true,
+            "note": "SECRET visible"
+        });
+        let stripped = strip_model_chat_data(&with_bookkeeping, &cfg2);
+        assert!(stripped.get("unansweredReachOuts").is_none());
+        assert!(stripped.get("lastReachOutTarget").is_none());
+        assert!(stripped.get("reachOutPending").is_none());
+        assert_eq!(stripped["note"], "【已隐藏】 visible");
+
+        let compacted = compact_model_data(&with_bookkeeping);
+        assert!(compacted.get("unansweredReachOuts").is_none());
+        assert!(compacted.get("lastReachOutTarget").is_none());
+        assert!(compacted.get("reachOutPending").is_none());
+        assert_eq!(compacted["note"], "SECRET visible");
     }
 }

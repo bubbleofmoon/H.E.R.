@@ -1432,6 +1432,34 @@ pub(crate) fn record_reserved2_incoming(
                     name,
                     message["time"].as_i64().unwrap_or(0),
                 );
+                let sender_uid = crate::chat::scalar_raw(message.get("userId"));
+                let sender_name = message["sender"].as_str().unwrap_or("").trim();
+                let is_poke_other = message["text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("[拍一拍]"))
+                    && message["forYou"] == false;
+                let reset_reach_out = if key.starts_with("private:") {
+                    let expected = conv
+                        .wake_lifecycle()
+                        .last_reach_out_target()
+                        .map(str::to_string)
+                        .or_else(|| key.strip_prefix("private:").map(str::to_string));
+                    !is_poke_other
+                        && (sender_uid.is_empty()
+                            || expected.as_deref() == Some(sender_uid.as_str()))
+                } else {
+                    let (is_for_you, _) = crate::question::for_you(&message, key);
+                    let target_replied = !is_poke_other
+                        && conv.wake_lifecycle().last_reach_out_target().is_some_and(|t| {
+                            (!sender_uid.is_empty() && sender_uid == t)
+                                || (!sender_name.is_empty() && sender_name == t)
+                        });
+                    is_for_you || target_replied
+                };
+                if reset_reach_out {
+                    conv.wake_lifecycle_mut().set_unanswered_reach_outs(0);
+                    conv.wake_lifecycle_mut().set_last_reach_out_target(None);
+                }
             }
             conv.set_field("lastUnreadSeq", json!(seq));
             if message["quietNeutral"] != true {
@@ -1474,6 +1502,7 @@ pub(crate) fn record_reserved2_incoming(
 pub(crate) const WAKE_ACCESS_REFUSED: &str = crate::wake_sm::WAKE_ACCESS_REFUSED;
 pub(crate) const WAKE_SUSPENDED: &str = crate::wake_sm::WAKE_SUSPENDED;
 pub(crate) const WAKE_TIMEOUT_STALE: &str = crate::wake_sm::WAKE_TIMEOUT_STALE;
+pub(crate) const WAKE_PROACTIVE_SKIPPED: &str = crate::wake_sm::WAKE_PROACTIVE_SKIPPED;
 
 pub(crate) fn claim_reserved2_wake(
     context: &RuntimeContext,
@@ -3763,5 +3792,108 @@ mod tests {
             !access_allowed(&json!({}), Mode::ClosedAgent, "private:"),
             "missing ownerQQ must never admit private: in closed-agent"
         );
+    }
+
+    #[test]
+    fn incoming_message_resets_unanswered_reach_outs_only_on_reply() {
+        let root = TestDir::new("reachout-reset");
+        let ctx = test_context(&root, json!({}));
+        let cfg = json!({});
+
+        // Seed unanswered reach-out count and target on group:1 and private:7001
+        ConversationState::for_runtime(&ctx)
+            .update_or_init("group:1", |conv| {
+                conv.set_unanswered_reach_outs(2);
+                conv.set_last_reach_out_target(Some("1001".to_string()));
+                Ok(())
+            })
+            .unwrap();
+        ConversationState::for_runtime(&ctx)
+            .update_or_init("private:7001", |conv| {
+                conv.set_unanswered_reach_outs(2);
+                conv.set_last_reach_out_target(Some("7001".to_string()));
+                Ok(())
+            })
+            .unwrap();
+
+        // Bot echo must not reset
+        record_reserved2_incoming(
+            &ctx,
+            &cfg,
+            "group:1",
+            "bot-1",
+            json!({"sender": "小鲸鱼", "userId": "9999", "text": "在吗", "isSelf": true, "time": 1000}),
+        )
+        .unwrap();
+        let group = ConversationState::for_runtime(&ctx).read("group:1").unwrap().unwrap();
+        assert_eq!(group.unanswered_reach_outs(), 2);
+
+        // Unrelated group chatter from another user without addressing her must not reset
+        record_reserved2_incoming(
+            &ctx,
+            &cfg,
+            "group:1",
+            "other-1",
+            json!({"sender": "路人", "userId": "1002", "text": "午饭吃啥", "isSelf": false, "time": 2000}),
+        )
+        .unwrap();
+        let group = ConversationState::for_runtime(&ctx).read("group:1").unwrap().unwrap();
+        assert_eq!(group.unanswered_reach_outs(), 2);
+
+        // Non-bot member answering her (@bot / reply to her) resets cap
+        record_reserved2_incoming(
+            &ctx,
+            &cfg,
+            "group:1",
+            "reply-1",
+            json!({"sender": "路人", "userId": "1002", "text": "刚看到", "isSelf": false, "atSelf": true, "time": 3000}),
+        )
+        .unwrap();
+        let group = ConversationState::for_runtime(&ctx).read("group:1").unwrap().unwrap();
+        assert_eq!(group.unanswered_reach_outs(), 0);
+        assert_eq!(group.last_reach_out_target(), None);
+
+        // Re-set cap and test target user speaking directly in group resets too
+        ConversationState::for_runtime(&ctx)
+            .update_or_init("group:1", |conv| {
+                conv.set_unanswered_reach_outs(2);
+                conv.set_last_reach_out_target(Some("1001".to_string()));
+                Ok(())
+            })
+            .unwrap();
+        record_reserved2_incoming(
+            &ctx,
+            &cfg,
+            "group:1",
+            "target-1",
+            json!({"sender": "阿明", "userId": "1001", "text": "怎么啦", "isSelf": false, "time": 4000}),
+        )
+        .unwrap();
+        let group = ConversationState::for_runtime(&ctx).read("group:1").unwrap().unwrap();
+        assert_eq!(group.unanswered_reach_outs(), 0);
+
+        // Private chat: poke of someone else must not reset, target reply resets
+        record_reserved2_incoming(
+            &ctx,
+            &cfg,
+            "private:7001",
+            "poke-other",
+            json!({"sender": "小北", "userId": "7001", "text": "[拍一拍] 小北拍了拍别人", "isSelf": false, "forYou": false, "time": 5000}),
+        )
+        .unwrap();
+        let priv_conv = ConversationState::for_runtime(&ctx).read("private:7001").unwrap().unwrap();
+        assert_eq!(priv_conv.unanswered_reach_outs(), 2);
+
+        record_reserved2_incoming(
+            &ctx,
+            &cfg,
+            "private:7001",
+            "priv-reply",
+            json!({"sender": "小北", "userId": "7001", "text": "刚看到你消息", "isSelf": false, "time": 6000}),
+        )
+        .unwrap();
+        let priv_conv = ConversationState::for_runtime(&ctx).read("private:7001").unwrap().unwrap();
+        assert_eq!(priv_conv.unanswered_reach_outs(), 0);
+        assert_eq!(priv_conv.last_reach_out_target(), None);
     }
 }

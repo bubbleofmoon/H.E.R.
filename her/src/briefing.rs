@@ -793,10 +793,14 @@ fn assemble_core(
     cut.material = offered.get() - recalled.len();
     delta.push_str(&recall_block);
     delta.push_str(&crate::schedule::reminder_line_for_model(context, reason, cfg));
-    delta.push_str(&crate::prompt::tail_for_model(
+    let proactive_target = (reason == "proactiveCheck")
+        .then(|| crate::wake_sm::proactive_target_label(conv, key))
+        .flatten();
+    delta.push_str(&crate::prompt::tail_for_model_with_target(
         reason,
         key,
         crate::wake::required_pre_sleep_ms(cfg, key),
+        proactive_target.as_deref(),
         cfg,
     ));
 

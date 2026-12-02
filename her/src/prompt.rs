@@ -1077,7 +1077,18 @@ fn tail(reason: &str, key: &str, pre_sleep_ms: i64) -> String {
     tail_for_model(reason, key, pre_sleep_ms, &Value::Null)
 }
 
+#[cfg(test)]
 pub(crate) fn tail_for_model(reason: &str, key: &str, pre_sleep_ms: i64, view: &Value) -> String {
+    tail_for_model_with_target(reason, key, pre_sleep_ms, None, view)
+}
+
+pub(crate) fn tail_for_model_with_target(
+    reason: &str,
+    key: &str,
+    pre_sleep_ms: i64,
+    proactive_target: Option<&str>,
+    view: &Value,
+) -> String {
     match reason {
         // 首次唤醒：引导它先看角色/工具，再决定怎么被唤醒。
         "bootstrap" => format!(
@@ -1106,9 +1117,27 @@ pub(crate) fn tail_for_model(reason: &str, key: &str, pre_sleep_ms: i64, view: &
         "timeout" => format!(
             "【唤醒】{key}\n原因：预设的定时潜水时长届满，期间未命中所设触发规则。\n可按需翻阅近期消息，或重新配置后续唤醒条件。"
         ),
-        "proactiveCheck" => format!(
-            "【主动机会】{key}\n原因：当前对话安静了一段时间，已满足主动冒泡的条件。请先结合眼下气氛斟酌是否适合插话；没有合适话头的话，直接推进已读或配置下次唤醒即可离场。"
-        ),
+        "proactiveCheck" => {
+            if key.starts_with("group:") {
+                let target = proactive_target
+                    .map(|t| crate::model_view::strip_from_model_text(t, view))
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                if let Some(target) = target {
+                    format!(
+                        "【主动机会】{key}\n原因：当前对话安静了一段时间，已满足主动冒泡的条件。\n对象：若要开口，请明确找「{target}」搭话或接对方的近期话题（如 @ 或点名），不要面向整个群泛泛群发；若眼下没有合适话头，直接推进已读或配置下次唤醒即可离场。"
+                    )
+                } else {
+                    format!(
+                        "【主动机会】{key}\n原因：当前对话安静了一段时间，已满足主动冒泡的条件。请先结合眼下气氛斟酌是否适合找具体的熟人搭话，不要面向整个群泛泛群发；没有合适话头的话，直接推进已读或配置下次唤醒即可离场。"
+                    )
+                }
+            } else {
+                format!(
+                    "【主动机会】{key}\n原因：当前对话安静了一段时间，已满足主动冒泡的条件。请先结合眼下气氛斟酌是否适合插话；没有合适话头的话，直接推进已读或配置下次唤醒即可离场。"
+                )
+            }
+        }
         r if r.starts_with("reminder:") => {
             let mention = if key.starts_with("group:") {
                 "若【提醒内容】指定了提醒对象（atUserId），发送时请带上对应的 atUserId 来 @ 对方。"
@@ -1284,7 +1313,16 @@ fn build_inner_with_refs(
     out.push_str(&pre_sleep_line(&cfg, key));
     out.push_str(&recommendation_line(&cfg, "wake", "唤醒建议"));
     out.push_str(&crate::schedule::reminder_line_for_model(context, reason, &cfg));
-    out.push_str(&tail_for_model(reason, key, crate::wake::required_pre_sleep_ms(&cfg, key), &cfg));
+    let proactive_target = (reason == "proactiveCheck")
+        .then(|| crate::wake_sm::proactive_target_label(&conv, key))
+        .flatten();
+    out.push_str(&tail_for_model_with_target(
+        reason,
+        key,
+        crate::wake::required_pre_sleep_ms(&cfg, key),
+        proactive_target.as_deref(),
+        &cfg,
+    ));
     let recent = st["recentMessages"].as_array().cloned().unwrap_or_default();
     let carried = &recent[recent.len().saturating_sub(10)..];
     let refs = crate::model_failure::message_refs(&Value::Array(carried.to_vec()));
@@ -1400,6 +1438,14 @@ fn build_text_only_inner(
         out.push_str(&reminder);
         if reminder != crate::schedule::REMINDER_GONE {
             out.push_str("【提醒】这次不是新消息叫醒你：一条提醒到时间了。你要说的那句话就是把上面【提醒内容】自然地告诉对方；不要提到日程、系统或提醒编号。\n");
+        }
+    }
+    if reason == "proactiveCheck" && key.starts_with("group:") {
+        if let Some(target) = crate::wake_sm::proactive_target_label(&conv, key) {
+            let target = crate::model_view::strip_from_model_text(&target, &cfg);
+            if !target.is_empty() {
+                out.push_str(&format!("\n【主动机会】{key}\n对象：若要开口，请明确找「{target}」搭话或接对方的近期话题（如 @ 或点名），不要面向整个群泛泛群发；不想说就只输出 [SILENT]。\n"));
+            }
         }
     }
     out.push_str("\n【输出要求】只输出回复正文或 [SILENT]。不要加「回复：」前缀，不要加引号，不要解释。");
@@ -1542,7 +1588,42 @@ mod tests {
         assert!(d.starts_with("【主动机会】"), "proactiveCheck 必须走专属分支，实际：{d}");
         assert!(d.contains("主动冒泡"));
         assert!(!d.contains("【行动前】"));
+        assert!(d.contains("不要面向整个群"), "群内主动冒泡必须禁止泛泛群发：{d}");
         assert!(tail("reminder:rem-1", "group:1", 300_000).starts_with("【提醒】"));
+
+        // 群内主动冒泡指定具体对象且经过模型黑名单脱敏；私聊不出现面向全群约束
+        let view = serde_json::json!({"socialV2": {"context": {"stripFromModelText": ["SECRET"]}}});
+        let targeted = super::tail_for_model_with_target(
+            "proactiveCheck",
+            "group:1",
+            0,
+            Some("SECRET阿明"),
+            &view,
+        );
+        assert!(targeted.contains("【已隐藏】阿明"));
+        assert!(!targeted.contains("SECRET"));
+        assert!(targeted.contains("不要面向整个群"));
+
+        let private_tail = super::tail_for_model_with_target(
+            "proactiveCheck",
+            "private:7001",
+            0,
+            Some("小北"),
+            &view,
+        );
+        assert!(!private_tail.contains("不要面向整个群"));
+
+        // Compiled group/mode defaults must not carry anti-needy wording (trait + scheduler govern reach-outs)
+        for text in [
+            crate::prompt_text::PROACTIVE,
+            crate::prompt_text::NO_MODE_PROMPT,
+            crate::prompt_text::GROUP_CONDUCT,
+            crate::prompt_text::NOT_A_CLERK,
+        ] {
+            for forbidden in ["不许主动", "不要粘人", "别粘人", "少主动", "禁止主动"] {
+                assert!(!text.contains(forbidden), "compiled prompt text contains anti-needy phrase {forbidden}: {text}");
+            }
+        }
     }
 
     #[test]

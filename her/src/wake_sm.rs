@@ -14,6 +14,96 @@ use std::collections::BTreeMap;
 pub(crate) const WAKE_ACCESS_REFUSED: &str = "wake refused by current access settings";
 pub(crate) const WAKE_SUSPENDED: &str = "wake suspended by current settings";
 pub(crate) const WAKE_TIMEOUT_STALE: &str = "queued timeout deadline invalidated";
+pub(crate) const WAKE_PROACTIVE_SKIPPED: &str = "proactive reach-out skipped without eligible group target";
+
+/// Selected recipient for a proactive reach-out in a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReachOutTarget {
+    /// Stable identifier persisted in `lastReachOutTarget` (QQ userId when known, else display name).
+    pub match_id: String,
+    /// Human-readable label rendered in the proactive wake tail.
+    pub display: String,
+}
+
+/// Select a specific recently active or known member for a `proactiveCheck` wake.
+/// Groups select the most recent non-bot speaker from `recentMessages`/`unread`, falling back to
+/// `memberImpressions` (ready for #26 impression-card holders once landed); empty groups return `None`.
+pub(crate) fn select_reach_out_target(conv: &Conversation, key: &str) -> Option<ReachOutTarget> {
+    if !key.starts_with("group:") {
+        return key
+            .strip_prefix("private:")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| ReachOutTarget {
+                match_id: id.to_string(),
+                display: id.to_string(),
+            });
+    }
+    let mut best_msg: Option<(i64, usize, String, String)> = None;
+    let recent = conv
+        .field("recentMessages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(crate::conversation_state::UnreadMessage::from_value);
+    let unread = conv.unread().iter().cloned();
+    for (idx, msg) in recent.chain(unread).enumerate() {
+        if msg.is_self() {
+            continue;
+        }
+        let user_id = msg.user_id_scalar().unwrap_or_default().trim().to_string();
+        let sender = msg.sender().unwrap_or("").trim().to_string();
+        let sender = if sender == "私聊" { String::new() } else { sender };
+        if user_id.is_empty() && sender.is_empty() {
+            continue;
+        }
+        let time = msg.time().unwrap_or(0);
+        let replace = match &best_msg {
+            None => true,
+            Some((best_t, best_idx, _, _)) => (time, idx) > (*best_t, *best_idx),
+        };
+        if replace {
+            best_msg = Some((time, idx, user_id, sender));
+        }
+    }
+    if let Some((_, _, user_id, sender)) = best_msg {
+        let match_id = if !user_id.is_empty() {
+            user_id.clone()
+        } else {
+            sender.clone()
+        };
+        let display = match (sender.is_empty(), user_id.is_empty()) {
+            (false, false) if sender != user_id => format!("{sender}（QQ {user_id}）"),
+            (false, _) => sender,
+            (true, false) => format!("QQ {user_id}"),
+            (true, true) => unreachable!(),
+        };
+        return Some(ReachOutTarget { match_id, display });
+    }
+    conv.impressions()
+        .iter()
+        .filter(|(name, _)| !name.trim().is_empty())
+        .max_by(|a, b| {
+            let ta = a.1.last_seen_at.unwrap_or(0);
+            let tb = b.1.last_seen_at.unwrap_or(0);
+            ta.cmp(&tb)
+                .then_with(|| a.1.interaction_count.cmp(&b.1.interaction_count))
+        })
+        .map(|(name, _)| ReachOutTarget {
+            match_id: name.clone(),
+            display: name.clone(),
+        })
+}
+
+/// Group proactive tail target display label, or `None` outside groups / when no target exists.
+pub(crate) fn proactive_target_label(conv: &Conversation, key: &str) -> Option<String> {
+    if !key.starts_with("group:") {
+        return None;
+    }
+    select_reach_out_target(conv, key)
+        .map(|target| target.display)
+        .or_else(|| conv.last_reach_out_target().map(str::to_string))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClaimEnvironment {
@@ -358,6 +448,18 @@ fn claim_wake_inner(
                 return Err(SocialError::Conflict(WAKE_TIMEOUT_STALE.to_string()));
             }
         }
+        let reach_out_target = if reason == "proactiveCheck" {
+            if key.starts_with("group:") {
+                Some(
+                    select_reach_out_target(conv, key)
+                        .ok_or_else(|| SocialError::Conflict(WAKE_PROACTIVE_SKIPPED.to_string()))?,
+                )
+            } else {
+                select_reach_out_target(conv, key)
+            }
+        } else {
+            None
+        };
         let prev_wake_count = conv
             .wake_config()
             .and_then(|wc| wc.wake_count_raw().as_i64())
@@ -372,6 +474,12 @@ fn claim_wake_inner(
         lc.set_last_wake_reason(reason);
         lc.reset_pre_sleep_and_engagement();
         lc.record_wake_time(crate::wake::is_directed_reason(reason), now);
+        if reason == "proactiveCheck" {
+            lc.set_last_reach_out_target(reach_out_target.map(|t| t.match_id));
+            lc.set_reach_out_pending(true);
+        } else {
+            lc.set_reach_out_pending(false);
+        }
         if lc.closing_misses() == 0 {
             lc.set_closing_seen_confirmed_at(prev_confirmed_at);
         }
@@ -810,6 +918,7 @@ fn complete_turn_inner(
                 .wake_config()
                 .map_or(Value::Null, WakeConfigRecord::confirmed_at_raw);
             let lc = conv.wake_lifecycle_mut();
+            lc.set_reach_out_pending(false);
             if remind && !suppress_reminder {
                 lc.set_closing_seen_confirmed_at(stamp.clone());
                 lc.set_closing_misses(miss);
@@ -817,6 +926,8 @@ fn complete_turn_inner(
                 lc.set_closing_seen_confirmed_at(post_stamp);
                 lc.set_closing_misses(0);
             }
+        } else {
+            conv.wake_lifecycle_mut().set_reach_out_pending(false);
         }
         Ok(CompleteTurnOutcome {
             remind,
@@ -837,6 +948,11 @@ pub(crate) fn record_send_engagement(
         let lc = conv.wake_lifecycle_mut();
         lc.reset_pre_sleep_wait();
         lc.set_engaged_at(sent_at);
+        if lc.reach_out_pending() {
+            lc.set_reach_out_pending(false);
+            let next = lc.unanswered_reach_outs().saturating_add(1);
+            lc.set_unanswered_reach_outs(next);
+        }
     }
     if full_success {
         let lc = conv.wake_lifecycle_mut();
@@ -1504,5 +1620,131 @@ mod tests {
         assert!(final_conv.wake_lifecycle().directed_wake_times().is_empty());
         assert!(final_conv.wake_config().unwrap().sleep_retired());
         assert!(final_conv.wake_config().unwrap().sleep_until_is_null());
+    }
+
+    #[test]
+    fn select_reach_out_target_prefers_recent_then_impressions_and_skips_empty_group() {
+        let empty_group = Conversation::from_value(&json!({})).unwrap();
+        assert_eq!(select_reach_out_target(&empty_group, "group:1"), None);
+
+        // Bot messages alone still yield None
+        let bot_only = Conversation::from_value(&json!({
+            "recentMessages": [
+                {"sender": "小鲸鱼", "userId": "bot", "text": "在吗", "isSelf": true, "time": 1000}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(select_reach_out_target(&bot_only, "group:1"), None);
+
+        // Falls back to memberImpressions (ready for #26 cards) when no non-bot recent message exists
+        let impression_group = Conversation::from_value(&json!({
+            "memberImpressions": {
+                "阿强": {"summary": "喜欢打球", "updatedAt": 500}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            select_reach_out_target(&impression_group, "group:1"),
+            Some(ReachOutTarget {
+                match_id: "阿强".to_string(),
+                display: "阿强".to_string(),
+            })
+        );
+
+        // Recent non-bot message wins over impression cards and uses most recent timestamp
+        let active_group = Conversation::from_value(&json!({
+            "memberImpressions": {
+                "阿强": {"summary": "喜欢打球", "updatedAt": 9999}
+            },
+            "recentMessages": [
+                {"sender": "小红", "userId": "1002", "text": "早", "isSelf": false, "time": 2000},
+                {"sender": "阿明", "userId": "1001", "text": "午安", "isSelf": false, "time": 3000}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            select_reach_out_target(&active_group, "group:1"),
+            Some(ReachOutTarget {
+                match_id: "1001".to_string(),
+                display: "阿明（QQ 1001）".to_string(),
+            })
+        );
+
+        // Private chat targets peer QQ directly
+        assert_eq!(
+            select_reach_out_target(&empty_group, "private:7001"),
+            Some(ReachOutTarget {
+                match_id: "7001".to_string(),
+                display: "7001".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn proactive_claim_and_delivery_increment_unanswered_once_and_skip_empty_group() {
+        let store = InMemoryWakeStore::new();
+        let clock = FakeClock::new(100_000);
+        let empty_group = conv_with(
+            "tok-1",
+            json!({
+                "mode": "diving",
+                "infinite": true,
+                "confirmedAt": 1,
+                "wakeCount": 0
+            }),
+        );
+        store.insert_admitted("group:empty", empty_group);
+        let err = claim_wake(&store, "group:empty", "proactiveCheck", clock.now(), Some("tok-1"))
+            .unwrap_err();
+        assert!(matches!(err, SocialError::Conflict(msg) if msg == WAKE_PROACTIVE_SKIPPED));
+
+        let mut group = conv_with(
+            "tok-1",
+            json!({
+                "mode": "diving",
+                "infinite": true,
+                "confirmedAt": 1,
+                "wakeCount": 0
+            }),
+        );
+        group.try_set_field(
+            "recentMessages",
+            json!([{"sender": "阿明", "userId": "1001", "text": "在吗", "isSelf": false, "time": 90_000}]),
+        )
+        .unwrap();
+        store.insert_admitted("group:1", group);
+
+        claim_wake(&store, "group:1", "proactiveCheck", clock.now(), Some("tok-1")).unwrap();
+        let claimed = store.read_conversation("group:1").unwrap().unwrap();
+        assert!(claimed.wake_lifecycle().reach_out_pending());
+        assert_eq!(claimed.last_reach_out_target(), Some("1001"));
+        assert_eq!(claimed.unanswered_reach_outs(), 0);
+
+        // Delivered reach-out turn increments unansweredReachOuts once and clears pending
+        let mut delivered = claimed;
+        record_send_engagement(&mut delivered, clock.now() + 1_000, true, false);
+        assert_eq!(delivered.unanswered_reach_outs(), 1);
+        assert!(!delivered.wake_lifecycle().reach_out_pending());
+        // Second send in same turn does not double-count
+        record_send_engagement(&mut delivered, clock.now() + 2_000, true, false);
+        assert_eq!(delivered.unanswered_reach_outs(), 1);
+
+        // Silent proactive turn (no send) clears pending on complete_turn without incrementing
+        store.insert_admitted("group:1", delivered);
+        claim_wake(&store, "group:1", "proactiveCheck", clock.advance(10_000), Some("tok-1")).unwrap();
+        complete_turn(
+            &store,
+            &json!({}),
+            "group:1",
+            "tok-1",
+            Some(clock.now()),
+            clock.advance(500),
+            0.5,
+            true,
+        )
+        .unwrap();
+        let after_silent = store.read_conversation("group:1").unwrap().unwrap();
+        assert!(!after_silent.wake_lifecycle().reach_out_pending());
+        assert_eq!(after_silent.unanswered_reach_outs(), 1);
     }
 }

@@ -35,8 +35,11 @@ const TURN_BUDGET_ENDED: &str = "turnBudgetEnded";
 const CLOSING_SEEN_CONFIRMED_AT: &str = "closingSeenConfirmedAt";
 const CLOSING_MISSES: &str = "closingMisses";
 const PENDING_WAKE_ROLLBACK: &str = "pendingWakeRollback";
+const UNANSWERED_REACH_OUTS: &str = "unansweredReachOuts";
+const LAST_REACH_OUT_TARGET: &str = "lastReachOutTarget";
+const REACH_OUT_PENDING: &str = "reachOutPending";
 
-const WAKE_LIFECYCLE_FIELDS: [&str; 14] = [
+const WAKE_LIFECYCLE_FIELDS: [&str; 17] = [
     ENGAGED_AT,
     PRE_SLEEP_WAIT_SATISFIED_AT,
     PRE_SLEEP_WAIT_OBSERVED_AT,
@@ -51,6 +54,9 @@ const WAKE_LIFECYCLE_FIELDS: [&str; 14] = [
     CLOSING_SEEN_CONFIRMED_AT,
     CLOSING_MISSES,
     PENDING_WAKE_ROLLBACK,
+    UNANSWERED_REACH_OUTS,
+    LAST_REACH_OUT_TARGET,
+    REACH_OUT_PENDING,
 ];
 
 pub(crate) const SOCIAL_STATE_GATE: &str = "locks/social-v2.lock";
@@ -939,6 +945,58 @@ impl WakeLifecycleState {
             }
         }
     }
+
+    pub(crate) fn unanswered_reach_outs(&self) -> u32 {
+        self.fields
+            .get(UNANSWERED_REACH_OUTS)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_unanswered_reach_outs(&mut self, count: u32) {
+        if count == 0 {
+            self.fields.remove(UNANSWERED_REACH_OUTS);
+        } else {
+            self.fields
+                .insert(UNANSWERED_REACH_OUTS.to_string(), json!(count));
+        }
+    }
+
+    pub(crate) fn last_reach_out_target(&self) -> Option<&str> {
+        self.fields
+            .get(LAST_REACH_OUT_TARGET)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn set_last_reach_out_target(&mut self, target: Option<String>) {
+        match target.filter(|s| !s.is_empty()) {
+            Some(target) => {
+                self.fields
+                    .insert(LAST_REACH_OUT_TARGET.to_string(), Value::String(target));
+            }
+            None => {
+                self.fields.remove(LAST_REACH_OUT_TARGET);
+            }
+        }
+    }
+
+    pub(crate) fn reach_out_pending(&self) -> bool {
+        self.fields
+            .get(REACH_OUT_PENDING)
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
+    pub(crate) fn set_reach_out_pending(&mut self, pending: bool) {
+        if pending {
+            self.fields
+                .insert(REACH_OUT_PENDING.to_string(), Value::Bool(true));
+        } else {
+            self.fields.remove(REACH_OUT_PENDING);
+        }
+    }
 }
 
 /// Typed conversation record from `social-v2.json` owning `token` (`agentToken`), `generation`
@@ -1145,6 +1203,24 @@ impl Conversation {
 
     pub(crate) fn wake_lifecycle_mut(&mut self) -> &mut WakeLifecycleState {
         &mut self.wake_lifecycle
+    }
+
+    pub(crate) fn unanswered_reach_outs(&self) -> u32 {
+        self.wake_lifecycle.unanswered_reach_outs()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_unanswered_reach_outs(&mut self, count: u32) {
+        self.wake_lifecycle.set_unanswered_reach_outs(count);
+    }
+
+    pub(crate) fn last_reach_out_target(&self) -> Option<&str> {
+        self.wake_lifecycle.last_reach_out_target()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_reach_out_target(&mut self, target: Option<String>) {
+        self.wake_lifecycle.set_last_reach_out_target(target);
     }
 
     /// Active nonempty agent token, treating missing, `null`, non-string, and `""` uniformly as
@@ -2511,5 +2587,41 @@ mod tests {
         assert_eq!(serialized["wakeConfig"]["noActionCount"], json!(0));
         assert_eq!(serialized["wakeConfig"]["sleepRetired"], json!(true));
         assert!(serialized.get("preSleepWaitObservedAt").is_none(), "omitted fields must not be synthesized");
+    }
+
+    #[test]
+    fn reach_out_bookkeeping_round_trips_and_blocks_try_set_field() {
+        let mut conv = Conversation::from_value(&json!({})).unwrap();
+        assert_eq!(conv.unanswered_reach_outs(), 0);
+        assert_eq!(conv.last_reach_out_target(), None);
+        assert!(!conv.wake_lifecycle().reach_out_pending());
+
+        conv.set_unanswered_reach_outs(2);
+        conv.set_last_reach_out_target(Some("阿明".to_string()));
+        conv.wake_lifecycle_mut().set_reach_out_pending(true);
+        let serialized = conv.to_value();
+        assert_eq!(serialized["unansweredReachOuts"], json!(2));
+        assert_eq!(serialized["lastReachOutTarget"], json!("阿明"));
+        assert_eq!(serialized["reachOutPending"], json!(true));
+
+        let round_trip = Conversation::from_value(&serialized).unwrap();
+        assert_eq!(round_trip.unanswered_reach_outs(), 2);
+        assert_eq!(round_trip.last_reach_out_target(), Some("阿明"));
+        assert!(round_trip.wake_lifecycle().reach_out_pending());
+
+        conv.set_unanswered_reach_outs(0);
+        conv.set_last_reach_out_target(None);
+        conv.wake_lifecycle_mut().set_reach_out_pending(false);
+        let cleared = conv.to_value();
+        assert!(cleared.get("unansweredReachOuts").is_none());
+        assert!(cleared.get("lastReachOutTarget").is_none());
+        assert!(cleared.get("reachOutPending").is_none());
+
+        for reserved in ["unansweredReachOuts", "lastReachOutTarget", "reachOutPending"] {
+            assert!(
+                conv.try_set_field(reserved, json!(99)).is_err(),
+                "{reserved} must be guarded against untyped try_set_field"
+            );
+        }
     }
 }

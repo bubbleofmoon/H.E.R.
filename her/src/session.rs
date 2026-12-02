@@ -120,11 +120,20 @@ impl Driver {
             self.sched.directed_wake_times = lc.directed_wake_times();
             self.sched.last_ai_reply_at = lc.last_ai_reply_at();
             self.sched.engaged_at = lc.engaged_at();
+            self.sched.unanswered_reach_outs = lc.unanswered_reach_outs();
         } else {
             self.sched.wake_times = Vec::new();
             self.sched.directed_wake_times = Vec::new();
             self.sched.last_ai_reply_at = 0;
             self.sched.engaged_at = 0;
+            self.sched.unanswered_reach_outs = 0;
+        }
+        if !self.sched.cfg.proactive_enabled
+            || self.sched.cfg.proactive_neediness == 0
+            || self.sched.unanswered_reach_outs >= crate::wake::PROACTIVE_UNANSWERED_CAP
+            || !self.sched.reach_out_eligible
+        {
+            self.sched.proactive_at = None;
         }
         self.sched.last_incoming_at = conv["lastIncomingAt"].as_i64().unwrap_or(0);
         self.recent_self = conv["recentMessages"].as_array().map(|a| a.iter().filter(|m| m["isSelf"] == true).map(|m| SelfMessage {
@@ -259,7 +268,8 @@ impl Driver {
                         .filter(|m| now.saturating_sub(m.at_ms) < 3_600_000)
                         .count();
                     let roll_fire = self.next_rand01();
-                    if self.sched.proactive_should_fire(at, roll_fire, thoughts, self_msgs_last_hour)
+                    if !self.sched.is_proactive_quiet_hour(now)
+                        && self.sched.proactive_should_fire(at, roll_fire, thoughts, self_msgs_last_hour)
                         && self.sched.admit_wake("proactiveCheck".into(), at).is_some() {
                         self.sched.pending_wake_key_at = Some(at);
                         out.push(WakeEvent {
@@ -467,6 +477,7 @@ pub fn scheduler_from_state(
         s.last_ai_reply_at = lc.last_ai_reply_at();
         s.wake_times = lc.wake_times();
         s.directed_wake_times = lc.directed_wake_times();
+        s.unanswered_reach_outs = lc.unanswered_reach_outs();
     }
     s
 }
