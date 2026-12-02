@@ -677,3 +677,91 @@ fn preview_wake_reads_harness_briefing_and_resets_on_persona_switch() {
     assert_eq!(persona_preview.generation, 1);
     assert_eq!(persona_preview.recalled.len(), 1);
 }
+
+#[test]
+fn tight_identity_budget_uses_approved_compact_and_missing_compact_returns_identity_unavailable() {
+    let (_root, context, mut cfg) = layered_wake_fixture("tight compact fallback", true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    cfg["memory"]["layers"] = json!({"identityTokens": 20});
+    let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+    let id = crate::persona::create(
+        &context,
+        &json!({"name": "小鲸鱼", "core": "完整人设核心。".repeat(20), "compact": "精简人设。"}),
+        open,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    crate::persona::approve(&context, &json!({"id": id, "version": 1}), open).unwrap();
+    crate::persona::assign(&context, &json!({"default": id}), open).unwrap();
+
+    // Unapproved v2 compact must not override approved v1 compact.
+    crate::persona::update(&context, &json!({"id": id, "compact": "未批准精简。"}), open).unwrap();
+    let w = wake(&context, &cfg, "rpc-t20-compact");
+    assert!(
+        w.text.contains("【人设】小鲸鱼\n精简人设。") && !w.text.contains("完整人设核心。") && !w.text.contains("未批准精简。"),
+        "{}",
+        w.text
+    );
+
+    // Clear compact and approve -> now missing compact returns IdentityUnavailable.
+    let v3 = crate::persona::update(&context, &json!({"id": id, "compact": ""}), open).unwrap()["version"]
+        .as_u64()
+        .unwrap();
+    crate::persona::approve(&context, &json!({"id": id, "version": v3}), open).unwrap();
+    let mut record = crate::briefing_delivery::fresh(KEY, "epoch-18");
+    let snapshot = crate::briefing::InMemoryWakeSnapshot::empty();
+    let err = crate::briefing::assemble_wake(
+        &crate::briefing::WakeRequest {
+            context: &context,
+            cfg: &cfg,
+            key: KEY,
+            sid: "sid-18",
+            alert_epoch: "epoch-18",
+            token: "epoch-18",
+            turn_id: "t-t20-missing",
+            receipt_id: "t-t20-missing",
+            reason: "atMention",
+            prebuilt: "",
+            include_token: false,
+            snapshot: &snapshot,
+            memory_store: None,
+        },
+        &mut record,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, crate::briefing::BriefingError::IdentityUnavailable(_)),
+        "expected IdentityUnavailable, got {err:?}"
+    );
+}
+
+#[test]
+fn identity_unavailable_alert_deduplicates_per_conv_session_epoch_and_generation() {
+    let sent = std::cell::RefCell::new(Vec::<String>::new());
+    let notify = |text: &str, key: &str| {
+        sent.borrow_mut().push(format!("{key}|{text}"));
+        true
+    };
+    let scope = "identity-unavailable-dedupe-test";
+    assert!(crate::briefing::alert_identity_unavailable_with(
+        scope, "group:9", "sid-1", "epoch-1", 0, "no compact", &notify
+    ));
+    assert!(
+        !crate::briefing::alert_identity_unavailable_with(
+            scope, "group:9", "sid-1", "epoch-1", 0, "no compact", &notify
+        ),
+        "must dedupe identical conv/sid/epoch/generation"
+    );
+    assert!(crate::briefing::alert_identity_unavailable_with(
+        scope, "group:9", "sid-1", "epoch-1", 1, "no compact", &notify
+    ));
+    assert!(crate::briefing::alert_identity_unavailable_with(
+        scope, "group:9", "sid-2", "epoch-1", 1, "no compact", &notify
+    ));
+    assert!(crate::briefing::alert_identity_unavailable_with(
+        scope, "group:9", "sid-2", "epoch-2", 1, "no compact", &notify
+    ));
+    assert_eq!(sent.borrow().len(), 4);
+}

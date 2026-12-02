@@ -571,7 +571,7 @@ fn a_wake_whose_snapshot_cannot_be_fetched_counts_no_recall_hit() {
     })
     .err()
     .unwrap();
-    assert!(error.contains("snapshot"), "{error}");
+    assert!(error.to_string().contains("snapshot"), "{error}");
     assert_eq!(recall_hits(&conn), 0, "a wake that was never delivered used no memory");
 }
 

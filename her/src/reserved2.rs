@@ -1091,6 +1091,7 @@ impl Hub {
                 }
             }
             let held = still_valid && outcome.is_held();
+            let deferred = still_valid && outcome.is_deferred();
             if still_valid && !held && !is_ok && !model_error {
                 if let Some(message) = outcome.error_message() {
                     let shown = if crate::pipeline::configured_outbound_violation(&cfg, message, &[]).is_some() {
@@ -1098,12 +1099,13 @@ impl Hub {
                     } else {
                         crate::activity::slice(message, 500)
                     };
-                    crate::activity::append(&self.context, &format!("{key} agent 处理出错：{}", crate::activity::slice(&shown, 80)));
+                    let label = if deferred { "回复已暂缓" } else { "agent 处理出错" };
+                    crate::activity::append(&self.context, &format!("{key} {label}：{}", crate::activity::slice(&shown, 80)));
                 }
             }
             let expired_before_admission = route == turn_engine::TurnRoute::ExpiredBeforeAdmission
                 || matches!(outcome.disposition, turn_engine::TurnDisposition::ExpiredBeforeAdmission);
-            let retry = still_valid && !is_ok && unsubmitted && !held && !expired_before_admission;
+            let retry = still_valid && !is_ok && unsubmitted && !held && !deferred && !expired_before_admission;
             let is_reminder = active.reason == "wakeReminder";
             let had_inbound = !active.inbound.is_empty();
             let retry_exhausted = retry
@@ -1141,7 +1143,7 @@ impl Hub {
                     (active.at, active.reason.clone(), active.previous.clone(), rearm_token),
                 );
             }
-            if held || retry {
+            if held || retry || deferred {
                 let retire_token = (retry_exhausted
                     && active.reason == "timeout"
                     && active.previous["wakeConfig"]["sleepUntil"].is_string())
@@ -1232,7 +1234,7 @@ impl Hub {
                 }
                 d.refresh_observed_state(conv, now);
                 d.sched.prompt_running = false;
-                if held || retry {
+                if held || retry || deferred {
                     d.sched.turn_started_at = None;
                     d.sched.pending_wake_key_at = None;
                     d.sched.wake_times.retain(|at| *at != active.at);

@@ -1358,6 +1358,9 @@ async fn worker(
             TurnDisposition::Held { blocking_turn } => {
                 println!("[chat] ❌ {key} 回合暂缓：存在未收尾回合 {blocking_turn}");
             }
+            TurnDisposition::Deferred { reason } => {
+                println!("[chat] {key} 回合暂缓：{reason}");
+            }
             TurnDisposition::Cancelled { reason } => {
                 println!("[chat] {key} 回合已取消：{reason}");
             }
