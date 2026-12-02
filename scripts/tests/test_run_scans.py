@@ -220,6 +220,31 @@ class RunScansTests(unittest.TestCase):
         )
         self.assertEqual(invalid.returncode, 2)
 
+    def test_repo_only_lists_tree_checks_and_rejects_combining_with_only(self):
+        repo_only = subprocess.run(
+            [sys.executable, "-I", str(RUN_SCANS_SCRIPT), "--repo-only", "--list"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(repo_only.returncode, 0, repo_only.stderr)
+        self.assertEqual(
+            repo_only.stdout.splitlines(),
+            ["scripts/check-repo.py", "scripts/check-invariants.py"],
+        )
+
+        combined = subprocess.run(
+            [sys.executable, "-I", str(RUN_SCANS_SCRIPT), "--repo-only", "--only", "check-repo.py"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(combined.returncode, 2)
+
     def test_run_suites_streams_completed_results_before_slower_peers_finish(self):
         mod = load_run_scans()
         tmp = Path(tempfile.mkdtemp(prefix="run-scans-stream-"))

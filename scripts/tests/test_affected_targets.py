@@ -94,6 +94,27 @@ class AffectedTargetsTests(unittest.TestCase):
         self.assertIn("console_runtime_routes", mod.affected_targets(["her/src/memory_actions.rs"], root=ROOT))
         self.assertIn("health_check", mod.affected_targets(["her/src/restore.rs"], root=ROOT))
 
+    def test_onebot_health_and_tool_rules_and_direct_tests_survive_windows_filter(self):
+        mod = load_module()
+        expected = {
+            "her/src/health_check.rs": {"unit", "health_check", "onebot11_fallback_e2e", "dependency_versions"},
+            "her/src/onebot.rs": {"unit", "onebot11_fallback_e2e", "chat_mode_e2e", "send_message_runtime_http", "health_check"},
+            "her/src/gateway_health.rs": {"unit", "onebot11_fallback_e2e", "dependency_recovery_e2e", "console_runtime_routes"},
+            "her/src/qq_login.rs": {"unit", "onebot11_fallback_e2e", "console_runtime_routes"},
+            "her/src/snowluma_heal.rs": {"unit", "onebot11_fallback_e2e", "dependency_recovery_e2e"},
+            "her/src/qq_tools.rs": {"unit", "mcp_core_e2e", "mcp_runtime", "harness_e2e", "console_mcp_two_instance_acceptance"},
+        }
+        for path, targets in expected.items():
+            got = set(mod.affected_targets([path], root=ROOT))
+            self.assertTrue(targets.issubset(got), f"{path}: expected {targets} in {got}")
+
+        win_direct = mod.affected_targets(["her/tests/onebot11_fallback_e2e.rs"], root=ROOT, windows_only=True)
+        self.assertEqual(win_direct, ["onebot11_fallback_e2e"])
+
+        split = mod.pack_batches(["chat_mode_e2e", "lifecycle_cli", "sticker_runtime_http", "unit"], max_minutes=18.0)
+        self.assertGreaterEqual(len(split), 2)
+        self.assertFalse(any("chat_mode_e2e" in b and "unit" in b for b in split), split)
+
     def test_pack_batches_splits_heavy_windows_sets_and_rejects_bad_limits(self):
         mod = load_module()
         self.assertEqual(mod.pack_batches([], max_minutes=25), [])

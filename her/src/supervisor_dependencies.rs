@@ -1486,6 +1486,9 @@ fn reconcile(
             }
         }
         let mut predecessors_ready = true;
+        // Anchor timer restoration for every dependency to one shared pass timestamp so a
+        // fixture clock advance right after an earlier dependency's checkpoint cannot skew later ones.
+        let pass_now = clock.now(context);
         for name in names(&cfg) {
             if blocked == Some(name) { continue; }
             if !same_desired(context, &desired) {
@@ -1501,7 +1504,7 @@ fn reconcile(
             let previous = states.clone();
             let fresh = !restored.contains(name);
             if fresh {
-                restore_timers(&mut states, name, clock.now(context));
+                restore_timers(&mut states, name, pass_now);
             }
             let ready =
                 prepare(context, &cfg, name, &mut states).and_then(|dependency| match dependency {

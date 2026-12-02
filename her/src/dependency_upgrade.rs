@@ -1,5 +1,6 @@
 //! Explicit dependency approvals, discovery and side-by-side upgrade transactions.
 //! Process operations use the dependency supervisor's ownership and launch gates.
+//! Compiled as `crate::supervisor_dependencies::upgrades` (unit test filter: `supervisor_dependencies::upgrades::`).
 use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

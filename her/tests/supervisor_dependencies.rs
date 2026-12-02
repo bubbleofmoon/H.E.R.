@@ -50,7 +50,20 @@ impl Owned {
         Self { child, identity }
     }
     fn stop(&mut self) {
-        let outcome = process_identity::kill_verified(&self.identity);
+        if self.child.try_wait().unwrap().is_some() {
+            return;
+        }
+        let mut outcome = process_identity::kill_verified(&self.identity);
+        if matches!(outcome, process_identity::KillOutcome::Unknown(_)) {
+            let exit_deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < exit_deadline {
+                if self.child.try_wait().unwrap().is_some() {
+                    outcome = process_identity::KillOutcome::Gone;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         assert!(
             matches!(
                 outcome,
