@@ -108,6 +108,7 @@ pub fn published_status(context: &RuntimeContext) -> Value {
 
 #[derive(Debug, Clone)]
 pub struct GatewayHealth {
+    pub gateway_kind: crate::onebot::GatewayKind,
     pub connected: bool,
     pub account_online: Option<bool>,
     pub good: Option<bool>,
@@ -129,6 +130,7 @@ pub enum Report {
 impl GatewayHealth {
     pub fn new() -> Self {
         Self {
+            gateway_kind: crate::onebot::GatewayKind::Snowluma,
             connected: false,
             account_online: None,
             good: None,
@@ -142,6 +144,7 @@ impl GatewayHealth {
     }
 
     pub fn configure(&mut self, cfg: &Value) {
+        self.gateway_kind = crate::onebot::GatewayKind::from_config(cfg);
         self.silence_warn_ms = crate::settings::GATEWAY_SILENCE_WARN.integer(cfg);
     }
 
@@ -152,10 +155,24 @@ impl GatewayHealth {
 
     pub fn note_good(&mut self, good: Option<bool>, source: &str, now_ms: i64) {
         let _ = now_ms;
-        if let Some(good) = good {
-            self.good = Some(good);
-            self.good_source = source.to_string();
-            self.good_error.clear();
+        self.note_status_ok(good, source);
+    }
+
+    pub fn note_status_ok(&mut self, good: Option<bool>, source: &str) {
+        match good {
+            Some(good) => {
+                self.good = Some(good);
+                self.good_source = source.to_string();
+                self.good_error.clear();
+            }
+            None if self.gateway_kind.is_onebot11()
+                && (source == "get_status" || self.good == Some(false)) =>
+            {
+                self.good = None;
+                self.good_source.clear();
+                self.good_error.clear();
+            }
+            None => {}
         }
     }
 
@@ -167,17 +184,28 @@ impl GatewayHealth {
         let ago = (self.last_packet_at > 0).then(|| now_ms - self.last_packet_at);
         let silent = self.last_packet_at > 0 && ago.is_some_and(|a| a > self.silence_warn_ms);
         let confirmed = self.good == Some(false);
+        let minutes = (ago.unwrap_or(0) as f64 / 60000.0).round() as i64;
         let hint = if confirmed {
-            Some("网关回报收消息链路异常（good=false），其内部挂钩未能收到客户端推送造成消息断流，并非桥接层自身故障。请打开网关运行目录查看报错细节（常见如队列滞留或进程扫描超时），如有必要请更新网关组件版本。".to_string())
+            if self.gateway_kind.is_onebot11() {
+                Some("OneBot v11 网关回报收消息链路异常（good=false），并非桥接层自身故障。请检查所配置的网关（如 NapCat / LLOneBot）运行日志与客户端连接状态。".to_string())
+            } else {
+                Some("网关回报收消息链路异常（good=false），其内部挂钩未能收到客户端推送造成消息断流，并非桥接层自身故障。请打开网关运行目录查看报错细节（常见如队列滞留或进程扫描超时），如有必要请更新网关组件版本。".to_string())
+            }
         } else if silent {
-            Some(format!(
-                "连接虽在但已有 {} 分钟未收到任何事件（包括每 30 秒的心跳包），SnowLuma 服务进程可能已卡死或退出，请直接检查 logs/snowluma-*.log。",
-                (ago.unwrap_or(0) as f64 / 60000.0).round() as i64
-            ))
+            if self.gateway_kind.is_onebot11() {
+                Some(format!(
+                    "连接虽在但已有 {minutes} 分钟未收到任何事件（包括心跳包），OneBot v11 网关服务可能已卡死或退出，请检查网关运行状态与日志。"
+                ))
+            } else {
+                Some(format!(
+                    "连接虽在但已有 {minutes} 分钟未收到任何事件（包括每 30 秒的心跳包），SnowLuma 服务进程可能已卡死或退出，请直接检查 logs/snowluma-*.log。"
+                ))
+            }
         } else {
             None
         };
         json!({
+            "gatewayKind": self.gateway_kind.as_str(),
             "connected": self.connected,
             "accountOnline": self.account_online,
             "good": self.good,
@@ -283,5 +311,48 @@ mod tests {
         assert_eq!(q.pop_front(), Some(1));
         assert_eq!(q.push_front(1), None, "a replay that failed again keeps its place");
         assert_eq!(q.pop_front(), Some(1));
+    }
+
+    #[test]
+    fn onebot11_mode_snapshot_reports_gateway_kind_and_generic_hints() {
+        let mut h = GatewayHealth::new();
+        h.configure(&json!({"gateway": {"kind": "onebot11"}}));
+        h.connected = true;
+        h.note_packet("meta_event/heartbeat", 1_000);
+        h.note_good(Some(false), "heartbeat", 2_000);
+        let bad_snap = h.snapshot(3_000);
+        assert_eq!(bad_snap["gatewayKind"], "onebot11");
+        let bad_hint = bad_snap["hint"].as_str().unwrap();
+        assert!(!bad_hint.contains("挂钩") && !bad_hint.contains("SnowLuma"), "{bad_hint}");
+        assert!(bad_hint.contains("OneBot v11"), "{bad_hint}");
+
+        h.note_good(Some(true), "get_status", 4_000);
+        let silent_snap = h.snapshot(12 * 60_000 + 1_000);
+        assert_eq!(silent_snap["silent"], true);
+        let silent_hint = silent_snap["hint"].as_str().unwrap();
+        assert!(!silent_hint.contains("SnowLuma") && !silent_hint.contains("logs/snowluma-"), "{silent_hint}");
+        assert!(silent_hint.contains("OneBot v11"), "{silent_hint}");
+    }
+
+    #[test]
+    fn onebot11_mode_omitted_good_clears_bad_state_and_error_and_recovers() {
+        for source in ["get_status", "heartbeat"] {
+            let mut h = GatewayHealth::new();
+            h.configure(&json!({"gateway": {"kind": "onebot11"}}));
+            h.connected = true;
+            h.note_packet("meta_event/heartbeat", 1_000);
+            h.note_good(Some(false), "heartbeat", 2_000);
+            h.note_poll_error("status 1404");
+            assert!(matches!(h.report(3_000), Report::Degraded(_)));
+
+            h.note_status_ok(None, source);
+            let snap = h.snapshot(4_000);
+            assert_eq!(snap["good"], Value::Null, "source={source}");
+            assert_eq!(snap["goodSource"], Value::Null, "source={source}");
+            assert_eq!(snap["goodError"], Value::Null, "source={source}");
+            assert_eq!(snap["degraded"], false, "source={source}");
+            assert_eq!(h.report(4_000), Report::Recovered, "source={source}");
+            assert_eq!(h.report(5_000), Report::Steady, "source={source}");
+        }
     }
 }

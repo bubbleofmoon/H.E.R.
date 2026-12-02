@@ -261,9 +261,17 @@ struct PrivateJob {
 }
 
 fn deliver_private(job: PrivateJob) -> bool {
+    let onebot = crate::console::media_onebot(&job.context, &job.cfg);
+    deliver_private_with(job, onebot)
+}
+
+fn deliver_private_with(
+    job: PrivateJob,
+    onebot: Result<crate::onebot::OneBot, String>,
+) -> bool {
     let PrivateJob {
         context,
-        cfg,
+        cfg: _,
         owner,
         body,
         key,
@@ -308,7 +316,7 @@ fn deliver_private(job: PrivateJob) -> bool {
             }
         }
     }
-    let outcome = crate::console::media_onebot(&context, &cfg)
+    let outcome = onebot
         .map_err(crate::onebot::SendError::NotCommitted)
         .and_then(|ob| ob.send_one_outcome(&crate::onebot::Target::Private(owner), &body, None, None).map(|_| ()));
     match &target {
@@ -738,5 +746,238 @@ mod tests {
         assert_eq!(owner_id(&json!({"ownerQQ": 0})), None);
         assert_eq!(owner_id(&json!({"ownerQQ": 9_007_199_254_740_992_u64})), None);
         assert_eq!(owner_id(&json!({"ownerQQ": " 424242 "})), Some(424242));
+    }
+
+    fn alert_test_context(tag: &str, cfg: &Value) -> (std::path::PathBuf, RuntimeContext) {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-alert-{tag}-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        (root, context)
+    }
+
+    #[test]
+    fn deliver_private_with_plain_alert_redacts_and_delivers_payload() {
+        use crate::onebot::{MemoryOneBot, MemoryReply, OneBot};
+        use serde_json::json;
+
+        let cfg = json!({"consoleToken": "synthetic-console-token-73", "ownerQQ": 8808});
+        let (root, context) = alert_test_context("plain", &cfg);
+        let mem = MemoryOneBot::new();
+        let body = prepare_body("alert failed token=synthetic-secret-xyz", |t| {
+            crate::activity::redact(&context, t)
+        });
+        assert!(body.contains("***"));
+        assert!(!body.contains("synthetic-secret-xyz"));
+
+        let delivered = deliver_private_with(
+            PrivateJob {
+                context: context.clone(),
+                cfg: cfg.clone(),
+                owner: 8808,
+                body: body.clone(),
+                key: "plain-ok".into(),
+                target: AlertTarget::Plain,
+            },
+            Ok(OneBot::in_memory(mem.clone())),
+        );
+        assert!(delivered);
+        let calls = mem.calls_for("send_private_msg");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["user_id"], 8808);
+        assert_eq!(calls[0]["message"][0]["data"]["text"], body);
+
+        mem.push_reply(
+            "send_private_msg",
+            MemoryReply::NotCommitted("token=leaked-gateway-secret".into()),
+        );
+        let failed = deliver_private_with(
+            PrivateJob {
+                context: context.clone(),
+                cfg,
+                owner: 8808,
+                body: "retry".into(),
+                key: "plain-err".into(),
+                target: AlertTarget::Plain,
+            },
+            Ok(OneBot::in_memory(mem.clone())),
+        );
+        assert!(!failed);
+        let records = crate::recovery_log::page(&context, &crate::run_record::Query::default())
+            .unwrap()
+            .records;
+        let err_record = records
+            .iter()
+            .find(|r| r.event == "owner-alert-plain-err")
+            .unwrap();
+        assert!(!err_record.reason.contains("leaked-gateway-secret"));
+        assert!(err_record.reason.contains("***"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deliver_private_with_gap_notice_tracks_ok_not_committed_and_unknown() {
+        use crate::inbound::{GapStatus, Journal};
+        use crate::onebot::{MemoryOneBot, MemoryReply, OneBot};
+        use serde_json::json;
+
+        let cfg = json!({"consoleToken": "synthetic-console-token-73", "ownerQQ": 8808});
+        let (root, context) = alert_test_context("gaps", &cfg);
+        let journal = Journal::open(&context).unwrap();
+        let make_claimed_gap = |from_ms: i64| -> i64 {
+            let id = journal.open_gap("group:1", from_ms, from_ms + 100, from_ms + 100).unwrap();
+            journal
+                .set_gap_result(id, GapStatus::Unrecovered, "test", "d", 0, from_ms + 100)
+                .unwrap();
+            assert!(journal.claim_gap_notice(&[id]).unwrap());
+            id
+        };
+        let gap_ok = make_claimed_gap(1_000);
+        let gap_not_committed = make_claimed_gap(2_000);
+        let gap_unknown = make_claimed_gap(3_000);
+
+        let mem = MemoryOneBot::new();
+        assert!(deliver_private_with(
+            PrivateJob {
+                context: context.clone(),
+                cfg: cfg.clone(),
+                owner: 8808,
+                body: "gap ok".into(),
+                key: "gap-ok".into(),
+                target: AlertTarget::Gaps(vec![gap_ok]),
+            },
+            Ok(OneBot::in_memory(mem.clone())),
+        ));
+
+        mem.push_reply(
+            "send_private_msg",
+            MemoryReply::NotCommitted("connect refused".into()),
+        );
+        assert!(!deliver_private_with(
+            PrivateJob {
+                context: context.clone(),
+                cfg: cfg.clone(),
+                owner: 8808,
+                body: "gap refused".into(),
+                key: "gap-refused".into(),
+                target: AlertTarget::Gaps(vec![gap_not_committed]),
+            },
+            Ok(OneBot::in_memory(mem.clone())),
+        ));
+
+        mem.push_reply(
+            "send_private_msg",
+            MemoryReply::TimeoutUnknown("read timed out".into()),
+        );
+        assert!(!deliver_private_with(
+            PrivateJob {
+                context: context.clone(),
+                cfg,
+                owner: 8808,
+                body: "gap unknown".into(),
+                key: "gap-unknown".into(),
+                target: AlertTarget::Gaps(vec![gap_unknown]),
+            },
+            Ok(OneBot::in_memory(mem.clone())),
+        ));
+
+        let gaps = journal.gaps().unwrap();
+        let by_id = |id: i64| gaps.iter().find(|g| g.id == id).unwrap();
+        assert_eq!(by_id(gap_ok).notice_state, "sent");
+        assert!(by_id(gap_ok).notified_ms > 0);
+        assert_eq!(by_id(gap_not_committed).notice_state, "pending");
+        assert_eq!(by_id(gap_not_committed).notified_ms, 0);
+        assert_eq!(by_id(gap_unknown).notice_state, "unknown");
+        assert_eq!(by_id(gap_unknown).notified_ms, 0);
+        let pending_ids: Vec<i64> = journal.unnotified_gaps().unwrap().into_iter().map(|g| g.id).collect();
+        assert_eq!(pending_ids, vec![gap_not_committed]);
+        assert_eq!(mem.count("send_private_msg"), 3);
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deliver_private_with_route_alert_releases_not_committed_and_retains_unknown() {
+        use crate::harness::route_health;
+        use crate::harness::routes;
+        use crate::onebot::{MemoryOneBot, MemoryReply, OneBot};
+        use serde_json::json;
+
+        let cfg = json!({
+            "consoleToken": "synthetic-console-token-73",
+            "ownerQQ": 8808,
+            "harness": { "routes": [{ "id": "primary-route", "model": "fixture-gpt-primary" }] }
+        });
+        let (root, context) = alert_test_context("route-alert", &cfg);
+        let chain = routes::chain(&cfg).unwrap();
+        route_health::observe(
+            &context,
+            &chain,
+            0,
+            route_health::Seen::Failed { class: "quota" },
+        );
+        let state_path = root.join("data").join(route_health::FILE);
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        let chain_hash = stored["chain"].as_str().unwrap().to_string();
+        let episode = stored["allFailed"]["n"].as_u64().unwrap();
+
+        let mem = MemoryOneBot::new();
+        mem.push_reply(
+            "send_private_msg",
+            MemoryReply::NotCommitted("connect refused".into()),
+        );
+        assert!(!deliver_private_with(
+            PrivateJob {
+                context: context.clone(),
+                cfg: cfg.clone(),
+                owner: 8808,
+                body: "routes down".into(),
+                key: "route-refused".into(),
+                target: AlertTarget::RouteAlert {
+                    chain_hash: chain_hash.clone(),
+                    episode,
+                },
+            },
+            Ok(OneBot::in_memory(mem.clone())),
+        ));
+        let after_refused: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(after_refused["allFailed"]["alerted"], false);
+        assert!(after_refused["allFailed"].get("claim").is_none());
+
+        mem.push_reply(
+            "send_private_msg",
+            MemoryReply::Unknown("socket closed".into()),
+        );
+        assert!(!deliver_private_with(
+            PrivateJob {
+                context: context.clone(),
+                cfg,
+                owner: 8808,
+                body: "routes down".into(),
+                key: "route-unknown".into(),
+                target: AlertTarget::RouteAlert {
+                    chain_hash: chain_hash.clone(),
+                    episode,
+                },
+            },
+            Ok(OneBot::in_memory(mem.clone())),
+        ));
+        let after_unknown: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(after_unknown["allFailed"]["alerted"], true);
+        assert!(!route_health::begin_alert_delivery(&context, &chain_hash, episode).unwrap());
+        assert_eq!(mem.count("send_private_msg"), 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

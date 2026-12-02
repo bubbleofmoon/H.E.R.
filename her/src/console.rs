@@ -7854,12 +7854,7 @@ fn onebot_for_runtime(
     context: &RuntimeContext,
     cfg: &Value,
 ) -> Result<crate::onebot::OneBot, String> {
-    let token = cfg
-        .get("snowluma")
-        .and_then(|s| s.get("accessToken"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
-        .to_string();
+    let token = crate::onebot::access_token_from_config(cfg);
     let url = context
         .dependency_url("onebot")
         .ok_or_else(|| "selected OneBot dependency is unavailable".to_string())?;

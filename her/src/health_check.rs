@@ -192,9 +192,11 @@ pub(crate) fn check_restore_candidate(root: &Path, deadline: Instant, permit: Op
         )
     });
     let mut snowluma = snowluma;
-    match crate::supervisor_dependencies::runnable_pin(&cfg, "snowluma") {
-        Ok(version) => snowluma.pinned_version = version,
-        Err(reason) => snowluma = Part::new(false, reason),
+    if crate::onebot::GatewayKind::from_config(&cfg).is_snowluma() {
+        match crate::supervisor_dependencies::runnable_pin(&cfg, "snowluma") {
+            Ok(version) => snowluma.pinned_version = version,
+            Err(reason) => snowluma = Part::new(false, reason),
+        }
     }
     if let Some(relay) = relay {
         parts.insert("relay", relay);
@@ -326,16 +328,37 @@ fn console_part(context: &RuntimeContext, cfg: &serde_json::Value, deadline: Ins
 }
 
 fn snowluma_part(context: &RuntimeContext, cfg: &serde_json::Value, deadline: Instant) -> Part {
-    match crate::dependency_watch::probe_status(context, cfg, Some(deadline)) {
-        Err(_) => Part::new(false, "SnowLuma get_status failed or timed out"),
-        Ok(body) if body["status"] != "ok" => Part::new(false, "SnowLuma get_status was refused"),
-        Ok(body) if body.pointer("/data/online").and_then(|v| v.as_bool()) != Some(true) => {
-            Part::new(false, "SnowLuma account is offline or unknown")
+    match crate::onebot::GatewayKind::from_config(cfg) {
+        crate::onebot::GatewayKind::Snowluma => {
+            match crate::dependency_watch::probe_status(context, cfg, Some(deadline)) {
+                Err(_) => Part::new(false, "SnowLuma get_status failed or timed out"),
+                Ok(body) if body["status"] != "ok" => {
+                    Part::new(false, "SnowLuma get_status was refused")
+                }
+                Ok(body) if body.pointer("/data/online").and_then(|v| v.as_bool()) != Some(true) => {
+                    Part::new(false, "SnowLuma account is offline or unknown")
+                }
+                Ok(body) if body.pointer("/data/good").and_then(|v| v.as_bool()) != Some(true) => {
+                    Part::new(false, "SnowLuma receive chain is unhealthy or unknown")
+                }
+                Ok(_) => Part::new(true, "SnowLuma is online with a healthy receive chain"),
+            }
         }
-        Ok(body) if body.pointer("/data/good").and_then(|v| v.as_bool()) != Some(true) => {
-            Part::new(false, "SnowLuma receive chain is unhealthy or unknown")
+        crate::onebot::GatewayKind::OneBot11 => {
+            match crate::dependency_watch::probe_status(context, cfg, Some(deadline)) {
+                Err(_) => Part::new(false, "OneBot v11 gateway get_status failed or timed out"),
+                Ok(body) if !crate::onebot::status_reply_ok(&body) => {
+                    Part::new(false, "OneBot v11 gateway get_status was refused")
+                }
+                Ok(body) if body.pointer("/data/online").and_then(|v| v.as_bool()) != Some(true) => {
+                    Part::new(false, "OneBot v11 gateway account is offline or unknown")
+                }
+                Ok(body) if body.pointer("/data/good").and_then(|v| v.as_bool()) == Some(false) => {
+                    Part::new(false, "OneBot v11 gateway receive chain is unhealthy")
+                }
+                Ok(_) => Part::new(true, "OneBot v11 gateway is online"),
+            }
         }
-        Ok(_) => Part::new(true, "SnowLuma is online with a healthy receive chain"),
     }
 }
 
@@ -662,5 +685,102 @@ mod tests {
             ["console", "desired", "snowluma", "supervisor"],
             "retired DSH health check must not report dsh or dshLogin parts: {verdict}"
         );
+    }
+
+    #[test]
+    fn onebot11_mode_accepts_omitted_good_and_skips_snowluma_pin_check() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let reply_payload = Arc::new(std::sync::Mutex::new(
+            json!({"status": "ok", "retcode": 0, "data": {"online": true}}),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let payload_ref = reply_payload.clone();
+        let stop_ref = stop.clone();
+        let worker = std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let body = payload_ref.lock().unwrap().to_string();
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-health-ob11-{}", crate::turn_ledger::mint_id(""))),
+        );
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data/logs", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "synthetic-health-token",
+            "consolePort": 1,
+            "gateway": {"kind": "onebot11", "accessToken": "tok"},
+            "dependencies": {"snowluma": {"version": "invalid-ignored-pin"}}
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string(),
+        )
+        .unwrap();
+
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let pass_omitted_good = snowluma_part(&context, &cfg, Instant::now() + Duration::from_secs(3));
+        assert_eq!(pass_omitted_good.verdict, "pass", "{}", pass_omitted_good.reason);
+        assert!(pass_omitted_good.reason.contains("OneBot v11"), "{}", pass_omitted_good.reason);
+
+        let full_verdict = check(&root, Instant::now() + Duration::from_secs(3));
+        assert_eq!(
+            full_verdict.parts["snowluma"].verdict, "pass",
+            "must skip invalid snowluma pin in onebot11 mode: {}",
+            full_verdict.parts["snowluma"].reason
+        );
+
+        *reply_payload.lock().unwrap() = json!({"status": "ok", "retcode": 0, "data": {"online": true, "good": false}});
+        let fail_good_false = snowluma_part(&context, &cfg, Instant::now() + Duration::from_secs(3));
+        assert_eq!(fail_good_false.verdict, "fail", "{}", fail_good_false.reason);
+
+        *reply_payload.lock().unwrap() = json!({"status": "ok", "retcode": null, "data": {"online": true}});
+        let pass_null_retcode = snowluma_part(&context, &cfg, Instant::now() + Duration::from_secs(3));
+        assert_eq!(pass_null_retcode.verdict, "pass", "{}", pass_null_retcode.reason);
+
+        *reply_payload.lock().unwrap() = json!({"status": "ok", "data": {"online": true}});
+        let pass_omitted_retcode = snowluma_part(&context, &cfg, Instant::now() + Duration::from_secs(3));
+        assert_eq!(pass_omitted_retcode.verdict, "pass", "{}", pass_omitted_retcode.reason);
+
+        *reply_payload.lock().unwrap() = json!({"status": "ok", "retcode": 1404, "data": {"online": true}});
+        let fail_nonzero_retcode = snowluma_part(&context, &cfg, Instant::now() + Duration::from_secs(3));
+        assert_eq!(fail_nonzero_retcode.verdict, "fail", "{}", fail_nonzero_retcode.reason);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = worker.join();
     }
 }

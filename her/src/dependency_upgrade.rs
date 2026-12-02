@@ -259,6 +259,17 @@ pub fn status(context: &RuntimeContext, cfg: &Value) -> Result<Value, String> {
     let state = read(context)?;
     let mut dependencies = json!({});
     for name in ["snowluma", "relay"] {
+        if name == "snowluma" && crate::onebot::GatewayKind::from_config(cfg).is_onebot11() {
+            dependencies[name] = json!({
+                "current": Value::Null,
+                "source": Value::Null,
+                "sourceUnavailable": "Gateway adapter is set to onebot11; SnowLuma release discovery and upgrades are inactive.",
+                "latest": Value::Null,
+                "available": Value::Null,
+                "error": Value::Null,
+            });
+            continue;
+        }
         let source = source(cfg, name)?;
         let current = pinned_version(cfg, name)?;
         let matches = source.is_some()
@@ -309,6 +320,9 @@ pub fn check(context: &RuntimeContext, cfg: &Value) -> Result<Value, String> {
     // approvals or a transaction's final result publication.
     let mut dependencies = json!({});
     for name in ["snowluma", "relay"] {
+        if name == "snowluma" && crate::onebot::GatewayKind::from_config(cfg).is_onebot11() {
+            continue;
+        }
         if cfg["dependencies"][name].is_null() {
             continue;
         }
@@ -341,6 +355,9 @@ pub fn approve(
     version: &str,
 ) -> Result<Value, String> {
     let name = name(raw)?;
+    if name == "snowluma" && crate::onebot::GatewayKind::from_config(cfg).is_onebot11() {
+        return Err("SnowLuma upgrades are disabled while gateway.kind is onebot11".into());
+    }
     let installation_path = context
         .resolve_path(
             RuntimeArea::Data,
@@ -1096,6 +1113,19 @@ pub(super) fn apply_pending(context: &RuntimeContext) -> Result<bool, String> {
         let Some(approval) = state.approval.take() else {
             return Ok(false);
         };
+        if approval.0 == "snowluma"
+            && context
+                .load_config()
+                .is_ok_and(|cfg| crate::onebot::GatewayKind::from_config(&cfg).is_onebot11())
+        {
+            state.result = json!({
+                "name": "snowluma",
+                "status": "failed",
+                "reason": "SnowLuma upgrades are disabled while gateway.kind is onebot11"
+            });
+            save(context, &state)?;
+            return Ok(true);
+        }
         let desired = DesiredStore::new(context.data_dir().join("lifecycle")).read();
         let desired = match desired {
             lifecycle::DesiredRead::Absent => None,
@@ -1223,6 +1253,9 @@ fn deliver_alert(context: &RuntimeContext) -> Result<(), String> {
 }
 fn notify_available(context: &RuntimeContext) -> Result<(), String> {
     let cfg = context.load_config().map_err(str::to_string)?;
+    if crate::onebot::GatewayKind::from_config(&cfg).is_onebot11() {
+        return Ok(());
+    }
     if crate::admin_alert::owner_id(&cfg).is_none() {
         return Ok(());
     }
@@ -1620,6 +1653,9 @@ fn validate_cli_snowluma_target(
     version: &str,
 ) -> Result<(Value, String), String> {
     let cfg = context.load_config().map_err(str::to_string)?;
+    if crate::onebot::GatewayKind::from_config(&cfg).is_onebot11() {
+        return Err("SnowLuma upgrades are disabled while gateway.kind is onebot11".into());
+    }
     if !cfg["dependencies"]["snowluma"].is_object() {
         return Err("dependencies.snowluma must be configured as an object".into());
     }
@@ -1635,6 +1671,10 @@ fn execute_cli_upgrade(
     context: &RuntimeContext,
     source: CliUpgradeSource,
 ) -> Result<Value, String> {
+    let initial_cfg = context.load_config().map_err(str::to_string)?;
+    if crate::onebot::GatewayKind::from_config(&initial_cfg).is_onebot11() {
+        return Err("SnowLuma upgrades are disabled while gateway.kind is onebot11".into());
+    }
     let (archive_path, digest, version) = match source {
         CliUpgradeSource::FromDir(dir) => resolve_from_dir(&dir)?,
         CliUpgradeSource::Archive {
@@ -2476,5 +2516,141 @@ mod dependency_upgrade_tests {
         assert_eq!(err, "another release installation or restore is running");
         assert!(started.elapsed() >= Duration::from_millis(450));
         drop(held);
+    }
+
+    #[test]
+    fn onebot11_mode_disables_snowluma_upgrade_status_check_and_approve() {
+        let root = unique_temp("onebot11-upgrade-disabled");
+        let fixture = crate::runtime::tests::runtime_fixture(
+            root,
+            &json!({
+                "consoleToken": "fixture-console",
+                "gateway": {"kind": "onebot11"},
+                "update": {"policy": "notify"},
+                "dependencies": {
+                    "snowluma": {
+                        "version": "1.14.22",
+                        "feedUrl": "http://127.0.0.1:1/releases",
+                        "program": "C:/node.exe",
+                        "script": "C:/snow/index.mjs",
+                        "workingDirectory": "C:/snow"
+                    }
+                }
+            }),
+            &json!({"onebot":"http://127.0.0.1:1","dsh":"http://127.0.0.1:2","model":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let cfg = context.load_config().unwrap();
+
+        let st = status(&context, &cfg).unwrap();
+        assert_eq!(st["dependencies"]["snowluma"]["source"], Value::Null);
+        assert_eq!(st["dependencies"]["snowluma"]["current"], Value::Null);
+        assert_eq!(
+            st["dependencies"]["snowluma"]["sourceUnavailable"],
+            "Gateway adapter is set to onebot11; SnowLuma release discovery and upgrades are inactive."
+        );
+
+        let checked = check(&context, &cfg).unwrap();
+        assert_eq!(checked["dependencies"]["snowluma"]["error"], Value::Null);
+
+        let err = approve(&context, &cfg, "snowluma", "1.14.23").unwrap_err();
+        assert_eq!(err, "SnowLuma upgrades are disabled while gateway.kind is onebot11");
+
+        let cli_err = execute_cli_upgrade(
+            &context,
+            CliUpgradeSource::FromDir(context.runtime_root().to_path_buf()),
+        )
+        .unwrap_err();
+        assert_eq!(cli_err, "SnowLuma upgrades are disabled while gateway.kind is onebot11");
+    }
+
+    #[test]
+    fn onebot11_mode_skips_notify_available_and_clears_stale_snowluma_approval() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits_ref = hits.clone();
+        let stop_ref = stop.clone();
+        let worker = std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        hits_ref.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = unique_temp("onebot11-notify-apply-skip");
+        let fixture = crate::runtime::tests::runtime_fixture(
+            root,
+            &json!({
+                "consoleToken": "fixture-console",
+                "ownerQQ": 12345,
+                "gateway": {"kind": "onebot11", "accessToken": "tok"},
+                "update": {"policy": "notify"},
+                "dependencies": {
+                    "snowluma": {
+                        "version": "1.14.22",
+                        "feedUrl": "http://127.0.0.1:1/releases",
+                        "program": "C:/node.exe",
+                        "script": "C:/snow/index.mjs",
+                        "workingDirectory": "C:/snow"
+                    }
+                }
+            }),
+            &json!({"onebot": format!("http://127.0.0.1:{port}"), "dsh": "http://127.0.0.1:2", "model": "http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let cfg = context.load_config().unwrap();
+        let candidate = Candidate {
+            version: "1.14.23".into(),
+            source: "http://127.0.0.1:1/releases".into(),
+            configuration: cfg["dependencies"]["snowluma"].clone(),
+            directory: cfg["dependencies"]["directory"].clone(),
+            current: "1.14.22".into(),
+            archive: Some("http://127.0.0.1:1/SnowLuma-v1.14.23-win-x64.zip".into()),
+            local_archive: None,
+            digest: Some("0".repeat(64)),
+        };
+        let state = State {
+            configuration: cfg["dependencies"].clone(),
+            dependencies: json!({"snowluma": {"candidate": candidate}}),
+            approval: Some(("snowluma".into(), candidate)),
+            ..State::default()
+        };
+        save(&context, &state).unwrap();
+
+        notify_available(&context).unwrap();
+        let after_notify = read(&context).unwrap();
+        assert!(after_notify.notified.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        assert!(apply_pending(&context).unwrap());
+        let after_apply = read(&context).unwrap();
+        assert!(after_apply.approval.is_none());
+        assert!(after_apply.transaction.is_none());
+        assert_eq!(
+            after_apply.result,
+            json!({
+                "name": "snowluma",
+                "status": "failed",
+                "reason": "SnowLuma upgrades are disabled while gateway.kind is onebot11"
+            })
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = worker.join();
     }
 }

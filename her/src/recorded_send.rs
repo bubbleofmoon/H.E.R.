@@ -657,71 +657,21 @@ mod tests {
             "message": [{"type": "text", "data": {"text": "same"}}]})
     }
 
-    /// A gateway that answers login (user 10001) and one history read with `messages`, then stops.
-    fn history_gateway(messages: Value) -> (OneBot, std::thread::JoinHandle<Vec<String>>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let ob = OneBot::new(
-            &format!("http://{}", listener.local_addr().unwrap()),
-            String::new(),
+    /// A gateway that answers login (user 10001) and history reads with `messages`.
+    fn history_gateway(messages: Value) -> (OneBot, std::sync::Arc<crate::onebot::MemoryOneBot>) {
+        let mem = crate::onebot::MemoryOneBot::new();
+        mem.set_default_reply(
+            "get_group_msg_history",
+            crate::onebot::MemoryReply::Ok(json!({ "messages": messages })),
         );
-        let worker = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut paths = Vec::new();
-            while paths.len() < 2 && std::time::Instant::now() < deadline {
-                let stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(e) => panic!("{e}"),
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                    .unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut request_line = String::new();
-                reader.read_line(&mut request_line).unwrap();
-                let path = request_line
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("")
-                    .to_string();
-                let mut length = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" || line.is_empty() {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':') {
-                        if name.eq_ignore_ascii_case("content-length") {
-                            length = value.trim().parse().unwrap();
-                        }
-                    }
-                }
-                let mut body = vec![0u8; length];
-                reader.read_exact(&mut body).unwrap();
-                paths.push(path.clone());
-                let reply = match path.as_str() {
-                    "/get_login_info" => json!({"status": "ok", "retcode": 0, "data": {"user_id": 10001}}),
-                    "/get_group_msg_history" => json!({"status": "ok", "retcode": 0, "data": {"messages": messages.clone()}}),
-                    _ => json!({"status": "failed", "retcode": 1404}),
-                }
-                .to_string();
-                write!(
-                    reader.get_mut(),
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                    reply.len()
-                )
-                .unwrap();
-            }
-            paths
-        });
-        (ob, worker)
+        (OneBot::in_memory(mem.clone()), mem)
+    }
+
+    fn gateway_paths(mem: &crate::onebot::MemoryOneBot) -> Vec<String> {
+        mem.calls()
+            .into_iter()
+            .map(|call| format!("/{}", call.action))
+            .collect()
     }
 
     fn same_text_intent(
@@ -741,7 +691,7 @@ mod tests {
     #[test]
     fn an_earlier_confirmation_in_the_same_qq_second_claims_its_message() {
         let (root, context) = root("her-recorded-claim-a-");
-        let (ob, gateway) = history_gateway(json!([same_text(11, 1000)]));
+        let (ob, mem) = history_gateway(json!([same_text(11, 1000)]));
         let history = History {
             ob: &ob,
             kind: "group",
@@ -775,7 +725,7 @@ mod tests {
             Proof::Text("same"),
             &[],
         );
-        let paths = gateway.join().unwrap();
+        let paths = gateway_paths(&mem);
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             second.state,
@@ -787,7 +737,7 @@ mod tests {
     #[test]
     fn a_confirmation_without_a_message_id_leaves_a_later_unknown_unproven() {
         let (root, context) = root("her-recorded-claim-b-");
-        let (ob, gateway) = history_gateway(json!([same_text(11, 1000)]));
+        let (ob, mem) = history_gateway(json!([same_text(11, 1000)]));
         let history = History {
             ob: &ob,
             kind: "group",
@@ -821,7 +771,7 @@ mod tests {
             Proof::Text("same"),
             &[],
         );
-        let paths = gateway.join().unwrap();
+        let paths = gateway_paths(&mem);
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             second.state,
@@ -833,7 +783,7 @@ mod tests {
     #[test]
     fn two_own_matching_messages_after_the_attempt_prove_nothing() {
         let (root, context) = root("her-recorded-several-");
-        let (ob, gateway) = history_gateway(json!([same_text(21, 1000), same_text(22, 1000)]));
+        let (ob, mem) = history_gateway(json!([same_text(21, 1000), same_text(22, 1000)]));
         let history = History {
             ob: &ob,
             kind: "group",
@@ -849,7 +799,7 @@ mod tests {
             Proof::Text("same"),
             &[],
         );
-        let paths = gateway.join().unwrap();
+        let paths = gateway_paths(&mem);
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             settled.state,
@@ -861,7 +811,7 @@ mod tests {
     #[test]
     fn an_unreadable_outbox_proves_nothing() {
         let (root, context) = root("her-recorded-unreadable-");
-        let (ob, gateway) = history_gateway(json!([same_text(11, 1000)]));
+        let (ob, mem) = history_gateway(json!([same_text(11, 1000)]));
         let history = History {
             ob: &ob,
             kind: "group",
@@ -883,7 +833,7 @@ mod tests {
             Proof::Text("same"),
             &[],
         );
-        let paths = gateway.join().unwrap();
+        let paths = gateway_paths(&mem);
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             settled.state,
@@ -900,7 +850,7 @@ mod tests {
     fn a_confirmation_eleven_minutes_old_still_claims_its_message() {
         let (root, context) = root("her-recorded-skew-");
         // The gateway clock runs ahead: its history message is dated at B's attempt second.
-        let (ob, gateway) = history_gateway(json!([same_text(11, 1000)]));
+        let (ob, mem) = history_gateway(json!([same_text(11, 1000)]));
         let history = History {
             ob: &ob,
             kind: "group",
@@ -927,7 +877,7 @@ mod tests {
             Proof::Text("same"),
             &[],
         );
-        let paths = gateway.join().unwrap();
+        let paths = gateway_paths(&mem);
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(settled.state, ItemState::Unknown, "batch A's confirmation of message 11 is older than ten minutes but still claims it: {paths:?}");
     }
@@ -935,7 +885,7 @@ mod tests {
     #[test]
     fn another_unresolved_send_in_the_last_day_blocks_history_proof() {
         let (root, context) = root("her-recorded-competing-");
-        let (ob, gateway) = history_gateway(json!([same_text(11, 1000)]));
+        let (ob, mem) = history_gateway(json!([same_text(11, 1000)]));
         let history = History {
             ob: &ob,
             kind: "group",
@@ -963,7 +913,7 @@ mod tests {
             Proof::Text("same"),
             &[],
         );
-        let paths = gateway.join().unwrap();
+        let paths = gateway_paths(&mem);
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             settled.state,
@@ -975,7 +925,7 @@ mod tests {
     #[test]
     fn an_unresolved_send_older_than_a_day_does_not_block_proof() {
         let (root, context) = root("her-recorded-stale-");
-        let (ob, gateway) = history_gateway(json!([same_text(12, 100_000_000)]));
+        let (ob, mem) = history_gateway(json!([same_text(12, 100_000_000)]));
         let history = History {
             ob: &ob,
             kind: "group",
@@ -998,7 +948,7 @@ mod tests {
             Proof::Text("same"),
             &[],
         );
-        let paths = gateway.join().unwrap();
+        let paths = gateway_paths(&mem);
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             settled.state,
@@ -1008,5 +958,90 @@ mod tests {
             },
             "{paths:?}"
         );
+    }
+
+    #[test]
+    fn in_memory_onebot_send_covers_confirmed_refusal_mute_and_history_verification() {
+        use crate::onebot::{is_mute_refusal, MemoryOneBot, MemoryReply, Target};
+        let (root, context) = root("her-recorded-mem-");
+        let mem = MemoryOneBot::new();
+        let ob = OneBot::in_memory(mem.clone());
+        let history = History {
+            ob: &ob,
+            kind: "group",
+            id_s: "1",
+        };
+        let target = Target::Group(1);
+
+        let batch = Recorded::begin(
+            &context,
+            clock_far,
+            100_000_000_000,
+            json!({"key": "group:1", "epoch": "e", "messages": ["ok", "refused", "muted", "same"]}),
+        )
+        .unwrap();
+
+        // 0. Confirmed send via MemoryOneBot default incrementing message_id (91000).
+        let at0 = batch.attempt(0, None).unwrap();
+        let outcome0 = ob.send_one_outcome(&target, "ok", None, None);
+        let s0 = batch.settle(0, at0, outcome0, &history, Proof::Text("ok"), &[]);
+        assert_eq!(
+            s0.state,
+            ItemState::Confirmed {
+                message_id: Some(91000),
+                verified: false,
+            }
+        );
+
+        // 1. Definite NotCommitted refusal (retcode 1404).
+        mem.push_reply(
+            "send_group_msg",
+            MemoryReply::Envelope(json!({"status": "failed", "retcode": 1404, "wording": "unknown action"})),
+        );
+        let at1 = batch.attempt(1, None).unwrap();
+        let outcome1 = ob.send_one_outcome(&target, "refused", None, None);
+        assert!(matches!(outcome1, Err(SendError::NotCommitted(_))));
+        let s1 = batch.settle(1, at1, outcome1, &history, Proof::Text("refused"), &[]);
+        assert_eq!(s1.state, ItemState::NotCommitted);
+
+        // 2. Definite NotCommitted group-mute refusal (retcode 100 + result=120).
+        mem.push_reply(
+            "send_group_msg",
+            MemoryReply::Envelope(json!({"status": "failed", "retcode": 100, "message": "sendMsg failed: result=120"})),
+        );
+        let at2 = batch.attempt(2, None).unwrap();
+        let outcome2 = ob.send_one_outcome(&target, "muted", None, None);
+        match &outcome2 {
+            Err(SendError::NotCommitted(msg)) => assert!(is_mute_refusal(msg), "{msg}"),
+            other => panic!("expected mute NotCommitted, got {other:?}"),
+        }
+        let s2 = batch.settle(2, at2, outcome2, &history, Proof::Text("muted"), &[]);
+        assert_eq!(s2.state, ItemState::NotCommitted);
+
+        // 3. Unknown outcome verified against in-memory group history.
+        mem.push_reply(
+            "send_group_msg",
+            MemoryReply::TimeoutUnknown("read timed out".into()),
+        );
+        mem.set_default_reply(
+            "get_group_msg_history",
+            MemoryReply::Ok(json!({ "messages": [same_text(91500, 100_000_000)] })),
+        );
+        let at3 = batch.attempt(3, None).unwrap();
+        let outcome3 = ob.send_one_outcome(&target, "same", None, None);
+        assert!(matches!(outcome3, Err(SendError::Unknown(_))));
+        let s3 = batch.settle(3, at3, outcome3, &history, Proof::Text("same"), &[]);
+        assert_eq!(
+            s3.state,
+            ItemState::Confirmed {
+                message_id: Some(91500),
+                verified: true,
+            }
+        );
+
+        assert_eq!(mem.count("send_group_msg"), 4);
+        assert_eq!(mem.count("get_login_info"), 1);
+        assert_eq!(mem.count("get_group_msg_history"), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

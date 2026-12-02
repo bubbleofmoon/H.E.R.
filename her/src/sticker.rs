@@ -464,12 +464,7 @@ pub fn sync_with_runtime(
         .dependency_url("onebot")
         .ok_or_else(|| "runtime OneBot dependency is unavailable".to_string())?
         .to_string();
-    let token = cfg
-        .get("snowluma")
-        .and_then(|value| value.get("accessToken"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let token = crate::onebot::access_token_from_config(cfg);
     let onebot = crate::onebot::OneBot::try_new_url(&http_url, token)?;
     sync_for_runtime(context, &onebot, cfg)
 }

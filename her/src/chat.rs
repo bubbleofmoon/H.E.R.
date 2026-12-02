@@ -994,7 +994,7 @@ pub struct Hub {
 
 pub(crate) fn onebot_of(context: &RuntimeContext, cfg: &Value) -> Result<OneBot, String> {
     let url = context.dependency_url("onebot").ok_or_else(|| "runtime OneBot dependency is unavailable".to_string())?;
-    let token = cfg.pointer("/snowluma/accessToken").and_then(Value::as_str).unwrap_or("").to_string();
+    let token = crate::onebot::access_token_from_config(cfg);
     OneBot::try_new_url(url, token)
 }
 
@@ -1749,8 +1749,6 @@ mod tests {
     }
     #[test]
     fn hf123_chat_confirmation_append_failure_is_reported_and_stops_remaining_parts() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
         let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
             "her-hf123-confirm-{}", crate::turn_ledger::mint_id("")
         )));
@@ -1761,50 +1759,21 @@ mod tests {
         std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
         std::fs::write(root.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let ob = OneBot::new(&format!("http://{}", listener.local_addr().unwrap()), String::new());
+        let mem = crate::onebot::MemoryOneBot::new();
         let data = root.join("data");
-        let worker = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let mut count = 0;
-            while std::time::Instant::now() < deadline {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(pair) => pair,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(e) => panic!("{e}"),
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                let mut bytes = Vec::new();
-                let mut buf = [0u8; 4096];
-                loop {
-                    let n = stream.read(&mut buf).unwrap();
-                    assert!(n > 0);
-                    bytes.extend_from_slice(&buf[..n]);
-                    if let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
-                        let headers = String::from_utf8_lossy(&bytes[..end]);
-                        let length: usize = headers.lines().find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
-                        }).unwrap();
-                        if bytes.len() >= end + 4 + length { break; }
-                    }
-                }
-                count += 1;
-                if count == 1 {
-                    // Fail persistence after the first attempt has become durable.
-                    std::fs::rename(data.join("send-outbox.jsonl"), data.join("saved-outbox.jsonl")).unwrap();
-                    std::fs::create_dir(data.join("send-outbox.jsonl")).unwrap();
-                }
-                let body = r#"{"status":"ok","retcode":0,"data":{"message_id":123}}"#;
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let send_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let send_count_hook = send_count.clone();
+        mem.set_hook(move |action, _params| {
+            if action == "send_group_msg"
+                && send_count_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                // Fail persistence after the first attempt has become durable.
+                std::fs::rename(data.join("send-outbox.jsonl"), data.join("saved-outbox.jsonl")).unwrap();
+                std::fs::create_dir(data.join("send-outbox.jsonl")).unwrap();
             }
-            count
+            None
         });
+        let ob = OneBot::in_memory(mem.clone());
         let text = "x".repeat(QQ_PART_LIMIT + 10);
         let guard_calls = std::cell::Cell::new(0);
         let guard_data = root.join("data");
@@ -1820,7 +1789,7 @@ mod tests {
             Ok(())
         };
         let report = send_recorded(&context, &ob, "group:42", "chat", "reply", &text, 0, &guard);
-        let sends = worker.join().unwrap();
+        let sends = mem.count("send_group_msg");
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(report.parts, 2);
         assert!(report.error.as_deref().is_some_and(|e| e.contains("确认") && e.contains("记录")), "{report:?}");
@@ -1838,49 +1807,21 @@ mod tests {
 
 
     /// A gateway that loses every send reply and answers login and group history (issue #70).
-    fn issue70_gateway(history: Value) -> (OneBot, std::thread::JoinHandle<Vec<String>>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let ob = OneBot::new(&format!("http://{}", listener.local_addr().unwrap()), String::new());
-        let worker = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut paths = Vec::new();
-            while paths.len() < 4 && Instant::now() < deadline {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(pair) => pair,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => { std::thread::sleep(Duration::from_millis(10)); continue; }
-                    Err(e) => panic!("{e}"),
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                let (mut bytes, mut buf) = (Vec::new(), [0u8; 4096]);
-                let head = loop {
-                    let n = stream.read(&mut buf).unwrap();
-                    assert!(n > 0);
-                    bytes.extend_from_slice(&buf[..n]);
-                    if let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&bytes[..end]).to_string();
-                        let length: usize = head.lines().find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
-                        }).unwrap_or(0);
-                        if bytes.len() >= end + 4 + length { break head; }
-                    }
-                };
-                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                paths.push(path.clone());
-                let body = match path.as_str() {
-                    "/send_group_msg" => continue, // receipt lost: close without a reply
-                    "/get_login_info" => json!({"status":"ok","retcode":0,"data":{"user_id":10001}}),
-                    "/get_group_msg_history" => json!({"status":"ok","retcode":0,"data":{"messages":history.clone()}}),
-                    _ => json!({"status":"failed","retcode":1404}),
-                }.to_string();
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            }
-            paths
-        });
-        (ob, worker)
+    fn issue70_gateway(history: Value) -> (OneBot, std::sync::Arc<crate::onebot::MemoryOneBot>) {
+        let mem = crate::onebot::MemoryOneBot::new();
+        mem.set_default_reply(
+            "send_group_msg",
+            crate::onebot::MemoryReply::Unknown("receipt lost".into()),
+        );
+        mem.set_default_reply(
+            "get_group_msg_history",
+            crate::onebot::MemoryReply::Ok(json!({ "messages": history })),
+        );
+        (OneBot::in_memory(mem.clone()), mem)
+    }
+
+    fn issue70_paths(mem: &crate::onebot::MemoryOneBot) -> Vec<String> {
+        mem.calls().into_iter().map(|call| format!("/{}", call.action)).collect()
     }
 
     fn issue70_root(tag: &str) -> (std::path::PathBuf, RuntimeContext) {
@@ -1896,10 +1837,10 @@ mod tests {
     #[test]
     fn issue70_chat_unknown_part_is_checked_against_history_and_never_resent() {
         let (root, context) = issue70_root("unproven");
-        let (ob, gateway) = issue70_gateway(json!([]));
+        let (ob, mem) = issue70_gateway(json!([]));
         let guard = || -> Result<(), String> { Ok(()) };
         let report = send_recorded(&context, &ob, "group:42", "chat", "reply", "未证实", 0, &guard);
-        let paths = gateway.join().unwrap();
+        let paths = issue70_paths(&mem);
         let kinds: Vec<String> = crate::send_outbox::read_records(&context).unwrap().iter().filter_map(|r| r["k"].as_str().map(str::to_string)).collect();
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(paths.iter().filter(|p| *p == "/send_group_msg").count(), 1, "an unknown part is never re-sent: {paths:?}");
@@ -1913,11 +1854,11 @@ mod tests {
     fn issue70_chat_unknown_part_proven_by_history_is_confirmed_as_verified() {
         let (root, context) = issue70_root("proven");
         let at = crate::parity_clock::now_ms() / 1000 + 5;
-        let (ob, gateway) = issue70_gateway(json!([{ "message_id": 4242, "time": at, "sender": {"user_id": 10001},
+        let (ob, mem) = issue70_gateway(json!([{ "message_id": 4242, "time": at, "sender": {"user_id": 10001},
             "message": [{"type": "text", "data": {"text": "已送达"}}] }]));
         let guard = || -> Result<(), String> { Ok(()) };
         let report = send_recorded(&context, &ob, "group:42", "chat", "reply", "已送达", 0, &guard);
-        let paths = gateway.join().unwrap();
+        let paths = issue70_paths(&mem);
         let records = crate::send_outbox::read_records(&context).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(paths.iter().filter(|p| *p == "/send_group_msg").count(), 1, "{paths:?}");

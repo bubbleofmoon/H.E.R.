@@ -33,17 +33,26 @@ pub fn note_frame(post_type: &str, meta_event_type: &str, status: Option<&Value>
 
 fn edge_report(context: &RuntimeContext, cfg: &Value) {
     let now = crate::parity_clock::now_ms();
-    match gateway_health::with(|h| h.report(now)) {
+    let report = gateway_health::with(|h| h.report(now));
+    edge_report_for(context, cfg, report);
+}
+
+fn edge_report_for(context: &RuntimeContext, cfg: &Value, report: Report) {
+    let (label, component, key_prefix) = match crate::onebot::GatewayKind::from_config(cfg) {
+        crate::onebot::GatewayKind::OneBot11 => ("OneBot v11 网关", Component::Onebot, "gateway"),
+        crate::onebot::GatewayKind::Snowluma => ("SnowLuma 网关", Component::Snowluma, "snowluma"),
+    };
+    match report {
         Report::Steady => {}
         Report::Degraded(hint) => {
-            crate::safe_println!("[health] ⚠️ 网关依赖汇报异常状态：{hint}");
-            recovery_log::record(context, Trigger::Timer, Component::Snowluma, "degraded", Outcome::Failed, &hint);
-            crate::admin_alert::notify_notice(context, cfg, &format!("SnowLuma 上游不健康：{hint}"), "snowluma-degraded");
+            crate::safe_println!("[health] ⚠️ {label}汇报异常状态：{hint}");
+            recovery_log::record(context, Trigger::Timer, component, "degraded", Outcome::Failed, &hint);
+            crate::admin_alert::notify_notice(context, cfg, &format!("{label}上游不健康：{hint}"), &format!("{key_prefix}-degraded"));
         }
         Report::Recovered => {
-            crate::safe_println!("[health] ✅ SnowLuma 网关事件流恢复正常（good 非 false 且心跳/事件可达）");
-            recovery_log::record(context, Trigger::Recovery, Component::Snowluma, "recovered", Outcome::Ok, "receive chain healthy again");
-            crate::admin_alert::notify_notice(context, cfg, "SnowLuma 网关接收链路已恢复", "snowluma-recovered");
+            crate::safe_println!("[health] ✅ {label}事件流恢复正常（good 非 false 且心跳/事件可达）");
+            recovery_log::record(context, Trigger::Recovery, component, "recovered", Outcome::Ok, "receive chain healthy again");
+            crate::admin_alert::notify_notice(context, cfg, &format!("{label}接收链路已恢复"), &format!("{key_prefix}-recovered"));
         }
     }
 }
@@ -59,20 +68,29 @@ pub(crate) fn probe_status(context: &RuntimeContext, cfg: &Value, deadline: Opti
     })
 }
 
+fn poll_error_message(body: &Value) -> String {
+    if let Some(wording) = body.get("wording").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return format!("status {wording}");
+    }
+    if let Some(retcode) = body.get("retcode").filter(|v| !v.is_null() && v.as_i64() != Some(0)) {
+        return format!("retcode {retcode}");
+    }
+    format!(
+        "status {}",
+        body.get("status").and_then(Value::as_str).unwrap_or("?")
+    )
+}
+
 fn poll_status(context: &RuntimeContext, cfg: &Value) {
     let result = probe_status(context, cfg, None);
-    let now = crate::parity_clock::now_ms();
     gateway_health::with(|h| match &result {
-        Ok(body) if body.get("status").and_then(Value::as_str) == Some("ok") => {
-            h.note_good(body.pointer("/data/good").and_then(Value::as_bool), "get_status", now);
+        Ok(body) if crate::onebot::status_reply_ok(body) => {
+            h.note_status_ok(body.pointer("/data/good").and_then(Value::as_bool), "get_status");
             if let Some(online) = body.pointer("/data/online").and_then(Value::as_bool) {
                 h.account_online = Some(online);
             }
         }
-        Ok(body) => h.note_poll_error(&format!(
-            "status {}",
-            body.get("wording").and_then(Value::as_str).unwrap_or_else(|| body.get("status").and_then(Value::as_str).unwrap_or("?"))
-        )),
+        Ok(body) => h.note_poll_error(&poll_error_message(body)),
         Err(error) => h.note_poll_error(error),
     });
 }
@@ -112,6 +130,9 @@ pub async fn adopt_heal(
     http_token: &mut Option<String>,
     cfg_raw: &mut Value,
 ) -> bool {
+    if crate::onebot::GatewayKind::from_config(cfg_raw).is_onebot11() {
+        return false;
+    }
     if !throttle.allow(crate::parity_clock::now_ms()) {
         return false;
     }
@@ -791,13 +812,133 @@ mod tests {
         assert!(!text.contains("稍后自动重试"), "{text}");
     }
 
+    static HEALTH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_heartbeat_carries_the_gateways_own_receive_verdict() {
+        let _guard = HEALTH_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        gateway_health::with(|h| *h = gateway_health::GatewayHealth::new());
         note_frame("meta_event", "heartbeat", Some(&json!({"online": true, "good": false})));
         let snap = gateway_health::snapshot_json(crate::parity_clock::now_ms());
         assert_eq!(snap["good"], false);
         assert_eq!(snap["goodSource"], "heartbeat");
         assert_eq!(snap["lastPacketKind"], "meta_event/heartbeat");
         gateway_health::with(|h| *h = gateway_health::GatewayHealth::new());
+    }
+
+    #[test]
+    fn poll_status_rejects_nonzero_retcode_and_recovers_onebot11_without_good() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+
+        let _guard = HEALTH_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        gateway_health::with(|h| *h = gateway_health::GatewayHealth::new());
+
+        let reply_payload = Arc::new(Mutex::new(json!({"status": "ok", "retcode": 1404, "data": {"online": true}})));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let payload_ref = reply_payload.clone();
+        let stop_ref = stop.clone();
+        let worker = std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let body = payload_ref.lock().unwrap().to_string();
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = gap_root("poll-status-ob11");
+        let cfg = json!({
+            "consoleToken": "fixture-token-abcdefghij",
+            "gateway": {"kind": "onebot11", "accessToken": "tok"}
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":format!("http://127.0.0.1:{port}")}).to_string(),
+        ).unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+
+        gateway_health::with(|h| {
+            h.configure(&cfg);
+            h.connected = true;
+            h.note_good(Some(false), "heartbeat", 1_000);
+            assert!(matches!(h.report(2_000), Report::Degraded(_)));
+        });
+
+        poll_status(&context, &cfg);
+        let after_err = gateway_health::snapshot_json(3_000);
+        assert_eq!(after_err["good"], false);
+        assert!(after_err["goodError"].as_str().unwrap_or("").contains("1404"), "{after_err}");
+
+        *reply_payload.lock().unwrap() = json!({"status": "ok", "retcode": 0, "data": {"online": true}});
+        poll_status(&context, &cfg);
+        let after_ok = gateway_health::snapshot_json(4_000);
+        assert_eq!(after_ok["good"], Value::Null, "{after_ok}");
+        assert_eq!(after_ok["goodError"], Value::Null, "{after_ok}");
+        assert_eq!(after_ok["accountOnline"], true, "{after_ok}");
+        assert_eq!(gateway_health::with(|h| h.report(4_000)), Report::Recovered);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = worker.join();
+        gateway_health::with(|h| *h = gateway_health::GatewayHealth::new());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn onebot11_mode_edge_report_uses_onebot_component_and_adopt_heal_skips_throttle() {
+        let root = gap_root("ob11-watch");
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let mut cfg = json!({"gateway": {"kind": "onebot11"}});
+        edge_report_for(&context, &cfg, Report::Degraded("OneBot v11 网关异常".into()));
+        edge_report_for(&context, &cfg, Report::Recovered);
+
+        let rows: Vec<Value> = std::fs::read_to_string(root.join("data/run-record.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["component"], "onebot");
+        assert_eq!(rows[0]["event"], "degraded");
+        assert_eq!(rows[1]["component"], "onebot");
+        assert_eq!(rows[1]["event"], "recovered");
+
+        let mut throttle = crate::snowluma_heal::Throttle::default();
+        let mut ws = "ws://127.0.0.1:1".to_string();
+        let mut ws_tok = Some("ws".to_string());
+        let mut http_tok = Some("http".to_string());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let changed = rt.block_on(adopt_heal(
+            &context,
+            &mut throttle,
+            "close",
+            &mut ws,
+            &mut ws_tok,
+            &mut http_tok,
+            &mut cfg,
+        ));
+        assert!(!changed);
+        assert!(throttle.allow(crate::parity_clock::now_ms()), "onebot11 mode must not burn heal throttle");
+        let run_record = std::fs::read_to_string(root.join("data/run-record.jsonl")).unwrap();
+        assert!(!run_record.contains("token-heal"), "{run_record}");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

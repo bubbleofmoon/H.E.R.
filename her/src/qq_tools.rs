@@ -281,12 +281,7 @@ fn onebot_for_tools(context: &RuntimeContext, cfg: &Value) -> Result<crate::oneb
     let url = context
         .dependency_url("onebot")
         .ok_or_else(|| "isolated runtime OneBot dependency is unavailable".to_string())?;
-    let token = cfg
-        .get("snowluma")
-        .and_then(|s| s.get("accessToken"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
-        .to_string();
+    let token = crate::onebot::access_token_from_config(cfg);
     crate::onebot::OneBot::try_new_url(url, token)
         .map_err(|_| "isolated runtime OneBot dependency is invalid".to_string())
 }

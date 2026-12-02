@@ -541,14 +541,13 @@ impl TurnEngine {
             .dependency_url("onebot")
             .ok_or_else(|| "runtime OneBot dependency is unavailable".to_string())?
             .to_string();
-        let token = cfg
-            .get("snowluma")
-            .and_then(|s| s.get("accessToken"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .to_string();
+        let token = crate::onebot::access_token_from_config(cfg);
 
         let mut secrets = vec![token.clone()];
+        let ws_token = crate::onebot::ws_token_from_config(cfg);
+        if !ws_token.is_empty() && ws_token != token {
+            secrets.push(ws_token);
+        }
         let console_token = context.effective_console_token(cfg);
         if !console_token.is_empty() {
             secrets.push(console_token);
@@ -7420,5 +7419,42 @@ mod tests {
         assert!(seen.contains("【输出要求】"), "CLI prompt must carry output rules: {seen}");
         assert_eq!(store_probe.opens(), 0, "pinned CLI wake must not open MemoryStore");
         assert_eq!(bl_probe.reads(), 1, "pinned CLI wake must read blacklist once");
+    }
+
+    #[test]
+    fn turn_engine_masks_distinct_onebot11_ws_access_token_without_duplicating_http_token() {
+        let fix = EngineFixture::new(
+            "ws-token-secret",
+            "chat",
+            json!({
+                "consoleToken": "fixture-console-token",
+                "gateway": {
+                    "kind": "onebot11",
+                    "accessToken": "http-only-secret",
+                    "wsAccessToken": "ws-only-secret"
+                }
+            }),
+        );
+        let engine = TurnEngine::new(&fix.context, &fix.cfg(), false).unwrap();
+        assert!(engine.secrets.contains(&"http-only-secret".to_string()));
+        assert!(engine.secrets.contains(&"ws-only-secret".to_string()));
+
+        let same = json!({
+            "consoleToken": "fixture-console-token",
+            "gateway": {
+                "kind": "onebot11",
+                "accessToken": "shared-secret",
+                "wsAccessToken": "shared-secret"
+            }
+        });
+        let same_engine = TurnEngine::new(&fix.context, &same, false).unwrap();
+        assert_eq!(
+            same_engine
+                .secrets
+                .iter()
+                .filter(|s| s.as_str() == "shared-secret")
+                .count(),
+            1
+        );
     }
 }

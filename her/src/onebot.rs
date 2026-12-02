@@ -29,6 +29,76 @@ impl Drop for InputStatusReturned {
     }
 }
 
+/// Configured QQ gateway adapter kind (`gateway.kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GatewayKind {
+    #[default]
+    Snowluma,
+    OneBot11,
+}
+
+impl GatewayKind {
+    pub fn from_config(cfg: &serde_json::Value) -> Self {
+        match crate::settings::GATEWAY_KIND.text(cfg).as_deref() {
+            Some("onebot11") => Self::OneBot11,
+            _ => Self::Snowluma,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Snowluma => "snowluma",
+            Self::OneBot11 => "onebot11",
+        }
+    }
+
+    pub fn is_snowluma(self) -> bool {
+        matches!(self, Self::Snowluma)
+    }
+
+    pub fn is_onebot11(self) -> bool {
+        matches!(self, Self::OneBot11)
+    }
+}
+
+fn non_empty_config_str(cfg: &serde_json::Value, pointer: &str) -> Option<String> {
+    cfg.pointer(pointer)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Canonical OneBot HTTP access token from runtime config, preferring `gateway.accessToken`
+/// in `onebot11` mode and reading only `snowluma.accessToken` in `snowluma` mode.
+pub(crate) fn access_token_from_config(cfg: &serde_json::Value) -> String {
+    match GatewayKind::from_config(cfg) {
+        GatewayKind::OneBot11 => non_empty_config_str(cfg, "/gateway/accessToken")
+            .or_else(|| non_empty_config_str(cfg, "/snowluma/accessToken"))
+            .unwrap_or_default(),
+        GatewayKind::Snowluma => non_empty_config_str(cfg, "/snowluma/accessToken").unwrap_or_default(),
+    }
+}
+
+/// True when a `get_status` JSON envelope reports `status == "ok"` and either omits
+/// `retcode` / sets it to `null` or sets `retcode == 0`.
+pub(crate) fn status_reply_ok(body: &serde_json::Value) -> bool {
+    body.get("status").and_then(serde_json::Value::as_str) == Some("ok")
+        && body
+            .get("retcode")
+            .filter(|v| !v.is_null())
+            .is_none_or(|v| v.as_i64() == Some(0))
+}
+
+/// Canonical OneBot WebSocket access token from runtime config, preferring `gateway.wsAccessToken`
+/// in `onebot11` mode before falling back to [`access_token_from_config`].
+pub(crate) fn ws_token_from_config(cfg: &serde_json::Value) -> String {
+    match GatewayKind::from_config(cfg) {
+        GatewayKind::OneBot11 => non_empty_config_str(cfg, "/gateway/wsAccessToken")
+            .unwrap_or_else(|| access_token_from_config(cfg)),
+        GatewayKind::Snowluma => access_token_from_config(cfg),
+    }
+}
+
 /// 发送目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -243,6 +313,400 @@ pub(crate) fn classify_send_reply(http_status: u16, raw: &str) -> Result<serde_j
     }
 }
 
+pub(crate) enum PendingAdapterResponse {
+    Http(crate::loopback_http::PendingHttpResponse),
+    #[cfg(test)]
+    Ready(Result<crate::loopback_http::HttpResponse, crate::loopback_http::HttpError>),
+}
+
+impl PendingAdapterResponse {
+    pub(crate) fn read(
+        self,
+        limits: crate::loopback_http::ResponseLimits,
+    ) -> Result<crate::loopback_http::HttpResponse, crate::loopback_http::HttpError> {
+        match self {
+            Self::Http(pending) => pending.read(limits),
+            #[cfg(test)]
+            Self::Ready(result) => {
+                let response = result?;
+                if response.body.len() > limits.max_body_bytes {
+                    return Err(crate::loopback_http::HttpError::unknown(
+                        false,
+                        "read response: response exceeds limit",
+                    ));
+                }
+                Ok(response)
+            }
+        }
+    }
+}
+
+pub(crate) trait OneBotAdapter: Send + Sync {
+    fn post_action(
+        &self,
+        path: &str,
+        body: &str,
+        deadlines: crate::loopback_http::Deadlines,
+        limits: crate::loopback_http::ResponseLimits,
+    ) -> Result<crate::loopback_http::HttpResponse, crate::loopback_http::HttpError>;
+
+    fn transmit_action(
+        &self,
+        path: &str,
+        body: &str,
+        deadlines: crate::loopback_http::Deadlines,
+    ) -> Result<PendingAdapterResponse, crate::loopback_http::HttpError>;
+
+    fn get_raw_path(
+        &self,
+        path: &str,
+        timeout: std::time::Duration,
+        max_body_bytes: usize,
+    ) -> Result<crate::loopback_http::HttpResponse, crate::loopback_http::HttpError>;
+
+    fn has_endpoint(&self) -> bool;
+
+    fn is_strict(&self) -> bool;
+}
+
+struct HttpOneBotAdapter {
+    endpoint: Option<crate::loopback_http::LoopbackEndpoint>,
+    token: String,
+    strict: bool,
+    transport: std::sync::Arc<dyn crate::loopback_http::Transport>,
+}
+
+impl HttpOneBotAdapter {
+    fn require_endpoint(
+        &self,
+    ) -> Result<&crate::loopback_http::LoopbackEndpoint, crate::loopback_http::HttpError> {
+        self.endpoint.as_ref().ok_or_else(|| {
+            crate::loopback_http::HttpError::not_committed(
+                false,
+                "OneBot endpoint must be a valid loopback HTTP URL",
+            )
+        })
+    }
+
+    fn bearer_header(&self) -> Option<String> {
+        (!self.token.is_empty()).then(|| format!("Bearer {}", self.token))
+    }
+
+    fn transmit_http(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        deadlines: crate::loopback_http::Deadlines,
+    ) -> Result<crate::loopback_http::PendingHttpResponse, crate::loopback_http::HttpError> {
+        let endpoint = self.require_endpoint()?;
+        let auth = self.bearer_header();
+        let mut headers = Vec::new();
+        if body.is_some() {
+            headers.push(("Content-Type", "application/json"));
+        }
+        if let Some(auth) = auth.as_deref() {
+            headers.push(("Authorization", auth));
+        }
+        let req = crate::loopback_http::HttpRequest {
+            method,
+            path,
+            headers: &headers,
+            body,
+        };
+        crate::loopback_http::transmit(&*self.transport, endpoint, &req, deadlines)
+    }
+}
+
+impl OneBotAdapter for HttpOneBotAdapter {
+    fn post_action(
+        &self,
+        path: &str,
+        body: &str,
+        deadlines: crate::loopback_http::Deadlines,
+        limits: crate::loopback_http::ResponseLimits,
+    ) -> Result<crate::loopback_http::HttpResponse, crate::loopback_http::HttpError> {
+        self.transmit_http("POST", path, Some(body.as_bytes()), deadlines)?
+            .read(limits)
+    }
+
+    fn transmit_action(
+        &self,
+        path: &str,
+        body: &str,
+        deadlines: crate::loopback_http::Deadlines,
+    ) -> Result<PendingAdapterResponse, crate::loopback_http::HttpError> {
+        self.transmit_http("POST", path, Some(body.as_bytes()), deadlines)
+            .map(PendingAdapterResponse::Http)
+    }
+
+    fn get_raw_path(
+        &self,
+        path: &str,
+        timeout: std::time::Duration,
+        max_body_bytes: usize,
+    ) -> Result<crate::loopback_http::HttpResponse, crate::loopback_http::HttpError> {
+        self.transmit_http(
+            "GET",
+            path,
+            None,
+            crate::loopback_http::Deadlines::with_shared_transmit(
+                std::time::Duration::from_secs(10),
+                timeout,
+            ),
+        )?
+        .read(crate::loopback_http::ResponseLimits::new(max_body_bytes))
+    }
+
+    fn has_endpoint(&self) -> bool {
+        self.endpoint.is_some()
+    }
+
+    fn is_strict(&self) -> bool {
+        self.strict
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedCall {
+    pub action: String,
+    pub method: String,
+    pub params: serde_json::Value,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) enum MemoryReply {
+    Ok(serde_json::Value),
+    Envelope(serde_json::Value),
+    HttpStatus(u16, String),
+    NotCommitted(String),
+    Unknown(String),
+    TimeoutUnknown(String),
+}
+
+#[cfg(test)]
+type MemoryHook = dyn Fn(&str, &serde_json::Value) -> Option<MemoryReply> + Send + Sync;
+
+#[cfg(test)]
+struct MemoryOneBotState {
+    calls: Vec<RecordedCall>,
+    queued: std::collections::HashMap<String, std::collections::VecDeque<MemoryReply>>,
+    defaults: std::collections::HashMap<String, MemoryReply>,
+    hook: Option<std::sync::Arc<MemoryHook>>,
+    next_message_id: i64,
+}
+
+#[cfg(test)]
+pub(crate) struct MemoryOneBot {
+    state: std::sync::Mutex<MemoryOneBotState>,
+}
+
+#[cfg(test)]
+impl MemoryOneBot {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(MemoryOneBotState {
+                calls: Vec::new(),
+                queued: std::collections::HashMap::new(),
+                defaults: std::collections::HashMap::new(),
+                hook: None,
+                next_message_id: 91000,
+            }),
+        })
+    }
+
+    pub(crate) fn push_reply(&self, action: &str, reply: MemoryReply) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .queued
+            .entry(action.to_string())
+            .or_default()
+            .push_back(reply);
+    }
+
+    pub(crate) fn set_default_reply(&self, action: &str, reply: MemoryReply) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.defaults.insert(action.to_string(), reply);
+    }
+
+    pub(crate) fn set_hook(
+        &self,
+        hook: impl Fn(&str, &serde_json::Value) -> Option<MemoryReply> + Send + Sync + 'static,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.hook = Some(std::sync::Arc::new(hook));
+    }
+
+    pub(crate) fn calls(&self) -> Vec<RecordedCall> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .calls
+            .clone()
+    }
+
+    pub(crate) fn calls_for(&self, action: &str) -> Vec<serde_json::Value> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .calls
+            .iter()
+            .filter(|call| call.action == action)
+            .map(|call| call.params.clone())
+            .collect()
+    }
+
+    pub(crate) fn count(&self, action: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .calls
+            .iter()
+            .filter(|call| call.action == action)
+            .count()
+    }
+
+    fn builtin_default(state: &mut MemoryOneBotState, action: &str) -> MemoryReply {
+        if action.starts_with("send_") {
+            let id = state.next_message_id;
+            state.next_message_id += 1;
+            return MemoryReply::Ok(serde_json::json!({ "message_id": id }));
+        }
+        match action {
+            "get_login_info" => {
+                MemoryReply::Ok(serde_json::json!({ "user_id": 10001, "nickname": "bot" }))
+            }
+            "get_status" => MemoryReply::Ok(serde_json::json!({ "online": true, "good": true })),
+            "set_input_status" => MemoryReply::Ok(serde_json::json!({})),
+            _ => MemoryReply::Envelope(
+                serde_json::json!({ "status": "failed", "retcode": 1404, "wording": "unknown action" }),
+            ),
+        }
+    }
+
+    fn reply_to_pending(
+        reply: MemoryReply,
+    ) -> Result<PendingAdapterResponse, crate::loopback_http::HttpError> {
+        match reply {
+            MemoryReply::Ok(value) => Ok(PendingAdapterResponse::Ready(Ok(
+                crate::loopback_http::HttpResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": value,
+                    })
+                    .to_string()
+                    .into_bytes(),
+                },
+            ))),
+            MemoryReply::Envelope(value) => Ok(PendingAdapterResponse::Ready(Ok(
+                crate::loopback_http::HttpResponse {
+                    status: 200,
+                    body: value.to_string().into_bytes(),
+                },
+            ))),
+            MemoryReply::HttpStatus(status, body) => Ok(PendingAdapterResponse::Ready(Ok(
+                crate::loopback_http::HttpResponse {
+                    status,
+                    body: body.into_bytes(),
+                },
+            ))),
+            MemoryReply::NotCommitted(detail) => {
+                Err(crate::loopback_http::HttpError::not_committed(false, detail))
+            }
+            MemoryReply::Unknown(detail) => Ok(PendingAdapterResponse::Ready(Err(
+                crate::loopback_http::HttpError::unknown(false, detail),
+            ))),
+            MemoryReply::TimeoutUnknown(detail) => Ok(PendingAdapterResponse::Ready(Err(
+                crate::loopback_http::HttpError::unknown(true, detail),
+            ))),
+        }
+    }
+
+    fn dispatch(
+        &self,
+        method: &str,
+        path: &str,
+        params: serde_json::Value,
+    ) -> Result<PendingAdapterResponse, crate::loopback_http::HttpError> {
+        let action = path
+            .split('?')
+            .next()
+            .unwrap_or(path)
+            .trim_start_matches('/')
+            .to_string();
+        let hook = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.calls.push(RecordedCall {
+                action: action.clone(),
+                method: method.to_string(),
+                params: params.clone(),
+            });
+            state.hook.clone()
+        };
+        if let Some(hook) = hook {
+            if let Some(reply) = hook(&action, &params) {
+                return Self::reply_to_pending(reply);
+            }
+        }
+        let reply = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(queued) = state.queued.get_mut(&action).and_then(|q| q.pop_front()) {
+                queued
+            } else if let Some(default) = state.defaults.get(&action) {
+                default.clone()
+            } else {
+                Self::builtin_default(&mut state, &action)
+            }
+        };
+        Self::reply_to_pending(reply)
+    }
+}
+
+#[cfg(test)]
+impl OneBotAdapter for MemoryOneBot {
+    fn post_action(
+        &self,
+        path: &str,
+        body: &str,
+        deadlines: crate::loopback_http::Deadlines,
+        limits: crate::loopback_http::ResponseLimits,
+    ) -> Result<crate::loopback_http::HttpResponse, crate::loopback_http::HttpError> {
+        self.transmit_action(path, body, deadlines)?.read(limits)
+    }
+
+    fn transmit_action(
+        &self,
+        path: &str,
+        body: &str,
+        _deadlines: crate::loopback_http::Deadlines,
+    ) -> Result<PendingAdapterResponse, crate::loopback_http::HttpError> {
+        let params = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+        self.dispatch("POST", path, params)
+    }
+
+    fn get_raw_path(
+        &self,
+        path: &str,
+        _timeout: std::time::Duration,
+        max_body_bytes: usize,
+    ) -> Result<crate::loopback_http::HttpResponse, crate::loopback_http::HttpError> {
+        self.dispatch("GET", path, serde_json::Value::Null)?
+            .read(crate::loopback_http::ResponseLimits::new(max_body_bytes))
+    }
+
+    fn has_endpoint(&self) -> bool {
+        true
+    }
+
+    fn is_strict(&self) -> bool {
+        true
+    }
+}
+
 /// OneBot HTTP 客户端。
 #[derive(Clone)]
 pub struct OneBot {
@@ -250,13 +714,10 @@ pub struct OneBot {
     host: String,
     #[cfg(test)]
     port: u16,
-    token: String,
-    endpoint: Option<crate::loopback_http::LoopbackEndpoint>,
-    strict: bool,
-    transport: std::sync::Arc<dyn crate::loopback_http::Transport>,
+    adapter: std::sync::Arc<dyn OneBotAdapter>,
 }
 
-pub(crate) struct PendingResponse(crate::loopback_http::PendingHttpResponse);
+pub(crate) struct PendingResponse(PendingAdapterResponse);
 
 impl PendingResponse {
     pub(crate) fn outcome(self) -> Result<serde_json::Value, SendError> {
@@ -378,7 +839,6 @@ impl OneBot {
     pub fn new(http_url: &str, token: String) -> Self {
         let base = http_url.trim_end_matches('/');
         let endpoint = crate::loopback_http::LoopbackEndpoint::parse(base).ok();
-        #[cfg(test)]
         let (host, port) = match &endpoint {
             Some(ep) => (ep.host().to_string(), ep.port()),
             None => {
@@ -396,15 +856,25 @@ impl OneBot {
                 (host, port)
             }
         };
-        Self {
-            #[cfg(test)]
-            host,
-            #[cfg(test)]
-            port,
-            token,
+        let adapter: std::sync::Arc<dyn OneBotAdapter> = std::sync::Arc::new(HttpOneBotAdapter {
             endpoint,
+            token,
             strict: false,
             transport: std::sync::Arc::new(crate::loopback_http::TcpTransport),
+        });
+        Self {
+            host,
+            port,
+            adapter,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_memory(adapter: std::sync::Arc<MemoryOneBot>) -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            adapter,
         }
     }
 
@@ -448,15 +918,22 @@ impl OneBot {
         token: String,
         transport: std::sync::Arc<dyn crate::loopback_http::Transport>,
     ) -> Self {
-        Self {
-            #[cfg(test)]
-            host: ep.host().to_string(),
-            #[cfg(test)]
-            port: ep.port(),
-            token,
+        #[cfg(test)]
+        let host = ep.host().to_string();
+        #[cfg(test)]
+        let port = ep.port();
+        let adapter: std::sync::Arc<dyn OneBotAdapter> = std::sync::Arc::new(HttpOneBotAdapter {
             endpoint: Some(ep),
+            token,
             strict: true,
             transport,
+        });
+        Self {
+            #[cfg(test)]
+            host,
+            #[cfg(test)]
+            port,
+            adapter,
         }
     }
 
@@ -520,7 +997,7 @@ impl OneBot {
         params: serde_json::Value,
         deadline: std::time::Instant,
     ) -> Result<serde_json::Value, String> {
-        if !self.strict {
+        if !self.adapter.is_strict() {
             return Err("a selected loopback endpoint is required".into());
         }
         let total = deadline
@@ -551,7 +1028,7 @@ impl OneBot {
 
     /// Cosmetic typing status: bounded connect/write/read, never a prerequisite for a send.
     pub fn set_input_status(&self, user_id: i64, event_type: u8) {
-        if self.endpoint.is_none() {
+        if !self.adapter.has_endpoint() {
             return;
         }
         let budget = std::time::Duration::from_millis(250);
@@ -642,8 +1119,7 @@ impl OneBot {
         deadlines: crate::loopback_http::Deadlines,
         limits: crate::loopback_http::ResponseLimits,
     ) -> Result<crate::loopback_http::HttpResponse, crate::loopback_http::HttpError> {
-        self.transmit_http("POST", path, Some(body.as_bytes()), deadlines)?
-            .read(limits)
+        self.adapter.post_action(path, body, deadlines, limits)
     }
 
     pub(crate) fn get_raw_path(
@@ -652,71 +1128,23 @@ impl OneBot {
         timeout: std::time::Duration,
         max_body_bytes: usize,
     ) -> Result<crate::loopback_http::HttpResponse, crate::loopback_http::HttpError> {
-        self.transmit_http(
-            "GET",
-            path,
-            None,
-            crate::loopback_http::Deadlines::with_shared_transmit(
-                std::time::Duration::from_secs(10),
-                timeout,
-            ),
-        )?
-        .read(crate::loopback_http::ResponseLimits::new(max_body_bytes))
+        self.adapter.get_raw_path(path, timeout, max_body_bytes)
     }
 
     fn transmit_raw(
         &self,
         path: &str,
         body: &str,
-    ) -> Result<crate::loopback_http::PendingHttpResponse, crate::loopback_http::HttpError> {
-        self.transmit_http(
-            "POST",
+    ) -> Result<PendingAdapterResponse, crate::loopback_http::HttpError> {
+        self.adapter.transmit_action(
             path,
-            Some(body.as_bytes()),
+            body,
             crate::loopback_http::Deadlines::split(
                 crate::loopback_http::DEFAULT_CONNECT_TIMEOUT,
                 crate::loopback_http::DEFAULT_WRITE_TIMEOUT,
                 crate::loopback_http::DEFAULT_READ_TIMEOUT,
             ),
         )
-    }
-
-    fn transmit_http(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&[u8]>,
-        deadlines: crate::loopback_http::Deadlines,
-    ) -> Result<crate::loopback_http::PendingHttpResponse, crate::loopback_http::HttpError> {
-        let endpoint = self.require_endpoint()?;
-        let auth = self.bearer_header();
-        let mut headers = Vec::new();
-        if body.is_some() {
-            headers.push(("Content-Type", "application/json"));
-        }
-        if let Some(auth) = auth.as_deref() {
-            headers.push(("Authorization", auth));
-        }
-        let req = crate::loopback_http::HttpRequest {
-            method,
-            path,
-            headers: &headers,
-            body,
-        };
-        crate::loopback_http::transmit(&*self.transport, endpoint, &req, deadlines)
-    }
-
-    fn require_endpoint(&self) -> Result<&crate::loopback_http::LoopbackEndpoint, crate::loopback_http::HttpError> {
-        self.endpoint.as_ref().ok_or_else(|| {
-            crate::loopback_http::HttpError::not_committed(
-                false,
-                "OneBot endpoint must be a valid loopback HTTP URL",
-            )
-        })
-    }
-
-    fn bearer_header(&self) -> Option<String> {
-        (!self.token.is_empty()).then(|| format!("Bearer {}", self.token))
     }
 
     fn post_classified_outcome(
@@ -767,7 +1195,7 @@ impl OneBot {
     }
 
     fn send_connection_error(&self, detail: String) -> String {
-        if self.strict {
+        if self.adapter.is_strict() {
             format!("OneBot HTTP 连接失败：{detail}")
         } else {
             "OneBot HTTP 连接失败".to_string()
@@ -1490,5 +1918,236 @@ mod tests {
 
         let reqs = transport.written_requests();
         assert!(reqs.last().unwrap().starts_with("POST /set_input_status HTTP/1.1"));
+    }
+
+    #[test]
+    fn memory_onebot_parity_send_outcomes_and_recording() {
+        let mem = MemoryOneBot::new();
+        let ob = OneBot::in_memory(mem.clone());
+
+        let first = ob.send_one_outcome(&Target::Group(42), "hello", Some(10), Some(20)).unwrap();
+        assert_eq!(first["message_id"], 91000);
+        let second = ob.send_one_outcome(&Target::Private(99), "hi", None, None).unwrap();
+        assert_eq!(second["message_id"], 91001);
+        let third = ob.send_record_outcome(&Target::Group(42), "/tmp/voice.mp3").unwrap();
+        assert_eq!(third["message_id"], 91002);
+
+        mem.push_reply("send_group_msg", MemoryReply::NotCommitted("refused".into()));
+        mem.push_reply(
+            "send_group_msg",
+            MemoryReply::Envelope(serde_json::json!({"status": "failed", "retcode": 1404, "wording": "unknown action"})),
+        );
+        mem.push_reply(
+            "send_group_msg",
+            MemoryReply::Envelope(serde_json::json!({"status": "failed", "retcode": 100, "message": "sendMsg failed: result=120"})),
+        );
+        mem.push_reply(
+            "send_group_msg",
+            MemoryReply::Envelope(serde_json::json!({"status": "failed", "retcode": 200, "wording": "timeout"})),
+        );
+        mem.push_reply("send_group_msg", MemoryReply::HttpStatus(503, "{}".into()));
+        mem.push_reply("send_group_msg", MemoryReply::TimeoutUnknown("read timed out".into()));
+        mem.push_reply("send_group_msg", MemoryReply::Unknown("eof".into()));
+
+        assert!(matches!(ob.send_one_outcome(&Target::Group(42), "a", None, None), Err(SendError::NotCommitted(m)) if m.contains("refused")));
+        assert!(matches!(ob.send_one_outcome(&Target::Group(42), "b", None, None), Err(SendError::NotCommitted(_))));
+        assert!(matches!(ob.send_one_outcome(&Target::Group(42), "c", None, None), Err(SendError::NotCommitted(m)) if is_mute_refusal(&m)));
+        assert!(matches!(ob.send_one_outcome(&Target::Group(42), "d", None, None), Err(SendError::Unknown(_))));
+        assert!(matches!(ob.send_one_outcome(&Target::Group(42), "e", None, None), Err(SendError::Unknown(_))));
+        assert!(matches!(ob.send_one_outcome(&Target::Group(42), "f", None, None), Err(SendError::Unknown(m)) if m.contains("read timed out")));
+        assert!(matches!(ob.send_one_outcome(&Target::Group(42), "g", None, None), Err(SendError::Unknown(m)) if m.contains("eof")));
+
+        let after_queue = ob.send_one_outcome(&Target::Group(42), "h", None, None).unwrap();
+        assert_eq!(after_queue["message_id"], 91003);
+
+        assert_eq!(mem.count("send_group_msg"), 10);
+        assert_eq!(mem.count("send_private_msg"), 1);
+        assert_eq!(mem.calls().len(), 11);
+        let priv_calls = mem.calls_for("send_private_msg");
+        assert_eq!(priv_calls[0]["user_id"], 99);
+        assert_eq!(mem.calls()[0].method, "POST");
+        assert_eq!(mem.calls()[0].action, "send_group_msg");
+        assert_eq!(mem.calls()[0].params["message"][0]["type"], "reply");
+        assert_eq!(mem.calls()[0].params["message"][1]["type"], "at");
+        assert_eq!(mem.calls()[2].params["message"][0]["type"], "record");
+    }
+
+    #[test]
+    fn memory_onebot_parity_transmit_payload_and_pending_response_outcome() {
+        let mem = MemoryOneBot::new();
+        let ob = OneBot::in_memory(mem.clone());
+        let payload = serde_json::json!({"group_id": 7, "message": [{"type": "text", "data": {"text": "x"}}]});
+
+        let ok = ob.transmit_payload("send_group_msg", &payload).unwrap().outcome().unwrap();
+        assert_eq!(ok["message_id"], 91000);
+
+        mem.push_reply("send_group_msg", MemoryReply::NotCommitted("connect refused".into()));
+        assert!(matches!(
+            ob.transmit_payload("send_group_msg", &payload),
+            Err(SendError::NotCommitted(m)) if m.contains("connect refused")
+        ));
+
+        mem.push_reply(
+            "send_group_msg",
+            MemoryReply::Envelope(serde_json::json!({"status": "async", "retcode": 1})),
+        );
+        assert!(matches!(
+            ob.transmit_payload("send_group_msg", &payload).and_then(PendingResponse::outcome),
+            Err(SendError::Unknown(_))
+        ));
+
+        mem.push_reply("send_group_msg", MemoryReply::TimeoutUnknown("read timed out".into()));
+        assert!(matches!(
+            ob.transmit_payload("send_group_msg", &payload).and_then(PendingResponse::outcome),
+            Err(SendError::Unknown(m)) if m.contains("read timed out")
+        ));
+
+        let oversized = PendingAdapterResponse::Ready(Ok(crate::loopback_http::HttpResponse {
+            status: 200,
+            body: vec![b'a'; 64],
+        }));
+        let err = oversized
+            .read(crate::loopback_http::ResponseLimits::new(32))
+            .unwrap_err();
+        assert_eq!(err.status, crate::loopback_http::CommitStatus::Unknown);
+        assert_eq!(err.detail, "read response: response exceeds limit");
+    }
+
+    #[test]
+    fn memory_onebot_parity_requests_bounded_input_status_and_get_raw_path() {
+        let mem = MemoryOneBot::new();
+        let ob = OneBot::in_memory(mem.clone());
+
+        let login = ob.request("get_login_info", serde_json::json!({})).unwrap();
+        assert_eq!(login["data"]["user_id"], 10001);
+        assert_eq!(login["data"]["nickname"], "bot");
+
+        let status = ob
+            .request_with_deadline(
+                "get_status",
+                serde_json::json!({}),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(status["data"]["online"], true);
+        assert_eq!(status["data"]["good"], true);
+
+        let expired = ob
+            .request_with_deadline(
+                "get_status",
+                serde_json::json!({}),
+                std::time::Instant::now() - std::time::Duration::from_millis(1),
+            )
+            .unwrap_err();
+        assert_eq!(expired, "request deadline exceeded");
+
+        let big_payload = serde_json::json!({"blob": "x".repeat(256)});
+        mem.push_reply("get_image", MemoryReply::Ok(big_payload.clone()));
+        assert!(ob.request_bounded("get_image", serde_json::json!({"file": "a.png"}), 64).is_none());
+        mem.push_reply("get_image", MemoryReply::Ok(big_payload));
+        let fits = ob.request_bounded("get_image", serde_json::json!({"file": "a.png"}), 1024).unwrap();
+        assert_eq!(fits["retcode"], 0);
+
+        ob.set_input_status(7707, 1);
+        let input_calls = mem.calls_for("set_input_status");
+        assert_eq!(input_calls, vec![serde_json::json!({"user_id": 7707, "event_type": 1})]);
+
+        let raw = ob
+            .get_raw_path("/get_login_info", std::time::Duration::from_secs(2), 4096)
+            .unwrap();
+        assert_eq!(raw.status, 200);
+        let raw_json: serde_json::Value = serde_json::from_slice(&raw.body).unwrap();
+        assert_eq!(raw_json["data"]["user_id"], 10001);
+        let too_small = ob
+            .get_raw_path("/get_login_info", std::time::Duration::from_secs(2), 8)
+            .unwrap_err();
+        assert_eq!(too_small.detail, "read response: response exceeds limit");
+
+        mem.set_default_reply("get_group_info", MemoryReply::Ok(serde_json::json!({"group_name": "default"})));
+        let mem_for_hook = mem.clone();
+        mem.set_hook(move |action, params| {
+            let _count_without_deadlock = mem_for_hook.count(action);
+            if action == "get_group_info" && params.get("group_id").and_then(|v| v.as_i64()) == Some(77) {
+                Some(MemoryReply::Ok(serde_json::json!({"group_name": "hooked"})))
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            ob.request("get_group_info", serde_json::json!({"group_id": 77})).unwrap()["data"]["group_name"],
+            "hooked"
+        );
+        assert_eq!(
+            ob.request("get_group_info", serde_json::json!({"group_id": 88})).unwrap()["data"]["group_name"],
+            "default"
+        );
+        let get_calls: Vec<_> = mem.calls().into_iter().filter(|c| c.method == "GET").collect();
+        assert_eq!(get_calls.len(), 2);
+        assert_eq!(get_calls[0].action, "get_login_info");
+    }
+
+    #[test]
+    fn gateway_kind_and_token_readers_follow_mode_and_fallback() {
+        assert_eq!(GatewayKind::from_config(&serde_json::json!({})), GatewayKind::Snowluma);
+        assert!(GatewayKind::from_config(&serde_json::json!({})).is_snowluma());
+        assert_eq!(
+            GatewayKind::from_config(&serde_json::json!({"gateway": {"kind": "onebot11"}})),
+            GatewayKind::OneBot11
+        );
+        assert!(GatewayKind::from_config(&serde_json::json!({"gateway": {"kind": "onebot11"}})).is_onebot11());
+        assert_eq!(
+            GatewayKind::from_config(&serde_json::json!({"gateway": {"kind": "unknown"}})),
+            GatewayKind::Snowluma
+        );
+
+        let both = serde_json::json!({
+            "gateway": {"kind": "onebot11", "accessToken": "ob11-http", "wsAccessToken": "ob11-ws"},
+            "snowluma": {"accessToken": "sl-tok"}
+        });
+        assert_eq!(access_token_from_config(&both), "ob11-http");
+        assert_eq!(ws_token_from_config(&both), "ob11-ws");
+
+        let ob11_no_ws = serde_json::json!({
+            "gateway": {"kind": "onebot11", "accessToken": "ob11-http", "wsAccessToken": ""},
+            "snowluma": {"accessToken": "sl-tok"}
+        });
+        assert_eq!(ws_token_from_config(&ob11_no_ws), "ob11-http");
+
+        let ob11_fallback_sl = serde_json::json!({
+            "gateway": {"kind": "onebot11", "accessToken": ""},
+            "snowluma": {"accessToken": "sl-tok"}
+        });
+        assert_eq!(access_token_from_config(&ob11_fallback_sl), "sl-tok");
+        assert_eq!(ws_token_from_config(&ob11_fallback_sl), "sl-tok");
+
+        let sl_both = serde_json::json!({
+            "gateway": {"kind": "snowluma", "accessToken": "ob11-http", "wsAccessToken": "ob11-ws"},
+            "snowluma": {"accessToken": "sl-tok"}
+        });
+        assert_eq!(access_token_from_config(&sl_both), "sl-tok");
+        assert_eq!(ws_token_from_config(&sl_both), "sl-tok");
+
+        let sl_ignores_gw = serde_json::json!({
+            "gateway": {"accessToken": "ob11-http", "wsAccessToken": "ob11-ws"},
+            "snowluma": {"accessToken": ""}
+        });
+        assert_eq!(access_token_from_config(&sl_ignores_gw), "");
+        assert_eq!(ws_token_from_config(&sl_ignores_gw), "");
+
+        let sl_explicit_ignores_gw = serde_json::json!({
+            "gateway": {"kind": "snowluma", "accessToken": "ob11-http", "wsAccessToken": "ob11-ws"}
+        });
+        assert_eq!(access_token_from_config(&sl_explicit_ignores_gw), "");
+        assert_eq!(ws_token_from_config(&sl_explicit_ignores_gw), "");
+    }
+
+    #[test]
+    fn status_reply_ok_handles_omitted_null_zero_and_errors() {
+        assert!(status_reply_ok(&serde_json::json!({"status": "ok"})));
+        assert!(status_reply_ok(&serde_json::json!({"status": "ok", "retcode": null})));
+        assert!(status_reply_ok(&serde_json::json!({"status": "ok", "retcode": 0})));
+        assert!(!status_reply_ok(&serde_json::json!({"status": "ok", "retcode": 1404})));
+        assert!(!status_reply_ok(&serde_json::json!({"status": "failed", "retcode": 0})));
+        assert!(!status_reply_ok(&serde_json::json!({"retcode": 0})));
     }
 }

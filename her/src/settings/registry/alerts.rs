@@ -1,6 +1,18 @@
 //! Limits for owner notifications and gateway silence warnings.
 
-use crate::settings::{kinds::{FileRule, Integer}, Setting};
+use crate::settings::{kinds::{Choice, FileRule, Integer}, Setting};
+
+pub(crate) const GATEWAY_KIND: Setting = Setting {
+    key: "gateway.kind",
+    pointer: "/gateway/kind",
+    kind: &Choice { options: &["snowluma", "onebot11"], default: "snowluma" },
+    applies: "restart",
+    group: "alerts",
+    label: "QQ gateway adapter",
+    hint: "Gateway adapter: snowluma (default, with WebUI and token self-heal) or onebot11 (generic OneBot v11 HTTP+WS such as NapCat or LLOneBot).",
+    chat: false,
+    secret: false,
+};
 
 pub(crate) const ALERT_KEY_WINDOW: Setting = Setting {
     key: "alerts.keyWindowSecs",
@@ -38,4 +50,4 @@ pub(crate) const GATEWAY_SILENCE_WARN: Setting = Setting {
     secret: false,
 };
 
-pub(super) const SETTINGS: &[Setting] = &[ALERT_KEY_WINDOW, ALERT_HOURLY_CAP, GATEWAY_SILENCE_WARN];
+pub(super) const SETTINGS: &[Setting] = &[GATEWAY_KIND, ALERT_KEY_WINDOW, ALERT_HOURLY_CAP, GATEWAY_SILENCE_WARN];

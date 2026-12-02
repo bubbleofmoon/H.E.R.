@@ -131,6 +131,9 @@ fn probe(base_url: &str, token: &str, timeout: Duration) -> Result<Value, String
 /// JS `discoverSnowLumaConnection`: candidates are the configured token first, then every account file's HTTP token;
 /// the first that answers `get_login_info` wins and brings its own account's WebSocket token and endpoint.
 pub fn discover(cfg: &Value, base_url: &str, timeout: Duration) -> Result<Discovered, String> {
+    if crate::onebot::GatewayKind::from_config(cfg).is_onebot11() {
+        return Err("token self-heal is disabled in onebot11 gateway mode".into());
+    }
     let sl = cfg.get("snowluma").unwrap_or(&Value::Null);
     let explicit = sl.get("accessToken").and_then(Value::as_str).unwrap_or("").to_string();
     let mut candidates: Vec<(String, String, String)> = Vec::new(); // (token, source, url)
@@ -216,6 +219,9 @@ pub fn plan_endpoints(found: &Discovered, follow: bool, current_ws: &str) -> End
 /// JS `healTokenIfStale` + `applyHealedTokens` for the selected runtime. `current_ws` is the connection's present
 /// endpoint. Blocking (HTTP probes, file write). Never touches any config but the selected one.
 pub fn heal(context: &RuntimeContext, cfg: &Value, base_url: &str, current_ws: &str, timeout: Duration) -> Result<Healed, String> {
+    if crate::onebot::GatewayKind::from_config(cfg).is_onebot11() {
+        return Err("token self-heal is disabled in onebot11 gateway mode".into());
+    }
     let found = discover(cfg, base_url, timeout)?;
     let follow = cfg.pointer("/snowluma/followDiscoveredEndpoint") != Some(&Value::Bool(false));
     let plan = plan_endpoints(&found, follow, current_ws);
@@ -311,5 +317,39 @@ mod tests {
     fn follow_false_keeps_the_configured_endpoint_and_writes_no_url() {
         let plan = plan_endpoints(&found(Some("ws://10.1.2.3:3011"), "onebot_401.json"), false, "ws://127.0.0.1:3001");
         assert_eq!(plan, EndpointPlan { connect_ws: "ws://127.0.0.1:3001".into(), persist_ws: None, persist_http: None });
+    }
+
+    #[test]
+    fn onebot11_mode_refuses_discover_and_heal_without_scraping_home() {
+        let home = temp_home("onebot11-disabled");
+        std::fs::write(
+            home.join("config/onebot_12345.json"),
+            r#"{"networks":{"httpServers":[{"accessToken":"decoy-http","host":"127.0.0.1","port":3010}]}}"#,
+        )
+        .unwrap();
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-heal-ob11-rt-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("config/config.json"), r#"{"consoleToken":"fixture-token-abcdefghij"}"#).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let cfg = json!({
+            "gateway": {"kind": "onebot11"},
+            "snowluma": {"homeDir": home, "accessToken": "old-tok"}
+        });
+        let discover_err = discover(&cfg, "http://127.0.0.1:1", Duration::from_millis(200)).unwrap_err();
+        assert_eq!(discover_err, "token self-heal is disabled in onebot11 gateway mode");
+        let heal_err = heal(&context, &cfg, "http://127.0.0.1:1", "ws://127.0.0.1:1", Duration::from_millis(200)).unwrap_err();
+        assert_eq!(heal_err, "token self-heal is disabled in onebot11 gateway mode");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

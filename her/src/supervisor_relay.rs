@@ -120,6 +120,7 @@ pub(super) fn configuration(
         script: None,
         cwd,
         endpoint,
+        autoload_hook: false,
         relay: Some(Settings {
             arguments,
             folder,

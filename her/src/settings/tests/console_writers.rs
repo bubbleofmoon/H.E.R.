@@ -419,6 +419,7 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         // #218: a choice.
         json!("harness"),
         json!("dsh"),
+        json!("onebot11"),
         json!(["group:1"]),
         json!({"primary": 2_000}),
         json!("https://probe-endpoint.example.test/v1"),

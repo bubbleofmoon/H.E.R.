@@ -41,6 +41,7 @@ fn settings_get_reads_only_writable_settings_and_never_a_secret() {
     let (_root, context) = fixture_runtime("settings secrets", "fixture-console-token-142s");
     context.write_atomic(RuntimeArea::Data, "social-v2.json", br#"{"conversations":{"private:7001":{"agentToken":"owner-token-142"}}}"#).unwrap();
     let mut cfg = context.load_config().unwrap();
+    cfg["gateway"] = json!({"kind": "onebot11", "accessToken": "fixture-gateway-http-value", "wsAccessToken": "fixture-gateway-ws-value"});
     cfg["snowluma"] = json!({"httpUrl": "http://127.0.0.1:3000", "accessToken": "fixture-gateway-value-142"});
     cfg["webSearch"] = json!({"provider": "bing", "apiKey": "fixture-search-value-142"});
     cfg["relay"] = json!({"credentials": {"0": "fixture-relay-value-142"}, "auth": {"bearer_token": "fixture-bearer-value-142"}});
@@ -50,7 +51,7 @@ fn settings_get_reads_only_writable_settings_and_never_a_secret() {
     context.write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
     let args = |setting: &str| json!({"key": "private:7001", "token": "owner-token-142", "settingKey": setting});
     for setting in ["relay.credentials.0", "relay.credentials", "relay", "relay.auth.bearer_token", "snowluma.accessToken", "snowluma",
-        "snowluma.httpUrl", "webSearch", "security", "security.outboundGuard", "dsh.model", "dsh", "consoleToken", "ownerQQ",
+        "snowluma.httpUrl", "gateway.accessToken", "gateway.wsAccessToken", "gateway.kind", "webSearch", "security", "security.outboundGuard", "dsh.model", "dsh", "consoleToken", "ownerQQ",
         "dependencies", "no.such.setting"] {
         assert_eq!(memory_tool_action(&context, "settings-get", &args(setting)), Err(SETTINGS_READ_REFUSED.to_string()), "{setting}");
         let text = crate::mcp::call_prepared("settings_get", &args(setting), &context).to_string();
