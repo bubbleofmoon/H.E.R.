@@ -54,11 +54,29 @@ pub(crate) async fn lock_wait(context: &RuntimeContext, wait: Duration) -> Resul
     }
 }
 
-/// Console view of pending harness interactions for the selected runtime.
+/// Console view of pending harness interactions and pending group reminder approvals.
 pub fn pending_view(context: &RuntimeContext) -> Result<Value, String> {
     let mut list = Vec::new();
     if let Ok(Some(item)) = crate::harness::interactions::pending_view(context) {
         list.push(item);
+    }
+    if let Ok(approvals) = crate::schedule::ScheduleStore::new(context).pending_approvals() {
+        let cfg = context.load_config().unwrap_or(Value::Null);
+        for approval in approvals {
+            let tool_name = match approval.kind {
+                crate::schedule::ApprovalKind::Create => "reminder_create",
+                crate::schedule::ApprovalKind::Change => "reminder_change",
+            };
+            let message = crate::schedule::format_pending_approval_summary(&cfg, &approval);
+            list.push(json!({
+                "key": approval.conversation,
+                "kind": "approval",
+                "toolName": tool_name,
+                "target": approval.conversation,
+                "message": message,
+                "requestId": approval.id,
+            }));
+        }
     }
     Ok(json!({"pending": list}))
 }

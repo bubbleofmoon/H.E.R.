@@ -646,6 +646,37 @@ impl Hub {
             self.journal.mark_handled(vec![inbound_key], now).await?;
             return Ok(());
         }
+        if !is_poke && ev.post_type == "message" && ev.message_type == "private" && crate::schedule::is_approval_command(&plain) {
+            let uid_str = ev.user_id.unwrap_or(0).to_string();
+            if crate::config::owner_id(&cfg)
+                .is_some_and(|owner| owner.matches_conversation(&key) && owner.matches_sender(&uid_str))
+            {
+                let ctx = self.context.clone();
+                let cfg_copy = cfg.clone();
+                let key_copy = key.clone();
+                let user_copy = uid_str.clone();
+                let plain_copy = plain.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    crate::schedule::resolve_owner_approval_command(
+                        &ctx, &cfg_copy, &key_copy, &user_copy, &plain_copy,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
+                    self.journal.mark_handled(vec![inbound_key], now).await?;
+                    let ctx = self.context.clone();
+                    let reply_key = key.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::chat::send_owner_approval_reply(
+                            &ctx, &cfg, &reply_key, &uid_str, &reply,
+                        );
+                    })
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
         // #170: the voice record of an opted-in conversation is read as its local transcript in place of the `[语音]`
         // label (`voice_stt`); without one the label stays. The transcript goes to the stored message and the model
         // only: the activity log (`preview`) keeps the label.
@@ -1655,10 +1686,10 @@ mod tests {
         let now = crate::now_ms() as i64;
         let at = now + 60_000;
         let every = store
-            .create(NewItem { creator: Creator::Owner, conversation: "group:420042".into(), text: "喝水".into(), at, repeat: Repeat::Every { minutes: 60 } }, now)
+            .create(NewItem { creator: Creator::Owner, conversation: "group:420042".into(), text: "喝水".into(), at, repeat: Repeat::Every { minutes: 60 }, target_user_id: None, target_name: None }, now)
             .unwrap();
         let paused = store
-            .create(NewItem { creator: Creator::Owner, conversation: "group:420043".into(), text: "开会".into(), at, repeat: Repeat::Once }, now)
+            .create(NewItem { creator: Creator::Owner, conversation: "group:420043".into(), text: "开会".into(), at, repeat: Repeat::Once, target_user_id: None, target_name: None }, now)
             .unwrap();
         store.set_item_paused(&paused.id, true).unwrap();
         hub.ready.clear();
@@ -6191,6 +6222,140 @@ mod tests {
         let last2: Value = serde_json::from_str(log2.lines().last().unwrap()).unwrap();
         assert_eq!(last2["shouldWake"], json!(true), "{last2}");
         assert_eq!(last2["reason"], json!("speaker:8808"), "{last2}");
+    }
+
+    #[tokio::test]
+    async fn hub_handle_owner_private_approval_command_resolves_and_group_ignores() {
+        use crate::schedule::{Creator, NewItem, PendingApprovalRequest, Repeat, ScheduleStore};
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-t34-r2-approve-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data/logs", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({
+                "consoleToken": "synthetic-review-token",
+                "ownerQQ": 8808,
+                "allow": {"groups": [420042], "private": [8808]},
+                "socialV2": {"proactive": {"enabled": false}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:420042": {"agentToken": "test-group", "bootstrapSent": true, "wakeConfig": {"mode": "diving", "infinite": true, "confirmedAt": 1, "triggers": {"atMention": true}}},
+                    "private:8808": {"agentToken": "test-priv", "bootstrapSent": true, "wakeConfig": {"mode": "diving", "infinite": true, "confirmedAt": 1, "triggers": {"atMention": true}}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let mut hub = Hub::new(&context, journal, vec!["group:420042".into(), "private:8808".into()]);
+        hub.tick("bot", 9001).await.unwrap();
+
+        let store = ScheduleStore::new(&context);
+        let now = crate::now_ms() as i64;
+        let req_approve = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:420042".into(),
+                    text: "伴侣模式审批".into(),
+                    at: now + 3_600_000,
+                    repeat: Repeat::Once,
+                    target_user_id: Some("1001".into()),
+                    target_name: Some("小明".into()),
+                }),
+                now,
+            )
+            .unwrap();
+        let req_deny = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:420042".into(),
+                    text: "伴侣模式拒绝".into(),
+                    at: now + 7_200_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                }),
+                now,
+            )
+            .unwrap();
+
+        // 1. Group `/approve <id>` from owner must NOT intercept as an approval command.
+        let group_cmd = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 8808,
+            "message_id": 9910,
+            "message": [{"type": "text", "data": {"text": format!("/approve {}", req_approve.id)}}]
+        });
+        let ev_group: crate::Event = serde_json::from_value(group_cmd.clone()).unwrap();
+        hub.handle(&ev_group, &group_cmd.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(store.pending_approvals().unwrap().len(), 2, "group /approve must not resolve approval");
+
+        // 2. Owner private `/approve <id>` activates the reminder and leaves reply in send outbox.
+        let priv_approve = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 8808,
+            "message_id": 9911,
+            "message": [{"type": "text", "data": {"text": format!("/approve {}", req_approve.id)}}]
+        });
+        let ev_approve: crate::Event = serde_json::from_value(priv_approve.clone()).unwrap();
+        hub.handle(&ev_approve, &priv_approve.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(store.items().unwrap().len(), 1);
+        assert_eq!(store.pending_approvals().unwrap().len(), 1);
+
+        // 3. Owner private `/deny <id>` cancels the pending request.
+        let priv_deny = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 8808,
+            "message_id": 9912,
+            "message": [{"type": "text", "data": {"text": format!("/deny {}", req_deny.id)}}]
+        });
+        let ev_deny: crate::Event = serde_json::from_value(priv_deny.clone()).unwrap();
+        hub.handle(&ev_deny, &priv_deny.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert!(store.pending_approvals().unwrap().is_empty());
+
+        // 4. Stray `/approve remapp-missing` in owner private returns reply without panicking or queuing model wake.
+        let priv_stray = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 8808,
+            "message_id": 9913,
+            "message": [{"type": "text", "data": {"text": "/approve remapp-missing"}}]
+        });
+        let ev_stray: crate::Event = serde_json::from_value(priv_stray.clone()).unwrap();
+        hub.handle(&ev_stray, &priv_stray.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert!(!hub.awaiting.contains_key("private:8808"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     mod ticket24_base { include!("reserved2_ticket24_base_tests.rs"); }

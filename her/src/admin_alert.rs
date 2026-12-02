@@ -531,6 +531,32 @@ pub fn notify_notice_wait(context: &RuntimeContext, cfg: &Value, text: &str, ded
     notify_with(context, cfg, Budget::Notice, text, dedupe_key, true, AlertTarget::Plain)
 }
 
+/// Queue an interactive owner approval prompt (e.g. group reminder approval) without sharing
+/// the error-alert hourly budget; redacts secrets and caps length via `prepare_body`.
+pub(crate) fn send_owner_approval_notice(
+    context: &RuntimeContext,
+    cfg: &Value,
+    text: &str,
+    key: &str,
+) -> bool {
+    let Some(owner) = owner_id(cfg) else {
+        crate::safe_println!(
+            "[notify] 未配置 ownerQQ，只写日志：{}",
+            crate::activity::slice(&crate::activity::redact(context, text), 160)
+        );
+        return false;
+    };
+    let body = prepare_body(text, |t| crate::activity::redact(context, t));
+    send_private_job(
+        context,
+        cfg,
+        owner,
+        body,
+        key.to_string(),
+        AlertTarget::Plain,
+    )
+}
+
 #[cfg(test)]
 #[path = "release_notice_tests.rs"]
 mod release_notice_tests;

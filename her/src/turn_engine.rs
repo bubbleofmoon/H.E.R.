@@ -3070,14 +3070,21 @@ impl TurnEngine {
                 );
             }
 
-            let (context, send_key, send_token, send_text) = (
+            let (context, send_key, send_token, send_text, send_at) = (
                 self.context.clone(),
                 key.clone(),
                 active.turn_token.clone(),
                 text.clone(),
+                self.reminder_group_target_uid(&key, &active.reason),
             );
             let sent = tokio::task::spawn_blocking(move || {
-                crate::qq_tools::send_reserved2_reply(&context, &send_key, &send_token, &send_text)
+                crate::qq_tools::send_reserved2_reply_with_at(
+                    &context,
+                    &send_key,
+                    &send_token,
+                    &send_text,
+                    send_at,
+                )
             })
             .await;
             let sent = match sent {
@@ -3304,6 +3311,26 @@ impl TurnEngine {
             };
         }
         unreachable!("bounded CLI revision loop always returns")
+    }
+
+    fn reminder_group_target_uid(&self, key: &str, reason: &str) -> Option<i64> {
+        if !key.starts_with("group:") {
+            return None;
+        }
+        let id = reason.strip_prefix(crate::schedule::REMINDER_REASON)?;
+        let item = crate::schedule::ScheduleStore::new(&self.context)
+            .item(id)
+            .ok()
+            .flatten()?;
+        if item.conversation != key {
+            return None;
+        }
+        item.target_user_id
+            .as_deref()?
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&uid| uid > 0)
     }
 
     async fn run_harness(
@@ -3598,7 +3625,8 @@ impl TurnEngine {
         ) {
             Ok(t) => t
                 .with_interactions(self.owner_interactions.clone())
-                .with_memory_store(memory_store),
+                .with_memory_store(memory_store)
+                .with_reminder_target(self.reminder_group_target_uid(&key, &active.reason)),
             Err(e) => {
                 self.finish_turn(active, "failed", &e);
                 return TurnOutcome::bridge_failure(

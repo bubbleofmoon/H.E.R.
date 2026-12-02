@@ -850,6 +850,27 @@ pub(crate) fn set_mode_isolated_locked(
     let cfg = context
         .load_config()
         .map_err(|e| SocialError::Unavailable(e.to_string()))?;
+    if changed {
+        let schedule = crate::schedule::ScheduleStore::new(context);
+        if !mode.supports_reminders() {
+            if let Err(error) = schedule.pause_active_by_mode() {
+                crate::safe_eprintln!("[schedule] mode pause failed: {}", error.message());
+            }
+            if let Err(error) = schedule.retire_pending_approvals() {
+                crate::safe_eprintln!("[schedule] pending approval retire failed: {}", error.message());
+            }
+        } else {
+            let paused = ConversationState::for_runtime(context)
+                .read_optional_document()
+                .map(|doc| doc.paused())
+                .unwrap_or(true);
+            if !paused {
+                if let Err(error) = schedule.resume_mode_paused() {
+                    crate::safe_eprintln!("[schedule] mode resume failed: {}", error.message());
+                }
+            }
+        }
+    }
     for (key, session) in retired {
         let _ = stopper.stop_and_archive(context, &cfg, &key, &session);
     }
@@ -3113,6 +3134,76 @@ mod tests {
         let err = mode_checked(&context).unwrap_err();
         assert_eq!(err.http_status(), 500);
         assert_eq!(err.message(), "runtime mode is invalid");
+    }
+
+    #[test]
+    fn mode_change_pauses_active_reminders_and_resumes_only_mode_paused_on_return() {
+        use crate::schedule::{Creator, ItemStatus, NewItem, Repeat, ScheduleStore};
+
+        let root = TestDir::new("mode-reminder-pause");
+        let cfg = json!({
+            "ownerQQ": 7001,
+            "allow": { "groups": [42], "private": [7001] }
+        });
+        let context = test_context(&root, cfg);
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(root.0.join("data/social-v2.json"), r#"{"paused":false,"conversations":{}}"#).unwrap();
+
+        let store = ScheduleStore::new(&context);
+        let now = crate::parity_clock::now_ms();
+        let active = store
+            .create(
+                NewItem {
+                    creator: Creator::Her,
+                    conversation: "private:7001".into(),
+                    text: "喝水".into(),
+                    at: now + 60_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                },
+                now,
+            )
+            .unwrap();
+        let owner_paused = store
+            .create(
+                NewItem {
+                    creator: Creator::Owner,
+                    conversation: "group:42".into(),
+                    text: "开会".into(),
+                    at: now + 120_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                },
+                now,
+            )
+            .unwrap();
+        store.set_item_paused(&owner_paused.id, true).unwrap();
+
+        let stopper = FakeStopper::new(true);
+        set_mode_with(&context, "chat", None, &*stopper).unwrap();
+        assert_eq!(
+            store.item(&active.id).unwrap().unwrap().status,
+            ItemStatus::Paused,
+            "switching away from reserved2 must pause active reminders"
+        );
+        assert_eq!(
+            store.item(&owner_paused.id).unwrap().unwrap().status,
+            ItemStatus::Paused
+        );
+
+        set_mode_with(&context, "reserved2", None, &*stopper).unwrap();
+        assert_eq!(
+            store.item(&active.id).unwrap().unwrap().status,
+            ItemStatus::Active,
+            "returning to reserved2 must resume mode-paused reminders"
+        );
+        assert_eq!(
+            store.item(&owner_paused.id).unwrap().unwrap().status,
+            ItemStatus::Paused,
+            "explicitly owner-paused reminders must stay paused across mode changes"
+        );
     }
 
     #[cfg(windows)]
