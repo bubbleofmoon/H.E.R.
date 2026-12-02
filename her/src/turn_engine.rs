@@ -374,6 +374,9 @@ pub(crate) enum TurnDisposition {
     Held {
         blocking_turn: String,
     },
+    Deferred {
+        reason: String,
+    },
     ExpiredBeforeAdmission,
     Cancelled {
         reason: String,
@@ -417,6 +420,10 @@ impl TurnOutcome {
         matches!(self.disposition, TurnDisposition::Held { .. })
     }
 
+    pub(crate) fn is_deferred(&self) -> bool {
+        matches!(self.disposition, TurnDisposition::Deferred { .. })
+    }
+
     pub(crate) fn is_model_error(&self) -> bool {
         matches!(
             self.disposition,
@@ -435,6 +442,7 @@ impl TurnOutcome {
                 unsubmitted: true,
                 ..
             } | TurnDisposition::Held { .. }
+                | TurnDisposition::Deferred { .. }
                 | TurnDisposition::ExpiredBeforeAdmission
         )
     }
@@ -443,6 +451,7 @@ impl TurnOutcome {
         match &self.disposition {
             TurnDisposition::Completed { .. } => None,
             TurnDisposition::Held { blocking_turn } => Some(blocking_turn.as_str()),
+            TurnDisposition::Deferred { reason } => Some(reason.as_str()),
             TurnDisposition::ExpiredBeforeAdmission => Some("reserved2 wake reached turnTimeout before admission"),
             TurnDisposition::Cancelled { reason } => Some(reason.as_str()),
             TurnDisposition::Paused { detail, .. } => Some(detail.as_str()),
@@ -1099,13 +1108,43 @@ impl TurnEngine {
                         let nick = nick.clone();
                         let self_id = self_id.clone();
                         match tokio::task::spawn_blocking(move || {
-                            crate::prompt::build_text_only_for_wake_with_refs(
+                            crate::prompt::try_build_text_only_for_wake_with_refs(
                                 &context, &key, &reason, &nick, &self_id,
                             )
                         })
                         .await
                         {
-                            Ok(pair) => pair,
+                            Ok(Ok(pair)) => pair,
+                            Ok(Err(crate::briefing::BriefingError::IdentityUnavailable(reason))) => {
+                                crate::briefing::alert_identity_unavailable(
+                                    &self.context,
+                                    cli_cfg,
+                                    &active.key,
+                                    &active.turn_epoch,
+                                    &active.turn_epoch,
+                                    0,
+                                    &reason,
+                                );
+                                self.finish_turn(active, "cancelled", &reason);
+                                return TurnOutcome {
+                                    disposition: TurnDisposition::Deferred { reason },
+                                    adapter: adapter_id,
+                                    turn_id: active.turn_id(),
+                                    admitted_token: Some(token),
+                                    end_kind: Some("deferred".into()),
+                                };
+                            }
+                            Ok(Err(err)) => {
+                                let error = err.into_message();
+                                self.finish_turn(active, "failed", &error);
+                                return TurnOutcome::bridge_failure(
+                                    adapter_id,
+                                    active.turn_id(),
+                                    Some(token),
+                                    active.unsubmitted,
+                                    error,
+                                );
+                            }
                             Err(_) => {
                                 let error = "cli wake prompt worker stopped".to_owned();
                                 self.finish_turn(active, "failed", &error);
@@ -3347,6 +3386,7 @@ impl TurnEngine {
             recorder: Some(recorder.clone()),
             reserved2_budget: active.reserved2_budget,
             memory_store: Some(memory_store.clone()),
+            wake_reason: (active.mode == Mode::Reserved2).then(|| active.reason.clone()),
             prompt: Some(
                 active
                     .chat_prompt
@@ -3367,7 +3407,9 @@ impl TurnEngine {
 
         let (prompt, layers) = if active.mode == Mode::Reserved2 && active.reason != "wakeReminder" {
             let prep = async {
-                let mut record = harness.wake_briefing(&key, &active.turn_epoch)?;
+                let mut record = harness
+                    .wake_briefing(&key, &active.turn_epoch)
+                    .map_err(crate::briefing::BriefingError::Other)?;
                 let (context, config, wake_key, token, reason, prebuilt) = (
                     self.context.clone(),
                     cfg.clone(),
@@ -3379,6 +3421,10 @@ impl TurnEngine {
                 let turn = recorder.id.clone();
                 let alert_epoch = active.turn_epoch.clone();
                 let wake_store = memory_store.clone();
+                let prebuilt_identity_line = prebuilt
+                    .lines()
+                    .find(|line| line.starts_with("【你的身份】"))
+                    .map(str::to_string);
                 let (wake, record) = tokio::task::spawn_blocking(move || {
                     let snapshot = crate::briefing::ConsoleHttpWakeSnapshot {
                         context: &context,
@@ -3402,10 +3448,10 @@ impl TurnEngine {
                         },
                         &mut record,
                     )?;
-                    Ok::<_, String>((wake, record))
+                    Ok::<_, crate::briefing::BriefingError>((wake, record))
                 })
                 .await
-                .map_err(|_| "wake briefing worker stopped".to_owned())??;
+                .map_err(|_| crate::briefing::BriefingError::Other("wake briefing worker stopped".to_owned()))??;
                 active.carried_messages.clear();
                 crate::model_failure::merge_refs(
                     &mut active.carried_messages,
@@ -3423,13 +3469,30 @@ impl TurnEngine {
                     briefing: true,
                     instruction_spans: wake.instruction_spans,
                 });
+                delivery.self_identity_line = prebuilt_identity_line.or_else(|| {
+                    wake.text
+                        .lines()
+                        .find(|line| line.starts_with("【你的身份】"))
+                        .map(str::to_string)
+                });
                 delivery.recalled = wake.recalled;
-                Ok::<_, String>((wake.text, Some(layers)))
+                Ok::<_, crate::briefing::BriefingError>((wake.text, Some(layers)))
             }
             .await;
             match prep {
                 Ok(v) => v,
-                Err(error) => {
+                Err(crate::briefing::BriefingError::IdentityUnavailable(reason)) => {
+                    self.finish_turn(active, "cancelled", &reason);
+                    return TurnOutcome {
+                        disposition: TurnDisposition::Deferred { reason },
+                        adapter: "harness",
+                        turn_id: Some(recorder.id),
+                        admitted_token: Some(active.turn_token.clone()),
+                        end_kind: Some("deferred".into()),
+                    };
+                }
+                Err(other) => {
+                    let error = other.into_message();
                     if active.unsubmitted && !active.turn_final && self.admission_expired(active) {
                         let _ = self.expire_unadmitted_harness(active);
                         return TurnOutcome {
@@ -3451,6 +3514,10 @@ impl TurnEngine {
                 }
             }
         } else if active.mode == Mode::Reserved2 {
+            delivery.self_identity_line = prompt
+                .lines()
+                .find(|line| line.starts_with("【你的身份】"))
+                .map(str::to_string);
             (
                 prompt
                     .lines()

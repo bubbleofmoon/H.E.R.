@@ -654,36 +654,144 @@ pub(crate) fn applies(context: &RuntimeContext) -> bool {
     crate::social_state::mode(context).is_companion()
 }
 
-/// `【人设】<name>\n<core>\n\n` for the conversation's persona (override, else default), or empty.
-/// The core is cut at `limit` UTF-16 units (`role.maxInjectChars`) until #18 owns the prompt budget.
-pub(crate) fn core_block(context: &RuntimeContext, key: &str, limit: usize) -> String {
+/// Active approved persona details for `key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActivePersona {
+    pub id: String,
+    pub name: String,
+    pub core: String,
+    pub compact: Option<String>,
+    pub names: Vec<String>,
+}
+
+/// Resolution of the conversation's persona library state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PersonaLookup {
+    /// Outside companion modes, or no persona is assigned to this conversation.
+    Unassigned,
+    /// An assigned persona resolved to an approved, complete active version.
+    Active(ActivePersona),
+    /// A persona is assigned (or the library could not be read/parsed), and no approved active version loaded.
+    Unavailable { id: Option<String>, reason: String },
+}
+
+/// Formats `【人设】<name>\n<body>\n\n` with UTF-16 truncation at `limit`.
+pub(crate) fn format_block(name: &str, body: &str, limit: usize) -> String {
+    let body = crate::social_mem::truncate_text(body, limit as i64);
+    format!("【人设】{name}\n{body}\n\n")
+}
+
+/// Resolves the active approved persona (or unavailability) for `key`.
+pub(crate) fn lookup(context: &RuntimeContext, key: &str) -> PersonaLookup {
     if !applies(context) {
-        return String::new();
+        return PersonaLookup::Unassigned;
     }
-    let Ok(doc) = load(context) else { return String::new() };
-    let Some(found) = effective_id(&doc, key).and_then(|id| doc["personas"].get(&id).and_then(active).cloned()) else {
-        return String::new();
+    let text = match context.read_optional_text(RuntimeArea::Data, FILE) {
+        Ok(Some(text)) => text,
+        Ok(None) => return PersonaLookup::Unassigned,
+        Err(_) => {
+            return PersonaLookup::Unavailable {
+                id: None,
+                reason: "persona library is unavailable".to_string(),
+            }
+        }
     };
-    let core = crate::social_mem::truncate_text(found["core"].as_str().unwrap_or(""), limit as i64);
-    format!("【人设】{}\n{core}\n\n", found["name"].as_str().unwrap_or(""))
+    let raw: Value = match serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(&text)) {
+        Ok(doc) => doc,
+        Err(_) => {
+            return PersonaLookup::Unavailable {
+                id: None,
+                reason: "persona library is damaged".to_string(),
+            }
+        }
+    };
+    if raw["format"] != 1
+        || !raw["personas"].is_object()
+        || !raw["overrides"].is_object()
+        || !raw["nextId"].is_u64()
+    {
+        return match effective_id(&raw, key) {
+            Some(id) => PersonaLookup::Unavailable {
+                id: Some(id),
+                reason: "persona library is damaged".to_string(),
+            },
+            None => PersonaLookup::Unassigned,
+        };
+    }
+    let Some(id) = effective_id(&raw, key) else {
+        return PersonaLookup::Unassigned;
+    };
+    let Some(entry) = raw["personas"].get(&id).filter(|p| p.is_object()) else {
+        return PersonaLookup::Unavailable {
+            id: Some(id),
+            reason: "assigned persona not found".to_string(),
+        };
+    };
+    let Some(found) = active(entry) else {
+        return PersonaLookup::Unavailable {
+            id: Some(id),
+            reason: "assigned persona has no approved active version".to_string(),
+        };
+    };
+    let name = found["name"].as_str().unwrap_or("").trim().to_string();
+    let core = found["core"].as_str().unwrap_or("").to_string();
+    let compact = found["compact"]
+        .as_str()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    let listed: Vec<&str> = match found["names"].as_array() {
+        Some(names) => names.iter().filter_map(Value::as_str).collect(),
+        None => found["name"].as_str().into_iter().collect(),
+    };
+    let names = listed
+        .into_iter()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    PersonaLookup::Active(ActivePersona {
+        id,
+        name,
+        core,
+        compact,
+        names,
+    })
+}
+
+/// Owner-approved compact persona text for `key`, or `None` when blank, unapproved, missing, or outside companion modes.
+pub(crate) fn active_compact(context: &RuntimeContext, _cfg: &Value, key: &str) -> Option<String> {
+    match lookup(context, key) {
+        PersonaLookup::Active(persona) => persona.compact,
+        PersonaLookup::Unassigned | PersonaLookup::Unavailable { .. } => None,
+    }
+}
+
+/// Active persona forms of address (`name` followed by any additional wake `names`), deduplicated.
+pub(crate) fn active_forms_of_address(context: &RuntimeContext, key: &str) -> Vec<String> {
+    let PersonaLookup::Active(persona) = lookup(context, key) else {
+        return Vec::new();
+    };
+    let mut forms = Vec::new();
+    if !persona.name.is_empty() {
+        forms.push(persona.name);
+    }
+    for name in persona.names {
+        if !forms.contains(&name) {
+            forms.push(name);
+        }
+    }
+    forms
 }
 
 /// The wake words the conversation's persona declares (`wake_words.rs`): the active version's `names`,
 /// or its name when a version has no list; empty outside companion modes, without an assigned persona
 /// or with a damaged library.
 pub(crate) fn wake_names(context: &RuntimeContext, key: &str) -> Vec<String> {
-    if !applies(context) {
-        return Vec::new();
+    match lookup(context, key) {
+        PersonaLookup::Active(persona) => persona.names,
+        PersonaLookup::Unassigned | PersonaLookup::Unavailable { .. } => Vec::new(),
     }
-    let Ok(doc) = load(context) else { return Vec::new() };
-    let Some(found) = effective_id(&doc, key).and_then(|id| doc["personas"].get(&id).and_then(active).cloned()) else {
-        return Vec::new();
-    };
-    let listed: Vec<&str> = match found["names"].as_array() {
-        Some(names) => names.iter().filter_map(Value::as_str).collect(),
-        None => found["name"].as_str().into_iter().collect(),
-    };
-    listed.into_iter().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect()
 }
 
 #[cfg(test)]
@@ -878,6 +986,124 @@ mod tests {
         let (root, context) = fixture("published");
         let id = new_id(super::create(&context, &body, open()).unwrap());
         assert_eq!(super::approve(&context, &json!({"id": id, "version": 1}), open()).unwrap()["activeVersion"], 1, "within the core and compact budgets");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compact_edits_require_owner_approval_and_active_compact_tracks_approved_nonblank() {
+        let (root, context) = fixture("compact-approval");
+        let cfg = json!({});
+        assert_eq!(super::active_compact(&context, &cfg, "group:1"), None);
+
+        let id = new_id(
+            super::create(
+                &context,
+                &json!({"name": "甲", "core": "核心。", "compact": "   ", "names": ["甲", "小甲"]}),
+                open(),
+            )
+            .unwrap(),
+        );
+        // Unapproved v1 is not in effect even when assigned fails or before approval.
+        assert_eq!(super::active_compact(&context, &cfg, "group:1"), None);
+        super::approve(&context, &json!({"id": id, "version": 1}), open()).unwrap();
+        super::assign(&context, &json!({"default": id}), open()).unwrap();
+        assert_eq!(
+            super::active_compact(&context, &cfg, "group:1"),
+            None,
+            "blank compact stays None"
+        );
+        assert_eq!(
+            super::active_forms_of_address(&context, "group:1"),
+            vec!["甲".to_string(), "小甲".to_string()]
+        );
+
+        // Changing compact creates an unapproved v2; activeVersion remains 1 and active_compact stays None.
+        let v2 = super::update(&context, &json!({"id": id, "compact": "精简一。"}), open()).unwrap();
+        assert_eq!((v2["version"].clone(), v2["activeVersion"].clone()), (json!(2), json!(1)));
+        assert_eq!(super::active_compact(&context, &cfg, "group:1"), None);
+
+        // Notes-only change still leaves core/compact matched against active v1 (so v3 is immediate with compact="   ").
+        // Now approve v2 so compact="精简一。" becomes active.
+        super::approve(&context, &json!({"id": id, "version": 2}), open()).unwrap();
+        assert_eq!(
+            super::active_compact(&context, &cfg, "group:1"),
+            Some("精简一。".to_string())
+        );
+
+        // Editing compact again creates unapproved v3; active_compact still returns v2 until v3 is approved.
+        let v3 = super::update(&context, &json!({"id": id, "compact": "精简二。"}), open()).unwrap();
+        assert_eq!((v3["version"].clone(), v3["activeVersion"].clone()), (json!(3), json!(2)));
+        assert_eq!(
+            super::active_compact(&context, &cfg, "group:1"),
+            Some("精简一。".to_string())
+        );
+
+        // Over-budget compact (> 300 tokens) is refused 409 on approve.
+        let v4 = super::update(
+            &context,
+            &json!({"id": id, "compact": "短".repeat(super::COMPACT_TOKENS_MAX + 1)}),
+            open(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::approve(&context, &json!({"id": id, "version": v4["version"]}), open())
+                .unwrap_err()
+                .0,
+            409
+        );
+        assert_eq!(
+            super::active_compact(&context, &cfg, "group:1"),
+            Some("精简一。".to_string())
+        );
+
+        super::approve(&context, &json!({"id": id, "version": 3}), open()).unwrap();
+        assert_eq!(
+            super::active_compact(&context, &cfg, "group:1"),
+            Some("精简二。".to_string())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lookup_distinguishes_unassigned_from_unavailable_assigned_persona() {
+        let (root, context) = fixture("lookup-states");
+        assert_eq!(super::lookup(&context, "group:1"), super::PersonaLookup::Unassigned);
+
+        // Assigned persona with unapproved activeVersion -> Unavailable.
+        std::fs::write(
+            root.join("data/personas.json"),
+            r#"{"format":1,"nextId":2,"default":"p1","overrides":{},"importedRolesAt":null,"personas":{"p1":{"id":"p1","activeVersion":1,"versions":[{"version":1,"approved":false,"name":"甲","core":"核心。","compact":"精简。"}]}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            super::lookup(&context, "group:1"),
+            super::PersonaLookup::Unavailable { id: Some(ref id), .. } if id == "p1"
+        ));
+
+        // Damaged format without assignment -> Unassigned; with assignment -> Unavailable.
+        std::fs::write(
+            root.join("data/personas.json"),
+            r#"{"format":99,"personas":{"p1":{"id":"p1"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(super::lookup(&context, "group:1"), super::PersonaLookup::Unassigned);
+
+        std::fs::write(
+            root.join("data/personas.json"),
+            r#"{"format":99,"default":"p1","personas":{"p1":{"id":"p1"}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            super::lookup(&context, "group:1"),
+            super::PersonaLookup::Unavailable { id: Some(ref id), .. } if id == "p1"
+        ));
+
+        // Unparseable JSON -> Unavailable.
+        std::fs::write(root.join("data/personas.json"), "{bad json").unwrap();
+        assert!(matches!(
+            super::lookup(&context, "group:1"),
+            super::PersonaLookup::Unavailable { id: None, .. }
+        ));
         let _ = std::fs::remove_dir_all(root);
     }
 }

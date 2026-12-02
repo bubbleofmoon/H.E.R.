@@ -7,7 +7,7 @@
 //! never covered. A summary is made only of the model-view copy of the facts and is refused when it names a #142
 //! denied term the chat it summarises does not name.
 use super::store::{History, Round};
-use super::{budget, check_bound, filter_model_messages, preview_tool_results, rotation, store, Failure, TurnRequest};
+use super::{budget, check_bound, filter_model_messages, preview_tool_results, rotation, store, Failure, PromptSource, TurnRequest, PROMPT_SOURCE_TYPE};
 use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::RuntimeContext;
 use genai::chat::{ChatMessage, ChatRole, ContentPart};
@@ -273,13 +273,176 @@ fn record(context: &RuntimeContext, request: &TurnRequest, event: &str, outcome:
     crate::recovery_log::record(context, Trigger::Turn, Component::ModelChain, event, outcome, &reason);
 }
 
+const ALL_BRIEFING_SECTIONS: [&str; 13] = [
+    "behaviour",
+    "identity",
+    "impressions",
+    "memory",
+    "operator",
+    "participation",
+    "reply",
+    "retrieval",
+    "sending",
+    "slang",
+    "sleep",
+    "stickers",
+    "wakeWords",
+];
+
+const PROTECTED_BRIEFING_SECTIONS: [&str; 10] = [
+    "identity",
+    "operator",
+    "impressions",
+    "behaviour",
+    "stickers",
+    "sending",
+    "reply",
+    "sleep",
+    "retrieval",
+    "wakeWords",
+];
+
+fn briefing_section_marker(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("【简报节 ")
+        .or_else(|| line.strip_prefix("【替换简报节 "))
+        .or_else(|| line.strip_prefix("【删除简报节 "))?;
+    let (name, _) = rest.split_once('】')?;
+    ALL_BRIEFING_SECTIONS.contains(&name).then_some(name)
+}
+
+fn is_briefing_boundary(line: &str) -> bool {
+    briefing_section_marker(line).is_some()
+        || line.starts_with("【本轮发送】")
+        || line.starts_with("【此刻状态】")
+        || line.starts_with("【本次消息快照】")
+        || line.starts_with("【唤醒】")
+        || line.starts_with("【引导唤醒】")
+        || line.starts_with("【回复检查】")
+        || line.starts_with("【主动机会】")
+        || line.starts_with("【提醒】")
+}
+
+/// Strip system instructions and protected Identity/Relationship briefing sections from user text
+/// before it is handed to the summarizer model. Never modifies canonical stored facts.
+pub(crate) fn strip_protected_from_transcript_text(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skipping_briefing = false;
+    let mut skipping_persona = false;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if skipping_briefing {
+            if is_briefing_boundary(line) {
+                skipping_briefing = false;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if skipping_persona {
+            if line.starts_with('【') {
+                skipping_persona = false;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(name) = briefing_section_marker(line) {
+            if PROTECTED_BRIEFING_SECTIONS.contains(&name) {
+                skipping_briefing = true;
+                i += 1;
+                continue;
+            }
+        }
+        if line.starts_with("【简报 revision=")
+            || line.starts_with("以下各节是本代会话的当前完整简报。")
+            || line.starts_with("【唤醒增量】")
+            || line.starts_with("【本轮发送】")
+        {
+            i += 1;
+            continue;
+        }
+        if line.starts_with("【人设】")
+            || line.starts_with("【你的身份】")
+            || line.starts_with("【当前角色】")
+        {
+            skipping_persona = true;
+            i += 1;
+            continue;
+        }
+        kept.push(line);
+        i += 1;
+    }
+    kept.join("\n").trim().to_string()
+}
+
+fn prepare_round_for_transcript(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .filter(|message| message.role != ChatRole::System)
+        .map(|mut message| {
+            if message.role == ChatRole::User {
+                let mut parts: Vec<ContentPart> = message.content.into_iter().collect();
+                if let Some(ContentPart::Custom(meta)) = parts.last_mut() {
+                    if meta.typ() == Some(PROMPT_SOURCE_TYPE) {
+                        if let Ok(PromptSource::Chat(mut chat_prompt)) =
+                            serde_json::from_value::<PromptSource>(meta.data["source"].clone())
+                        {
+                            chat_prompt.prefix.clear();
+                            if let Ok(value) = serde_json::to_value(PromptSource::Chat(chat_prompt)) {
+                                meta.data["source"] = value;
+                            }
+                        }
+                    }
+                }
+                message.content = parts.into();
+            }
+            message
+        })
+        .collect()
+}
+
+fn sanitize_filtered_transcript_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .filter(|message| message.role != ChatRole::System)
+        .filter_map(|mut message| {
+            if message.role == ChatRole::User {
+                let parts: Vec<ContentPart> = message
+                    .content
+                    .into_iter()
+                    .filter_map(|part| match part {
+                        ContentPart::Text(text) => {
+                            let stripped = strip_protected_from_transcript_text(&text);
+                            (!stripped.is_empty()).then_some(ContentPart::Text(stripped))
+                        }
+                        other => Some(other),
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    return None;
+                }
+                message.content = parts.into();
+            }
+            Some(message)
+        })
+        .collect()
+}
+
 /// The summary request's input: the earlier summary, then the covered rounds' model-view copy as labelled lines, newest
 /// rounds first to fit `SUMMARY_INPUT_TOKENS` and then put back in order. A single round over the bound keeps its end.
-fn transcript(context: &RuntimeContext, previous: Option<&str>, covered: &[Round]) -> Result<String, String> {
+pub(crate) fn transcript(context: &RuntimeContext, previous: Option<&str>, covered: &[Round]) -> Result<String, String> {
     let mut parts: Vec<String> = Vec::new();
     let mut used = 0u64;
     for round in covered.iter().rev() {
-        let text = render(&filter_model_messages(context, round.messages.clone())?);
+        let prepared = prepare_round_for_transcript(round.messages.clone());
+        let filtered = sanitize_filtered_transcript_messages(filter_model_messages(context, prepared)?);
+        let text = render(&filtered);
+        if text.is_empty() {
+            continue;
+        }
         let cost = budget::text_tokens(&text);
         if used + cost > SUMMARY_INPUT_TOKENS {
             if parts.is_empty() {

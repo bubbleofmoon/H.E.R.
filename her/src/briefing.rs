@@ -197,10 +197,42 @@ pub fn assemble(mut sections: Vec<Section>, budgets: &Budgets) -> Assembly {
     }
 }
 
-/// The active persona core for `key` (Identity): the persona library's core block, empty in closed-agent or
-/// when no persona applies.
-pub fn persona_core(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
-    crate::prompt::identity_core(context, cfg, key)
+/// Failure during wake briefing assembly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BriefingError {
+    /// An assigned persona core exceeded `Budgets.identity` or failed to load, and no
+    /// owner-approved compact form is available.
+    IdentityUnavailable(String),
+    /// Any other briefing assembly error.
+    Other(String),
+}
+
+impl BriefingError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::IdentityUnavailable(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for BriefingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IdentityUnavailable(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for BriefingError {
+    fn from(msg: String) -> Self {
+        Self::Other(msg)
+    }
+}
+
+impl From<&str> for BriefingError {
+    fn from(msg: &str) -> Self {
+        Self::Other(msg.to_string())
+    }
 }
 
 /// Identity is checked in every conversation; Relationship only in the owner's private chat until impression
@@ -216,6 +248,15 @@ fn empty_protected(counts: &Counts, key: &str, cfg: &Value) -> Vec<Layer> {
     empty
 }
 
+fn claim_alert_slot(scope: &str, key: &str, sid: &str, epoch: &str, generation: u64, slot: &str) -> bool {
+    static RAISED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut raised = RAISED.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    if raised.len() >= 4096 {
+        raised.clear();
+    }
+    raised.insert(format!("{scope}\n{key}\n{sid}\n{epoch}\n{generation}\n{slot}"))
+}
+
 /// Alert the owner when a protected layer injected nothing, once per conversation, session, epoch, generation and
 /// layer in this process; returns the layers whose alert was attempted now.
 pub fn alert_empty(context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, epoch: &str, generation: u64, counts: &Counts) -> Vec<Layer> {
@@ -225,12 +266,9 @@ pub fn alert_empty(context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, 
 
 fn alert_empty_with(scope: &str, cfg: &Value, key: &str, sid: &str, epoch: &str, generation: u64, counts: &Counts,
     notify: &dyn Fn(&str, &str) -> bool) -> Vec<Layer> {
-    static RAISED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let mut raised = RAISED.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
     let mut alerted = Vec::new();
     for layer in empty_protected(counts, key, cfg) {
-        if raised.len() >= 4096 { raised.clear(); }
-        if raised.insert(format!("{scope}\n{key}\n{sid}\n{epoch}\n{generation}\n{}", layer.name())) {
+        if claim_alert_slot(scope, key, sid, epoch, generation, layer.name()) {
             let (label, meaning) = if layer == Layer::Identity { ("身份", "自己是谁") } else { ("关系", "在和谁说话") };
             notify(&format!("会话 {key} 的简报没有注入任何{label}层内容，她可能不知道{meaning}。"),
                 &format!("memory-layer-{}-{key}", layer.name()));
@@ -238,6 +276,70 @@ fn alert_empty_with(scope: &str, cfg: &Value, key: &str, sid: &str, epoch: &str,
         }
     }
     alerted
+}
+
+/// Alert the owner when an assigned persona cannot fit or load and has no approved compact form,
+/// deduplicated per conversation, session, epoch, and generation.
+pub(crate) fn alert_identity_unavailable(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    sid: &str,
+    epoch: &str,
+    generation: u64,
+    detail: &str,
+) -> bool {
+    let scope = context.runtime_root().to_string_lossy().into_owned();
+    alert_identity_unavailable_with(
+        &scope,
+        key,
+        sid,
+        epoch,
+        generation,
+        detail,
+        &|text, dedupe| crate::admin_alert::notify_memory(context, cfg, text, dedupe),
+    )
+}
+
+pub(crate) fn alert_identity_unavailable_with(
+    scope: &str,
+    key: &str,
+    sid: &str,
+    epoch: &str,
+    generation: u64,
+    detail: &str,
+    notify: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    if !claim_alert_slot(scope, key, sid, epoch, generation, "identity-unavailable") {
+        return false;
+    }
+    let text = format!(
+        "会话 {key} 的身份层人设无法加载或超出预算，且没有已批准的精简版人设，本轮回复已暂缓。（{detail}）"
+    );
+    notify(&text, &format!("memory-identity-unavailable-{key}"));
+    true
+}
+
+/// Alert the owner when a post-compaction or post-rotation outgoing request missed the active
+/// persona core/compact or forms of address, deduplicated per conversation, session, epoch, and generation.
+pub(crate) fn alert_compaction_miss(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    sid: &str,
+    epoch: &str,
+    generation: u64,
+    detail: &str,
+) -> bool {
+    let scope = context.runtime_root().to_string_lossy().into_owned();
+    if !claim_alert_slot(&scope, key, sid, epoch, generation, "compaction-audit") {
+        return false;
+    }
+    let text = format!(
+        "会话 {key} 在历史压缩或轮换后未能保留人设核心或身份称呼，已触发完整简报重发。（{detail}）"
+    );
+    crate::admin_alert::notify_memory(context, cfg, &text, &format!("memory-compaction-audit-{key}"));
+    true
 }
 
 /// Error returned when the session, epoch, persona, or briefing generation changed while a wake
@@ -440,7 +542,7 @@ fn assemble_core(
     snapshot: &dyn WakeSnapshot,
     recall_store: Option<RecallStore<'_>>,
     run_after_sections_hook: bool,
-) -> Result<CoreAssembly, String> {
+) -> Result<CoreAssembly, BriefingError> {
     use sha2::{Digest, Sha256};
 
     // Load the blacklist overlay at most once per wake so every section, recall item,
@@ -451,6 +553,9 @@ fn assemble_core(
         cfg.clone()
     };
     let cfg = &delivery_cfg;
+    let budgets = Budgets::from_cfg(cfg);
+    let persona_identity =
+        crate::prompt::resolve_identity_for_budget(context, cfg, key, budgets.identity)?;
     let st_val = conv.to_value();
     let st = &st_val;
     let (generation, full) = (delivery.generation, delivery.full);
@@ -492,7 +597,7 @@ fn assemble_core(
                 Some(Layer::Identity),
                 vec![
                     crate::prompt::role_line_with_runtime(context, key),
-                    persona_core(context, cfg, key),
+                    persona_identity.block().to_string(),
                     live_identity,
                     crate::prompt::role_hint_v2(context, cfg, key),
                 ],
@@ -764,7 +869,7 @@ fn assemble_wake_with_hold(
         &CoreAssembly,
         &Option<String>,
     ) -> Result<bool, String>,
-) -> Result<AssembledWake, String> {
+) -> Result<AssembledWake, BriefingError> {
     let persona = apply_persona_bump(req.context, req.key, record);
     let delivery = crate::briefing_delivery::plan(record);
     let conv = crate::conversation_state::ConversationState::for_runtime(req.context)
@@ -773,9 +878,9 @@ fn assemble_wake_with_hold(
         .conversation(req.key)
         .unwrap_or_default();
     if conv.token() != Some(req.token) {
-        return Err("wake epoch changed before briefing".into());
+        return Err(BriefingError::Other("wake epoch changed before briefing".into()));
     }
-    let out = assemble_core(
+    let out = match assemble_core(
         req.context,
         req.cfg,
         req.key,
@@ -791,12 +896,27 @@ fn assemble_wake_with_hold(
         req.snapshot,
         req.memory_store.map(RecallStore::Turn),
         true,
-    )?;
+    ) {
+        Ok(out) => out,
+        Err(BriefingError::IdentityUnavailable(reason)) => {
+            alert_identity_unavailable(
+                req.context,
+                req.cfg,
+                req.key,
+                req.sid,
+                req.alert_epoch,
+                delivery.generation,
+                &reason,
+            );
+            return Err(BriefingError::IdentityUnavailable(reason));
+        }
+        Err(other) => return Err(other),
+    };
     if crate::persona::briefing_identity(req.context, req.key) != persona {
-        return Err(WAKE_BRIEFING_CHANGED.into());
+        return Err(BriefingError::Other(WAKE_BRIEFING_CHANGED.into()));
     }
     if !hold(record, &delivery, &out, &persona)? {
-        return Err(WAKE_BRIEFING_CHANGED.into());
+        return Err(BriefingError::Other(WAKE_BRIEFING_CHANGED.into()));
     }
     let alerted = alert_empty(
         req.context,
@@ -829,7 +949,7 @@ fn assemble_wake_with_hold(
 pub(crate) fn assemble_wake(
     req: &WakeRequest<'_>,
     record: &mut Value,
-) -> Result<AssembledWake, String> {
+) -> Result<AssembledWake, BriefingError> {
     assemble_wake_with_hold(req, record, |record, delivery, out, _| {
         Ok(crate::briefing_delivery::hold(
             record,
@@ -842,9 +962,86 @@ pub(crate) fn assemble_wake(
     })
 }
 
+/// Re-assemble a full briefing immediately during a post-compaction/rotation audit miss.
+/// Always renders a full briefing (`delivery.full = true`) and emits an owner alert if
+/// Identity cannot be loaded/fit.
+pub(crate) fn reassemble_full_for_audit(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    sid: &str,
+    alert_epoch: &str,
+    turn_id: &str,
+    reason: &str,
+    prebuilt: &str,
+    record: &mut Value,
+    memory_store: Option<&crate::harness::TurnMemoryStore>,
+) -> Result<AssembledWake, BriefingError> {
+    let _ = apply_persona_bump(context, key, record);
+    let mut delivery = crate::briefing_delivery::plan(record);
+    delivery.full = true;
+    let conv = crate::conversation_state::ConversationState::for_runtime(context)
+        .read_optional_document()
+        .map_err(|(_, e)| e)?
+        .conversation(key)
+        .unwrap_or_default();
+    let token = conv.token().unwrap_or("");
+    let snapshot = PreviewWakeSnapshot {
+        context,
+        cfg,
+        conversation: Some(&conv),
+    };
+    let out = match assemble_core(
+        context,
+        cfg,
+        key,
+        token,
+        turn_id,
+        reason,
+        prebuilt,
+        &conv,
+        &delivery,
+        false,
+        true,
+        false,
+        &snapshot,
+        memory_store.map(RecallStore::Turn),
+        false,
+    ) {
+        Ok(out) => out,
+        Err(BriefingError::IdentityUnavailable(err)) => {
+            alert_identity_unavailable(context, cfg, key, sid, alert_epoch, delivery.generation, &err);
+            return Err(BriefingError::IdentityUnavailable(err));
+        }
+        Err(other) => return Err(other),
+    };
+    let _ = crate::briefing_delivery::hold(
+        record,
+        &delivery,
+        turn_id,
+        &out.revision,
+        &out.hashes,
+        &out.carried,
+    );
+    Ok(AssembledWake {
+        text: out.text,
+        full_text: out.full_text,
+        has_snapshot: out.has_snapshot,
+        instruction_spans: out.instruction_spans,
+        full_instruction_spans: out.full_instruction_spans,
+        recalled: out.recalled,
+        recall_block: out.recall_block,
+        layers: out.layers,
+        cut: out.cut,
+        alerted: Vec::new(),
+        generation: delivery.generation,
+        full: true,
+    })
+}
+
 /// Assemble a wake briefing against `session_map` for unit/seam tests without fake turn-ledger setup.
 #[cfg(test)]
-pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake, String> {
+pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake, BriefingError> {
     let mut record = crate::session_map::context_record(req.context, req.key, req.sid, req.token)?;
     assemble_wake_with_hold(req, &mut record, |_, delivery, out, persona| {
         let mut held_ok = false;
@@ -869,7 +1066,7 @@ pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake,
 /// Preview the next wake briefing or recall block using identical delta, fallback, budgeting,
 /// persona-bump, and empty-layer detection rules, without granting receipts, mutating briefing state,
 /// sending owner alerts, or counting recall hits.
-pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake, String> {
+pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake, BriefingError> {
     let owned_conv;
     let conv = match req.conversation {
         Some(c) => c,

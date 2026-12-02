@@ -253,6 +253,7 @@ fn serve_model(listener: TcpListener, world: Arc<Model>) {
 #[derive(Default)]
 struct Gateway {
     sends: Vec<Value>,
+    private_sends: Vec<Value>,
     next_message_id: i64,
     connections: usize,
     outbox: VecDeque<String>,
@@ -330,6 +331,11 @@ fn serve_onebot(listener: TcpListener, gateway: Arc<Mutex<Gateway>>) {
                 match path.as_str() {
                     "/send_group_msg" | "/send_msg" => {
                         g.sends.push(body.clone());
+                        g.next_message_id += 1;
+                        json!({"status": "ok", "retcode": 0, "data": {"message_id": 880000 + g.next_message_id}})
+                    }
+                    "/send_private_msg" => {
+                        g.private_sends.push(body.clone());
                         g.next_message_id += 1;
                         json!({"status": "ok", "retcode": 0, "data": {"message_id": 880000 + g.next_message_id}})
                     }
@@ -609,6 +615,10 @@ impl Rig {
 
     fn onebot_sends(&self) -> usize {
         lock(&self.gateway).sends.len()
+    }
+
+    fn private_sends(&self) -> Vec<Value> {
+        lock(&self.gateway).private_sends.clone()
     }
 
     fn ended_turns(&self) -> usize {
@@ -2081,4 +2091,307 @@ fn wake_words_her_changes_are_logged_and_undone_from_the_console() {
         Some(&json!({"id": long["id"], "version": 1})),
     );
     assert_eq!(status, 409, "{refused}");
+}
+
+// ───────────────────────── #20: compact persona & compaction audit ─────────────────────────
+
+#[test]
+fn t20_tight_identity_budget_uses_approved_compact_form() {
+    let mut rig = Rig::new(
+        "t20-compact-budget",
+        Seed {
+            config: json!({"memory": {"layers": {"identityTokens": 50}}}),
+            ..Seed::default()
+        },
+    );
+    let long_core = "你是小鲸鱼完整版核心。".repeat(30);
+    let (_, created) = rig.console(
+        "POST",
+        "/api/personas/create",
+        Some(&json!({"name": "小鲸鱼", "core": long_core, "compact": "你是小鲸鱼精简版。"})),
+    );
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/approve",
+            Some(&json!({"id": id, "version": 1}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/assign",
+            Some(&json!({"default": id}))
+        )
+        .0,
+        200
+    );
+    // An unapproved edit to compact must NOT take effect while tight-budget fallback runs.
+    let (status, updated) = rig.console(
+        "POST",
+        "/api/personas/update",
+        Some(&json!({"id": id, "compact": "未批准精简版。"})),
+    );
+    assert_eq!((status, updated["activeVersion"].clone()), (200, json!(1)));
+
+    rig.restart_mention(20101, "预算收紧");
+    let prompts = rig.wait_prompts(1);
+    let text = &prompts[0].text;
+    assert!(
+        text.contains("【人设】小鲸鱼\n你是小鲸鱼精简版。"),
+        "tight identityTokens must fall back to approved compact form:\n{text}"
+    );
+    assert!(
+        !text.contains("你是小鲸鱼完整版核心。") && !text.contains("未批准精简版。"),
+        "full core and unapproved compact must not appear:\n{text}"
+    );
+    assert!(
+        rig.private_sends().is_empty(),
+        "successful compact fallback must not alert owner: {:?}",
+        rig.private_sends()
+    );
+}
+
+#[test]
+fn t20_missing_compact_form_defers_reply_and_alerts_owner_with_zero_qq_sends() {
+    let mut rig = Rig::new(
+        "t20-missing-compact",
+        Seed {
+            config: json!({"memory": {"layers": {"identityTokens": 50}}}),
+            ..Seed::default()
+        },
+    );
+    let long_core = "你是小鲸鱼完整版核心。".repeat(30);
+    let (_, created) = rig.console(
+        "POST",
+        "/api/personas/create",
+        Some(&json!({"name": "小鲸鱼", "core": long_core, "compact": ""})),
+    );
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/approve",
+            Some(&json!({"id": id, "version": 1}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/assign",
+            Some(&json!({"default": id}))
+        )
+        .0,
+        200
+    );
+
+    rig.restart_mention(20201, "没有精简版");
+    assert_eventually(
+        LONG,
+        Duration::from_millis(50),
+        || !rig.private_sends().is_empty() && rig.ended_turns() >= 1,
+        || {
+            format!(
+                "owner alert or deferred turn never settled (alerts={:?}, ended={}, prompts={:?})",
+                rig.private_sends(),
+                rig.ended_turns(),
+                rig.model.prompts()
+            )
+        },
+    );
+    assert_eq!(
+        rig.onebot_sends(),
+        0,
+        "deferred reply must produce zero conversation QQ sends"
+    );
+    assert!(
+        rig.model.prompts().is_empty(),
+        "deferred reply must never call the model: {:?}",
+        rig.model.prompts()
+    );
+    let alerts = rig.private_sends();
+    assert!(
+        alerts.iter().any(|send| {
+            let msg = send["message"].to_string();
+            send["user_id"] == 8808 && msg.contains(GROUP_KEY) && msg.contains("身份层人设")
+        }),
+        "owner private alert missing expected conversation details: {alerts:?}"
+    );
+}
+
+#[test]
+fn t20_simulated_compaction_dropping_core_triggers_alert_and_full_rebriefing() {
+    let mut rig = Rig::new("t20-compaction-audit", Seed::default());
+    let (_, created) = rig.console(
+        "POST",
+        "/api/personas/create",
+        Some(&json!({
+            "name": "小鲸鱼",
+            "core": "你是小鲸鱼，记住自己是谁。",
+            "compact": "你是小鲸鱼精简版。",
+            "names": ["小鲸鱼", "鲸鱼"]
+        })),
+    );
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/approve",
+            Some(&json!({"id": id, "version": 1}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/assign",
+            Some(&json!({"default": id}))
+        )
+        .0,
+        200
+    );
+
+    rig.restart_mention(20301, "压缩前第一轮");
+    let first = rig.wait_prompts(1);
+    assert!(
+        first[0]
+            .text
+            .contains("【人设】小鲸鱼\n你是小鲸鱼，记住自己是谁。")
+            && first[0].text.contains("【你的身份】")
+            && first[0].text.contains("generation=0】"),
+        "{}",
+        first[0].text
+    );
+    rig.kill_candidate();
+
+    // Simulate a compaction that dropped the first turn's full briefing while leaving
+    // wake_briefing at needsBriefing=false with fullSeq past the checkpoint.
+    {
+        let db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let (session_id, max_seq, turn_id, raw_briefing): (String, i64, String, String) = db
+            .query_row(
+                "SELECT e.session_id, MAX(e.seq),
+                        (SELECT turn_id FROM events WHERE session_id = e.session_id AND kind = 'wake_briefing' ORDER BY seq DESC LIMIT 1),
+                        (SELECT payload FROM events WHERE session_id = e.session_id AND kind = 'wake_briefing' ORDER BY seq DESC LIMIT 1)
+                 FROM events e",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        let mut briefing: Value = serde_json::from_str(&raw_briefing).unwrap();
+        briefing["fullSeq"] = json!(max_seq + 10);
+        briefing["needsBriefing"] = json!(false);
+        db.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES(?1,?2,'checkpoint',?3,?4)",
+            rusqlite::params![
+                session_id,
+                turn_id,
+                json!({"purpose": "budget", "through": max_seq, "summary": "紧凑摘要（丢失了人设）。"}).to_string(),
+                now_ms()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES(?1,?2,'wake_briefing',?3,?4)",
+            rusqlite::params![session_id, turn_id, briefing.to_string(), now_ms()],
+        )
+        .unwrap();
+    }
+
+    rig.start_and_connect();
+    rig.send_mention(20302, "压缩后第二轮");
+    let second = rig.wait_prompts(2);
+    let text = &second[1].text;
+    assert!(
+        text.contains("【简报 revision=") && text.contains("generation=1】"),
+        "missed core after compaction must force a full re-briefing:\n{text}"
+    );
+    assert!(
+        text.contains("【人设】小鲸鱼\n你是小鲸鱼，记住自己是谁。"),
+        "full re-briefing must restore persona core:\n{text}"
+    );
+    assert!(
+        text.contains("【你的身份】") && text.contains("【名字唤醒】"),
+        "full re-briefing must restore forms of address:\n{text}"
+    );
+    let alerts = rig.private_sends();
+    assert!(
+        alerts.iter().any(|send| {
+            let msg = send["message"].to_string();
+            send["user_id"] == 8808 && msg.contains(GROUP_KEY) && msg.contains("历史压缩")
+        }),
+        "compaction miss must alert the owner: {alerts:?}"
+    );
+}
+
+#[test]
+fn t20_compact_edits_require_owner_approval_like_core_edits() {
+    let rig = Rig::new("t20-compact-approval", Seed::default());
+    let (status, created) = rig.console(
+        "POST",
+        "/api/personas/create",
+        Some(&json!({"name": "小鲸鱼", "core": "核心。", "compact": "精简一。"})),
+    );
+    assert_eq!(status, 200, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/approve",
+            Some(&json!({"id": id, "version": 1}))
+        )
+        .0,
+        200
+    );
+
+    // Changing only compact creates an unapproved version; activeVersion stays 1 until approved.
+    let (status, updated) = rig.console(
+        "POST",
+        "/api/personas/update",
+        Some(&json!({"id": id, "compact": "精简二。"})),
+    );
+    assert_eq!(
+        (
+            status,
+            updated["version"].clone(),
+            updated["activeVersion"].clone()
+        ),
+        (200, json!(2), json!(1)),
+        "{updated}"
+    );
+    let (_, listed) = rig.console("GET", "/api/personas", None);
+    assert_eq!(listed["personas"][0]["pendingVersions"], json!([2]));
+
+    // Over-budget compact (> 300 tokens) is refused on approve with 409.
+    let (status, over) = rig.console(
+        "POST",
+        "/api/personas/update",
+        Some(&json!({"id": id, "compact": "短".repeat(301)})),
+    );
+    assert_eq!((status, over["activeVersion"].clone()), (200, json!(1)));
+    let (status, refused) = rig.console(
+        "POST",
+        "/api/personas/approve",
+        Some(&json!({"id": id, "version": 3})),
+    );
+    assert_eq!(status, 409, "{refused}");
+
+    // Approving v2 activates the updated compact form.
+    let (status, approved) = rig.console(
+        "POST",
+        "/api/personas/approve",
+        Some(&json!({"id": id, "version": 2})),
+    );
+    assert_eq!(
+        (status, approved["activeVersion"].clone()),
+        (200, json!(2)),
+        "{approved}"
+    );
 }

@@ -95,11 +95,71 @@ pub fn role_line_with_runtime(context: &RuntimeContext, key: &str) -> String {
     }
 }
 
-/// The Identity text of a conversation: the active persona core in companion modes, cut at
-/// `role.maxInjectChars`; empty in closed-agent. The single injection point: the layered DSH briefing reaches it
-/// through `briefing::persona_core`.
+/// Resolved persona identity block for a conversation against its Identity layer budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedIdentity {
+    Unassigned,
+    Core(String),
+    Compact(String),
+}
+
+impl ResolvedIdentity {
+    pub(crate) fn block(&self) -> &str {
+        match self {
+            Self::Unassigned => "",
+            Self::Core(text) | Self::Compact(text) => text.as_str(),
+        }
+    }
+}
+
+/// Resolves the persona Identity block for `key` against `identity_budget` tokens, falling back
+/// to the owner-approved compact form when the core exceeds `identity_budget` and returning
+/// `BriefingError::IdentityUnavailable` when an assigned persona cannot fit or load without
+/// an approved compact form.
+pub(crate) fn resolve_identity_for_budget(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    identity_budget: usize,
+) -> Result<ResolvedIdentity, crate::briefing::BriefingError> {
+    let limit = role_inject_limit(cfg);
+    match crate::persona::lookup(context, key) {
+        crate::persona::PersonaLookup::Unassigned => Ok(ResolvedIdentity::Unassigned),
+        crate::persona::PersonaLookup::Unavailable { reason, .. } => {
+            Err(crate::briefing::BriefingError::IdentityUnavailable(reason))
+        }
+        crate::persona::PersonaLookup::Active(persona) => {
+            let core_tokens = crate::briefing::estimate_tokens(&persona.core);
+            if core_tokens <= identity_budget {
+                return Ok(ResolvedIdentity::Core(crate::persona::format_block(
+                    &persona.name,
+                    &persona.core,
+                    limit,
+                )));
+            }
+            match crate::persona::active_compact(context, cfg, key) {
+                Some(compact) => Ok(ResolvedIdentity::Compact(crate::persona::format_block(
+                    &persona.name,
+                    &compact,
+                    limit,
+                ))),
+                None => Err(crate::briefing::BriefingError::IdentityUnavailable(format!(
+                    "persona core uses {core_tokens} estimated tokens (identity budget {identity_budget}) without an approved compact form"
+                ))),
+            }
+        }
+    }
+}
+
+/// The Identity text of a conversation: the active persona core (or approved compact form when core
+/// exceeds `memory.layers.identityTokens`) in companion modes, cut at `role.maxInjectChars`;
+/// empty in closed-agent or when unavailable.
 pub(crate) fn identity_core(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
-    crate::persona::core_block(context, key, role_inject_limit(cfg))
+    let budget = crate::briefing::Budgets::from_cfg(cfg).identity;
+    match resolve_identity_for_budget(context, cfg, key, budget) {
+        Ok(resolved) => resolved.block().to_string(),
+        Err(_) => String::new(),
+    }
 }
 
 /// Chat and first-generation prompts: the persona core, else the role card (closed-agent).
@@ -122,7 +182,7 @@ pub fn role_raw_content(context: &RuntimeContext, key: &str) -> String {
         .unwrap_or_default()
 }
 
-fn role_inject_limit(cfg: &Value) -> usize {
+pub(crate) fn role_inject_limit(cfg: &Value) -> usize {
     crate::role::apply_inject_limit(cfg.get("role").and_then(|r| r.get("maxInjectChars")))
 }
 
@@ -1235,25 +1295,32 @@ pub fn build_text_only_with_runtime(
     self_name: &str,
     self_qq: &str,
 ) -> String {
-    build_text_only_inner(context, key, recent, self_name, self_qq, "").0
+    match build_text_only_inner(context, key, recent, self_name, self_qq, "", false) {
+        Ok((prompt, _)) => prompt,
+        Err(_) => String::new(),
+    }
 }
 
 /// Ticket 33: the pinned-CLI prompt for one wake. A `reminder:<id>` wake carries the reminder content and asks for it
 /// to be said, since the CLI has no tools and its one reply is the delivery; other reasons get the plain prompt.
 #[cfg(test)]
 pub fn build_text_only_for_wake(context: &RuntimeContext, key: &str, reason: &str, self_name: &str, self_qq: &str) -> String {
-    build_text_only_inner(context, key, &[], self_name, self_qq, reason).0
+    match build_text_only_inner(context, key, &[], self_name, self_qq, reason, false) {
+        Ok((prompt, _)) => prompt,
+        Err(_) => String::new(),
+    }
 }
 
-/// Build the pinned-CLI wake prompt along with its explicit snapshot message references.
-pub fn build_text_only_for_wake_with_refs(
+/// Checked variant for reserved2 pinned-CLI wakes: fails with `BriefingError::IdentityUnavailable`
+/// when an assigned persona's core cannot fit or load and no approved compact form exists.
+pub(crate) fn try_build_text_only_for_wake_with_refs(
     context: &RuntimeContext,
     key: &str,
     reason: &str,
     self_name: &str,
     self_qq: &str,
-) -> (String, Vec<Value>) {
-    build_text_only_inner(context, key, &[], self_name, self_qq, reason)
+) -> Result<(String, Vec<Value>), crate::briefing::BriefingError> {
+    build_text_only_inner(context, key, &[], self_name, self_qq, reason, true)
 }
 
 fn build_text_only_inner(
@@ -1263,13 +1330,20 @@ fn build_text_only_inner(
     self_name: &str,
     self_qq: &str,
     reason: &str,
-) -> (String, Vec<Value>) {
+    enforce_identity: bool,
+) -> Result<(String, Vec<Value>), crate::briefing::BriefingError> {
     let conv = conversation_for_runtime(context, key);
     let st = conv.to_value();
     let cfg = config_for_runtime(context);
     let mut out = String::new();
     out.push_str(&role_line_with_runtime(context, key));
-    out.push_str(&identity_core(context, &cfg, key));
+    if enforce_identity {
+        let budget = crate::briefing::Budgets::from_cfg(&cfg).identity;
+        let resolved = resolve_identity_for_budget(context, &cfg, key, budget)?;
+        out.push_str(resolved.block());
+    } else {
+        out.push_str(&identity_core(context, &cfg, key));
+    }
     out.push_str(&identity_line(&crate::model_view::strip_from_model_text(self_name, &cfg), self_qq));
 
     out.push_str("【这次怎么做】\n");
@@ -1322,7 +1396,7 @@ fn build_text_only_inner(
     }
     out.push_str("\n【输出要求】只输出回复正文或 [SILENT]。不要加「回复：」前缀，不要加引号，不要解释。");
     let refs = if recent.is_empty() { crate::model_failure::snapshot_refs(&out).unwrap_or_default() } else { Vec::new() };
-    (out, refs)
+    Ok((out, refs))
 }
 
 #[cfg(test)]
@@ -2158,6 +2232,7 @@ pub(crate) fn prepare_test_wake(
         snapshot: &snapshot,
         memory_store: None,
     })
+    .map_err(crate::briefing::BriefingError::into_message)
 }
 
 #[cfg(test)]

@@ -461,6 +461,38 @@ impl Store {
         Ok(record)
     }
 
+    /// Whether the session `(conversation, generation)` already has a `budget` or `rotation` checkpoint.
+    pub(super) fn has_compaction_checkpoint(
+        &self,
+        conversation: &str,
+        generation: &str,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM events e JOIN sessions s ON s.id=e.session_id
+                WHERE s.conversation=?1 AND s.generation=?2 AND e.kind='checkpoint'
+                  AND json_extract(e.payload,'$.purpose') IN ('budget','rotation')
+            )",
+            params![conversation, generation],
+            |r| r.get(0),
+        )
+        .map_err(|_| STORAGE_ERROR.into())
+    }
+
+    /// Append an updated `wake_briefing` record for `turn` (used when the compaction audit forces `next_generation`).
+    pub(super) fn append_wake_briefing(&self, turn: &str, record: &Value) -> Result<(), String> {
+        let known = record_credentials(&self.context)?;
+        let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE_ERROR)?;
+        let session = running_session(&tx, turn)?;
+        append(&known, &tx, &session, turn, None, "wake_briefing", record.clone())?;
+        tx.commit().map_err(|_| STORAGE_ERROR)?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn admit(&self, request: &TurnRequest) -> Result<History, String> {
         self.admit_with_briefing(request, &request.user_message(), None)
