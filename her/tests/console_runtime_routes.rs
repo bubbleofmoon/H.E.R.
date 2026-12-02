@@ -3241,7 +3241,7 @@ fn backup_console_settings_preserve_raw_config_and_apply_to_the_next_run() {
         .find(|path| path.extension().is_some_and(|ext| ext == "zip"))
         .unwrap();
     let mut zip = zip::ZipArchive::new(fs::File::open(archive).unwrap()).unwrap();
-    assert!(!zip.file_names().any(|name| name.starts_with("state/")));
+    assert!(!zip.file_names().any(|name| name.unwrap().starts_with("state/")));
     let archived: Value = serde_json::from_reader(zip.by_name("config.json").unwrap()).unwrap();
     assert_eq!(archived["backup"]["time"], "06:30");
     assert_eq!(archived["backup"]["keepDays"], 2);
@@ -3948,7 +3948,7 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
     assert!(archive.by_name("state/ignored.jsonl").is_err());
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).unwrap();
-        let name = file.name().to_string();
+        let name = file.name().unwrap().into_owned();
         if name == "manifest.json" {
             continue;
         }
@@ -3994,7 +3994,7 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
         .find(|p| p.file_name().unwrap() != ".her-backup.lock")
         .unwrap();
     let archive = zip::ZipArchive::new(fs::File::open(&relative_zip).unwrap()).unwrap();
-    assert!(!archive.file_names().any(|name| name.starts_with("state/")));
+    assert!(!archive.file_names().any(|name| name.unwrap().starts_with("state/")));
     drop(archive);
     let absolute = workspace.root("backup's absolute destination");
     config["backup"] = json!({"dir":absolute, "keepDays":1});

@@ -12,15 +12,6 @@
 
 [advisories]
 ignore = [
-  # zip 0.6.6: compiled with default-features = false, features = ["deflate"] (AES disabled);
-  # her only reads entries via by_name/by_index with manual path checks and never calls
-  # ZipArchive::extract() or ZipStreamReader. Tracked for >=9.0.5 upgrade in #501.
-  "RUSTSEC-2026-0367",
-  "RUSTSEC-2026-0368",
-  "RUSTSEC-2026-0369",
-  "RUSTSEC-2026-0429",
-  "RUSTSEC-2026-0545",
-  "RUSTSEC-2026-0548",
   # libsqlite3-sys 0.30.1 (via rusqlite 0.32.1 in her & her-memory): breaking multi-major
   # rusqlite + sqlite-vec upgrade; her opens only trusted local SQLite DBs with parameterized
   # queries. Tracked for rusqlite upgrade in #502.

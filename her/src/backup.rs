@@ -15,7 +15,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use zip::{write::FileOptions, ZipArchive, ZipWriter};
+use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 type Check<'a> = &'a dyn Fn() -> Result<(), String>;
 
@@ -1551,7 +1551,7 @@ fn create_snapshot(
 
 fn finish_archive(mut archive: ZipWriter<File>, manifest: &Manifest) -> Result<(), String> {
     archive
-        .start_file("manifest.json", FileOptions::default())
+        .start_file("manifest.json", SimpleFileOptions::default())
         .map_err(|e| e.to_string())?;
     serde_json::to_writer(&mut archive, manifest).map_err(|e| e.to_string())?;
     archive
@@ -1569,7 +1569,7 @@ fn add(
     check: Check<'_>,
 ) -> Result<(), String> {
     archive
-        .start_file(name, FileOptions::default().large_file(true))
+        .start_file(name, SimpleFileOptions::default().large_file(true))
         .map_err(|e| e.to_string())?;
     let mut digest = Sha256::new();
     let mut size = 0;
@@ -1668,7 +1668,7 @@ fn verify_payload(
     for index in 0..archive.len() {
         check()?;
         let mut file = archive.by_index(index).map_err(|e| e.to_string())?;
-        let name = file.name().to_string();
+        let name = file.name().map_err(|e| e.to_string())?.into_owned();
         if !safe_name(&name) || !seen.insert(name.clone()) {
             return Err("backup contains unsafe or duplicate paths".into());
         }
@@ -1948,12 +1948,11 @@ mod tests {
                 _ => fingerprint[field] = json!("different schema digest"),
             }
             let mut writer = zip::ZipWriter::new(fs::File::create(&latest).unwrap());
-            writer.start_file("memory.db", zip::write::FileOptions::default()).unwrap();
+            writer.start_file("memory.db", zip::write::SimpleFileOptions::default()).unwrap();
             writer.write_all(&database).unwrap();
-            writer.start_file("manifest.json", zip::write::FileOptions::default()).unwrap();
+            writer.start_file("manifest.json", zip::write::SimpleFileOptions::default()).unwrap();
             serde_json::to_writer(&mut writer, &manifest).unwrap();
             writer.finish().unwrap();
-            drop(writer);
             let failed = run_scheduled(&fixture, TaskId::MemoryRestoreTest, timestamp(date));
             assert_eq!(failed.reason.as_deref(), Some("restored memory fingerprint mismatch"),
                 "the drill must reject a mismatched {field}: {failed:?}");
@@ -2443,7 +2442,7 @@ mod tests {
             .collect();
         assert_eq!(archives.len(), 1);
         let mut archive = zip::ZipArchive::new(fs::File::open(&archives[0]).unwrap()).unwrap();
-        let mut names: Vec<_> = archive.file_names().collect();
+        let mut names: Vec<_> = archive.file_names().map(|n| n.unwrap().into_owned()).collect();
         names.sort();
         assert_eq!(
             names,
@@ -2547,7 +2546,7 @@ mod tests {
             })
             .unwrap();
         let archive = zip::ZipArchive::new(fs::File::open(new).unwrap()).unwrap();
-        assert!(!archive.file_names().any(|name| name.starts_with("state/")));
+        assert!(!archive.file_names().any(|name| name.unwrap().starts_with("state/")));
         assert!(
             !fixture.0.join("backups").exists(),
             "no write to the default destination"
@@ -2592,7 +2591,7 @@ mod tests {
         let original: Vec<_> = (0..archive.len())
             .map(|i| {
                 let mut file = archive.by_index(i).unwrap();
-                let name = file.name().to_string();
+                let name = file.name().unwrap().into_owned();
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes).unwrap();
                 (name, bytes)
@@ -2652,7 +2651,7 @@ mod tests {
             let mut writer = zip::ZipWriter::new(fs::File::create(&damaged).unwrap());
             for (name, bytes) in files {
                 writer
-                    .start_file(name, zip::write::FileOptions::default())
+                    .start_file(name, zip::write::SimpleFileOptions::default())
                     .unwrap();
                 writer.write_all(&bytes).unwrap();
             }

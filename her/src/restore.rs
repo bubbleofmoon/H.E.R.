@@ -3460,7 +3460,7 @@ mod tests {
         let mut entries = Vec::new();
         for index in 0..source.len() {
             let mut entry = source.by_index(index).unwrap();
-            let name = entry.name().to_string();
+            let name = entry.name().unwrap().into_owned();
             if name == "settings.db" {
                 continue;
             }
@@ -3478,7 +3478,7 @@ mod tests {
         let mut writer = zip::ZipWriter::new(fs::File::create(&without_store).unwrap());
         for (name, bytes) in entries {
             writer
-                .start_file(name, zip::write::FileOptions::default())
+                .start_file(name, zip::write::SimpleFileOptions::default())
                 .unwrap();
             writer.write_all(&bytes).unwrap();
         }

@@ -61,7 +61,7 @@ getrandom = "0.2"
 sha1 = "0.10"
 hmac = "0.12"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
-zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 url = "2"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 unicode-normalization = "0.1"

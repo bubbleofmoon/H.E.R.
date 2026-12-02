@@ -3244,7 +3244,7 @@ const server=http"#).replace("online:true,good:true",&format!("online:{healthy},
             b"#!/bin/sh\ntest \"$(cat data/session/login)\" = synthetic-login-16\n".to_vec(),
         ),
     ] {
-        let options = zip::write::FileOptions::default()
+        let options = zip::write::SimpleFileOptions::default()
             .unix_permissions(if name.ends_with(".sh") { 0o755 } else { 0o644 });
         zip.start_file(name, options).unwrap();
         zip.write_all(&bytes).unwrap();
@@ -4050,7 +4050,7 @@ const server=http"
     {
         let file = std::fs::File::create(&zip_path).unwrap();
         let mut zip = zip::ZipWriter::new(file);
-        let stored = zip::write::FileOptions::default()
+        let stored = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
             .unix_permissions(0o644);
         zip.start_file("index.mjs", stored).unwrap();
@@ -4065,7 +4065,7 @@ const server=http"
                 "snow/node"
             }))
             .unwrap();
-            let node_opts = zip::write::FileOptions::default()
+            let node_opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored)
                 .unix_permissions(0o755);
             zip.start_file(bundled_rel, node_opts).unwrap();
