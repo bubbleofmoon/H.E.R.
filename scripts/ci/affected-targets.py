@@ -29,6 +29,15 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/wake.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/wake_sm.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/wake_words.rs", ("unit", "chat_mode_e2e", "persona_prompt_e2e")),
+    ("her/src/rules.rs", ("unit", "crisis_rule_e2e", "chat_mode_e2e", "persona_prompt_e2e", "companion_faithfulness_e2e")),
+    ("her/src/console_rules.rs", ("unit", "crisis_rule_e2e", "console_runtime_routes")),
+    ("her/src/faithfulness.rs", ("unit", "companion_faithfulness_e2e", "persona_suggestions_e2e")),
+    ("her/src/faithfulness_eval.rs", ("unit", "companion_faithfulness_e2e")),
+    ("her/src/persona.rs", ("unit", "persona_prompt_e2e", "persona_suggestions_e2e", "companion_faithfulness_e2e", "session_turn_recovery_e2e")),
+    ("her/src/persona_command.rs", ("unit", "persona_prompt_e2e", "persona_suggestions_e2e")),
+    ("her/src/persona_suggestions.rs", ("unit", "persona_suggestions_e2e", "companion_faithfulness_e2e")),
+    ("her/src/console_persona.rs", ("unit", "console_runtime_routes", "persona_suggestions_e2e")),
+    ("her/src/console_schedule.rs", ("unit", "console_runtime_routes", "scheduled_task")),
     ("her/src/chat.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/prompt.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/prompt_text.rs", ("unit", "chat_mode_e2e", "persona_prompt_e2e", "harness_e2e")),
@@ -47,7 +56,7 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/console_send_guard.rs", ("unit", "chat_mode_e2e", "send_message_runtime_http", "console_runtime_routes")),
     ("her/src/onebot.rs", ("unit", "onebot11_fallback_e2e", "chat_mode_e2e", "send_message_runtime_http", "health_check")),
     ("her/src/live_bridge.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e", "isolated_live_e2e")),
-    ("her/src/memory.rs", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e")),
+    ("her/src/memory.rs", ("unit", "mcp_core_e2e", "memory_digest_e2e", "memory_migration_e2e", "aux_mcp_e2e")),
     ("her/src/memory_actions.rs", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e", "console_runtime_routes", "mcp_runtime", "console_mcp_two_instance_acceptance")),
     ("her/src/digest.rs", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e")),
     ("her/src/digest/", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e")),
@@ -159,7 +168,7 @@ def _match_path(rel: str, root: Path) -> tuple[set[str], set[str]]:
         return targets, direct_tests
 
     if rel.startswith("her-memory/") and rel.endswith((".rs", "Cargo.toml", "Cargo.lock")):
-        return {"memory_library", "mcp_core_e2e", "memory_digest_e2e"}, direct_tests
+        return {"memory_library", "mcp_core_e2e", "memory_digest_e2e", "memory_migration_e2e"}, direct_tests
 
     for prefix, mapped in _PATH_RULES:
         if prefix.endswith("/") and rel.startswith(prefix):
@@ -190,10 +199,12 @@ def _load_ci_suite():
         return module
 
 
-def pack_batches(targets: Sequence[str], *, max_minutes: float = 25.0) -> list[list[str]]:
-    """Pack targets into comma-ready quick.yml batches bounded by ci_suite.WEIGHTS."""
+def pack_batches(targets: Sequence[str], *, max_minutes: float = 25.0, max_targets: int = 7) -> list[list[str]]:
+    """Pack targets into comma-ready quick.yml batches bounded by ci_suite.WEIGHTS and max_targets."""
     if not math.isfinite(max_minutes) or max_minutes <= 0:
         raise ValueError("max_minutes must be a finite positive number")
+    if not isinstance(max_targets, int) or isinstance(max_targets, bool) or max_targets < 1:
+        raise ValueError("max_targets must be a positive integer")
     suite = _load_ci_suite()
     weights = suite.WEIGHTS
     default_weight = suite.DEFAULT_WEIGHT
@@ -207,7 +218,7 @@ def pack_batches(targets: Sequence[str], *, max_minutes: float = 25.0) -> list[l
         weight = weights.get(target, default_weight)
         placed = False
         for idx, (used, items) in enumerate(bins):
-            if used + weight <= max_minutes + 1e-9:
+            if used + weight <= max_minutes + 1e-9 and len(items) < max_targets:
                 items.append(target)
                 bins[idx] = (used + weight, items)
                 placed = True
@@ -285,17 +296,25 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Pack affected targets into quick.yml batches bounded by ci_suite weights (minutes)",
     )
+    parser.add_argument(
+        "--max-targets",
+        type=int,
+        default=7,
+        help="Maximum targets allowed in a single --batch-minutes batch (default: 7)",
+    )
     parser.add_argument("--json", action="store_true", help="Print JSON array instead of one target per line")
     args = parser.parse_args(argv)
 
     if args.batch_minutes is not None and (not math.isfinite(args.batch_minutes) or args.batch_minutes <= 0):
         parser.error("--batch-minutes must be a finite positive number")
+    if args.max_targets < 1:
+        parser.error("--max-targets must be >= 1")
 
     root = args.root.resolve()
     paths = list(args.paths) if args.paths else _changed_files_from_git(root, args.base)
     targets = affected_targets(paths, root=root, windows_only=args.windows_only)
     if args.batch_minutes is not None:
-        batches = pack_batches(targets, max_minutes=args.batch_minutes)
+        batches = pack_batches(targets, max_minutes=args.batch_minutes, max_targets=args.max_targets)
         if args.json:
             print(json.dumps(batches))
         else:

@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Tests for scripts/ci/summarize-failed-run.py.
+
+Run: python -I scripts/tests/test_summarize_failed_run.py
+"""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+SCRIPT = ROOT / "scripts" / "ci" / "summarize-failed-run.py"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("summarize_failed_run", SCRIPT)
+    assert spec is not None and spec.loader is not None, f"missing {SCRIPT}"
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+SAMPLE_LOG = """\
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:31:05.388Z Current runner version: '2.338.2'
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:31:05.391Z ##[group]Runner Image Provisioner
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:31:05.394Z Cache mode: write
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:43:49.095Z unit: test result: FAILED. 2385 passed; 1 failed; 7 ignored; 0 measured; 0 filtered out; finished in 553.34s
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:43:49.102Z thread 'turn_engine::tests::demo' (7218) panicked at src/turn_engine.rs:7708:9:
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:43:49.103Z assertion `left == right` failed: pinned CLI wake must read blacklist once
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:43:49.104Z   left: 2
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:43:49.105Z  right: 1
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:47:33.103Z UNLISTED FAILURES (1):
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:47:33.104Z   unit::turn_engine::tests::demo
+tests (ubuntu-24.04, shard 3/5)\tUNKNOWN STEP\t2026-12-02T18:47:33.105Z Completed 10 commands; failures: unit
+tests (ubuntu-24.04, shard 5/5)\tUNKNOWN STEP\t2026-12-02T18:47:48.995Z Uploaded bytes 65536
+tests (ubuntu-24.04, shard 5/5)\tUNKNOWN STEP\t2026-12-02T18:47:58.381Z Artifact ci-evidence has been uploaded!
+tests (ubuntu-24.04, shard 5/5)\tUNKNOWN STEP\t2026-12-02T18:47:44.438Z Completed 12 commands; failures: console_runtime_routes
+checks-gate\tVerify required checks\t2026-12-02T18:48:05.350Z   echo "FAIL: tests job did not succeed ($TESTS_RESULT)" >&2
+checks-gate\tVerify required checks\t2026-12-02T18:48:05.458Z FAIL: tests job did not succeed (failure)
+checks-gate\tVerify required checks\t2026-12-02T18:48:05.460Z ##[error]Process completed with exit code 1.
+"""
+
+
+class SummarizeFailedRunTests(unittest.TestCase):
+    def test_summarize_strips_runner_noise_and_keeps_panics_and_unlisted(self):
+        mod = load_module()
+        summary = mod.summarize_log(SAMPLE_LOG, max_lines=100)
+        self.assertIn("=== tests (ubuntu-24.04, shard 3/5) ===", summary)
+        self.assertIn("unit: test result: FAILED.", summary)
+        self.assertIn("panicked at src/turn_engine.rs:7708:9:", summary)
+        self.assertIn("pinned CLI wake must read blacklist once", summary)
+        self.assertIn("left: 2", summary)
+        self.assertIn("right: 1", summary)
+        self.assertIn("UNLISTED FAILURES (1):", summary)
+        self.assertIn("  unit::turn_engine::tests::demo", summary)
+        self.assertIn("FAIL: tests job did not succeed (failure)", summary)
+        self.assertNotIn("Current runner version", summary)
+        self.assertNotIn("Uploaded bytes", summary)
+        self.assertNotIn('echo "FAIL:', summary)
+        self.assertNotIn("UNKNOWN STEP", summary)
+
+    def test_truncation_and_cli_log_file_and_validation(self):
+        mod = load_module()
+        truncated = mod.summarize_log(SAMPLE_LOG, max_lines=5)
+        self.assertIn("... (truncated to 5 lines;", truncated)
+        self.assertLessEqual(len(truncated.splitlines()), 5)
+
+        tmp = Path(tempfile.mkdtemp(prefix="summarize-log-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        log_path = tmp / "failed.log"
+        log_path.write_text(SAMPLE_LOG, encoding="utf-8")
+
+        done = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--log-file", str(log_path)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("UNLISTED FAILURES (1):", done.stdout)
+
+        bad = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(bad.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

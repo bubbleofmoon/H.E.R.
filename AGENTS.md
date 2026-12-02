@@ -49,6 +49,7 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 - `docs/agents/implementer-protocol.md`: Subagent worker context, evidence and reports.
 - `docs/agents/windows-lifecycle.md`: Windows launchers and scheduler fixtures.
 - `docs/agents/rust-validation.md`: Build slots and validation evidence.
+- `docs/agents/windows-native-proofs.md`: Elevated tests, release proofs and move rehearsals.
 - `docs/agents/production-ops.md`: Public production rules; procedures live in the vault.
 - `CODING_STANDARDS.md`: Review rules.
 - `docs/agents/runtime-paths.md`: Runtime selection, guards and configuration.

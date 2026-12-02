@@ -21,10 +21,11 @@ Read by reviewers and merge gates; each rule is a judgement call no automated ch
 - When a CLI command or route acquires a non-blocking supervisor gate (`launch_gate` or `installation_gate`), verify how the background supervisor loop handles contention while the gate is held; unhandled contention that publishes a false refusal or alert is a required finding.
 - Persist durable or terminal state transitions to the ledger or store before flipping in-memory terminal flags or releasing gates, and leave existing state intact when an operation is skipped or fails (`Outcome::Skipped`, failed `ack`).
 - When adding a backend or mode switch, trace every persisted episode, queue, approval, or cache written under the previous mode so switching modes retires or skips stale state instead of firing old-mode actions or alerts.
+- When adding a background startup task (migration, pre-warm, or sweep) or a shared prompt section, verify it is a no-op on empty/unconfigured runtimes and legacy modes (`--chat`, empty unmigrated DBs) so unrelated invariants (empty backup directories, legacy prompt layouts) hold.
 
 ## Store access
 
-- When a module exposes a scoped or cached handle (`MemoryStore`, `with_blacklist`), verify single-open / single-read behavior across the full caller chain (hub dispatch -> turn engine -> adapter), not only inside the callee; re-opening the store or re-reading the blacklist file inside a downstream helper when the caller already holds it is a required finding.
+- When a module exposes a scoped or cached handle (`MemoryStore`, `with_blacklist`), list every added `open_store(` or `with_blacklist(` call in the diff and trace its full caller chain (`hub dispatch -> turn engine -> adapter`, `config_for_runtime -> helper`) to confirm zero duplicate open/read; re-opening the store or re-reading the blacklist file inside a downstream helper when the caller already holds it is a required finding.
 
 ## Comparisons
 

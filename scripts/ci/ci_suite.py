@@ -72,8 +72,11 @@ ANY_SUMMARY = re.compile(r'^test result: \w+\. (\d+) passed; (\d+) failed;')
 # Minutes per target on the hosted Windows runner; unlisted targets weigh DEFAULT_WEIGHT.
 WEIGHTS = {'session_turn_recovery_e2e': 17, 'chat_mode_e2e': 12, 'unit': 12, 'supervisor_dependencies': 9,
            'release_install': 7, 'console_runtime_routes': 5, 'dependency_recovery_e2e': 4, 'harness_e2e': 4,
-           'health_check': 3, 'mcp_core_e2e': 2, 'inbound_durable_e2e': 2, 'scripts': 2,
-           'dependency_versions': 1.5, 'persona_prompt_e2e': 1.5}
+           'health_check': 3, 'crisis_rule_e2e': 2.5, 'mcp_core_e2e': 2, 'inbound_durable_e2e': 2, 'scripts': 2,
+           'persona_suggestions_e2e': 2.0, 'voice_e2e': 2.0, 'aux_mcp_e2e': 2.0,
+           'dependency_versions': 1.5, 'persona_prompt_e2e': 1.5, 'companion_faithfulness_e2e': 1.5,
+           'memory_migration_e2e': 1.5, 'memory_digest_e2e': 1.5, 'install_root': 1.5,
+           'lifecycle_cli': 1.5, 'scheduled_task': 1.5, 'backup_restore_cli': 1.5}
 DEFAULT_WEIGHT = 0.5
 
 
