@@ -1082,6 +1082,7 @@ pub(crate) async fn run(
     let mut interaction_hub = None;
     // DSH probe, health snapshot for the console and the SnowLuma status poll: once per process, not per connection.
     tokio::spawn(dependency_watch::run(runtime_context.clone()));
+    let _migration = crate::memory::spawn_background_migration(runtime_context.clone());
     // Reconnect pacing: doubling waits up to 30 s, reset only by a connection that delivered frames (no storm
     // during a long outage); a warning at the third failure in a row.
     let mut gateway_backoff = dependency::ReconnectBackoff::gateway();

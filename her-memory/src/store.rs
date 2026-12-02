@@ -225,6 +225,16 @@ impl MemoryStore {
         }
     }
 
+    /// Create a resumable batch migrator for this store without altering `PRAGMA user_version`.
+    pub fn migrator(&self) -> rusqlite::Result<crate::MemoryMigrator<'_>> {
+        crate::MemoryMigrator::new(&self.conn)
+    }
+
+    /// Read current migration progress without mutating the database.
+    pub fn migration_status(&self) -> rusqlite::Result<crate::MigrationStatus> {
+        crate::migrate::status_readonly(&self.conn)
+    }
+
     /// Count one hit (`hits` +1, `last_used_at` updated) for each delivered memory ID.
     pub fn record_hits(&self, ids: &[i64]) -> rusqlite::Result<()> {
         super::record_hits(&self.conn, ids)

@@ -9990,8 +9990,22 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
     }
 }
 
+#[cfg(test)]
 fn handle_conn(
-    mut stream: TcpStream, cfg: Value, context: RuntimeContext, startup: std::sync::Arc<std::sync::Mutex<bool>>,
+    stream: TcpStream,
+    cfg: Value,
+    context: RuntimeContext,
+    startup: std::sync::Arc<std::sync::Mutex<bool>>,
+) {
+    handle_conn_with_migration(stream, cfg, context, startup, None);
+}
+
+fn handle_conn_with_migration(
+    mut stream: TcpStream,
+    cfg: Value,
+    context: RuntimeContext,
+    startup: std::sync::Arc<std::sync::Mutex<bool>>,
+    migration: Option<std::sync::Arc<std::sync::Mutex<Option<crate::memory::MigrationHandle>>>>,
 ) {
     let req = match read_request(&mut stream) {
         Ok(req) => req,
@@ -10003,6 +10017,9 @@ fn handle_conn(
             if !*ready {
                 if let Ok(Some(current)) = selected_startup_config(&context) {
                     initialize_console(&context, &current);
+                    if let Some(slot) = migration.as_ref() {
+                        ensure_background_migration(slot, &context);
+                    }
                     *ready = true;
                 }
             }
@@ -10010,6 +10027,17 @@ fn handle_conn(
     }
     let response = front::handle_http_request(Some(&stream), &req, &cfg, &context, port);
     respond(&mut stream, response);
+}
+
+fn ensure_background_migration(
+    slot: &std::sync::Mutex<Option<crate::memory::MigrationHandle>>,
+    context: &RuntimeContext,
+) {
+    if let Ok(mut guard) = slot.lock() {
+        if guard.is_none() {
+            *guard = Some(crate::memory::spawn_background_migration(context.clone()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -10303,8 +10331,10 @@ pub fn serve(
     let _ = CONSOLE_PORT.set(port);
     crate::safe_println!("[console] Rust 控制台已启动：{}", crate::console_auth::canonical_origin(port));
     let mut initialized = false;
+    let migration = std::sync::Arc::new(std::sync::Mutex::new(None));
     if let Some(cfg) = selected_startup_config(&context)? {
         initialize_console(&context, &cfg);
+        ensure_background_migration(&migration, &context);
         initialized = true;
     }
     let startup = std::sync::Arc::new(std::sync::Mutex::new(initialized));
@@ -10314,7 +10344,10 @@ pub fn serve(
                 let cfg = cfg.clone();
                 let context = context.clone();
                 let startup = startup.clone();
-                std::thread::spawn(move || handle_conn(s, cfg, context, startup));
+                let migration = migration.clone();
+                std::thread::spawn(move || {
+                    handle_conn_with_migration(s, cfg, context, startup, Some(migration))
+                });
             }
             Err(e) => crate::safe_println!("[console] 接受连接失败：{e}"),
         }
