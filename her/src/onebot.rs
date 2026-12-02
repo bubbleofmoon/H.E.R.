@@ -69,16 +69,24 @@ fn non_empty_config_str(cfg: &serde_json::Value, pointer: &str) -> Option<String
 }
 
 /// Canonical OneBot HTTP access token from runtime config, preferring `gateway.accessToken`
-/// in `onebot11` mode and `snowluma.accessToken` in `snowluma` mode.
+/// in `onebot11` mode and reading only `snowluma.accessToken` in `snowluma` mode.
 pub(crate) fn access_token_from_config(cfg: &serde_json::Value) -> String {
     match GatewayKind::from_config(cfg) {
         GatewayKind::OneBot11 => non_empty_config_str(cfg, "/gateway/accessToken")
             .or_else(|| non_empty_config_str(cfg, "/snowluma/accessToken"))
             .unwrap_or_default(),
-        GatewayKind::Snowluma => non_empty_config_str(cfg, "/snowluma/accessToken")
-            .or_else(|| non_empty_config_str(cfg, "/gateway/accessToken"))
-            .unwrap_or_default(),
+        GatewayKind::Snowluma => non_empty_config_str(cfg, "/snowluma/accessToken").unwrap_or_default(),
     }
+}
+
+/// True when a `get_status` JSON envelope reports `status == "ok"` and either omits
+/// `retcode` / sets it to `null` or sets `retcode == 0`.
+pub(crate) fn status_reply_ok(body: &serde_json::Value) -> bool {
+    body.get("status").and_then(serde_json::Value::as_str) == Some("ok")
+        && body
+            .get("retcode")
+            .filter(|v| !v.is_null())
+            .is_none_or(|v| v.as_i64() == Some(0))
 }
 
 /// Canonical OneBot WebSocket access token from runtime config, preferring `gateway.wsAccessToken`
@@ -2119,11 +2127,27 @@ mod tests {
         assert_eq!(access_token_from_config(&sl_both), "sl-tok");
         assert_eq!(ws_token_from_config(&sl_both), "sl-tok");
 
-        let sl_fallback_gw = serde_json::json!({
+        let sl_ignores_gw = serde_json::json!({
             "gateway": {"accessToken": "ob11-http", "wsAccessToken": "ob11-ws"},
             "snowluma": {"accessToken": ""}
         });
-        assert_eq!(access_token_from_config(&sl_fallback_gw), "ob11-http");
-        assert_eq!(ws_token_from_config(&sl_fallback_gw), "ob11-http");
+        assert_eq!(access_token_from_config(&sl_ignores_gw), "");
+        assert_eq!(ws_token_from_config(&sl_ignores_gw), "");
+
+        let sl_explicit_ignores_gw = serde_json::json!({
+            "gateway": {"kind": "snowluma", "accessToken": "ob11-http", "wsAccessToken": "ob11-ws"}
+        });
+        assert_eq!(access_token_from_config(&sl_explicit_ignores_gw), "");
+        assert_eq!(ws_token_from_config(&sl_explicit_ignores_gw), "");
+    }
+
+    #[test]
+    fn status_reply_ok_handles_omitted_null_zero_and_errors() {
+        assert!(status_reply_ok(&serde_json::json!({"status": "ok"})));
+        assert!(status_reply_ok(&serde_json::json!({"status": "ok", "retcode": null})));
+        assert!(status_reply_ok(&serde_json::json!({"status": "ok", "retcode": 0})));
+        assert!(!status_reply_ok(&serde_json::json!({"status": "ok", "retcode": 1404})));
+        assert!(!status_reply_ok(&serde_json::json!({"status": "failed", "retcode": 0})));
+        assert!(!status_reply_ok(&serde_json::json!({"retcode": 0})));
     }
 }

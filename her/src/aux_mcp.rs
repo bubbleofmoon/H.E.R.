@@ -148,15 +148,7 @@ fn v8_json_error(body: &[u8], error: &serde_json::Error) -> String {
 /// JS `gatewayInfo()`.
 fn gateway_info(context: &RuntimeContext, cfg: &Value) -> Map<String, Value> {
     let mut info = Map::new();
-    let token = if crate::onebot::GatewayKind::from_config(cfg).is_onebot11() {
-        cfg.pointer("/gateway/accessToken")
-            .filter(|v| js_truthy(v))
-            .or_else(|| cfg.pointer("/snowluma/accessToken").filter(|v| js_truthy(v)))
-    } else {
-        cfg.pointer("/snowluma/accessToken").filter(|v| js_truthy(v))
-    }
-    .map(crate::aux_text::js_string)
-    .unwrap_or_default();
+    let token = crate::onebot::access_token_from_config(cfg);
     let reply = gateway_target(context).and_then(|(host_port, prefix)| {
         let ob = crate::onebot::OneBot::try_new_authority(&host_port, token.clone())
             .map_err(|_| "fetch failed".to_string())?;

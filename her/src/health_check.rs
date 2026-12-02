@@ -347,12 +347,7 @@ fn snowluma_part(context: &RuntimeContext, cfg: &serde_json::Value, deadline: In
         crate::onebot::GatewayKind::OneBot11 => {
             match crate::dependency_watch::probe_status(context, cfg, Some(deadline)) {
                 Err(_) => Part::new(false, "OneBot v11 gateway get_status failed or timed out"),
-                Ok(body)
-                    if body.get("status").and_then(|v| v.as_str()) != Some("ok")
-                        || !body
-                            .get("retcode")
-                            .is_none_or(|v| v.as_i64() == Some(0)) =>
-                {
+                Ok(body) if !crate::onebot::status_reply_ok(&body) => {
                     Part::new(false, "OneBot v11 gateway get_status was refused")
                 }
                 Ok(body) if body.pointer("/data/online").and_then(|v| v.as_bool()) != Some(true) => {
@@ -772,6 +767,18 @@ mod tests {
         *reply_payload.lock().unwrap() = json!({"status": "ok", "retcode": 0, "data": {"online": true, "good": false}});
         let fail_good_false = snowluma_part(&context, &cfg, Instant::now() + Duration::from_secs(3));
         assert_eq!(fail_good_false.verdict, "fail", "{}", fail_good_false.reason);
+
+        *reply_payload.lock().unwrap() = json!({"status": "ok", "retcode": null, "data": {"online": true}});
+        let pass_null_retcode = snowluma_part(&context, &cfg, Instant::now() + Duration::from_secs(3));
+        assert_eq!(pass_null_retcode.verdict, "pass", "{}", pass_null_retcode.reason);
+
+        *reply_payload.lock().unwrap() = json!({"status": "ok", "data": {"online": true}});
+        let pass_omitted_retcode = snowluma_part(&context, &cfg, Instant::now() + Duration::from_secs(3));
+        assert_eq!(pass_omitted_retcode.verdict, "pass", "{}", pass_omitted_retcode.reason);
+
+        *reply_payload.lock().unwrap() = json!({"status": "ok", "retcode": 1404, "data": {"online": true}});
+        let fail_nonzero_retcode = snowluma_part(&context, &cfg, Instant::now() + Duration::from_secs(3));
+        assert_eq!(fail_nonzero_retcode.verdict, "fail", "{}", fail_nonzero_retcode.reason);
 
         stop.store(true, Ordering::SeqCst);
         let _ = worker.join();

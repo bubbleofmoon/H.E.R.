@@ -88,13 +88,14 @@ fn save_episode(context: &RuntimeContext, episode: &Episode) -> Result<(), Strin
 }
 
 fn observe(context: &RuntimeContext, cfg: &Value) -> Result<(), String> {
+    let kind = crate::onebot::GatewayKind::from_config(cfg);
     let snapshot = probe(context, cfg);
     let state = snapshot["state"]
         .as_str()
         .ok_or("invalid login observation")?;
     let gate = context.authority_gate()?;
     let mut episode = load_episode(context)?;
-    let claim = state == "needs-login" && !episode.active;
+    let claim = !kind.is_onebot11() && state == "needs-login" && !episode.active;
     if claim {
         episode.episode = episode
             .episode
@@ -104,6 +105,11 @@ fn observe(context: &RuntimeContext, cfg: &Value) -> Result<(), String> {
         episode.notified = false;
     } else if state == "logged-in" {
         episode.active = false;
+    } else if kind.is_onebot11() {
+        episode.active = false;
+        if !episode.notified {
+            episode.notified = true;
+        }
     }
     // Recovery rearms detection but never erases an undelivered notice. A new
     // episode coalesces any older pending notice without bypassing its retry bound.
@@ -113,7 +119,10 @@ fn observe(context: &RuntimeContext, cfg: &Value) -> Result<(), String> {
         .checked_add(1)
         .ok_or("login check overflow")?;
     let now = crate::parity_clock::now_ms();
-    let attempt = episode.episode > 0 && !episode.notified && now >= episode.retry_after_ms;
+    let attempt = episode.episode > 0
+        && !episode.notified
+        && now >= episode.retry_after_ms
+        && (!kind.is_onebot11() || state == "logged-in");
     if attempt {
         // Persist before sending so rapid supervisor restarts cannot hammer QQ.
         episode.retry_after_ms = now.saturating_add(RETRY_MS);
@@ -122,21 +131,25 @@ fn observe(context: &RuntimeContext, cfg: &Value) -> Result<(), String> {
     drop(gate);
     if attempt {
         let text = if state == "logged-in" {
-            "HER detected QQ needs login earlier. QQ is now logged in; this notice was pending while delivery was unavailable."
+            Some("HER detected QQ needs login earlier. QQ is now logged in; this notice was pending while delivery was unavailable.")
+        } else if !kind.is_onebot11() {
+            Some("QQ needs login. Open HER and choose Open QQ login window to sign in in the native QQ window.")
         } else {
-            "QQ needs login. Open HER and choose Open QQ login window to sign in in the native QQ window."
+            None
         };
-        if crate::admin_alert::notify_notice_wait(
-            context,
-            cfg,
-            text,
-            &format!("qq-login-episode-{}", episode.episode),
-        ) {
-            let _gate = context.authority_gate()?;
-            let mut current = load_episode(context)?;
-            if current.episode == episode.episode {
-                current.notified = true;
-                save_episode(context, &current)?;
+        if let Some(text) = text {
+            if crate::admin_alert::notify_notice_wait(
+                context,
+                cfg,
+                text,
+                &format!("qq-login-episode-{}", episode.episode),
+            ) {
+                let _gate = context.authority_gate()?;
+                let mut current = load_episode(context)?;
+                if current.episode == episode.episode {
+                    current.notified = true;
+                    save_episode(context, &current)?;
+                }
             }
         }
     }
@@ -174,10 +187,7 @@ fn probe_with(
     if kind.is_onebot11() {
         let online = status
             .ok()
-            .filter(|body| {
-                body.get("status").and_then(Value::as_str) == Some("ok")
-                    && body.get("retcode").is_none_or(|v| v.as_i64() == Some(0))
-            })
+            .filter(crate::onebot::status_reply_ok)
             .and_then(|body| body.pointer("/data/online").and_then(Value::as_bool));
         let state = if online == Some(true) {
             "logged-in"
@@ -454,5 +464,105 @@ mod tests {
             probe_with_onebot(crate::onebot::GatewayKind::OneBot11, &ob, decoy_webui),
             json!({"ok": true, "state": "unknown", "processes": []})
         );
+
+        // retcode: null / omitted retcode behave identically to retcode: 0
+        assert_eq!(
+            probe_with(
+                crate::onebot::GatewayKind::OneBot11,
+                Ok(json!({"status": "ok", "retcode": null, "data": {"online": true}})),
+                None,
+            ),
+            json!({"ok": true, "state": "logged-in", "processes": []})
+        );
+        assert_eq!(
+            probe_with(
+                crate::onebot::GatewayKind::OneBot11,
+                Ok(json!({"status": "ok", "data": {"online": true}})),
+                None,
+            ),
+            json!({"ok": true, "state": "logged-in", "processes": []})
+        );
+        assert_eq!(
+            probe_with(
+                crate::onebot::GatewayKind::OneBot11,
+                Ok(json!({"status": "ok", "retcode": 1404, "data": {"online": true}})),
+                None,
+            ),
+            json!({"ok": true, "state": "unknown", "processes": []})
+        );
+    }
+
+    #[test]
+    fn switching_to_onebot11_retires_stale_unnotified_needs_login_episode_without_alert() {
+        let send_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits = send_hits.clone();
+        let stop_ref = stop.clone();
+        let worker = std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.starts_with("POST /get_status") {
+                            json!({"status": "ok", "retcode": 0, "data": {"online": false}}).to_string()
+                        } else {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            json!({"status": "ok", "retcode": 0, "data": {"message_id": 1}}).to_string()
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-qq-login-switch-{}", crate::turn_ledger::mint_id(""))),
+        );
+        let cfg = json!({
+            "consoleToken": "fixture-console-token",
+            "ownerQQ": 12345,
+            "gateway": {"kind": "onebot11", "accessToken": "tok"}
+        });
+        let fixture = crate::runtime::tests::runtime_fixture(
+            root.clone(),
+            &cfg,
+            &json!({"onebot": format!("http://127.0.0.1:{port}"), "dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let stale = Episode {
+            v: 2,
+            active: true,
+            episode: 1,
+            checks: 1,
+            state: "needs-login".into(),
+            notified: false,
+            retry_after_ms: 0,
+        };
+        save_episode(&context, &stale).unwrap();
+
+        observe(&context, &cfg).unwrap();
+        let updated = load_episode(&context).unwrap();
+        assert!(!updated.active);
+        assert!(updated.notified);
+        assert_eq!(updated.state, "unknown");
+        assert_eq!(send_hits.load(Ordering::SeqCst), 0);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = worker.join();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

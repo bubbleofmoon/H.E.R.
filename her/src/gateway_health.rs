@@ -155,10 +155,24 @@ impl GatewayHealth {
 
     pub fn note_good(&mut self, good: Option<bool>, source: &str, now_ms: i64) {
         let _ = now_ms;
-        if let Some(good) = good {
-            self.good = Some(good);
-            self.good_source = source.to_string();
-            self.good_error.clear();
+        self.note_status_ok(good, source);
+    }
+
+    pub fn note_status_ok(&mut self, good: Option<bool>, source: &str) {
+        match good {
+            Some(good) => {
+                self.good = Some(good);
+                self.good_source = source.to_string();
+                self.good_error.clear();
+            }
+            None if self.gateway_kind.is_onebot11()
+                && (source == "get_status" || self.good == Some(false)) =>
+            {
+                self.good = None;
+                self.good_source.clear();
+                self.good_error.clear();
+            }
+            None => {}
         }
     }
 
@@ -318,5 +332,27 @@ mod tests {
         let silent_hint = silent_snap["hint"].as_str().unwrap();
         assert!(!silent_hint.contains("SnowLuma") && !silent_hint.contains("logs/snowluma-"), "{silent_hint}");
         assert!(silent_hint.contains("OneBot v11"), "{silent_hint}");
+    }
+
+    #[test]
+    fn onebot11_mode_omitted_good_clears_bad_state_and_error_and_recovers() {
+        for source in ["get_status", "heartbeat"] {
+            let mut h = GatewayHealth::new();
+            h.configure(&json!({"gateway": {"kind": "onebot11"}}));
+            h.connected = true;
+            h.note_packet("meta_event/heartbeat", 1_000);
+            h.note_good(Some(false), "heartbeat", 2_000);
+            h.note_poll_error("status 1404");
+            assert!(matches!(h.report(3_000), Report::Degraded(_)));
+
+            h.note_status_ok(None, source);
+            let snap = h.snapshot(4_000);
+            assert_eq!(snap["good"], Value::Null, "source={source}");
+            assert_eq!(snap["goodSource"], Value::Null, "source={source}");
+            assert_eq!(snap["goodError"], Value::Null, "source={source}");
+            assert_eq!(snap["degraded"], false, "source={source}");
+            assert_eq!(h.report(4_000), Report::Recovered, "source={source}");
+            assert_eq!(h.report(5_000), Report::Steady, "source={source}");
+        }
     }
 }
