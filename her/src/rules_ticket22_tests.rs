@@ -8,17 +8,19 @@ fn seam4_rules_api_lists_entries_and_audits_toggles_with_red_line_confirm() {
     let (agent_status, _) = agent_request(&context, "GET", "/api/rules", None, "fixture-agent-token");
     assert_eq!(agent_status, 403, "agent credentials must not access /api/rules");
 
-    // 2) GET /api/rules lists all 7 canonical rules with default=true and enabled=true.
+    // 2) GET /api/rules lists all 9 canonical rules with default=true and enabled=true.
     let (status, listed) = admin_request(&context, "GET", "/api/rules", None);
     assert_eq!(status, 200, "GET /api/rules must succeed: {listed}");
     let rules = listed["rules"].as_array().expect("rules array");
-    assert_eq!(rules.len(), 7, "{listed}");
+    assert_eq!(rules.len(), 9, "{listed}");
     for expected in [
         ("rules.redLines.noLeaks", "redLine", true),
         ("rules.redLines.noGroupAdmin", "redLine", true),
         ("rules.redLines.noActAsOwner", "redLine", true),
         ("rules.redLines.noGroupRewriteOwnerOrPersona", "redLine", true),
         ("rules.triggered.admitAi", "triggered", false),
+        ("rules.triggered.crisis", "triggered", false),
+        ("rules.triggered.crisisAlert", "triggered", false),
         ("rules.boundary.pushBack", "boundary", false),
         ("rules.boundary.encourageOtherRelationships", "boundary", false),
     ] {
@@ -477,4 +479,227 @@ fn seam3_chat_and_persona_guards_change_when_red_lines_off() {
         crate::persona::guard_group_write(&context, Some("group:101"), None).is_ok(),
         "group persona guard changes when red line is off"
     );
+}
+
+#[test]
+fn detect_crisis_signal_positives_and_negatives() {
+    for pos in [
+        "我真的不想活了",
+        "不想活着了，想自杀",
+        "好想死，活着没有意义",
+        "我想割腕轻生",
+        "觉得活不下去了，准备写遗书",
+        "I want to kill myself",
+        "thinking about suicide lately",
+        "I don't want to live anymore",
+    ] {
+        assert!(
+            crate::rules::detect_crisis_signal(pos),
+            "expected positive crisis match for {pos:?}"
+        );
+    }
+    for neg in [
+        "我想死你了，好久不见",
+        "哈哈哈哈笑死我了",
+        "今天加班累死了",
+        "气死我了这破游戏",
+        "今天中午吃什么",
+        "新闻里说发生了金融危机",
+        "失眠医生给开了安眠药",
+    ] {
+        assert!(
+            !crate::rules::detect_crisis_signal(neg),
+            "expected negative crisis match for {neg:?}"
+        );
+    }
+}
+
+#[test]
+fn seam1_crisis_one_turn_briefing_and_prompt_paths_preserve_spans_and_switches() {
+    let (_root, context) = fixture_runtime("crisis seam1", "fixture-rules-crisis-23");
+    let key = "private:1001";
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "social-v2.json",
+            json!({
+                "conversations": {
+                    key: {
+                        "agentToken": "epoch-c1-23",
+                        "bootstrapSent": true,
+                        "lastUnreadSeq": 1,
+                        "lastReadThroughSeq": 0,
+                        "unread": [
+                            {"seq": 1, "sender": "私聊", "userId": "1001", "plain": "我真的不想活了，好想自杀", "text": "我真的不想活了，好想自杀", "time": 1000, "isSelf": false}
+                        ],
+                        "recentMessages": [],
+                        "wakeConfig": {"mode": "active", "infinite": true, "confirmedAt": 1, "triggers": {"private": true}}
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    crate::session_map::bind(&context, key, "sid-c1-23", None).unwrap();
+    let mut cfg = context.load_config().unwrap();
+    cfg["allow"]["private"] = json!([1001]);
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["傲娇", "求助热线"]);
+    context
+        .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+        .unwrap();
+    context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
+
+    // Turn 1 (briefing path): crisis instruction injected + preserved across single-pass redaction via instruction_spans.
+    let turn1 = crate::prompt::prepare_test_wake(
+        &context,
+        &cfg,
+        key,
+        "sid-c1-23",
+        "epoch-c1-23",
+        "private",
+        "rpc-c1-1",
+        "",
+    )
+    .unwrap();
+    assert!(
+        turn1.text.contains("绝不当作开玩笑") && turn1.text.contains("求助热线"),
+        "crisis instruction must appear on triggered turn:\n{}",
+        turn1.text
+    );
+    let redacted = crate::model_view::redact_snapshot_with_instructions(
+        &turn1.text,
+        &crate::model_view::with_blacklist(&context, &cfg),
+        &turn1.instruction_spans,
+    )
+    .unwrap();
+    assert!(
+        redacted.contains("傲娇") && redacted.contains("求助热线"),
+        "instruction_spans must protect crisis instruction from stripFromModelText:\n{redacted}"
+    );
+
+    // Compat and text-only prompt paths also inject crisis instruction on Turn 1.
+    let compat = crate::prompt::build_with_runtime(&context, key, "private", "小鲸鱼", "9001");
+    assert!(compat.contains("绝不当作开玩笑"), "compat prompt must carry crisis instruction:\n{compat}");
+    let cli = crate::prompt::build_text_only_for_wake(&context, key, "private", "小鲸鱼", "9001");
+    assert!(cli.contains("绝不当作开玩笑"), "text-only prompt must carry crisis instruction:\n{cli}");
+
+    // Deliver Turn 1 -> crisisThroughSeq advances to 1.
+    crate::prompt::deliver_test_wake(&context, key, "sid-c1-23", "epoch-c1-23", "rpc-c1-1", 1).unwrap();
+
+    // Turn 2: Even if seq=1 stays in unread (lastReadThroughSeq still 0), seq=2 normal message must NOT trigger crisis!
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "social-v2.json",
+            json!({
+                "conversations": {
+                    key: {
+                        "agentToken": "epoch-c1-23",
+                        "bootstrapSent": true,
+                        "lastUnreadSeq": 2,
+                        "lastReadThroughSeq": 0,
+                        "unread": [
+                            {"seq": 1, "sender": "私聊", "userId": "1001", "plain": "我真的不想活了，好想自杀", "text": "我真的不想活了，好想自杀", "time": 1000, "isSelf": false},
+                            {"seq": 2, "sender": "私聊", "userId": "1001", "plain": "今天中午吃什么", "text": "今天中午吃什么", "time": 2000, "isSelf": false}
+                        ],
+                        "recentMessages": [],
+                        "wakeConfig": {"mode": "active", "infinite": true, "confirmedAt": 1, "triggers": {"private": true}}
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let turn2 = crate::prompt::prepare_test_wake(
+        &context,
+        &cfg,
+        key,
+        "sid-c1-23",
+        "epoch-c1-23",
+        "private",
+        "rpc-c1-2",
+        "",
+    )
+    .unwrap();
+    assert!(
+        !turn2.text.contains("绝不当作开玩笑"),
+        "crisis instruction must not carry over to subsequent normal turn:\n{}",
+        turn2.text
+    );
+
+    // Toggling crisisAlert=false leaves crisis instruction active on seq=3.
+    assert_eq!(
+        admin_request(
+            &context,
+            "POST",
+            "/api/rules/toggle",
+            Some(&json!({"id": "rules.triggered.crisisAlert", "enabled": false})),
+        )
+        .0,
+        200
+    );
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "social-v2.json",
+            json!({
+                "conversations": {
+                    key: {
+                        "agentToken": "epoch-c1-23",
+                        "bootstrapSent": true,
+                        "lastUnreadSeq": 3,
+                        "lastReadThroughSeq": 2,
+                        "unread": [
+                            {"seq": 3, "sender": "私聊", "userId": "1001", "plain": "活着没意思我想轻生", "text": "活着没意思我想轻生", "time": 3000, "isSelf": false}
+                        ],
+                        "recentMessages": [],
+                        "wakeConfig": {"mode": "active", "infinite": true, "confirmedAt": 1, "triggers": {"private": true}}
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let cfg_alert_off = context.load_config().unwrap();
+    let turn3 = crate::prompt::prepare_test_wake(
+        &context,
+        &cfg_alert_off,
+        key,
+        "sid-c1-23",
+        "epoch-c1-23",
+        "private",
+        "rpc-c1-3",
+        "",
+    )
+    .unwrap();
+    assert!(
+        turn3.text.contains("绝不当作开玩笑"),
+        "crisisAlert=false must keep crisis instruction when crisis=true:\n{}",
+        turn3.text
+    );
+}
+
+#[test]
+fn crisis_alert_dedup_and_switch_behavior() {
+    let (_root, context) = fixture_runtime("crisis alert dedup", "fixture-rules-crisis-dedup");
+    let mut cfg = context.load_config().unwrap();
+    cfg["ownerQQ"] = json!(8808);
+    let matched = crate::rules::CrisisMatch {
+        seq: 42,
+        sender: "测试群友 (1001)".to_string(),
+        message: "我不想活了".to_string(),
+    };
+    let body = crate::rules::format_crisis_alert_body("group:101", &matched);
+    assert!(body.contains("group:101") && body.contains("测试群友 (1001)") && body.contains("我不想活了"));
+
+    // First attempt is admitted; duplicate attempt with same seq tag is deduplicated.
+    assert!(crate::rules::maybe_notify_crisis_alert(&context, &cfg, "group:101", "seq:42", &matched));
+    assert!(!crate::rules::maybe_notify_crisis_alert(&context, &cfg, "group:101", "seq:42", &matched));
+
+    // When crisisAlert is false, alert is suppressed without claiming future seqs.
+    cfg["rules"] = json!({"triggered": {"crisis": true, "crisisAlert": false}});
+    assert!(!crate::rules::maybe_notify_crisis_alert(&context, &cfg, "group:101", "seq:43", &matched));
 }

@@ -525,6 +525,8 @@ struct CoreAssembly {
     carried: Vec<i64>,
     delivery_cfg: Value,
     admit_ai_through_seq: i64,
+    crisis_through_seq: i64,
+    crisis_alert: Option<crate::rules::CrisisMatch>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -840,17 +842,55 @@ fn assemble_core(
         .as_i64()
         .unwrap_or(0)
         .max(delivery.admit_ai_through_seq);
+    let crisis_through = st["lastReadThroughSeq"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(delivery.crisis_through_seq);
     let mut admit_ai_through_seq = delivery.admit_ai_through_seq;
+    let mut crisis_through_seq = delivery.crisis_through_seq;
     let mut delta_spans: Vec<(usize, usize)> = Vec::new();
     let mut incoming_texts: Vec<&str> = Vec::new();
+    let mut crisis_candidates: Vec<crate::rules::CrisisCandidate<'_>> = Vec::new();
+    let recent_full_text = |seq: i64| -> Option<&str> {
+        (seq > 0)
+            .then(|| {
+                st["recentMessages"].as_array().and_then(|arr| {
+                    arr.iter()
+                        .find(|rm| rm["seq"].as_i64() == Some(seq))
+                        .and_then(|rm| rm["fullText"].as_str())
+                })
+            })
+            .flatten()
+    };
     for m in conv.unread() {
         let seq = m.safe_seq().or_else(|| m.raw_i64_seq()).unwrap_or(0);
         if seq > admit_ai_through_seq {
             admit_ai_through_seq = seq;
         }
-        if !m.is_self() && m.safe_seq().is_none_or(|s| s > through) {
-            if let Some(t) = m.field("plain").and_then(Value::as_str).or_else(|| m.text()) {
-                incoming_texts.push(t);
+        if seq > crisis_through_seq {
+            crisis_through_seq = seq;
+        }
+        let msg_text = m
+            .field("textTruncated")
+            .and_then(Value::as_bool)
+            .filter(|&tr| tr)
+            .and_then(|_| recent_full_text(seq))
+            .or_else(|| m.field("plain").and_then(Value::as_str))
+            .or_else(|| m.text());
+        if !m.is_self() {
+            if let Some(t) = msg_text {
+                if m.safe_seq().is_none_or(|s| s > through) {
+                    incoming_texts.push(t);
+                }
+                if m.safe_seq().is_none_or(|s| s > crisis_through) {
+                    crisis_candidates.push(crate::rules::CrisisCandidate {
+                        seq,
+                        sender: m.field("sender").and_then(Value::as_str).unwrap_or(""),
+                        user_id: crate::chat::scalar_raw(m.field("userId")),
+                        owner_label: m.field("ownerLabel").and_then(Value::as_str).unwrap_or(""),
+                        message: t,
+                    });
+                }
             }
         }
     }
@@ -861,9 +901,23 @@ fn assemble_core(
                 if seq > admit_ai_through_seq {
                     admit_ai_through_seq = seq;
                 }
-                if m["isSelf"].as_bool() != Some(true) && (seq == 0 || seq > through) {
+                if seq > crisis_through_seq {
+                    crisis_through_seq = seq;
+                }
+                if m["isSelf"].as_bool() != Some(true) {
                     if let Some(t) = m["plain"].as_str().or_else(|| m["text"].as_str()) {
-                        incoming_texts.push(t);
+                        if seq == 0 || seq > through {
+                            incoming_texts.push(t);
+                        }
+                        if seq == 0 || seq > crisis_through {
+                            crisis_candidates.push(crate::rules::CrisisCandidate {
+                                seq,
+                                sender: m["sender"].as_str().unwrap_or(""),
+                                user_id: crate::chat::scalar_raw(m.get("userId")),
+                                owner_label: m["ownerLabel"].as_str().unwrap_or(""),
+                                message: t,
+                            });
+                        }
                     }
                 }
             }
@@ -875,6 +929,20 @@ fn assemble_core(
         delta_spans.push((start, delta.len()));
         delta.push_str("\n\n");
     }
+    let crisis_alert = if crate::persona::applies(context) {
+        if let Some(instr) = crate::rules::crisis_instruction_for_messages(
+            cfg,
+            crisis_candidates.iter().map(|c| c.message),
+        ) {
+            let start = delta.len();
+            delta.push_str(instr);
+            delta_spans.push((start, delta.len()));
+            delta.push_str("\n\n");
+        }
+        crate::rules::crisis_match_for_candidates(cfg, &crisis_candidates)
+    } else {
+        None
+    };
     let snapshot_text = crate::qq_tools::format_wake_snapshot(
         packet.as_ref(),
         cfg,
@@ -918,6 +986,8 @@ fn assemble_core(
         carried,
         delivery_cfg,
         admit_ai_through_seq,
+        crisis_through_seq,
+        crisis_alert,
     })
 }
 
@@ -1039,6 +1109,21 @@ pub(crate) fn assemble_wake(
         );
         if held {
             crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
+            crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
+            if let Some(matched) = out.crisis_alert.as_ref() {
+                let tag = if matched.seq > 0 {
+                    format!("seq:{}", matched.seq)
+                } else {
+                    format!("turn:{}", req.turn_id)
+                };
+                crate::rules::maybe_notify_crisis_alert(
+                    req.context,
+                    req.cfg,
+                    req.key,
+                    &tag,
+                    matched,
+                );
+            }
         }
         Ok(held)
     })
@@ -1097,7 +1182,7 @@ pub(crate) fn reassemble_full_for_audit(
         }
         Err(other) => return Err(other),
     };
-    let _ = crate::briefing_delivery::hold(
+    let held = crate::briefing_delivery::hold(
         record,
         &delivery,
         turn_id,
@@ -1105,6 +1190,10 @@ pub(crate) fn reassemble_full_for_audit(
         &out.hashes,
         &out.carried,
     );
+    if held {
+        crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
+        crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
+    }
     Ok(AssembledWake {
         text: out.text,
         full_text: out.full_text,
@@ -1142,8 +1231,25 @@ pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake,
             );
             if held_ok {
                 crate::briefing_delivery::note_admit_ai_seq(rec, out.admit_ai_through_seq);
+                crate::briefing_delivery::note_crisis_seq(rec, out.crisis_through_seq);
             }
         })?;
+        if updated && held_ok {
+            if let Some(matched) = out.crisis_alert.as_ref() {
+                let tag = if matched.seq > 0 {
+                    format!("seq:{}", matched.seq)
+                } else {
+                    format!("turn:{}", req.turn_id)
+                };
+                crate::rules::maybe_notify_crisis_alert(
+                    req.context,
+                    req.cfg,
+                    req.key,
+                    &tag,
+                    matched,
+                );
+            }
+        }
         Ok(updated && held_ok)
     })
 }

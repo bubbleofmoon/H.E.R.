@@ -798,6 +798,30 @@ impl Hub {
             self.journal.mark_handled(vec![inbound_key], now).await?;
             return Ok(());
         }
+        if !is_poke
+            && !replayed
+            && ev.post_type == "message"
+            && crate::persona::applies(&self.context)
+            && crate::rules::detect_crisis_signal(&plain)
+        {
+            let uid_str = ev
+                .user_id
+                .or(ev.sender_id)
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            let matched = crate::rules::CrisisMatch {
+                seq,
+                sender: crate::rules::format_crisis_sender(&sender, &uid_str, &owner_label),
+                message: plain.clone(),
+            };
+            crate::rules::maybe_notify_crisis_alert(
+                &self.context,
+                &cfg,
+                &key,
+                &format!("seq:{seq}"),
+                &matched,
+            );
+        }
         let token = crate::conversation_state::Conversation::from_value(conv)
             .and_then(|c| c.token().map(str::to_string))
             .unwrap_or_default();

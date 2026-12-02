@@ -1479,13 +1479,20 @@ fn build_inner_with_refs(
         &cfg,
     ));
     if crate::persona::applies(context) {
+        let through = st["lastReadThroughSeq"].as_i64().unwrap_or(0);
         let unread_texts: Vec<&str> = conv
             .unread()
             .iter()
-            .filter(|m| !m.is_self())
+            .filter(|m| !m.is_self() && m.safe_seq().is_none_or(|s| s > through))
             .filter_map(|m| m.field("plain").and_then(Value::as_str).or_else(|| m.text()))
             .collect();
-        if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(&cfg, unread_texts) {
+        if let Some(instr) =
+            crate::rules::admit_ai_instruction_for_messages(&cfg, unread_texts.iter().copied())
+        {
+            out.push_str(instr);
+            out.push_str("\n\n");
+        }
+        if let Some(instr) = crate::rules::crisis_instruction_for_messages(&cfg, unread_texts) {
             out.push_str(instr);
             out.push_str("\n\n");
         }
@@ -1568,18 +1575,62 @@ fn build_text_only_inner(
     out.push_str(crate::outbound_message::GUIDANCE);
     out.push_str("\n\n");
     if crate::persona::applies(context) {
-        let unread_texts: Vec<&str> = if recent.is_empty() {
-            conv.unread()
+        let through = st["lastReadThroughSeq"].as_i64().unwrap_or(0);
+        if recent.is_empty() {
+            let unread_candidates: Vec<crate::rules::CrisisCandidate<'_>> = conv
+                .unread()
                 .iter()
-                .filter(|m| !m.is_self())
-                .filter_map(|m| m.field("plain").and_then(Value::as_str).or_else(|| m.text()))
-                .collect()
+                .filter(|m| !m.is_self() && m.safe_seq().is_none_or(|s| s > through))
+                .filter_map(|m| {
+                    let message = m.field("plain").and_then(Value::as_str).or_else(|| m.text())?;
+                    let seq = m.safe_seq().or_else(|| m.raw_i64_seq()).unwrap_or(0);
+                    Some(crate::rules::CrisisCandidate {
+                        seq,
+                        sender: m.field("sender").and_then(Value::as_str).unwrap_or(""),
+                        user_id: crate::chat::scalar_raw(m.field("userId")),
+                        owner_label: m.field("ownerLabel").and_then(Value::as_str).unwrap_or(""),
+                        message,
+                    })
+                })
+                .collect();
+            if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(
+                &cfg,
+                unread_candidates.iter().map(|c| c.message),
+            ) {
+                out.push_str(instr);
+                out.push_str("\n\n");
+            }
+            if let Some(instr) = crate::rules::crisis_instruction_for_messages(
+                &cfg,
+                unread_candidates.iter().map(|c| c.message),
+            ) {
+                out.push_str(instr);
+                out.push_str("\n\n");
+            }
+            if enforce_identity {
+                if let Some(matched) =
+                    crate::rules::crisis_match_for_candidates(&cfg, &unread_candidates)
+                {
+                    let tag = if matched.seq > 0 {
+                        format!("seq:{}", matched.seq)
+                    } else {
+                        format!("text-only:{}", conv.token().unwrap_or(""))
+                    };
+                    crate::rules::maybe_notify_crisis_alert(context, &cfg, key, &tag, &matched);
+                }
+            }
         } else {
-            recent.iter().map(String::as_str).collect()
-        };
-        if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(&cfg, unread_texts) {
-            out.push_str(instr);
-            out.push_str("\n\n");
+            let unread_texts: Vec<&str> = recent.iter().map(String::as_str).collect();
+            if let Some(instr) =
+                crate::rules::admit_ai_instruction_for_messages(&cfg, unread_texts.iter().copied())
+            {
+                out.push_str(instr);
+                out.push_str("\n\n");
+            }
+            if let Some(instr) = crate::rules::crisis_instruction_for_messages(&cfg, unread_texts) {
+                out.push_str(instr);
+                out.push_str("\n\n");
+            }
         }
     }
 

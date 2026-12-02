@@ -1255,6 +1255,24 @@ impl Hub {
                         }
                         hint.push_str(admit);
                     }
+                    if let Some(crisis) = crate::rules::crisis_instruction_for_messages(cfg, [plain.as_str()]) {
+                        if !hint.is_empty() {
+                            hint.push_str("\n\n");
+                        }
+                        hint.push_str(crisis);
+                        let matched = crate::rules::CrisisMatch {
+                            seq: 0,
+                            sender: crate::rules::format_crisis_sender(&sender, &sender_str, ""),
+                            message: plain.clone(),
+                        };
+                        crate::rules::maybe_notify_crisis_alert(
+                            &self.context,
+                            cfg,
+                            &key,
+                            &format!("inb:{inbound_key}"),
+                            &matched,
+                        );
+                    }
                 }
                 let prompt = build_prompt(
                     &hint,

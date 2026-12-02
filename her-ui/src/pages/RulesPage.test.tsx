@@ -18,6 +18,8 @@ describe('RulesPage', () => {
     const toggleCalls: Array<Record<string, unknown>> = [];
     let noLeaksEnabled = true;
     let admitAiEnabled = true;
+    let crisisEnabled = true;
+    let crisisAlertEnabled = true;
 
     const buildRules = () => [
       {
@@ -36,6 +38,26 @@ describe('RulesPage', () => {
         label: '坦诚回应 AI 身份追问',
         description: '当用户认真追问是否为 AI 时，仅在该轮注入承认指令。',
         enabled: admitAiEnabled,
+        default: true,
+        requiresConfirm: false,
+        lastAudit: null,
+      },
+      {
+        id: 'rules.triggered.crisis',
+        category: 'triggered',
+        label: '危机信号认真回应（按轮触发）',
+        description: '命中自伤、轻生等危机关键词时，仅本轮注入认真回应与引导真实求助的指令。',
+        enabled: crisisEnabled,
+        default: true,
+        requiresConfirm: false,
+        lastAudit: null,
+      },
+      {
+        id: 'rules.triggered.crisisAlert',
+        category: 'triggered',
+        label: '危机信号私聊通知管理员',
+        description: '触发危机规则时向管理员发送私聊提醒，关闭仅抑制通知。',
+        enabled: crisisAlertEnabled,
         default: true,
         requiresConfirm: false,
         lastAudit: null,
@@ -72,6 +94,10 @@ describe('RulesPage', () => {
             noLeaksEnabled = body.enabled;
           } else if (body.id === 'rules.triggered.admitAi') {
             admitAiEnabled = body.enabled;
+          } else if (body.id === 'rules.triggered.crisis') {
+            crisisEnabled = body.enabled;
+          } else if (body.id === 'rules.triggered.crisisAlert') {
+            crisisAlertEnabled = body.enabled;
           }
           const updated = buildRules().find((r) => r.id === body.id);
           payload = {
@@ -108,6 +134,8 @@ describe('RulesPage', () => {
 
     expect(await screen.findByText('禁止外泄隐私与内部标识')).toBeInTheDocument();
     expect(screen.getByText('坦诚回应 AI 身份追问')).toBeInTheDocument();
+    expect(screen.getByText('危机信号认真回应（按轮触发）')).toBeInTheDocument();
+    expect(screen.getByText('危机信号私聊通知管理员')).toBeInTheDocument();
     expect(screen.getByText('保留拒绝与反驳边界')).toBeInTheDocument();
 
     const admitAiSwitch = screen.getByRole('switch', { name: '坦诚回应 AI 身份追问' });
@@ -116,17 +144,27 @@ describe('RulesPage', () => {
     });
     expect(toggleCalls).toEqual([{ id: 'rules.triggered.admitAi', enabled: false }]);
 
+    const crisisAlertSwitch = screen.getByRole('switch', { name: '危机信号私聊通知管理员' });
+    await act(async () => {
+      fireEvent.click(crisisAlertSwitch);
+    });
+    expect(toggleCalls).toEqual([
+      { id: 'rules.triggered.admitAi', enabled: false },
+      { id: 'rules.triggered.crisisAlert', enabled: false },
+    ]);
+
     const noLeaksSwitch = screen.getByRole('switch', { name: '禁止外泄隐私与内部标识' });
     await act(async () => {
       fireEvent.click(noLeaksSwitch);
     });
-    expect(toggleCalls).toHaveLength(1);
+    expect(toggleCalls).toHaveLength(2);
     const confirmBtn = await screen.findByRole('button', { name: '确认关闭红线' });
     await act(async () => {
       fireEvent.click(confirmBtn);
     });
     expect(toggleCalls).toEqual([
       { id: 'rules.triggered.admitAi', enabled: false },
+      { id: 'rules.triggered.crisisAlert', enabled: false },
       { id: 'rules.redLines.noLeaks', enabled: false, confirm: true },
     ]);
   });

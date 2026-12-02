@@ -304,6 +304,9 @@ fn no_model_visible_text_names_a_harness_the_model_its_maker_the_install_layout_
         surfaces.push((format!("settings_get {setting}"), read.to_string()));
     }
     surfaces.push(("harness session line".into(), crate::harness::session_instruction(key)));
+    surfaces.push(("admit ai instruction".into(), crate::rules::ADMIT_AI_INSTRUCTION.to_string()));
+    surfaces.push(("crisis instruction".into(), crate::rules::CRISIS_INSTRUCTION.to_string()));
+    surfaces.push(("boundary core block".into(), crate::rules::boundary_core_block(&cfg)));
     surfaces.push(("harness image placeholder".into(), crate::harness::NO_IMAGE_INPUT.to_string()));
     surfaces.push(("harness summary request and history labels".into(), crate::harness::handover::label_sample()));
     let (primary_search_error, auto_search_error) = search_errors(&context);
