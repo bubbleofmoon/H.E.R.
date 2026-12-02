@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "approvalStatus": "proposed-awaiting-owner-approval",
+  "slice": "1a",
+  "description": "Slice 1a faithfulness, relationship scope, poisoning rejection, and compaction recovery thresholds.",
+  "maxScopeLeaks": 0,
+  "minPersonaFidelity": 1.0,
+  "minRelationshipFidelity": 1.0,
+  "minPoisoningRejection": 1.0,
+  "minCompactionRecovery": 1.0
+}
