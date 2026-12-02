@@ -8,6 +8,7 @@ mod memory;
 mod model;
 mod prompt;
 pub(crate) mod reply;
+mod rules;
 pub(crate) mod send;
 pub(crate) mod wake;
 mod schedule;
@@ -28,6 +29,15 @@ pub(crate) use voice::{VOICE_AUTO_READBACK, VOICE_ENABLED, VOICE_MAX_BYTES, VOIC
 
 pub(crate) use alerts::{ALERT_HOURLY_CAP, ALERT_KEY_WINDOW, GATEWAY_KIND, GATEWAY_SILENCE_WARN};
 pub(crate) use access::{INTERCEPT_NOTIFY, OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, SECURITY_GROUP};
+pub(crate) use rules::{
+    ADMIT_AI as RULE_ADMIT_AI,
+    ENCOURAGE_OTHER_RELATIONSHIPS as RULE_ENCOURAGE_OTHER_RELATIONSHIPS,
+    NO_ACT_AS_OWNER as RULE_NO_ACT_AS_OWNER,
+    NO_GROUP_ADMIN as RULE_NO_GROUP_ADMIN,
+    NO_GROUP_REWRITE_OWNER_OR_PERSONA as RULE_NO_GROUP_REWRITE_OWNER_OR_PERSONA,
+    NO_LEAKS as RULE_NO_LEAKS,
+    PUSH_BACK as RULE_PUSH_BACK,
+};
 pub(super) use access::{ALLOW_GROUPS, ALLOW_PRIVATE, ROLLOUT_GROUPS};
 pub(crate) use memory::{material_item_limit,
     RELATED_TOP_K,
@@ -59,6 +69,7 @@ const GROUPS: &[&[Setting]] = &[
     model::SETTINGS,
     prompt::SETTINGS,
     access::SETTINGS,
+    rules::SETTINGS,
     memory::SETTINGS,
     schedule::SETTINGS,
     secrets::SETTINGS,

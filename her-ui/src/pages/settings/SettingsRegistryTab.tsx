@@ -18,6 +18,7 @@ const GROUP_LABELS: Record<string, string> = {
   'send limits': '发送限制与拟真',
   'model and cost': '模型与成本',
   'prompt text': '人设与提示词文本',
+  rules: '规则集开关（红线需确认）',
   security: '安全与准入（需确认）',
   'turn engine': '回合引擎',
   'memory and digest': '记忆与摘要',

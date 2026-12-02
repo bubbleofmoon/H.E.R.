@@ -514,20 +514,29 @@ pub enum Decision {
 
 /// Everything `handleIncoming` decides before a message reaches the model.
 pub fn decide(f: &Facts, role_exists: &dyn Fn(&str) -> bool) -> Decision {
+    decide_with_group_admin(f, false, role_exists)
+}
+
+pub fn decide_with_group_admin(
+    f: &Facts,
+    allow_group_admin: bool,
+    role_exists: &dyn Fn(&str) -> bool,
+) -> Decision {
     if f.plain.is_empty() && !f.quote_self {
         return Decision::Ignore("empty");
     }
     if f.role_mode == "silent" && !f.is_owner {
         return Decision::Ignore("silent-mode");
     }
+    let admin_commands = f.is_owner || allow_group_admin;
     // A member's slash text is never input: DSH executes leading-slash prompts as its own
     // commands, so it is dropped here (no refusal, nothing sent to DSH or a model).
-    if !f.is_owner && f.plain.trim_start().starts_with('/') {
+    if !admin_commands && f.plain.trim_start().starts_with('/') {
         return Decision::Ignore("member-slash");
     }
     // Commands are the owner's whole-message slash forms and nothing else: command words inside
     // a message are ordinary input for the model.
-    if f.is_owner && f.plain.starts_with('/') {
+    if admin_commands && f.plain.starts_with('/') {
         match f.plain.to_ascii_lowercase().as_str() {
             "/reset" | "/new" => return Decision::Reset,
             "/status" => {
@@ -1162,7 +1171,8 @@ impl Hub {
                 .unwrap_or(false)
         };
         let facts = Facts { plain: &plain, is_owner, quote_self, role: role.clone(), role_mode: role_mode.clone(), session, allowed: allowed(cfg, inb.kind, &conv) };
-        let decision = decide(&facts, &exists);
+        let allow_group_admin = group.is_some() && !crate::rules::no_group_admin_enabled(cfg);
+        let decision = decide_with_group_admin(&facts, allow_group_admin, &exists);
         match decision {
             Decision::Ignore(why) => {
                 if why == "silent-mode" {
@@ -1230,7 +1240,22 @@ impl Hub {
                 } else {
                     inb.user_id.to_string()
                 };
-                let hint = crate::prompt::identity_hint_v1(&self.context, cfg, &key);
+                let mut hint = crate::prompt::identity_hint_v1(&self.context, cfg, &key);
+                if crate::persona::applies(&self.context) {
+                    let boundary = crate::rules::boundary_core_block(cfg);
+                    if !boundary.is_empty() {
+                        if !hint.is_empty() {
+                            hint.push_str("\n\n");
+                        }
+                        hint.push_str(boundary.trim_end());
+                    }
+                    if let Some(admit) = crate::rules::admit_ai_instruction_for_messages(cfg, [plain.as_str()]) {
+                        if !hint.is_empty() {
+                            hint.push_str("\n\n");
+                        }
+                        hint.push_str(admit);
+                    }
+                }
                 let prompt = build_prompt(
                     &hint,
                     is_owner,

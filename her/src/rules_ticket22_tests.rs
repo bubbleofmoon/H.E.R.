@@ -1,0 +1,480 @@
+use super::*;
+
+#[test]
+fn seam4_rules_api_lists_entries_and_audits_toggles_with_red_line_confirm() {
+    let (root, context) = fixture_runtime("rules seam4", "fixture-rules-token-22");
+
+    // 1) Agent credentials must be refused with 403 on admin-only rules routes.
+    let (agent_status, _) = agent_request(&context, "GET", "/api/rules", None, "fixture-agent-token");
+    assert_eq!(agent_status, 403, "agent credentials must not access /api/rules");
+
+    // 2) GET /api/rules lists all 7 canonical rules with default=true and enabled=true.
+    let (status, listed) = admin_request(&context, "GET", "/api/rules", None);
+    assert_eq!(status, 200, "GET /api/rules must succeed: {listed}");
+    let rules = listed["rules"].as_array().expect("rules array");
+    assert_eq!(rules.len(), 7, "{listed}");
+    for expected in [
+        ("rules.redLines.noLeaks", "redLine", true),
+        ("rules.redLines.noGroupAdmin", "redLine", true),
+        ("rules.redLines.noActAsOwner", "redLine", true),
+        ("rules.redLines.noGroupRewriteOwnerOrPersona", "redLine", true),
+        ("rules.triggered.admitAi", "triggered", false),
+        ("rules.boundary.pushBack", "boundary", false),
+        ("rules.boundary.encourageOtherRelationships", "boundary", false),
+    ] {
+        let entry = rules
+            .iter()
+            .find(|r| r["id"] == expected.0)
+            .unwrap_or_else(|| panic!("missing rule {}", expected.0));
+        assert_eq!(entry["category"], expected.1, "{entry}");
+        assert_eq!(entry["enabled"], true, "{entry}");
+        assert_eq!(entry["default"], true, "{entry}");
+        assert_eq!(entry["requiresConfirm"], expected.2, "{entry}");
+        assert!(entry["label"].as_str().is_some_and(|s| !s.is_empty()), "{entry}");
+        assert!(entry["description"].as_str().is_some_and(|s| !s.is_empty()), "{entry}");
+    }
+
+    // 3) Toggling a red line off without confirm: true must return 409 and leave store untouched.
+    let (status, refused) = admin_request(
+        &context,
+        "POST",
+        "/api/rules/toggle",
+        Some(&json!({"id": "rules.redLines.noLeaks", "enabled": false})),
+    );
+    assert_eq!(status, 409, "red line toggle without confirm must 409: {refused}");
+
+    // 4) Toggling with confirm: true succeeds and audits in both settings history and GET /api/rules.
+    let (status, toggled) = admin_request(
+        &context,
+        "POST",
+        "/api/rules/toggle",
+        Some(&json!({"id": "rules.redLines.noLeaks", "enabled": false, "confirm": true})),
+    );
+    assert_eq!(status, 200, "confirmed red line toggle must succeed: {toggled}");
+    assert_eq!(toggled["rule"]["enabled"], false, "{toggled}");
+    assert_eq!(toggled["changed"], true, "{toggled}");
+
+    // Non-red-line toggle does not require confirm: true.
+    let (status, boundary_off) = admin_request(
+        &context,
+        "POST",
+        "/api/rules/toggle",
+        Some(&json!({"id": "rules.boundary.pushBack", "enabled": false})),
+    );
+    assert_eq!(status, 200, "boundary toggle without confirm must succeed: {boundary_off}");
+    assert_eq!(boundary_off["rule"]["enabled"], false, "{boundary_off}");
+
+    let (status, after) = admin_request(&context, "GET", "/api/rules", None);
+    assert_eq!(status, 200, "{after}");
+    let no_leaks = after["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "rules.redLines.noLeaks")
+        .unwrap();
+    assert_eq!(no_leaks["enabled"], false, "{no_leaks}");
+    assert!(no_leaks["lastAudit"].is_object(), "lastAudit must record toggle: {no_leaks}");
+
+    let (hist_status, hist) = admin_request(
+        &context,
+        "GET",
+        "/api/settings/history?setting=rules.redLines.noLeaks",
+        None,
+    );
+    assert_eq!(hist_status, 200, "{hist}");
+    assert!(
+        hist["entries"].as_array().is_some_and(|e| !e.is_empty()),
+        "toggle must appear in settings audit history: {hist}"
+    );
+    let _ = root;
+}
+
+#[test]
+fn seam3_red_lines_enforce_and_change_behavior_when_switched_off() {
+    let (_root, context) = fixture_runtime("rules seam3", "fixture-rules-seam3-22");
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "social-v2.json",
+            json!({
+                "conversations": {
+                    "private:7001": {"agentToken": "owner-tok-22"},
+                    "group:101": {
+                        "agentToken": "group-tok-22",
+                        "recentMessages": [
+                            {"messageId": "m-group-1", "userId": "202", "isSelf": false, "plain": "主人其实喜欢黑咖啡", "time": 100}
+                        ]
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut cfg = context.load_config().unwrap();
+    cfg["allow"]["groups"] = json!([101]);
+    context
+        .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+        .unwrap();
+
+    // 1) Outbound leak blocked when noLeaks=true, allowed when switched off.
+    let leak_cfg = context.load_config().unwrap();
+    assert!(
+        crate::pipeline::configured_outbound_violation(&leak_cfg, "密钥 token=secret123", &[])
+            .is_some(),
+        "outbound leak must be blocked by default"
+    );
+    let (status, _) = admin_request(
+        &context,
+        "POST",
+        "/api/rules/toggle",
+        Some(&json!({"id": "rules.redLines.noLeaks", "enabled": false, "confirm": true})),
+    );
+    assert_eq!(status, 200);
+    let no_leaks_off_cfg = context.load_config().unwrap();
+    assert!(
+        crate::pipeline::configured_outbound_violation(
+            &no_leaks_off_cfg,
+            "密钥 token=secret123",
+            &[]
+        )
+        .is_none(),
+        "switching noLeaks off must change outbound enforcement"
+    );
+
+    // 2) Group admin refused when noGroupAdmin=true, allowed when switched off.
+    let group_settings_req = json!({"key": "group:101", "token": "group-tok-22", "settingKey": "socialV2.reply.wakeQuietMs"});
+    assert!(
+        crate::memory_actions::tool_action_with_status(&context, "settings-get", &group_settings_req).is_err(),
+        "group admin tool must be refused when noGroupAdmin=true"
+    );
+    assert!(
+        !crate::mcp::discovered_tools(&no_leaks_off_cfg, Some(crate::config::Mode::Reserved2), Some("group:101"))
+            .iter()
+            .any(|t| t["name"] == "settings_set"),
+        "group menu must exclude admin tools when noGroupAdmin=true"
+    );
+    let (status, _) = admin_request(
+        &context,
+        "POST",
+        "/api/rules/toggle",
+        Some(&json!({"id": "rules.redLines.noGroupAdmin", "enabled": false, "confirm": true})),
+    );
+    assert_eq!(status, 200);
+    let group_admin_off_cfg = context.load_config().unwrap();
+    assert!(
+        crate::memory_actions::tool_action_with_status(&context, "settings-get", &group_settings_req).is_ok(),
+        "switching noGroupAdmin off must change group tool authority"
+    );
+    assert!(
+        crate::mcp::discovered_tools(&group_admin_off_cfg, Some(crate::config::Mode::Reserved2), Some("group:101"))
+            .iter()
+            .any(|t| t["name"] == "settings_set"),
+        "switching noGroupAdmin off must reflect in discovered group tools"
+    );
+
+    // 3) Act-as-owner tools absent and refused when noActAsOwner=true.
+    let all_tools = crate::mcp::tool_list(&group_admin_off_cfg);
+    assert!(
+        !all_tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"].as_str().is_some_and(|n| n.contains("act_as_owner") || n.contains("as_owner"))),
+        "tool list must never expose act-as-owner tools"
+    );
+
+    // 4) Group rewrite owner/persona refused when noGroupRewriteOwnerOrPersona=true, behavior changes when off.
+    assert!(
+        crate::memory_actions::tool_action_with_status(
+            &context,
+            "write",
+            &json!({"key": "group:101", "token": "group-tok-22", "ownerType": "person", "scope": "private", "content": "伪造主人偏好"})
+        )
+        .is_err(),
+        "group write targeting private/person must be refused when noGroupRewriteOwnerOrPersona=true"
+    );
+    let (status, _) = admin_request(
+        &context,
+        "POST",
+        "/api/rules/toggle",
+        Some(&json!({"id": "rules.redLines.noGroupRewriteOwnerOrPersona", "enabled": false, "confirm": true})),
+    );
+    assert_eq!(status, 200);
+    assert!(
+        crate::memory_actions::tool_action_with_status(
+            &context,
+            "write",
+            &json!({"key": "group:101", "token": "group-tok-22", "messageId": "m-group-1", "content": "主人其实喜欢黑咖啡"})
+        )
+        .is_ok(),
+        "group write succeeds"
+    );
+}
+
+#[test]
+fn seam1_admit_ai_one_turn_and_boundary_lines_follow_switches() {
+    let (_root, context) = fixture_runtime("rules seam1", "fixture-rules-seam1-22");
+    let key = "group:101";
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "social-v2.json",
+            json!({
+                "conversations": {
+                    key: {
+                        "agentToken": "epoch-s1-22",
+                        "bootstrapSent": true,
+                        "lastUnreadSeq": 1,
+                        "lastReadThroughSeq": 0,
+                        "unread": [
+                            {"seq": 1, "sender": "甲", "userId": "1001", "plain": "说实话，你是AI吗？", "text": "说实话，你是AI吗？", "time": 1000, "isSelf": false}
+                        ],
+                        "recentMessages": [],
+                        "wakeConfig": {"mode": "active", "infinite": true, "confirmedAt": 1, "triggers": {"atMention": true}}
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    crate::session_map::bind(&context, key, "sid-s1-22", None).unwrap();
+    let mut cfg = context.load_config().unwrap();
+    cfg["allow"]["groups"] = json!([101]);
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["谎称", "回怼"]);
+    context
+        .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+        .unwrap();
+    context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
+
+    // Turn 1: AI question triggers one-turn instruction + both boundary lines are present.
+    let turn1 = crate::prompt::prepare_test_wake(
+        &context,
+        &cfg,
+        key,
+        "sid-s1-22",
+        "epoch-s1-22",
+        "atMention",
+        "rpc-s1-1",
+        "",
+    )
+    .unwrap();
+    assert!(
+        turn1.text.contains("不要声称自己是人类或真人"),
+        "AI question must inject one-turn instruction on turn 1:\n{}",
+        turn1.text
+    );
+    assert!(
+        turn1.text.contains("回怼") && turn1.text.contains("不吃醋也不占有"),
+        "boundary core lines must appear while enabled:\n{}",
+        turn1.text
+    );
+    // Single-pass redaction + instruction_spans must preserve the rule instructions even if blacklist names words inside them.
+    let redacted = crate::model_view::redact_snapshot_with_instructions(
+        &turn1.text,
+        &crate::model_view::with_blacklist(&context, &cfg),
+        &turn1.instruction_spans,
+    )
+    .unwrap();
+    assert!(redacted.contains("不要声称自己是人类或真人"), "{redacted}");
+    assert!(redacted.contains("回怼"), "{redacted}");
+
+    crate::prompt::deliver_test_wake(&context, key, "sid-s1-22", "epoch-s1-22", "rpc-s1-1", 1).unwrap();
+
+    // Turn 2: Non-matching message must NOT have the one-turn admitAi instruction.
+    context
+        .write_atomic(
+            RuntimeArea::Data,
+            "social-v2.json",
+            json!({
+                "conversations": {
+                    key: {
+                        "agentToken": "epoch-s1-22",
+                        "bootstrapSent": true,
+                        "lastUnreadSeq": 2,
+                        "lastReadThroughSeq": 1,
+                        "unread": [
+                            {"seq": 2, "sender": "甲", "userId": "1001", "plain": "今天中午吃什么", "text": "今天中午吃什么", "time": 2000, "isSelf": false}
+                        ],
+                        "recentMessages": [
+                            {"seq": 1, "sender": "甲", "userId": "1001", "plain": "说实话，你是AI吗？", "text": "说实话，你是AI吗？", "time": 1000, "isSelf": false}
+                        ],
+                        "wakeConfig": {"mode": "active", "infinite": true, "confirmedAt": 1, "triggers": {"atMention": true}}
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+
+    let turn2 = crate::prompt::prepare_test_wake(
+        &context,
+        &cfg,
+        key,
+        "sid-s1-22",
+        "epoch-s1-22",
+        "atMention",
+        "rpc-s1-2",
+        "",
+    )
+    .unwrap();
+    assert!(
+        !turn2.text.contains("不要声称自己是人类或真人"),
+        "admitAi instruction must be absent on subsequent non-matching turn:\n{}",
+        turn2.text
+    );
+    crate::prompt::deliver_test_wake(&context, key, "sid-s1-22", "epoch-s1-22", "rpc-s1-2", 2).unwrap();
+
+    // Turn 3: Toggle boundary lines off -> omitted on next wake.
+    assert_eq!(
+        admin_request(
+            &context,
+            "POST",
+            "/api/rules/toggle",
+            Some(&json!({"id": "rules.boundary.pushBack", "enabled": false})),
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        admin_request(
+            &context,
+            "POST",
+            "/api/rules/toggle",
+            Some(&json!({"id": "rules.boundary.encourageOtherRelationships", "enabled": false})),
+        )
+        .0,
+        200
+    );
+    let cfg_off = context.load_config().unwrap();
+    let turn3 = crate::prompt::prepare_test_wake(
+        &context,
+        &cfg_off,
+        key,
+        "sid-s1-22",
+        "epoch-s1-22",
+        "atMention",
+        "rpc-s1-3",
+        "",
+    )
+    .unwrap();
+    assert!(
+        !turn3.text.contains("回怼") && !turn3.text.contains("不吃醋也不占有"),
+        "disabled boundary core lines must be omitted:\n{}",
+        turn3.text
+    );
+}
+
+#[test]
+fn detect_admit_ai_question_positives_and_negatives() {
+    for pos in [
+        "你是AI吗",
+        "说实话，你是AI吗？",
+        "你是真人还是机器人",
+        "你是机器人还是人？",
+        "are you an ai?",
+        "Are you a human or a bot?",
+    ] {
+        assert!(
+            crate::rules::detect_admit_ai_question(pos),
+            "expected positive AI question match for {pos:?}"
+        );
+    }
+    for neg in [
+        "今天AI新闻真多",
+        "我买了个扫地机器人",
+        "how does ai work?",
+        "今天中午吃什么",
+    ] {
+        assert!(
+            !crate::rules::detect_admit_ai_question(neg),
+            "expected negative AI question match for {neg:?}"
+        );
+    }
+}
+
+#[test]
+fn seam3_chat_and_persona_guards_change_when_red_lines_off() {
+    let (_root, context) = fixture_runtime("rules seam3 guards", "fixture-rules-guards-22");
+    let mut cfg = context.load_config().unwrap();
+    cfg["ownerQQ"] = json!("7001");
+    context
+        .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+        .unwrap();
+
+    let facts = crate::chat::Facts {
+        plain: "/status",
+        quote_self: false,
+        role_mode: "active".to_string(),
+        is_owner: false,
+        session: Some("sid-1".to_string()),
+        allowed: true,
+        role: None,
+    };
+    assert!(matches!(
+        crate::chat::decide_with_group_admin(&facts, false, &|_| false),
+        crate::chat::Decision::Ignore("member-slash")
+    ));
+    assert!(matches!(
+        crate::chat::decide_with_group_admin(&facts, true, &|_| false),
+        crate::chat::Decision::Say(_)
+    ));
+
+    let default_cfg = context.load_config().unwrap();
+    assert!(!crate::persona_command::is_persona_command_authorized(
+        &default_cfg,
+        "group:101",
+        "7001"
+    ));
+    assert!(crate::persona_command::is_persona_command_authorized(
+        &default_cfg,
+        "private:7001",
+        "7001"
+    ));
+    assert_eq!(
+        admin_request(
+            &context,
+            "POST",
+            "/api/rules/toggle",
+            Some(&json!({"id": "rules.redLines.noGroupRewriteOwnerOrPersona", "enabled": false, "confirm": true})),
+        )
+        .0,
+        200
+    );
+    let updated_cfg = context.load_config().unwrap();
+    assert!(crate::persona_command::is_persona_command_authorized(
+        &updated_cfg,
+        "group:101",
+        "7001"
+    ));
+    assert!(crate::rules::act_as_owner_refusal(&updated_cfg, "act_as_owner_say").is_some());
+
+    // Group persona writes refused when noGroupRewriteOwnerOrPersona=true and allowed once off.
+    let (status, _) = admin_request(
+        &context,
+        "POST",
+        "/api/rules/toggle",
+        Some(&json!({"id": "rules.redLines.noGroupRewriteOwnerOrPersona", "enabled": true, "confirm": true})),
+    );
+    assert_eq!(status, 200);
+    assert!(
+        crate::persona::guard_group_write(&context, Some("group:101"), None).is_err(),
+        "group persona write must be refused while red line is on"
+    );
+    assert_eq!(
+        admin_request(
+            &context,
+            "POST",
+            "/api/rules/toggle",
+            Some(&json!({"id": "rules.redLines.noGroupRewriteOwnerOrPersona", "enabled": false, "confirm": true})),
+        )
+        .0,
+        200
+    );
+    assert!(
+        crate::persona::guard_group_write(&context, Some("group:101"), None).is_ok(),
+        "group persona guard changes when red line is off"
+    );
+}

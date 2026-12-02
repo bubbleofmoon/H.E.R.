@@ -1292,6 +1292,9 @@ fn build_inner_with_refs(
     let mut out = String::new();
     out.push_str(&role_line_with_runtime(context, key));
     out.push_str(&identity_core(context, &cfg, key));
+    if crate::persona::applies(context) {
+        out.push_str(&crate::rules::boundary_core_block(&cfg));
+    }
     out.push_str(&identity_line(&crate::model_view::strip_from_model_text(self_name, &cfg), self_qq));
     out.push_str(&token_line(token));
     let initial = initial_prompt_line_with_runtime(context, &cfg, key, reason);
@@ -1323,6 +1326,18 @@ fn build_inner_with_refs(
         proactive_target.as_deref(),
         &cfg,
     ));
+    if crate::persona::applies(context) {
+        let unread_texts: Vec<&str> = conv
+            .unread()
+            .iter()
+            .filter(|m| !m.is_self())
+            .filter_map(|m| m.field("plain").and_then(Value::as_str).or_else(|| m.text()))
+            .collect();
+        if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(&cfg, unread_texts) {
+            out.push_str(instr);
+            out.push_str("\n\n");
+        }
+    }
     let recent = st["recentMessages"].as_array().cloned().unwrap_or_default();
     let carried = &recent[recent.len().saturating_sub(10)..];
     let refs = crate::model_failure::message_refs(&Value::Array(carried.to_vec()));
@@ -1389,6 +1404,9 @@ fn build_text_only_inner(
     } else {
         out.push_str(&identity_core(context, &cfg, key));
     }
+    if crate::persona::applies(context) {
+        out.push_str(&crate::rules::boundary_core_block(&cfg));
+    }
     out.push_str(&identity_line(&crate::model_view::strip_from_model_text(self_name, &cfg), self_qq));
 
     out.push_str("【这次怎么做】\n");
@@ -1397,6 +1415,21 @@ fn build_text_only_inner(
 
     out.push_str(crate::outbound_message::GUIDANCE);
     out.push_str("\n\n");
+    if crate::persona::applies(context) {
+        let unread_texts: Vec<&str> = if recent.is_empty() {
+            conv.unread()
+                .iter()
+                .filter(|m| !m.is_self())
+                .filter_map(|m| m.field("plain").and_then(Value::as_str).or_else(|| m.text()))
+                .collect()
+        } else {
+            recent.iter().map(String::as_str).collect()
+        };
+        if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(&cfg, unread_texts) {
+            out.push_str(instr);
+            out.push_str("\n\n");
+        }
+    }
 
     if recent.is_empty() {
         // Selected wakes have no process-local string window. Reuse the same bounded

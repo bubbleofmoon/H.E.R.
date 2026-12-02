@@ -90,6 +90,7 @@ mod tests {
             "/login",
             "/setup",
             "/security",
+            "/rules",
         ] {
             let resolved =
                 resolve_asset(spa_route).expect("SPA navigation route falls back to index");

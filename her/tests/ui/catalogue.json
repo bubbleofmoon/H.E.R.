@@ -4,6 +4,7 @@
     "conversations": 17,
     "persona": 21,
     "memory": 28,
+    "rules": 3,
     "behavior": 11,
     "models": 11,
     "settings": 4,
@@ -1266,6 +1267,30 @@
       "section": "first-run",
       "sources": [
         "auth.setup"
+      ]
+    },
+    "rules-redline-toggle": {
+      "label": "切换红线规则开关",
+      "area": "rules",
+      "section": "redLine",
+      "sources": [
+        "rules.redline-toggle"
+      ]
+    },
+    "rules-triggered-toggle": {
+      "label": "切换按轮触发规则开关",
+      "area": "rules",
+      "section": "triggered",
+      "sources": [
+        "rules.triggered-toggle"
+      ]
+    },
+    "rules-boundary-toggle": {
+      "label": "切换核心边界线开关",
+      "area": "rules",
+      "section": "boundary",
+      "sources": [
+        "rules.boundary-toggle"
       ]
     }
   }

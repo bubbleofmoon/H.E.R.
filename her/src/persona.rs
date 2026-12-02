@@ -37,6 +37,22 @@ pub(crate) fn open_authority() -> Result<Option<crate::conversation_state::Gate>
     Ok(None)
 }
 
+pub(crate) fn guard_group_write(
+    context: &RuntimeContext,
+    origin_key: Option<&str>,
+    source: Option<&str>,
+) -> Result<(), Failure> {
+    let cfg = context
+        .load_config()
+        .map_err(|_| fail(503, "configuration is unavailable"))?;
+    if (origin_key.is_some_and(|k| k.starts_with("group:")) || source == Some("group"))
+        && crate::rules::no_group_rewrite_owner_or_persona_enabled(&cfg)
+    {
+        return Err(fail(403, "group sessions cannot modify personas"));
+    }
+    Ok(())
+}
+
 fn fail(status: u16, message: &str) -> Failure {
     (status, message.to_string())
 }
@@ -338,6 +354,7 @@ pub fn item(context: &RuntimeContext, id: &str) -> Result<Value, Failure> {
 }
 
 pub fn create(context: &RuntimeContext, body: &Value, authority: Authority<'_>) -> Result<Value, Failure> {
+    guard_group_write(context, body["originKey"].as_str(), body["source"].as_str())?;
     mutate(context, authority, |doc| {
         let next = build(&Value::Null, body, 1, "console")?;
         if name_taken(doc, next["name"].as_str().unwrap_or(""), None) {
@@ -350,6 +367,7 @@ pub fn create(context: &RuntimeContext, body: &Value, authority: Authority<'_>) 
 }
 
 pub fn update(context: &RuntimeContext, body: &Value, authority: Authority<'_>) -> Result<Value, Failure> {
+    guard_group_write(context, body["originKey"].as_str(), body["source"].as_str())?;
     let id = id_of(body)?;
     mutate(context, authority, |doc| {
         let found = persona(doc, &id)?;

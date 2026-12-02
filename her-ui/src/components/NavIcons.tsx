@@ -9,6 +9,7 @@ import {
   FileSearch,
   Gauge,
   MessageSquare,
+  Scale,
   ServerCog,
   Shield,
   SlidersHorizontal,
@@ -28,6 +29,8 @@ export const NavIcon: React.FC<{ id: NavItem['id']; className?: string }> = ({
       return <Bot className={className} />;
     case 'memory':
       return <BookOpen className={className} />;
+    case 'rules':
+      return <Scale className={className} />;
     case 'behavior':
       return <Activity className={className} />;
     case 'models':

@@ -5,6 +5,7 @@ export type PageId =
   | 'conversations'
   | 'persona'
   | 'memory'
+  | 'rules'
   | 'behavior'
   | 'models'
   | 'settings'
@@ -103,6 +104,17 @@ export const NAV_ITEMS: NavItem[] = [
       { id: 'slang', label: '黑话词库', pinyin: 'hhck' },
       { id: 'media', label: '表情包与语音', pinyin: 'bqbyyy' },
     ],
+  },
+  {
+    id: 'rules',
+    label: '规则集',
+    shortLabel: '规则集',
+    path: '/rules',
+    pinyin: 'gzj',
+    groupId: 'her',
+    groupLabel: 'HER',
+    sliceTicket: '#22',
+    description: '集中开关桥接层红线、按轮触发规则与核心边界线。',
   },
   {
     id: 'behavior',

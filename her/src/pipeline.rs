@@ -143,10 +143,10 @@ pub(crate) fn internal_output_preview(context: &RuntimeContext, text: &str) -> S
     preview
 }
 
-/// `security.outboundGuard` (#154, a registry switch): only an explicit false disables outbound auditing; missing or
+/// `security.outboundGuard` (#154) and `rules.redLines.noLeaks` (#22): only an explicit false disables outbound auditing; missing or
 /// invalid values read as on.
 pub fn outbound_guard_enabled(cfg: &serde_json::Value) -> bool {
-    crate::settings::OUTBOUND_GUARD.switch(cfg)
+    crate::settings::OUTBOUND_GUARD.switch(cfg) && crate::rules::no_leaks_enabled(cfg)
 }
 
 pub fn configured_outbound_violation(

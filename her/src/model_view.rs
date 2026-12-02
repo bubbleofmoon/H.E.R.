@@ -193,8 +193,12 @@ pub(crate) fn redact_snapshot(text: &str, cfg: &Value) -> Option<String> {
     redact_snapshot_with_instructions(text, cfg, &[])
 }
 
+fn is_static_instruction_span(slice: &str) -> bool {
+    slice == crate::prompt::BRIEFING_RETRIEVAL_TEXT || crate::rules::is_static_instruction_text(slice)
+}
+
 /// Strip `text` with `cfg`, preserving validated static `instruction_spans` covering
-/// `BRIEFING_RETRIEVAL_TEXT`.
+/// briefing retrieval and rule instructions.
 pub(crate) fn strip_from_model_text_with_instructions(
     text: &str,
     cfg: &Value,
@@ -210,7 +214,7 @@ pub(crate) fn strip_from_model_text_with_instructions(
             && end <= text.len()
             && text.is_char_boundary(start)
             && text.is_char_boundary(end)
-            && text.get(start..end) == Some(crate::prompt::BRIEFING_RETRIEVAL_TEXT);
+            && text.get(start..end).is_some_and(is_static_instruction_span);
         cursor = end;
         ok
     });
@@ -265,19 +269,16 @@ pub(crate) fn transform_preserving_spans(
         return transform(text);
     }
     let out = transform(text);
-    let len = crate::prompt::BRIEFING_RETRIEVAL_TEXT.len();
     let mut remapped = Vec::with_capacity(spans.len());
     for &(start, end) in spans.iter() {
-        if end <= text.len()
-            && text.is_char_boundary(start)
-            && text.is_char_boundary(end)
-            && text.get(start..end) == Some(crate::prompt::BRIEFING_RETRIEVAL_TEXT)
-        {
-            let new_start = transform(&text[..start]).len();
-            let new_end = new_start + len;
-            if out.get(new_start..new_end) == Some(crate::prompt::BRIEFING_RETRIEVAL_TEXT) {
-                remapped.push((new_start, new_end));
-                continue;
+        if end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end) {
+            if let Some(slice) = text.get(start..end).filter(|s| is_static_instruction_span(s)) {
+                let new_start = transform(&text[..start]).len();
+                let new_end = new_start + slice.len();
+                if out.get(new_start..new_end) == Some(slice) {
+                    remapped.push((new_start, new_end));
+                    continue;
+                }
             }
         }
         spans.clear();
