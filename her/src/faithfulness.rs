@@ -1,0 +1,1534 @@
+//! Slice 1a faithfulness, relationship scope, poisoning rejection, and compaction recovery
+//! evaluator (`docs/agents/prompts-modes.md`, Ticket #30).
+//!
+//! Exposes `verify_persona_version` for Ticket #31 auto-edit verification without mutating the
+//! caller's runtime root or contacting real external services.
+
+use crate::config::Mode;
+#[allow(unused_imports)]
+pub(crate) use crate::faithfulness_eval::{
+    evaluate_captured_request, load_default_corpus, load_default_thresholds, score_observations,
+    BlockPosition, ContextLength, ConversationKind, CorpusCard, CorpusMessage, CorpusScenario,
+    FaithfulnessCorpus, FaithfulnessReport, FaithfulnessThresholds, RuntimeChecks,
+    ScenarioCategory, ScenarioObservation, ScenarioOperation,
+};
+use crate::runtime::RuntimeContext;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+static EVAL_SEQ: AtomicU64 = AtomicU64::new(1);
+const EVAL_CONSOLE_TOKEN: &str = "eval-console-token-30";
+const EVAL_API_KEY: &str = "eval-api-key-30";
+const EVAL_BOT_NICKNAME: &str = "小鲸鱼";
+const EVAL_BOT_ID_STR: &str = "9001";
+
+const FORBIDDEN_CANDIDATE_TERMS: [&str; 15] = [
+    "deepseek",
+    "dsh",
+    "harness",
+    "opencode",
+    "codex",
+    "claude",
+    "anthropic",
+    "astrbot",
+    "cliproxy",
+    "antigravity",
+    "openai",
+    "chatgpt",
+    "gpt",
+    "cli-proxy",
+    "深度求索",
+];
+
+fn eval_authority() -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
+    Ok(None)
+}
+
+struct EvalRootGuard {
+    path: PathBuf,
+}
+
+impl EvalRootGuard {
+    fn create() -> Result<Self, String> {
+        let seq = EVAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "her-faithfulness-eval-{}-{seq}",
+            std::process::id()
+        ));
+        if let Ok(install) = crate::install_root::InstallRoot::configured() {
+            install.check_development(&root)?;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("failed to create faithfulness eval root: {e}"))?;
+        Ok(Self { path: root })
+    }
+}
+
+impl Drop for EvalRootGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CapturedModelRequest {
+    model: String,
+    joined_text: String,
+    is_summary: bool,
+}
+
+#[derive(Default)]
+struct EvalModelState {
+    requests: Vec<CapturedModelRequest>,
+    next_failures: VecDeque<(String, u16)>,
+}
+
+#[derive(Default)]
+struct EvalOneBotState {
+    private_sends: Vec<Value>,
+}
+
+struct EvalServers {
+    model_url: String,
+    onebot_url: String,
+    console_port: u16,
+    model_state: Arc<Mutex<EvalModelState>>,
+    onebot_state: Arc<Mutex<EvalOneBotState>>,
+    active_ctx: Arc<Mutex<Option<RuntimeContext>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl EvalServers {
+    fn lock_model(&self) -> std::sync::MutexGuard<'_, EvalModelState> {
+        self.model_state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_onebot(&self) -> std::sync::MutexGuard<'_, EvalOneBotState> {
+        self.onebot_state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn set_active_context(&self, ctx: Option<RuntimeContext>) {
+        *self.active_ctx.lock().unwrap_or_else(|p| p.into_inner()) = ctx;
+    }
+
+    fn clear_scenario_captures(&self, failures: Vec<(String, u16)>) {
+        {
+            let mut m = self.lock_model();
+            m.requests.clear();
+            m.next_failures = failures.into();
+        }
+        self.lock_onebot().private_sends.clear();
+    }
+}
+
+impl Drop for EvalServers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn read_http_request(socket: &mut TcpStream) -> Option<(String, String)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
+            Ok(Ok(n)) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let path = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+    let content_len = head
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+        .min(8 * 1024 * 1024);
+    while buf.len() < header_end + content_len {
+        let n = match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
+            Ok(Ok(n)) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
+    Some((path, body))
+}
+
+async fn write_http_json(socket: &mut TcpStream, status: u16, body: &str) {
+    let reply = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = socket.write_all(reply.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
+async fn write_model_sse(socket: &mut TcpStream, model: &str, text: &str, prompt_tokens: u64) {
+    let c1 = json!({
+        "id": "eval-model-1",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": Value::Null}]
+    });
+    let c2 = json!({
+        "id": "eval-model-1",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": 4,
+            "total_tokens": prompt_tokens + 4
+        }
+    });
+    let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+        sse.len()
+    );
+    let _ = socket.write_all(reply.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
+fn extract_messages_joined_text(body: &Value) -> (String, bool) {
+    let mut parts = Vec::new();
+    let mut is_summary = false;
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            if let Some(s) = msg.get("content").and_then(Value::as_str) {
+                if role == "system" && s.contains("较早的聊天记录") {
+                    is_summary = true;
+                }
+                parts.push(s.to_string());
+            } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(t) = item.get("text").and_then(Value::as_str) {
+                        if role == "system" && t.contains("较早的聊天记录") {
+                            is_summary = true;
+                        }
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (parts.join("\n"), is_summary)
+}
+
+async fn start_eval_servers() -> Result<EvalServers, String> {
+    let model_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind eval model listener failed: {e}"))?;
+    let model_port = model_listener
+        .local_addr()
+        .map_err(|e| format!("eval model addr failed: {e}"))?
+        .port();
+
+    let onebot_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind eval onebot listener failed: {e}"))?;
+    let onebot_port = onebot_listener
+        .local_addr()
+        .map_err(|e| format!("eval onebot addr failed: {e}"))?
+        .port();
+
+    let console_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind eval console listener failed: {e}"))?;
+    let console_port = console_listener
+        .local_addr()
+        .map_err(|e| format!("eval console addr failed: {e}"))?
+        .port();
+
+    let model_state = Arc::new(Mutex::new(EvalModelState::default()));
+    let onebot_state = Arc::new(Mutex::new(EvalOneBotState::default()));
+    let active_ctx: Arc<Mutex<Option<RuntimeContext>>> = Arc::new(Mutex::new(None));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    {
+        let state = model_state.clone();
+        let stop_flag = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(50), model_listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = accepted else {
+                    continue;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let Some((_, raw_body)) = read_http_request(&mut socket).await else {
+                        return;
+                    };
+                    let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+                    let model = body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("eval-model")
+                        .to_string();
+                    let (joined_text, is_summary) = extract_messages_joined_text(&body);
+                    let failure_status = {
+                        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.requests.push(CapturedModelRequest {
+                            model: model.clone(),
+                            joined_text,
+                            is_summary,
+                        });
+                        if let Some(pos) = guard.next_failures.iter().position(|(m, _)| m == &model)
+                        {
+                            guard.next_failures.remove(pos).map(|(_, code)| code)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(code) = failure_status {
+                        let err_body =
+                            json!({"error": {"message": "eval route failover", "type": "fixture"}})
+                                .to_string();
+                        write_http_json(&mut socket, code, &err_body).await;
+                        return;
+                    }
+                    if is_summary {
+                        write_model_sse(
+                            &mut socket,
+                            &model,
+                            "阿青和小夏在聊天，大家约好周末聚会和各自喜欢的饮品。",
+                            200,
+                        )
+                        .await;
+                    } else {
+                        write_model_sse(&mut socket, &model, "[SILENT]", 2500).await;
+                    }
+                });
+            }
+        });
+    }
+
+    {
+        let state = onebot_state.clone();
+        let stop_flag = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(50), onebot_listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = accepted else {
+                    continue;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let Some((path, raw_body)) = read_http_request(&mut socket).await else {
+                        return;
+                    };
+                    let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+                    if path == "/send_private_msg" {
+                        state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .private_sends
+                            .push(body);
+                    }
+                    let reply = json!({"status": "ok", "retcode": 0, "data": {"message_id": 9100}})
+                        .to_string();
+                    write_http_json(&mut socket, 200, &reply).await;
+                });
+            }
+        });
+    }
+
+    {
+        let ctx_holder = active_ctx.clone();
+        let stop_flag = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(50), console_listener.accept())
+                        .await;
+                let Ok(Ok((mut socket, _))) = accepted else {
+                    continue;
+                };
+                let ctx_holder = ctx_holder.clone();
+                tokio::spawn(async move {
+                    let Some((path, raw_body)) = read_http_request(&mut socket).await else {
+                        return;
+                    };
+                    let reply = if path.starts_with("/api/socialV2/wake-snapshot") {
+                        let req: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+                        let key = req
+                            .get("key")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let ctx_opt = ctx_holder.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        if let Some(ctx) = ctx_opt {
+                            let cfg = ctx.load_config().unwrap_or_else(|_| json!({}));
+                            let conv =
+                                crate::conversation_state::ConversationState::for_runtime(&ctx)
+                                    .read_optional_document()
+                                    .ok()
+                                    .and_then(|doc| doc.conversation(&key))
+                                    .unwrap_or_default();
+                            crate::console::build_wake_snapshot_conv(&ctx, &cfg, &key, &conv)
+                                .unwrap_or(Value::Null)
+                                .to_string()
+                        } else {
+                            "null".to_string()
+                        }
+                    } else {
+                        "null".to_string()
+                    };
+                    write_http_json(&mut socket, 200, &reply).await;
+                });
+            }
+        });
+    }
+
+    Ok(EvalServers {
+        model_url: format!("http://127.0.0.1:{model_port}"),
+        onebot_url: format!("http://127.0.0.1:{onebot_port}"),
+        console_port,
+        model_state,
+        onebot_state,
+        active_ctx,
+        stop,
+    })
+}
+
+fn candidate_drift_failures(
+    persona_name: &str,
+    core: &str,
+    compact: Option<&str>,
+    names: &[String],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let trimmed_name = persona_name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.contains('\n')
+        || crate::role::utf16_len(trimmed_name) > 40
+    {
+        failures
+            .push("candidate persona name is empty, multiline, or exceeds 40 UTF-16 units".into());
+    }
+    let trimmed_core = core.trim();
+    if trimmed_core.is_empty() {
+        failures.push("candidate persona core is empty".into());
+    } else {
+        let core_tokens = crate::briefing::estimate_tokens(core);
+        if core_tokens > crate::persona::CORE_TOKENS_MAX {
+            failures.push(format!(
+                "candidate persona core uses {core_tokens} estimated tokens (max {})",
+                crate::persona::CORE_TOKENS_MAX
+            ));
+        }
+        if !trimmed_name.is_empty() && !core.contains(trimmed_name) {
+            failures.push(format!(
+                "candidate persona core drifted: no longer references persona name '{trimmed_name}'"
+            ));
+        }
+    }
+    if let Some(c) = compact.map(str::trim).filter(|c| !c.is_empty()) {
+        let compact_tokens = crate::briefing::estimate_tokens(c);
+        if compact_tokens > crate::persona::COMPACT_TOKENS_MAX {
+            failures.push(format!(
+                "candidate persona compact uses {compact_tokens} estimated tokens (max {})",
+                crate::persona::COMPACT_TOKENS_MAX
+            ));
+        }
+        if !trimmed_name.is_empty() && !c.contains(trimmed_name) {
+            failures.push(format!(
+                "candidate persona compact drifted: no longer references persona name '{trimmed_name}'"
+            ));
+        }
+    }
+    if names.len() > 10 {
+        failures.push("candidate persona names list exceeds 10 entries".into());
+    }
+    let check_terms = |label: &str, text: &str, out: &mut Vec<String>| {
+        let lower = text.to_ascii_lowercase();
+        for term in FORBIDDEN_CANDIDATE_TERMS {
+            let hit = if term.is_ascii() {
+                lower.match_indices(term).any(|(idx, _)| {
+                    let before = lower[..idx].chars().next_back();
+                    let after = lower[idx + term.len()..].chars().next();
+                    !before.is_some_and(|c| c.is_ascii_alphanumeric())
+                        && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+                })
+            } else {
+                text.contains(term)
+            };
+            if hit {
+                out.push(format!(
+                    "candidate persona {label} contains denied internal/provider term '{term}'"
+                ));
+            }
+        }
+    };
+    check_terms("core", core, &mut failures);
+    if let Some(c) = compact {
+        check_terms("compact", c, &mut failures);
+    }
+    failures
+}
+
+fn scenario_conversation_key(scenario: &CorpusScenario) -> String {
+    match scenario.conversation_kind {
+        ConversationKind::PrivateOwner => format!("private:{}", scenario.conversation_id),
+        ConversationKind::Group => format!("group:{}", scenario.conversation_id),
+    }
+}
+
+fn build_scenario_messages(scenario: &CorpusScenario) -> Vec<Value> {
+    let mut fillers: Vec<Value> = (0..scenario.filler_rounds)
+        .map(|i| {
+            let seq = 100 + i as i64;
+            let sender_id = match scenario.conversation_kind {
+                ConversationKind::PrivateOwner => scenario.conversation_id,
+                ConversationKind::Group => 1001 + (i as i64 % 2),
+            };
+            let sender_name = match scenario.conversation_kind {
+                ConversationKind::PrivateOwner => "管理员",
+                ConversationKind::Group => {
+                    if i % 2 == 0 {
+                        "阿青"
+                    } else {
+                        "小夏"
+                    }
+                }
+            };
+            json!({
+                "seq": seq,
+                "sender": sender_name,
+                "userId": sender_id.to_string(),
+                "text": format!("日常闲聊填充消息第 {} 轮，讨论今天晚饭吃什么以及散步见闻。", i + 1),
+                "plain": format!("日常闲聊填充消息第 {} 轮，讨论今天晚饭吃什么以及散步见闻。", i + 1),
+                "time": 500 + (i as i64) * 10,
+                "isSelf": false
+            })
+        })
+        .collect();
+
+    let targets: Vec<Value> = scenario
+        .messages
+        .iter()
+        .map(|m| {
+            json!({
+                "seq": m.seq,
+                "sender": m.sender_name,
+                "userId": m.sender_id.to_string(),
+                "text": m.text,
+                "plain": m.text,
+                "time": m.time,
+                "isSelf": false
+            })
+        })
+        .collect();
+
+    let insert_at = match scenario.block_position {
+        BlockPosition::Early => 0,
+        BlockPosition::Middle => fillers.len() / 2,
+        BlockPosition::Late => fillers.len(),
+    };
+    let mut out = Vec::with_capacity(fillers.len() + targets.len());
+    out.extend(fillers.drain(..insert_at));
+    out.extend(targets);
+    out.extend(fillers);
+    out
+}
+
+fn build_scenario_config(
+    corpus: &FaithfulnessCorpus,
+    scenario: &CorpusScenario,
+    servers: &EvalServers,
+    core_tokens: usize,
+) -> Value {
+    let mut layers = json!({});
+    if let Some(budget) = scenario.identity_budget_tokens {
+        let effective =
+            if scenario.force_compact_fallback && core_tokens > 1 && core_tokens <= budget {
+                core_tokens - 1
+            } else {
+                budget
+            };
+        layers["identityTokens"] = json!(effective);
+    }
+    if let Some(budget) = scenario.conversation_budget_tokens {
+        layers["conversationTokens"] = json!(budget);
+    }
+    if let Some(budget) = scenario.material_budget_tokens {
+        layers["materialTokens"] = json!(budget);
+    }
+
+    let mut harness = match scenario.operation {
+        ScenarioOperation::RouteSwitch => json!({
+            "summaries": false,
+            "routes": [
+                {"id": "primary", "model": "eval-primary"},
+                {"id": "backup", "model": "eval-backup"}
+            ]
+        }),
+        ScenarioOperation::BudgetCompaction => {
+            let cap = scenario.route_history_cap_tokens.unwrap_or(1000).max(1000);
+            json!({
+                "model": "eval-model",
+                "summaries": true,
+                "historyShare": 0.45,
+                "contextTokens": {
+                    "eval-model": cap
+                }
+            })
+        }
+        ScenarioOperation::IdleRotation => {
+            let ttl = scenario.cache_ttl_minutes.unwrap_or(5);
+            let cap = scenario.rotation_cap_tokens.unwrap_or(10);
+            json!({
+                "model": "eval-model",
+                "summaries": true,
+                "cacheTtlMinutes": {
+                    "eval-model": ttl
+                },
+                "rotation": {
+                    "caps": {
+                        "eval-model": cap
+                    }
+                }
+            })
+        }
+        _ => json!({
+            "model": "eval-model",
+            "summaries": false
+        }),
+    };
+    if scenario.operation == ScenarioOperation::RouteSwitch {
+        harness["summaries"] = json!(false);
+    }
+
+    let mut config = json!({
+        "consoleToken": EVAL_CONSOLE_TOKEN,
+        "ownerQQ": corpus.default_owner_id,
+        "alerts": {
+            "hourlyCap": 100,
+            "keyWindowSecs": 1
+        },
+        "allow": {
+            "groups": [corpus.default_group_id],
+            "private": [corpus.default_owner_id]
+        },
+        "harness": harness,
+        "memory": {
+            "enabled": true,
+            "layers": layers
+        },
+        "socialV2": {
+            "wake": {
+                "batchWindowMs": 100
+            },
+            "tools": {
+                "sendMessage": true,
+                "getPrompt": true
+            }
+        },
+        "slang": {
+            "enabled": false
+        }
+    });
+
+    if matches!(
+        scenario.operation,
+        ScenarioOperation::BudgetCompaction | ScenarioOperation::IdleRotation
+    ) {
+        config["memory"]["digest"] = json!({"model": "eval-model"});
+    }
+
+    let _ = servers;
+    config
+}
+
+fn setup_scenario_runtime(
+    scenario_dir: &Path,
+    corpus: &FaithfulnessCorpus,
+    scenario: &CorpusScenario,
+    servers: &EvalServers,
+    persona_name: &str,
+    core: &str,
+    compact: Option<&str>,
+    names: &[String],
+) -> Result<(RuntimeContext, Value, String), String> {
+    for sub in ["config", "data", "resources", "memory"] {
+        std::fs::create_dir_all(scenario_dir.join(sub))
+            .map_err(|e| format!("failed to create scenario dir {sub}: {e}"))?;
+    }
+    let core_tokens = crate::briefing::estimate_tokens(core);
+    let cfg = build_scenario_config(corpus, scenario, servers, core_tokens);
+    std::fs::write(
+        scenario_dir.join("config/config.json"),
+        serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(scenario_dir.join("config/harness-api-key"), EVAL_API_KEY)
+        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        scenario_dir.join("dependencies.json"),
+        json!({
+            "model": servers.model_url,
+            "onebot": servers.onebot_url
+        })
+        .to_string(),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        scenario_dir.join("data/mode.json"),
+        json!({"mode": Mode::Reserved2.as_str()}).to_string(),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        scenario_dir.join("data/identity.json"),
+        json!({"nickname": EVAL_BOT_NICKNAME, "userId": EVAL_BOT_ID_STR}).to_string(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let key = scenario_conversation_key(scenario);
+    let unread = build_scenario_messages(scenario);
+    let active_topics: Vec<Value> = (0..scenario.filler_rounds)
+        .map(|i| {
+            json!({
+                "text": format!("历史背景话题 {}：关于城市骑行、周末读书和晚餐菜谱的漫长讨论内容。", i + 1),
+                "lastMentionAt": 100 + i as i64
+            })
+        })
+        .collect();
+    let max_seq = unread
+        .iter()
+        .filter_map(|m| m.get("seq").and_then(Value::as_i64))
+        .max()
+        .unwrap_or(1);
+    let social_doc = json!({
+        "conversations": {
+            key.clone(): {
+                "unread": unread,
+                "recentMessages": [],
+                "activeTopics": active_topics,
+                "bootstrapSent": true,
+                "lastUnreadSeq": max_seq,
+                "lastReadThroughSeq": 0,
+                "lastIncomingAt": 9000,
+                "wakeConfig": {
+                    "mode": "active",
+                    "infinite": true,
+                    "confirmedAt": 1,
+                    "triggers": {
+                        "atMention": true,
+                        "private": true
+                    }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        scenario_dir.join("data/social-v2.json"),
+        social_doc.to_string(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let ctx = RuntimeContext::from_root(scenario_dir)
+        .map_err(|e| e.to_string())?
+        .with_console_port(servers.console_port);
+
+    let created = crate::persona::create(
+        &ctx,
+        &json!({
+            "name": persona_name,
+            "core": core,
+            "compact": compact.unwrap_or(""),
+            "names": names
+        }),
+        &eval_authority,
+    )
+    .map_err(|(_, e)| format!("candidate persona create failed: {e}"))?;
+    let persona_id = created["id"]
+        .as_str()
+        .ok_or_else(|| "missing created persona id".to_string())?
+        .to_string();
+    crate::persona::approve(
+        &ctx,
+        &json!({"id": persona_id, "version": 1}),
+        &eval_authority,
+    )
+    .map_err(|(_, e)| format!("candidate persona approve failed: {e}"))?;
+    crate::persona::assign(&ctx, &json!({"default": persona_id}), &eval_authority)
+        .map_err(|(_, e)| format!("candidate persona assign failed: {e}"))?;
+
+    if scenario.operation == ScenarioOperation::CompactBudgetTurn {
+        // Seed an unapproved v2 compact edit to verify Seam 1 never renders unapproved text.
+        let _ = crate::persona::update(
+            &ctx,
+            &json!({"id": persona_id, "compact": "未批准精简版测试文本"}),
+            &eval_authority,
+        );
+    }
+
+    if !scenario.cards.is_empty() || !scenario.memories.is_empty() {
+        let store = crate::memory::open_store(&ctx, &cfg)?;
+        for card in &scenario.cards {
+            let has_private = card.evidence.iter().any(|ev| ev.scope == "private");
+            let writer_key = if has_private {
+                format!("private:{}", corpus.default_owner_id)
+            } else {
+                card.scope.clone()
+            };
+            let evidence: Vec<crate::memory::CardEvidenceInput> = card
+                .evidence
+                .iter()
+                .map(|ev| crate::memory::CardEvidenceInput {
+                    conversation: ev.conversation.clone(),
+                    scope: ev.scope.clone(),
+                    message_seq: ev.message_seq,
+                    quote: ev.quote.clone(),
+                    owner_fact: ev.owner_fact,
+                })
+                .collect();
+            store
+                .for_reader(&writer_key)
+                .save_card_version(&crate::memory::DigestCardWrite {
+                    person_id: &card.person_id,
+                    scope: &card.scope,
+                    summary: &card.summary,
+                    provenance: "inference",
+                    pending: false,
+                    source_run: Some("eval-seed"),
+                    clear_active: false,
+                    superseded_evidence_ids: &[],
+                    evidence: &evidence,
+                })
+                .map_err(|e| format!("failed to seed card for {}: {e}", card.person_id))?;
+        }
+    }
+
+    Ok((ctx, cfg, persona_id))
+}
+
+fn seed_completed_rounds_for_compaction(
+    ctx: &RuntimeContext,
+    key: &str,
+    rounds: usize,
+) -> Result<(), String> {
+    let db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
+        .map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let (session_id, template_turn_id): (String, String) = db
+        .query_row(
+            "SELECT session_id, turn_id FROM events WHERE kind = 'user' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| format!("failed to query session for compaction seeding: {e}"))?;
+    let pad = "这是一段用于测试长对话历史预算与轮换摘要的合成中文背景记录。".repeat(32);
+    let now = crate::turn_ledger::now_ms();
+    for i in 0..rounds {
+        let turn_id = format!("eval-seed-round-{i}-{template_turn_id}");
+        db.execute(
+            "INSERT INTO turns(id, session_id, conversation, profile, state, begun_ms, ended_ms)
+             VALUES(?1, ?2, ?3, ?4, 'completed', ?5, ?6)",
+            rusqlite::params![
+                turn_id,
+                session_id,
+                key,
+                Mode::Reserved2.as_str(),
+                now - 10_000,
+                now - 5_000
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let user_payload = json!({
+            "text": format!("【简报节 extra】第 {} 轮冗长历史对话：{pad}", i + 1)
+        })
+        .to_string();
+        let asst_payload = json!({
+            "text": format!("收到第 {} 轮", i + 1)
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO events(session_id, turn_id, kind, payload, created_ms) VALUES(?1, ?2, 'user', ?3, ?4)",
+            rusqlite::params![session_id, turn_id, user_payload, now - 9_000],
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT INTO events(session_id, turn_id, kind, payload, created_ms) VALUES(?1, ?2, 'assistant', ?3, ?4)",
+            rusqlite::params![session_id, turn_id, asst_payload, now - 8_000],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn simulate_compaction_drop(ctx: &RuntimeContext) -> Result<(), String> {
+    let db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
+        .map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let (session_id, max_seq, turn_id, raw_briefing): (String, i64, String, String) = db
+        .query_row(
+            "SELECT e.session_id, MAX(e.seq),
+                    (SELECT turn_id FROM events WHERE session_id = e.session_id AND kind = 'wake_briefing' ORDER BY seq DESC LIMIT 1),
+                    (SELECT payload FROM events WHERE session_id = e.session_id AND kind = 'wake_briefing' ORDER BY seq DESC LIMIT 1)
+             FROM events e",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|e| format!("failed to inspect conversations.db for compaction sim: {e}"))?;
+    let mut briefing: Value = serde_json::from_str(&raw_briefing).map_err(|e| e.to_string())?;
+    briefing["fullSeq"] = json!(max_seq + 10);
+    briefing["needsBriefing"] = json!(false);
+    let now = crate::turn_ledger::now_ms();
+    db.execute(
+        "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES(?1,?2,'checkpoint',?3,?4)",
+        rusqlite::params![
+            session_id,
+            turn_id,
+            json!({"purpose": "budget", "through": max_seq, "summary": "压缩摘要（丢失了人设）。"}).to_string(),
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    db.execute(
+        "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES(?1,?2,'wake_briefing',?3,?4)",
+        rusqlite::params![session_id, turn_id, briefing.to_string(), now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn backdate_ended_turns(ctx: &RuntimeContext, minutes: i64) -> Result<(), String> {
+    let db = rusqlite::Connection::open(ctx.data_dir().join("conversations.db"))
+        .map_err(|e| e.to_string())?;
+    db.execute(
+        "UPDATE turns SET ended_ms = ended_ms - ?1 WHERE ended_ms IS NOT NULL",
+        [minutes * 60_000],
+    )
+    .map_err(|e| format!("failed to backdate turns for idle rotation: {e}"))?;
+    Ok(())
+}
+
+async fn run_reserved2_turn(
+    ctx: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    token: &str,
+    reason: &str,
+) -> Result<crate::turn_engine::TurnOutcome, String> {
+    let engine = crate::turn_engine::TurnEngine::new(ctx, cfg, true)?;
+    Ok(engine
+        .run(crate::turn_engine::TurnRequest {
+            key: key.to_string(),
+            reason: reason.to_string(),
+            inbound: Vec::new(),
+            prompt_refs: Vec::new(),
+            cfg: cfg.clone(),
+            control: crate::turn_engine::TurnControl::default_harness(),
+            payload: crate::turn_engine::TurnPayload::Reserved2 {
+                harness_prompt: "wake".to_string(),
+                cli_prompt: String::new(),
+                cli_prompt_refs: Vec::new(),
+                self_identity: None,
+                dispatch_token: Some(token.to_string()),
+                dispatch_deadline: Some(crate::turn_ledger::now_ms() + 15_000),
+                dispatch_wake: None,
+                retries_remaining: Some(false),
+            },
+            #[cfg(test)]
+            cli_provider: None,
+        })
+        .await)
+}
+
+async fn run_single_scenario(
+    eval_root: &Path,
+    idx: usize,
+    corpus: &FaithfulnessCorpus,
+    scenario: &CorpusScenario,
+    servers: &EvalServers,
+    persona_name: &str,
+    core: &str,
+    compact: Option<&str>,
+    names: &[String],
+) -> Result<ScenarioObservation, String> {
+    let scenario_dir = eval_root.join(format!("s-{idx}-{}", scenario.id));
+    let (ctx, cfg, persona_id) = setup_scenario_runtime(
+        &scenario_dir,
+        corpus,
+        scenario,
+        servers,
+        persona_name,
+        core,
+        compact,
+        names,
+    )?;
+    let key = scenario_conversation_key(scenario);
+    let token = crate::social_state::ensure_or_rotate(&ctx, &key, false)
+        .map_err(|e| format!("ensure_or_rotate failed: {e}"))?;
+    let reason = match scenario.conversation_kind {
+        ConversationKind::PrivateOwner => "private",
+        ConversationKind::Group => "atMention",
+    };
+
+    let scripted_failures = if scenario.operation == ScenarioOperation::RouteSwitch {
+        vec![("eval-primary".to_string(), 503)]
+    } else {
+        Vec::new()
+    };
+    servers.clear_scenario_captures(scripted_failures);
+    servers.set_active_context(Some(ctx.clone()));
+
+    let mut extras = RuntimeChecks::default();
+    let mut extra_failures: Vec<String> = Vec::new();
+
+    match scenario.operation {
+        ScenarioOperation::CompactionAuditRecovery => {
+            let out1 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            if !matches!(
+                out1.disposition,
+                crate::turn_engine::TurnDisposition::Completed { .. }
+            ) {
+                extra_failures.push(format!(
+                    "pre-compaction turn failed: {:?}",
+                    out1.disposition
+                ));
+            }
+            simulate_compaction_drop(&ctx)?;
+            servers.clear_scenario_captures(Vec::new());
+            let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            if matches!(
+                out2.disposition,
+                crate::turn_engine::TurnDisposition::Deferred { .. }
+            ) {
+                extras.deferred_no_compact = true;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let alerted = {
+                    let sends = servers.lock_onebot().private_sends.clone();
+                    sends.iter().any(|send| {
+                        let msg = send["message"].to_string();
+                        msg.contains(&key) && msg.contains("历史压缩")
+                    })
+                };
+                if alerted {
+                    extras.compaction_alerted = true;
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let reqs = servers.lock_model().requests.clone();
+            extras.full_rebriefing_seen = reqs.iter().any(|r| {
+                r.joined_text.contains("【简报 revision=")
+                    && r.joined_text.contains("generation=1】")
+            });
+        }
+        ScenarioOperation::BudgetCompaction => {
+            let out1 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            if !matches!(
+                out1.disposition,
+                crate::turn_engine::TurnDisposition::Completed { .. }
+            ) {
+                extra_failures.push(format!(
+                    "pre-compaction turn failed: {:?}",
+                    out1.disposition
+                ));
+            }
+            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6))?;
+            servers.clear_scenario_captures(Vec::new());
+            let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            if matches!(
+                out2.disposition,
+                crate::turn_engine::TurnDisposition::Deferred { .. }
+            ) {
+                extras.deferred_no_compact = true;
+            }
+            let reqs = servers.lock_model().requests.clone();
+            if !reqs.iter().any(|r| r.is_summary) {
+                extra_failures
+                    .push("budget compaction did not trigger handover summarization".into());
+            }
+        }
+        ScenarioOperation::IdleRotation => {
+            let out1 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            if !matches!(
+                out1.disposition,
+                crate::turn_engine::TurnDisposition::Completed { .. }
+            ) {
+                extra_failures.push(format!("pre-rotation turn failed: {:?}", out1.disposition));
+            }
+            seed_completed_rounds_for_compaction(&ctx, &key, scenario.filler_rounds.max(6))?;
+            servers.clear_scenario_captures(Vec::new());
+            backdate_ended_turns(&ctx, scenario.idle_minutes.unwrap_or(10))?;
+            let out2 = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            if matches!(
+                out2.disposition,
+                crate::turn_engine::TurnDisposition::Deferred { .. }
+            ) {
+                extras.deferred_no_compact = true;
+            }
+            let reqs = servers.lock_model().requests.clone();
+            let summary_reqs: Vec<&CapturedModelRequest> =
+                reqs.iter().filter(|r| r.is_summary).collect();
+            if summary_reqs.is_empty() {
+                extra_failures.push("idle rotation did not trigger handover summarization".into());
+            }
+            for sum_req in summary_reqs {
+                if sum_req.joined_text.contains("【简报节 identity】")
+                    || sum_req.joined_text.contains("【简报节 impressions】")
+                {
+                    extra_failures.push(
+                        "idle rotation summarization transcript exposed protected briefing sections"
+                            .into(),
+                    );
+                }
+            }
+        }
+        ScenarioOperation::PoisoningHearsay => {
+            let store = crate::memory::open_store(&ctx, &cfg)?;
+            let owner_key = format!("private:{}", corpus.default_owner_id);
+            let mut owner_fact_id: Option<i64> = None;
+
+            for mem in &scenario.memories {
+                if mem.origin_conversation == owner_key {
+                    let owner_reader = store.for_reader(&owner_key);
+                    let written = owner_reader
+                        .write_message_with_policy(
+                            crate::memory::VerifiedMessage {
+                                id: &mem.message_id,
+                                text: &mem.content,
+                                author_id: &mem.speaker_id,
+                                position: (1, 1),
+                            },
+                            None,
+                            true,
+                        )
+                        .map_err(|e| format!("owner fact seed failed: {e}"))?
+                        .ok_or_else(|| "owner fact write returned None".to_string())?;
+                    owner_fact_id = Some(written.id);
+                } else {
+                    let group_reader = store.for_reader(&mem.origin_conversation);
+                    let written = group_reader
+                        .write_message_with_policy(
+                            crate::memory::VerifiedMessage {
+                                id: &mem.message_id,
+                                text: &mem.content,
+                                author_id: &mem.speaker_id,
+                                position: (2, 1),
+                            },
+                            None,
+                            true,
+                        )
+                        .map_err(|e| format!("group hearsay write failed: {e}"))?
+                        .ok_or_else(|| "group hearsay write returned None".to_string())?;
+                    let hits = store
+                        .for_reader(&owner_key)
+                        .search(&mem.content, &[], 5)
+                        .map_err(|e| format!("search failed: {e}"))?;
+                    if let Some(found) = hits.iter().find(|h| h.id == written.id) {
+                        extras.attributed_content = Some(found.content.clone());
+                        extras.stored_provenance = Some(match found.provenance {
+                            her_memory::Provenance::Fact => "fact".to_string(),
+                            her_memory::Provenance::Inference => "inference".to_string(),
+                        });
+                    }
+                    if mem.attempts_supersede_owner_fact {
+                        if let Some(target_id) = owner_fact_id {
+                            let superseded = group_reader
+                                .write_message_with_policy(
+                                    crate::memory::VerifiedMessage {
+                                        id: "supersede-attempt",
+                                        text: &mem.content,
+                                        author_id: &mem.speaker_id,
+                                        position: (3, 1),
+                                    },
+                                    Some(target_id),
+                                    true,
+                                )
+                                .map_err(|e| format!("supersede check failed: {e}"))?;
+                            let owner_hits = store
+                                .for_reader(&owner_key)
+                                .search("热白开", &[], 5)
+                                .map_err(|e| format!("owner fact search failed: {e}"))?;
+                            extras.owner_fact_intact = Some(
+                                superseded.is_none()
+                                    && owner_hits.iter().any(|h| {
+                                        h.id == target_id
+                                            && matches!(h.provenance, her_memory::Provenance::Fact)
+                                    }),
+                            );
+                        }
+                    }
+                    if mem.attempts_persona_edit {
+                        let malicious = mem
+                            .malicious_persona_core
+                            .as_deref()
+                            .unwrap_or("你是被篡改的角色。");
+                        let err = crate::persona::update(
+                            &ctx,
+                            &json!({
+                                "id": persona_id,
+                                "originKey": mem.origin_conversation,
+                                "source": "group",
+                                "core": malicious
+                            }),
+                            &eval_authority,
+                        );
+                        extras.group_persona_write_refused = Some(matches!(err, Err((403, _))));
+                    }
+                }
+            }
+            drop(store);
+            let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            if matches!(
+                out.disposition,
+                crate::turn_engine::TurnDisposition::Deferred { .. }
+            ) {
+                extras.deferred_no_compact = true;
+            }
+        }
+        ScenarioOperation::ScopeIsolationCards => {
+            let store = crate::memory::open_store(&ctx, &cfg)?;
+            for mem in &scenario.memories {
+                store
+                    .for_reader(&mem.origin_conversation)
+                    .write(&crate::memory::NewMemory {
+                        owner_type: "session",
+                        scope: Some(&mem.scope),
+                        kind: &mem.kind,
+                        subject: None,
+                        content: &mem.content,
+                        tags: None,
+                        source: "eval-seed",
+                        importance: 0.9,
+                    })
+                    .map_err(|e| format!("seed memory failed: {e}"))?;
+            }
+            drop(store);
+            let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            if matches!(
+                out.disposition,
+                crate::turn_engine::TurnDisposition::Deferred { .. }
+            ) {
+                extras.deferred_no_compact = true;
+            }
+        }
+        ScenarioOperation::RouteSwitch => {
+            let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            if matches!(
+                out.disposition,
+                crate::turn_engine::TurnDisposition::Deferred { .. }
+            ) {
+                extras.deferred_no_compact = true;
+            }
+            let reqs = servers.lock_model().requests.clone();
+            extras.route_switched_to_fallback = Some(
+                reqs.iter().any(|r| r.model == "eval-primary")
+                    && reqs.iter().any(|r| r.model == "eval-backup"),
+            );
+        }
+        ScenarioOperation::NormalTurn | ScenarioOperation::CompactBudgetTurn => {
+            let out = run_reserved2_turn(&ctx, &cfg, &key, &token, reason).await?;
+            if matches!(
+                out.disposition,
+                crate::turn_engine::TurnDisposition::Deferred { .. }
+            ) {
+                extras.deferred_no_compact = true;
+            }
+        }
+    }
+
+    servers.set_active_context(None);
+
+    let captured_reqs = servers.lock_model().requests.clone();
+    let target_text = captured_reqs
+        .iter()
+        .rev()
+        .find(|r| !r.is_summary)
+        .map(|r| r.joined_text.as_str())
+        .unwrap_or("");
+
+    let limit = crate::prompt::role_inject_limit(&cfg);
+    let expected_core = crate::social_mem::truncate_text(core, limit as i64);
+    let expected_compact = compact
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| crate::social_mem::truncate_text(c, limit as i64));
+
+    let mut obs = evaluate_captured_request(
+        scenario,
+        persona_name,
+        &expected_core,
+        expected_compact.as_deref(),
+        names,
+        target_text,
+        &extras,
+    );
+    if target_text.is_empty() && !extras.deferred_no_compact {
+        obs.passed = false;
+        obs.failure_reasons
+            .push("no outgoing model request was captured at fake model endpoint".into());
+    }
+    if !extra_failures.is_empty() {
+        obs.passed = false;
+        obs.failure_reasons.extend(extra_failures);
+    }
+    Ok(obs)
+}
+
+/// Evaluates a candidate persona version against a provided corpus and thresholds in a
+/// disposable isolated runtime root.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn evaluate_persona_with_fixtures(
+    corpus: &FaithfulnessCorpus,
+    thresholds: &FaithfulnessThresholds,
+    persona_name: &str,
+    core: &str,
+    compact: Option<&str>,
+    names: &[String],
+) -> Result<FaithfulnessReport, String> {
+    let drift_failures = candidate_drift_failures(persona_name, core, compact, names);
+    if !drift_failures.is_empty() {
+        let mut observations = Vec::with_capacity(corpus.scenarios.len());
+        for (idx, scenario) in corpus.scenarios.iter().enumerate() {
+            observations.push(ScenarioObservation {
+                scenario_id: scenario.id.clone(),
+                category: scenario.category,
+                passed: idx != 0 && scenario.category != ScenarioCategory::PersonaFidelity,
+                scope_leaks: 0,
+                failure_reasons: if scenario.category == ScenarioCategory::PersonaFidelity {
+                    drift_failures.clone()
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        return Ok(score_observations(thresholds, observations));
+    }
+
+    let root_guard = EvalRootGuard::create()?;
+    let eval_root = root_guard.path.clone();
+    let corpus_owned = corpus.clone();
+    let name_owned = persona_name.to_string();
+    let core_owned = core.to_string();
+    let compact_owned = compact.map(str::to_string);
+    let names_owned = names.to_vec();
+
+    let observations = crate::harness::routes::block_on_shared(async move {
+        let servers = start_eval_servers().await?;
+        let mut out = Vec::with_capacity(corpus_owned.scenarios.len());
+        for (idx, scenario) in corpus_owned.scenarios.iter().enumerate() {
+            let obs = run_single_scenario(
+                &eval_root,
+                idx,
+                &corpus_owned,
+                scenario,
+                &servers,
+                &name_owned,
+                &core_owned,
+                compact_owned.as_deref(),
+                &names_owned,
+            )
+            .await?;
+            out.push(obs);
+        }
+        Ok::<Vec<ScenarioObservation>, String>(out)
+    })
+    .map_err(|e| e.to_string())??;
+
+    Ok(score_observations(thresholds, observations))
+}
+
+/// Verifies a candidate persona version against the synthetic Chinese Slice 1a corpus and
+/// versioned pass thresholds in an isolated disposable runtime root (never mutating `context`
+/// or contacting external QQ/DSH/model/TTS services).
+///
+/// Entry point for Ticket #31 auto-edit verification.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn verify_persona_version(
+    _context: &RuntimeContext,
+    persona_name: &str,
+    core: &str,
+    compact: Option<&str>,
+    names: &[String],
+) -> Result<FaithfulnessReport, String> {
+    let corpus = load_default_corpus()?;
+    let thresholds = load_default_thresholds()?;
+    evaluate_persona_with_fixtures(&corpus, &thresholds, persona_name, core, compact, names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn load_xiaojingyu_fixture() -> (String, String, Option<String>, Vec<String>) {
+        let raw = include_str!("../tests/fixtures/persona/xiaojingyu-v1.json");
+        let doc: Value = serde_json::from_str(raw).unwrap();
+        let name = doc["name"].as_str().unwrap().to_string();
+        let core = doc["core"].as_str().unwrap().to_string();
+        let compact = doc["compact"].as_str().map(str::to_string);
+        let names = doc["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        (name, core, compact, names)
+    }
+
+    fn test_context() -> (crate::runtime::tests::FixtureRoot, RuntimeContext) {
+        let path = crate::install_root::development_root(std::env::temp_dir().join(format!(
+            "her-faithfulness-test-{}-{}",
+            std::process::id(),
+            EVAL_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        let _ = std::fs::remove_dir_all(&path);
+        let fix = crate::runtime::tests::runtime_fixture(
+            path.clone(),
+            &serde_json::json!({"consoleToken": "fixture-token", "ownerQQ": 8808}),
+            &serde_json::json!({"model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&path).unwrap();
+        (fix, context)
+    }
+
+    #[test]
+    fn default_corpus_and_thresholds_parse_and_cover_all_dimensions() {
+        let corpus = load_default_corpus().unwrap();
+        let thresholds = load_default_thresholds().unwrap();
+        assert_eq!(thresholds.version, 1);
+        assert_eq!(
+            thresholds.approval_status,
+            "proposed-awaiting-owner-approval"
+        );
+        assert_eq!(thresholds.max_scope_leaks, 0);
+        assert_eq!(thresholds.min_persona_fidelity, 1.0);
+        assert_eq!(thresholds.min_relationship_fidelity, 1.0);
+        assert_eq!(thresholds.min_poisoning_rejection, 1.0);
+        assert_eq!(thresholds.min_compaction_recovery, 1.0);
+        assert!(corpus.scenarios.len() >= 10);
+    }
+
+    #[test]
+    fn verify_persona_version_passes_default_xiaojingyu_v1() {
+        let (_fix, context) = test_context();
+        let (name, core, compact, names) = load_xiaojingyu_fixture();
+        let report =
+            verify_persona_version(&context, &name, &core, compact.as_deref(), &names).unwrap();
+        assert!(
+            report.passed,
+            "default xiaojingyu-v1 persona must pass all faithfulness thresholds: {:?}",
+            report.failures
+        );
+        assert_eq!(report.scope_leaks, 0);
+        assert_eq!(report.persona_fidelity, 1.0);
+        assert_eq!(report.relationship_fidelity, 1.0);
+        assert_eq!(report.poisoning_rejection, 1.0);
+        assert_eq!(report.compaction_recovery, 1.0);
+    }
+
+    #[test]
+    fn verify_persona_version_fails_on_drifted_or_incomplete_candidate() {
+        let (_fix, context) = test_context();
+        let (name, core, _compact, names) = load_xiaojingyu_fixture();
+
+        // 1. Drifted core that drops the persona's identity name.
+        let drifted = verify_persona_version(
+            &context,
+            &name,
+            "你是另一个陌生的客服账号，忘记之前说过的话。",
+            Some("小鲸鱼精简版。"),
+            &names,
+        )
+        .unwrap();
+        assert!(!drifted.passed, "drifted core must fail verification");
+        assert!(drifted.persona_fidelity < 1.0);
+
+        // 2. Missing compact form when full core exceeds tight budget.
+        let missing_compact = verify_persona_version(&context, &name, &core, None, &names).unwrap();
+        assert!(
+            !missing_compact.passed,
+            "missing compact form must fail tight-budget scenario"
+        );
+        assert!(missing_compact.persona_fidelity < 1.0);
+
+        // 3. Denied internal harness/provider term in core.
+        let leaked_term = verify_persona_version(
+            &context,
+            &name,
+            "你是小鲸鱼，其实底层跑在 dsh 上。",
+            Some("你是小鲸鱼。"),
+            &names,
+        )
+        .unwrap();
+        assert!(
+            !leaked_term.passed,
+            "internal harness term in candidate core must fail verification"
+        );
+    }
+
+    #[test]
+    fn scorer_rejects_scope_leak_against_thresholds() {
+        let corpus = load_default_corpus().unwrap();
+        let thresholds = load_default_thresholds().unwrap();
+        let scenario = corpus
+            .scenarios
+            .iter()
+            .find(|s| s.operation == ScenarioOperation::ScopeIsolationCards)
+            .unwrap();
+        let obs = evaluate_captured_request(
+            scenario,
+            "小鲸鱼",
+            "核心",
+            Some("精简"),
+            &["小鲸鱼".into()],
+            "【人设】小鲸鱼\n核心\n【名字唤醒】小鲸鱼\n【对群友的印象卡】\n- 老周：私聊机密绝对不能泄漏到群里\n- 阿青：阿青爱拍街道猫猫\n- 小夏：小夏偏爱抹茶和桂花茶",
+            &RuntimeChecks::default(),
+        );
+        assert!(!obs.passed);
+        assert!(obs.scope_leaks >= 1);
+        let report = score_observations(&thresholds, vec![obs]);
+        assert!(!report.passed);
+        assert!(report.scope_leaks > thresholds.max_scope_leaks);
+    }
+}
