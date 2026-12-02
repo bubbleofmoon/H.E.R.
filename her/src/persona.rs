@@ -18,6 +18,8 @@ const VERSIONS_MAX: usize = 50;
 /// Estimated tokens (`briefing::estimate_tokens`) a newly approved core and compact form may use.
 pub const CORE_TOKENS_MAX: usize = 1500;
 pub const COMPACT_TOKENS_MAX: usize = 300;
+/// Default `traits.neediness` when omitted or when no persona is assigned.
+pub(crate) const DEFAULT_NEEDINESS: u8 = 1;
 /// The fields a save compares with the latest version.
 const CONTENT: [&str; 8] = ["name", "core", "notes", "compact", "names", "traits", "editMode", "autoRules"];
 /// Parts auto edits may change. Name, failure line and rule set are owner-edited.
@@ -241,7 +243,7 @@ fn build(base: &Value, body: &Value, number: u64, source: &str) -> Result<Value,
         _ => return Err(fail(400, "names must be a list of up to 10 names")),
     };
     let traits = match pick(body, base, "traits") {
-        Value::Null => json!({"neediness": 1}),
+        Value::Null => json!({"neediness": DEFAULT_NEEDINESS}),
         Value::Object(map)
             if map.len() == 1 && map.get("neediness").and_then(Value::as_u64).is_some_and(|n| n <= 3) =>
         {
@@ -668,6 +670,27 @@ pub(crate) fn core_block(context: &RuntimeContext, key: &str, limit: usize) -> S
     format!("【人设】{}\n{core}\n\n", found["name"].as_str().unwrap_or(""))
 }
 
+/// Active persona's neediness trait (`0..=3`), falling back to `DEFAULT_NEEDINESS` (`1`) when
+/// unassigned, unreadable, or outside companion modes.
+pub(crate) fn active_neediness(context: &RuntimeContext, _cfg: &Value, key: &str) -> u8 {
+    if !applies(context) {
+        return DEFAULT_NEEDINESS;
+    }
+    let Ok(doc) = load(context) else {
+        return DEFAULT_NEEDINESS;
+    };
+    let Some(found) = effective_id(&doc, key)
+        .and_then(|id| doc["personas"].get(&id).and_then(active))
+    else {
+        return DEFAULT_NEEDINESS;
+    };
+    found["traits"]["neediness"]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|n| *n <= 3)
+        .unwrap_or(DEFAULT_NEEDINESS)
+}
+
 /// The wake words the conversation's persona declares (`wake_words.rs`): the active version's `names`,
 /// or its name when a version has no list; empty outside companion modes, without an assigned persona
 /// or with a damaged library.
@@ -878,6 +901,61 @@ mod tests {
         let (root, context) = fixture("published");
         let id = new_id(super::create(&context, &body, open()).unwrap());
         assert_eq!(super::approve(&context, &json!({"id": id, "version": 1}), open()).unwrap()["activeVersion"], 1, "within the core and compact budgets");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn active_neediness_reads_assigned_trait_and_falls_back_safely() {
+        let (root, context) = fixture("neediness");
+        assert_eq!(
+            super::active_neediness(&context, &json!({}), "group:1"),
+            super::DEFAULT_NEEDINESS,
+            "unassigned persona falls back to DEFAULT_NEEDINESS"
+        );
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/persona/xiaojingyu-v1.json");
+        let body: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(body["traits"]["neediness"], json!(2));
+        let default_id = new_id(super::create(&context, &body, open()).unwrap());
+        super::approve(&context, &json!({"id": default_id, "version": 1}), open()).unwrap();
+        super::assign(&context, &json!({"default": default_id}), open()).unwrap();
+        assert_eq!(
+            super::active_neediness(&context, &json!({}), "group:1"),
+            2,
+            "published default persona xiaojingyu-v1 sets neediness = 2"
+        );
+
+        let zero_id = new_id(
+            super::create(
+                &context,
+                &json!({"name": "静", "core": "安静的人设。", "traits": {"neediness": 0}}),
+                open(),
+            )
+            .unwrap(),
+        );
+        super::approve(&context, &json!({"id": zero_id, "version": 1}), open()).unwrap();
+        super::assign(&context, &json!({"conversation": "group:2", "persona": zero_id}), open()).unwrap();
+        assert_eq!(super::active_neediness(&context, &json!({}), "group:2"), 0);
+
+        let three_id = new_id(
+            super::create(
+                &context,
+                &json!({"name": "粘", "core": "粘人的人设。", "traits": {"neediness": 3}}),
+                open(),
+            )
+            .unwrap(),
+        );
+        super::approve(&context, &json!({"id": three_id, "version": 1}), open()).unwrap();
+        super::assign(&context, &json!({"conversation": "private:7", "persona": three_id}), open()).unwrap();
+        assert_eq!(super::active_neediness(&context, &json!({}), "private:7"), 3);
+
+        // Non-companion mode always falls back to DEFAULT_NEEDINESS
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+        let closed_ctx = crate::runtime::RuntimeContext::from_root(&root).unwrap();
+        assert_eq!(
+            super::active_neediness(&closed_ctx, &json!({}), "private:7"),
+            super::DEFAULT_NEEDINESS
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

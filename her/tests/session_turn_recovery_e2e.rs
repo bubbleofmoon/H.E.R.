@@ -492,6 +492,11 @@ fn prompt_key(prompt: &str) -> Option<&str> {
         .and_then(|(_, rest)| rest.lines().next())
         .or_else(|| {
             prompt
+                .split_once("【主动机会】")
+                .and_then(|(_, rest)| rest.lines().next())
+        })
+        .or_else(|| {
+            prompt
                 .split_once("【引导唤醒】已接入 QQ 对话：")
                 .and_then(|(_, rest)| rest.lines().next())
                 .map(|line| line.trim_end_matches('。'))
@@ -2223,6 +2228,12 @@ fn scheduling_persisted_conversation_gets_proactive_opportunity_without_ingress(
     let daytime_epoch = 1_793_001_600_000; // 2026-10-26 08:00 UTC
     let mut rig = Rig::new_with_console_hook("proactive", Some(daytime_epoch), |_| {});
     rig.patch_config(|c| c["socialV2"]["proactive"] = json!({"enabled":true,"checkIntervalMinMs":60000,"checkIntervalMaxMs":60000,"idleThresholdMs":1,"probability":1}));
+    let mut state: Value =
+        serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap()).unwrap();
+    state["conversations"][GROUP_KEY]["recentMessages"] = json!([
+        {"seq": 1, "sender": "阿明", "userId": "1001", "text": "在吗", "isSelf": false, "time": daytime_epoch - 60_000}
+    ]);
+    fs::write(rig.root.join("data/social-v2.json"), state.to_string()).unwrap();
     rig.model.set_plan(Plan {
         send: None,
         hold: false,
@@ -3686,4 +3697,540 @@ fn historic_open_dsh_turn_pauses_safely_without_rpc() {
         rig.view()
     );
     assert!(rig.model.applied().is_empty());
+}
+
+fn seed_neediness_persona(root: &Path, neediness: u8) {
+    let doc = json!({
+        "format": 1,
+        "nextId": 2,
+        "default": "p1",
+        "overrides": {},
+        "importedRolesAt": null,
+        "personas": {
+            "p1": {
+                "id": "p1",
+                "activeVersion": 1,
+                "versions": [{
+                    "version": 1,
+                    "at": 1,
+                    "by": "owner",
+                    "source": "console",
+                    "approved": true,
+                    "name": "测试鲸",
+                    "core": "你是群里的朋友小测试。",
+                    "notes": "",
+                    "compact": "",
+                    "names": ["测试鲸"],
+                    "traits": {"neediness": neediness},
+                    "editMode": "auto",
+                    "autoRules": {"parts": ["notes"], "perWeek": 3, "monthlyDriftPause": true, "notify": true},
+                    "failureLine": null
+                }]
+            }
+        }
+    });
+    fs::write(root.join("data/personas.json"), doc.to_string()).unwrap();
+}
+
+fn set_clock_advance(path: &Path, advance_ms: i64) {
+    let staged = path.with_extension("tmp");
+    fs::write(&staged, advance_ms.to_string()).unwrap();
+    fs::rename(staged, path).unwrap();
+}
+
+#[test]
+fn neediness_0_disables_reachouts_and_neediness_scales_frequency_monotonically_seam3() {
+    let daytime_epoch = 1_793_001_600_000; // 2026-10-26 08:00 UTC (16:00 CST)
+                                           // 1) neediness = 0 disables reach-outs even when idle threshold is met and probability is 1.0
+    {
+        let mut rig = Rig::new_with_console_hook("neediness-0", Some(daytime_epoch), |_| {});
+        let advance_file = rig.root.join("clock-advance-ms");
+        rig.clock_advance_file = Some(advance_file.clone());
+        set_clock_advance(&advance_file, 0);
+        rig.restart_console_at_epoch();
+        seed_neediness_persona(&rig.root, 0);
+        rig.patch_config(|c| {
+            c["time"] = json!({"zone": "Asia/Shanghai"});
+            c["socialV2"]["proactive"] = json!({
+                "enabled": true,
+                "checkIntervalMinMs": 60_000,
+                "checkIntervalMaxMs": 60_000,
+                "idleThresholdMs": 1,
+                "probability": 1.0
+            });
+        });
+        let mut state: Value =
+            serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap())
+                .unwrap();
+        state["conversations"][GROUP_KEY]["lastIncomingAt"] = json!(daytime_epoch - 60_000);
+        state["conversations"][GROUP_KEY]["recentMessages"] = json!([
+            {"seq": 1, "sender": "阿明", "userId": "1001", "text": "早上好", "isSelf": false, "time": daytime_epoch - 60_000}
+        ]);
+        fs::write(rig.root.join("data/social-v2.json"), state.to_string()).unwrap();
+        rig.model.set_plan(Plan {
+            send: Some("早呀"),
+            hold: false,
+        });
+        rig.start_candidate(vec![]);
+        assert!(
+            wait_for(Duration::from_secs(10), || {
+                fs::read_to_string(rig.root.join("candidate-out.log"))
+                    .unwrap_or_default()
+                    .contains("[her] connected")
+            }),
+            "candidate did not connect"
+        );
+        thread::sleep(Duration::from_millis(1000));
+        set_clock_advance(&advance_file, 1_200_000);
+        thread::sleep(Duration::from_millis(2000));
+        assert!(
+            rig.model.applied().is_empty(),
+            "neediness=0 must disable proactive reach-outs, got: {:?}",
+            rig.model.applied()
+        );
+    }
+
+    // 2) neediness = 3 fires before neediness = 2, which fires before neediness = 1
+    let mut fired_at_ms = Vec::new();
+    for neediness in [3u8, 2, 1] {
+        let mut rig = Rig::new_with_console_hook(
+            &format!("neediness-{neediness}"),
+            Some(daytime_epoch),
+            |_| {},
+        );
+        let advance_file = rig.root.join("clock-advance-ms");
+        rig.clock_advance_file = Some(advance_file.clone());
+        set_clock_advance(&advance_file, 0);
+        rig.restart_console_at_epoch();
+        seed_neediness_persona(&rig.root, neediness);
+        rig.patch_config(|c| {
+            c["time"] = json!({"zone": "Asia/Shanghai"});
+            c["socialV2"]["proactive"] = json!({
+                "enabled": true,
+                "checkIntervalMinMs": 600_000,
+                "checkIntervalMaxMs": 600_000,
+                "idleThresholdMs": 1,
+                "probability": 1.0
+            });
+        });
+        let mut state: Value =
+            serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap())
+                .unwrap();
+        state["conversations"][GROUP_KEY]["lastIncomingAt"] = json!(daytime_epoch - 60_000);
+        state["conversations"][GROUP_KEY]["recentMessages"] = json!([
+            {"seq": 1, "sender": "阿明", "userId": "1001", "text": "早上好", "isSelf": false, "time": daytime_epoch - 60_000}
+        ]);
+        fs::write(rig.root.join("data/social-v2.json"), state.to_string()).unwrap();
+        rig.model.set_plan(Plan {
+            send: Some("冒泡"),
+            hold: false,
+        });
+        rig.start_candidate(vec![]);
+        // Wait until the hub records the initial ReachOut timer in schedule-timers.json
+        assert!(
+            wait_for(Duration::from_secs(10), || {
+                fs::read_to_string(rig.root.join("data/schedule-timers.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .and_then(|v| v["timers"].as_array().cloned())
+                    .is_some_and(|timers| timers.iter().any(|t| t["kind"] == "reachOut"))
+            }),
+            "hub did not publish ReachOut timer for neediness={neediness}"
+        );
+        let sched: Value = serde_json::from_str(
+            &fs::read_to_string(rig.root.join("data/schedule-timers.json")).unwrap(),
+        )
+        .unwrap();
+        let timer_at = sched["timers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["kind"] == "reachOut")
+            .unwrap()["at"]
+            .as_i64()
+            .unwrap();
+        let delay = timer_at - daytime_epoch;
+        fired_at_ms.push(delay);
+        set_clock_advance(&advance_file, delay + 5_000);
+        assert!(
+            wait_for(LONG, || rig.model.applied().len() == 1
+                && rig.onebot_sends().len() == 1),
+            "neediness={neediness} reach-out did not fire after advancing to {delay}ms"
+        );
+    }
+    assert!(
+        fired_at_ms[0] < fired_at_ms[1] && fired_at_ms[1] < fired_at_ms[2],
+        "reach-out intervals must decrease monotonically with neediness 3 < 2 < 1, got: {fired_at_ms:?}"
+    );
+}
+
+#[test]
+fn proactive_unanswered_cap_stops_at_two_and_resets_on_reply_seam3() {
+    let daytime_epoch = 1_793_001_600_000; // 2026-10-26 08:00 UTC (16:00 CST)
+    let mut rig = Rig::new_with_console_hook("cap-reset", Some(daytime_epoch), |_| {});
+    let advance_file = rig.root.join("clock-advance-ms");
+    rig.clock_advance_file = Some(advance_file.clone());
+    set_clock_advance(&advance_file, 0);
+    rig.restart_console_at_epoch();
+    seed_neediness_persona(&rig.root, 2);
+    rig.patch_config(|c| {
+        c["time"] = json!({"zone": "Asia/Shanghai"});
+        c["socialV2"]["proactive"] = json!({
+            "enabled": true,
+            "checkIntervalMinMs": 60_000,
+            "checkIntervalMaxMs": 60_000,
+            "idleThresholdMs": 1,
+            "probability": 1.0
+        });
+    });
+    let mut state: Value =
+        serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap()).unwrap();
+    state["conversations"][GROUP_KEY]["lastIncomingAt"] = json!(daytime_epoch - 60_000);
+    state["conversations"][GROUP_KEY]["recentMessages"] = json!([
+        {"seq": 1, "sender": "阿明", "userId": "1001", "text": "聊会儿", "isSelf": false, "time": daytime_epoch - 60_000}
+    ]);
+    fs::write(rig.root.join("data/social-v2.json"), state.to_string()).unwrap();
+    rig.model.set_plan(Plan {
+        send: Some("阿明在干嘛"),
+        hold: false,
+    });
+    rig.start_candidate(vec![]);
+
+    let wait_reach_out_at = |min_at: i64| -> i64 {
+        assert!(
+            wait_for(Duration::from_secs(10), || {
+                fs::read_to_string(rig.root.join("data/schedule-timers.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .and_then(|v| v["timers"].as_array().cloned())
+                    .and_then(|timers| timers.into_iter().find(|t| t["kind"] == "reachOut"))
+                    .and_then(|t| t["at"].as_i64())
+                    .is_some_and(|at| at > min_at)
+            }),
+            "hub did not publish ReachOut timer > {min_at}"
+        );
+        let sched: Value = serde_json::from_str(
+            &fs::read_to_string(rig.root.join("data/schedule-timers.json")).unwrap(),
+        )
+        .unwrap();
+        sched["timers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["kind"] == "reachOut")
+            .unwrap()["at"]
+            .as_i64()
+            .unwrap()
+    };
+
+    // Reach-out 1
+    let t1 = wait_reach_out_at(daytime_epoch);
+    set_clock_advance(&advance_file, (t1 - daytime_epoch) + 5_000);
+    assert!(wait_for(LONG, || rig.onebot_sends().len() == 1
+        && rig.turn_state(0) == "completed"));
+
+    // Reach-out 2
+    let t2 = wait_reach_out_at(t1);
+    set_clock_advance(&advance_file, (t2 - daytime_epoch) + 5_000);
+    assert!(wait_for(LONG, || rig.onebot_sends().len() == 2
+        && rig.turn_state(1) == "completed"));
+
+    // Cap of 2 reached: advancing clock well past interval must NOT trigger a 3rd reach-out
+    set_clock_advance(&advance_file, (t2 - daytime_epoch) + 250_000);
+    thread::sleep(Duration::from_millis(2000));
+    assert_eq!(
+        rig.model.applied().len(),
+        2,
+        "unanswered cap of 2 must stop reach-outs"
+    );
+    assert_eq!(rig.onebot_sends().len(), 2);
+
+    // Model prompts must NEVER expose the unanswered cap counter or target bookkeeping
+    for prompt in rig.model.applied() {
+        assert!(
+            !prompt.text.contains("unansweredReachOuts"),
+            "model prompt leaked unansweredReachOuts"
+        );
+        assert!(
+            !prompt.text.contains("lastReachOutTarget"),
+            "model prompt leaked lastReachOutTarget"
+        );
+        assert!(
+            !prompt.text.contains("reachOutPending"),
+            "model prompt leaked reachOutPending"
+        );
+        assert!(
+            prompt.text.contains("阿明"),
+            "group reach-out must address the specific member 阿明: {}",
+            prompt.text
+        );
+        assert!(
+            prompt.text.contains("不要面向整个群"),
+            "group reach-out must forbid addressing the whole room: {}",
+            prompt.text
+        );
+    }
+
+    // Unrelated group chatter from another member must NOT reset the unanswered cap
+    lock(&rig.gateway)
+        .frames
+        .push(chatter_event(99000, "大家今天吃什么"));
+    assert!(
+        wait_for(LONG, || {
+            fs::read_to_string(rig.root.join("data/social-v2.json"))
+                .unwrap_or_default()
+                .contains("大家今天吃什么")
+        }),
+        "unrelated chatter was not recorded"
+    );
+    set_clock_advance(&advance_file, (t2 - daytime_epoch) + 400_000);
+    thread::sleep(Duration::from_millis(2000));
+    assert_eq!(
+        rig.model.applied().len(),
+        2,
+        "unrelated group chatter must not reset unanswered cap"
+    );
+    assert_eq!(rig.onebot_sends().len(), 2);
+
+    // A non-bot group member answering her (@bot) resets the cap so a 3rd reach-out can fire later
+    let reply_frame = mention_event(99001, "在忙呢，刚看到");
+    lock(&rig.gateway).frames.push(reply_frame);
+    assert!(
+        wait_for(LONG, || rig.turn_state(2) == "completed"),
+        "member reply turn did not complete"
+    );
+    let sends_after_reply = rig.onebot_sends().len();
+
+    let t3 = wait_reach_out_at(t2 + 400_000);
+    set_clock_advance(&advance_file, (t3 - daytime_epoch) + 5_000);
+    assert!(
+        wait_for(LONG, || rig.onebot_sends().len() > sends_after_reply),
+        "reach-outs must resume after member reply resets unanswered cap"
+    );
+}
+
+#[test]
+fn proactive_quiet_hours_and_empty_group_skip_seam3() {
+    // 23:30 Asia/Shanghai (15:30 UTC) -> inside quiet hours 23..8
+    let quiet_epoch = 1_793_028_600_000; // 2026-10-26 15:30:00 UTC = 2026-10-26 23:30:00 CST
+    let mut rig = Rig::new_with_console_hook("quiet-hours", Some(quiet_epoch), |_| {});
+    let advance_file = rig.root.join("clock-advance-ms");
+    rig.clock_advance_file = Some(advance_file.clone());
+    set_clock_advance(&advance_file, 0);
+    rig.restart_console_at_epoch();
+    seed_neediness_persona(&rig.root, 3);
+    rig.patch_config(|c| {
+        c["time"] = json!({"zone": "Asia/Shanghai"});
+        c["socialV2"]["proactive"] = json!({
+            "enabled": true,
+            "checkIntervalMinMs": 60_000,
+            "checkIntervalMaxMs": 60_000,
+            "idleThresholdMs": 1,
+            "quietStartHour": 23,
+            "quietEndHour": 8,
+            "probability": 1.0
+        });
+    });
+    let mut state: Value =
+        serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap()).unwrap();
+    state["conversations"][GROUP_KEY]["lastIncomingAt"] = json!(quiet_epoch - 60_000);
+    state["conversations"][GROUP_KEY]["recentMessages"] = json!([
+        {"seq": 1, "sender": "阿明", "userId": "1001", "text": "晚安前聊一句", "isSelf": false, "time": quiet_epoch - 60_000}
+    ]);
+    fs::write(rig.root.join("data/social-v2.json"), state.to_string()).unwrap();
+    rig.model.set_plan(Plan {
+        send: Some("早安呀"),
+        hold: false,
+    });
+    rig.start_candidate(vec![]);
+
+    // Advance 20 min inside quiet hours (23:50 CST): must NOT fire
+    set_clock_advance(&advance_file, 1_200_000);
+    thread::sleep(Duration::from_millis(2000));
+    assert!(
+        rig.model.applied().is_empty(),
+        "quiet hours must block reach-outs"
+    );
+
+    // Advance past 08:00 CST (next morning 08:05 CST = +8h35m = 30_900_000ms): fires!
+    set_clock_advance(&advance_file, 30_900_000);
+    assert!(
+        wait_for(LONG, || rig.onebot_sends().len() == 1),
+        "reach-out must fire once quiet hours end"
+    );
+
+    // Empty group (no recent non-bot messages and no impressions) must skip reach-out
+    let daytime_epoch = 1_793_001_600_000;
+    let mut empty_rig = Rig::new_with_console_hook("empty-group", Some(daytime_epoch), |_| {});
+    let empty_adv = empty_rig.root.join("clock-advance-ms");
+    empty_rig.clock_advance_file = Some(empty_adv.clone());
+    set_clock_advance(&empty_adv, 0);
+    empty_rig.restart_console_at_epoch();
+    seed_neediness_persona(&empty_rig.root, 3);
+    empty_rig.patch_config(|c| {
+        c["time"] = json!({"zone": "Asia/Shanghai"});
+        c["socialV2"]["proactive"] = json!({
+            "enabled": true,
+            "checkIntervalMinMs": 60_000,
+            "checkIntervalMaxMs": 60_000,
+            "idleThresholdMs": 1,
+            "probability": 1.0
+        });
+    });
+    empty_rig.model.set_plan(Plan {
+        send: Some("有人吗"),
+        hold: false,
+    });
+    empty_rig.start_candidate(vec![]);
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            fs::read_to_string(empty_rig.root.join("candidate-out.log"))
+                .unwrap_or_default()
+                .contains("[her] connected")
+        }),
+        "empty-group candidate did not connect"
+    );
+    thread::sleep(Duration::from_millis(1000));
+    set_clock_advance(&empty_adv, 120_000);
+    thread::sleep(Duration::from_millis(2000));
+    assert!(
+        empty_rig.model.applied().is_empty(),
+        "empty group with no eligible recent/known person must skip reach-out"
+    );
+}
+
+#[test]
+fn private_chat_neediness_and_unanswered_cap_reset_seam3() {
+    let daytime_epoch = 1_793_001_600_000; // 2026-10-26 08:00 UTC (16:00 CST)
+    let mut rig = Rig::new_with_console_hook("private-cap", Some(daytime_epoch), |_| {});
+    let advance_file = rig.root.join("clock-advance-ms");
+    rig.clock_advance_file = Some(advance_file.clone());
+    set_clock_advance(&advance_file, 0);
+    rig.restart_console_at_epoch();
+    seed_neediness_persona(&rig.root, 2);
+    rig.patch_config(|c| {
+        c["time"] = json!({"zone": "Asia/Shanghai"});
+        c["allow"]["private"] = json!([7001]);
+        c["socialV2"]["proactive"] = json!({
+            "enabled": true,
+            "checkIntervalMinMs": 60_000,
+            "checkIntervalMaxMs": 60_000,
+            "idleThresholdMs": 1,
+            "probability": 1.0
+        });
+    });
+    let mut state: Value =
+        serde_json::from_slice(&fs::read(rig.root.join("data/social-v2.json")).unwrap()).unwrap();
+    if let Some(convs) = state["conversations"].as_object_mut() {
+        convs.remove(GROUP_KEY);
+    }
+    state["conversations"]["private:7001"] = json!({
+        "kind": "private",
+        "lastIncomingAt": daytime_epoch - 60_000,
+        "recentMessages": [
+            {"seq": 1, "sender": "小北", "userId": "7001", "text": "在干嘛", "isSelf": false, "time": daytime_epoch - 60_000}
+        ],
+        "memberNames": {"7001": "小北"}
+    });
+    fs::write(rig.root.join("data/social-v2.json"), state.to_string()).unwrap();
+    rig.model.set_plan(Plan {
+        send: Some("在摸鱼呢"),
+        hold: false,
+    });
+    rig.start_candidate_groups(vec![], "private:7001");
+
+    let private_sends = |rig: &Rig| -> usize {
+        lock(&rig.gateway)
+            .sends
+            .iter()
+            .filter(|body| body["user_id"] == 7001)
+            .count()
+    };
+    let wait_reach_out_at = |min_at: i64| -> i64 {
+        assert!(
+            wait_for(Duration::from_secs(10), || {
+                fs::read_to_string(rig.root.join("data/schedule-timers.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .and_then(|v| v["timers"].as_array().cloned())
+                    .and_then(|timers| {
+                        timers.into_iter().find(|t| {
+                            t["kind"] == "reachOut" && t["conversation"] == "private:7001"
+                        })
+                    })
+                    .and_then(|t| t["at"].as_i64())
+                    .is_some_and(|at| at > min_at)
+            }),
+            "hub did not publish private ReachOut timer > {min_at}"
+        );
+        let sched: Value = serde_json::from_str(
+            &fs::read_to_string(rig.root.join("data/schedule-timers.json")).unwrap(),
+        )
+        .unwrap();
+        sched["timers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["kind"] == "reachOut" && t["conversation"] == "private:7001")
+            .unwrap()["at"]
+            .as_i64()
+            .unwrap()
+    };
+
+    // Private reach-out 1 & 2
+    let t1 = wait_reach_out_at(daytime_epoch);
+    set_clock_advance(&advance_file, (t1 - daytime_epoch) + 5_000);
+    assert!(wait_for(LONG, || private_sends(&rig) == 1
+        && rig.turn_state(0) == "completed"));
+
+    let t2 = wait_reach_out_at(t1);
+    set_clock_advance(&advance_file, (t2 - daytime_epoch) + 5_000);
+    assert!(wait_for(LONG, || private_sends(&rig) == 2
+        && rig.turn_state(1) == "completed"));
+
+    // Cap of 2 stops further private reach-outs
+    set_clock_advance(&advance_file, (t2 - daytime_epoch) + 250_000);
+    thread::sleep(Duration::from_millis(2000));
+    assert_eq!(
+        rig.model.applied().len(),
+        2,
+        "private unanswered cap of 2 must stop reach-outs"
+    );
+    assert_eq!(private_sends(&rig), 2);
+
+    for prompt in rig.model.applied() {
+        assert!(
+            !prompt.text.contains("unansweredReachOuts"),
+            "private prompt leaked unansweredReachOuts"
+        );
+        assert!(
+            !prompt.text.contains("lastReachOutTarget"),
+            "private prompt leaked lastReachOutTarget"
+        );
+        assert!(
+            !prompt.text.contains("reachOutPending"),
+            "private prompt leaked reachOutPending"
+        );
+        assert!(
+            !prompt.text.contains("不要面向整个群"),
+            "private reach-out must not use group room instruction"
+        );
+    }
+
+    // Target user replies in private chat -> resets cap so reach-out resumes
+    lock(&rig.gateway)
+        .frames
+        .push(private_message(7001, 99101, "刚忙完，怎么啦"));
+    assert!(
+        wait_for(LONG, || rig.turn_state(2) == "completed"),
+        "private reply turn did not complete"
+    );
+    let sends_after_reply = private_sends(&rig);
+
+    let t3 = wait_reach_out_at(t2 + 250_000);
+    set_clock_advance(&advance_file, (t3 - daytime_epoch) + 5_000);
+    assert!(
+        wait_for(LONG, || private_sends(&rig) > sends_after_reply),
+        "private reach-outs must resume after target reply resets cap"
+    );
 }

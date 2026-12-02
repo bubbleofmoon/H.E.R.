@@ -404,6 +404,18 @@ impl Hub {
         Ok((doc.into_value(), in_turn))
     }
 
+    fn wake_cfg_for_conv(&self, cfg: &Value, key: &str) -> crate::wake::WakeCfg {
+        let mut out = crate::wake_cfg_of(cfg);
+        out.proactive_neediness = crate::persona::active_neediness(&self.context, cfg, key);
+        out
+    }
+
+    fn reach_out_eligible_for_conv(key: &str, conv: &Value) -> bool {
+        !key.starts_with("group:")
+            || crate::conversation_state::Conversation::from_value(conv)
+                .is_some_and(|c| crate::wake_sm::select_reach_out_target(&c, key).is_some())
+    }
+
     fn taken(&self, key: &str) -> bool {
         self.groups.iter().any(|k| k == key)
     }
@@ -781,11 +793,16 @@ impl Hub {
             reason = if at_self {"atMention".into()} else {format!("speaker:{owner_qq}")};
         }
         let wc_record = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]);
+        let init_cfg = self.wake_cfg_for_conv(&cfg, &key);
+        let init_eligible = Self::reach_out_eligible_for_conv(&key, conv);
+        let conv_unanswered = crate::conversation_state::Conversation::from_value(conv)
+            .map_or(0, |c| c.unanswered_reach_outs());
         let driver = self.drivers.entry(key.clone()).or_insert_with(|| {
             let mut created = session::Driver::new(
-                session::scheduler_from_state(crate::wake_cfg_of(&cfg), conv),
+                session::scheduler_from_state(init_cfg, conv),
                 crate::text_seed(&key, None),
             );
+            created.sched.reach_out_eligible = init_eligible;
             if let Some(record) = wc_record.as_ref() {
                 created.mark_wake_adopted(record);
             }
@@ -794,6 +811,8 @@ impl Hub {
         if let Some(record) = wc_record.as_ref() {
             wake_sm::sync_driver_wake_config(driver, record, now);
         }
+        driver.sched.reach_out_eligible = init_eligible;
+        driver.sched.unanswered_reach_outs = conv_unanswered;
         driver.sched.last_incoming_at = now;
         driver.sched.prompt_running = self.active.contains_key(&key) || self.recovered.contains_key(&key);
         self.record(
@@ -961,13 +980,18 @@ impl Hub {
         {
             if let Some(conversations) = state["conversations"].as_object() {
                 for (key, conv) in conversations {
-                    if self.taken(key) && social_state::inbound_admitted(&cfg, key) {
-                        self.drivers.entry(key.clone()).or_insert_with(|| {
-                            session::Driver::new(
-                                session::scheduler_from_state(crate::wake_cfg_of(&cfg), conv),
-                                crate::text_seed(key, None),
-                            )
-                        });
+                    if self.taken(key)
+                        && social_state::inbound_admitted(&cfg, key)
+                        && !self.drivers.contains_key(key)
+                    {
+                        let init_cfg = self.wake_cfg_for_conv(&cfg, key);
+                        let mut created = session::Driver::new(
+                            session::scheduler_from_state(init_cfg, conv),
+                            crate::text_seed(key, None),
+                        );
+                        created.sched.reach_out_eligible =
+                            Self::reach_out_eligible_for_conv(key, conv);
+                        self.drivers.insert(key.clone(), created);
                     }
                 }
             }
@@ -979,6 +1003,7 @@ impl Hub {
             &mut self.drivers,
             now,
         );
+        let ctx_ref = &self.context;
         for (key, d) in self.drivers.iter_mut() {
             let conv = &state["conversations"][key];
             // Recovery may restore a consumed lease after this driver was initialized. This is
@@ -992,6 +1017,7 @@ impl Hub {
                 }
             }
             let mut next_cfg = crate::wake_cfg_of(&cfg);
+            next_cfg.proactive_neediness = crate::persona::active_neediness(ctx_ref, &cfg, key);
             if self.active.contains_key(key) {
                 next_cfg.turn_hard_cap_ms = d.sched.cfg.turn_hard_cap_ms;
                 next_cfg.turn_ceiling_ms = d.sched.cfg.turn_ceiling_ms;
@@ -1007,10 +1033,12 @@ impl Hub {
             if d.sched.cfg.proactive_enabled != next_cfg.proactive_enabled
                 || d.sched.cfg.proactive_min_ms != next_cfg.proactive_min_ms
                 || d.sched.cfg.proactive_max_ms != next_cfg.proactive_max_ms
+                || d.sched.cfg.proactive_neediness != next_cfg.proactive_neediness
             {
                 d.sched.proactive_at = None;
             }
             d.sched.cfg = next_cfg;
+            d.sched.reach_out_eligible = Self::reach_out_eligible_for_conv(key, conv);
             d.refresh_observed_state(conv, now);
             self.tokens
                 .entry(key.clone())
@@ -1230,6 +1258,7 @@ impl Hub {
                         wake_sm::sync_driver_deadline(d, &record, now);
                     }
                 }
+                d.sched.reach_out_eligible = Self::reach_out_eligible_for_conv(&key, conv);
                 d.refresh_observed_state(conv, now);
                 d.sched.prompt_running = false;
                 if held || retry {
@@ -1416,6 +1445,26 @@ impl Hub {
                     self.journal.mark_handled(keys, now).await?;
                     let reason = if error == STALE_WAKE { "token-invalidated" } else { "settings-invalidated" };
                     self.record("logs/rbridge-live.jsonl", &json!({"ts":now,"key":key,"reason":reason}))?;
+                    continue;
+                }
+                Err(error) if error == social_state::WAKE_PROACTIVE_SKIPPED => {
+                    if !keys.is_empty() {
+                        self.awaiting.insert(key.clone(), keys.clone());
+                        if let Err(error) = self.journal.run(move |j| j.requeue_unsubmitted(&keys, now)).await {
+                            println!("[reserved2] {key} proactive-skip journal rollback failed: {error}");
+                        }
+                    }
+                    if let Some(d) = self.drivers.get_mut(&key) {
+                        d.sched.prompt_running = false;
+                        d.sched.turn_started_at = None;
+                        d.sched.pending_wake_key_at = None;
+                        d.sched.reach_out_eligible = false;
+                        d.sched.proactive_at = None;
+                        if d.sched.wake_times.last().is_some_and(|at| now - *at < 60_000) {
+                            d.sched.wake_times.pop();
+                        }
+                    }
+                    self.record("logs/rbridge-live.jsonl", &json!({"ts":now,"key":key,"reason":"proactive-skipped"}))?;
                     continue;
                 }
                 Err(error) if error == social_state::WAKE_TIMEOUT_STALE => {
