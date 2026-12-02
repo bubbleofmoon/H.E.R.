@@ -2844,7 +2844,11 @@ mod tests {
                             // Force multiple snapshot steps, then make the actual turn's
                             // completion commit in WAL between two of those steps.
                             padding.execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE backup_padding(value BLOB); INSERT INTO backup_padding VALUES(zeroblob(8388608)); PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
-                            let total: u64 = padding.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get(0)).unwrap();
+                            let total: u64 = padding
+                                .query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get::<_, i64>(0))
+                                .unwrap()
+                                .try_into()
+                                .unwrap();
                             let release = RefCell::new(Some(release_tx));
                             let archive = crate::backup::create(&context, &|| {
                                 if release.borrow().is_some() {

@@ -1312,7 +1312,7 @@ mod tests {
         }
 
         let dir = TempDb::new("recovery-writer");
-        let startup = Journal::open_at(&dir.db()).unwrap();
+        let mut startup = Journal::open_at(&dir.db()).unwrap();
         startup.record_received("before", "group:1", "raw", 1).unwrap();
         startup.record_received("during", "group:1", "raw", 2).unwrap();
         startup.mark_processing(&["before".into()], 3).unwrap();

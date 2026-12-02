@@ -60,7 +60,7 @@ minisign-verify = "=0.3.0"
 getrandom = "0.2"
 sha1 = "0.10"
 hmac = "0.12"
-rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rusqlite = { version = "0.43", default-features = false, features = ["cache", "bundled", "backup"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 url = "2"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }

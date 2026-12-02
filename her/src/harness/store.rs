@@ -1046,7 +1046,12 @@ pub(crate) fn inspect_events(
         )
         .map_err(|_| STORAGE_ERROR)?;
     let mut rows = stmt
-        .query(params![turn, conversation, after, INSPECTOR_EVENT_LIMIT + 1])
+        .query(params![
+            turn,
+            conversation,
+            after,
+            (INSPECTOR_EVENT_LIMIT + 1) as i64
+        ])
         .map_err(|_| STORAGE_ERROR)?;
     let mut events = Vec::new();
     let mut bytes = 2; // JSON array brackets.
