@@ -47,11 +47,15 @@ FAST_TEST_SUITES: tuple[str, ...] = (
 
 TEST_SUITES: tuple[str, ...] = HEAVY_TEST_SUITES + FAST_TEST_SUITES
 
+REPO_CHECK_SUITES: tuple[str, ...] = (
+    "scripts/check-repo.py",
+    "scripts/check-invariants.py",
+)
+
 # Longest-Processing-Time-First order so heavy subprocess suites start immediately.
 SUITES: tuple[str, ...] = (
     *(f"scripts/tests/{name}" for name in HEAVY_TEST_SUITES),
-    "scripts/check-repo.py",
-    "scripts/check-invariants.py",
+    *REPO_CHECK_SUITES,
     *(f"scripts/tests/{name}" for name in FAST_TEST_SUITES),
 )
 
@@ -240,27 +244,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run repository checks and script test suites in parallel.")
     parser.add_argument("--list", action="store_true", help="Print the ordered suite list and exit")
     parser.add_argument("--only", default=None, help="Comma-separated suite basenames or paths to run")
+    parser.add_argument(
+        "--repo-only",
+        action="store_true",
+        help="Run only repository tree checks (check-repo.py, check-invariants.py)",
+    )
     parser.add_argument("--jobs", type=int, default=None, help="Maximum concurrent suites")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-suite timeout in seconds")
     args = parser.parse_args(argv)
 
+    if args.repo_only and args.only is not None:
+        parser.error("--repo-only and --only cannot be combined")
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be >= 1")
     if args.timeout <= 0:
         parser.error("--timeout must be > 0")
 
     problems = check_completeness(ROOT)
-    for required_script in ("scripts/check-repo.py", "scripts/check-invariants.py"):
+    for required_script in REPO_CHECK_SUITES:
         if not (ROOT / required_script).is_file():
             problems.append(f"{required_script}: missing on disk")
     if problems:
         print("\n".join(problems), file=sys.stderr, flush=True)
         return 2
 
-    try:
-        suites = select_suites(args.only, SUITES)
-    except ValueError as exc:
-        parser.error(str(exc))
+    if args.repo_only:
+        suites = list(REPO_CHECK_SUITES)
+    else:
+        try:
+            suites = select_suites(args.only, SUITES)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if args.list:
         for rel in suites:

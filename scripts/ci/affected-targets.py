@@ -45,6 +45,7 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/send_outbox.rs", ("unit", "chat_mode_e2e", "send_message_runtime_http", "session_turn_recovery_e2e")),
     ("her/src/recorded_send.rs", ("unit", "chat_mode_e2e", "send_message_runtime_http")),
     ("her/src/console_send_guard.rs", ("unit", "chat_mode_e2e", "send_message_runtime_http", "console_runtime_routes")),
+    ("her/src/onebot.rs", ("unit", "onebot11_fallback_e2e", "chat_mode_e2e", "send_message_runtime_http", "health_check")),
     ("her/src/live_bridge.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e", "isolated_live_e2e")),
     ("her/src/memory.rs", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e")),
     ("her/src/memory_actions.rs", ("unit", "mcp_core_e2e", "memory_digest_e2e", "aux_mcp_e2e", "console_runtime_routes", "mcp_runtime", "console_mcp_two_instance_acceptance")),
@@ -53,6 +54,7 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/mcp.rs", ("unit", "mcp_core_e2e", "mcp_runtime", "console_mcp_two_instance_acceptance")),
     ("her/src/mcp_validate.rs", ("unit", "mcp_core_e2e", "mcp_runtime")),
     ("her/src/aux_mcp.rs", ("unit", "aux_mcp_e2e", "mcp_core_e2e")),
+    ("her/src/qq_tools.rs", ("unit", "mcp_core_e2e", "mcp_runtime", "harness_e2e", "console_mcp_two_instance_acceptance")),
     ("her/src/backup.rs", ("unit", "backup_restore_cli")),
     ("her/src/restore.rs", ("unit", "backup_restore_cli", "health_check", "console_runtime_routes")),
     ("her/src/harness.rs", ("unit", "harness_e2e", "chat_mode_e2e", "session_turn_recovery_e2e")),
@@ -70,6 +72,8 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/supervisor_relay.rs", ("unit", "supervisor_dependencies", "lifecycle_cli", "isolated_live_e2e")),
     ("her/src/lifecycle.rs", ("unit", "lifecycle_cli", "install_root", "release_install", "health_check")),
     ("her/src/lifecycle_cli.rs", ("unit", "lifecycle_cli", "her_binaries", "retired_cli")),
+    ("her/src/health_check.rs", ("unit", "health_check", "onebot11_fallback_e2e", "dependency_versions")),
+    ("her/src/qq_login.rs", ("unit", "onebot11_fallback_e2e", "console_runtime_routes")),
     ("her/src/schedule.rs", ("unit", "scheduled_task", "console_runtime_routes")),
     ("her/src/scheduled_task.rs", ("unit", "scheduled_task", "install_root", "release_install")),
     ("her/src/process_identity.rs", ("unit", "process_identity", "supervisor_dependencies")),
@@ -88,6 +92,8 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/dependency.rs", ("unit", "dependency_recovery_e2e", "dependency_versions", "supervisor_dependencies")),
     ("her/src/dependency_upgrade.rs", ("unit", "dependency_recovery_e2e", "supervisor_dependencies")),
     ("her/src/dependency_watch.rs", ("unit", "dependency_recovery_e2e", "dependency_versions")),
+    ("her/src/gateway_health.rs", ("unit", "onebot11_fallback_e2e", "dependency_recovery_e2e", "console_runtime_routes")),
+    ("her/src/snowluma_heal.rs", ("unit", "onebot11_fallback_e2e", "dependency_recovery_e2e")),
     ("her/src/inbound.rs", ("unit", "inbound_durable_e2e", "session_turn_recovery_e2e")),
     ("her/src/turn_ledger.rs", ("unit", "inbound_durable_e2e", "session_turn_recovery_e2e")),
     ("her/src/ledger.rs", ("unit", "token_ledger_oracle_http", "session_turn_recovery_e2e")),
@@ -142,15 +148,18 @@ def _normalize_rel(raw: str) -> str:
     return rel.lstrip("/")
 
 
-def _match_path(rel: str, root: Path) -> set[str]:
+def _match_path(rel: str, root: Path) -> tuple[set[str], set[str]]:
     targets: set[str] = set()
+    direct_tests: set[str] = set()
     test_match = re.fullmatch(r"her/tests/([A-Za-z0-9_]+)(?:/.*)?\.rs", rel)
     if test_match and (root / "her" / "tests" / f"{test_match.group(1)}.rs").is_file():
-        targets.add(test_match.group(1))
-        return targets
+        stem = test_match.group(1)
+        targets.add(stem)
+        direct_tests.add(stem)
+        return targets, direct_tests
 
     if rel.startswith("her-memory/") and rel.endswith((".rs", "Cargo.toml", "Cargo.lock")):
-        return {"memory_library", "mcp_core_e2e", "memory_digest_e2e"}
+        return {"memory_library", "mcp_core_e2e", "memory_digest_e2e"}, direct_tests
 
     for prefix, mapped in _PATH_RULES:
         if prefix.endswith("/") and rel.startswith(prefix):
@@ -164,7 +173,7 @@ def _match_path(rel: str, root: Path) -> set[str]:
         elif rel in ("her/Cargo.toml", "Cargo.toml", "Cargo.lock"):
             targets.update(("unit", "herupdate", "memory_library"))
 
-    return targets
+    return targets, direct_tests
 
 
 def _load_ci_suite():
@@ -220,15 +229,20 @@ def affected_targets(
     """Map repository-relative file paths to sorted affected run-tests.py target names."""
     available = valid_targets(root)
     selected: set[str] = set()
+    direct_tests: set[str] = set()
     for raw in paths:
         rel = _normalize_rel(raw)
         if not rel:
             continue
-        selected.update(_match_path(rel, root))
+        matched, direct = _match_path(rel, root)
+        selected.update(matched)
+        direct_tests.update(direct)
 
     selected &= available
     if windows_only:
-        selected = {t for t in selected if target_has_windows_specific_tests(t, root=root)}
+        selected = {
+            t for t in selected if t in direct_tests or target_has_windows_specific_tests(t, root=root)
+        }
     return sorted(selected)
 
 
