@@ -1115,6 +1115,74 @@ pub(crate) fn impression_groups_with_store(
     groups
 }
 
+pub(crate) const SHARED_HISTORY_LIMIT: usize = 8;
+pub(crate) const SHARED_HISTORY_MAX_TOKENS: usize = 400;
+pub(crate) const SHARED_HISTORY_HEADING: &str = "【共同经历】";
+
+/// Relationship layer (owner private chat only): bounded shared-history summary loaded from
+/// `dated_events` via the turn's single `MemoryStore`, redacted through `model_view` (`view`).
+pub(crate) fn shared_history_groups_with_store(
+    cfg: &Value,
+    store: Option<&crate::memory::MemoryStore>,
+    key: &str,
+    view: &Value,
+) -> Vec<(String, Vec<String>)> {
+    let is_owner_private =
+        crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key));
+    if !is_owner_private {
+        return Vec::new();
+    }
+    let Some(store) = store else {
+        return Vec::new();
+    };
+    let events = match store
+        .for_reader(key)
+        .dated_events(Some(key), SHARED_HISTORY_LIMIT)
+    {
+        Ok(events) => events,
+        Err(_) => return Vec::new(),
+    };
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut used_tokens = crate::briefing::estimate_tokens(SHARED_HISTORY_HEADING);
+    for ev in events {
+        let date = crate::model_view::strip_from_model_text(ev.occurred_at.trim(), view);
+        let summary_clip: String = ev.summary.trim().chars().take(120).collect();
+        let summary = crate::model_view::strip_from_model_text(&summary_clip, view);
+        if summary.is_empty() {
+            continue;
+        }
+        let participants: Vec<String> = ev
+            .participants
+            .iter()
+            .map(|p| crate::model_view::strip_from_model_text(p.trim(), view))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let line = if participants.is_empty() {
+            format!("- [{date}] {summary}")
+        } else {
+            format!(
+                "- [{date}] {}（参与者：{}）",
+                summary,
+                participants.join("、")
+            )
+        };
+        let line_tokens = crate::briefing::estimate_tokens(&line);
+        if !lines.is_empty() && used_tokens + line_tokens > SHARED_HISTORY_MAX_TOKENS {
+            break;
+        }
+        used_tokens += line_tokens;
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        Vec::new()
+    } else {
+        vec![(SHARED_HISTORY_HEADING.to_string(), lines)]
+    }
+}
+
 pub(crate) fn participation_block_conversation(conv: &Conversation) -> String {
     participation_block_at(conv, now_ms())
 }

@@ -1,14 +1,17 @@
 //! One digest run over one conversation's new evidence.
 use super::evidence;
 use crate::harness::one_shot::OneShot;
-use crate::memory::{CardEvidenceInput, DigestCardWrite, DigestCursor, MemoryStore, NewMemory, PersonCardDetail};
+use crate::memory::{
+    CardEvidenceInput, DigestCardWrite, DigestCursor, EventSourceLink, MemoryStore, NewDatedEvent,
+    NewMemory, PersonCardDetail,
+};
 use crate::runtime::RuntimeContext;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The one digest prompt (system message); the conversation evidence follows as the user message.
-pub(crate) const PROMPT: &str = "你在整理自己对这个会话里的人和事的记忆。下面是这个会话自上次整理以来的新消息（#序号 发言人：内容；“我”是你自己说过的话），后面可能附有当前人物印象参考。用你自己的判断，挑出以后和他们相处还会用得上的东西：这个人是谁、他在意什么、约定和承诺、发生过的事。你写下的都是你的推断，不是原话。输出 JSON：如果只需记录一般记忆，输出数组 [{\"subject\":\"人名或话题名\",\"content\":\"一句话，200 字以内\"}]（最多 8 项，没有就输出 []）；如果要更新人物印象卡，输出对象 {\"memories\":[...],\"cards\":[{\"personId\":\"对方ID或称呼\",\"summary\":\"简短分条总结\",\"evidence\":[{\"seq\":消息序号,\"quote\":\"引用的消息原话片段\"}],\"notes\":[{\"subject\":\"细节主题\",\"content\":\"补充细节\"}]}]}。每条印象卡结论都必须引用真实消息序号与原话片段，不要编造；没有值得记的就输出 []。不要输出其他内容。";
+pub(crate) const PROMPT: &str = "你在整理自己对这个会话里的人和事的记忆。下面是这个会话自上次整理以来的新消息（#序号 发言人：内容；“我”是你自己说过的话），后面可能附有当前人物印象参考。用你自己的判断，挑出以后和他们相处还会用得上的东西：这个人是谁、他在意什么、约定和承诺、发生过的事。你写下的都是你的推断，不是原话。输出 JSON：如果只需记录一般记忆，输出数组 [{\"subject\":\"人名或话题名\",\"content\":\"一句话，200 字以内\"}]（最多 8 项，没有就输出 []）；如果要更新人物印象卡或记录带日期的重要共同经历事件，输出对象 {\"memories\":[...],\"cards\":[{\"personId\":\"对方ID或称呼\",\"summary\":\"简短分条总结\",\"evidence\":[{\"seq\":消息序号,\"quote\":\"引用的消息原话片段\"}],\"notes\":[{\"subject\":\"细节主题\",\"content\":\"补充细节\"}]}],\"events\":[{\"occurredAt\":\"YYYY-MM-DD\",\"participants\":[\"参与者\"],\"summary\":\"事件摘要\",\"sourceSeqs\":[消息序号],\"quote\":\"原话片段\"}]}。每条印象卡结论都必须引用真实消息序号与原话片段，不要编造；没有值得记的就输出 []。不要输出其他内容。";
 
 const MAX_ITEMS: usize = 8;
 const MAX_CONTENT_CHARS: usize = 200;
@@ -170,6 +173,7 @@ impl<'a> Digest<'a> {
             .map(|(subject, content)| (subject, content, None))
             .collect();
         let card_plans = self.build_card_plans(key, &batch.evidence_messages, &verified_cards, &parsed.cards, &mut owned_notes)?;
+        let event_plans = self.build_event_plans(key, &batch.evidence_messages, &parsed.events, now);
         let memories: Vec<NewMemory<'_>> = owned_notes
             .iter()
             .map(|(subject, content, kind)| NewMemory {
@@ -197,8 +201,31 @@ impl<'a> Digest<'a> {
                 clear_active: plan.clear_active,
             })
             .collect();
+        let event_writes: Vec<NewDatedEvent<'_>> = event_plans
+            .iter()
+            .map(|ev| NewDatedEvent {
+                occurred_at: &ev.occurred_at,
+                saved_at: Some(now),
+                participants: &ev.participants,
+                summary: &ev.summary,
+                sources: &ev.sources,
+                provenance: "inference",
+                source_kind: "digest",
+            })
+            .collect();
         if hold.held() { return Err(DigestError::Cancelled); }
-        match reader.write_digest_with_cards(space, cursor.through, batch.through, batch.replies, &memories, &card_writes).map_err(|_| DigestError::Storage)? {
+        match reader
+            .write_digest_with_cards_and_events(
+                space,
+                cursor.through,
+                batch.through,
+                batch.replies,
+                &memories,
+                &card_writes,
+                &event_writes,
+            )
+            .map_err(|_| DigestError::Storage)?
+        {
             Some(written) => Ok(Outcome::Written { through: batch.through, memories: written.len() }),
             None => Ok(Outcome::Quiet),
         }
@@ -236,9 +263,25 @@ struct ParsedCard {
     notes: Vec<(Option<String>, String)>,
 }
 
+struct ParsedEvent {
+    occurred_at: String,
+    participants: Vec<String>,
+    summary: String,
+    source_seqs: Vec<i64>,
+    quote: Option<String>,
+}
+
+struct EventWritePlan {
+    occurred_at: String,
+    participants: Vec<String>,
+    summary: String,
+    sources: Vec<EventSourceLink>,
+}
+
 struct ParsedOutput {
     memories: Vec<(Option<String>, String)>,
     cards: Vec<ParsedCard>,
+    events: Vec<ParsedEvent>,
 }
 
 impl Digest<'_> {
@@ -566,6 +609,111 @@ impl Digest<'_> {
 
         Ok(plans)
     }
+
+    fn build_event_plans(
+        &self,
+        key: &str,
+        batch_messages: &[evidence::EvidenceMessage],
+        parsed_events: &[ParsedEvent],
+        now_ms: i64,
+    ) -> Vec<EventWritePlan> {
+        let mut plans = Vec::new();
+        for ev in parsed_events {
+            let mut sources: Vec<EventSourceLink> = Vec::new();
+            let mut seen_seqs = HashSet::new();
+            let mut matched_times = Vec::new();
+            let mut matched_people = Vec::new();
+            let quote_trimmed = ev.quote.as_deref().map(str::trim).filter(|q| !q.is_empty());
+
+            for &seq in &ev.source_seqs {
+                if !seen_seqs.insert(seq) {
+                    continue;
+                }
+                if let Some(msg) = batch_messages.iter().find(|m| m.seq == seq) {
+                    if let Some(t) = msg.time_ms {
+                        matched_times.push(t);
+                    }
+                    if !matched_people.contains(&msg.person_id) {
+                        matched_people.push(msg.person_id.clone());
+                    }
+                    let verified_quote = quote_trimmed
+                        .filter(|q| msg.raw_text.contains(q))
+                        .map(str::to_string);
+                    sources.push(EventSourceLink {
+                        conversation: key.to_string(),
+                        message_seq: Some(seq),
+                        message_id: msg.message_id.clone(),
+                        quote: verified_quote,
+                    });
+                } else if let Ok(evidence::MessageLookup::Found(text)) =
+                    evidence::lookup_message_text(self.context, self.cfg, key, seq)
+                {
+                    let verified_quote = quote_trimmed
+                        .filter(|q| text.contains(q))
+                        .map(str::to_string);
+                    sources.push(EventSourceLink {
+                        conversation: key.to_string(),
+                        message_seq: Some(seq),
+                        message_id: None,
+                        quote: verified_quote,
+                    });
+                }
+            }
+
+            if sources.is_empty() {
+                if let Some(q) = quote_trimmed {
+                    if let Some(msg) = batch_messages.iter().find(|m| m.raw_text.contains(q)) {
+                        if let Some(t) = msg.time_ms {
+                            matched_times.push(t);
+                        }
+                        if !matched_people.contains(&msg.person_id) {
+                            matched_people.push(msg.person_id.clone());
+                        }
+                        sources.push(EventSourceLink {
+                            conversation: key.to_string(),
+                            message_seq: Some(msg.seq),
+                            message_id: msg.message_id.clone(),
+                            quote: Some(q.to_string()),
+                        });
+                    }
+                }
+            }
+
+            if sources.is_empty() {
+                sources.push(EventSourceLink {
+                    conversation: key.to_string(),
+                    message_seq: batch_messages.first().map(|m| m.seq),
+                    message_id: None,
+                    quote: None,
+                });
+            }
+
+            let occurred_at = if ev.occurred_at.is_empty() {
+                let fallback_ms = matched_times
+                    .first()
+                    .copied()
+                    .or_else(|| batch_messages.iter().find_map(|m| m.time_ms))
+                    .unwrap_or(now_ms);
+                civil_day(self.cfg, fallback_ms)
+            } else {
+                ev.occurred_at.clone()
+            };
+
+            let participants = if ev.participants.is_empty() {
+                matched_people
+            } else {
+                ev.participants.clone()
+            };
+
+            plans.push(EventWritePlan {
+                occurred_at,
+                participants,
+                summary: ev.summary.clone(),
+                sources,
+            });
+        }
+        plans
+    }
 }
 
 fn cap_card_summary(
@@ -668,6 +816,79 @@ fn parse_card_items(values: &[Value]) -> Vec<ParsedCard> {
         .collect()
 }
 
+fn parse_event_items(values: &[Value]) -> Vec<ParsedEvent> {
+    values
+        .iter()
+        .filter_map(|value| {
+            let summary: String = value
+                .get("summary")?
+                .as_str()?
+                .trim()
+                .chars()
+                .take(MAX_CONTENT_CHARS)
+                .collect();
+            if summary.is_empty() {
+                return None;
+            }
+            let occurred_at: String = value
+                .get("occurredAt")
+                .or_else(|| value.get("occurred_at"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .chars()
+                .take(MAX_PERSON_ID_CHARS)
+                .collect();
+            let mut participants: Vec<String> = Vec::new();
+            if let Some(arr) = value.get("participants").and_then(Value::as_array) {
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .map(str::to_string)
+                        .or_else(|| item.as_i64().map(|n| n.to_string()))
+                        .unwrap_or_default();
+                    let s: String = s.chars().take(MAX_PERSON_ID_CHARS).collect();
+                    if !s.is_empty() && !participants.contains(&s) {
+                        participants.push(s);
+                        if participants.len() >= 20 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut source_seqs: Vec<i64> = value
+                .get("sourceSeqs")
+                .or_else(|| value.get("source_seqs"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
+                .filter(|seq| *seq > 0)
+                .collect();
+            if let Some(seq) = value.get("seq").and_then(Value::as_i64).filter(|s| *s > 0) {
+                if !source_seqs.contains(&seq) {
+                    source_seqs.push(seq);
+                }
+            }
+            let quote = value
+                .get("quote")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(ParsedEvent {
+                occurred_at,
+                participants,
+                summary,
+                source_seqs,
+                quote,
+            })
+        })
+        .take(MAX_ITEMS)
+        .collect()
+}
+
 /// The model's items; its `source`, `kind` or any other field is ignored.
 fn parse_output(answer: &str) -> Result<ParsedOutput, DigestError> {
     let text = answer.trim();
@@ -690,7 +911,12 @@ fn parse_output(answer: &str) -> Result<ParsedOutput, DigestError> {
                     .and_then(Value::as_array)
                     .map(|arr| parse_card_items(arr))
                     .unwrap_or_default();
-                return Ok(ParsedOutput { memories, cards });
+                let events = map
+                    .get("events")
+                    .and_then(Value::as_array)
+                    .map(|arr| parse_event_items(arr))
+                    .unwrap_or_default();
+                return Ok(ParsedOutput { memories, cards, events });
             }
         }
     }
@@ -700,5 +926,6 @@ fn parse_output(answer: &str) -> Result<ParsedOutput, DigestError> {
     Ok(ParsedOutput {
         memories: parse_memory_items(&values),
         cards: Vec::new(),
+        events: Vec::new(),
     })
 }

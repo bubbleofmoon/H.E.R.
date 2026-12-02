@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 pub use her_memory::{
     index_hint, search_error_message, CardEvidenceInput, DigestCardWrite, DigestCursor,
-    ForgetError, Hit, ImpressionCardEvidence, MemoryStore, NewMemory, PersonCardDetail,
-    VerifiedMessage,
+    EventSourceLink, ForgetError, Hit, ImpressionCardEvidence, MemoryStore, NewDatedEvent,
+    NewMemory, PersonCardDetail, VerifiedMessage,
 };
 #[cfg(test)]
 pub use her_memory::{list_acl_json, segment, write_memory, MemoryInput};
@@ -414,7 +414,7 @@ mod tests {
         let (root, context) = isolated_fixture();
         drop(open_ready_for_runtime(&context).unwrap());
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
-        conn.execute_batch("DROP TABLE IF EXISTS impression_card_evidence; DROP TABLE IF EXISTS impression_card_versions; DROP TABLE IF EXISTS impression_cards; DROP TABLE IF EXISTS digest_token_usage; DROP TABLE memory_embedding_cache; DROP TRIGGER memory_embedding_delete; DROP TRIGGER memory_embedding_update; DROP TABLE memory_provenance; DROP TRIGGER remove_memory_provenance; DROP TABLE digest_cursor; PRAGMA user_version=1;").unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS dated_events; DROP TABLE IF EXISTS impression_card_evidence; DROP TABLE IF EXISTS impression_card_versions; DROP TABLE IF EXISTS impression_cards; DROP TABLE IF EXISTS digest_token_usage; DROP TABLE memory_embedding_cache; DROP TRIGGER memory_embedding_delete; DROP TRIGGER memory_embedding_update; DROP TABLE memory_provenance; DROP TRIGGER remove_memory_provenance; DROP TABLE digest_cursor; PRAGMA user_version=1;").unwrap();
         drop(conn);
         let conn = open_ready_for_runtime(&context).unwrap();
         assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), her_memory::SCHEMA_VERSION);
@@ -428,7 +428,7 @@ mod tests {
         let (root, context) = isolated_fixture();
         drop(open_ready_for_runtime(&context).unwrap());
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
-        conn.execute_batch("DROP TABLE IF EXISTS impression_card_evidence; DROP TABLE IF EXISTS impression_card_versions; DROP TABLE IF EXISTS impression_cards; DROP TABLE IF EXISTS digest_token_usage; DROP TABLE memory_embedding_cache; DROP TRIGGER memory_embedding_delete; DROP TRIGGER memory_embedding_update; DROP TABLE memory_provenance; DROP TRIGGER remove_memory_provenance; DROP TABLE digest_cursor; PRAGMA user_version=1; PRAGMA wal_autocheckpoint=0;").unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS dated_events; DROP TABLE IF EXISTS impression_card_evidence; DROP TABLE IF EXISTS impression_card_versions; DROP TABLE IF EXISTS impression_cards; DROP TABLE IF EXISTS digest_token_usage; DROP TABLE memory_embedding_cache; DROP TRIGGER memory_embedding_delete; DROP TRIGGER memory_embedding_update; DROP TABLE memory_provenance; DROP TRIGGER remove_memory_provenance; DROP TABLE digest_cursor; PRAGMA user_version=1; PRAGMA wal_autocheckpoint=0;").unwrap();
         write_memory(&conn, &MemoryInput {
             owner_type: "session", owner_id: "group:55", scope: "group", kind: "fact",
             subject: Some("topic"), content: "version one marker", tags: None, source: "fixture", importance: 0.5,

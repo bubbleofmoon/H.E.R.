@@ -1039,3 +1039,67 @@ fn seam2_digest_private_approval_manual_queues_pending_owner_card() {
     assert_eq!(detail.card.pending_version, Some(1));
     assert_eq!(detail.pending.unwrap().version.status, "pending");
 }
+
+#[test]
+fn seam2_digest_writes_dated_events_with_occurred_at_participants_and_source_links() {
+    let event_reply = json!({
+        "memories": [],
+        "cards": [],
+        "events": [{
+            "occurredAt": "2025-10-08",
+            "participants": ["5001", "5002"],
+            "summary": "甲和乙约在西山门口看日出",
+            "sourceSeqs": [1, 2],
+            "quote": "10月8号那天我们在西山门口集合看日出"
+        }]
+    })
+    .to_string();
+    let (url, seen) = relay(vec![(200, completion_with_usage(&event_reply, 100, 60), 0)]);
+    let (root, context) = fixture(
+        None,
+        json!({
+            "consoleToken": "digest-unit",
+            "ownerQQ": 9001,
+            "harness": {"model": "digest-unit-model"}
+        }),
+        &url,
+    );
+    std::fs::write(root.0.join("config/harness-api-key"), "digest-unit-key").unwrap();
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq": 1, "sender": "甲", "userId": "5001", "text": "10月8号那天我们在西山门口集合看日出", "isSelf": false, "time": 1_760_000_000_000_i64},
+            {"seq": 2, "sender": "乙", "userId": "5002", "text": "记得带热水壶", "isSelf": false, "time": 1_760_000_005_000_i64}
+        ]),
+    );
+    let mut handle = claim_digest_task(&context);
+    let outcome = crate::digest::run(
+        &context,
+        crate::tasks::task_def(crate::tasks::TaskId::MemoryDigest),
+        &mut handle,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(outcome, Finish::Succeeded);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+    let events = store.for_reader("group:42").dated_events(None, 10).unwrap();
+    assert_eq!(events.len(), 1, "digest must persist dated event: {events:?}");
+    let ev = &events[0];
+    assert_eq!(ev.occurred_at, "2025-10-08");
+    assert_ne!(ev.occurred_at, ev.saved_at.to_string());
+    assert!(ev.saved_at > 0);
+    assert_eq!(ev.source_kind, "digest");
+    assert_eq!(ev.provenance, "inference");
+    assert_eq!(ev.participants, vec!["5001".to_string(), "5002".to_string()]);
+    assert!(ev.summary.contains("西山门口看日出"));
+    assert!(
+        ev.sources
+            .iter()
+            .any(|s| s.conversation == "group:42" && s.message_seq == Some(1)),
+        "bridge must attach source links: {:?}",
+        ev.sources
+    );
+}

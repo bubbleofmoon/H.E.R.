@@ -10,15 +10,17 @@ mod store;
 pub use dense::{DenseModel, EmbeddingFn, FileStamp, ModelResources, SemanticQuery};
 use parity_clock::now_ms;
 pub use store::{
-    Admin, CardEvidenceInput, CardVersionWithEvidence, DigestCardWrite, DigestCursor, ForgetError,
-    ImpressionCard, ImpressionCardEvidence, ImpressionCardVersion, MemoryStore, NewMemory,
-    PersonCardDetail, PersonCardSummary, Reader, VerifiedMessage, VisibleCard,
+    Admin, CardEvidenceInput, CardVersionWithEvidence, DatedEvent, DigestCardWrite, DigestCursor,
+    EventSourceLink, ForgetError, ImpressionCard, ImpressionCardEvidence, ImpressionCardVersion,
+    MemoryStore, NewDatedEvent, NewMemory, PersonCardDetail, PersonCardSummary, Reader,
+    VerifiedMessage, VisibleCard,
 };
 
 /// Current memory schema version (`PRAGMA user_version`). Version 1 is the frozen
 /// `spec/memory-schema.sql`, version 2 adds `digest_cursor`, version 3 adds `memory_provenance`,
-/// version 4 adds the derived embedding cache, and version 5 adds impression cards and digest token usage.
-pub const SCHEMA_VERSION: i64 = 5;
+/// version 4 adds the derived embedding cache, version 5 adds impression cards and digest token usage,
+/// and version 6 adds `dated_events`.
+pub const SCHEMA_VERSION: i64 = 6;
 const PROVENANCE_V3: &str = "CREATE TABLE IF NOT EXISTS memory_provenance (
   memory_id INTEGER PRIMARY KEY, message_id TEXT, attributed_to TEXT, author_id TEXT, message_at INTEGER, message_seq INTEGER, superseded_by INTEGER
 );
@@ -70,6 +72,23 @@ CREATE TABLE IF NOT EXISTS digest_token_usage (
   tokens_used INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );";
+/// Version 6: dated events for shared history across digest, compaction and live notes.
+const DATED_EVENTS_V6: &str = "CREATE TABLE IF NOT EXISTS dated_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,
+  saved_at INTEGER NOT NULL,
+  participants_json TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  sources_json TEXT NOT NULL,
+  provenance TEXT NOT NULL CHECK(provenance IN ('fact','inference','owner_fact')),
+  source_kind TEXT NOT NULL CHECK(source_kind IN ('digest','compaction','live_note')),
+  superseded_by INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dated_events_conv ON dated_events(conversation, superseded_by, occurred_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_dated_events_scope ON dated_events(scope, superseded_by, created_at DESC);";
 
 /// Prepare an opened memory connection for the current schema. A newer version refuses to open.
 pub fn prepare_connection(conn: Connection) -> Result<Connection, String> {
@@ -121,6 +140,11 @@ fn migrate(conn: &Connection) -> rusqlite::Result<i64> {
     if version == 4 {
         conn.execute_batch(IMPRESSION_CARDS_V5)?;
         version = 5;
+        conn.pragma_update(None, "user_version", version)?;
+    }
+    if version == 5 {
+        conn.execute_batch(DATED_EVENTS_V6)?;
+        version = 6;
         conn.pragma_update(None, "user_version", version)?;
     }
     Ok(version)
@@ -2147,7 +2171,7 @@ mod tests {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            5
+            SCHEMA_VERSION
         );
         for table in [
             "impression_cards",
@@ -2157,5 +2181,19 @@ mod tests {
         ] {
             conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
         }
+    }
+
+    #[test]
+    fn schema_v6_migrates_v5_and_adds_dated_events() {
+        let conn = prepare_connection(Connection::open_in_memory().unwrap()).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            6
+        );
+        conn.prepare(
+            "SELECT id, conversation, scope, occurred_at, saved_at, participants_json, summary, sources_json, provenance, source_kind, superseded_by, created_at FROM dated_events",
+        )
+        .unwrap();
     }
 }

@@ -55,6 +55,7 @@ struct PromptRec {
     text: String,
     is_reminder: bool,
     prior_count: usize,
+    key: Option<String>,
     /// What `qq_get_prompt` answered while this turn ran (the model's view of its role).
     get_prompt: Value,
 }
@@ -175,6 +176,12 @@ fn model_connection(world: Arc<Model>, mut stream: TcpStream) {
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
                 .unwrap_or(parsed);
             let mut prompts = lock(&world.prompts);
+            let target_key = prompts
+                .iter()
+                .rev()
+                .find(|p| p.get_prompt.is_null())
+                .and_then(|p| p.key.clone())
+                .unwrap_or_else(|| GROUP_KEY.to_string());
             if let Some(rec) = prompts.iter_mut().rev().find(|p| p.get_prompt.is_null()) {
                 rec.get_prompt = json!({"status": 200, "body": body});
             }
@@ -183,7 +190,7 @@ fn model_connection(world: Arc<Model>, mut stream: TcpStream) {
                 &mut stream,
                 "send_msg",
                 "qq_send_message",
-                json!({"key": GROUP_KEY, "token": "", "messages": ["收到"]}),
+                json!({"key": target_key, "token": "", "messages": ["收到"]}),
             );
             return;
         }
@@ -217,6 +224,7 @@ fn model_connection(world: Arc<Model>, mut stream: TcpStream) {
         text,
         is_reminder,
         prior_count,
+        key: key.clone(),
         get_prompt: Value::Null,
     });
     if let Some(key) = key {
@@ -274,6 +282,16 @@ fn plain_event(message_id: i64, text: &str) -> Value {
         "time": now_ms() / 1000, "self_id": SELF_ID, "post_type": "message", "message_type": "group",
         "sub_type": "normal", "message_id": message_id, "group_id": GROUP_ID, "user_id": 1001,
         "sender": {"nickname": "tester", "card": ""},
+        "message": [{"type": "text", "data": {"text": text}}],
+        "raw_message": text, "font": 0
+    })
+}
+
+fn private_event(message_id: i64, user_id: i64, text: &str) -> Value {
+    json!({
+        "time": now_ms() / 1000, "self_id": SELF_ID, "post_type": "message", "message_type": "private",
+        "sub_type": "friend", "message_id": message_id, "user_id": user_id,
+        "sender": {"nickname": "管理员"},
         "message": [{"type": "text", "data": {"text": text}}],
         "raw_message": text, "font": 0
     })
@@ -531,6 +549,10 @@ impl Rig {
     }
 
     fn start_and_connect(&mut self) {
+        self.start_and_connect_groups(GROUP_KEY);
+    }
+
+    fn start_and_connect_groups(&mut self, live_groups: &str) {
         let before = {
             let mut g = lock(&self.gateway);
             g.outbox.clear();
@@ -550,7 +572,7 @@ impl Rig {
             .arg(self.root.path())
             .arg("--live")
             .arg("--live-groups")
-            .arg(GROUP_KEY)
+            .arg(live_groups)
             .arg("--console-port")
             .arg(self.console_port.to_string())
             .env_remove("HER_RUNTIME_ROOT")
@@ -590,6 +612,12 @@ impl Rig {
         lock(&self.gateway)
             .outbox
             .push_back(plain_event(id, text).to_string());
+    }
+
+    fn send_private(&self, id: i64, user_id: i64, text: &str) {
+        lock(&self.gateway)
+            .outbox
+            .push_back(private_event(id, user_id, text).to_string());
     }
 
     fn restart_mention(&mut self, id: i64, text: &str) {
@@ -2393,5 +2421,167 @@ fn t20_compact_edits_require_owner_approval_like_core_edits() {
         (status, approved["activeVersion"].clone()),
         (200, json!(2)),
         "{approved}"
+    );
+}
+
+#[test]
+fn seam1_owner_private_briefing_and_compaction_dropping_owner_card_triggers_alert_and_rebriefing() {
+    let mut rig = Rig::new(
+        "seam1-owner-card-compaction",
+        Seed {
+            config: json!({
+                "allow": {"groups": [GROUP_ID], "private": [8808]}
+            }),
+            ..Seed::default()
+        },
+    );
+    let (_, created) = rig.console(
+        "POST",
+        "/api/personas/create",
+        Some(&json!({
+            "name": "小鲸鱼",
+            "core": "你是小鲸鱼，记住自己是谁。",
+            "compact": "你是小鲸鱼精简版。",
+            "names": ["小鲸鱼", "鲸鱼"]
+        })),
+    );
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/approve",
+            Some(&json!({"id": id, "version": 1}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/assign",
+            Some(&json!({"default": id}))
+        )
+        .0,
+        200
+    );
+
+    // Seed owner's active impression card AND a dated shared-history event in memory.db.
+    {
+        let conn = rusqlite::Connection::open(rig.root.join("data/memory.db")).unwrap();
+        let store =
+            her_memory::MemoryStore::open_prepared(conn, Some("private:8808".into())).unwrap();
+        let owner_reader = store.for_reader("private:8808");
+        owner_reader
+            .save_card_version(&her_memory::DigestCardWrite {
+                person_id: "8808",
+                scope: "private:8808",
+                summary: "管理员只喝冰美式不加糖",
+                provenance: "owner_fact",
+                pending: false,
+                source_run: Some("owner:console"),
+                evidence: &[her_memory::CardEvidenceInput {
+                    conversation: "private:8808".into(),
+                    scope: "private".into(),
+                    message_seq: None,
+                    quote: "管理员只喝冰美式不加糖".into(),
+                    owner_fact: true,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        owner_reader
+            .write_dated_event(&her_memory::NewDatedEvent {
+                occurred_at: "2025-10-08",
+                saved_at: Some(1_760_000_000_000),
+                participants: &["8808".to_string(), "小鲸鱼".to_string()],
+                summary: "管理员和小鲸鱼约定秋天一起去西山看红叶",
+                sources: &[],
+                provenance: "owner_fact",
+                source_kind: "live_note",
+            })
+            .unwrap();
+    }
+
+    rig.start_and_connect_groups("group:420042,private:8808");
+    rig.send_private(27001, 8808, "今天还记得我喝什么吗");
+    let first = rig.wait_prompts(1);
+    assert!(
+        first[0].text.contains("【对管理员的印象】")
+            && first[0].text.contains("管理员只喝冰美式不加糖"),
+        "owner private turn 1 must carry owner's active card:\n{}",
+        first[0].text
+    );
+    assert!(
+        first[0].text.contains("【共同经历】")
+            && first[0].text.contains("2025-10-08")
+            && first[0].text.contains("西山看红叶"),
+        "owner private turn 1 must carry shared-history summary:\n{}",
+        first[0].text
+    );
+    rig.kill_candidate();
+
+    // Simulate a compaction that keeps persona core text in the checkpoint summary while
+    // dropping the owner's active impression card, leaving wake_briefing at needsBriefing=false.
+    {
+        let db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let (session_id, max_seq, turn_id, raw_briefing): (String, i64, String, String) = db
+            .query_row(
+                "SELECT e.session_id, MAX(e.seq),
+                        (SELECT turn_id FROM events WHERE session_id = e.session_id AND kind = 'wake_briefing' ORDER BY seq DESC LIMIT 1),
+                        (SELECT payload FROM events WHERE session_id = e.session_id AND kind = 'wake_briefing' ORDER BY seq DESC LIMIT 1)
+                 FROM events e",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        let mut briefing: Value = serde_json::from_str(&raw_briefing).unwrap();
+        briefing["fullSeq"] = json!(max_seq + 10);
+        briefing["needsBriefing"] = json!(false);
+        db.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES(?1,?2,'checkpoint',?3,?4)",
+            rusqlite::params![
+                session_id,
+                turn_id,
+                json!({
+                    "purpose": "budget",
+                    "through": max_seq,
+                    "summary": "【人设】小鲸鱼\n你是小鲸鱼，记住自己是谁。\n（这段摘要丢掉了管理员印象卡）"
+                }).to_string(),
+                now_ms()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES(?1,?2,'wake_briefing',?3,?4)",
+            rusqlite::params![session_id, turn_id, briefing.to_string(), now_ms()],
+        )
+        .unwrap();
+    }
+
+    rig.start_and_connect_groups("group:420042,private:8808");
+    rig.send_private(27002, 8808, "压缩后第二轮你还记得我吗");
+    let second = rig.wait_prompts(2);
+    let text = &second[1].text;
+    assert!(
+        text.contains("【简报 revision=") && text.contains("generation=1】"),
+        "missed owner card after compaction must force a full re-briefing:\n{text}"
+    );
+    assert!(
+        text.contains("【对管理员的印象】") && text.contains("管理员只喝冰美式不加糖"),
+        "full re-briefing must restore owner's active card:\n{text}"
+    );
+    assert!(
+        text.contains("【共同经历】") && text.contains("西山看红叶"),
+        "full re-briefing must also carry shared history:\n{text}"
+    );
+    let alerts = rig.private_sends();
+    assert!(
+        alerts.iter().any(|send| {
+            let msg = send["message"].to_string();
+            send["user_id"] == 8808 && msg.contains("private:8808") && msg.contains("历史压缩")
+        }),
+        "compaction miss on owner card must alert the owner: {alerts:?}"
     );
 }
