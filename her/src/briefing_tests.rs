@@ -677,3 +677,390 @@ fn preview_wake_reads_harness_briefing_and_resets_on_persona_switch() {
     assert_eq!(persona_preview.generation, 1);
     assert_eq!(persona_preview.recalled.len(), 1);
 }
+
+#[test]
+fn tight_identity_budget_uses_approved_compact_and_missing_compact_returns_identity_unavailable() {
+    let (_root, context, mut cfg) = layered_wake_fixture("tight compact fallback", true);
+    cfg.as_object_mut().unwrap().remove("ownerQQ");
+    cfg["memory"]["layers"] = json!({"identityTokens": 20});
+    let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+    let id = crate::persona::create(
+        &context,
+        &json!({"name": "小鲸鱼", "core": "完整人设核心。".repeat(20), "compact": "精简人设。"}),
+        open,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    crate::persona::approve(&context, &json!({"id": id, "version": 1}), open).unwrap();
+    crate::persona::assign(&context, &json!({"default": id}), open).unwrap();
+
+    // Unapproved v2 compact must not override approved v1 compact.
+    crate::persona::update(&context, &json!({"id": id, "compact": "未批准精简。"}), open).unwrap();
+    let w = wake(&context, &cfg, "rpc-t20-compact");
+    assert!(
+        w.text.contains("【人设】小鲸鱼\n精简人设。") && !w.text.contains("完整人设核心。") && !w.text.contains("未批准精简。"),
+        "{}",
+        w.text
+    );
+
+    // Clear compact and approve -> now missing compact returns IdentityUnavailable.
+    let v3 = crate::persona::update(&context, &json!({"id": id, "compact": ""}), open).unwrap()["version"]
+        .as_u64()
+        .unwrap();
+    crate::persona::approve(&context, &json!({"id": id, "version": v3}), open).unwrap();
+    let mut record = crate::briefing_delivery::fresh(KEY, "epoch-18");
+    let snapshot = crate::briefing::InMemoryWakeSnapshot::empty();
+    let err = crate::briefing::assemble_wake(
+        &crate::briefing::WakeRequest {
+            context: &context,
+            cfg: &cfg,
+            key: KEY,
+            sid: "sid-18",
+            alert_epoch: "epoch-18",
+            token: "epoch-18",
+            turn_id: "t-t20-missing",
+            receipt_id: "t-t20-missing",
+            reason: "atMention",
+            prebuilt: "",
+            include_token: false,
+            snapshot: &snapshot,
+            memory_store: None,
+        },
+        &mut record,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, crate::briefing::BriefingError::IdentityUnavailable(_)),
+        "expected IdentityUnavailable, got {err:?}"
+    );
+}
+
+#[test]
+fn identity_unavailable_alert_deduplicates_per_conv_session_epoch_and_generation() {
+    let sent = std::cell::RefCell::new(Vec::<String>::new());
+    let notify = |text: &str, key: &str| {
+        sent.borrow_mut().push(format!("{key}|{text}"));
+        true
+    };
+    let scope = "identity-unavailable-dedupe-test";
+    assert!(crate::briefing::alert_identity_unavailable_with(
+        scope, "group:9", "sid-1", "epoch-1", 0, "no compact", &notify
+    ));
+    assert!(
+        !crate::briefing::alert_identity_unavailable_with(
+            scope, "group:9", "sid-1", "epoch-1", 0, "no compact", &notify
+        ),
+        "must dedupe identical conv/sid/epoch/generation"
+    );
+    assert!(crate::briefing::alert_identity_unavailable_with(
+        scope, "group:9", "sid-1", "epoch-1", 1, "no compact", &notify
+    ));
+    assert!(crate::briefing::alert_identity_unavailable_with(
+        scope, "group:9", "sid-2", "epoch-1", 1, "no compact", &notify
+    ));
+    assert!(crate::briefing::alert_identity_unavailable_with(
+        scope, "group:9", "sid-2", "epoch-2", 1, "no compact", &notify
+    ));
+    assert_eq!(sent.borrow().len(), 4);
+}
+
+#[test]
+fn seam1_owner_private_briefing_injects_owner_card_with_model_view_redaction() {
+    let (_root, context) = fixture_runtime("seam1 owner private card", "fixture-console-token-26");
+    let owner_key = "private:8808";
+    let state = json!({"conversations":{owner_key:{
+        "agentToken":"epoch-owner-26","bootstrapSent":true,"lastUnreadSeq":1,"lastReadThroughSeq":0,"lastIncomingAt":1_000,
+        "unread":[{"seq":1,"sender":"主人","userId":"8808","text":"晚上好","time":1_000,"isSelf":false}],
+        "recentMessages":[],
+        "wakeConfig":{"mode":"active","infinite":true,"confirmedAt":1,"triggers":{"private":true}}}}});
+    context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
+    context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
+    crate::session_map::bind(&context, owner_key, "sid-owner-26", None).unwrap();
+    let mut cfg = context.load_config().unwrap();
+    cfg["ownerQQ"] = json!(8808);
+    cfg["allow"]["private"] = json!([8808]);
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["SECRETWORD"]);
+    context.write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
+
+    drop(initialize_fixture_memory_database(&context));
+    let store = crate::memory::open_store(&context, &cfg).unwrap();
+    store
+        .for_reader(owner_key)
+        .save_card_version(&crate::memory::DigestCardWrite {
+            person_id: "8808",
+            scope: owner_key,
+            summary: "喜欢喝冰美式，保密词 SECRETWORD",
+            provenance: "inference",
+            pending: false,
+            source_run: Some("digest:1"),
+            evidence: &[crate::memory::CardEvidenceInput {
+                conversation: owner_key.into(),
+                scope: "private".into(),
+                message_seq: Some(1),
+                quote: "我只喝冰美式".into(),
+                owner_fact: false,
+            }],
+            superseded_evidence_ids: &[],
+            clear_active: false,
+        })
+        .unwrap();
+    drop(store);
+
+    let turn_store = crate::harness::TurnMemoryStore::new();
+    let probe = crate::memory::install_open_probe(&context);
+    let snapshot = crate::briefing::InMemoryWakeSnapshot::from_runtime(&context, &cfg);
+    let w = crate::briefing::assemble_test_wake(&crate::briefing::WakeRequest {
+        context: &context,
+        cfg: &cfg,
+        key: owner_key,
+        sid: "sid-owner-26",
+        alert_epoch: "epoch-owner-26",
+        token: "epoch-owner-26",
+        turn_id: "t-owner-26",
+        receipt_id: "t-owner-26",
+        reason: "private",
+        prebuilt: "",
+        include_token: false,
+        snapshot: &snapshot,
+        memory_store: Some(&turn_store),
+    })
+    .unwrap();
+    let imp = section(&w.text, "impressions");
+    assert!(imp.contains("喜欢喝冰美式"), "owner card must appear in Relationship layer:\n{}", w.text);
+    assert!(!imp.contains("SECRETWORD"), "model_view redaction must apply to Relationship card:\n{}", imp);
+    assert!(imp.contains("【已隐藏】"), "redaction marker expected:\n{}", imp);
+    assert!(w.layers.relationship >= 1, "Relationship count must include injected card");
+    assert_eq!(probe.opens(), 1, "cards + recall must reuse single TurnMemoryStore");
+}
+
+#[test]
+fn seam1_group_briefing_injects_newest_speakers_and_hides_private_evidence_card() {
+    let (_root, context) = fixture_runtime("seam1 group speaker cards", "fixture-console-token-26b");
+    let group_key = "group:202";
+    let state = json!({"conversations":{group_key:{
+        "agentToken":"epoch-g-26","bootstrapSent":true,"lastUnreadSeq":4,"lastReadThroughSeq":0,"lastIncomingAt":4_000,
+        "unread":[
+            {"seq":1,"sender":"老一","userId":"1001","text":"早","time":1_000,"isSelf":false},
+            {"seq":2,"sender":"老二","userId":"1002","text":"在吗","time":2_000,"isSelf":false},
+            {"seq":3,"sender":"老三","userId":"1003","text":"来了","time":3_000,"isSelf":false},
+            {"seq":4,"sender":"老四","userId":"1004","text":"开聊","time":4_000,"isSelf":false}
+        ],
+        "recentMessages":[],
+        "wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":1,"triggers":{"atMention":true}}}}});
+    context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
+    context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
+    crate::session_map::bind(&context, group_key, "sid-g-26", None).unwrap();
+    let mut cfg = context.load_config().unwrap();
+    cfg["ownerQQ"] = json!(8808);
+    cfg["allow"]["groups"] = json!([202]);
+    context.write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
+
+    drop(initialize_fixture_memory_database(&context));
+    let store = crate::memory::open_store(&context, &cfg).unwrap();
+    // Seed group cards for 1001, 1002, 1003 (pure group), and 1004 (tainted with private evidence!).
+    for (pid, text) in [
+        ("1001", "最早发言的老一印象"),
+        ("1002", "老二喜欢摄影"),
+        ("1003", "老三爱吃抹茶"),
+    ] {
+        store
+            .for_reader(group_key)
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: pid,
+                scope: group_key,
+                summary: text,
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: group_key.into(),
+                    scope: "group".into(),
+                    message_seq: Some(1),
+                    quote: text.into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+    }
+    // 1004 has a private evidence row -> MUST NEVER appear in group:202!
+    store
+        .for_reader(group_key)
+        .save_card_version(&crate::memory::DigestCardWrite {
+            person_id: "1004",
+            scope: group_key,
+            summary: "老四私聊秘密绝对不能进群",
+            provenance: "inference",
+            pending: false,
+            source_run: Some("digest:1"),
+            evidence: &[
+                crate::memory::CardEvidenceInput {
+                    conversation: group_key.into(),
+                    scope: "group".into(),
+                    message_seq: Some(4),
+                    quote: "开聊".into(),
+                    owner_fact: false,
+                },
+                crate::memory::CardEvidenceInput {
+                    conversation: "private:8808".into(),
+                    scope: "private".into(),
+                    message_seq: Some(9),
+                    quote: "私聊秘密".into(),
+                    owner_fact: false,
+                },
+            ],
+            superseded_evidence_ids: &[],
+            clear_active: false,
+        })
+        .unwrap();
+    drop(store);
+
+    let turn_store = crate::harness::TurnMemoryStore::new();
+    let probe = crate::memory::install_open_probe(&context);
+    let snapshot = crate::briefing::InMemoryWakeSnapshot::from_runtime(&context, &cfg);
+    let w = crate::briefing::assemble_test_wake(&crate::briefing::WakeRequest {
+        context: &context,
+        cfg: &cfg,
+        key: group_key,
+        sid: "sid-g-26",
+        alert_epoch: "epoch-g-26",
+        token: "epoch-g-26",
+        turn_id: "t-g-26",
+        receipt_id: "t-g-26",
+        reason: "atMention",
+        prebuilt: "",
+        include_token: false,
+        snapshot: &snapshot,
+        memory_store: Some(&turn_store),
+    })
+    .unwrap();
+    let imp = section(&w.text, "impressions");
+    assert!(!imp.contains("老四私聊秘密"), "private-evidence card MUST NEVER appear in group:\n{}", w.text);
+    assert!(imp.contains("老三爱吃抹茶"), "newest visible speaker 1003 must appear:\n{}", imp);
+    assert!(imp.contains("老二喜欢摄影"), "recent visible speaker 1002 must appear:\n{}", imp);
+    assert_eq!(probe.opens(), 1);
+}
+
+#[test]
+fn seam1_owner_private_briefing_injects_bounded_redacted_shared_history_via_single_store() {
+    let (_root, context) = fixture_runtime("seam1 owner shared history", "fixture-console-token-27");
+    let owner_key = "private:8808";
+    let group_key = "group:202";
+    let state = json!({"conversations":{
+        owner_key:{
+            "agentToken":"epoch-owner-27","bootstrapSent":true,"lastUnreadSeq":1,"lastReadThroughSeq":0,"lastIncomingAt":1_000,
+            "unread":[{"seq":1,"sender":"管理员","userId":"8808","text":"还记得去年冬天吗","time":1_000,"isSelf":false}],
+            "recentMessages":[],
+            "wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":1,"triggers":{"private":true}}
+        },
+        group_key:{
+            "agentToken":"epoch-g-27","bootstrapSent":true,"lastUnreadSeq":1,"lastReadThroughSeq":0,"lastIncomingAt":1_000,
+            "unread":[{"seq":1,"sender":"甲","userId":"1001","text":"早","time":1_000,"isSelf":false}],
+            "recentMessages":[],
+            "wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":1,"triggers":{"atMention":true}}
+        }
+    }});
+    context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
+    context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
+    crate::session_map::bind(&context, owner_key, "sid-owner-27", None).unwrap();
+    crate::session_map::bind(&context, group_key, "sid-g-27", None).unwrap();
+    let mut cfg = context.load_config().unwrap();
+    cfg["ownerQQ"] = json!(8808);
+    cfg["allow"]["private"] = json!([8808]);
+    cfg["allow"]["groups"] = json!([202]);
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["SECRET27"]);
+    context.write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
+
+    drop(initialize_fixture_memory_database(&context));
+    let store = crate::memory::open_store(&context, &cfg).unwrap();
+    let owner_reader = store.for_reader(owner_key);
+    for i in 1..=10 {
+        owner_reader
+            .write_dated_event(&crate::memory::NewDatedEvent {
+                occurred_at: &format!("2025-10-{i:02}"),
+                saved_at: Some(1_760_000_000_000 + i),
+                participants: &["8808".to_string(), "小鲸鱼".to_string()],
+                summary: &format!("第{i}次海边散步 SECRET27"),
+                sources: &[],
+                provenance: "owner_fact",
+                source_kind: "live_note",
+            })
+            .unwrap();
+    }
+    let old_id = owner_reader
+        .write_dated_event(&crate::memory::NewDatedEvent {
+            occurred_at: "2024-01-01",
+            saved_at: Some(1_700_000_000_000),
+            participants: &["8808".to_string()],
+            summary: "已被更正的旧历史",
+            sources: &[],
+            provenance: "inference",
+            source_kind: "digest",
+        })
+        .unwrap();
+    owner_reader.supersede_dated_event(old_id, 999).unwrap();
+    store
+        .for_reader(group_key)
+        .write_dated_event(&crate::memory::NewDatedEvent {
+            occurred_at: "2025-11-01",
+            saved_at: Some(1_761_000_000_000),
+            participants: &["1001".to_string()],
+            summary: "群里发生的事件不应混入私聊",
+            sources: &[],
+            provenance: "inference",
+            source_kind: "digest",
+        })
+        .unwrap();
+    drop(store);
+
+    let turn_store = crate::harness::TurnMemoryStore::new();
+    let probe = crate::memory::install_open_probe(&context);
+    let snapshot = crate::briefing::InMemoryWakeSnapshot::from_runtime(&context, &cfg);
+    let w = crate::briefing::assemble_test_wake(&crate::briefing::WakeRequest {
+        context: &context,
+        cfg: &cfg,
+        key: owner_key,
+        sid: "sid-owner-27",
+        alert_epoch: "epoch-owner-27",
+        token: "epoch-owner-27",
+        turn_id: "t-owner-27",
+        receipt_id: "t-owner-27",
+        reason: "private",
+        prebuilt: "",
+        include_token: false,
+        snapshot: &snapshot,
+        memory_store: Some(&turn_store),
+    })
+    .unwrap();
+    let sh = section(&w.text, "shared_history");
+    assert!(sh.contains("2025-10-10"), "shared_history must appear in owner private briefing:\n{}", w.text);
+    assert!(sh.contains("第10次海边散步"), "newest event expected:\n{}", sh);
+    assert!(!sh.contains("第1次海边散步"), "shared_history must be bounded:\n{}", sh);
+    assert!(!sh.contains("SECRET27"), "model_view redaction must apply to shared_history:\n{}", sh);
+    assert!(sh.contains("【已隐藏】"), "redaction marker expected:\n{}", sh);
+    assert!(!sh.contains("已被更正的旧历史"), "superseded event must stay hidden:\n{}", sh);
+    assert!(!sh.contains("群里发生的事件不应混入私聊"), "group events must not leak into owner shared history:\n{}", sh);
+    assert_eq!(probe.opens(), 1, "shared_history + cards + recall must reuse single TurnMemoryStore");
+
+    // Group briefing must NOT render owner private shared_history.
+    let gw = crate::briefing::assemble_test_wake(&crate::briefing::WakeRequest {
+        context: &context,
+        cfg: &cfg,
+        key: group_key,
+        sid: "sid-g-27",
+        alert_epoch: "epoch-g-27",
+        token: "epoch-g-27",
+        turn_id: "t-g-27",
+        receipt_id: "t-g-27",
+        reason: "atMention",
+        prebuilt: "",
+        include_token: false,
+        snapshot: &snapshot,
+        memory_store: Some(&turn_store),
+    })
+    .unwrap();
+    assert!(!gw.text.contains("海边散步"), "private shared_history must never appear in group briefing:\n{}", gw.text);
+}

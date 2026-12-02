@@ -393,8 +393,18 @@ export const OverviewPage: React.FC = () => {
                 <div key={itemKey} className="space-y-2 p-4 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge tone={item.kind === 'approval' ? 'warn' : 'accent'}>
-                        {item.kind === 'approval' ? '操作审批' : '等待回答'}
+                      <Badge
+                        tone={
+                          item.kind === 'approval' || item.kind === 'reminderApproval'
+                            ? 'warn'
+                            : 'accent'
+                        }
+                      >
+                        {item.kind === 'reminderApproval'
+                          ? '群聊提醒审批'
+                          : item.kind === 'approval'
+                            ? '操作审批'
+                            : '等待回答'}
                       </Badge>
                       <span className="font-mono font-medium text-[var(--text-primary)]">
                         {item.key}
@@ -501,7 +511,7 @@ export const OverviewPage: React.FC = () => {
                         </div>
                       )}
 
-                      {item.kind === 'approval' && (
+                      {(item.kind === 'approval' || item.kind === 'reminderApproval') && (
                         <div className="flex flex-wrap items-center gap-2 pt-1">
                           {item.requestId ? (
                             <>

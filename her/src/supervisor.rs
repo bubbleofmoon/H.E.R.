@@ -837,6 +837,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     crate::supervisor_dependencies::start(context.clone());
     crate::release::start(context.clone());
     crate::qq_login::start(context.clone());
+    let _migration = crate::memory::spawn_background_migration(context.clone());
     let scheduler = api.scheduler.clone();
     let refresh_scheduler = scheduler.clone();
     let refresh_context = context.clone();

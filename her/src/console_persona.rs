@@ -31,6 +31,23 @@ pub fn route(
         ("POST", "/api/personas/approve") => object().and_then(|b| caller.with_authority(|a| crate::persona::approve(context, &b, a))),
         ("POST", "/api/personas/assign") => object().and_then(|b| caller.with_authority(|a| crate::persona::assign(context, &b, a))),
         ("POST", "/api/personas/import-roles") => caller.with_authority(|a| crate::persona::import_roles(context, a)),
+        ("GET", "/api/personas/suggestions") => crate::persona_suggestions::list(
+            context,
+            query.get("personaId").map(String::as_str),
+            query.get("status").map(String::as_str),
+        ),
+        ("POST", "/api/personas/suggestions/approve") => object().and_then(|b| {
+            caller.with_authority(|a| crate::persona_suggestions::approve(context, &b, a))
+        }),
+        ("POST", "/api/personas/suggestions/reject") => object().and_then(|b| {
+            caller.with_authority(|a| crate::persona_suggestions::reject(context, &b, a))
+        }),
+        ("POST", "/api/personas/suggestions/undo") => object().and_then(|b| {
+            caller.with_authority(|a| crate::persona_suggestions::undo_from_body(context, &b, a))
+        }),
+        ("POST", "/api/personas/auto-rules") => object().and_then(|b| {
+            caller.with_authority(|a| crate::persona_suggestions::update_auto_rules(context, &b, a))
+        }),
         ("GET", "/api/personas/wake-words") => crate::wake_words::view(context, query.get("conversation").map(String::as_str).unwrap_or("")),
         ("POST", "/api/personas/wake-words/undo") => object().and_then(|b| {
             caller.with_authority(|a| {

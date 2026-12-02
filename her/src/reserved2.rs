@@ -404,6 +404,54 @@ impl Hub {
         Ok((doc.into_value(), in_turn))
     }
 
+    fn wake_cfg_for_conv(&self, cfg: &Value, key: &str) -> crate::wake::WakeCfg {
+        let mut out = crate::wake_cfg_of(cfg);
+        out.proactive_neediness = crate::persona::active_neediness(&self.context, cfg, key);
+        out
+    }
+
+    fn reach_out_eligible_for_conv(
+        &self,
+        cfg: &Value,
+        wake_cfg: &crate::wake::WakeCfg,
+        key: &str,
+        conv: &Value,
+    ) -> bool {
+        Self::reach_out_eligible_for_context(&self.context, cfg, wake_cfg, key, conv)
+    }
+
+    fn reach_out_eligible_for_context(
+        context: &RuntimeContext,
+        cfg: &Value,
+        wake_cfg: &crate::wake::WakeCfg,
+        key: &str,
+        conv: &Value,
+    ) -> bool {
+        if !wake_cfg.proactive_enabled || wake_cfg.proactive_neediness == 0 {
+            return true;
+        }
+        if !key.starts_with("group:") {
+            return true;
+        }
+        if crate::conversation_state::Conversation::from_value(conv)
+            .is_some_and(|c| crate::wake_sm::select_reach_out_target(&c, key).is_some())
+        {
+            return true;
+        }
+        if crate::memory::db_path_for_runtime(context).is_ok_and(|p| p.exists()) {
+            if let Ok(store) = crate::memory::open_store(context, cfg) {
+                if store
+                    .for_reader(key)
+                    .visible_cards()
+                    .is_ok_and(|cards| !cards.is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn taken(&self, key: &str) -> bool {
         self.groups.iter().any(|k| k == key)
     }
@@ -646,6 +694,37 @@ impl Hub {
             self.journal.mark_handled(vec![inbound_key], now).await?;
             return Ok(());
         }
+        if !is_poke && ev.post_type == "message" && ev.message_type == "private" && crate::schedule::is_approval_command(&plain) {
+            let uid_str = ev.user_id.unwrap_or(0).to_string();
+            if crate::config::owner_id(&cfg)
+                .is_some_and(|owner| owner.matches_conversation(&key) && owner.matches_sender(&uid_str))
+            {
+                let ctx = self.context.clone();
+                let cfg_copy = cfg.clone();
+                let key_copy = key.clone();
+                let user_copy = uid_str.clone();
+                let plain_copy = plain.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    crate::schedule::resolve_owner_approval_command(
+                        &ctx, &cfg_copy, &key_copy, &user_copy, &plain_copy,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
+                    self.journal.mark_handled(vec![inbound_key], now).await?;
+                    let ctx = self.context.clone();
+                    let reply_key = key.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::chat::send_owner_approval_reply(
+                            &ctx, &cfg, &reply_key, &uid_str, &reply,
+                        );
+                    })
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
         // #170: the voice record of an opted-in conversation is read as its local transcript in place of the `[语音]`
         // label (`voice_stt`); without one the label stays. The transcript goes to the stored message and the model
         // only: the activity log (`preview`) keeps the label.
@@ -755,6 +834,30 @@ impl Hub {
             self.journal.mark_handled(vec![inbound_key], now).await?;
             return Ok(());
         }
+        if !is_poke
+            && !replayed
+            && ev.post_type == "message"
+            && crate::persona::applies(&self.context)
+            && crate::rules::detect_crisis_signal(&plain)
+        {
+            let uid_str = ev
+                .user_id
+                .or(ev.sender_id)
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            let matched = crate::rules::CrisisMatch {
+                seq,
+                sender: crate::rules::format_crisis_sender(&sender, &uid_str, &owner_label),
+                message: plain.clone(),
+            };
+            crate::rules::maybe_notify_crisis_alert(
+                &self.context,
+                &cfg,
+                &key,
+                &format!("seq:{seq}"),
+                &matched,
+            );
+        }
         let token = crate::conversation_state::Conversation::from_value(conv)
             .and_then(|c| c.token().map(str::to_string))
             .unwrap_or_default();
@@ -781,11 +884,16 @@ impl Hub {
             reason = if at_self {"atMention".into()} else {format!("speaker:{owner_qq}")};
         }
         let wc_record = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]);
+        let init_cfg = self.wake_cfg_for_conv(&cfg, &key);
+        let init_eligible = self.reach_out_eligible_for_conv(&cfg, &init_cfg, &key, conv);
+        let conv_unanswered = crate::conversation_state::Conversation::from_value(conv)
+            .map_or(0, |c| c.unanswered_reach_outs());
         let driver = self.drivers.entry(key.clone()).or_insert_with(|| {
             let mut created = session::Driver::new(
-                session::scheduler_from_state(crate::wake_cfg_of(&cfg), conv),
+                session::scheduler_from_state(init_cfg, conv),
                 crate::text_seed(&key, None),
             );
+            created.sched.reach_out_eligible = init_eligible;
             if let Some(record) = wc_record.as_ref() {
                 created.mark_wake_adopted(record);
             }
@@ -794,6 +902,8 @@ impl Hub {
         if let Some(record) = wc_record.as_ref() {
             wake_sm::sync_driver_wake_config(driver, record, now);
         }
+        driver.sched.reach_out_eligible = init_eligible;
+        driver.sched.unanswered_reach_outs = conv_unanswered;
         driver.sched.last_incoming_at = now;
         driver.sched.prompt_running = self.active.contains_key(&key) || self.recovered.contains_key(&key);
         self.record(
@@ -961,13 +1071,19 @@ impl Hub {
         {
             if let Some(conversations) = state["conversations"].as_object() {
                 for (key, conv) in conversations {
-                    if self.taken(key) && social_state::inbound_admitted(&cfg, key) {
-                        self.drivers.entry(key.clone()).or_insert_with(|| {
-                            session::Driver::new(
-                                session::scheduler_from_state(crate::wake_cfg_of(&cfg), conv),
-                                crate::text_seed(key, None),
-                            )
-                        });
+                    if self.taken(key)
+                        && social_state::inbound_admitted(&cfg, key)
+                        && !self.drivers.contains_key(key)
+                    {
+                        let init_cfg = self.wake_cfg_for_conv(&cfg, key);
+                        let reach_out_eligible =
+                            self.reach_out_eligible_for_conv(&cfg, &init_cfg, key, conv);
+                        let mut created = session::Driver::new(
+                            session::scheduler_from_state(init_cfg, conv),
+                            crate::text_seed(key, None),
+                        );
+                        created.sched.reach_out_eligible = reach_out_eligible;
+                        self.drivers.insert(key.clone(), created);
                     }
                 }
             }
@@ -979,6 +1095,7 @@ impl Hub {
             &mut self.drivers,
             now,
         );
+        let ctx_ref = &self.context;
         for (key, d) in self.drivers.iter_mut() {
             let conv = &state["conversations"][key];
             // Recovery may restore a consumed lease after this driver was initialized. This is
@@ -992,6 +1109,7 @@ impl Hub {
                 }
             }
             let mut next_cfg = crate::wake_cfg_of(&cfg);
+            next_cfg.proactive_neediness = crate::persona::active_neediness(ctx_ref, &cfg, key);
             if self.active.contains_key(key) {
                 next_cfg.turn_hard_cap_ms = d.sched.cfg.turn_hard_cap_ms;
                 next_cfg.turn_ceiling_ms = d.sched.cfg.turn_ceiling_ms;
@@ -1007,10 +1125,13 @@ impl Hub {
             if d.sched.cfg.proactive_enabled != next_cfg.proactive_enabled
                 || d.sched.cfg.proactive_min_ms != next_cfg.proactive_min_ms
                 || d.sched.cfg.proactive_max_ms != next_cfg.proactive_max_ms
+                || d.sched.cfg.proactive_neediness != next_cfg.proactive_neediness
             {
                 d.sched.proactive_at = None;
             }
             d.sched.cfg = next_cfg;
+            d.sched.reach_out_eligible =
+                Self::reach_out_eligible_for_context(ctx_ref, &cfg, &d.sched.cfg, key, conv);
             d.refresh_observed_state(conv, now);
             self.tokens
                 .entry(key.clone())
@@ -1091,6 +1212,7 @@ impl Hub {
                 }
             }
             let held = still_valid && outcome.is_held();
+            let deferred = still_valid && outcome.is_deferred();
             if still_valid && !held && !is_ok && !model_error {
                 if let Some(message) = outcome.error_message() {
                     let shown = if crate::pipeline::configured_outbound_violation(&cfg, message, &[]).is_some() {
@@ -1098,12 +1220,13 @@ impl Hub {
                     } else {
                         crate::activity::slice(message, 500)
                     };
-                    crate::activity::append(&self.context, &format!("{key} agent 处理出错：{}", crate::activity::slice(&shown, 80)));
+                    let label = if deferred { "回复已暂缓" } else { "agent 处理出错" };
+                    crate::activity::append(&self.context, &format!("{key} {label}：{}", crate::activity::slice(&shown, 80)));
                 }
             }
             let expired_before_admission = route == turn_engine::TurnRoute::ExpiredBeforeAdmission
                 || matches!(outcome.disposition, turn_engine::TurnDisposition::ExpiredBeforeAdmission);
-            let retry = still_valid && !is_ok && unsubmitted && !held && !expired_before_admission;
+            let retry = still_valid && !is_ok && unsubmitted && !held && !deferred && !expired_before_admission;
             let is_reminder = active.reason == "wakeReminder";
             let had_inbound = !active.inbound.is_empty();
             let retry_exhausted = retry
@@ -1141,7 +1264,7 @@ impl Hub {
                     (active.at, active.reason.clone(), active.previous.clone(), rearm_token),
                 );
             }
-            if held || retry {
+            if held || retry || deferred {
                 let retire_token = (retry_exhausted
                     && active.reason == "timeout"
                     && active.previous["wakeConfig"]["sleepUntil"].is_string())
@@ -1219,8 +1342,11 @@ impl Hub {
             self.drain_rollback_pending();
             self.drain_rearm_pending(&cfg);
             let completed_state = self.state()?;
+            let conv = &completed_state["conversations"][&key];
+            let wake_cfg = self.wake_cfg_for_conv(&cfg, &key);
+            let reach_out_eligible =
+                self.reach_out_eligible_for_conv(&cfg, &wake_cfg, &key, conv);
             if let Some(d) = self.drivers.get_mut(&key) {
-                let conv = &completed_state["conversations"][&key];
                 if let Some(record) = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]) {
                     let outcome = wake_sm::sync_driver_wake_config(d, &record, now);
                     if matches!(outcome, wake_sm::WakeSyncOutcome::Unchanged)
@@ -1230,9 +1356,10 @@ impl Hub {
                         wake_sm::sync_driver_deadline(d, &record, now);
                     }
                 }
+                d.sched.reach_out_eligible = reach_out_eligible;
                 d.refresh_observed_state(conv, now);
                 d.sched.prompt_running = false;
-                if held || retry {
+                if held || retry || deferred {
                     d.sched.turn_started_at = None;
                     d.sched.pending_wake_key_at = None;
                     d.sched.wake_times.retain(|at| *at != active.at);
@@ -1416,6 +1543,26 @@ impl Hub {
                     self.journal.mark_handled(keys, now).await?;
                     let reason = if error == STALE_WAKE { "token-invalidated" } else { "settings-invalidated" };
                     self.record("logs/rbridge-live.jsonl", &json!({"ts":now,"key":key,"reason":reason}))?;
+                    continue;
+                }
+                Err(error) if error == social_state::WAKE_PROACTIVE_SKIPPED => {
+                    if !keys.is_empty() {
+                        self.awaiting.insert(key.clone(), keys.clone());
+                        if let Err(error) = self.journal.run(move |j| j.requeue_unsubmitted(&keys, now)).await {
+                            println!("[reserved2] {key} proactive-skip journal rollback failed: {error}");
+                        }
+                    }
+                    if let Some(d) = self.drivers.get_mut(&key) {
+                        d.sched.prompt_running = false;
+                        d.sched.turn_started_at = None;
+                        d.sched.pending_wake_key_at = None;
+                        d.sched.reach_out_eligible = false;
+                        d.sched.proactive_at = None;
+                        if d.sched.wake_times.last().is_some_and(|at| now - *at < 60_000) {
+                            d.sched.wake_times.pop();
+                        }
+                    }
+                    self.record("logs/rbridge-live.jsonl", &json!({"ts":now,"key":key,"reason":"proactive-skipped"}))?;
                     continue;
                 }
                 Err(error) if error == social_state::WAKE_TIMEOUT_STALE => {
@@ -1653,10 +1800,10 @@ mod tests {
         let now = crate::now_ms() as i64;
         let at = now + 60_000;
         let every = store
-            .create(NewItem { creator: Creator::Owner, conversation: "group:420042".into(), text: "喝水".into(), at, repeat: Repeat::Every { minutes: 60 } }, now)
+            .create(NewItem { creator: Creator::Owner, conversation: "group:420042".into(), text: "喝水".into(), at, repeat: Repeat::Every { minutes: 60 }, target_user_id: None, target_name: None }, now)
             .unwrap();
         let paused = store
-            .create(NewItem { creator: Creator::Owner, conversation: "group:420043".into(), text: "开会".into(), at, repeat: Repeat::Once }, now)
+            .create(NewItem { creator: Creator::Owner, conversation: "group:420043".into(), text: "开会".into(), at, repeat: Repeat::Once, target_user_id: None, target_name: None }, now)
             .unwrap();
         store.set_item_paused(&paused.id, true).unwrap();
         hub.ready.clear();
@@ -6189,6 +6336,140 @@ mod tests {
         let last2: Value = serde_json::from_str(log2.lines().last().unwrap()).unwrap();
         assert_eq!(last2["shouldWake"], json!(true), "{last2}");
         assert_eq!(last2["reason"], json!("speaker:8808"), "{last2}");
+    }
+
+    #[tokio::test]
+    async fn hub_handle_owner_private_approval_command_resolves_and_group_ignores() {
+        use crate::schedule::{Creator, NewItem, PendingApprovalRequest, Repeat, ScheduleStore};
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-t34-r2-approve-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data/logs", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({
+                "consoleToken": "synthetic-review-token",
+                "ownerQQ": 8808,
+                "allow": {"groups": [420042], "private": [8808]},
+                "socialV2": {"proactive": {"enabled": false}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:420042": {"agentToken": "test-group", "bootstrapSent": true, "wakeConfig": {"mode": "diving", "infinite": true, "confirmedAt": 1, "triggers": {"atMention": true}}},
+                    "private:8808": {"agentToken": "test-priv", "bootstrapSent": true, "wakeConfig": {"mode": "diving", "infinite": true, "confirmedAt": 1, "triggers": {"atMention": true}}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let mut hub = Hub::new(&context, journal, vec!["group:420042".into(), "private:8808".into()]);
+        hub.tick("bot", 9001).await.unwrap();
+
+        let store = ScheduleStore::new(&context);
+        let now = crate::now_ms() as i64;
+        let req_approve = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:420042".into(),
+                    text: "伴侣模式审批".into(),
+                    at: now + 3_600_000,
+                    repeat: Repeat::Once,
+                    target_user_id: Some("1001".into()),
+                    target_name: Some("小明".into()),
+                }),
+                now,
+            )
+            .unwrap();
+        let req_deny = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:420042".into(),
+                    text: "伴侣模式拒绝".into(),
+                    at: now + 7_200_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                }),
+                now,
+            )
+            .unwrap();
+
+        // 1. Group `/approve <id>` from owner must NOT intercept as an approval command.
+        let group_cmd = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 8808,
+            "message_id": 9910,
+            "message": [{"type": "text", "data": {"text": format!("/approve {}", req_approve.id)}}]
+        });
+        let ev_group: crate::Event = serde_json::from_value(group_cmd.clone()).unwrap();
+        hub.handle(&ev_group, &group_cmd.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(store.pending_approvals().unwrap().len(), 2, "group /approve must not resolve approval");
+
+        // 2. Owner private `/approve <id>` activates the reminder and leaves reply in send outbox.
+        let priv_approve = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 8808,
+            "message_id": 9911,
+            "message": [{"type": "text", "data": {"text": format!("/approve {}", req_approve.id)}}]
+        });
+        let ev_approve: crate::Event = serde_json::from_value(priv_approve.clone()).unwrap();
+        hub.handle(&ev_approve, &priv_approve.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(store.items().unwrap().len(), 1);
+        assert_eq!(store.pending_approvals().unwrap().len(), 1);
+
+        // 3. Owner private `/deny <id>` cancels the pending request.
+        let priv_deny = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 8808,
+            "message_id": 9912,
+            "message": [{"type": "text", "data": {"text": format!("/deny {}", req_deny.id)}}]
+        });
+        let ev_deny: crate::Event = serde_json::from_value(priv_deny.clone()).unwrap();
+        hub.handle(&ev_deny, &priv_deny.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert!(store.pending_approvals().unwrap().is_empty());
+
+        // 4. Stray `/approve remapp-missing` in owner private returns reply without panicking or queuing model wake.
+        let priv_stray = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 8808,
+            "message_id": 9913,
+            "message": [{"type": "text", "data": {"text": "/approve remapp-missing"}}]
+        });
+        let ev_stray: crate::Event = serde_json::from_value(priv_stray.clone()).unwrap();
+        hub.handle(&ev_stray, &priv_stray.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert!(!hub.awaiting.contains_key("private:8808"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     mod ticket24_base { include!("reserved2_ticket24_base_tests.rs"); }

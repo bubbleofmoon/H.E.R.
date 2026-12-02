@@ -135,6 +135,14 @@ impl<'a> Recorded<'a> {
         if let Value::Object(fields) = fields {
             intent.extend(fields);
         }
+        if !intent.contains_key("personaId") {
+            if let Some(pid) = key
+                .as_deref()
+                .and_then(|k| crate::persona::active_id_for_conversation(context, k))
+            {
+                intent.insert("personaId".into(), json!(pid));
+            }
+        }
         intent.entry("t").or_insert_with(|| json!(created_at));
         append_record(context, &Value::Object(intent)).map_err(BeginError::Intent)?;
         Ok(Self {

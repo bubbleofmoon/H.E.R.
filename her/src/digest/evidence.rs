@@ -10,6 +10,21 @@ use serde_json::Value;
 /// Inbound rows one read consumes, and one backlog page counts, at most.
 const ROWS: usize = 2000;
 
+pub(super) struct EvidenceMessage {
+    pub seq: i64,
+    pub person_id: String,
+    pub speaker: String,
+    pub raw_text: String,
+    pub time_ms: Option<i64>,
+    pub message_id: Option<String>,
+}
+
+pub(super) enum MessageLookup {
+    Found(String),
+    Missing,
+    Unknown,
+}
+
 pub(super) struct Batch {
     /// The user message for the model.
     pub input: String,
@@ -25,6 +40,8 @@ pub(super) struct Batch {
     pub replies: (i64, i64),
     /// The reply position this read started from; a skip that consumes no model call keeps it.
     pub from: (i64, i64),
+    /// Verbatim incoming messages included in `input` (for card evidence linking).
+    pub evidence_messages: Vec<EvidenceMessage>,
 }
 
 pub(super) fn space(context: &RuntimeContext) -> &'static str {
@@ -134,6 +151,102 @@ impl Lines {
     }
 }
 
+fn scalar_id(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+pub(super) fn short_term_impressions(context: &RuntimeContext, key: &str) -> Vec<(String, Vec<String>)> {
+    let Ok(state) = context.read_social_state() else {
+        return Vec::new();
+    };
+    let Some(map) = state["conversations"][key]["memberImpressions"].as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, entry) in map {
+        let traits: Vec<String> = entry["traits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !traits.is_empty() {
+            out.push((name.clone(), traits));
+        }
+    }
+    out
+}
+
+pub(super) fn lookup_message_text(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    seq: i64,
+) -> Result<MessageLookup, String> {
+    if seq <= 0 {
+        return Ok(MessageLookup::Missing);
+    }
+    let state = context.read_social_state()?;
+    let messages = state["conversations"][key]["recentMessages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(found) = messages
+        .iter()
+        .find(|m| m["seq"].as_i64() == Some(seq) && m["isSelf"] != true)
+    {
+        let text = found["fullText"]
+            .as_str()
+            .or_else(|| found["text"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        return Ok(MessageLookup::Found(text));
+    }
+
+    // Check inbound.db as authoritative journal if present.
+    let journal = crate::inbound::Journal::open(context)?;
+    let owner = crate::config::owner_id(cfg)
+        .map(|id| id.as_str().to_string())
+        .unwrap_or_default();
+    if let Some((row_seq, stage, _, raw)) = journal
+        .conversation_events(key, seq - 1, 1)?
+        .into_iter()
+        .next()
+    {
+        if row_seq == seq && (stage == "handled" || stage == "backfilled") {
+            if let Some((_person, _speaker, text, _rendered)) =
+                journal_rendered(raw.as_str(), &owner, seq, &Value::Null)
+            {
+                return Ok(MessageLookup::Found(text));
+            }
+            return Ok(MessageLookup::Missing);
+        }
+    }
+
+    let limit = crate::config::social_v2(cfg).context.recent_limit;
+    let min_recent_seq = messages
+        .iter()
+        .filter_map(|m| m["seq"].as_i64())
+        .min()
+        .unwrap_or(i64::MAX);
+    if !messages.is_empty() && messages.len() >= limit && seq < min_recent_seq {
+        Ok(MessageLookup::Unknown)
+    } else {
+        Ok(MessageLookup::Missing)
+    }
+}
+
 fn social(context: &RuntimeContext, key: &str, cursor: DigestCursor, max_chars: usize, view: &Value) -> Result<Option<Batch>, String> {
     let state = context.read_social_state()?;
     let messages = state["conversations"][key]["recentMessages"].as_array().cloned().unwrap_or_default();
@@ -141,8 +254,8 @@ fn social(context: &RuntimeContext, key: &str, cursor: DigestCursor, max_chars: 
     // A recreated conversation restarts its sequence below the cursor: read it from the start.
     let after = if max_seq < cursor.through { 0 } else { cursor.through };
     let start = messages.iter().rposition(|m| m["seq"].as_i64().is_some_and(|s| s <= after)).map_or(0, |i| i + 1);
-    // (own, seq, line) after the cursor; an incoming message without a sequence is not evidence.
-    let entries: Vec<(bool, Option<i64>, Option<String>)> = messages[start..].iter().filter_map(|m| {
+    // (own, seq, rendered, evidence) after the cursor; an incoming message without a sequence is not evidence.
+    let entries: Vec<(bool, Option<i64>, Option<String>, Option<EvidenceMessage>)> = messages[start..].iter().filter_map(|m| {
         let own = m["isSelf"] == true;
         let seq = m["seq"].as_i64();
         if !own && seq.is_none() { return None; }
@@ -154,23 +267,42 @@ fn social(context: &RuntimeContext, key: &str, cursor: DigestCursor, max_chars: 
             m["sender"].as_str().filter(|s| !s.is_empty() && *s != "私聊").or_else(|| m["userId"].as_str()).unwrap_or("对方")
         };
         let rendered = (!text.is_empty() && (own || !is_command(plain, owner))).then(|| line(view, seq.filter(|_| !own), speaker, &text));
-        Some((own, seq, rendered))
+        let ev = if let (false, Some(seq), true) = (own, seq, rendered.is_some()) {
+            let person_id = scalar_id(&m["userId"]).unwrap_or_else(|| speaker.to_string());
+            let time_ms = m["time"].as_i64();
+            let message_id = m["messageId"].as_str().map(str::to_string);
+            Some(EvidenceMessage {
+                seq,
+                person_id,
+                speaker: speaker.to_string(),
+                raw_text: text,
+                time_ms,
+                message_id,
+            })
+        } else {
+            None
+        };
+        Some((own, seq, rendered, ev))
     }).collect();
     // Only a sequenced message moves the cursor; HER's own lines before it never take its room.
-    let Some((_, _, lead)) = entries.iter().find(|(_, seq, _)| seq.is_some()) else { return Ok(None) };
+    let Some((_, _, lead, _)) = entries.iter().find(|(_, seq, _, _)| seq.is_some()) else { return Ok(None) };
     let mut out = Lines::new(key, max_chars);
     out.hold_for(lead.as_deref());
     let (mut first, mut through, mut count, mut pending) = (0, 0, 0usize, 0usize);
-    for (own, seq, rendered) in &entries {
-        let incoming = usize::from(rendered.is_some() && !*own);
+    let mut evidence_messages = Vec::new();
+    for (own, seq, rendered, ev) in entries {
+        let incoming = usize::from(rendered.is_some() && !own);
         pending += incoming;
-        let Some(seq) = *seq else {
-            if let Some(rendered) = rendered { out.push_context(rendered); }
+        let Some(seq) = seq else {
+            if let Some(rendered) = rendered { out.push_context(&rendered); }
             continue;
         };
         if out.full() { continue; }
-        if let Some(rendered) = rendered {
+        if let Some(rendered) = &rendered {
             if !out.push(rendered) { continue; }
+        }
+        if let Some(ev) = ev {
+            evidence_messages.push(ev);
         }
         count += incoming;
         if first == 0 { first = seq; }
@@ -178,10 +310,10 @@ fn social(context: &RuntimeContext, key: &str, cursor: DigestCursor, max_chars: 
         out.release();
     }
     if through == 0 { return Ok(None); }
-    Ok(Some(Batch { input: out.text, first, through, messages: count, pending, replies: (cursor.replies_ms, cursor.replies_seq), from: (cursor.replies_ms, cursor.replies_seq) }))
+    Ok(Some(Batch { input: out.text, first, through, messages: count, pending, replies: (cursor.replies_ms, cursor.replies_seq), from: (cursor.replies_ms, cursor.replies_seq), evidence_messages }))
 }
 
-fn journal_line(raw: &str, owner: &str, seq: i64, view: &Value) -> Option<String> {
+fn journal_rendered(raw: &str, owner: &str, seq: i64, view: &Value) -> Option<(String, String, String, String)> {
     let event: Value = serde_json::from_str(raw).ok()?;
     if event["post_type"] != "message" {
         return None; // includes `message_sent` echoes of HER's own notices
@@ -195,7 +327,7 @@ fn journal_line(raw: &str, owner: &str, seq: i64, view: &Value) -> Option<String
     }
     let user = user.to_string();
     let rendered = crate::inbound_text::render_inbound(&event["message"], self_id, &mut crate::inbound_text::NoLookups);
-    let (text, plain) = (rendered.text.trim(), rendered.plain.trim());
+    let (text, plain) = (rendered.text.trim().to_string(), rendered.plain.trim());
     let is_owner = !owner.is_empty() && user == owner;
     // Commands are decided on the plain rendering without the quoted reply, as the bridge decides them.
     if text.is_empty() || is_command(plain, is_owner) {
@@ -204,9 +336,10 @@ fn journal_line(raw: &str, owner: &str, seq: i64, view: &Value) -> Option<String
     let speaker = if is_owner { "管理员".to_string() } else {
         event["sender"]["card"].as_str().filter(|s| !s.is_empty())
             .or_else(|| event["sender"]["nickname"].as_str().filter(|s| !s.is_empty()))
-            .map(str::to_string).unwrap_or(user)
+            .map(str::to_string).unwrap_or_else(|| user.clone())
     };
-    Some(line(view, Some(seq), &speaker, text))
+    let formatted = line(view, Some(seq), &speaker, &text);
+    Some((user, speaker, text, formatted))
 }
 
 fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCursor, max_chars: usize, need: usize, view: &Value)
@@ -215,8 +348,8 @@ fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCurso
     // A recreated journal restarts its sequence below the cursor: read it from the start.
     let after = if journal.last_seq(key)? < cursor.through { 0 } else { cursor.through };
     let owner = crate::config::owner_id(cfg).map(|id| id.as_str().to_string()).unwrap_or_default();
-    let line_of = |seq: i64, stage: &str, raw: &str| {
-        if stage == "handled" || stage == "backfilled" { journal_line(raw, &owner, seq, view) } else { None }
+    let entry_of = |seq: i64, stage: &str, raw: &str| {
+        if stage == "handled" || stage == "backfilled" { journal_rendered(raw, &owner, seq, view) } else { None }
     };
     // One row more than a read consumes shows whether the read reached the end.
     let rows = journal.conversation_events(key, after, ROWS + 1)?;
@@ -227,10 +360,11 @@ fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCurso
     // digest starts at its first row.
     let start = if cursor.replies_ms > 0 { (cursor.replies_ms, cursor.replies_seq) } else { (*first_at - 1, i64::MAX) };
     let mut replies = crate::harness::store::assistant_texts(context, key, start)?.into_iter().peekable();
-    let mut lead = line_of(*lead_seq, lead_stage.as_str(), lead_raw.as_str());
+    let mut lead = entry_of(*lead_seq, lead_stage.as_str(), lead_raw.as_str());
     let mut out = Lines::new(key, max_chars);
-    out.hold_for(lead.as_deref());
+    out.hold_for(lead.as_ref().map(|(_, _, _, f)| f.as_str()));
     let (mut first, mut through, mut messages, mut pending, mut progress) = (0, 0, 0usize, 0usize, start);
+    let mut evidence_messages = Vec::new();
     // A reply that does not fit ends HER's replies for this input, so their progress has no gap.
     let (mut replies_open, mut stopped, mut paged) = (true, false, false);
     for (i, (seq, stage, received_ms, raw)) in rows.iter().enumerate() {
@@ -240,7 +374,7 @@ fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCurso
             paged = i == ROWS;
             break;
         }
-        let rendered = if i == 0 { lead.take() } else { line_of(seq, stage, raw.as_str()) };
+        let rendered = if i == 0 { lead.take() } else { entry_of(seq, stage, raw.as_str()) };
         // HER's replies that came before this row.
         while replies_open && !out.full() && replies.peek().is_some_and(|(at, _, _)| *at < received_ms) {
             let (at, id, text) = replies.next().expect("peeked reply");
@@ -250,10 +384,18 @@ fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCurso
             pending += usize::from(rendered.is_some());
             continue;
         }
-        if let Some(rendered) = &rendered {
+        if let Some((person_id, speaker, raw_text, formatted)) = rendered {
             pending += 1;
-            if !out.push(rendered) { continue; }
+            if !out.push(&formatted) { continue; }
             messages += 1;
+            evidence_messages.push(EvidenceMessage {
+                seq,
+                person_id,
+                speaker,
+                raw_text,
+                time_ms: Some(received_ms),
+                message_id: None,
+            });
         }
         if first == 0 { first = seq; }
         through = seq;
@@ -273,7 +415,7 @@ fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCurso
             let page = journal.conversation_events(key, last, ROWS)?;
             for (seq, stage, _, raw) in &page {
                 if in_flight(stage.as_str()) { break 'pages; }
-                pending += usize::from(line_of(*seq, stage.as_str(), raw.as_str()).is_some());
+                pending += usize::from(entry_of(*seq, stage.as_str(), raw.as_str()).is_some());
                 if pending >= need { break 'pages; }
                 last = *seq;
             }
@@ -281,5 +423,5 @@ fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCurso
         }
     }
     if through == 0 { return Ok(None); } // defensive: the first row always has its room
-    Ok(Some(Batch { input: out.text, first, through, messages, pending, replies: progress, from: start }))
+    Ok(Some(Batch { input: out.text, first, through, messages, pending, replies: progress, from: start, evidence_messages }))
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { LEGACY_REDIRECTS, pageForPath, sanitizeNextPath } from './navigation';
+import { LEGACY_REDIRECTS, NAV_ITEMS, pageForPath, sanitizeNextPath } from './navigation';
 
 describe('sanitizeNextPath', () => {
   it('blocks protocol-relative, external URLs, empty inputs, and auth loop routes', () => {
@@ -45,5 +45,12 @@ describe('LEGACY_REDIRECTS and pageForPath', () => {
     expect(pageForPath('/settings/models')).toBe('models');
 
     expect(pageForPath('/nonexistent-route')).toBe('overview');
+  });
+
+  it('registers shipped persona suggestions and memory people tabs in NAV_ITEMS', () => {
+    const persona = NAV_ITEMS.find((item) => item.id === 'persona');
+    const memory = NAV_ITEMS.find((item) => item.id === 'memory');
+    expect(persona?.tabs?.map((t) => t.id)).toEqual(['personas', 'suggestions', 'prompts']);
+    expect(memory?.tabs?.map((t) => t.id)).toEqual(['library', 'people', 'slang', 'media']);
   });
 });

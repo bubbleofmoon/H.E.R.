@@ -1082,6 +1082,7 @@ pub(crate) async fn run(
     let mut interaction_hub = None;
     // DSH probe, health snapshot for the console and the SnowLuma status poll: once per process, not per connection.
     tokio::spawn(dependency_watch::run(runtime_context.clone()));
+    let _migration = crate::memory::spawn_background_migration(runtime_context.clone());
     // Reconnect pacing: doubling waits up to 30 s, reset only by a connection that delivered frames (no storm
     // during a long outage); a warning at the third failure in a row.
     let mut gateway_backoff = dependency::ReconnectBackoff::gateway();
@@ -1820,6 +1821,63 @@ pub(crate) async fn run(
             if turn_recovery::owner_command(runtime_context, &journal, &ev, &text, replayed).await?
             {
                 continue;
+            }
+
+            if is_message && ev.message_type == "private" {
+                let (plain, _, _) = plain_text(&ev.message, self_id);
+                if crate::schedule::is_approval_command(&plain) {
+                    if let Ok(cmd_cfg) = runtime_context.load_config() {
+                        let uid = sender.unwrap_or(0);
+                        let key = format!("private:{uid}");
+                        let uid_str = uid.to_string();
+                        if crate::config::owner_id(&cmd_cfg)
+                            .is_some_and(|owner| owner.matches_conversation(&key) && owner.matches_sender(&uid_str))
+                        {
+                            let ctx = runtime_context.clone();
+                            let cfg_copy = cmd_cfg.clone();
+                            let key_copy = key.clone();
+                            let user_copy = uid_str.clone();
+                            let plain_copy = plain.clone();
+                            let outcome = tokio::task::spawn_blocking(move || {
+                                crate::schedule::resolve_owner_approval_command(
+                                    &ctx, &cfg_copy, &key_copy, &user_copy, &plain_copy,
+                                )
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?;
+                            if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
+                                let inbound_key = inbound::event_key(
+                                    &key,
+                                    &ev.post_type,
+                                    event_message_id(&ev).as_deref(),
+                                    &text,
+                                );
+                                if !replayed
+                                    && journal
+                                        .record_received(
+                                            inbound_key.clone(),
+                                            key.clone(),
+                                            text.clone(),
+                                            now_ms() as i64,
+                                        )
+                                        .await?
+                                        == inbound::Receipt::Duplicate
+                                {
+                                    continue;
+                                }
+                                journal.mark_handled(vec![inbound_key], now_ms() as i64).await?;
+                                let ctx = runtime_context.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    chat::send_owner_approval_reply(
+                                        &ctx, &cmd_cfg, &key, &uid_str, &reply,
+                                    );
+                                })
+                                .await;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
 
             if let Some(hub) = chat_hub.as_mut() {

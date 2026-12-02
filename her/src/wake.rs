@@ -128,6 +128,8 @@ pub struct WakeCfg {
     pub proactive_quiet_start_hour: u8,
     pub proactive_quiet_end_hour: u8,
     pub proactive_max_self_msgs_per_hour: usize,
+    /// Active persona's neediness trait (`0..=3`; `0` disables proactive reach-outs).
+    pub proactive_neediness: u8,
     /// 回合跑了多久之后，允许被「确定性触发」打断（毫秒）。**0 = 不打断（默认）**。
     ///
     /// 为什么默认关掉：JS 那边**根本没有打断机制**（`bridge.js` 里 preempt/打断 零命中），
@@ -172,6 +174,7 @@ impl Default for WakeCfg {
             proactive_quiet_start_hour: 23,
             proactive_quiet_end_hour: 8,
             proactive_max_self_msgs_per_hour: 5,
+            proactive_neediness: crate::persona::DEFAULT_NEEDINESS,
             preempt_after_ms: 0,
             turn_hard_cap_ms: DEFAULT_TURN_HARD_CAP_MS,
             turn_ceiling_ms: TURN_CEILING_DEFAULT_MS,
@@ -227,6 +230,29 @@ pub struct SelfMessage {
     pub text: String,
 }
 
+/// Maximum consecutive unanswered proactive reach-outs per conversation before pausing reach-outs.
+pub const PROACTIVE_UNANSWERED_CAP: u32 = 2;
+
+/// Interval multiplier for `traits.neediness` (`0..=3`), scaling reach-out delay down monotonically as neediness rises.
+pub fn neediness_interval_scale(neediness: u8) -> f64 {
+    match neediness {
+        0 => 0.0,
+        1 => 1.0,
+        2 => 0.6,
+        _ => 0.3,
+    }
+}
+
+/// Probability multiplier for `traits.neediness` (`0..=3`), scaling reach-out chance up monotonically as neediness rises.
+pub fn neediness_probability_scale(neediness: u8) -> f64 {
+    match neediness {
+        0 => 0.0,
+        1 => 1.0,
+        2 => 1.5,
+        _ => 2.0,
+    }
+}
+
 /// 每会话一个，持有所有定时器的截止时刻。
 #[derive(Debug, Clone)]
 pub struct WakeScheduler {
@@ -240,6 +266,8 @@ pub struct WakeScheduler {
     pub sleep_at: Option<i64>,
     pub reply_check_at: Option<i64>,
     pub proactive_at: Option<i64>,
+    pub unanswered_reach_outs: u32,
+    pub reach_out_eligible: bool,
     pub pending: VecDeque<PendingWake>,
 
     pub last_ai_reply_at: i64,
@@ -275,6 +303,8 @@ impl WakeScheduler {
             sleep_at: None,
             reply_check_at: None,
             proactive_at: None,
+            unanswered_reach_outs: 0,
+            reach_out_eligible: true,
             pending: VecDeque::new(),
             last_ai_reply_at: 0,
             last_incoming_at: 0,
@@ -488,7 +518,10 @@ impl WakeScheduler {
 
     /// Schedule a deferred reply check after `auto_reply_check_ms`.
     pub fn schedule_reply_check(&mut self, now: i64, _recent_self: &[SelfMessage]) -> Outcome {
-        if !self.cfg.enabled || self.paused {
+        if !self.cfg.enabled
+            || self.paused
+            || self.unanswered_reach_outs >= PROACTIVE_UNANSWERED_CAP
+        {
             return Outcome::Skipped("不满足条件");
         }
         // Skip scheduling when a wake, finite sleep, or reply-check timer is already pending.
@@ -532,25 +565,48 @@ impl WakeScheduler {
         Outcome::Armed
     }
 
+    /// Returns `true` when `at_ms` falls inside configured quiet hours in `self.cfg.zone`.
+    pub fn is_proactive_quiet_hour(&self, at_ms: i64) -> bool {
+        let hour = crate::local_time::at(at_ms, &self.cfg.zone).hour() as u8;
+        let start = self.cfg.proactive_quiet_start_hour;
+        let end = self.cfg.proactive_quiet_end_hour;
+        if start == end {
+            false
+        } else if start < end {
+            hour >= start && hour < end
+        } else {
+            hour >= start || hour < end
+        }
+    }
+
     /// 对应 JS 的 scheduleProactiveCheckV2 的「安排下一次」部分。
     /// `rand01` 由调用方给，保证可测试。
     pub fn schedule_proactive(&mut self, now: i64, rand01: f64) -> Outcome {
-        if !self.cfg.proactive_enabled || self.paused {
+        if !self.cfg.proactive_enabled
+            || self.paused
+            || self.cfg.proactive_neediness == 0
+            || self.unanswered_reach_outs >= PROACTIVE_UNANSWERED_CAP
+            || !self.reach_out_eligible
+        {
             return Outcome::Skipped("主动机会已关闭");
         }
         if self.proactive_at.is_some() {
             return Outcome::AlreadyArmed;
         }
-        let min = self.cfg.proactive_min_ms.max(60_000);
-        let max = self.cfg.proactive_max_ms.max(min);
+        let scale = neediness_interval_scale(self.cfg.proactive_neediness);
+        let base_min = self.cfg.proactive_min_ms.max(60_000) as f64;
+        let base_max = self.cfg.proactive_max_ms.max(self.cfg.proactive_min_ms.max(60_000)) as f64;
+        let min = (base_min * scale).round().max(15_000.0) as i64;
+        let max = (base_max * scale).round().max(min as f64) as i64;
         let span = (max - min) as f64;
         let delay = (min as f64 + rand01.clamp(0.0, 1.0) * span).floor() as i64;
         self.proactive_at = Some(now + delay);
         Outcome::Armed
     }
 
-    /// Gate on idle threshold, configured quiet hours in `self.cfg.zone`, and hourly self-message cap,
-    /// then compare `rand01` against `proactive_probability`.
+    /// Gate on neediness trait, unanswered cap, group eligibility, idle threshold, configured quiet
+    /// hours in `self.cfg.zone`, and hourly self-message cap, then compare `rand01` against scaled
+    /// `proactive_probability`.
     pub fn proactive_should_fire(
         &self,
         now: i64,
@@ -558,21 +614,19 @@ impl WakeScheduler {
         _pending_thoughts: usize,
         self_msgs_last_hour: usize,
     ) -> bool {
+        if !self.cfg.proactive_enabled
+            || self.paused
+            || self.cfg.proactive_neediness == 0
+            || self.unanswered_reach_outs >= PROACTIVE_UNANSWERED_CAP
+            || !self.reach_out_eligible
+        {
+            return false;
+        }
         let idle = now - self.last_incoming_at;
         if idle < self.cfg.proactive_idle_ms {
             return false;
         }
-        let hour = crate::local_time::at(now, &self.cfg.zone).hour() as u8;
-        let start = self.cfg.proactive_quiet_start_hour;
-        let end = self.cfg.proactive_quiet_end_hour;
-        let in_quiet = if start == end {
-            false
-        } else if start < end {
-            hour >= start && hour < end
-        } else {
-            hour >= start || hour < end
-        };
-        if in_quiet {
+        if self.is_proactive_quiet_hour(now) {
             return false;
         }
         if self.cfg.proactive_max_self_msgs_per_hour > 0
@@ -580,11 +634,12 @@ impl WakeScheduler {
         {
             return false;
         }
-        let prob = if self.cfg.proactive_probability.is_finite() {
+        let base_prob = if self.cfg.proactive_probability.is_finite() {
             self.cfg.proactive_probability.clamp(0.0, 1.0)
         } else {
             0.4
         };
+        let prob = (base_prob * neediness_probability_scale(self.cfg.proactive_neediness)).clamp(0.0, 1.0);
         if prob <= 0.0 {
             return false;
         }
@@ -704,10 +759,11 @@ impl WakeScheduler {
         if let Some(at) = self.reply_check_at {
             if at <= now {
                 self.reply_check_at = None;
-                // Suppress redundant replyCheck when an outbound reply already covered the latest inbound.
+                // Suppress redundant replyCheck when an outbound reply already covered the latest inbound
+                // or when unanswered reach-outs hit the cap.
                 let already_replied =
                     self.last_ai_reply_at > 0 && self.last_ai_reply_at >= self.last_incoming_at;
-                if !already_replied {
+                if !already_replied && self.unanswered_reach_outs < PROACTIVE_UNANSWERED_CAP {
                     out.push("replyCheck".to_string());
                 }
             }
@@ -1024,7 +1080,14 @@ fn has_any_trigger(wc: &Value) -> bool {
 /// Remove persisted wake-plan bookkeeping from a copy crossing the tool or prompt boundary.
 pub(crate) fn without_wake_bookkeeping(mut plan: Value) -> Value {
     if let Some(fields) = plan.as_object_mut() {
-        for name in ["sleepRangeMs", "inheritsKeywords", "customKeywordsFor"] {
+        for name in [
+            "sleepRangeMs",
+            "inheritsKeywords",
+            "customKeywordsFor",
+            "unansweredReachOuts",
+            "lastReachOutTarget",
+            "reachOutPending",
+        ] {
             fields.shift_remove(name);
         }
     }
@@ -2144,5 +2207,106 @@ mod tests {
         assert!(!s.proactive_should_fire(day, 0.01, 0, 5));
         s.cfg.proactive_max_self_msgs_per_hour = 0;
         assert!(s.proactive_should_fire(day, 0.01, 0, 50));
+    }
+
+    #[test]
+    fn neediness_scales_interval_and_probability_and_cap_stops_reachouts() {
+        let mut s = WakeScheduler::new(
+            WakeCfg {
+                proactive_enabled: true,
+                proactive_min_ms: 100_000,
+                proactive_max_ms: 100_000,
+                proactive_idle_ms: 10_000,
+                proactive_probability: 0.4,
+                proactive_quiet_start_hour: 23,
+                proactive_quiet_end_hour: 8,
+                proactive_neediness: 0,
+                zone: crate::local_time::beijing_tariff_zone(),
+                ..Default::default()
+            },
+            WakeConfig::default(),
+        );
+        let day = 1_793_001_600_000; // 16:00 CST
+
+        // neediness=0 disables scheduling & firing
+        assert!(matches!(s.schedule_proactive(day, 0.5), Outcome::Skipped(_)));
+        assert_eq!(s.proactive_at, None);
+        assert!(!s.proactive_should_fire(day, 0.0, 0, 0));
+
+        // 1 -> 100_000ms (1.0x), 2 -> 60_000ms (0.6x), 3 -> 30_000ms (0.3x)
+        s.cfg.proactive_neediness = 1;
+        assert_eq!(s.schedule_proactive(day, 0.0), Outcome::Armed);
+        let t1 = s.proactive_at.unwrap();
+        s.proactive_at = None;
+        s.cfg.proactive_neediness = 2;
+        assert_eq!(s.schedule_proactive(day, 0.0), Outcome::Armed);
+        let t2 = s.proactive_at.unwrap();
+        s.proactive_at = None;
+        s.cfg.proactive_neediness = 3;
+        assert_eq!(s.schedule_proactive(day, 0.0), Outcome::Armed);
+        let t3 = s.proactive_at.unwrap();
+        assert!(t1 > t2 && t2 > t3, "intervals must shrink monotonically: {t1} > {t2} > {t3}");
+        assert_eq!(t1 - day, 100_000);
+        assert_eq!(t2 - day, 60_000);
+        assert_eq!(t3 - day, 30_000);
+
+        // Probability scales monotonically: 1 -> 0.4, 2 -> 0.6, 3 -> 0.8
+        s.cfg.proactive_neediness = 1;
+        assert!(s.proactive_should_fire(day, 0.39, 0, 0));
+        assert!(!s.proactive_should_fire(day, 0.41, 0, 0));
+        s.cfg.proactive_neediness = 2;
+        assert!(s.proactive_should_fire(day, 0.59, 0, 0));
+        assert!(!s.proactive_should_fire(day, 0.61, 0, 0));
+        s.cfg.proactive_neediness = 3;
+        assert!(s.proactive_should_fire(day, 0.79, 0, 0));
+        assert!(!s.proactive_should_fire(day, 0.81, 0, 0));
+
+        // Unanswered cap of 2 stops scheduling & firing even with neediness=3
+        s.proactive_at = None;
+        s.unanswered_reach_outs = PROACTIVE_UNANSWERED_CAP;
+        assert!(matches!(s.schedule_proactive(day, 0.0), Outcome::Skipped(_)));
+        assert_eq!(s.proactive_at, None);
+        assert!(!s.proactive_should_fire(day, 0.0, 0, 0));
+        s.unanswered_reach_outs = 1;
+        assert!(s.proactive_should_fire(day, 0.0, 0, 0));
+
+        // Ineligible conversation (e.g., empty group) stops reach-outs
+        s.reach_out_eligible = false;
+        assert!(matches!(s.schedule_proactive(day, 0.0), Outcome::Skipped(_)));
+        assert!(!s.proactive_should_fire(day, 0.0, 0, 0));
+
+        // Bookkeeping stripped from wake-config baseline / model copy
+        let stripped = super::without_wake_bookkeeping(serde_json::json!({
+            "mode": "diving",
+            "unansweredReachOuts": 2,
+            "lastReachOutTarget": "阿明",
+            "reachOutPending": true,
+        }));
+        assert!(stripped.get("unansweredReachOuts").is_none());
+        assert!(stripped.get("lastReachOutTarget").is_none());
+        assert!(stripped.get("reachOutPending").is_none());
+        assert_eq!(stripped["mode"], serde_json::json!("diving"));
+    }
+
+    #[test]
+    fn reply_check_is_suppressed_at_unanswered_cap_and_resumes_after_reset() {
+        let mut s = sched();
+        s.cfg.enabled = true;
+        s.cfg.auto_reply_check_ms = 30_000;
+        let now = 1_000_000;
+        s.unanswered_reach_outs = PROACTIVE_UNANSWERED_CAP;
+        assert!(matches!(
+            s.schedule_reply_check(now, &[]),
+            Outcome::Skipped(_)
+        ));
+        assert_eq!(s.reply_check_at, None);
+        s.reply_check_at = Some(now + 10_000);
+        s.last_incoming_at = now + 5_000;
+        assert!(s.fire_due(now + 10_000).is_empty());
+
+        s.unanswered_reach_outs = 0;
+        assert_eq!(s.schedule_reply_check(now, &[]), Outcome::Armed);
+        assert_eq!(s.reply_check_at, Some(now + 30_000));
+        assert_eq!(s.fire_due(now + 30_000), vec!["replyCheck".to_string()]);
     }
 }

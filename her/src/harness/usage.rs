@@ -21,8 +21,12 @@ pub(crate) const DIGEST: &str = "digest";
 pub(crate) const SUMMARY: &str = "summary";
 /// The `job` of the slang learner's samples.
 pub(crate) const SLANG: &str = "slang";
+/// The `job` of the persona suggestion checker's samples.
+pub(crate) const PERSONA_CHECKER: &str = "persona_checker";
 /// The ledger key the digest's samples are filed under.
 pub(crate) const DIGEST_KEY: &str = "internal:digest";
+/// The ledger key the persona suggestion checker's samples are filed under.
+pub(crate) const PERSONA_CHECKER_KEY: &str = "internal:persona-checker";
 
 /// Where one request is filed in the token ledger.
 #[derive(Clone, Debug, PartialEq)]

@@ -8,24 +8,27 @@ pub const REFUSAL: &str = "人设只能由管理员在私聊或控制台切换�
 pub const ROLE_RETIRED: &str = "角色卡已停用：请用 /persona 或控制台的人设页切换人设。";
 pub const NOT_APPLICABLE: &str = "closed-agent 模式不使用人设，人设未改变。";
 
-/// Whole-message forms: `/persona`, `/persona <name>`, `/persona <name|off> <conversation>`.
+/// Whole-message forms: `/persona`, `/persona <name>`, `/persona <name|off> <conversation>`,
+/// and `/persona undo <suggestion-id>`.
 pub fn is_persona_command(plain: &str) -> bool {
     let words: Vec<&str> = plain.split_whitespace().collect();
     words.first().is_some_and(|w| w.eq_ignore_ascii_case("/persona")) && words.len() <= 3
 }
 
+pub(crate) fn is_persona_command_authorized(cfg: &Value, key: &str, sender: &str) -> bool {
+    crate::config::owner_id(cfg)
+        .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
+}
+
 pub fn handle(context: &RuntimeContext, key: &str, sender: &str, plain: &str) -> Result<(), String> {
     let cfg = context.load_config().map_err(str::to_string)?;
-    let administrator = crate::config::owner_id(&cfg)
-        .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender));
+    let administrator = is_persona_command_authorized(&cfg, key, sender);
     // A change commits only while the sender is still the administrator, checked again under the
     // configuration gate (the reply guard below protects only the reply).
     let authority = || -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
         let gate = crate::conversation_state::acquire(context)?;
         let latest = context.load_config().map_err(|_| (503, "configuration unavailable".to_string()))?;
-        if !crate::config::owner_id(&latest)
-            .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
-        {
+        if !is_persona_command_authorized(&latest, key, sender) {
             return Err((403, "administrator changed".to_string()));
         }
         Ok(Some(gate))
@@ -35,9 +38,7 @@ pub fn handle(context: &RuntimeContext, key: &str, sender: &str, plain: &str) ->
     let guard = || -> Result<(), String> {
         let latest = context.load_config().map_err(str::to_string)?;
         if administrator {
-            if !crate::config::owner_id(&latest)
-                .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
-            {
+            if !is_persona_command_authorized(&latest, key, sender) {
                 return Err("administrator changed".into());
             }
         } else if !crate::chat::allowed_key(&latest, key) {
@@ -76,12 +77,23 @@ pub(crate) fn execute(context: &RuntimeContext, plain: &str, authority: crate::p
             Some(id) => json!({"default": id}),
             None => return format!("人设「{name}」不存在。"),
         },
+        [_, cmd, suggestion_id] if cmd.eq_ignore_ascii_case("undo") => {
+            return match crate::persona_suggestions::undo(context, suggestion_id, authority) {
+                Ok(res) => format!(
+                    "已撤销人设自改建议 {}，人设「{}」已回滚至 v{}。",
+                    suggestion_id,
+                    res["personaName"].as_str().unwrap_or(""),
+                    res["activeVersion"]
+                ),
+                Err((_, error)) => format!("撤销人设自改建议失败：{error}"),
+            };
+        }
         [_, "off", key] => json!({"conversation": key, "persona": null}),
         [_, name, key] => match id_of(name) {
             Some(id) => json!({"conversation": key, "persona": id}),
             None => return format!("人设「{name}」不存在。"),
         },
-        _ => return "用法：/persona、/persona <人设名>、/persona <人设名|off> <group:群号|private:QQ号>".to_string(),
+        _ => return "用法：/persona、/persona <人设名>、/persona <人设名|off> <group:群号|private:QQ号>、/persona undo <建议编号>".to_string(),
     };
     let result = match crate::persona::assign(context, &body, authority) {
         Ok(result) => result,
@@ -141,5 +153,73 @@ mod tests {
         assert_eq!(super::execute(&context, "/persona 会计", open), super::NOT_APPLICABLE);
         assert_eq!(std::fs::read(root.join("data/personas.json")).unwrap(), before, "closed-agent changes nothing");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persona_undo_command_reverts_applied_suggestion() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../backups/ticket 19 persona fixtures")
+            .join(format!("command-undo-{}-{}", std::process::id(), crate::parity_clock::now_ms()));
+        let root = crate::install_root::development_root(root);
+        for dir in ["config", "data", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("config/config.json"), r#"{"consoleToken":"fixture-token","ownerQQ":1,"socialV2":{"wake":{}}}"#).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+        std::fs::write(root.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:43101","model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#).unwrap();
+        let context = crate::runtime::RuntimeContext::from_root(&root).unwrap();
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let created = crate::persona::create(&context, &serde_json::json!({"name": "小鲸鱼", "core": "你是小鲸鱼。", "notes": "原笔记。"}), open).unwrap();
+        let pid = created["id"].as_str().unwrap().to_string();
+        crate::persona::approve(&context, &serde_json::json!({"id": pid, "version": 1}), open).unwrap();
+        crate::persona::update(&context, &serde_json::json!({"id": pid, "notes": "自动笔记。"}), open).unwrap();
+        std::fs::write(
+            root.join("data/persona-suggestions.json"),
+            serde_json::json!({
+                "format": 1,
+                "nextId": 2,
+                "autoPaused": {},
+                "suggestions": [{
+                    "id": "ps1",
+                    "personaId": pid,
+                    "personaName": "小鲸鱼",
+                    "conversation": "group:1",
+                    "baseVersion": 1,
+                    "part": "notes",
+                    "proposedText": "自动笔记。",
+                    "reason": "test",
+                    "evidenceMessageIds": ["m1"],
+                    "status": "applied",
+                    "mode": "auto",
+                    "appliedVersion": 2,
+                    "previousActiveVersion": 1,
+                    "createdAt": 1000
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(super::is_persona_command("/persona undo ps1"));
+        let reply = super::execute(&context, "/persona undo ps1", open);
+        assert!(reply.contains("已撤销") && reply.contains("v1"), "{reply}");
+        assert_eq!(crate::persona::load(&context).unwrap()["personas"][&pid]["activeVersion"], 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persona_command_stays_private_only_even_when_group_rewrite_red_line_is_off() {
+        let cfg = serde_json::json!({
+            "ownerQQ": 7001,
+            "rules": {
+                "redLines": {
+                    "noGroupRewriteOwnerOrPersona": false
+                }
+            }
+        });
+        assert!(super::is_persona_command_authorized(&cfg, "private:7001", "7001"));
+        assert!(
+            !super::is_persona_command_authorized(&cfg, "group:101", "7001"),
+            "/persona must stay private-only regardless of noGroupRewriteOwnerOrPersona"
+        );
     }
 }

@@ -21,6 +21,8 @@ mod walk_tests;
 
 /// The output cap of one digest request.
 pub(crate) const DIGEST_MAX_TOKENS: u32 = 2048;
+/// The output cap of one persona suggestion checker request.
+pub(crate) const PERSONA_CHECKER_MAX_TOKENS: u32 = 1024;
 
 /// A fixed failure class (`quota`, `timeout`, `backend`, `network`, `refusal`, `empty-response`,
 /// `unconfigured`, ...); never provider text.
@@ -39,6 +41,7 @@ pub(crate) struct JobFailure {
 pub(crate) enum Job {
     Digest,
     SlangLearner,
+    PersonaChecker,
 }
 
 impl Job {
@@ -47,6 +50,7 @@ impl Job {
         match self {
             Job::Digest => usage::DIGEST,
             Job::SlangLearner => usage::SLANG,
+            Job::PersonaChecker => usage::PERSONA_CHECKER,
         }
     }
 }
@@ -54,6 +58,11 @@ impl Job {
 pub(crate) trait OneShot: Send + Sync {
     /// One completion: the `system` text (left out when empty), then the user `input`.
     fn complete(&self, system: &str, input: &str) -> Result<String, ModelError>;
+
+    /// One completion returning `(answer, prompt_plus_completion_tokens)`.
+    fn complete_with_usage(&self, system: &str, input: &str) -> Result<(String, u64), ModelError> {
+        self.complete(system, input).map(|text| (text, 0))
+    }
 
     /// One completion returning the classified `Failure` (preserving `errorCode`) on miss.
     fn complete_failure(&self, system: &str, input: &str) -> Result<String, Failure> {
@@ -120,6 +129,10 @@ impl OneShot for NormalizedTestModel {
         self.0.complete(system, input)
     }
 
+    fn complete_with_usage(&self, system: &str, input: &str) -> Result<(String, u64), ModelError> {
+        self.0.complete_with_usage(system, input)
+    }
+
     fn complete_failure(&self, system: &str, input: &str) -> Result<String, Failure> {
         self.0
             .complete_failure(system, input)
@@ -166,7 +179,7 @@ impl WalkPolicy {
         Self {
             allow_retries: true,
             retry_empty: matches!(job, Job::Digest),
-            use_failover_memory: true,
+            use_failover_memory: !matches!(job, Job::PersonaChecker),
             record_events: true,
         }
     }
@@ -355,6 +368,106 @@ pub(crate) fn slang_complete(
     walker.run_within_failure("", prompt, timeout, Cancellation::none())
 }
 
+fn is_local_planner_route(cfg: &Value, route_id: &str) -> bool {
+    if let Some(configured) = cfg
+        .pointer("/harness/localPlannerRoute")
+        .and_then(Value::as_str)
+    {
+        if route_id == configured {
+            return true;
+        }
+    }
+    let lower = route_id.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "local-planner" | "local_planner" | "planner" | "local"
+    ) || lower.starts_with("local-planner")
+        || lower.starts_with("local_planner")
+}
+
+/// Resolves the independent persona checker route walk: explicit local planner model or local
+/// planner route first when configured, otherwise the configured cloud route chain (`None` when
+/// unconfigured).
+pub(crate) fn persona_checker_walk_of(cfg: &Value) -> Option<(Walk, bool)> {
+    for pointer in ["/persona/checker/model", "/harness/localPlannerModel"] {
+        if let Some(raw) = cfg.pointer(pointer) {
+            if let Some(model) = crate::settings::HARNESS_MODEL
+                .normalize(raw)
+                .and_then(|v| v.as_str().map(str::to_string))
+            {
+                return Some((
+                    Walk {
+                        routes: vec![RouteSpec::implicit(model)],
+                        chain: false,
+                    },
+                    true,
+                ));
+            }
+        }
+    }
+    let mut routes = routes::chain(cfg).ok()?;
+    let local_idx = routes
+        .iter()
+        .position(|route| is_local_planner_route(cfg, &route.id));
+    let has_local = local_idx.is_some();
+    if let Some(idx) = local_idx {
+        if idx > 0 {
+            let local_route = routes.remove(idx);
+            routes.insert(0, local_route);
+        }
+    }
+    Some((Walk { routes, chain: true }, has_local))
+}
+
+/// Runs an independent persona suggestion checker completion via `one_shot`, preferring a
+/// configured local planner route when available and falling back to configured cloud routes.
+/// Returns `(response_text, chosen_model_id, used_local_planner)`.
+pub(crate) fn persona_checker_complete(
+    context: &RuntimeContext,
+    cfg: &Value,
+    system: &str,
+    input: &str,
+    timeout: Duration,
+) -> Result<(String, String, bool), JobFailure> {
+    let walk_info = persona_checker_walk_of(cfg);
+    let first_model = walk_info
+        .as_ref()
+        .and_then(|(w, _)| w.routes.first())
+        .map_or_else(|| "unspecified".to_string(), |r| r.model.clone());
+    #[cfg(test)]
+    let has_local = walk_info.as_ref().is_some_and(|(_, local)| *local);
+
+    #[cfg(test)]
+    if let Some(model) = context.test_one_shot(Job::PersonaChecker) {
+        return NormalizedTestModel(model)
+            .complete_failure(system, input)
+            .map(|text| (text, first_model.clone(), has_local))
+            .map_err(|failure| JobFailure {
+                failure,
+                model: first_model,
+            });
+    }
+
+    let (walk, is_local) = walk_info.ok_or_else(|| JobFailure {
+        failure: Failure::new("unconfigured", "unconfigured"),
+        model: "unspecified".to_string(),
+    })?;
+    let walker = RouteWalk::new(
+        context,
+        Job::PersonaChecker,
+        usage::PERSONA_CHECKER_KEY,
+        walk,
+        timeout,
+        PERSONA_CHECKER_MAX_TOKENS,
+    )
+    .map_err(|error| JobFailure {
+        failure: Failure::new(error.0, error.0),
+        model: first_model.clone(),
+    })?;
+    let text = walker.run_within_failure(system, input, timeout, Cancellation::none())?;
+    Ok((text, first_model, is_local))
+}
+
 /// The model `job` asks on `context` through a route walk (`RouteWalk`) over `walk` (`None`: not
 /// configured), bounded as a whole by `timeout`, each request answering at most `max_tokens`
 /// tokens. Each response end is a usage fact (`harness::usage`) under the ledger key `key`.
@@ -429,11 +542,11 @@ struct WalkRequest {
 }
 
 /// Async one-shot route walk over `request.route` via `routes::ChainExecutor` and `OneShotStep`,
-/// returning classified failures and the failing route model.
-async fn run_walk_failure_async(
+/// returning `(answer, spent_tokens)` on success or classified failure and the failing route model.
+async fn run_walk_failure_with_usage_async(
     mut request: WalkRequest,
     cancel: &mut Cancellation,
-) -> Result<String, JobFailure> {
+) -> Result<(String, u64), JobFailure> {
     let fallback_model = |route: &ModelRoute| {
         route
             .routes
@@ -489,7 +602,7 @@ async fn run_walk_failure_async(
     executor
         .next_answer(&mut adapter, cancel)
         .await
-        .map(|success| success.value)
+        .map(|success| (success.value, u64::from(success.spent_tokens)))
         .map_err(|error| JobFailure {
             failure: chain_failure(error),
             model: adapter.last_model.unwrap_or(default_model),
@@ -501,8 +614,9 @@ async fn run_walk_async(
     request: WalkRequest,
     cancel: &mut Cancellation,
 ) -> Result<String, ModelError> {
-    run_walk_failure_async(request, cancel)
+    run_walk_failure_with_usage_async(request, cancel)
         .await
+        .map(|(value, _)| value)
         .map_err(|err| ModelError(err.failure.class))
 }
 
@@ -582,13 +696,13 @@ impl RouteWalk {
         self
     }
 
-    fn run_within_failure(
+    fn run_within_failure_with_usage(
         &self,
         system: &str,
         input: &str,
         within: Duration,
         mut cancel: Cancellation,
-    ) -> Result<String, JobFailure> {
+    ) -> Result<(String, u64), JobFailure> {
         let default_model = self
             .route
             .routes
@@ -608,13 +722,26 @@ impl RouteWalk {
             within,
             policy: self.policy,
         };
-        routes::block_on_shared(async move { run_walk_failure_async(request, &mut cancel).await })
-            .unwrap_or_else(|_| {
-                Err(JobFailure {
-                    failure: Failure::new("network", "MODEL_CONNECTION_ERROR"),
-                    model: default_model,
-                })
+        routes::block_on_shared(async move {
+            run_walk_failure_with_usage_async(request, &mut cancel).await
+        })
+        .unwrap_or_else(|_| {
+            Err(JobFailure {
+                failure: Failure::new("network", "MODEL_CONNECTION_ERROR"),
+                model: default_model,
             })
+        })
+    }
+
+    fn run_within_failure(
+        &self,
+        system: &str,
+        input: &str,
+        within: Duration,
+        cancel: Cancellation,
+    ) -> Result<String, JobFailure> {
+        self.run_within_failure_with_usage(system, input, within, cancel)
+            .map(|(value, _)| value)
     }
 }
 
@@ -622,6 +749,11 @@ impl OneShot for RouteWalk {
     fn complete(&self, system: &str, input: &str) -> Result<String, ModelError> {
         self.complete_failure(system, input)
             .map_err(|f| ModelError(f.class))
+    }
+
+    fn complete_with_usage(&self, system: &str, input: &str) -> Result<(String, u64), ModelError> {
+        self.run_within_failure_with_usage(system, input, self.timeout, Cancellation::none())
+            .map_err(|err| ModelError(err.failure.class))
     }
 
     fn complete_failure(&self, system: &str, input: &str) -> Result<String, Failure> {

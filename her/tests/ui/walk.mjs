@@ -14,6 +14,7 @@ export const pages = {
   },
   persona: { route: '/persona', marker: 'h1', heading: '人设与提示词', ready: ['/api/personas'] },
   memory: { route: '/memory', marker: 'h1', heading: '记忆与知识', ready: [] },
+  rules: { route: '/rules', marker: 'h1', heading: '规则集', ready: ['/api/rules'] },
   behavior: { route: '/behavior', marker: 'h1', heading: '参与模式与参数', ready: ['/api/status'] },
   models: { route: '/models', marker: 'h1', heading: '模型与用量', ready: ['/api/settings/models'] },
   settings: { route: '/settings', marker: 'h1', heading: '全部设置与变更历史', ready: ['/api/settings'] },
@@ -440,6 +441,31 @@ export const walks = {
       const undoBtn = page.locator('section').filter({ hasText: '唤醒词' }).getByRole('button', { name: '撤销' }).first();
       await clickConfirm(page, undoBtn, 'POST', '/api/personas/wake-words/undo', 200, /撤销|确认/);
     },
+    'suggestions-load': async ({ page, state }) => {
+      await observe(page, 'GET', '/api/personas/suggestions', () => switchTab(page, '自改建议'));
+      const personaFilter = page.getByLabel('按人设筛选');
+      await usable(personaFilter);
+      if (state.persona) {
+        await personaFilter.selectOption(state.persona);
+      }
+      await usable(page.getByText('Fixture suggestion note.').first());
+    },
+    'suggestions-rules': async ({ page }) => {
+      await page.getByLabel('每周自动次数上限').fill('4');
+      await click(page, page.getByRole('button', { name: '恢复自动' }), 'POST', '/api/personas/auto-rules');
+    },
+    'suggestions-approve': async ({ page }) => {
+      const btn = page.getByRole('button', { name: '批准', exact: true }).first();
+      await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/approve', 200, /批准并应用/);
+    },
+    'suggestions-undo': async ({ page }) => {
+      const btn = page.getByRole('button', { name: '撤销', exact: true }).first();
+      await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/undo', 200, /一键撤销/);
+    },
+    'suggestions-reject': async ({ page }) => {
+      const btn = page.getByRole('button', { name: '拒绝', exact: true }).first();
+      await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/reject', 200, /确认拒绝/);
+    },
     'sim-prompt-show': async ({ page }) => {
       await switchTab(page, '仿真提示词');
       await usable(page.getByLabel('仿真预设提示词正文'));
@@ -621,6 +647,15 @@ export const walks = {
       if (!liveSend.ok) {
         assert.match(String(liveSend.error ?? ''), /ffprobe/i, `Unexpected voice send error: ${JSON.stringify(liveSend)}`);
       }
+    },
+    'people-cards-list': async ({ page }) => {
+      await switchTab(page, '人物印象卡');
+      await click(page, page.getByRole('button', { name: '刷新人物卡' }), 'GET', '/api/memory/people');
+      await usable(page.getByText('Fixture seeded impression card').first());
+    },
+    'people-cards-detail': async ({ page }) => {
+      await click(page, page.getByRole('button', { name: /5001/ }).first(), 'GET', '/api/memory/person');
+      await usable(page.getByText('Fixture seeded quote').first());
     },
   },
 
@@ -1123,6 +1158,29 @@ export const walks = {
     'token-rotate': async ({ page }) => {
       await page.getByPlaceholder('可选：手动指定新控制台令牌（留空则自动生成）').fill('fixture-rotated-console-token-01');
       await clickConfirm(page, page.getByRole('button', { name: '轮换控制台令牌' }), 'POST', '/api/console/token', 200, /轮换|确认/);
+    },
+  },
+  rules: {
+    'redline-toggle': async ({ page }) => {
+      const sw = page.getByRole('switch', { name: '禁止外发泄露' });
+      await clickConfirm(page, sw, 'POST', '/api/rules/toggle', 200, /确认关闭红线/);
+      await click(page, sw, 'POST', '/api/rules/toggle');
+    },
+    'triggered-toggle': async ({ page }) => {
+      for (const name of [
+        '坦诚非真人身份（按轮触发）',
+        '危机信号认真回应（按轮触发）',
+        '危机信号私聊通知管理员',
+      ]) {
+        const sw = page.getByRole('switch', { name });
+        await click(page, sw, 'POST', '/api/rules/toggle');
+        await click(page, sw, 'POST', '/api/rules/toggle');
+      }
+    },
+    'boundary-toggle': async ({ page }) => {
+      const sw = page.getByRole('switch', { name: '被冒犯时可回怼拒绝' });
+      await click(page, sw, 'POST', '/api/rules/toggle');
+      await click(page, sw, 'POST', '/api/rules/toggle');
     },
   },
 };

@@ -84,7 +84,9 @@ static CHAT_SETTINGS_LIMITER: LazyLock<
 use crate::console::Request;
 use crate::console_auth::{credential_digest, digests_equal, ConsoleAuthority};
 use crate::social_state as authority;
-use crate::memory::{ForgetError, MemoryStore, NewMemory, VerifiedMessage};
+use crate::memory::{
+    EventSourceLink, ForgetError, MemoryStore, NewDatedEvent, NewMemory, VerifiedMessage,
+};
 use crate::runtime::RuntimeContext;
 
 /// The MCP memory tools use the same authorization and mutations as the HTTP surface.
@@ -130,6 +132,26 @@ struct VerifiedWrite {
 
 pub(crate) struct PreparedMemoryOp(MemoryOpKind);
 
+struct MemoryWriteOp {
+    key: String,
+    owner_type: String,
+    scope: Option<String>,
+    kind: String,
+    subject: Option<String>,
+    content: String,
+    tags: Option<String>,
+    source: String,
+    importance: f64,
+    supersedes: Option<i64>,
+    verified: Option<VerifiedWrite>,
+    enforce_attribution: bool,
+    is_owner_conv: bool,
+    occurred_at: Option<String>,
+    default_occurred_at: String,
+    participants: Vec<String>,
+    sources: Vec<EventSourceLink>,
+}
+
 enum MemoryOpKind {
     Acl {
         action: Option<AclAction>,
@@ -143,19 +165,7 @@ enum MemoryOpKind {
         id: i64,
         archived: bool,
     },
-    Write {
-        key: String,
-        owner_type: String,
-        scope: Option<String>,
-        kind: String,
-        subject: Option<String>,
-        content: String,
-        tags: Option<String>,
-        source: String,
-        importance: f64,
-        supersedes: Option<i64>,
-        verified: Option<VerifiedWrite>,
-    },
+    Write(Box<MemoryWriteOp>),
     History {
         key: String,
         id: i64,
@@ -294,6 +304,21 @@ pub(crate) fn handle(
     )
 }
 
+fn admin_token_ok(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    agent_token: &str,
+) -> Result<bool, authority::SocialError> {
+    if crate::rules::no_group_admin_enabled(cfg) {
+        authority::owner_holds_token(context, cfg, key, agent_token)
+    } else if key.starts_with("group:") {
+        authority::holds_token(context, key, agent_token)
+    } else {
+        authority::owner_holds_token(context, cfg, key, agent_token)
+    }
+}
+
 /// One memory or settings action; native query parameters and JSON still merge, body first.
 fn handle_inner(
     action: &str,
@@ -398,7 +423,7 @@ fn parse_and_authorize(
     // `acl` 在 key 校验**之前**处理：控制台调用可以不带 key（JS 同序）
     if action == "acl" {
         let key0 = b.get("key").and_then(Value::as_str).unwrap_or("").trim();
-        let owner_ok = authority::owner_holds_token(context, cfg, key0, &agent_token)
+        let owner_ok = admin_token_ok(context, cfg, key0, &agent_token)
             .map_err(|e| unavailable(e.to_string()))?;
         if !console_ok && !owner_ok {
             return Err((403, "权限调整仅限管理端私聊或控制台操作".to_string()));
@@ -413,7 +438,7 @@ fn parse_and_authorize(
     // `settings-*` 允许管理员私聊调用；控制台令牌拥有管理全权，不能从聊天上下文借用。
     if action == "settings-get" || action == "settings-set" {
         let key0 = b.get("key").and_then(Value::as_str).unwrap_or("").trim();
-        if !authority::owner_holds_token(context, cfg, key0, &agent_token)
+        if !admin_token_ok(context, cfg, key0, &agent_token)
             .map_err(|e| unavailable(e.to_string()))?
         {
             return Err((403, "配置调整仅限管理员私聊".to_string()));
@@ -448,7 +473,7 @@ fn parse_and_authorize(
     }
     if action == "archive" {
         let key = b.get("key").and_then(Value::as_str).unwrap_or("");
-        let owner_ok = authority::owner_holds_token(context, cfg, key, &agent_token)
+        let owner_ok = admin_token_ok(context, cfg, key, &agent_token)
             .map_err(|e| unavailable(e.to_string()))?;
         if !console_ok && !owner_ok {
             return Err((403, "条目归档仅限管理端私聊或控制台执行".to_string()));
@@ -504,19 +529,49 @@ fn parse_and_authorize(
                 }
                 None
             };
-            Ok(Err(PreparedMemoryOp(MemoryOpKind::Write {
-                key,
-                owner_type: b.get("ownerType").and_then(|v| v.as_str()).unwrap_or("session").to_string(),
-                scope: b.get("scope").and_then(|v| v.as_str()).map(str::to_string),
-                kind,
-                subject,
-                content,
-                tags,
-                source,
-                importance,
-                supersedes,
-                verified,
-            })))
+            let owner_type = b.get("ownerType").and_then(|v| v.as_str()).unwrap_or("session").to_string();
+            let scope = b.get("scope").and_then(|v| v.as_str()).map(str::to_string);
+            let is_owner_conv = authority::owner_conversation(cfg).as_deref() == Some(key.as_str());
+            let enforce_attribution = crate::rules::no_group_rewrite_owner_or_persona_enabled(cfg);
+            if !is_owner_conv && enforce_attribution && (owner_type != "session" || scope.as_deref() == Some("private")) {
+                return Err((403, "群聊或非管理员对话无权改写管理员或私聊记忆".to_string()));
+            }
+            let occurred_at = b
+                .get("occurredAt")
+                .or_else(|| b.get("occurred_at"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(64).collect());
+            let default_occurred_at = crate::local_time::at(
+                authority::now_ms(),
+                &crate::local_time::configured_zone(cfg),
+            )
+            .date()
+            .to_string();
+            let participants = parse_event_participants(b.get("participants"));
+            let sources = parse_event_sources(&key, b.get("sources"));
+            Ok(Err(PreparedMemoryOp(MemoryOpKind::Write(Box::new(
+                MemoryWriteOp {
+                    key,
+                    owner_type,
+                    scope,
+                    kind,
+                    subject,
+                    content,
+                    tags,
+                    source,
+                    importance,
+                    supersedes,
+                    verified,
+                    enforce_attribution,
+                    is_owner_conv,
+                    occurred_at,
+                    default_occurred_at,
+                    participants,
+                    sources,
+                },
+            )))))
         }
         "history" => {
             let id = b.get("id").and_then(Value::as_i64).filter(|id| *id > 0)
@@ -563,6 +618,73 @@ fn parse_and_authorize(
     }
 }
 
+fn parse_event_participants(value: Option<&Value>) -> Vec<String> {
+    let mut participants = Vec::new();
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return participants;
+    };
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .map(str::to_string)
+            .or_else(|| item.as_i64().map(|n| n.to_string()))
+            .unwrap_or_default();
+        let s: String = s.chars().take(64).collect();
+        if !s.is_empty() && !participants.contains(&s) {
+            participants.push(s);
+            if participants.len() >= 20 {
+                break;
+            }
+        }
+    }
+    participants
+}
+
+fn parse_event_sources(key: &str, value: Option<&Value>) -> Vec<EventSourceLink> {
+    let mut sources = Vec::new();
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return sources;
+    };
+    for item in arr.iter().take(20) {
+        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            sources.push(EventSourceLink {
+                conversation: key.to_string(),
+                message_seq: None,
+                message_id: Some(s.chars().take(128).collect()),
+                quote: None,
+            });
+        } else if let Some(obj) = item.as_object() {
+            let message_seq = obj
+                .get("messageSeq")
+                .or_else(|| obj.get("seq"))
+                .and_then(Value::as_i64)
+                .filter(|seq| *seq > 0);
+            let message_id = obj
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(128).collect());
+            let quote = obj
+                .get("quote")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(240).collect());
+            if message_seq.is_some() || message_id.is_some() || quote.is_some() {
+                sources.push(EventSourceLink {
+                    conversation: key.to_string(),
+                    message_seq,
+                    message_id,
+                    quote,
+                });
+            }
+        }
+    }
+    sources
+}
+
 fn parse_acl_op(action: Option<AclAction>, b: &Value) -> PreparedMemoryOp {
     PreparedMemoryOp(MemoryOpKind::Acl {
         action,
@@ -600,11 +722,47 @@ fn execute_memory_op(
             let changed = store.admin().archive(id, archived, "console").map_err(|e| (500, e.to_string()))?;
             Ok(json!({"ok":true,"changed":changed,"id":id,"archived":archived}))
         }
-        MemoryOpKind::Write {
-            key, owner_type, scope, kind, subject, content, tags, source, importance, supersedes, verified,
-        } => {
+        MemoryOpKind::Write(write_op) => {
+            let MemoryWriteOp {
+                key,
+                owner_type,
+                scope,
+                kind,
+                subject,
+                content,
+                tags,
+                source,
+                importance,
+                supersedes,
+                verified,
+                enforce_attribution,
+                is_owner_conv,
+                occurred_at,
+                default_occurred_at,
+                participants,
+                mut sources,
+            } = *write_op;
             let reader = store.for_reader(&key);
             let write_failed = |error| (500, format!("写入记忆失败：{}", crate::memory::search_error_message(&error)));
+            let verified_provenance = if verified.is_some() {
+                if is_owner_conv || !enforce_attribution {
+                    "fact"
+                } else {
+                    "inference"
+                }
+            } else {
+                "inference"
+            };
+            if let Some(v) = &verified {
+                if sources.is_empty() {
+                    sources.push(EventSourceLink {
+                        conversation: key.clone(),
+                        message_seq: Some(v.position.1),
+                        message_id: Some(v.id.clone()),
+                        quote: Some(v.text.clone()),
+                    });
+                }
+            }
             let out = if let Some(v) = verified {
                 let message = VerifiedMessage {
                     id: &v.id,
@@ -612,7 +770,7 @@ fn execute_memory_op(
                     author_id: &v.author_id,
                     position: v.position,
                 };
-                reader.write_message(message, supersedes).map_err(write_failed)?
+                reader.write_message_with_policy(message, supersedes, enforce_attribution).map_err(write_failed)?
                     .ok_or((409, "该记忆无法由此消息更正".to_string()))?
             } else {
                 reader.write(&NewMemory {
@@ -626,15 +784,38 @@ fn execute_memory_op(
                     importance,
                 }).map_err(write_failed)?
             };
+            let event_id = if kind == "event" {
+                let occurred = occurred_at.as_deref().unwrap_or(&default_occurred_at);
+                let saved_at = authority::now_ms();
+                Some(
+                    reader
+                        .write_dated_event(&NewDatedEvent {
+                            occurred_at: occurred,
+                            saved_at: Some(saved_at),
+                            participants: &participants,
+                            summary: &content,
+                            sources: &sources,
+                            provenance: verified_provenance,
+                            source_kind: "live_note",
+                        })
+                        .map_err(write_failed)?,
+                )
+            } else {
+                None
+            };
             use sha1::{Digest, Sha1};
             let hash = format!("{:x}", Sha1::digest(content.as_bytes()));
-            Ok(json!({
+            let mut result = json!({
                 "ok": true,
                 "id": out.id,
                 "deduped": out.deduped,
                 "archived": out.archived,
                 "hash": hash
-            }))
+            });
+            if let Some(eid) = event_id {
+                result["eventId"] = json!(eid);
+            }
+            Ok(result)
         }
         MemoryOpKind::History { key, id } => {
             store.for_reader(&key).correction_history(id)
@@ -678,6 +859,164 @@ fn open_store_under_gate(
 ) -> Result<MemoryStore, (u16, String)> {
     crate::memory::open_store_under_gate(context, cfg, restore_gate)
         .map_err(|e| (500, format!("打开记忆库失败：{e}")))
+}
+
+/// Admin-only console memory view & audited owner card actions (`/api/memory/people`,
+/// `/api/memory/person`, `/api/memory/person/approve`, `/api/memory/person/correct`,
+/// `/api/memory/migration`, `/api/memory/migration/run`).
+pub(crate) fn handle_person_card_route(
+    req: &Request,
+    context: &RuntimeContext,
+) -> Result<Value, (u16, String)> {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/memory/migration") => {
+            let (db_exists, status) =
+                crate::memory::migration_status(context).map_err(|e| (503, e))?;
+            return Ok(json!({
+                "ok": true,
+                "dbExists": db_exists,
+                "status": status,
+            }));
+        }
+        ("POST", "/api/memory/migration/run") => {
+            let max_steps = if req.body.trim().is_empty() {
+                None
+            } else {
+                let body = crate::console::parse_object_body(&req.body)?;
+                match body.get("maxSteps") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let steps = v
+                            .as_u64()
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| (400, "maxSteps 必须为正整数".to_string()))?;
+                        Some(steps as usize)
+                    }
+                }
+            };
+            let stop = AtomicBool::new(false);
+            let status = crate::memory::run_migration_once(context, &stop, max_steps)
+                .map_err(|e| (503, e))?;
+            return Ok(json!({
+                "ok": true,
+                "status": status,
+            }));
+        }
+        _ => {}
+    }
+    let restore_gate = crate::restore::writer_gate_shared(context).map_err(|e| (503, e))?;
+    let _gate = crate::conversation_state::acquire(context)?;
+    let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
+    let store = open_store_under_gate(context, &cfg, restore_gate)?;
+    let detail_json = |detail: crate::memory::PersonCardDetail| {
+        json!({
+            "ok": true,
+            "readOnly": true,
+            "card": detail.card,
+            "active": detail.active,
+            "pending": detail.pending,
+            "versions": detail.versions,
+        })
+    };
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/memory/people") => {
+            let scope = req
+                .query
+                .get("scope")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let people = store
+                .admin()
+                .list_people_cards(scope)
+                .map_err(|e| (500, format!("读取人物印象卡列表失败：{e}")))?;
+            Ok(json!({
+                "ok": true,
+                "readOnly": true,
+                "people": people,
+            }))
+        }
+        ("GET", "/api/memory/person") => {
+            let person = req
+                .query
+                .get("person")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "person 不能为空".to_string()))?;
+            let scope = req
+                .query
+                .get("scope")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "scope 不能为空".to_string()))?;
+            let detail = store
+                .admin()
+                .person_card_detail(person, scope)
+                .map_err(|e| (500, format!("读取人物印象卡详情失败：{e}")))?
+                .ok_or_else(|| (404, "未找到对应的人物印象卡".to_string()))?;
+            Ok(detail_json(detail))
+        }
+        ("POST", "/api/memory/person/approve") => {
+            let body = crate::console::parse_object_body(&req.body)?;
+            let person = body
+                .get("person")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "person 不能为空".to_string()))?;
+            let scope = body
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "scope 不能为空".to_string()))?;
+            let approve = body
+                .get("approve")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| (400, "approve 必须为布尔值".to_string()))?;
+            let detail = store
+                .admin()
+                .approve_pending_card(person, scope, approve)
+                .map_err(|e| (500, format!("审批印象卡失败：{e}")))?
+                .ok_or_else(|| (404, "未找到待审批的印象卡版本".to_string()))?;
+            Ok(detail_json(detail))
+        }
+        ("POST", "/api/memory/person/correct") => {
+            let body = crate::console::parse_object_body(&req.body)?;
+            let person = body
+                .get("person")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "person 不能为空".to_string()))?;
+            let scope = body
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "scope 不能为空".to_string()))?;
+            let old_line = body
+                .get("oldLine")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let new_line = body
+                .get("newLine")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "newLine 不能为空".to_string()))?;
+            store
+                .correct_card_line(person, scope, old_line, new_line, Some("owner:console"))
+                .map_err(|e| (500, format!("纠正印象卡失败：{e}")))?;
+            let detail = store
+                .admin()
+                .person_card_detail(person, scope)
+                .map_err(|e| (500, format!("读取纠正后印象卡失败：{e}")))?
+                .ok_or_else(|| (404, "未找到对应的人物印象卡".to_string()))?;
+            Ok(detail_json(detail))
+        }
+        _ => Err((404, format!("未知动作: {}", req.path))),
+    }
 }
 
 /// Use plain incoming text so a quoted reply cannot acquire the quoting sender's authority.

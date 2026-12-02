@@ -38,6 +38,7 @@ const KEY_PINYIN_ALIASES: Record<string, string> = {
   deny: 'hmd jj',
   owner: 'gl yz',
   prompt: 'tsc ms',
+  rules: 'gz gzj',
   schedule: 'rc',
 };
 

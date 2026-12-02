@@ -2,8 +2,9 @@
   "inventory": {
     "overview": 4,
     "conversations": 17,
-    "persona": 21,
-    "memory": 28,
+    "persona": 26,
+    "memory": 30,
+    "rules": 3,
     "behavior": 11,
     "models": 11,
     "settings": 4,
@@ -195,6 +196,46 @@
         "persona.approve"
       ]
     },
+    "persona-suggestions-load": {
+      "label": "加载人设自改建议与策略",
+      "area": "persona",
+      "section": "suggestions",
+      "sources": [
+        "persona.suggestions-load"
+      ]
+    },
+    "persona-suggestions-rules": {
+      "label": "保存人设自改模式与策略",
+      "area": "persona",
+      "section": "suggestions",
+      "sources": [
+        "persona.suggestions-rules"
+      ]
+    },
+    "persona-suggestions-approve": {
+      "label": "批准人设自改建议",
+      "area": "persona",
+      "section": "suggestions",
+      "sources": [
+        "persona.suggestions-approve"
+      ]
+    },
+    "persona-suggestions-undo": {
+      "label": "撤销已应用的人设建议",
+      "area": "persona",
+      "section": "suggestions",
+      "sources": [
+        "persona.suggestions-undo"
+      ]
+    },
+    "persona-suggestions-reject": {
+      "label": "拒绝人设自改建议",
+      "area": "persona",
+      "section": "suggestions",
+      "sources": [
+        "persona.suggestions-reject"
+      ]
+    },
     "sim-prompt-view": {
       "label": "查看预设仿真提示词",
       "area": "persona",
@@ -340,6 +381,28 @@
       "section": "memory",
       "sources": [
         "memory.archive"
+      ]
+    },
+    "people-cards-list": {
+      "label": "人物印象卡列表",
+      "area": "memory",
+      "section": "people",
+      "sources": [
+        "memory.people-cards-list"
+      ],
+      "readOnlySources": [
+        "memory.people-cards-list"
+      ]
+    },
+    "people-cards-detail": {
+      "label": "查看人物卡详情与证据",
+      "area": "memory",
+      "section": "people",
+      "sources": [
+        "memory.people-cards-detail"
+      ],
+      "readOnlySources": [
+        "memory.people-cards-detail"
       ]
     },
     "slang-tabs": {
@@ -1266,6 +1329,30 @@
       "section": "first-run",
       "sources": [
         "auth.setup"
+      ]
+    },
+    "rules-redline-toggle": {
+      "label": "切换红线规则开关",
+      "area": "rules",
+      "section": "redLine",
+      "sources": [
+        "rules.redline-toggle"
+      ]
+    },
+    "rules-triggered-toggle": {
+      "label": "切换按轮触发规则开关",
+      "area": "rules",
+      "section": "triggered",
+      "sources": [
+        "rules.triggered-toggle"
+      ]
+    },
+    "rules-boundary-toggle": {
+      "label": "切换核心边界线开关",
+      "area": "rules",
+      "section": "boundary",
+      "sources": [
+        "rules.boundary-toggle"
       ]
     }
   }

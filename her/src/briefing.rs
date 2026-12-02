@@ -197,10 +197,42 @@ pub fn assemble(mut sections: Vec<Section>, budgets: &Budgets) -> Assembly {
     }
 }
 
-/// The active persona core for `key` (Identity): the persona library's core block, empty in closed-agent or
-/// when no persona applies.
-pub fn persona_core(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
-    crate::prompt::identity_core(context, cfg, key)
+/// Failure during wake briefing assembly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BriefingError {
+    /// An assigned persona core exceeded `Budgets.identity` or failed to load, and no
+    /// owner-approved compact form is available.
+    IdentityUnavailable(String),
+    /// Any other briefing assembly error.
+    Other(String),
+}
+
+impl BriefingError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::IdentityUnavailable(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for BriefingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IdentityUnavailable(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for BriefingError {
+    fn from(msg: String) -> Self {
+        Self::Other(msg)
+    }
+}
+
+impl From<&str> for BriefingError {
+    fn from(msg: &str) -> Self {
+        Self::Other(msg.to_string())
+    }
 }
 
 /// Identity is checked in every conversation; Relationship only in the owner's private chat until impression
@@ -216,6 +248,15 @@ fn empty_protected(counts: &Counts, key: &str, cfg: &Value) -> Vec<Layer> {
     empty
 }
 
+fn claim_alert_slot(scope: &str, key: &str, sid: &str, epoch: &str, generation: u64, slot: &str) -> bool {
+    static RAISED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut raised = RAISED.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    if raised.len() >= 4096 {
+        raised.clear();
+    }
+    raised.insert(format!("{scope}\n{key}\n{sid}\n{epoch}\n{generation}\n{slot}"))
+}
+
 /// Alert the owner when a protected layer injected nothing, once per conversation, session, epoch, generation and
 /// layer in this process; returns the layers whose alert was attempted now.
 pub fn alert_empty(context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, epoch: &str, generation: u64, counts: &Counts) -> Vec<Layer> {
@@ -225,12 +266,9 @@ pub fn alert_empty(context: &RuntimeContext, cfg: &Value, key: &str, sid: &str, 
 
 fn alert_empty_with(scope: &str, cfg: &Value, key: &str, sid: &str, epoch: &str, generation: u64, counts: &Counts,
     notify: &dyn Fn(&str, &str) -> bool) -> Vec<Layer> {
-    static RAISED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let mut raised = RAISED.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
     let mut alerted = Vec::new();
     for layer in empty_protected(counts, key, cfg) {
-        if raised.len() >= 4096 { raised.clear(); }
-        if raised.insert(format!("{scope}\n{key}\n{sid}\n{epoch}\n{generation}\n{}", layer.name())) {
+        if claim_alert_slot(scope, key, sid, epoch, generation, layer.name()) {
             let (label, meaning) = if layer == Layer::Identity { ("身份", "自己是谁") } else { ("关系", "在和谁说话") };
             notify(&format!("会话 {key} 的简报没有注入任何{label}层内容，她可能不知道{meaning}。"),
                 &format!("memory-layer-{}-{key}", layer.name()));
@@ -238,6 +276,70 @@ fn alert_empty_with(scope: &str, cfg: &Value, key: &str, sid: &str, epoch: &str,
         }
     }
     alerted
+}
+
+/// Alert the owner when an assigned persona cannot fit or load and has no approved compact form,
+/// deduplicated per conversation, session, epoch, and generation.
+pub(crate) fn alert_identity_unavailable(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    sid: &str,
+    epoch: &str,
+    generation: u64,
+    detail: &str,
+) -> bool {
+    let scope = context.runtime_root().to_string_lossy().into_owned();
+    alert_identity_unavailable_with(
+        &scope,
+        key,
+        sid,
+        epoch,
+        generation,
+        detail,
+        &|text, dedupe| crate::admin_alert::notify_memory(context, cfg, text, dedupe),
+    )
+}
+
+pub(crate) fn alert_identity_unavailable_with(
+    scope: &str,
+    key: &str,
+    sid: &str,
+    epoch: &str,
+    generation: u64,
+    detail: &str,
+    notify: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    if !claim_alert_slot(scope, key, sid, epoch, generation, "identity-unavailable") {
+        return false;
+    }
+    let text = format!(
+        "会话 {key} 的身份层人设无法加载或超出预算，且没有已批准的精简版人设，本轮回复已暂缓。（{detail}）"
+    );
+    notify(&text, &format!("memory-identity-unavailable-{key}"));
+    true
+}
+
+/// Alert the owner when a post-compaction or post-rotation outgoing request missed the active
+/// persona core/compact or forms of address, deduplicated per conversation, session, epoch, and generation.
+pub(crate) fn alert_compaction_miss(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    sid: &str,
+    epoch: &str,
+    generation: u64,
+    detail: &str,
+) -> bool {
+    let scope = context.runtime_root().to_string_lossy().into_owned();
+    if !claim_alert_slot(&scope, key, sid, epoch, generation, "compaction-audit") {
+        return false;
+    }
+    let text = format!(
+        "会话 {key} 在历史压缩或轮换后未能保留人设核心、身份称呼或管理员印象卡，已触发完整简报重发。（{detail}）"
+    );
+    crate::admin_alert::notify_memory(context, cfg, &text, &format!("memory-compaction-audit-{key}"));
+    true
 }
 
 /// Error returned when the session, epoch, persona, or briefing generation changed while a wake
@@ -351,6 +453,7 @@ impl WakeSnapshot for PreviewWakeSnapshot<'_> {
 }
 
 /// Optional shared memory-store source for recall during wake assembly or preview.
+#[derive(Clone, Copy)]
 pub(crate) enum RecallStore<'a> {
     Turn(&'a crate::harness::TurnMemoryStore),
     Borrowed(&'a crate::memory::MemoryStore),
@@ -421,6 +524,9 @@ struct CoreAssembly {
     hashes: BTreeMap<&'static str, String>,
     carried: Vec<i64>,
     delivery_cfg: Value,
+    admit_ai_through_seq: i64,
+    crisis_through_seq: i64,
+    crisis_alert: Option<crate::rules::CrisisMatch>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,7 +546,7 @@ fn assemble_core(
     snapshot: &dyn WakeSnapshot,
     recall_store: Option<RecallStore<'_>>,
     run_after_sections_hook: bool,
-) -> Result<CoreAssembly, String> {
+) -> Result<CoreAssembly, BriefingError> {
     use sha2::{Digest, Sha256};
 
     // Load the blacklist overlay at most once per wake so every section, recall item,
@@ -451,6 +557,9 @@ fn assemble_core(
         cfg.clone()
     };
     let cfg = &delivery_cfg;
+    let budgets = Budgets::from_cfg(cfg);
+    let persona_identity =
+        crate::prompt::resolve_identity_for_budget(context, cfg, key, budgets.identity)?;
     let st_val = conv.to_value();
     let st = &st_val;
     let (generation, full) = (delivery.generation, delivery.full);
@@ -485,6 +594,40 @@ fn assemble_core(
         String::new()
     };
     let now = crate::prompt::now_ms();
+    let local_store: Option<crate::memory::MemoryStore> = if recall_store.is_none()
+        && crate::memory::db_path_for_runtime(context).is_ok_and(|p| p.exists())
+    {
+        crate::memory::open_store(context, cfg).ok()
+    } else {
+        None
+    };
+    let effective_store = match recall_store {
+        Some(rs) => Some(rs),
+        None => local_store.as_ref().map(RecallStore::Borrowed),
+    };
+    let (impression_groups, shared_history_groups) = match effective_store {
+        Some(RecallStore::Turn(turn_store)) => turn_store
+            .with_store(context, cfg, |store| {
+                (
+                    crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, true, cfg),
+                    crate::prompt::shared_history_groups_with_store(cfg, Some(store), key, cfg),
+                )
+            })
+            .unwrap_or_else(|_| {
+                (
+                    crate::prompt::impression_groups_with_store(cfg, None, conv, key, true, cfg),
+                    Vec::new(),
+                )
+            }),
+        Some(RecallStore::Borrowed(store)) => (
+            crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, true, cfg),
+            crate::prompt::shared_history_groups_with_store(cfg, Some(store), key, cfg),
+        ),
+        None => (
+            crate::prompt::impression_groups_with_store(cfg, None, conv, key, true, cfg),
+            Vec::new(),
+        ),
+    };
     let assembly = assemble(
         vec![
             Section::parts(
@@ -492,7 +635,7 @@ fn assemble_core(
                 Some(Layer::Identity),
                 vec![
                     crate::prompt::role_line_with_runtime(context, key),
-                    persona_core(context, cfg, key),
+                    persona_identity.block().to_string(),
                     live_identity,
                     crate::prompt::role_hint_v2(context, cfg, key),
                 ],
@@ -505,7 +648,12 @@ fn assemble_core(
             Section::groups(
                 "impressions",
                 Some(Layer::Relationship),
-                vec![crate::prompt::impression_group(conv, cfg, true, cfg)],
+                impression_groups,
+            ),
+            Section::groups(
+                "shared_history",
+                Some(Layer::Relationship),
+                shared_history_groups,
             ),
             Section::groups(
                 "memory",
@@ -562,6 +710,11 @@ fn assemble_core(
                 None,
                 vec![crate::wake_words::briefing_line_for_model(context, key, st, cfg)],
             ),
+            Section::parts(
+                "rules",
+                None,
+                vec![crate::rules::boundary_core_block(cfg).trim_end().to_string()],
+            ),
         ],
         &Budgets::from_cfg(cfg),
     );
@@ -595,7 +748,7 @@ fn assemble_core(
                     body.push_str(&format!("【简报节 {name}】\n"));
                     let start = body.len();
                     body.push_str(text);
-                    if *name == "retrieval" {
+                    if *name == "retrieval" || *name == "rules" {
                         spans.push((start, body.len()));
                     }
                     body.push_str("\n\n");
@@ -607,7 +760,7 @@ fn assemble_core(
                     body.push_str(&format!("【替换简报节 {name}】完整替换旧节：\n"));
                     let start = body.len();
                     body.push_str(text);
-                    if *name == "retrieval" {
+                    if *name == "retrieval" || *name == "rules" {
                         spans.push((start, body.len()));
                     }
                     body.push_str("\n\n");
@@ -658,7 +811,7 @@ fn assemble_core(
     {
         (String::new(), Vec::new())
     } else {
-        match recall_store {
+        match effective_store {
             Some(RecallStore::Turn(turn_store)) => {
                 match turn_store.with_store(context, cfg, |store| {
                     crate::prompt::recall_block_with_conversation_and_store(
@@ -688,14 +841,136 @@ fn assemble_core(
     cut.material = offered.get() - recalled.len();
     delta.push_str(&recall_block);
     delta.push_str(&crate::schedule::reminder_line_for_model(context, reason, cfg));
-    delta.push_str(&crate::prompt::tail_for_model(
+    let proactive_target = if reason == "proactiveCheck" {
+        match effective_store {
+            Some(RecallStore::Turn(turn_store)) => turn_store
+                .with_store(context, cfg, |store| {
+                    crate::wake_sm::proactive_target_label_with_store(conv, key, Some(store))
+                })
+                .ok()
+                .flatten(),
+            Some(RecallStore::Borrowed(store)) => {
+                crate::wake_sm::proactive_target_label_with_store(conv, key, Some(store))
+            }
+            None => crate::wake_sm::proactive_target_label_with_store(conv, key, None),
+        }
+    } else {
+        None
+    };
+    delta.push_str(&crate::prompt::tail_for_model_with_target(
         reason,
         key,
         crate::wake::required_pre_sleep_ms(cfg, key),
+        proactive_target.as_deref(),
         cfg,
     ));
 
     let packet = snapshot.fetch(key, epoch_token, turn_id)?;
+    let through = st["lastReadThroughSeq"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(delivery.admit_ai_through_seq);
+    let crisis_through = st["lastReadThroughSeq"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(delivery.crisis_through_seq);
+    let mut admit_ai_through_seq = delivery.admit_ai_through_seq;
+    let mut crisis_through_seq = delivery.crisis_through_seq;
+    let mut delta_spans: Vec<(usize, usize)> = Vec::new();
+    let mut incoming_texts: Vec<&str> = Vec::new();
+    let mut crisis_candidates: Vec<crate::rules::CrisisCandidate<'_>> = Vec::new();
+    let recent_full_text = |seq: i64| -> Option<&str> {
+        (seq > 0)
+            .then(|| {
+                st["recentMessages"].as_array().and_then(|arr| {
+                    arr.iter()
+                        .find(|rm| rm["seq"].as_i64() == Some(seq))
+                        .and_then(|rm| rm["fullText"].as_str())
+                })
+            })
+            .flatten()
+    };
+    for m in conv.unread() {
+        let seq = m.safe_seq().or_else(|| m.raw_i64_seq()).unwrap_or(0);
+        if seq > admit_ai_through_seq {
+            admit_ai_through_seq = seq;
+        }
+        if seq > crisis_through_seq {
+            crisis_through_seq = seq;
+        }
+        let msg_text = m
+            .field("textTruncated")
+            .and_then(Value::as_bool)
+            .filter(|&tr| tr)
+            .and_then(|_| recent_full_text(seq))
+            .or_else(|| m.field("plain").and_then(Value::as_str))
+            .or_else(|| m.text());
+        if !m.is_self() {
+            if let Some(t) = msg_text {
+                if m.safe_seq().is_none_or(|s| s > through) {
+                    incoming_texts.push(t);
+                }
+                if m.safe_seq().is_none_or(|s| s > crisis_through) {
+                    crisis_candidates.push(crate::rules::CrisisCandidate {
+                        seq,
+                        sender: m.field("sender").and_then(Value::as_str).unwrap_or(""),
+                        user_id: crate::chat::scalar_raw(m.field("userId")),
+                        owner_label: m.field("ownerLabel").and_then(Value::as_str).unwrap_or(""),
+                        message: t,
+                    });
+                }
+            }
+        }
+    }
+    if conv.unread().is_empty() {
+        if let Some(arr) = packet.as_ref().and_then(|p| p["messages"].as_array()) {
+            for m in arr {
+                let seq = m["seq"].as_i64().unwrap_or(0);
+                if seq > admit_ai_through_seq {
+                    admit_ai_through_seq = seq;
+                }
+                if seq > crisis_through_seq {
+                    crisis_through_seq = seq;
+                }
+                if m["isSelf"].as_bool() != Some(true) {
+                    if let Some(t) = m["plain"].as_str().or_else(|| m["text"].as_str()) {
+                        if seq == 0 || seq > through {
+                            incoming_texts.push(t);
+                        }
+                        if seq == 0 || seq > crisis_through {
+                            crisis_candidates.push(crate::rules::CrisisCandidate {
+                                seq,
+                                sender: m["sender"].as_str().unwrap_or(""),
+                                user_id: crate::chat::scalar_raw(m.get("userId")),
+                                owner_label: m["ownerLabel"].as_str().unwrap_or(""),
+                                message: t,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(cfg, incoming_texts) {
+        let start = delta.len();
+        delta.push_str(instr);
+        delta_spans.push((start, delta.len()));
+        delta.push_str("\n\n");
+    }
+    let crisis_alert = if crate::persona::applies(context) {
+        if let Some(instr) = crate::rules::crisis_instruction_for_messages(
+            cfg,
+            crisis_candidates.iter().map(|c| c.message),
+        ) {
+            let start = delta.len();
+            delta.push_str(instr);
+            delta_spans.push((start, delta.len()));
+            delta.push_str("\n\n");
+        }
+        crate::rules::crisis_match_for_candidates(cfg, &crisis_candidates)
+    } else {
+        None
+    };
     let snapshot_text = crate::qq_tools::format_wake_snapshot(
         packet.as_ref(),
         cfg,
@@ -703,20 +978,23 @@ fn assemble_core(
     );
     let carried = held.iter().chain(&recalled).copied().collect();
     let clock = format!("{}\n\n", crate::prompt::clock_line(cfg, now));
-    let shift = |spans: Vec<(usize, usize)>| -> Vec<(usize, usize)> {
+    let shift = |spans: Vec<(usize, usize)>, extra_offset: usize| -> Vec<(usize, usize)> {
         spans
             .into_iter()
-            .map(|(s, e)| (s + clock.len(), e + clock.len()))
+            .map(|(s, e)| (s + extra_offset, e + extra_offset))
             .collect()
     };
     let (hdr, hdr_spans) = header(full);
-    let instruction_spans = shift(hdr_spans);
+    let mut instruction_spans = shift(hdr_spans, clock.len());
+    instruction_spans.extend(shift(delta_spans.clone(), clock.len() + hdr.len()));
     let text = format!("{clock}{hdr}{delta}{snapshot_text}");
     let (full_text, full_instruction_spans) = if !include_token && !full {
         let (full_hdr, full_hdr_spans) = header(true);
+        let mut full_spans = shift(full_hdr_spans, clock.len());
+        full_spans.extend(shift(delta_spans, clock.len() + full_hdr.len()));
         (
             Some(format!("{clock}{full_hdr}{delta}{snapshot_text}")),
-            shift(full_hdr_spans),
+            full_spans,
         )
     } else {
         (None, Vec::new())
@@ -735,6 +1013,9 @@ fn assemble_core(
         hashes,
         carried,
         delivery_cfg,
+        admit_ai_through_seq,
+        crisis_through_seq,
+        crisis_alert,
     })
 }
 
@@ -764,7 +1045,7 @@ fn assemble_wake_with_hold(
         &CoreAssembly,
         &Option<String>,
     ) -> Result<bool, String>,
-) -> Result<AssembledWake, String> {
+) -> Result<AssembledWake, BriefingError> {
     let persona = apply_persona_bump(req.context, req.key, record);
     let delivery = crate::briefing_delivery::plan(record);
     let conv = crate::conversation_state::ConversationState::for_runtime(req.context)
@@ -773,9 +1054,9 @@ fn assemble_wake_with_hold(
         .conversation(req.key)
         .unwrap_or_default();
     if conv.token() != Some(req.token) {
-        return Err("wake epoch changed before briefing".into());
+        return Err(BriefingError::Other("wake epoch changed before briefing".into()));
     }
-    let out = assemble_core(
+    let out = match assemble_core(
         req.context,
         req.cfg,
         req.key,
@@ -791,12 +1072,27 @@ fn assemble_wake_with_hold(
         req.snapshot,
         req.memory_store.map(RecallStore::Turn),
         true,
-    )?;
+    ) {
+        Ok(out) => out,
+        Err(BriefingError::IdentityUnavailable(reason)) => {
+            alert_identity_unavailable(
+                req.context,
+                req.cfg,
+                req.key,
+                req.sid,
+                req.alert_epoch,
+                delivery.generation,
+                &reason,
+            );
+            return Err(BriefingError::IdentityUnavailable(reason));
+        }
+        Err(other) => return Err(other),
+    };
     if crate::persona::briefing_identity(req.context, req.key) != persona {
-        return Err(WAKE_BRIEFING_CHANGED.into());
+        return Err(BriefingError::Other(WAKE_BRIEFING_CHANGED.into()));
     }
     if !hold(record, &delivery, &out, &persona)? {
-        return Err(WAKE_BRIEFING_CHANGED.into());
+        return Err(BriefingError::Other(WAKE_BRIEFING_CHANGED.into()));
     }
     let alerted = alert_empty(
         req.context,
@@ -829,22 +1125,122 @@ fn assemble_wake_with_hold(
 pub(crate) fn assemble_wake(
     req: &WakeRequest<'_>,
     record: &mut Value,
-) -> Result<AssembledWake, String> {
+) -> Result<AssembledWake, BriefingError> {
     assemble_wake_with_hold(req, record, |record, delivery, out, _| {
-        Ok(crate::briefing_delivery::hold(
+        let held = crate::briefing_delivery::hold(
             record,
             delivery,
             req.receipt_id,
             &out.revision,
             &out.hashes,
             &out.carried,
-        ))
+        );
+        if held {
+            crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
+            crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
+            if let Some(matched) = out.crisis_alert.as_ref() {
+                let tag = if matched.seq > 0 {
+                    format!("seq:{}", matched.seq)
+                } else {
+                    format!("turn:{}", req.turn_id)
+                };
+                crate::rules::maybe_notify_crisis_alert(
+                    req.context,
+                    req.cfg,
+                    req.key,
+                    &tag,
+                    matched,
+                );
+            }
+        }
+        Ok(held)
+    })
+}
+
+/// Re-assemble a full briefing immediately during a post-compaction/rotation audit miss.
+/// Always renders a full briefing (`delivery.full = true`) and emits an owner alert if
+/// Identity cannot be loaded/fit.
+pub(crate) fn reassemble_full_for_audit(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    sid: &str,
+    alert_epoch: &str,
+    turn_id: &str,
+    reason: &str,
+    prebuilt: &str,
+    record: &mut Value,
+    memory_store: Option<&crate::harness::TurnMemoryStore>,
+) -> Result<AssembledWake, BriefingError> {
+    let _ = apply_persona_bump(context, key, record);
+    let mut delivery = crate::briefing_delivery::plan(record);
+    delivery.full = true;
+    let conv = crate::conversation_state::ConversationState::for_runtime(context)
+        .read_optional_document()
+        .map_err(|(_, e)| e)?
+        .conversation(key)
+        .unwrap_or_default();
+    let token = conv.token().unwrap_or("");
+    let snapshot = PreviewWakeSnapshot {
+        context,
+        cfg,
+        conversation: Some(&conv),
+    };
+    let out = match assemble_core(
+        context,
+        cfg,
+        key,
+        token,
+        turn_id,
+        reason,
+        prebuilt,
+        &conv,
+        &delivery,
+        false,
+        true,
+        false,
+        &snapshot,
+        memory_store.map(RecallStore::Turn),
+        false,
+    ) {
+        Ok(out) => out,
+        Err(BriefingError::IdentityUnavailable(err)) => {
+            alert_identity_unavailable(context, cfg, key, sid, alert_epoch, delivery.generation, &err);
+            return Err(BriefingError::IdentityUnavailable(err));
+        }
+        Err(other) => return Err(other),
+    };
+    let held = crate::briefing_delivery::hold(
+        record,
+        &delivery,
+        turn_id,
+        &out.revision,
+        &out.hashes,
+        &out.carried,
+    );
+    if held {
+        crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
+        crate::briefing_delivery::note_crisis_seq(record, out.crisis_through_seq);
+    }
+    Ok(AssembledWake {
+        text: out.text,
+        full_text: out.full_text,
+        has_snapshot: out.has_snapshot,
+        instruction_spans: out.instruction_spans,
+        full_instruction_spans: out.full_instruction_spans,
+        recalled: out.recalled,
+        recall_block: out.recall_block,
+        layers: out.layers,
+        cut: out.cut,
+        alerted: Vec::new(),
+        generation: delivery.generation,
+        full: true,
     })
 }
 
 /// Assemble a wake briefing against `session_map` for unit/seam tests without fake turn-ledger setup.
 #[cfg(test)]
-pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake, String> {
+pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake, BriefingError> {
     let mut record = crate::session_map::context_record(req.context, req.key, req.sid, req.token)?;
     assemble_wake_with_hold(req, &mut record, |_, delivery, out, persona| {
         let mut held_ok = false;
@@ -861,7 +1257,27 @@ pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake,
                 &out.hashes,
                 &out.carried,
             );
+            if held_ok {
+                crate::briefing_delivery::note_admit_ai_seq(rec, out.admit_ai_through_seq);
+                crate::briefing_delivery::note_crisis_seq(rec, out.crisis_through_seq);
+            }
         })?;
+        if updated && held_ok {
+            if let Some(matched) = out.crisis_alert.as_ref() {
+                let tag = if matched.seq > 0 {
+                    format!("seq:{}", matched.seq)
+                } else {
+                    format!("turn:{}", req.turn_id)
+                };
+                crate::rules::maybe_notify_crisis_alert(
+                    req.context,
+                    req.cfg,
+                    req.key,
+                    &tag,
+                    matched,
+                );
+            }
+        }
         Ok(updated && held_ok)
     })
 }
@@ -869,7 +1285,7 @@ pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake,
 /// Preview the next wake briefing or recall block using identical delta, fallback, budgeting,
 /// persona-bump, and empty-layer detection rules, without granting receipts, mutating briefing state,
 /// sending owner alerts, or counting recall hits.
-pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake, String> {
+pub(crate) fn preview_wake(req: &WakePreviewRequest<'_>) -> Result<AssembledWake, BriefingError> {
     let owned_conv;
     let conv = match req.conversation {
         Some(c) => c,

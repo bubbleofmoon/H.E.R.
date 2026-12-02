@@ -120,11 +120,20 @@ impl Driver {
             self.sched.directed_wake_times = lc.directed_wake_times();
             self.sched.last_ai_reply_at = lc.last_ai_reply_at();
             self.sched.engaged_at = lc.engaged_at();
+            self.sched.unanswered_reach_outs = lc.unanswered_reach_outs();
         } else {
             self.sched.wake_times = Vec::new();
             self.sched.directed_wake_times = Vec::new();
             self.sched.last_ai_reply_at = 0;
             self.sched.engaged_at = 0;
+            self.sched.unanswered_reach_outs = 0;
+        }
+        if !self.sched.cfg.proactive_enabled
+            || self.sched.cfg.proactive_neediness == 0
+            || self.sched.unanswered_reach_outs >= crate::wake::PROACTIVE_UNANSWERED_CAP
+            || !self.sched.reach_out_eligible
+        {
+            self.sched.proactive_at = None;
         }
         self.sched.last_incoming_at = conv["lastIncomingAt"].as_i64().unwrap_or(0);
         self.recent_self = conv["recentMessages"].as_array().map(|a| a.iter().filter(|m| m["isSelf"] == true).map(|m| SelfMessage {
@@ -133,7 +142,8 @@ impl Driver {
         self.sched.turn_has_sent = self.sched.turn_started_at.is_some_and(|start| self.sched.last_ai_reply_at >= start);
         self.pending_thoughts = conv["pendingThoughts"].as_array().map(|a| a.iter().filter(|t| t["expiresAt"].as_i64().is_none_or(|at| at == 0 || at > now)).count()).unwrap_or(0);
         if self.sched.last_ai_reply_at > previous_reply {
-            self.sched.schedule_reply_check(now, &self.recent_self);
+            let reply_anchor = self.sched.last_ai_reply_at.min(now);
+            self.sched.schedule_reply_check(reply_anchor, &self.recent_self);
         }
     }
     pub fn new(sched: WakeScheduler, seed: u64) -> Self {
@@ -259,7 +269,8 @@ impl Driver {
                         .filter(|m| now.saturating_sub(m.at_ms) < 3_600_000)
                         .count();
                     let roll_fire = self.next_rand01();
-                    if self.sched.proactive_should_fire(at, roll_fire, thoughts, self_msgs_last_hour)
+                    if !self.sched.is_proactive_quiet_hour(now)
+                        && self.sched.proactive_should_fire(at, roll_fire, thoughts, self_msgs_last_hour)
                         && self.sched.admit_wake("proactiveCheck".into(), at).is_some() {
                         self.sched.pending_wake_key_at = Some(at);
                         out.push(WakeEvent {
@@ -467,6 +478,7 @@ pub fn scheduler_from_state(
         s.last_ai_reply_at = lc.last_ai_reply_at();
         s.wake_times = lc.wake_times();
         s.directed_wake_times = lc.directed_wake_times();
+        s.unanswered_reach_outs = lc.unanswered_reach_outs();
     }
     s
 }

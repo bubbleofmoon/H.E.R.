@@ -50,6 +50,10 @@ pub(crate) struct WakePlan {
     pub held: Vec<i64>,
     /// The installed briefing's section hashes by section name.
     installed: BTreeMap<String, String>,
+    /// Highest unread message sequence already evaluated for one-turn `admitAi` delivery.
+    pub admit_ai_through_seq: i64,
+    /// Highest unread message sequence already evaluated for one-turn `crisis` delivery.
+    pub crisis_through_seq: i64,
 }
 
 impl WakePlan {
@@ -83,7 +87,17 @@ pub(crate) fn plan(record: &Value) -> WakePlan {
                 .collect()
         })
         .unwrap_or_default();
-    WakePlan { generation, full: needs_briefing || !current, needs_briefing, held, installed: sections }
+    let admit_ai_through_seq = record["admitAiThroughSeq"].as_i64().unwrap_or(0);
+    let crisis_through_seq = record["crisisThroughSeq"].as_i64().unwrap_or(0);
+    WakePlan {
+        generation,
+        full: needs_briefing || !current,
+        needs_briefing,
+        held,
+        installed: sections,
+        admit_ai_through_seq,
+        crisis_through_seq,
+    }
 }
 
 /// Hold a prepared prompt's briefing as pending under `receipt` (the id the engine reports on delivery), only while
@@ -114,6 +128,18 @@ pub(crate) fn hold(
     true
 }
 
+pub(crate) fn note_admit_ai_seq(record: &mut Value, through_seq: i64) {
+    if through_seq > 0 && record["pending"].is_object() {
+        record["pending"]["admitAiThroughSeq"] = json!(through_seq);
+    }
+}
+
+pub(crate) fn note_crisis_seq(record: &mut Value, through_seq: i64) {
+    if through_seq > 0 && record["pending"].is_object() {
+        record["pending"]["crisisThroughSeq"] = json!(through_seq);
+    }
+}
+
 /// The engine reports that the prompt with `receipt` reached its history at `seq`. The pending briefing becomes the
 /// installed one when it is that prompt's and of the current generation, and "needs a full briefing again" clears; a
 /// foreign receipt, or a pending briefing of an earlier generation, changes nothing. Returns whether it installed.
@@ -124,6 +150,14 @@ pub(crate) fn delivered(record: &mut Value, receipt: &str, seq: i64) -> bool {
     record["installed"] = record["pending"].take();
     record["needsBriefing"] = json!(false);
     record["installed"]["seq"] = json!(seq);
+    if let Some(ai_seq) = record["installed"]["admitAiThroughSeq"].as_i64() {
+        let prev = record["admitAiThroughSeq"].as_i64().unwrap_or(0);
+        record["admitAiThroughSeq"] = json!(prev.max(ai_seq));
+    }
+    if let Some(crisis_seq) = record["installed"]["crisisThroughSeq"].as_i64() {
+        let prev = record["crisisThroughSeq"].as_i64().unwrap_or(0);
+        record["crisisThroughSeq"] = json!(prev.max(crisis_seq));
+    }
     true
 }
 
@@ -337,5 +371,16 @@ mod tests {
         assert_eq!(record["needsBriefing"], false, "a delivery clears the flag");
         next_generation(&mut record);
         assert_eq!(record["needsBriefing"], true, "a compaction asks for a full briefing again, as a persona switch does");
+    }
+
+    #[test]
+    fn crisis_through_seq_advances_only_when_held_prompt_is_delivered() {
+        let mut record = fresh("dsh-1", "epoch-1");
+        let first = prepare(&mut record, "rpc-1", &[("identity", "h1")], &[]);
+        assert_eq!(first.crisis_through_seq, 0);
+        note_crisis_seq(&mut record, 5);
+        assert_eq!(plan(&record).crisis_through_seq, 0, "undelivered pending seq must not advance plan");
+        assert!(delivered(&mut record, "rpc-1", 1));
+        assert_eq!(plan(&record).crisis_through_seq, 5, "delivery installs crisisThroughSeq");
     }
 }

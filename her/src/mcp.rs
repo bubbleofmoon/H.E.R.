@@ -64,7 +64,27 @@ fn memory_tools() -> Value {
                         "kind": {"type": "string", "enum": ["fact","topic","thought","impression","event","preference"], "description": "类型，默认 fact"},
                         "subject": {"type": "string", "description": "关联对象或主题名，填写后更易在指代模糊时检索命中"},
                         "tags": {"type": "string", "description": "逗号分隔的标签"},
-                        "importance": {"type": "number", "minimum": 0, "maximum": 1, "description": "重要度 0~1，默认 0.5"}
+                        "importance": {"type": "number", "minimum": 0, "maximum": 1, "description": "重要度 0~1，默认 0.5"},
+                        "occurredAt": {"type": "string", "description": "事件发生日期或时间（如 2026-12-01），与保存时间分开；仅 kind=event 时使用"},
+                        "participants": {"type": "array", "items": {"type": "string"}, "description": "事件参与者列表；仅 kind=event 时使用"},
+                        "sources": {
+                            "type": "array",
+                            "items": {
+                                "anyOf": [
+                                    {"type": "string"},
+                                    {
+                                        "type": "object",
+                                        "properties": {
+                                            "conversation": {"type": "string"},
+                                            "messageSeq": {"type": "integer"},
+                                            "messageId": {"type": "string"},
+                                            "quote": {"type": "string"}
+                                        }
+                                    }
+                                ]
+                            },
+                            "description": "来源引用列表；仅 kind=event 时使用"
+                        }
                     },
                     "required": ["key", "token", "content"]
                 }

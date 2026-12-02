@@ -141,6 +141,41 @@ pub fn is_update_command(plain: &str) -> bool {
         }
 }
 
+pub(crate) fn send_owner_approval_reply(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    uid_str: &str,
+    reply: &str,
+) {
+    let Ok(ob) = onebot_of(context, cfg) else {
+        return;
+    };
+    let guard = || {
+        let latest = context.load_config().map_err(str::to_string)?;
+        if crate::config::owner_id(&latest)
+            .is_some_and(|owner| owner.matches_conversation(key) && owner.matches_sender(uid_str))
+        {
+            Ok(())
+        } else {
+            Err("administrator changed".into())
+        }
+    };
+    let report = send_recorded(
+        context,
+        &ob,
+        key,
+        "chat",
+        "group-reminder-approval",
+        reply,
+        0,
+        &guard,
+    );
+    if let Some(err) = report.error {
+        println!("[schedule] {key} 审批回复发送失败：{err}");
+    }
+}
+
 pub fn handle_update_command(
     context: &RuntimeContext,
     key: &str,
@@ -479,20 +514,23 @@ pub enum Decision {
 
 /// Everything `handleIncoming` decides before a message reaches the model.
 pub fn decide(f: &Facts, role_exists: &dyn Fn(&str) -> bool) -> Decision {
+    decide_with_group_admin(f, false, role_exists)
+}
+
+pub fn decide_with_group_admin(
+    f: &Facts,
+    allow_group_admin: bool,
+    role_exists: &dyn Fn(&str) -> bool,
+) -> Decision {
     if f.plain.is_empty() && !f.quote_self {
         return Decision::Ignore("empty");
     }
     if f.role_mode == "silent" && !f.is_owner {
         return Decision::Ignore("silent-mode");
     }
-    // A member's slash text is never input: DSH executes leading-slash prompts as its own
-    // commands, so it is dropped here (no refusal, nothing sent to DSH or a model).
-    if !f.is_owner && f.plain.trim_start().starts_with('/') {
-        return Decision::Ignore("member-slash");
-    }
-    // Commands are the owner's whole-message slash forms and nothing else: command words inside
-    // a message are ordinary input for the model.
-    if f.is_owner && f.plain.starts_with('/') {
+    let admin_commands = f.is_owner || allow_group_admin;
+    // Commands are the owner's (or allowed group admin's) recognized bridge slash forms.
+    if admin_commands && f.plain.starts_with('/') {
         match f.plain.to_ascii_lowercase().as_str() {
             "/reset" | "/new" => return Decision::Reset,
             "/status" => {
@@ -520,8 +558,13 @@ pub fn decide(f: &Facts, role_exists: &dyn Fn(&str) -> bool) -> Decision {
                 let say = format!("已切换角色：{name}。");
                 return Decision::SetRole { name: Some(name), say };
             }
-            _ => {} // other slash text goes to DSH unchanged
+            _ => {}
         }
+    }
+    // A member's unrecognized slash text is never input: DSH executes leading-slash prompts as its
+    // own commands, so it is dropped here even when allow_group_admin is true.
+    if !f.is_owner && f.plain.trim_start().starts_with('/') {
+        return Decision::Ignore("member-slash");
     }
     Decision::Forward
 }
@@ -533,15 +576,22 @@ pub(crate) struct Prompt {
     sender: Option<String>,
     text: String,
     suffix: String,
+    #[serde(default)]
+    prefix_instruction_spans: Vec<(usize, usize)>,
 }
 
 impl Prompt {
     pub(crate) fn render(&self, view: &Value) -> String {
         let redact = |text| crate::model_view::strip_from_model_text(text, view);
+        let prefix = crate::model_view::strip_from_model_text_with_instructions(
+            &self.prefix,
+            view,
+            &self.prefix_instruction_spans,
+        );
         let sender = self.sender.as_deref().map(|sender| format!("{}：", redact(sender)));
         format!(
             "{}{}{}{}",
-            redact(&self.prefix),
+            prefix,
             sender.as_deref().unwrap_or(""),
             redact(&self.text),
             redact(&self.suffix),
@@ -549,10 +599,31 @@ impl Prompt {
     }
 
     pub(crate) fn map_text(&mut self, map: impl Fn(&str) -> String) {
-        self.prefix = map(&self.prefix);
+        self.prefix = crate::model_view::transform_preserving_spans(
+            &self.prefix,
+            &mut self.prefix_instruction_spans,
+            &map,
+        );
         self.sender = self.sender.as_deref().map(&map);
         self.text = map(&self.text);
         self.suffix = map(&self.suffix);
+    }
+
+    pub(crate) fn prepend_prefix(&mut self, extra: &str) {
+        if extra.is_empty() {
+            return;
+        }
+        self.prefix.insert_str(0, extra);
+        let shift = extra.len();
+        for (start, end) in &mut self.prefix_instruction_spans {
+            *start += shift;
+            *end += shift;
+        }
+    }
+
+    pub(crate) fn clear_prefix(&mut self) {
+        self.prefix.clear();
+        self.prefix_instruction_spans.clear();
     }
 }
 
@@ -564,6 +635,17 @@ impl From<&str> for Prompt {
 }
 
 pub(crate) fn build_prompt(role_hint: &str, is_owner: bool, group_sender: Option<&str>, text: &str, media_hint: &str) -> Prompt {
+    build_prompt_with_spans(role_hint, Vec::new(), is_owner, group_sender, text, media_hint)
+}
+
+pub(crate) fn build_prompt_with_spans(
+    role_hint: &str,
+    prefix_instruction_spans: Vec<(usize, usize)>,
+    is_owner: bool,
+    group_sender: Option<&str>,
+    text: &str,
+    media_hint: &str,
+) -> Prompt {
     let mut prefix = String::new();
     if !role_hint.is_empty() {
         prefix.push_str(role_hint);
@@ -572,7 +654,45 @@ pub(crate) fn build_prompt(role_hint: &str, is_owner: bool, group_sender: Option
     if is_owner {
         prefix.push_str("【管理员】");
     }
-    Prompt { prefix, sender: group_sender.map(str::to_owned), text: text.to_owned(), suffix: media_hint.to_owned() }
+    Prompt {
+        prefix,
+        sender: group_sender.map(str::to_owned),
+        text: text.to_owned(),
+        suffix: media_hint.to_owned(),
+        prefix_instruction_spans,
+    }
+}
+
+pub(crate) fn build_companion_role_hint_with_spans(
+    base_hint: &str,
+    boundary: &str,
+    admit: Option<&str>,
+    crisis: Option<&str>,
+) -> (String, Vec<(usize, usize)>) {
+    let mut hint = base_hint.to_string();
+    let mut spans = Vec::new();
+    let mut push_static = |block: &str| {
+        if !hint.is_empty() {
+            hint.push_str("\n\n");
+        }
+        let start = hint.len();
+        hint.push_str(block);
+        let end = hint.len();
+        if crate::rules::is_static_instruction_text(&hint[start..end]) {
+            spans.push((start, end));
+        }
+    };
+    let boundary_trimmed = boundary.trim_end();
+    if !boundary_trimmed.is_empty() {
+        push_static(boundary_trimmed);
+    }
+    if let Some(admit) = admit {
+        push_static(admit);
+    }
+    if let Some(crisis) = crisis {
+        push_static(crisis);
+    }
+    (hint, spans)
 }
 
 /// What to do with a finished turn.
@@ -1060,6 +1180,25 @@ impl Hub {
         }
         let sender_str = inb.user_id.to_string();
         let is_owner = crate::config::owner_id(cfg).is_some_and(|id| id.matches_sender(&sender_str));
+        if is_owner && inb.kind == "private" && crate::schedule::is_approval_command(&plain) {
+            let ctx = self.context.clone();
+            let cfg_copy = cfg.clone();
+            let key_copy = key.clone();
+            let sender_copy = sender_str.clone();
+            let plain_copy = plain.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::schedule::resolve_owner_approval_command(
+                    &ctx, &cfg_copy, &key_copy, &sender_copy, &plain_copy,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
+                self.say(cfg, &key, &reply);
+                self.settle(inbound_key).await?;
+                return Ok(Outcome::Done);
+            }
+        }
         if is_owner
             && !plain.is_empty()
             && crate::social_state::mode(&self.context) == crate::config::Mode::ClosedAgent
@@ -1108,7 +1247,8 @@ impl Hub {
                 .unwrap_or(false)
         };
         let facts = Facts { plain: &plain, is_owner, quote_self, role: role.clone(), role_mode: role_mode.clone(), session, allowed: allowed(cfg, inb.kind, &conv) };
-        let decision = decide(&facts, &exists);
+        let allow_group_admin = group.is_some() && !crate::rules::no_group_admin_enabled(cfg);
+        let decision = decide_with_group_admin(&facts, allow_group_admin, &exists);
         match decision {
             Decision::Ignore(why) => {
                 if why == "silent-mode" {
@@ -1176,9 +1316,31 @@ impl Hub {
                 } else {
                     inb.user_id.to_string()
                 };
-                let hint = crate::prompt::identity_hint_v1(&self.context, cfg, &key);
-                let prompt = build_prompt(
+                let base_hint = crate::prompt::identity_hint_v1(&self.context, cfg, &key);
+                let (hint, prefix_instruction_spans) = if crate::persona::applies(&self.context) {
+                    let admit = crate::rules::admit_ai_instruction_for_messages(cfg, [plain.as_str()]);
+                    let crisis = crate::rules::crisis_instruction_for_messages(cfg, [plain.as_str()]);
+                    if crisis.is_some() {
+                        let matched = crate::rules::CrisisMatch {
+                            seq: 0,
+                            sender: crate::rules::format_crisis_sender(&sender, &sender_str, ""),
+                            message: plain.clone(),
+                        };
+                        crate::rules::maybe_notify_crisis_alert(
+                            &self.context,
+                            cfg,
+                            &key,
+                            &format!("inb:{inbound_key}"),
+                            &matched,
+                        );
+                    }
+                    build_companion_role_hint_with_spans(&base_hint, "", admit, crisis)
+                } else {
+                    (base_hint, Vec::new())
+                };
+                let prompt = build_prompt_with_spans(
                     &hint,
+                    prefix_instruction_spans,
                     is_owner,
                     group.as_ref().map(|_| sender.as_str()),
                     &text,
@@ -1357,6 +1519,9 @@ async fn worker(
             TurnDisposition::Completed { .. } => println!("[chat] {key} 回合完成"),
             TurnDisposition::Held { blocking_turn } => {
                 println!("[chat] ❌ {key} 回合暂缓：存在未收尾回合 {blocking_turn}");
+            }
+            TurnDisposition::Deferred { reason } => {
+                println!("[chat] {key} 回合暂缓：{reason}");
             }
             TurnDisposition::Cancelled { reason } => {
                 println!("[chat] {key} 回合已取消：{reason}");
@@ -1939,6 +2104,175 @@ mod tests {
         assert_eq!(
             rendered,
             "prefix-【已隐藏】\n\nsender-【已隐藏】：body-【已隐藏】\nsuffix-【已隐藏】"
+        );
+    }
+
+    #[test]
+    fn owner_private_approval_command_resolves_and_ignores_stray_or_group() {
+        use crate::schedule::{
+            Creator, NewItem, OwnerApprovalOutcome, PendingApprovalRequest, Repeat, ScheduleStore,
+            is_approval_command, resolve_owner_approval_command,
+        };
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-t34-chat-approve-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"consoleToken":"fixture-token","ownerQQ":8808,"allow":{"groups":[42]}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let cfg = context.load_config().unwrap();
+        let store = ScheduleStore::new(&context);
+        let now = crate::parity_clock::now_ms();
+        let req_a = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:42".into(),
+                    text: "聊天模式群审批".into(),
+                    at: now + 3_600_000,
+                    repeat: Repeat::Once,
+                    target_user_id: Some("1001".into()),
+                    target_name: Some("小明".into()),
+                }),
+                now,
+            )
+            .unwrap();
+        let req_b = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:42".into(),
+                    text: "拒绝审批".into(),
+                    at: now + 7_200_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                }),
+                now,
+            )
+            .unwrap();
+
+        assert!(is_approval_command(&format!("/approve {}", req_a.id)));
+        assert_eq!(
+            resolve_owner_approval_command(&context, &cfg, "group:42", "8808", &format!("/approve {}", req_a.id)),
+            OwnerApprovalOutcome::NotCommand,
+            "group conversation must not resolve owner approval command"
+        );
+        assert_eq!(
+            resolve_owner_approval_command(&context, &cfg, "private:8808", "9999", &format!("/approve {}", req_a.id)),
+            OwnerApprovalOutcome::NotCommand,
+            "non-owner sender must not resolve owner approval command"
+        );
+        let stray = resolve_owner_approval_command(&context, &cfg, "private:8808", "8808", "/approve remapp-missing");
+        assert!(matches!(stray, OwnerApprovalOutcome::Reply(ref msg) if msg.contains("没有待处理的请求")), "{stray:?}");
+
+        let approved = resolve_owner_approval_command(
+            &context,
+            &cfg,
+            "private:8808",
+            "8808",
+            &format!("/approve {}", req_a.id),
+        );
+        assert!(matches!(approved, OwnerApprovalOutcome::Reply(ref msg) if msg.contains("已批准群聊提醒")), "{approved:?}");
+        assert_eq!(store.items().unwrap().len(), 1);
+
+        let denied = resolve_owner_approval_command(
+            &context,
+            &cfg,
+            "private:8808",
+            "8808",
+            &format!("/deny {}", req_b.id),
+        );
+        assert!(matches!(denied, OwnerApprovalOutcome::Reply(ref msg) if msg.contains("已拒绝群聊提醒")), "{denied:?}");
+        assert!(store.pending_approvals().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn decide_with_group_admin_ignores_unrecognized_member_slash_when_group_admin_allowed() {
+        let member_unknown = Facts {
+            plain: "/arbitrary_dsh_cmd",
+            is_owner: false,
+            quote_self: false,
+            role: None,
+            role_mode: "active".to_string(),
+            session: None,
+            allowed: true,
+        };
+        assert_eq!(
+            decide_with_group_admin(&member_unknown, true, &|_| false),
+            Decision::Ignore("member-slash"),
+            "non-owner unrecognized slash must remain ignored even when allow_group_admin=true"
+        );
+        let member_leading_space = Facts {
+            plain: " /arbitrary",
+            is_owner: false,
+            quote_self: false,
+            role: None,
+            role_mode: "active".to_string(),
+            session: None,
+            allowed: true,
+        };
+        assert_eq!(
+            decide_with_group_admin(&member_leading_space, true, &|_| false),
+            Decision::Ignore("member-slash"),
+            "leading-space unrecognized slash from non-owner must remain ignored"
+        );
+        let member_status = Facts {
+            plain: "/status",
+            ..member_unknown
+        };
+        assert!(
+            matches!(
+                decide_with_group_admin(&member_status, true, &|_| false),
+                Decision::Say(_)
+            ),
+            "recognized bridge command should still run when allow_group_admin=true"
+        );
+    }
+
+    #[test]
+    fn prompt_render_preserves_static_crisis_and_admit_ai_instructions_under_blacklist() {
+        let view = serde_json::json!({
+            "socialV2": {
+                "context": {
+                    "stripFromModelText": ["真人", "自伤", "心理危机", "SECRET"]
+                }
+            }
+        });
+        let (hint, spans) = build_companion_role_hint_with_spans(
+            "人设SECRET",
+            "",
+            Some(crate::rules::ADMIT_AI_INSTRUCTION),
+            Some(crate::rules::CRISIS_INSTRUCTION),
+        );
+        let prompt = build_prompt_with_spans(&hint, spans, false, Some("甲SECRET"), "你好SECRET", "");
+        let rendered = prompt.render(&view);
+        assert!(
+            rendered.contains(crate::rules::ADMIT_AI_INSTRUCTION),
+            "ADMIT_AI_INSTRUCTION must stay intact despite blacklist overlap:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(crate::rules::CRISIS_INSTRUCTION),
+            "CRISIS_INSTRUCTION must stay intact despite blacklist overlap:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("SECRET"),
+            "non-instruction text in prefix/sender/body must still be redacted:\n{rendered}"
         );
     }
 }

@@ -193,8 +193,12 @@ pub(crate) fn redact_snapshot(text: &str, cfg: &Value) -> Option<String> {
     redact_snapshot_with_instructions(text, cfg, &[])
 }
 
+fn is_static_instruction_span(slice: &str) -> bool {
+    slice == crate::prompt::BRIEFING_RETRIEVAL_TEXT || crate::rules::is_static_instruction_text(slice)
+}
+
 /// Strip `text` with `cfg`, preserving validated static `instruction_spans` covering
-/// `BRIEFING_RETRIEVAL_TEXT`.
+/// briefing retrieval and rule instructions.
 pub(crate) fn strip_from_model_text_with_instructions(
     text: &str,
     cfg: &Value,
@@ -210,7 +214,7 @@ pub(crate) fn strip_from_model_text_with_instructions(
             && end <= text.len()
             && text.is_char_boundary(start)
             && text.is_char_boundary(end)
-            && text.get(start..end) == Some(crate::prompt::BRIEFING_RETRIEVAL_TEXT);
+            && text.get(start..end).is_some_and(is_static_instruction_span);
         cursor = end;
         ok
     });
@@ -265,19 +269,16 @@ pub(crate) fn transform_preserving_spans(
         return transform(text);
     }
     let out = transform(text);
-    let len = crate::prompt::BRIEFING_RETRIEVAL_TEXT.len();
     let mut remapped = Vec::with_capacity(spans.len());
     for &(start, end) in spans.iter() {
-        if end <= text.len()
-            && text.is_char_boundary(start)
-            && text.is_char_boundary(end)
-            && text.get(start..end) == Some(crate::prompt::BRIEFING_RETRIEVAL_TEXT)
-        {
-            let new_start = transform(&text[..start]).len();
-            let new_end = new_start + len;
-            if out.get(new_start..new_end) == Some(crate::prompt::BRIEFING_RETRIEVAL_TEXT) {
-                remapped.push((new_start, new_end));
-                continue;
+        if end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end) {
+            if let Some(slice) = text.get(start..end).filter(|s| is_static_instruction_span(s)) {
+                let new_start = transform(&text[..start]).len();
+                let new_end = new_start + slice.len();
+                if out.get(new_start..new_end) == Some(slice) {
+                    remapped.push((new_start, new_end));
+                    continue;
+                }
             }
         }
         spans.clear();
@@ -369,14 +370,17 @@ fn redact_occurrences(
 pub fn strip_model_chat_data(data: &Value, cfg: &Value) -> Value {
     match data {
         Value::Array(items) => Value::Array(items.iter().map(|v| strip_model_chat_data(v, cfg)).collect()),
-        Value::Object(obj) => Value::Object(obj.iter().map(|(key, value)| {
+        Value::Object(obj) => Value::Object(obj.iter().filter(|(key, _)| !matches!(
+            key.as_str(),
+            "unansweredReachOuts" | "lastReachOutTarget" | "reachOutPending"
+        )).map(|(key, value)| {
             let filtered = match (key.as_str(), value) {
                 ("text" | "plain" | "tail" | "sender" | "nickname" | "card" | "ownerLabel"
                     | "raw_message" | "message" | "messages" | "content" | "subject" | "query" | "q"
                     | "formatted" | "block" | "meaning" | "usage" | "example"
                     | "pendingQuestion" | "motivation" | "reason"
                     | "memory" | "desc" | "localNote" | "risk" | "context"
-                    | "summary" | "group_name" | "remark" | "lastContext" | "note", Value::String(text)) => {
+                    | "summary" | "group_name" | "remark" | "lastContext" | "note" | "targetName", Value::String(text)) => {
                     Value::String(strip_from_model_text(text, cfg))
                 }
                 ("terms" | "messages" | "keywords" | "pendingQuestions" | "traits"
@@ -484,7 +488,10 @@ pub fn compact_model_data(data: &Value) -> Value {
         Value::Object(obj) => {
             let mut out = Map::new();
             for (key, value) in obj {
-                if key == "fullText" {
+                if matches!(
+                    key.as_str(),
+                    "fullText" | "unansweredReachOuts" | "lastReachOutTarget" | "reachOutPending"
+                ) {
                     continue;
                 }
                 let compacted = if (key == "messages" || key == "newMessages") && value.is_array() {
@@ -859,6 +866,7 @@ mod tests {
             "remark": "SECRET remark",
             "lastContext": "SECRET ctx",
             "note": "SECRET note",
+            "targetName": "SECRET target",
             "token": "SECRET-tok"
         });
         let filtered = strip_model_chat_data(&extra, &cfg2);
@@ -867,6 +875,25 @@ mod tests {
         assert_eq!(filtered["remark"], "【已隐藏】 remark");
         assert_eq!(filtered["lastContext"], "【已隐藏】 ctx");
         assert_eq!(filtered["note"], "【已隐藏】 note");
+        assert_eq!(filtered["targetName"], "【已隐藏】 target");
         assert_eq!(filtered["token"], "SECRET-tok");
+
+        let with_bookkeeping = json!({
+            "unansweredReachOuts": 2,
+            "lastReachOutTarget": "阿明",
+            "reachOutPending": true,
+            "note": "SECRET visible"
+        });
+        let stripped = strip_model_chat_data(&with_bookkeeping, &cfg2);
+        assert!(stripped.get("unansweredReachOuts").is_none());
+        assert!(stripped.get("lastReachOutTarget").is_none());
+        assert!(stripped.get("reachOutPending").is_none());
+        assert_eq!(stripped["note"], "【已隐藏】 visible");
+
+        let compacted = compact_model_data(&with_bookkeeping);
+        assert!(compacted.get("unansweredReachOuts").is_none());
+        assert!(compacted.get("lastReachOutTarget").is_none());
+        assert!(compacted.get("reachOutPending").is_none());
+        assert_eq!(compacted["note"], "SECRET visible");
     }
 }

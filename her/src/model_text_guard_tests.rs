@@ -278,6 +278,10 @@ fn no_model_visible_text_names_a_harness_the_model_its_maker_the_install_layout_
     // Tool definitions: every QQ, memory and settings tool, and the auxiliary servers' tools.
     surfaces.push(("tool list".into(), crate::mcp::tool_list(&cfg).to_string()));
     surfaces.push(("auxiliary tool list".into(), Value::Array(crate::aux_mcp::tool_list()).to_string()));
+    surfaces.push((
+        "persona suggest edit tool".into(),
+        crate::harness::persona_suggest_edit_definition().to_string(),
+    ));
 
     // The digest and slang learner prompts.
     surfaces.push(("digest prompt".into(), crate::digest::DIGEST_PROMPT.to_string()));
@@ -304,6 +308,9 @@ fn no_model_visible_text_names_a_harness_the_model_its_maker_the_install_layout_
         surfaces.push((format!("settings_get {setting}"), read.to_string()));
     }
     surfaces.push(("harness session line".into(), crate::harness::session_instruction(key)));
+    surfaces.push(("admit ai instruction".into(), crate::rules::ADMIT_AI_INSTRUCTION.to_string()));
+    surfaces.push(("crisis instruction".into(), crate::rules::CRISIS_INSTRUCTION.to_string()));
+    surfaces.push(("boundary core block".into(), crate::rules::boundary_core_block(&cfg)));
     surfaces.push(("harness image placeholder".into(), crate::harness::NO_IMAGE_INPUT.to_string()));
     surfaces.push(("harness summary request and history labels".into(), crate::harness::handover::label_sample()));
     let (primary_search_error, auto_search_error) = search_errors(&context);

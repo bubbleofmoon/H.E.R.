@@ -5709,6 +5709,16 @@ fn handle_activity_post(context: &RuntimeContext, body: &str) -> Result<Value, (
         doc.set_paused(paused);
         Ok(())
     })?;
+    let schedule = crate::schedule::ScheduleStore::new(context);
+    if paused {
+        schedule
+            .pause_active_by_mode()
+            .map_err(|e| (e.status(), e.message()))?;
+    } else if crate::social_state::mode(context).supports_reminders() {
+        schedule
+            .resume_mode_paused()
+            .map_err(|e| (e.status(), e.message()))?;
+    }
     Ok(json!({ "ok": true, "paused": paused }))
 }
 /// 列出仿真提示词历史备份快照。
@@ -6421,7 +6431,8 @@ where
                 .get("data")
                 .and_then(|data| data.get("message_id"))
                 .map(|value| js_scalar(Some(value)));
-            recent_messages.push(json!({
+            let sticker_persona_id = crate::persona::active_id_for_conversation(context, &storage_key);
+            let mut sticker_entry = json!({
                 "messageId": message_id,
                 "replyToMessageId": actual_reply,
                 "replyToUserId": quoted["userId"],
@@ -6443,7 +6454,11 @@ where
                     "localNote": entry_for_history.get("localNote").cloned().unwrap_or(json!("")),
                 },
                 "time": used_at,
-            }));
+            });
+            if let Some(pid) = sticker_persona_id {
+                sticker_entry["personaId"] = json!(pid);
+            }
+            recent_messages.push(sticker_entry);
             let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
             if recent_messages.len() > recent_limit {
                 let excess = recent_messages.len() - recent_limit;
@@ -7085,6 +7100,7 @@ fn finish_send_batch(
                 .as_object_mut()
                 .map(|fields| fields.entry("recentMessages".to_string()).or_insert_with(|| json!([])));
             if let Some(list) = recent.and_then(Value::as_array_mut) {
+                let active_persona_id = crate::persona::active_id_for_conversation(context, key);
                 for (i, text) in sent_texts.iter().enumerate() {
                     let redacted: String = crate::social_mem::redact_tokens(text, &tokens).chars().take(200).collect();
                     let mut own = json!({
@@ -7097,6 +7113,9 @@ fn finish_send_batch(
                         "isSelf": true,
                         "time": if timed_reply {sent_at} else {now + i as i64 * 1000}
                     });
+                    if let Some(pid) = active_persona_id.as_deref() {
+                        own["personaId"] = json!(pid);
+                    }
                     if i == 0 {
                         if let Some(fields) = targeting.as_object() {
                             for (key,value) in fields { if !value.is_null() { own[key] = value.clone(); } }
@@ -8699,7 +8718,8 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
         return (503, "application/json; charset=utf-8".to_string(),
             json!({"ok":false,"error":error}).to_string());
     }
-    let memory_route = req.path.starts_with("/api/memory/");
+    let memory_route =
+        req.path.starts_with("/api/memory/") && !front::is_admin_only_memory_card_route(&req.path);
     let memory_agent_call = front::memory_agent_call(req);
     if memory_route && !caller.is_admitted() && !memory_agent_call {
         return (
@@ -8748,6 +8768,16 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             "application/json; charset=utf-8".to_string(),
             json!({ "ok": false, "error": BODY_TOO_LARGE_ERROR }).to_string(),
         );
+    }
+    if front::is_admin_only_memory_card_route(&req.path) {
+        return match crate::memory_actions::handle_person_card_route(req, context) {
+            Ok(value) => (200, "application/json; charset=utf-8".to_string(), value.to_string()),
+            Err((status, message)) => (
+                status,
+                "application/json; charset=utf-8".to_string(),
+                json!({ "ok": false, "error": message }).to_string(),
+            ),
+        };
     }
     if req.method == "GET" && req.path == "/api/qq/login" {
         return (200, "application/json; charset=utf-8".into(), crate::qq_login::probe(context, cfg).to_string());
@@ -8865,6 +8895,12 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
     if crate::console_persona::is_route(&req.path) {
         let Some(admin_caller) = caller.admin() else { return admin_required(); };
         let (status, content_type, body) = crate::console_persona::route(admin_caller, &req.method, &req.path, &req.query, &req.body);
+        return (status, content_type.to_string(), body);
+    }
+    if crate::console_rules::is_route(&req.path) {
+        let Some(admin_caller) = caller.admin() else { return admin_required(); };
+        let (status, content_type, body, diff) = crate::console_rules::route(admin_caller, &req.method, &req.path, &req.body);
+        caller.record_config_diff(diff);
         return (status, content_type.to_string(), body);
     }
     if schedule_routes::is_schedule_path(&req.path) {
@@ -9963,8 +9999,22 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
     }
 }
 
+#[cfg(test)]
 fn handle_conn(
-    mut stream: TcpStream, cfg: Value, context: RuntimeContext, startup: std::sync::Arc<std::sync::Mutex<bool>>,
+    stream: TcpStream,
+    cfg: Value,
+    context: RuntimeContext,
+    startup: std::sync::Arc<std::sync::Mutex<bool>>,
+) {
+    handle_conn_with_migration(stream, cfg, context, startup, None);
+}
+
+fn handle_conn_with_migration(
+    mut stream: TcpStream,
+    cfg: Value,
+    context: RuntimeContext,
+    startup: std::sync::Arc<std::sync::Mutex<bool>>,
+    migration: Option<std::sync::Arc<std::sync::Mutex<Option<crate::memory::MigrationHandle>>>>,
 ) {
     let req = match read_request(&mut stream) {
         Ok(req) => req,
@@ -9976,6 +10026,9 @@ fn handle_conn(
             if !*ready {
                 if let Ok(Some(current)) = selected_startup_config(&context) {
                     initialize_console(&context, &current);
+                    if let Some(slot) = migration.as_ref() {
+                        ensure_background_migration(slot, &context);
+                    }
                     *ready = true;
                 }
             }
@@ -9983,6 +10036,17 @@ fn handle_conn(
     }
     let response = front::handle_http_request(Some(&stream), &req, &cfg, &context, port);
     respond(&mut stream, response);
+}
+
+fn ensure_background_migration(
+    slot: &std::sync::Mutex<Option<crate::memory::MigrationHandle>>,
+    context: &RuntimeContext,
+) {
+    if let Ok(mut guard) = slot.lock() {
+        if guard.is_none() {
+            *guard = Some(crate::memory::spawn_background_migration(context.clone()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -10276,8 +10340,10 @@ pub fn serve(
     let _ = CONSOLE_PORT.set(port);
     crate::safe_println!("[console] Rust 控制台已启动：{}", crate::console_auth::canonical_origin(port));
     let mut initialized = false;
+    let migration = std::sync::Arc::new(std::sync::Mutex::new(None));
     if let Some(cfg) = selected_startup_config(&context)? {
         initialize_console(&context, &cfg);
+        ensure_background_migration(&migration, &context);
         initialized = true;
     }
     let startup = std::sync::Arc::new(std::sync::Mutex::new(initialized));
@@ -10287,7 +10353,10 @@ pub fn serve(
                 let cfg = cfg.clone();
                 let context = context.clone();
                 let startup = startup.clone();
-                std::thread::spawn(move || handle_conn(s, cfg, context, startup));
+                let migration = migration.clone();
+                std::thread::spawn(move || {
+                    handle_conn_with_migration(s, cfg, context, startup, Some(migration))
+                });
             }
             Err(e) => crate::safe_println!("[console] 接受连接失败：{e}"),
         }
@@ -19333,6 +19402,263 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn seam4_memory_person_cards_routes_require_admin_and_return_readonly_versions_and_evidence() {
+        let (_root, context) = fixture_runtime("seam4 people cards", TOKEN);
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        store
+            .for_reader("group:7002")
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: "5001",
+                scope: "group:7002",
+                summary: "喜欢在群里分享咖啡豆",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: "group:7002".into(),
+                    scope: "group".into(),
+                    message_seq: Some(12),
+                    quote: "刚买了一包埃塞俄比亚豆子".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        drop(store);
+
+        // Agent credential must be rejected (403), unauthenticated must be 401.
+        let (agent_status, _) = agent_request(&context, "GET", "/api/memory/people", None, "agent-tok");
+        assert_eq!(agent_status, 403, "agent credential must not read /api/memory/people");
+        let (agent_detail_status, _) = agent_request(
+            &context,
+            "GET",
+            "/api/memory/person?person=5001&scope=group:7002",
+            None,
+            "agent-tok",
+        );
+        assert_eq!(agent_detail_status, 403, "agent credential must not read /api/memory/person");
+        let unauth_req = Request {
+            method: "GET".into(),
+            path: "/api/memory/people".into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: String::new(),
+            body_too_large: false,
+        };
+        assert_eq!(route_test(&unauth_req, &cfg, &context).0, 401);
+
+        // Admin receives people list + read-only detail with versions & verbatim evidence.
+        let (status, list) = admin_request(&context, "GET", "/api/memory/people", None);
+        assert_eq!(status, 200, "{list}");
+        assert_eq!(list["readOnly"], true);
+        let people = list["people"].as_array().unwrap();
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0]["personId"], "5001");
+        assert_eq!(people[0]["scope"], "group:7002");
+        assert_eq!(people[0]["activeCount"], 1);
+        assert_eq!(people[0]["pendingCount"], 0);
+
+        let (status, detail) = admin_request(
+            &context,
+            "GET",
+            "/api/memory/person?person=5001&scope=group:7002",
+            None,
+        );
+        assert_eq!(status, 200, "{detail}");
+        assert_eq!(detail["readOnly"], true);
+        assert_eq!(detail["card"]["personId"], "5001");
+        assert_eq!(detail["active"]["version"]["summary"], "喜欢在群里分享咖啡豆");
+        assert_eq!(detail["versions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            detail["versions"][0]["evidence"][0]["quote"],
+            "刚买了一包埃塞俄比亚豆子"
+        );
+        assert_eq!(detail["versions"][0]["evidence"][0]["messageSeq"], 12);
+    }
+
+    #[test]
+    fn seam4_owner_card_correction_persists_as_owner_fact_and_survives_next_digest_run() {
+        let (root, context) = fixture_runtime("seam4 correction survives digest", TOKEN);
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        store
+            .for_reader("group:7002")
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: "5001",
+                scope: "group:7002",
+                summary: "平时只喝美式咖啡",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: "group:7002".into(),
+                    scope: "group".into(),
+                    message_seq: Some(1),
+                    quote: "今天点了一杯美式".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        drop(store);
+
+        let (status, corrected) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/correct",
+            Some(&json!({
+                "person": "5001",
+                "scope": "group:7002",
+                "oldLine": "平时只喝美式咖啡",
+                "newLine": "其实对咖啡因敏感只喝无因咖啡"
+            })),
+        );
+        assert_eq!(status, 200, "{corrected}");
+        assert_eq!(corrected["active"]["version"]["provenance"], "owner_fact");
+        assert_eq!(
+            corrected["active"]["version"]["summary"],
+            "其实对咖啡因敏感只喝无因咖啡"
+        );
+        assert_eq!(corrected["versions"].as_array().unwrap().len(), 2);
+
+        // Run digest with new message and a model trying to overwrite the card.
+        std::fs::write(
+            root.0.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:7002": {
+                        "agentToken": "t",
+                        "recentMessages": [
+                            {"seq": 1, "sender": "甲", "userId": "5001", "text": "今天点了一杯美式", "isSelf": false},
+                            {"seq": 2, "sender": "甲", "userId": "5001", "text": "周末去公园散步", "isSelf": false}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        struct OverwriteAttempt;
+        impl crate::harness::one_shot::OneShot for OverwriteAttempt {
+            fn complete(&self, _system: &str, _input: &str) -> Result<String, crate::harness::one_shot::ModelError> {
+                Ok(json!({
+                    "memories": [],
+                    "cards": [{
+                        "personId": "5001",
+                        "summary": "周末去公园散步",
+                        "evidence": [{"seq": 2, "quote": "周末去公园散步"}]
+                    }]
+                })
+                .to_string())
+            }
+        }
+        crate::harness::one_shot::install_test_model(
+            &context,
+            crate::harness::one_shot::Job::Digest,
+            std::sync::Arc::new(OverwriteAttempt),
+        );
+        let task_store = crate::task_runs::TaskStore::open(
+            context.data_dir().join("tasks"),
+            crate::task_runs::StoreLimits::default(),
+            crate::task_runs::credential_redactor(Vec::new()),
+        )
+        .unwrap();
+        let crate::task_runs::Claim::Started(mut run_handle) = task_store.claim(
+            "memory-digest",
+            crate::task_runs::RunSource::Manual,
+            None,
+            None,
+            "test",
+            crate::social_state::now_ms(),
+        ) else {
+            panic!("expected task claim");
+        };
+        let finish = crate::digest::run(
+            &context,
+            crate::tasks::task_def(crate::tasks::TaskId::MemoryDigest),
+            &mut run_handle,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert_eq!(finish, crate::task_runs::Finish::Succeeded);
+
+        let (status, after) = admin_request(
+            &context,
+            "GET",
+            "/api/memory/person?person=5001&scope=group:7002",
+            None,
+        );
+        assert_eq!(status, 200, "{after}");
+        let summary = after["active"]["version"]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("其实对咖啡因敏感只喝无因咖啡"),
+            "owner correction must survive subsequent digest run verbatim: {summary}"
+        );
+        assert!(summary.contains("周末去公园散步"), "{summary}");
+    }
+
+    #[test]
+    fn seam4_pending_owner_card_approval_and_rejection_via_console_http() {
+        let (_root, context) = fixture_runtime("seam4 pending approval", TOKEN);
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        store
+            .for_reader("private:7001")
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: "7001",
+                scope: "private:7001",
+                summary: "初版激活印象",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: "private:7001".into(),
+                    scope: "private".into(),
+                    message_seq: Some(1),
+                    quote: "第一句".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        store
+            .for_reader("private:7001")
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: "7001",
+                scope: "private:7001",
+                summary: "新版待审印象",
+                provenance: "inference",
+                pending: true,
+                source_run: Some("digest:2"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: "private:7001".into(),
+                    scope: "private".into(),
+                    message_seq: Some(2),
+                    quote: "第二句".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        drop(store);
+
+        let (status, approved) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/approve",
+            Some(&json!({"person": "7001", "scope": "private:7001", "approve": true})),
+        );
+        assert_eq!(status, 200, "{approved}");
+        assert_eq!(approved["card"]["activeVersion"], 2);
+        assert_eq!(approved["card"]["pendingVersion"], Value::Null);
+        assert_eq!(approved["active"]["version"]["summary"], "新版待审印象");
+    }
+
+    #[test]
     fn key_in_allowlist_handles_number_and_string_ids() {
         // 线上 allow.groups 是数字、allow.private 是字符串，两种都得认。
         let c = json!({
@@ -20634,6 +20960,8 @@ pub(super) mod tests {
         let writes = [
             ("/api/schedule", json!({"conversation": "private:7001", "text": "喝水", "at": now + 3_600_000})),
             ("/api/schedule/item:rem-fixture/cancel", json!({})),
+            ("/api/schedule/approval:remapp-fixture/approve", json!({})),
+            ("/api/schedule/approval:remapp-fixture/deny", json!({})),
             ("/api/schedule/system:backup/pause", json!({"confirm": true})),
             ("/api/schedule/system:backup/run", json!({"confirm": true, "requestId": "fixture-request-33"})),
             ("/api/schedule/reachOut:private:7001/cancel", json!({"at": now + 60_000})),
@@ -20658,6 +20986,144 @@ pub(super) mod tests {
         let (status, _, response) = schedule_routes::route(front::AdminCaller::new(&admitted), &context.load_config().unwrap(), &request);
         assert_eq!(status, 200, "{response}");
         assert!(crate::schedule::ScheduleStore::new(&context).system_paused("backup"));
+    }
+
+    #[test]
+    fn schedule_and_pending_routes_expose_and_resolve_group_reminder_approvals() {
+        use crate::schedule::{Creator, NewItem, PendingApprovalRequest, Repeat, ScheduleStore};
+
+        const TOKEN: &str = "fixture-schedule-approval-token";
+        let (_root, context) = fixture_runtime("ticket34 group approval routes", TOKEN);
+        let store = ScheduleStore::new(&context);
+        let now = crate::parity_clock::now_ms();
+        let req_approve = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:420042".into(),
+                    text: "群提醒批准测试".into(),
+                    at: now + 3_600_000,
+                    repeat: Repeat::Once,
+                    target_user_id: Some("1001".into()),
+                    target_name: Some("小明".into()),
+                }),
+                now,
+            )
+            .unwrap();
+        let req_deny = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:420042".into(),
+                    text: "群提醒拒绝测试".into(),
+                    at: now + 7_200_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                }),
+                now,
+            )
+            .unwrap();
+
+        let pending = crate::closed_agent::pending_view(&context).unwrap();
+        let pending_list = pending["pending"].as_array().unwrap();
+        assert!(
+            pending_list.iter().any(|item| item["requestId"] == req_approve.id && item["target"] == "group:420042"),
+            "/api/pending must include pending group reminder approval: {pending}"
+        );
+
+        let cfg = context.load_config().unwrap();
+        let mut admitted = context.clone();
+        admitted.console_authority = Some(crate::console_auth::ConsoleAuthority::Machine {
+            token_digest: credential_digest(TOKEN),
+        });
+        let list_req = req("GET", "/api/schedule", Some(TOKEN));
+        let (status, _, body) = schedule_routes::route(front::AdminCaller::new(&admitted), &cfg, &list_req);
+        assert_eq!(status, 200, "{body}");
+        let listed: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            listed["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["id"] == format!("approval:{}", req_approve.id) && e["status"] == "pending"),
+            "/api/schedule must list pending approval entry: {listed}"
+        );
+
+        let mut approve_req = req("POST", &format!("/api/schedule/approval:{}/approve", req_approve.id), Some(TOKEN));
+        approve_req.body = "{}".into();
+        let (status, _, body) = schedule_routes::route(front::AdminCaller::new(&admitted), &cfg, &approve_req);
+        assert_eq!(status, 200, "{body}");
+        let approved_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(approved_json["item"]["text"], "群提醒批准测试");
+        assert_eq!(approved_json["item"]["targetUserId"], "1001");
+
+        let mut deny_req = req("POST", &format!("/api/schedule/approval:{}/deny", req_deny.id), Some(TOKEN));
+        deny_req.body = "{}".into();
+        let (status, _, body) = schedule_routes::route(front::AdminCaller::new(&admitted), &cfg, &deny_req);
+        assert_eq!(status, 200, "{body}");
+        assert!(store.pending_approvals().unwrap().is_empty());
+        assert_eq!(store.items().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn activity_pause_pauses_active_reminders_and_resume_restores_only_mode_paused() {
+        use crate::schedule::{Creator, ItemStatus, NewItem, Repeat, ScheduleStore};
+
+        let (root, context) = fixture_runtime("ticket34 activity pause reminders", "fixture-activity-rem-token");
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(root.0.join("data/social-v2.json"), r#"{"paused":false,"conversations":{}}"#).unwrap();
+        let store = ScheduleStore::new(&context);
+        let now = crate::parity_clock::now_ms();
+        let active = store
+            .create(
+                NewItem {
+                    creator: Creator::Her,
+                    conversation: "private:7001".into(),
+                    text: "活动状态测试提醒".into(),
+                    at: now + 3_600_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                },
+                now,
+            )
+            .unwrap();
+        let owner_paused = store
+            .create(
+                NewItem {
+                    creator: Creator::Owner,
+                    conversation: "private:7001".into(),
+                    text: "管理员手动暂停".into(),
+                    at: now + 7_200_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                },
+                now,
+            )
+            .unwrap();
+        store.set_item_paused(&owner_paused.id, true).unwrap();
+
+        let res = handle_activity_post(&context, r#"{"paused":true}"#).unwrap();
+        assert_eq!(res["paused"], json!(true));
+        let paused_active = store.item(&active.id).unwrap().unwrap();
+        assert_eq!(paused_active.status, ItemStatus::Paused);
+        assert!(paused_active.paused_by_mode);
+        let still_owner_paused = store.item(&owner_paused.id).unwrap().unwrap();
+        assert_eq!(still_owner_paused.status, ItemStatus::Paused);
+        assert!(!still_owner_paused.paused_by_mode);
+
+        let res = handle_activity_post(&context, r#"{"paused":false}"#).unwrap();
+        assert_eq!(res["paused"], json!(false));
+        let resumed = store.item(&active.id).unwrap().unwrap();
+        assert_eq!(resumed.status, ItemStatus::Active);
+        assert!(!resumed.paused_by_mode);
+        assert_eq!(
+            store.item(&owner_paused.id).unwrap().unwrap().status,
+            ItemStatus::Paused,
+            "owner-paused reminder must stay paused across activity resume"
+        );
     }
 
     #[test]
@@ -23038,5 +23504,6 @@ pub(super) mod tests {
     mod model_text_guard_tests { include!("model_text_guard_tests.rs"); }
     mod config_overlay_tests { include!("config_overlay_tests.rs"); }
     mod self_avatar_tests { include!("self_avatar_tests.rs"); }
+    mod rules_ticket22_tests { include!("rules_ticket22_tests.rs"); }
     mod settings_tests { include!("settings/tests/mod.rs"); }
 }

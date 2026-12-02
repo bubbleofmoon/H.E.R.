@@ -96,11 +96,13 @@ fn list(context: &RuntimeContext, cfg: &Value) -> Reply {
             .collect()
     };
     let now = crate::parity_clock::now_ms();
-    let entries = ScheduleStore::new(context).entries(&jobs, now).map_err(store_error)?;
+    let store = ScheduleStore::new(context);
+    let entries = store.entries(&jobs, now).map_err(store_error)?;
+    let pending_approvals = store.pending_approvals().map_err(store_error)?;
     let zone = crate::local_time::configured_zone(cfg);
     let current = crate::local_time::at(now, &zone);
     Ok((200, json!({
-        "ok": true, "now": now, "entries": entries,
+        "ok": true, "now": now, "entries": entries, "pendingApprovals": pending_approvals,
         "timeZone": {"name": zone.iana_name(), "offsetSeconds": current.offset().seconds(),
                      "label": crate::local_time::label(&current)}
     })))
@@ -124,7 +126,18 @@ fn create(caller: front::AdminCaller<'_>, req: &Request) -> Reply {
         None | Some(Value::Null) => Repeat::Once,
         Some(value) => serde_json::from_value::<Repeat>(value.clone()).map_err(|error| (400, format!("重复设置无效：{error}")))?,
     };
-    let new = NewItem { creator: Creator::Owner, conversation, text, at, repeat };
+    let target_user_id = optional(&fields, "targetUserId", |v| match v {
+        Value::Null => Some(None),
+        Value::String(s) => Some(Some(s.clone())),
+        Value::Number(n) => n.as_u64().map(|id| Some(id.to_string())),
+        _ => None,
+    }, "targetUserId 须为正整数账号")?.flatten();
+    let target_name = optional(&fields, "targetName", |v| match v {
+        Value::Null => Some(None),
+        Value::String(s) => Some(Some(s.clone())),
+        _ => None,
+    }, "targetName 必须是文字")?.flatten();
+    let new = NewItem { creator: Creator::Owner, conversation, text, at, repeat, target_user_id, target_name };
     let item = ScheduleStore::new(context).create(new, crate::parity_clock::now_ms()).map_err(store_error)?;
     Ok((200, json!({"ok": true, "item": item})))
 }
@@ -144,6 +157,7 @@ fn act(caller: front::AdminCaller<'_>, cfg: &Value, req: &Request, target: &str,
     match kind {
         "system" => system_action(caller, cfg, req, rest, action, &fields),
         "item" => item_action(caller, rest, action, &fields),
+        "approval" => approval_action(caller, rest, action),
         "replyCheck" | "reachOut" | "sleep" => timer_action(caller, cfg, kind, rest, action, &fields),
         _ => Err((404, NOT_FOUND.to_string())),
     }
@@ -203,6 +217,17 @@ fn item_action(caller: front::AdminCaller<'_>, id: &str, action: &str, fields: &
             text: optional(fields, "text", |v| v.as_str().map(str::to_string), "提醒内容必须是文字")?,
             at: optional_time(fields, &cfg).map_err(store_error)?,
             repeat: optional(fields, "repeat", |v| serde_json::from_value::<Repeat>(v.clone()).ok(), "重复设置无效")?,
+            target_user_id: optional(fields, "targetUserId", |v| match v {
+                Value::Null => Some(None),
+                Value::String(s) => Some(if s.trim().is_empty() { None } else { Some(s.clone()) }),
+                Value::Number(n) => n.as_u64().map(|id| Some(id.to_string())),
+                _ => None,
+            }, "targetUserId 须为正整数账号")?,
+            target_name: optional(fields, "targetName", |v| match v {
+                Value::Null => Some(None),
+                Value::String(s) => Some(if s.trim().is_empty() { None } else { Some(s.clone()) }),
+                _ => None,
+            }, "targetName 必须是文字")?,
         }
     } else {
         ItemChange::default()
@@ -218,6 +243,35 @@ fn item_action(caller: front::AdminCaller<'_>, id: &str, action: &str, fields: &
     }
     .map_err(store_error)?;
     Ok((200, json!({"ok": true, "id": format!("item:{id}"), "item": item})))
+}
+
+fn approval_action(caller: front::AdminCaller<'_>, id: &str, action: &str) -> Reply {
+    let context = caller.context();
+    if !matches!(action, "approve" | "deny") {
+        return Err((409, UNSUPPORTED.to_string()));
+    }
+    let _authority = caller.gate()?;
+    let store = ScheduleStore::new(context);
+    let now = crate::parity_clock::now_ms();
+    if action == "approve" {
+        let paused_by_mode = crate::schedule::reminders_paused_by_mode(context);
+        let (approval, item) = store
+            .approve_group_approval(id, paused_by_mode, now)
+            .map_err(store_error)?;
+        Ok((200, json!({
+            "ok": true,
+            "id": format!("approval:{id}"),
+            "approval": approval,
+            "item": item
+        })))
+    } else {
+        let approval = store.deny_group_approval(id, now).map_err(store_error)?;
+        Ok((200, json!({
+            "ok": true,
+            "id": format!("approval:{id}"),
+            "approval": approval
+        })))
+    }
 }
 
 fn timer_action(

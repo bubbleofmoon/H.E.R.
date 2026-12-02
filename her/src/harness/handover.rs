@@ -7,7 +7,7 @@
 //! never covered. A summary is made only of the model-view copy of the facts and is refused when it names a #142
 //! denied term the chat it summarises does not name.
 use super::store::{History, Round};
-use super::{budget, check_bound, filter_model_messages, preview_tool_results, rotation, store, Failure, TurnRequest};
+use super::{budget, check_bound, filter_model_messages, preview_tool_results, rotation, store, Failure, PromptSource, TurnRequest, PROMPT_SOURCE_TYPE};
 use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::RuntimeContext;
 use genai::chat::{ChatMessage, ChatRole, ContentPart};
@@ -29,7 +29,7 @@ const TRANSCRIPT_TOOL_CHARS: usize = 2_000;
 pub(crate) const SUMMARY_RESERVE: Duration = Duration::from_secs(5);
 
 /// What the summariser is asked (model-visible: `model_text_guard_tests`).
-pub(crate) const SUMMARY_PROMPT: &str = "下面是一段较早的聊天记录，可能还附有之前写好的摘要。请把它们整理成一份新的摘要，给自己以后接着聊天时参考：用第一人称，写清楚谁说过哪些要紧的事、做过的约定和答应的事、还没办完的事、各人的称呼和喜好。保留具体的名字、时间、数字和消息编号。只写记录里有的内容，不要编造，不要评论。只输出摘要正文，不超过八百字。";
+pub(crate) const SUMMARY_PROMPT: &str = "下面是一段较早的聊天记录，可能还附有之前写好的摘要。请把它们整理成一份新的摘要，给自己以后接着聊天时参考：用第一人称，写清楚谁说过哪些要紧的事、做过的约定和答应的事、还没办完的事、各人的称呼和喜好。保留具体的名字、时间、数字和消息编号。只写记录里有的内容，不要编造，不要评论。只输出摘要正文，不超过八百字；如有带明确日期的重要共同经历事件，可在正文后另起一行输出 EVENTS_JSON:[{\"occurredAt\":\"YYYY-MM-DD\",\"participants\":[\"参与者\"],\"summary\":\"事件摘要\",\"quote\":\"原话片段\"}]。";
 /// The first line of a replayed summary (model-visible).
 pub(crate) const SUMMARY_LABEL: &str = "【之前聊天的摘要】";
 /// The heading of the earlier summary in a summary request (model-visible).
@@ -73,6 +73,7 @@ pub(super) async fn prepare(
     mut history: History,
     user: ChatMessage,
     instruction: String,
+    memory_store: &super::TurnMemoryStore,
     cancelled: &mut watch::Receiver<bool>,
     deadline: tokio::time::Instant,
 ) -> Result<(Vec<ChatMessage>, Vec<Range<usize>>, bool), Failure> {
@@ -95,6 +96,7 @@ pub(super) async fn prepare(
                 Purpose::Rotation,
                 HANDOVER_TOKENS,
                 summaries,
+                memory_store,
                 cancelled,
                 deadline,
             )
@@ -112,6 +114,7 @@ pub(super) async fn prepare(
             Purpose::Budget,
             budget::recent(&cfg, &route),
             summarise,
+            memory_store,
             cancelled,
             deadline,
         )
@@ -194,6 +197,7 @@ async fn checkpoint(
     purpose: Purpose,
     keep: u64,
     summarise: bool,
+    memory_store: &super::TurnMemoryStore,
     cancelled: &mut watch::Receiver<bool>,
     deadline: tokio::time::Instant,
 ) -> Result<bool, Failure> {
@@ -203,11 +207,12 @@ async fn checkpoint(
     }
     let through = history.rounds[split - 1].through;
     let mut summary = history.summary.clone();
+    let mut compaction_events: Vec<CompactionEvent> = Vec::new();
     let mut failed = None;
     if summarise {
         check_bound(request, cancelled, deadline)?;
         let transcript = transcript(context, history.summary.as_deref(), &history.rounds[..split])?;
-        match summarise_text_for(
+        match summarise_with_events_for(
             context,
             cfg,
             &request.conversation,
@@ -218,7 +223,10 @@ async fn checkpoint(
         )
         .await?
         {
-            Ok(text) => summary = Some(text),
+            Ok((text, events)) => {
+                summary = Some(text);
+                compaction_events = events;
+            }
             Err(class) => failed = Some(class),
         }
     }
@@ -251,6 +259,16 @@ async fn checkpoint(
     let made = summarise && summary.is_some();
     let checkpoint = json!({"purpose": purpose.name(), "through": through, "summary": summary});
     store.checkpoint(&request.id, None, Some(checkpoint))?;
+    if !compaction_events.is_empty() {
+        record_compaction_events(
+            context,
+            cfg,
+            memory_store,
+            &request.conversation,
+            through,
+            &compaction_events,
+        );
+    }
     record(
         context,
         request,
@@ -273,13 +291,180 @@ fn record(context: &RuntimeContext, request: &TurnRequest, event: &str, outcome:
     crate::recovery_log::record(context, Trigger::Turn, Component::ModelChain, event, outcome, &reason);
 }
 
+const ALL_BRIEFING_SECTIONS: [&str; 15] = [
+    "behaviour",
+    "identity",
+    "impressions",
+    "memory",
+    "operator",
+    "participation",
+    "reply",
+    "retrieval",
+    "rules",
+    "sending",
+    "shared_history",
+    "slang",
+    "sleep",
+    "stickers",
+    "wakeWords",
+];
+
+const PROTECTED_BRIEFING_SECTIONS: [&str; 12] = [
+    "identity",
+    "operator",
+    "impressions",
+    "shared_history",
+    "behaviour",
+    "rules",
+    "stickers",
+    "sending",
+    "reply",
+    "sleep",
+    "retrieval",
+    "wakeWords",
+];
+
+fn briefing_section_marker(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("【简报节 ")
+        .or_else(|| line.strip_prefix("【替换简报节 "))
+        .or_else(|| line.strip_prefix("【删除简报节 "))?;
+    let (name, _) = rest.split_once('】')?;
+    ALL_BRIEFING_SECTIONS.contains(&name).then_some(name)
+}
+
+fn is_briefing_boundary(line: &str) -> bool {
+    briefing_section_marker(line).is_some()
+        || line.starts_with("【本轮发送】")
+        || line.starts_with("【此刻状态】")
+        || line.starts_with("【本次消息快照】")
+        || line.starts_with("【唤醒】")
+        || line.starts_with("【引导唤醒】")
+        || line.starts_with("【回复检查】")
+        || line.starts_with("【主动机会】")
+        || line.starts_with("【提醒】")
+}
+
+/// Strip system instructions and protected Identity/Relationship briefing sections from user text
+/// before it is handed to the summarizer model. Never modifies canonical stored facts.
+pub(crate) fn strip_protected_from_transcript_text(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skipping_briefing = false;
+    let mut skipping_persona = false;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if skipping_briefing {
+            if is_briefing_boundary(line) {
+                skipping_briefing = false;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if skipping_persona {
+            if line.starts_with('【') {
+                skipping_persona = false;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(name) = briefing_section_marker(line) {
+            if PROTECTED_BRIEFING_SECTIONS.contains(&name) {
+                skipping_briefing = true;
+                i += 1;
+                continue;
+            }
+        }
+        if line.starts_with("【简报 revision=")
+            || line.starts_with("以下各节是本代会话的当前完整简报。")
+            || line.starts_with("【唤醒增量】")
+            || line.starts_with("【本轮发送】")
+        {
+            i += 1;
+            continue;
+        }
+        if line.starts_with("【人设】")
+            || line.starts_with("【你的身份】")
+            || line.starts_with("【当前角色】")
+        {
+            skipping_persona = true;
+            i += 1;
+            continue;
+        }
+        kept.push(line);
+        i += 1;
+    }
+    kept.join("\n").trim().to_string()
+}
+
+fn prepare_round_for_transcript(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .filter(|message| message.role != ChatRole::System)
+        .map(|mut message| {
+            if message.role == ChatRole::User {
+                let mut parts: Vec<ContentPart> = message.content.into_iter().collect();
+                if let Some(ContentPart::Custom(meta)) = parts.last_mut() {
+                    if meta.typ() == Some(PROMPT_SOURCE_TYPE) {
+                        if let Ok(PromptSource::Chat(mut chat_prompt)) =
+                            serde_json::from_value::<PromptSource>(meta.data["source"].clone())
+                        {
+                            chat_prompt.clear_prefix();
+                            if let Ok(value) = serde_json::to_value(PromptSource::Chat(chat_prompt)) {
+                                meta.data["source"] = value;
+                            }
+                        }
+                    }
+                }
+                message.content = parts.into();
+            }
+            message
+        })
+        .collect()
+}
+
+fn sanitize_filtered_transcript_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .filter(|message| message.role != ChatRole::System)
+        .filter_map(|mut message| {
+            if message.role == ChatRole::User {
+                let parts: Vec<ContentPart> = message
+                    .content
+                    .into_iter()
+                    .filter_map(|part| match part {
+                        ContentPart::Text(text) => {
+                            let stripped = strip_protected_from_transcript_text(&text);
+                            (!stripped.is_empty()).then_some(ContentPart::Text(stripped))
+                        }
+                        other => Some(other),
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    return None;
+                }
+                message.content = parts.into();
+            }
+            Some(message)
+        })
+        .collect()
+}
+
 /// The summary request's input: the earlier summary, then the covered rounds' model-view copy as labelled lines, newest
 /// rounds first to fit `SUMMARY_INPUT_TOKENS` and then put back in order. A single round over the bound keeps its end.
-fn transcript(context: &RuntimeContext, previous: Option<&str>, covered: &[Round]) -> Result<String, String> {
+pub(crate) fn transcript(context: &RuntimeContext, previous: Option<&str>, covered: &[Round]) -> Result<String, String> {
     let mut parts: Vec<String> = Vec::new();
     let mut used = 0u64;
     for round in covered.iter().rev() {
-        let text = render(&filter_model_messages(context, round.messages.clone())?);
+        let prepared = prepare_round_for_transcript(round.messages.clone());
+        let filtered = sanitize_filtered_transcript_messages(filter_model_messages(context, prepared)?);
+        let text = render(&filtered);
+        if text.is_empty() {
+            continue;
+        }
         let cost = budget::text_tokens(&text);
         if used + cost > SUMMARY_INPUT_TOKENS {
             if parts.is_empty() {
@@ -337,6 +522,273 @@ fn render(messages: &[ChatMessage]) -> String {
 /// `SUMMARY_RESERVE`; the walk stops at once on cancellation. The outer error ends the turn
 /// (cancellation); the inner one is the summary's content-free failure class, `timeout` when the
 /// deadline bound passes.
+#[derive(Debug, Clone)]
+struct CompactionEvent {
+    occurred_at: String,
+    participants: Vec<String>,
+    summary: String,
+    source_seqs: Vec<i64>,
+    quote: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn summarise_with_events_for(
+    context: &RuntimeContext,
+    cfg: &Value,
+    usage_key: &str,
+    usage_job: &'static str,
+    transcript: &str,
+    cancelled: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> Result<Result<(String, Vec<CompactionEvent>), &'static str>, Failure> {
+    if *cancelled.borrow() {
+        return Err(Failure::Cancelled);
+    }
+    let bound = deadline
+        .checked_sub(SUMMARY_RESERVE)
+        .unwrap_or_else(tokio::time::Instant::now);
+    if tokio::time::Instant::now() >= bound {
+        if let Err(error) = crate::harness::one_shot::digest_model(context, cfg) {
+            return Ok(Err(error.0));
+        }
+        return Ok(Err("timeout"));
+    }
+    let within = bound.saturating_duration_since(tokio::time::Instant::now());
+    let mut cancel = super::routes::Cancellation::from_watch(cancelled.clone());
+    let result = tokio::select! { biased;
+        result = tokio::time::timeout_at(
+            bound,
+            crate::harness::one_shot::digest_summarise_async(
+                context,
+                cfg,
+                usage_key,
+                usage_job,
+                SUMMARY_PROMPT,
+                transcript,
+                within,
+                &mut cancel,
+            ),
+        ) => result,
+        _ = cancelled.changed() => return Err(Failure::Cancelled),
+    };
+    if *cancelled.borrow() {
+        return Err(Failure::Cancelled);
+    }
+    match result {
+        Err(_elapsed) => Ok(Err("timeout")),
+        Ok(Err(crate::harness::one_shot::ModelError("cancelled"))) => Err(Failure::Cancelled),
+        Ok(Err(error)) => Ok(Err(error.0)),
+        Ok(Ok(text)) => Ok(parse_summary_and_events(transcript, &text)),
+    }
+}
+
+fn parse_compaction_events_array(values: &[Value], transcript: &str) -> Vec<CompactionEvent> {
+    let known = crate::model_text_policy::denied_terms(transcript);
+    values
+        .iter()
+        .filter_map(|value| {
+            let summary: String = value
+                .get("summary")?
+                .as_str()?
+                .trim()
+                .chars()
+                .take(200)
+                .collect();
+            if summary.is_empty() {
+                return None;
+            }
+            if crate::model_text_policy::denied_terms(&summary)
+                .iter()
+                .any(|term| !known.contains(term))
+            {
+                return None;
+            }
+            let occurred_at: String = value
+                .get("occurredAt")
+                .or_else(|| value.get("occurred_at"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .chars()
+                .take(64)
+                .collect();
+            let mut participants: Vec<String> = Vec::new();
+            if let Some(arr) = value.get("participants").and_then(Value::as_array) {
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .map(str::to_string)
+                        .or_else(|| item.as_i64().map(|n| n.to_string()))
+                        .unwrap_or_default();
+                    let s: String = s.chars().take(64).collect();
+                    if !s.is_empty() && !participants.contains(&s) {
+                        participants.push(s);
+                        if participants.len() >= 20 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let source_seqs = value
+                .get("sourceSeqs")
+                .or_else(|| value.get("source_seqs"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
+                .filter(|seq| *seq > 0)
+                .collect();
+            let quote = value
+                .get("quote")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(240).collect());
+            Some(CompactionEvent {
+                occurred_at,
+                participants,
+                summary,
+                source_seqs,
+                quote,
+            })
+        })
+        .take(8)
+        .collect()
+}
+
+fn extract_explicit_iso_date(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(9) {
+        let slice = &bytes[i..i + 10];
+        if slice[0..4].iter().all(u8::is_ascii_digit)
+            && (slice[4] == b'-' || slice[4] == b'/')
+            && slice[5..7].iter().all(u8::is_ascii_digit)
+            && slice[7] == slice[4]
+            && slice[8..10].iter().all(u8::is_ascii_digit)
+        {
+            let year: i32 = std::str::from_utf8(&slice[0..4]).ok()?.parse().ok()?;
+            let month: u32 = std::str::from_utf8(&slice[5..7]).ok()?.parse().ok()?;
+            let day: u32 = std::str::from_utf8(&slice[8..10]).ok()?.parse().ok()?;
+            if (1900..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+                return Some(format!("{year:04}-{month:02}-{day:02}"));
+            }
+        }
+    }
+    None
+}
+
+fn parse_summary_and_events(
+    transcript: &str,
+    raw: &str,
+) -> Result<(String, Vec<CompactionEvent>), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(summary_raw) = map.get("summary").and_then(Value::as_str) {
+                let prose = accept(transcript, summary_raw)?;
+                let events = map
+                    .get("events")
+                    .and_then(Value::as_array)
+                    .map(|arr| parse_compaction_events_array(arr, transcript))
+                    .unwrap_or_default();
+                return Ok((prose, events));
+            }
+        }
+    }
+    if let Some(marker) = trimmed.find("EVENTS_JSON:") {
+        let before = trimmed[..marker].trim();
+        let after = trimmed[marker + "EVENTS_JSON:".len()..].trim();
+        if let (Some(start), Some(end)) = (after.find('['), after.rfind(']')) {
+            if end > start {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&after[start..=end]) {
+                    let prose = accept(transcript, before)?;
+                    let events = parse_compaction_events_array(&arr, transcript);
+                    return Ok((prose, events));
+                }
+            }
+        }
+    }
+    let prose = accept(transcript, trimmed)?;
+    let events = extract_explicit_iso_date(&prose)
+        .map(|occurred_at| {
+            vec![CompactionEvent {
+                occurred_at,
+                participants: Vec::new(),
+                summary: prose.chars().take(200).collect(),
+                source_seqs: Vec::new(),
+                quote: None,
+            }]
+        })
+        .unwrap_or_default();
+    Ok((prose, events))
+}
+
+fn record_compaction_events(
+    context: &RuntimeContext,
+    cfg: &Value,
+    memory_store: &super::TurnMemoryStore,
+    conversation: &str,
+    through: i64,
+    events: &[CompactionEvent],
+) {
+    let now = crate::social_state::now_ms();
+    let default_date = crate::local_time::at(now, &crate::local_time::configured_zone(cfg))
+        .date()
+        .to_string();
+    let default_participants: Vec<String> = conversation
+        .strip_prefix("private:")
+        .map(|qq| vec![qq.to_string()])
+        .unwrap_or_default();
+    if let Err(err) = memory_store.with_store(context, cfg, |store| {
+        let reader = store.for_reader(conversation);
+        for ev in events {
+            let occurred_at = if ev.occurred_at.is_empty() {
+                default_date.as_str()
+            } else {
+                ev.occurred_at.as_str()
+            };
+            let participants = if ev.participants.is_empty() {
+                &default_participants
+            } else {
+                &ev.participants
+            };
+            let mut sources: Vec<crate::memory::EventSourceLink> = ev
+                .source_seqs
+                .iter()
+                .map(|&seq| crate::memory::EventSourceLink {
+                    conversation: conversation.to_string(),
+                    message_seq: Some(seq),
+                    message_id: None,
+                    quote: ev.quote.clone(),
+                })
+                .collect();
+            if sources.is_empty() {
+                sources.push(crate::memory::EventSourceLink {
+                    conversation: conversation.to_string(),
+                    message_seq: (through > 0).then_some(through),
+                    message_id: None,
+                    quote: ev.quote.clone(),
+                });
+            }
+            if let Err(e) = reader.write_dated_event(&crate::memory::NewDatedEvent {
+                occurred_at,
+                saved_at: Some(now),
+                participants,
+                summary: &ev.summary,
+                sources: &sources,
+                provenance: "inference",
+                source_kind: "compaction",
+            }) {
+                eprintln!("compaction dated event write failed: {e}");
+            }
+        }
+    }) {
+        eprintln!("compaction memory store open failed: {err}");
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn summarise_text_for(
     context: &RuntimeContext,
     cfg: &Value,

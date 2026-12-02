@@ -14,6 +14,7 @@ const DENIED_WORDS: [&str; 13] = [
 
 /// Phrases matched case-insensitively anywhere.
 const DENIED_PHRASES: [&str; 9] = ["cli-proxy", "人工智能", "机器人", "语言模型", "大模型", "模型", "智能体", "助手", "深度求索"];
+const DENIED_PROVIDER_PHRASES: [&str; 2] = ["cli-proxy", "深度求索"];
 
 /// The #142 denied terms in model-bound text, each once. Text is read with NFKC normalization, UTS #39 confusable
 /// skeletons, invisible format stripping (as joiner, boundary, or both), split-letter/Han collapsing, and as-written,
@@ -21,7 +22,20 @@ const DENIED_PHRASES: [&str; 9] = ["cli-proxy", "人工智能", "机器人", "�
 /// guards. Terms appear in the order the readings first find them.
 pub(crate) fn denied_terms(text: &str) -> Vec<String> {
     let mut denied = Vec::new();
-    visit_denied_terms(text, false, |term, _| {
+    visit_denied_terms(text, false, true, |term, _| {
+        if !denied.contains(&term) {
+            denied.push(term);
+        }
+        true
+    });
+    denied.into_iter().map(str::to_owned).collect()
+}
+
+/// Internal harness/provider terms only (without self-referential AI/assistant phrases used in
+/// owner-approved persona honesty clauses), using the full NFKC/confusable/split matcher.
+pub(crate) fn denied_provider_terms(text: &str) -> Vec<String> {
+    let mut denied = Vec::new();
+    visit_denied_terms(text, false, false, |term, _| {
         if !denied.contains(&term) {
             denied.push(term);
         }
@@ -145,7 +159,7 @@ pub(crate) fn replacement_adds_denied_term(left: &str, removed: &str, marker: &s
 
 fn occurrences(text: &str) -> Vec<(&'static str, Range<usize>)> {
     let mut matches = Vec::new();
-    visit_denied_terms(text, true, |term, span| {
+    visit_denied_terms(text, true, true, |term, span| {
         matches.push((term, span));
         false
     });
@@ -497,26 +511,34 @@ fn build_match_texts(text: &str, mode: Mode, track_spans: bool) -> (Option<Match
 fn visit_denied_terms(
     text: &str,
     track_spans: bool,
+    include_ai_phrases: bool,
     mut visit: impl FnMut(&'static str, Range<usize>) -> bool,
 ) {
+    let phrases: &[&str] = if include_ai_phrases {
+        &DENIED_PHRASES
+    } else {
+        &DENIED_PROVIDER_PHRASES
+    };
     for mode in [Mode::Nfkc, Mode::LowerSkeleton, Mode::Skeleton, Mode::Written] {
         let (upper, lower) = build_match_texts(text, mode, track_spans);
         let check = |upper: Option<&MatchText>, lower: &MatchText, visit: &mut _| {
             for word in DENIED_WORDS {
                 lower.matches(word, word, Some(|c| c.is_ascii_alphanumeric()), visit);
             }
-            match mode {
-                Mode::Nfkc | Mode::Written => {
-                    if let Some(upper) = upper {
-                        upper.matches("AI", "AI", Some(|c| c.is_ascii_alphabetic()), visit);
+            if include_ai_phrases {
+                match mode {
+                    Mode::Nfkc | Mode::Written => {
+                        if let Some(upper) = upper {
+                            upper.matches("AI", "AI", Some(|c| c.is_ascii_alphabetic()), visit);
+                        }
                     }
+                    Mode::LowerSkeleton => {
+                        lower.matches("ai", "AI", Some(|c| c.is_ascii_alphabetic()), visit);
+                    }
+                    Mode::Skeleton => {}
                 }
-                Mode::LowerSkeleton => {
-                    lower.matches("ai", "AI", Some(|c| c.is_ascii_alphabetic()), visit);
-                }
-                Mode::Skeleton => {}
             }
-            for phrase in DENIED_PHRASES {
+            for phrase in phrases {
                 lower.matches(phrase, phrase, None, visit);
             }
         };

@@ -11,6 +11,7 @@ import { MemoryPage } from './pages/MemoryPage';
 import { ModelsPage } from './pages/ModelsPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PersonaPage } from './pages/PersonaPage';
+import { RulesPage } from './pages/RulesPage';
 import { SchedulePage } from './pages/SchedulePage';
 import { SecurityPage } from './pages/SecurityPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -50,6 +51,8 @@ const ConsoleRouter: React.FC = () => {
           <PersonaPage />
         ) : page === 'memory' ? (
           <MemoryPage />
+        ) : page === 'rules' ? (
+          <RulesPage />
         ) : page === 'behavior' ? (
           <BehaviorPage />
         ) : page === 'models' ? (

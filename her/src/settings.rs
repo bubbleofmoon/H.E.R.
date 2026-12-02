@@ -64,6 +64,9 @@ pub(crate) use registry::{
     AUTO_FLUSH_MAX_SESSIONS,
     AUTO_FLUSH_MIN_INTERVAL,
     DIGEST_MAX_INPUT_CHARS,
+    DIGEST_DAILY_TOKEN_CAP,
+    CARDS_PRIVATE_APPROVAL,
+    CARDS_MAX_TOKENS,
     LAYER_IDENTITY,
     LAYER_RELATIONSHIP,
     LAYER_CONVERSATION,
@@ -73,6 +76,9 @@ pub(crate) use registry::{
     HARNESS_CONTEXT_TOKENS, HARNESS_FIRST_ROUTE, HARNESS_HISTORY_SHARE, HARNESS_MAX_STEPS,
     HARNESS_MAX_TOKENS, HARNESS_MODEL, INTERCEPT_NOTIFY, HARNESS_ROUTES, HARNESS_SUMMARIES,
     OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, WEB_SEARCH_MODEL, tool_enabled,
+    RULE_ADMIT_AI, RULE_CRISIS, RULE_CRISIS_ALERT, RULE_ENCOURAGE_OTHER_RELATIONSHIPS,
+    RULE_NO_ACT_AS_OWNER, RULE_NO_GROUP_ADMIN, RULE_NO_GROUP_REWRITE_OWNER_OR_PERSONA,
+    RULE_NO_LEAKS, RULE_PUSH_BACK,
     tool_switches, VOICE_AUTO_READBACK, VOICE_ENABLED,
     VOICE_MAX_BYTES, VOICE_MAX_HOUR, VOICE_MAX_MINUTE, VOICE_MAX_SECONDS, COLLECT_BYTES, COLLECT_ENABLED,
     COLLECT_HOUR, COLLECT_MINUTE, COLLECT_REMARK, MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS, STICKERS_ENABLED,
@@ -188,9 +194,9 @@ impl Setting {
         self.read(document) == Value::Bool(true)
     }
 
-    /// #154: a security setting: every change of it needs an explicit confirmation (`check_confirmation`).
+    /// #154 / #22: a security or red-line setting: every change of it needs an explicit confirmation (`check_confirmation`).
     pub(crate) fn confirmed(&self) -> bool {
-        self.group == registry::SECURITY_GROUP
+        self.group == registry::SECURITY_GROUP || crate::rules::is_red_line_rule(self.key)
     }
 
     /// #154: an access setting (an allow or deny list, the owner): a change revokes like a whitelist write.

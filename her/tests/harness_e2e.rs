@@ -3507,7 +3507,7 @@ fn offered_tools(request: &Value) -> Vec<String> {
 }
 
 /// The chat mode profile's menu: groups and private chats other than the owner's (#160).
-const CHAT_MENU: [&str; 8] = [
+const CHAT_MENU: [&str; 9] = [
     "qq_status",
     "memory_write",
     "memory_search",
@@ -3516,10 +3516,11 @@ const CHAT_MENU: [&str; 8] = [
     "web_search",
     "web_fetch",
     "snowluma_status",
+    "persona_suggest_edit",
 ];
 
 /// The owner's private chat in chat mode (#160).
-const OWNER_CHAT_MENU: [&str; 11] = [
+const OWNER_CHAT_MENU: [&str; 12] = [
     "qq_status",
     "memory_write",
     "memory_search",
@@ -3531,6 +3532,7 @@ const OWNER_CHAT_MENU: [&str; 11] = [
     "web_search",
     "web_fetch",
     "snowluma_status",
+    "persona_suggest_edit",
 ];
 
 /// The owner's private chat in closed-agent mode (#160).
@@ -4672,6 +4674,336 @@ fn her_reminders_use_the_schedule_and_live_settings() {
     );
     assert_eq!(reminders[0]["conversation"], OWNER_KEY);
     assert_eq!(reminders[0]["nextRunAt"], at);
+}
+
+#[test]
+fn seam3_group_reminder_approval_mentions_target_in_originating_group_and_denial_never_fires() {
+    let at = now_ms() + 3_000;
+    let model = FakeModel::script(vec![
+        ModelReply::ToolCalls(vec![
+            reserved2_call(
+                "create-approved",
+                "reminder_create",
+                json!({"text":"交周报","at":at,"targetUserId":"1001","targetName":"小明"}),
+            ),
+            reserved2_call(
+                "create-denied",
+                "reminder_create",
+                json!({"text":"被拒绝提醒","at":at}),
+            ),
+            reserved2_sleep(),
+        ]),
+        ModelReply::Text("已请求管理员批准".into()),
+        ModelReply::ToolCalls(vec![
+            reserved2_call(
+                "deliver-reminder",
+                "qq_send_message",
+                json!({"key": GROUP_KEY, "token": "", "messages": ["小明，记得交周报哦"]}),
+            ),
+            reserved2_sleep(),
+        ]),
+        ModelReply::Text("reminder delivered".into()),
+    ]);
+    let mut rig = reserved2_fixture_with_config(
+        "group-reminder-e2e",
+        &model,
+        json!({
+            "conversationEngines": {GROUP_KEY: "harness", OWNER_KEY: "harness"}
+        }),
+    );
+    rig.start();
+
+    says(&rig, GROUP_KEY, 1001, "小明", "@bot 提醒我交周报");
+    assert!(
+        wait_for(LONG, || lock(&model.requests).len() >= 2),
+        "turn 1 must finish tool calls"
+    );
+
+    let (status, pending_body) = rig.console("GET", "/api/pending", None);
+    assert_eq!(status, 200);
+    let pending = pending_body["pending"].as_array().unwrap();
+    assert_eq!(
+        pending.len(),
+        2,
+        "expected 2 pending approvals: {pending_body}"
+    );
+    let approved_id = pending
+        .iter()
+        .find(|p| p["message"].as_str().is_some_and(|m| m.contains("交周报")))
+        .and_then(|p| p["requestId"].as_str())
+        .unwrap()
+        .to_string();
+    let denied_id = pending
+        .iter()
+        .find(|p| {
+            p["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("被拒绝提醒"))
+        })
+        .and_then(|p| p["requestId"].as_str())
+        .unwrap()
+        .to_string();
+
+    assert!(
+        wait_for(LONG, || {
+            let texts = rig.texts_to(OWNER_KEY);
+            texts
+                .iter()
+                .any(|t| t.contains(&format!("/approve {approved_id}")))
+                && texts
+                    .iter()
+                    .any(|t| t.contains(&format!("/deny {denied_id}")))
+        }),
+        "owner private chat must receive /approve and /deny prompts: {:?}",
+        rig.texts_to(OWNER_KEY)
+    );
+
+    says(
+        &rig,
+        OWNER_KEY,
+        OWNER,
+        "owner",
+        &format!("/deny {denied_id}"),
+    );
+    assert!(
+        wait_for(LONG, || {
+            rig.texts_to(OWNER_KEY)
+                .iter()
+                .any(|t| t.contains("已拒绝群聊提醒申请") && t.contains(&denied_id))
+        }),
+        "owner denial must be confirmed privately"
+    );
+
+    says(
+        &rig,
+        OWNER_KEY,
+        OWNER,
+        "owner",
+        &format!("/approve {approved_id}"),
+    );
+    assert!(
+        wait_for(LONG, || {
+            rig.texts_to(OWNER_KEY)
+                .iter()
+                .any(|t| t.contains("已批准群聊提醒") && t.contains(&approved_id))
+        }),
+        "owner approval must be confirmed privately"
+    );
+
+    assert!(
+        wait_for(LONG, || lock(&model.requests).len() >= 4),
+        "approved reminder must wake and deliver: {:?}",
+        lock(&model.requests).len()
+    );
+    let wake_prompt = lock(&model.requests)[2].to_string();
+    assert!(
+        wake_prompt.contains("【提醒内容】交周报")
+            && wake_prompt.contains("小明")
+            && wake_prompt.contains("atUserId=1001"),
+        "reminder wake prompt must include target member info: {wake_prompt}"
+    );
+    assert!(
+        wait_for(LONG, || {
+            rig.texts_to(GROUP_KEY)
+                .iter()
+                .any(|t| t.contains("小明，记得交周报哦"))
+        }),
+        "approved reminder must deliver in originating group: {:?}",
+        rig.sends()
+    );
+    let group_calls: Vec<Value> = lock(&rig.gateway)
+        .calls
+        .iter()
+        .filter(|(a, b)| {
+            a == "send_group_msg"
+                && b["group_id"] == GROUP_ID
+                && b["message"].as_array().is_some_and(|segs| {
+                    segs.iter().any(|s| {
+                        s["data"]["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("小明，记得交周报哦"))
+                    })
+                })
+        })
+        .map(|(_, b)| b.clone())
+        .collect();
+    assert_eq!(group_calls.len(), 1);
+    assert!(
+        group_calls[0]["message"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|seg| seg["type"] == "at" && seg["data"]["qq"] == "1001"),
+        "group reminder delivery must @ mention target member: {}",
+        group_calls[0]
+    );
+    assert!(
+        !rig.texts_to(OWNER_KEY)
+            .iter()
+            .any(|t| t.contains("小明，记得交周报哦")),
+        "group reminder must never fire in owner private chat"
+    );
+    assert!(
+        !rig.texts_to(GROUP_KEY)
+            .iter()
+            .any(|t| t.contains("被拒绝提醒")),
+        "denied reminder must never fire"
+    );
+}
+
+#[test]
+fn seam3_seam4_mode_change_pause_and_limits_preserve_reminders() {
+    let now = now_ms();
+    let due_at = now + 2_000;
+    let over_horizon = now + 31 * 86_400_000;
+    let model = FakeModel::script(vec![
+        ModelReply::ToolCalls(vec![
+            reserved2_call(
+                "too-fast",
+                "reminder_create",
+                json!({"text":"太快","at":due_at,"repeat":{"kind":"every","minutes":30}}),
+            ),
+            reserved2_call(
+                "too-far",
+                "reminder_create",
+                json!({"text":"太远","at":over_horizon}),
+            ),
+            reserved2_call(
+                "valid-private",
+                "reminder_create",
+                json!({"text":"该喝水啦","at":due_at}),
+            ),
+            reserved2_call(
+                "sleep-owner",
+                "qq_set_wake_config",
+                json!({"key": OWNER_KEY, "token": "", "config":{"mode":"diving","infinite":true,"triggers":{"atMention":true}}}),
+            ),
+        ]),
+        ModelReply::Text("limit checks done".into()),
+        ModelReply::ToolCalls(vec![
+            reserved2_call(
+                "deliver-private",
+                "qq_send_message",
+                json!({"key": OWNER_KEY, "token": "", "messages": ["主人该喝水啦"]}),
+            ),
+            reserved2_call(
+                "sleep-owner-after",
+                "qq_set_wake_config",
+                json!({"key": OWNER_KEY, "token": "", "config":{"mode":"diving","infinite":true,"triggers":{"atMention":true}}}),
+            ),
+        ]),
+        ModelReply::Text("private reminder delivered".into()),
+    ]);
+    let mut rig = reserved2_fixture_with_config(
+        "mode-pause-limits-e2e",
+        &model,
+        json!({
+            "conversationEngines": {OWNER_KEY: "harness"},
+            "reminders": {"minRepeatMinutes": 60, "maxAheadDays": 30}
+        }),
+    );
+    // Create an owner-paused reminder to confirm it stays paused across mode transitions.
+    let (status, owner_created) = rig.console(
+        "POST",
+        "/api/schedule",
+        Some(
+            &json!({"conversation": GROUP_KEY, "text": "管理员手动暂停项", "at": now + 3_600_000}),
+        ),
+    );
+    assert_eq!(status, 200);
+    let owner_item_id = owner_created["item"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        rig.console(
+            "POST",
+            &format!("/api/schedule/item:{owner_item_id}/pause"),
+            Some(&json!({})),
+        )
+        .0,
+        200
+    );
+
+    rig.start();
+    says(&rig, OWNER_KEY, OWNER, "owner", "帮我设个喝水提醒");
+    assert!(
+        wait_for(LONG, || lock(&model.requests).len() >= 2),
+        "turn 1 must complete"
+    );
+    {
+        let reqs = lock(&model.requests);
+        let fast = tool_wire_result(&reqs[1], "too-fast");
+        assert_eq!(fast["isError"], true);
+        assert_eq!(fast["content"][0]["text"], "重复间隔至少 60 分钟");
+        let far = tool_wire_result(&reqs[1], "too-far");
+        assert_eq!(far["isError"], true);
+        assert_eq!(far["content"][0]["text"], "提醒时间不能超过未来 30 天");
+        let ok = tool_wire_result(&reqs[1], "valid-private");
+        assert_eq!(ok["isError"], false);
+    }
+
+    // Switch mode away from reserved2 before due_at: HER reminder becomes paused and must not fire.
+    assert_eq!(
+        rig.console("POST", "/api/mode", Some(&json!({"mode": "chat"})))
+            .0,
+        200
+    );
+    let (status, paused_page) = rig.console("GET", "/api/schedule", None);
+    assert_eq!(status, 200);
+    let her_entry = paused_page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "reminder" && e["creator"] == "her")
+        .unwrap();
+    assert_eq!(her_entry["status"], "paused");
+    let her_id = her_entry["id"].as_str().unwrap().to_string();
+
+    thread::sleep(Duration::from_millis(2_500));
+    assert!(
+        !rig.texts_to(OWNER_KEY)
+            .iter()
+            .any(|t| t.contains("主人该喝水啦")),
+        "paused reminder must not fire while in chat mode"
+    );
+
+    // Return to reserved2: HER reminder resumes and fires once late; owner-paused stays paused.
+    assert_eq!(
+        rig.console("POST", "/api/mode", Some(&json!({"mode": "reserved2"})))
+            .0,
+        200
+    );
+    let (status, resumed_page) = rig.console("GET", "/api/schedule", None);
+    assert_eq!(status, 200);
+    let owner_entry = resumed_page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == format!("item:{owner_item_id}"))
+        .unwrap();
+    assert_eq!(owner_entry["status"], "paused");
+    let resumed_her = resumed_page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == her_id);
+    if let Some(entry) = resumed_her {
+        assert_ne!(entry["status"], "paused");
+    }
+
+    assert!(
+        wait_for(LONG, || {
+            rig.texts_to(OWNER_KEY)
+                .iter()
+                .any(|t| t.contains("主人该喝水啦"))
+        }),
+        "mode-paused reminder must resume and fire once late in originating private chat: {:?}",
+        rig.sends()
+    );
+    assert!(
+        !rig.texts_to(GROUP_KEY)
+            .iter()
+            .any(|t| t.contains("主人该喝水啦")),
+        "private reminder must never fire in group chat"
+    );
 }
 
 #[test]

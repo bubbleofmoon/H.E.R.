@@ -416,10 +416,12 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         json!([{"id": "first", "model": "probe-model"}]),
         json!(false),
         json!(true),
-        // #218: a choice.
+        // #218, #26: choices.
         json!("harness"),
         json!("dsh"),
         json!("onebot11"),
+        json!("manual"),
+        json!("auto"),
         json!(["group:1"]),
         json!({"primary": 2_000}),
         json!("https://probe-endpoint.example.test/v1"),
@@ -481,6 +483,7 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         ("console_front.rs", include_str!("../../console_front.rs")),
         ("console_persona.rs", include_str!("../../console_persona.rs")),
         ("console_reply.rs", include_str!("../../console_reply.rs")),
+        ("console_rules.rs", include_str!("../../console_rules.rs")),
         ("console_schedule.rs", include_str!("../../console_schedule.rs")),
         ("console_send_guard.rs", include_str!("../../console_send_guard.rs")),
         ("console_settings.rs", include_str!("../../console_settings.rs")),

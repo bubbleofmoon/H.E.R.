@@ -95,11 +95,71 @@ pub fn role_line_with_runtime(context: &RuntimeContext, key: &str) -> String {
     }
 }
 
-/// The Identity text of a conversation: the active persona core in companion modes, cut at
-/// `role.maxInjectChars`; empty in closed-agent. The single injection point: the layered DSH briefing reaches it
-/// through `briefing::persona_core`.
+/// Resolved persona identity block for a conversation against its Identity layer budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedIdentity {
+    Unassigned,
+    Core(String),
+    Compact(String),
+}
+
+impl ResolvedIdentity {
+    pub(crate) fn block(&self) -> &str {
+        match self {
+            Self::Unassigned => "",
+            Self::Core(text) | Self::Compact(text) => text.as_str(),
+        }
+    }
+}
+
+/// Resolves the persona Identity block for `key` against `identity_budget` tokens, falling back
+/// to the owner-approved compact form when the core exceeds `identity_budget` and returning
+/// `BriefingError::IdentityUnavailable` when an assigned persona cannot fit or load without
+/// an approved compact form.
+pub(crate) fn resolve_identity_for_budget(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    identity_budget: usize,
+) -> Result<ResolvedIdentity, crate::briefing::BriefingError> {
+    let limit = role_inject_limit(cfg);
+    match crate::persona::lookup(context, key) {
+        crate::persona::PersonaLookup::Unassigned => Ok(ResolvedIdentity::Unassigned),
+        crate::persona::PersonaLookup::Unavailable { reason, .. } => {
+            Err(crate::briefing::BriefingError::IdentityUnavailable(reason))
+        }
+        crate::persona::PersonaLookup::Active(persona) => {
+            let core_tokens = crate::briefing::estimate_tokens(&persona.core);
+            if core_tokens <= identity_budget {
+                return Ok(ResolvedIdentity::Core(crate::persona::format_block(
+                    &persona.name,
+                    &persona.core,
+                    limit,
+                )));
+            }
+            match crate::persona::active_compact(context, cfg, key) {
+                Some(compact) => Ok(ResolvedIdentity::Compact(crate::persona::format_block(
+                    &persona.name,
+                    &compact,
+                    limit,
+                ))),
+                None => Err(crate::briefing::BriefingError::IdentityUnavailable(format!(
+                    "persona core uses {core_tokens} estimated tokens (identity budget {identity_budget}) without an approved compact form"
+                ))),
+            }
+        }
+    }
+}
+
+/// The Identity text of a conversation: the active persona core (or approved compact form when core
+/// exceeds `memory.layers.identityTokens`) in companion modes, cut at `role.maxInjectChars`;
+/// empty in closed-agent or when unavailable.
 pub(crate) fn identity_core(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
-    crate::persona::core_block(context, key, role_inject_limit(cfg))
+    let budget = crate::briefing::Budgets::from_cfg(cfg).identity;
+    match resolve_identity_for_budget(context, cfg, key, budget) {
+        Ok(resolved) => resolved.block().to_string(),
+        Err(_) => String::new(),
+    }
 }
 
 /// Chat and first-generation prompts: the persona core, else the role card (closed-agent).
@@ -122,7 +182,7 @@ pub fn role_raw_content(context: &RuntimeContext, key: &str) -> String {
         .unwrap_or_default()
 }
 
-fn role_inject_limit(cfg: &Value) -> usize {
+pub(crate) fn role_inject_limit(cfg: &Value) -> usize {
     crate::role::apply_inject_limit(cfg.get("role").and_then(|r| r.get("maxInjectChars")))
 }
 
@@ -903,6 +963,226 @@ pub(crate) fn impression_group(conv: &Conversation, cfg: &Value, stable: bool, v
     ("【对群友的印象】".to_string(), lines)
 }
 
+fn current_group_speakers(conv: &Conversation, limit: usize) -> Vec<(String, String)> {
+    let mut raw_msgs: Vec<(i64, i64, String, String)> = Vec::new();
+    let push_msg = |out: &mut Vec<(i64, i64, String, String)>, m: &crate::conversation_state::UnreadMessage| {
+        if m.is_self() {
+            return;
+        }
+        let pid = m
+            .user_id_scalar()
+            .or_else(|| m.sender().map(str::to_string))
+            .unwrap_or_default();
+        let pid = pid.trim().to_string();
+        if pid.is_empty() {
+            return;
+        }
+        let name = m
+            .sender()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "私聊")
+            .unwrap_or(&pid)
+            .to_string();
+        out.push((m.time().unwrap_or(0), m.raw_i64_seq().unwrap_or(0), pid, name));
+    };
+    for m in conv.unread() {
+        push_msg(&mut raw_msgs, m);
+    }
+    if let Some(arr) = conv.field("recentMessages").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(m) = crate::conversation_state::UnreadMessage::from_value(item) {
+                push_msg(&mut raw_msgs, &m);
+            }
+        }
+    }
+    raw_msgs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut seen = std::collections::HashSet::new();
+    let mut speakers = Vec::new();
+    for (_, _, pid, name) in raw_msgs {
+        if seen.insert(pid.clone()) {
+            speakers.push((pid, name));
+            if speakers.len() >= limit {
+                break;
+            }
+        }
+    }
+    speakers
+}
+
+/// Relationship layer: active visible impression cards from `memory.db` (owner's card in private
+/// chat, up to 3 newest visible speakers' cards in groups, strictly filtered by
+/// `MemoryStore::for_reader`), plus any uncovered legacy `memberImpressions` entries, all redacted
+/// through single-pass `model_view` (`view`).
+pub(crate) fn impression_groups_with_store(
+    cfg: &Value,
+    store: Option<&crate::memory::MemoryStore>,
+    conv: &Conversation,
+    key: &str,
+    stable: bool,
+    view: &Value,
+) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(store) = store {
+        let reader = store.for_reader(key);
+        let owner = crate::config::owner_id(cfg);
+        let is_owner_private = owner.as_ref().is_some_and(|id| id.matches_conversation(key));
+        if is_owner_private {
+            let owner_card = owner
+                .as_ref()
+                .and_then(|id| {
+                    reader
+                        .visible_card_for_person(id.as_str(), Some(key))
+                        .ok()
+                        .flatten()
+                })
+                .or_else(|| {
+                    reader
+                        .visible_cards()
+                        .ok()
+                        .and_then(|cards| cards.into_iter().find(|c| c.card.scope == key))
+                });
+            if let Some(vc) = owner_card {
+                covered.insert(vc.card.person_id.clone());
+                let lines: Vec<String> = vc
+                    .version
+                    .summary
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| format!("- {}", crate::model_view::strip_from_model_text(l, view)))
+                    .collect();
+                if !lines.is_empty() {
+                    groups.push(("【对管理员的印象】".to_string(), lines));
+                }
+            }
+        } else {
+            let speakers = current_group_speakers(conv, 12);
+            let speaker_ids: Vec<&str> = speakers.iter().map(|(id, _)| id.as_str()).collect();
+            let cards = reader
+                .visible_cards_for_people(&speaker_ids, None, 3)
+                .unwrap_or_default();
+            let mut card_lines = Vec::new();
+            for vc in cards {
+                let display = speakers
+                    .iter()
+                    .find(|(pid, _)| pid == &vc.card.person_id)
+                    .map(|(_, name)| name.as_str())
+                    .unwrap_or(vc.card.person_id.as_str());
+                covered.insert(vc.card.person_id.clone());
+                covered.insert(display.to_string());
+                let clean_name = crate::model_view::strip_from_model_text(display, view);
+                let parts: Vec<String> = vc
+                    .version
+                    .summary
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| crate::model_view::strip_from_model_text(l, view))
+                    .collect();
+                if !parts.is_empty() {
+                    card_lines.push(format!("- {clean_name}：{}", parts.join("；")));
+                }
+            }
+            if !card_lines.is_empty() {
+                groups.push(("【对群友的印象卡】".to_string(), card_lines));
+            }
+        }
+    }
+
+    let legacy = impression_group(conv, cfg, stable, view);
+    if !legacy.1.is_empty() {
+        let filtered: Vec<String> = if covered.is_empty() {
+            legacy.1
+        } else {
+            legacy
+                .1
+                .into_iter()
+                .filter(|line| {
+                    let who = line
+                        .strip_prefix("- ")
+                        .and_then(|rest| rest.split('：').next())
+                        .unwrap_or("");
+                    !covered.contains(who)
+                })
+                .collect()
+        };
+        if !filtered.is_empty() {
+            groups.push((legacy.0, filtered));
+        }
+    }
+    groups
+}
+
+pub(crate) const SHARED_HISTORY_LIMIT: usize = 8;
+pub(crate) const SHARED_HISTORY_MAX_TOKENS: usize = 400;
+pub(crate) const SHARED_HISTORY_HEADING: &str = "【共同经历】";
+
+/// Relationship layer (owner private chat only): bounded shared-history summary loaded from
+/// `dated_events` via the turn's single `MemoryStore`, redacted through `model_view` (`view`).
+pub(crate) fn shared_history_groups_with_store(
+    cfg: &Value,
+    store: Option<&crate::memory::MemoryStore>,
+    key: &str,
+    view: &Value,
+) -> Vec<(String, Vec<String>)> {
+    let is_owner_private =
+        crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key));
+    if !is_owner_private {
+        return Vec::new();
+    }
+    let Some(store) = store else {
+        return Vec::new();
+    };
+    let events = match store
+        .for_reader(key)
+        .dated_events(Some(key), SHARED_HISTORY_LIMIT)
+    {
+        Ok(events) => events,
+        Err(_) => return Vec::new(),
+    };
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut used_tokens = crate::briefing::estimate_tokens(SHARED_HISTORY_HEADING);
+    for ev in events {
+        let date = crate::model_view::strip_from_model_text(ev.occurred_at.trim(), view);
+        let summary_clip: String = ev.summary.trim().chars().take(120).collect();
+        let summary = crate::model_view::strip_from_model_text(&summary_clip, view);
+        if summary.is_empty() {
+            continue;
+        }
+        let participants: Vec<String> = ev
+            .participants
+            .iter()
+            .map(|p| crate::model_view::strip_from_model_text(p.trim(), view))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let line = if participants.is_empty() {
+            format!("- [{date}] {summary}")
+        } else {
+            format!(
+                "- [{date}] {}（参与者：{}）",
+                summary,
+                participants.join("、")
+            )
+        };
+        let line_tokens = crate::briefing::estimate_tokens(&line);
+        if !lines.is_empty() && used_tokens + line_tokens > SHARED_HISTORY_MAX_TOKENS {
+            break;
+        }
+        used_tokens += line_tokens;
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        Vec::new()
+    } else {
+        vec![(SHARED_HISTORY_HEADING.to_string(), lines)]
+    }
+}
+
 pub(crate) fn participation_block_conversation(conv: &Conversation) -> String {
     participation_block_at(conv, now_ms())
 }
@@ -1017,7 +1297,18 @@ fn tail(reason: &str, key: &str, pre_sleep_ms: i64) -> String {
     tail_for_model(reason, key, pre_sleep_ms, &Value::Null)
 }
 
+#[cfg(test)]
 pub(crate) fn tail_for_model(reason: &str, key: &str, pre_sleep_ms: i64, view: &Value) -> String {
+    tail_for_model_with_target(reason, key, pre_sleep_ms, None, view)
+}
+
+pub(crate) fn tail_for_model_with_target(
+    reason: &str,
+    key: &str,
+    pre_sleep_ms: i64,
+    proactive_target: Option<&str>,
+    view: &Value,
+) -> String {
     match reason {
         // 首次唤醒：引导它先看角色/工具，再决定怎么被唤醒。
         "bootstrap" => format!(
@@ -1046,12 +1337,37 @@ pub(crate) fn tail_for_model(reason: &str, key: &str, pre_sleep_ms: i64, view: &
         "timeout" => format!(
             "【唤醒】{key}\n原因：预设的定时潜水时长届满，期间未命中所设触发规则。\n可按需翻阅近期消息，或重新配置后续唤醒条件。"
         ),
-        "proactiveCheck" => format!(
-            "【主动机会】{key}\n原因：当前对话安静了一段时间，已满足主动冒泡的条件。请先结合眼下气氛斟酌是否适合插话；没有合适话头的话，直接推进已读或配置下次唤醒即可离场。"
-        ),
-        r if r.starts_with("reminder:") => format!(
-            "【提醒】{key}\n原因：一条提醒到时间了，内容见上方【提醒内容】。\n用发送工具在本会话自然地把提醒告诉对方；不要提到日程、系统或提醒编号。说完后按当前唤醒规则收尾。"
-        ),
+        "proactiveCheck" => {
+            if key.starts_with("group:") {
+                let target = proactive_target
+                    .map(|t| crate::model_view::strip_from_model_text(t, view))
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                if let Some(target) = target {
+                    format!(
+                        "【主动机会】{key}\n原因：当前对话安静了一段时间，已满足主动冒泡的条件。\n对象：若要开口，请明确找「{target}」搭话或接对方的近期话题（如 @ 或点名），不要面向整个群泛泛群发；若眼下没有合适话头，直接推进已读或配置下次唤醒即可离场。"
+                    )
+                } else {
+                    format!(
+                        "【主动机会】{key}\n原因：当前对话安静了一段时间，已满足主动冒泡的条件。请先结合眼下气氛斟酌是否适合找具体的熟人搭话，不要面向整个群泛泛群发；没有合适话头的话，直接推进已读或配置下次唤醒即可离场。"
+                    )
+                }
+            } else {
+                format!(
+                    "【主动机会】{key}\n原因：当前对话安静了一段时间，已满足主动冒泡的条件。请先结合眼下气氛斟酌是否适合插话；没有合适话头的话，直接推进已读或配置下次唤醒即可离场。"
+                )
+            }
+        }
+        r if r.starts_with("reminder:") => {
+            let mention = if key.starts_with("group:") {
+                "若【提醒内容】指定了提醒对象（atUserId），发送时请带上对应的 atUserId 来 @ 对方。"
+            } else {
+                ""
+            };
+            format!(
+                "【提醒】{key}\n原因：一条提醒到时间了，内容见上方【提醒内容】。\n用发送工具在本会话自然地把提醒告诉对方；{mention}不要提到日程、系统或提醒编号。说完后按当前唤醒规则收尾。"
+            )
+        }
         other => {
             let reason_text = crate::model_view::strip_from_model_text(other, view);
             format!(
@@ -1196,6 +1512,9 @@ fn build_inner_with_refs(
     let mut out = String::new();
     out.push_str(&role_line_with_runtime(context, key));
     out.push_str(&identity_core(context, &cfg, key));
+    if crate::persona::applies(context) {
+        out.push_str(&crate::rules::boundary_core_block(&cfg));
+    }
     out.push_str(&identity_line(&crate::model_view::strip_from_model_text(self_name, &cfg), self_qq));
     out.push_str(&token_line(token));
     let initial = initial_prompt_line_with_runtime(context, &cfg, key, reason);
@@ -1217,7 +1536,35 @@ fn build_inner_with_refs(
     out.push_str(&pre_sleep_line(&cfg, key));
     out.push_str(&recommendation_line(&cfg, "wake", "唤醒建议"));
     out.push_str(&crate::schedule::reminder_line_for_model(context, reason, &cfg));
-    out.push_str(&tail_for_model(reason, key, crate::wake::required_pre_sleep_ms(&cfg, key), &cfg));
+    let proactive_target = (reason == "proactiveCheck")
+        .then(|| crate::wake_sm::proactive_target_label_for_runtime(context, &cfg, &conv, key))
+        .flatten();
+    out.push_str(&tail_for_model_with_target(
+        reason,
+        key,
+        crate::wake::required_pre_sleep_ms(&cfg, key),
+        proactive_target.as_deref(),
+        &cfg,
+    ));
+    if crate::persona::applies(context) {
+        let through = st["lastReadThroughSeq"].as_i64().unwrap_or(0);
+        let unread_texts: Vec<&str> = conv
+            .unread()
+            .iter()
+            .filter(|m| !m.is_self() && m.safe_seq().is_none_or(|s| s > through))
+            .filter_map(|m| m.field("plain").and_then(Value::as_str).or_else(|| m.text()))
+            .collect();
+        if let Some(instr) =
+            crate::rules::admit_ai_instruction_for_messages(&cfg, unread_texts.iter().copied())
+        {
+            out.push_str(instr);
+            out.push_str("\n\n");
+        }
+        if let Some(instr) = crate::rules::crisis_instruction_for_messages(&cfg, unread_texts) {
+            out.push_str(instr);
+            out.push_str("\n\n");
+        }
+    }
     let recent = st["recentMessages"].as_array().cloned().unwrap_or_default();
     let carried = &recent[recent.len().saturating_sub(10)..];
     let refs = crate::model_failure::message_refs(&Value::Array(carried.to_vec()));
@@ -1235,25 +1582,32 @@ pub fn build_text_only_with_runtime(
     self_name: &str,
     self_qq: &str,
 ) -> String {
-    build_text_only_inner(context, key, recent, self_name, self_qq, "").0
+    match build_text_only_inner(context, key, recent, self_name, self_qq, "", false) {
+        Ok((prompt, _)) => prompt,
+        Err(_) => String::new(),
+    }
 }
 
 /// Ticket 33: the pinned-CLI prompt for one wake. A `reminder:<id>` wake carries the reminder content and asks for it
 /// to be said, since the CLI has no tools and its one reply is the delivery; other reasons get the plain prompt.
 #[cfg(test)]
 pub fn build_text_only_for_wake(context: &RuntimeContext, key: &str, reason: &str, self_name: &str, self_qq: &str) -> String {
-    build_text_only_inner(context, key, &[], self_name, self_qq, reason).0
+    match build_text_only_inner(context, key, &[], self_name, self_qq, reason, false) {
+        Ok((prompt, _)) => prompt,
+        Err(_) => String::new(),
+    }
 }
 
-/// Build the pinned-CLI wake prompt along with its explicit snapshot message references.
-pub fn build_text_only_for_wake_with_refs(
+/// Checked variant for reserved2 pinned-CLI wakes: fails with `BriefingError::IdentityUnavailable`
+/// when an assigned persona's core cannot fit or load and no approved compact form exists.
+pub(crate) fn try_build_text_only_for_wake_with_refs(
     context: &RuntimeContext,
     key: &str,
     reason: &str,
     self_name: &str,
     self_qq: &str,
-) -> (String, Vec<Value>) {
-    build_text_only_inner(context, key, &[], self_name, self_qq, reason)
+) -> Result<(String, Vec<Value>), crate::briefing::BriefingError> {
+    build_text_only_inner(context, key, &[], self_name, self_qq, reason, true)
 }
 
 fn build_text_only_inner(
@@ -1263,13 +1617,23 @@ fn build_text_only_inner(
     self_name: &str,
     self_qq: &str,
     reason: &str,
-) -> (String, Vec<Value>) {
+    enforce_identity: bool,
+) -> Result<(String, Vec<Value>), crate::briefing::BriefingError> {
     let conv = conversation_for_runtime(context, key);
     let st = conv.to_value();
     let cfg = config_for_runtime(context);
     let mut out = String::new();
     out.push_str(&role_line_with_runtime(context, key));
-    out.push_str(&identity_core(context, &cfg, key));
+    if enforce_identity {
+        let budget = crate::briefing::Budgets::from_cfg(&cfg).identity;
+        let resolved = resolve_identity_for_budget(context, &cfg, key, budget)?;
+        out.push_str(resolved.block());
+    } else {
+        out.push_str(&identity_core(context, &cfg, key));
+    }
+    if crate::persona::applies(context) {
+        out.push_str(&crate::rules::boundary_core_block(&cfg));
+    }
     out.push_str(&identity_line(&crate::model_view::strip_from_model_text(self_name, &cfg), self_qq));
 
     out.push_str("【这次怎么做】\n");
@@ -1278,6 +1642,65 @@ fn build_text_only_inner(
 
     out.push_str(crate::outbound_message::GUIDANCE);
     out.push_str("\n\n");
+    if crate::persona::applies(context) {
+        let through = st["lastReadThroughSeq"].as_i64().unwrap_or(0);
+        if recent.is_empty() {
+            let unread_candidates: Vec<crate::rules::CrisisCandidate<'_>> = conv
+                .unread()
+                .iter()
+                .filter(|m| !m.is_self() && m.safe_seq().is_none_or(|s| s > through))
+                .filter_map(|m| {
+                    let message = m.field("plain").and_then(Value::as_str).or_else(|| m.text())?;
+                    let seq = m.safe_seq().or_else(|| m.raw_i64_seq()).unwrap_or(0);
+                    Some(crate::rules::CrisisCandidate {
+                        seq,
+                        sender: m.field("sender").and_then(Value::as_str).unwrap_or(""),
+                        user_id: crate::chat::scalar_raw(m.field("userId")),
+                        owner_label: m.field("ownerLabel").and_then(Value::as_str).unwrap_or(""),
+                        message,
+                    })
+                })
+                .collect();
+            if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(
+                &cfg,
+                unread_candidates.iter().map(|c| c.message),
+            ) {
+                out.push_str(instr);
+                out.push_str("\n\n");
+            }
+            if let Some(instr) = crate::rules::crisis_instruction_for_messages(
+                &cfg,
+                unread_candidates.iter().map(|c| c.message),
+            ) {
+                out.push_str(instr);
+                out.push_str("\n\n");
+            }
+            if enforce_identity {
+                if let Some(matched) =
+                    crate::rules::crisis_match_for_candidates(&cfg, &unread_candidates)
+                {
+                    let tag = if matched.seq > 0 {
+                        format!("seq:{}", matched.seq)
+                    } else {
+                        format!("text-only:{}", conv.token().unwrap_or(""))
+                    };
+                    crate::rules::maybe_notify_crisis_alert(context, &cfg, key, &tag, &matched);
+                }
+            }
+        } else {
+            let unread_texts: Vec<&str> = recent.iter().map(String::as_str).collect();
+            if let Some(instr) =
+                crate::rules::admit_ai_instruction_for_messages(&cfg, unread_texts.iter().copied())
+            {
+                out.push_str(instr);
+                out.push_str("\n\n");
+            }
+            if let Some(instr) = crate::rules::crisis_instruction_for_messages(&cfg, unread_texts) {
+                out.push_str(instr);
+                out.push_str("\n\n");
+            }
+        }
+    }
 
     if recent.is_empty() {
         // Selected wakes have no process-local string window. Reuse the same bounded
@@ -1320,9 +1743,17 @@ fn build_text_only_inner(
             out.push_str("【提醒】这次不是新消息叫醒你：一条提醒到时间了。你要说的那句话就是把上面【提醒内容】自然地告诉对方；不要提到日程、系统或提醒编号。\n");
         }
     }
+    if reason == "proactiveCheck" && key.starts_with("group:") {
+        if let Some(target) = crate::wake_sm::proactive_target_label_for_runtime(context, &cfg, &conv, key) {
+            let target = crate::model_view::strip_from_model_text(&target, &cfg);
+            if !target.is_empty() {
+                out.push_str(&format!("\n【主动机会】{key}\n对象：若要开口，请明确找「{target}」搭话或接对方的近期话题（如 @ 或点名），不要面向整个群泛泛群发；不想说就只输出 [SILENT]。\n"));
+            }
+        }
+    }
     out.push_str("\n【输出要求】只输出回复正文或 [SILENT]。不要加「回复：」前缀，不要加引号，不要解释。");
     let refs = if recent.is_empty() { crate::model_failure::snapshot_refs(&out).unwrap_or_default() } else { Vec::new() };
-    (out, refs)
+    Ok((out, refs))
 }
 
 #[cfg(test)]
@@ -1434,7 +1865,8 @@ mod tests {
         let now = crate::parity_clock::now_ms();
         let item = crate::schedule::ScheduleStore::new(&context)
             .create(crate::schedule::NewItem { creator: crate::schedule::Creator::Owner, conversation: "group:1".into(),
-                text: "记得交周报".into(), at: now + 60_000, repeat: crate::schedule::Repeat::Once }, now)
+                text: "记得交周报".into(), at: now + 60_000, repeat: crate::schedule::Repeat::Once,
+                target_user_id: None, target_name: None }, now)
             .unwrap();
         let reminder = build_text_only_for_wake(&context, "group:1", &format!("reminder:{}", item.id), "bot", "9001");
         let ordinary = build_text_only_for_wake(&context, "group:1", "atMention", "bot", "9001");
@@ -1459,7 +1891,42 @@ mod tests {
         assert!(d.starts_with("【主动机会】"), "proactiveCheck 必须走专属分支，实际：{d}");
         assert!(d.contains("主动冒泡"));
         assert!(!d.contains("【行动前】"));
+        assert!(d.contains("不要面向整个群"), "群内主动冒泡必须禁止泛泛群发：{d}");
         assert!(tail("reminder:rem-1", "group:1", 300_000).starts_with("【提醒】"));
+
+        // 群内主动冒泡指定具体对象且经过模型黑名单脱敏；私聊不出现面向全群约束
+        let view = serde_json::json!({"socialV2": {"context": {"stripFromModelText": ["SECRET"]}}});
+        let targeted = super::tail_for_model_with_target(
+            "proactiveCheck",
+            "group:1",
+            0,
+            Some("SECRET阿明"),
+            &view,
+        );
+        assert!(targeted.contains("【已隐藏】阿明"));
+        assert!(!targeted.contains("SECRET"));
+        assert!(targeted.contains("不要面向整个群"));
+
+        let private_tail = super::tail_for_model_with_target(
+            "proactiveCheck",
+            "private:7001",
+            0,
+            Some("小北"),
+            &view,
+        );
+        assert!(!private_tail.contains("不要面向整个群"));
+
+        // Compiled group/mode defaults must not carry anti-needy wording (trait + scheduler govern reach-outs)
+        for text in [
+            crate::prompt_text::PROACTIVE,
+            crate::prompt_text::NO_MODE_PROMPT,
+            crate::prompt_text::GROUP_CONDUCT,
+            crate::prompt_text::NOT_A_CLERK,
+        ] {
+            for forbidden in ["不许主动", "不要粘人", "别粘人", "少主动", "禁止主动"] {
+                assert!(!text.contains(forbidden), "compiled prompt text contains anti-needy phrase {forbidden}: {text}");
+            }
+        }
     }
 
     #[test]
@@ -2158,6 +2625,7 @@ pub(crate) fn prepare_test_wake(
         snapshot: &snapshot,
         memory_store: None,
     })
+    .map_err(crate::briefing::BriefingError::into_message)
 }
 
 #[cfg(test)]

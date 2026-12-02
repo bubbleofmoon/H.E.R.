@@ -636,3 +636,109 @@ async fn harness_idle_rotation_without_summaries_hands_over_the_newest_rounds_on
     assert!(contains(&texts, "第4轮") && contains(&texts, "第5轮") && contains(&texts, "现在回复"));
     assert!(!contains(&texts, "第3轮"), "rounds past the 4000-token handover leave");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn handover_prepare_excludes_system_instructions_and_protected_briefing_sections_from_summary_transcript() {
+    let rig = rig("no-protected-summary", json!({"model":"fake-chat","contextTokens":{"fake-chat":1_500}}), |_| {
+        Ok("摘要：聊了周六去爬山。".to_string())
+    }).await;
+    let briefing_prompt = concat!(
+        "【当前时间】2026/12/2 14:00:00（UTC）\n\n",
+        "【简报 revision=abc generation=0】\n以下各节是本代会话的当前完整简报。\n\n",
+        "【简报节 memory】\n回忆：上次聊到周末计划。\n\n",
+        "【简报节 rules】\n【边界原则】\nPROTECTED_RULES_SECTION\n\n",
+        "【简报节 behaviour】\n【在群里怎么说话】\nPROTECTED_BEHAVIOUR_RULE\n\n",
+        "【简报节 identity】\n【人设】小鲸鱼\nPROTECTED_PERSONA_PARA_1\n\nPROTECTED_PERSONA_PARA_2\n\n",
+        "【你的身份】你当前 QQ 昵称为「小鲸鱼」（QQ 9001）。PROTECTED_SELF_IDENTITY\n\n",
+        "【简报节 impressions】\n【对群友的印象】\n- 甲：PROTECTED_IMPRESSION_CARD\n\n",
+        "【简报节 operator】\n【群聊环境】\nPROTECTED_OPERATOR_BACKGROUND\n\n",
+        "【简报节 retrieval】\nPROTECTED_RETRIEVAL_TEXT\n\n",
+        "【此刻状态】未读 1 条；lastReplyAt=null\n\n",
+        "【本次消息快照】\n{\"messages\":[{\"seq\":1,\"sender\":\"甲\",\"text\":\"周六去爬山吧\"}]}\n"
+    );
+    let delta_prompt = concat!(
+        "【唤醒增量】沿用简报；当前 revision=def generation=0。仅下列替换/删除改变旧简报。\n\n",
+        "【替换简报节 memory】完整替换旧节：\n回忆：继续聊计划。\n\n",
+        "【替换简报节 rules】完整替换旧节：\n【边界原则】\nPROTECTED_REPLACED_RULES\n\n",
+        "【替换简报节 identity】完整替换旧节：\n【人设】小鲸鱼\nPROTECTED_REPLACED_CORE\n\n",
+        "【替换简报节 operator】完整替换旧节：\nPROTECTED_REPLACED_OPERATOR\n\n",
+        "【本轮发送】文本输出不会发送到 QQ。\n\n",
+        "【本次消息快照】\n{\"messages\":[{\"seq\":2,\"sender\":\"乙\",\"text\":\"好呀一起去\"}]}\n"
+    );
+    let store = store::Store::open(&rig.context).unwrap();
+    for (id, prompt) in [("prot-1", briefing_prompt), ("prot-2", delta_prompt)] {
+        let request = rig.request(id, prompt);
+        store.admit(&request).unwrap();
+        let reply = format!("好的{id} {}", "p".repeat(1_800));
+        let event = Event::Assistant {
+            text: reply.clone(),
+            raw: json!({}),
+            message: ChatMessage::assistant(reply),
+        };
+        store.finish(&request.id, &Status::Completed("ok".into()), Some(&event)).unwrap();
+    }
+    let _body = rig.turn("prot-3", "现在回复", answer("好", 12)).await;
+    let seen = rig.summaries();
+    assert_eq!(seen.len(), 1, "budget checkpoint should trigger one summary");
+    let transcript = &seen[0].1;
+    for secret in [
+        "Tool session",
+        "PROTECTED_BEHAVIOUR_RULE",
+        "PROTECTED_PERSONA_PARA_1",
+        "PROTECTED_PERSONA_PARA_2",
+        "PROTECTED_SELF_IDENTITY",
+        "PROTECTED_IMPRESSION_CARD",
+        "PROTECTED_RULES_SECTION",
+        "PROTECTED_OPERATOR_BACKGROUND",
+        "PROTECTED_RETRIEVAL_TEXT",
+        "PROTECTED_REPLACED_CORE",
+        "PROTECTED_REPLACED_RULES",
+        "PROTECTED_REPLACED_OPERATOR",
+    ] {
+        assert!(
+            !transcript.contains(secret),
+            "protected content `{secret}` leaked into summarization transcript:\n{transcript}"
+        );
+    }
+    assert!(
+        transcript.contains("周六去爬山吧") && transcript.contains("好呀一起去"),
+        "ordinary chat facts must remain in transcript:\n{transcript}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn seam2_compaction_and_idle_rotation_record_dated_events() {
+    let rig = rig("compaction-events", rotating(json!({})), |_| {
+        Ok(concat!(
+            "摘要：管理员和小鲸鱼去海边放了烟花。\n",
+            "EVENTS_JSON:[{\"occurredAt\":\"2025-09-15\",\"participants\":[\"8808\",\"小鲸鱼\"],\"summary\":\"去海边放烟花\",\"quote\":\"海边烟花真好看\"}]"
+        ).to_string())
+    })
+    .await;
+    rig.seed(1..=5, long_prompt, json!({"captured_usage":{"prompt_tokens":30_000}}));
+    rig.sleep(10);
+    let _body = rig.turn("compaction-ev-6", "现在回复", answer("好的", 30_000)).await;
+    let checkpoints = rig.events("checkpoint");
+    assert_eq!(checkpoints.len(), 1, "rotation checkpoint expected: {checkpoints:?}");
+    assert_eq!(checkpoints[0]["purpose"], "rotation");
+    assert_eq!(
+        checkpoints[0]["summary"],
+        "摘要：管理员和小鲸鱼去海边放了烟花。",
+        "EVENTS_JSON metadata must not leak into prose summary"
+    );
+
+    let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    let events = store.for_reader(OWNER).dated_events(Some(OWNER), 10).unwrap();
+    assert_eq!(events.len(), 1, "rotation compaction must record dated event: {events:?}");
+    assert_eq!(events[0].occurred_at, "2025-09-15");
+    assert!(events[0].saved_at > 0);
+    assert_eq!(events[0].source_kind, "compaction");
+    assert_eq!(events[0].provenance, "inference");
+    assert_eq!(events[0].participants, vec!["8808".to_string(), "小鲸鱼".to_string()]);
+    assert!(events[0].summary.contains("去海边放烟花"));
+    assert!(
+        events[0].sources.iter().any(|s| s.conversation == OWNER),
+        "compaction event must carry bridge source link: {:?}",
+        events[0].sources
+    );
+}

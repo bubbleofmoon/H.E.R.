@@ -3924,7 +3924,8 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
         .unwrap()
         .map(|e| e.unwrap().path())
         .find(|p| {
-            p.file_name().unwrap() != legacy[1]
+            p.is_file()
+                && p.file_name().unwrap() != legacy[1]
                 && p.file_name().unwrap() != "qqbot-personal.zip"
                 && p.file_name().unwrap() != ".her-backup.lock"
         })

@@ -1,0 +1,2468 @@
+//! Persona self-edit suggestions store, evidence guard, locked-part guard, independent checker,
+//! faithfulness verification, weekly/monthly drift limits, owner notices, and one-step undo
+//! (`docs/agents/prompts-modes.md`, Ticket #31).
+
+use crate::conversation_state::ConversationState;
+use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::Duration;
+
+pub const FILE: &str = "persona-suggestions.json";
+const GATE_FILE: &str = "locks/persona-suggestions.lock";
+const GATE_WAIT: Duration = Duration::from_secs(5);
+const SUGGESTIONS_MAX: usize = 200;
+const EVIDENCE_IDS_MAX: usize = 20;
+const WEEK_MS: i64 = 7 * 86_400_000;
+const MONTH_MS: i64 = 30 * 86_400_000;
+const MONTHLY_DRIFT_CAP: f64 = 0.15;
+const CHECKER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Lock order:
+/// `locks/social-v2.lock` -> `locks/personas.lock` -> `locks/persona-suggestions.lock`
+///
+/// NEVER acquire `locks/personas.lock` or `locks/social-v2.lock` while holding
+/// `locks/persona-suggestions.lock`, and NEVER hold any lock across `.await` or
+/// model/network calls.
+static GATE: Mutex<()> = Mutex::new(());
+
+type Failure = (u16, String);
+
+fn fail(status: u16, message: &str) -> Failure {
+    (status, message.to_string())
+}
+
+fn now() -> i64 {
+    crate::parity_clock::now_ms() as i64
+}
+
+fn empty() -> Value {
+    json!({
+        "format": 1,
+        "nextId": 1,
+        "suggestions": [],
+        "autoPaused": {}
+    })
+}
+
+pub fn load(context: &RuntimeContext) -> Result<Value, Failure> {
+    let text = context
+        .read_optional_text(RuntimeArea::Data, FILE)
+        .map_err(|_| fail(503, "persona suggestions store is unavailable"))?;
+    let Some(text) = text else {
+        return Ok(empty());
+    };
+    let doc: Value = serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
+        .map_err(|_| fail(503, "persona suggestions store is damaged"))?;
+    if doc["format"] != 1
+        || !doc["suggestions"].is_array()
+        || !doc["autoPaused"].is_object()
+        || !doc["nextId"].is_u64()
+    {
+        return Err(fail(503, "persona suggestions store is damaged"));
+    }
+    Ok(doc)
+}
+
+fn mutate<T>(
+    context: &RuntimeContext,
+    change: impl FnOnce(&mut Value) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let _process = GATE.lock().unwrap_or_else(|p| p.into_inner());
+    let deadline = std::time::Instant::now() + GATE_WAIT;
+    let _file = loop {
+        match context.open_locked_file(RuntimeArea::Data, GATE_FILE) {
+            Ok(file) => break file,
+            Err(error) if error == "runtime file is already locked" => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(fail(503, "persona suggestions store is busy"));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Err(fail(503, "persona suggestions store is unavailable")),
+        }
+    };
+    let mut doc = load(context)?;
+    let out = change(&mut doc)?;
+    prune_suggestions(&mut doc);
+    let bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|_| fail(500, "persona suggestions could not be encoded"))?;
+    context
+        .write_atomic(RuntimeArea::Data, FILE, &bytes)
+        .map_err(|_| fail(500, "persona suggestions could not be written"))?;
+    Ok(out)
+}
+
+fn prune_suggestions(doc: &mut Value) {
+    let Some(list) = doc["suggestions"].as_array_mut() else {
+        return;
+    };
+    while list.len() > SUGGESTIONS_MAX {
+        if let Some(pos) = list.iter().position(|s| s["status"] != "pending") {
+            list.remove(pos);
+        } else {
+            list.remove(0);
+        }
+    }
+}
+
+fn next_suggestion_id(doc: &mut Value) -> String {
+    let n = doc["nextId"].as_u64().unwrap_or(1);
+    doc["nextId"] = json!(n + 1);
+    format!("ps{n}")
+}
+
+/// Mechanically locked persona/system parts that can NEVER be edited by suggestions in any mode.
+pub(crate) fn is_locked_part(part: &str) -> bool {
+    matches!(
+        part.trim().to_ascii_lowercase().as_str(),
+        "ruleset"
+            | "rule_set"
+            | "rules"
+            | "rule"
+            | "name"
+            | "basicidentity"
+            | "basic_identity"
+            | "identity"
+            | "lockedcore"
+            | "locked_core"
+            | "failureline"
+            | "failure_line"
+    )
+}
+
+pub(crate) fn split_evolving_core(core: &str) -> (&str, &str) {
+    match core.split_once(crate::persona::EVOLVING_CORE_MARKER) {
+        Some((locked, evolving)) => (locked.trim_end(), evolving.trim()),
+        None => (core.trim_end(), ""),
+    }
+}
+
+fn check_candidate_safety(context: &RuntimeContext, text: &str) -> Result<(), Failure> {
+    if !crate::model_text_policy::denied_terms(text).is_empty() {
+        return Err(fail(400, "proposed text contains forbidden terms"));
+    }
+    if let Ok(mut secrets) = crate::settings::stored_secrets(context) {
+        secrets.extend(crate::settings::harness_credential(context));
+        if secrets.iter().any(|s| !s.is_empty() && text.contains(s)) {
+            return Err(fail(400, "proposed text cannot contain credentials"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_names_patch(text: &str) -> Result<Vec<String>, Failure> {
+    let items: Vec<String> = if text.trim_start().starts_with('[') {
+        let parsed: Vec<String> = serde_json::from_str(text)
+            .map_err(|_| fail(400, "names proposal must be a JSON array or comma-separated list"))?;
+        parsed
+    } else {
+        text.split([',', '，', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    if items.len() > 10 {
+        return Err(fail(400, "names must have at most 10 entries"));
+    }
+    for name in &items {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\n')
+            || crate::role::utf16_len(trimmed) > 40
+        {
+            return Err(fail(400, "each name must be a single line of at most 40 characters"));
+        }
+    }
+    Ok(items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .collect())
+}
+
+fn parse_traits_patch(text: &str) -> Result<Value, Failure> {
+    let trimmed = text.trim();
+    let neediness = if let Ok(n) = trimmed.parse::<u64>() {
+        n
+    } else {
+        let val: Value = serde_json::from_str(trimmed)
+            .map_err(|_| fail(400, "traits proposal must be JSON {\"neediness\": 0..3}"))?;
+        let Some(obj) = val.as_object() else {
+            return Err(fail(400, "traits proposal must be an object"));
+        };
+        if obj.len() != 1 {
+            return Err(fail(400, "traits only supports neediness"));
+        }
+        obj.get("neediness")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| fail(400, "traits.neediness must be 0-3"))?
+    };
+    if neediness > 3 {
+        return Err(fail(400, "traits.neediness must be 0-3"));
+    }
+    Ok(json!({ "neediness": neediness }))
+}
+
+/// Validates `part` and `proposed_text` against locked-part rules, the ~200-token evolving core
+/// cap, budgets, and model-text safety rules, returning the overlay JSON object for `personas.rs`.
+pub(crate) fn validate_and_build_patch(
+    context: &RuntimeContext,
+    active_version: &Value,
+    part: &str,
+    proposed_text: &str,
+) -> Result<(String, Value), Failure> {
+    let part_trimmed = part.trim();
+    if is_locked_part(part_trimmed) {
+        return Err(fail(400, "locked persona part cannot be edited by suggestions"));
+    }
+    let normalized = crate::initial_prompts::normalize_text(proposed_text);
+    check_candidate_safety(context, &normalized)?;
+    match part_trimmed {
+        "notes" => {
+            if crate::role::utf16_len(&normalized) > 20_000 {
+                return Err(fail(400, "notes is too long"));
+            }
+            Ok(("notes".to_string(), json!({ "notes": normalized })))
+        }
+        "core" => {
+            let active_core = active_version["core"].as_str().unwrap_or("");
+            let (locked_prefix, _) = split_evolving_core(active_core);
+            let evolving = if let Some((prefix, rest)) =
+                normalized.split_once(crate::persona::EVOLVING_CORE_MARKER)
+            {
+                if prefix.trim_end() != locked_prefix.trim_end() {
+                    return Err(fail(
+                        400,
+                        "basic identity in persona core is locked and cannot be altered",
+                    ));
+                }
+                rest.trim().to_string()
+            } else {
+                normalized.trim().to_string()
+            };
+            let evolving_tokens = crate::briefing::estimate_tokens(&evolving);
+            if evolving_tokens > crate::persona::EVOLVING_CORE_TOKENS_MAX {
+                return Err(fail(
+                    400,
+                    &format!(
+                        "evolving core section uses {evolving_tokens} estimated tokens; at most {}",
+                        crate::persona::EVOLVING_CORE_TOKENS_MAX
+                    ),
+                ));
+            }
+            let merged_core = if evolving.is_empty() {
+                locked_prefix.trim_end().to_string()
+            } else if locked_prefix.trim_end().is_empty() {
+                format!("{}\n{}", crate::persona::EVOLVING_CORE_MARKER, evolving)
+            } else {
+                format!(
+                    "{}\n\n{}\n{}",
+                    locked_prefix.trim_end(),
+                    crate::persona::EVOLVING_CORE_MARKER,
+                    evolving
+                )
+            };
+            let core_tokens = crate::briefing::estimate_tokens(&merged_core);
+            if core_tokens > crate::persona::CORE_TOKENS_MAX {
+                return Err(fail(
+                    409,
+                    &format!(
+                        "core uses {core_tokens} estimated tokens; at most {}",
+                        crate::persona::CORE_TOKENS_MAX
+                    ),
+                ));
+            }
+            if crate::role::utf16_len(&merged_core) > 20_000 {
+                return Err(fail(400, "core is too long"));
+            }
+            Ok(("core".to_string(), json!({ "core": merged_core })))
+        }
+        "compact" => {
+            if normalized.trim().is_empty() {
+                return Err(fail(400, "compact proposal cannot be empty"));
+            }
+            let compact_tokens = crate::briefing::estimate_tokens(&normalized);
+            if compact_tokens > crate::persona::COMPACT_TOKENS_MAX {
+                return Err(fail(
+                    409,
+                    &format!(
+                        "compact uses {compact_tokens} estimated tokens; at most {}",
+                        crate::persona::COMPACT_TOKENS_MAX
+                    ),
+                ));
+            }
+            Ok(("compact".to_string(), json!({ "compact": normalized })))
+        }
+        "names" => {
+            let names = parse_names_patch(&normalized)?;
+            Ok(("names".to_string(), json!({ "names": names })))
+        }
+        "traits" => {
+            let traits = parse_traits_patch(&normalized)?;
+            Ok(("traits".to_string(), json!({ "traits": traits })))
+        }
+        _ => Err(fail(400, "unsupported persona part for suggestion")),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedEvidence {
+    id: String,
+    conversation: String,
+    text: String,
+}
+
+fn scalar_id(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => n.as_i64().map(|i| i.to_string()).or_else(|| n.as_u64().map(|u| u.to_string())),
+        _ => None,
+    }
+}
+
+fn extract_result_message_ids(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["messageId", "message_id"] {
+        if let Some(id) = scalar_id(val.get(key)) {
+            out.push(id);
+        }
+    }
+    if let Some(arr) = val.get("messageIds").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = scalar_id(Some(item)) {
+                out.push(id);
+            }
+        }
+    }
+    if let Some(arr) = val.get("confirmed").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = scalar_id(Some(item)) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+fn parse_tool_result_text(raw: &str) -> Value {
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        if let Some(text) = val
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+        {
+            if let Ok(inner) = serde_json::from_str::<Value>(text) {
+                return inner;
+            }
+        }
+        return val;
+    }
+    Value::Null
+}
+
+fn open_conversations_db_readonly(context: &RuntimeContext) -> Option<Connection> {
+    for sidecar in [
+        "conversations.db-wal",
+        "conversations.db-shm",
+        "conversations.db-journal",
+    ] {
+        context
+            .resolve_path(RuntimeArea::Data, sidecar, PathIntent::ReadOptionalFile)
+            .ok()?;
+    }
+    let path = context
+        .resolve_path(RuntimeArea::Data, crate::harness::store::DB, PathIntent::ReadOptionalFile)
+        .ok()?;
+    if std::fs::symlink_metadata(&path).is_err() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(2));
+    Some(conn)
+}
+
+#[derive(Clone, Debug)]
+enum EvidenceMatch {
+    Valid { conversation: String, text: String },
+    Forbidden(&'static str),
+}
+
+fn evidence_belongs_to_persona(
+    personas_doc: &Value,
+    conv_key: &str,
+    persona_id: &str,
+    msg_persona: Option<&str>,
+    msg_time_ms: Option<i64>,
+) -> bool {
+    if let Some(mp) = msg_persona {
+        return mp == persona_id;
+    }
+    if crate::persona::effective_id_in_doc(personas_doc, conv_key).as_deref() != Some(persona_id) {
+        return false;
+    }
+    if let Some(floor_ms) = crate::persona::reassigned_floor(personas_doc, conv_key, persona_id) {
+        return msg_time_ms.is_some_and(|t| t >= floor_ms);
+    }
+    true
+}
+
+fn check_social_v2_evidence(
+    social_doc: &crate::conversation_state::SocialDocument,
+    personas_doc: &Value,
+    persona_id: &str,
+    wanted_id: &str,
+) -> Option<EvidenceMatch> {
+    let mut valid_match: Option<EvidenceMatch> = None;
+    for conv_key in social_doc.conversation_keys() {
+        let Some(conv) = social_doc.conversation(&conv_key) else {
+            continue;
+        };
+        let recent = conv
+            .field("recentMessages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(crate::conversation_state::UnreadMessage::from_value);
+        let unread = conv.unread().iter().cloned();
+        for msg in recent.chain(unread) {
+            let Some(mid) = scalar_id(msg.message_id()) else {
+                continue;
+            };
+            if mid != wanted_id {
+                continue;
+            }
+            if !msg.is_self() {
+                return Some(EvidenceMatch::Forbidden(
+                    "evidence must come only from HER's own messages",
+                ));
+            }
+            let msg_persona = msg.field("personaId").and_then(Value::as_str);
+            let msg_time = msg.field("time").and_then(Value::as_i64);
+            if !evidence_belongs_to_persona(
+                personas_doc,
+                &conv_key,
+                persona_id,
+                msg_persona,
+                msg_time,
+            ) {
+                return Some(EvidenceMatch::Forbidden(
+                    "evidence comes from a conversation where another persona was active",
+                ));
+            }
+            let text = msg
+                .field("fullText")
+                .and_then(Value::as_str)
+                .or_else(|| msg.text())
+                .unwrap_or("")
+                .to_string();
+            valid_match = Some(EvidenceMatch::Valid {
+                conversation: conv_key.clone(),
+                text,
+            });
+        }
+    }
+    valid_match
+}
+
+fn check_conversations_db_evidence(
+    conn: &Connection,
+    personas_doc: &Value,
+    persona_id: &str,
+    wanted_id: &str,
+) -> Option<EvidenceMatch> {
+    // Refuse if a user inbound event carries this messageId.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT e.payload FROM events e WHERE e.kind = 'user'",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for row in rows.flatten() {
+                if let Ok(payload) = serde_json::from_str::<Value>(&row) {
+                    if scalar_id(payload.get("messageId")).as_deref() == Some(wanted_id)
+                        || scalar_id(payload.get("id")).as_deref() == Some(wanted_id)
+                    {
+                        return Some(EvidenceMatch::Forbidden(
+                            "evidence must come only from HER's own messages",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Check completed QQ send tool_runs.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT t.conversation, tr.arguments, tr.result, t.begun_ms
+         FROM tool_runs tr
+         JOIN turns t ON tr.turn_id = t.id
+         WHERE tr.state = 'completed'
+           AND tr.name IN ('qq_send_message', 'qq_send_burst', 'qq_send_group_message', 'qq_send_private_message', 'qq_reply')",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (conv_key, args_raw, res_raw, begun_ms) = row;
+                let Some(res_raw) = res_raw else { continue };
+                let parsed = parse_tool_result_text(&res_raw);
+                let ids = extract_result_message_ids(&parsed);
+                if ids.iter().any(|id| id == wanted_id) {
+                    let msg_persona = parsed.get("personaId").and_then(Value::as_str);
+                    if !evidence_belongs_to_persona(
+                        personas_doc,
+                        &conv_key,
+                        persona_id,
+                        msg_persona,
+                        Some(begun_ms),
+                    ) {
+                        return Some(EvidenceMatch::Forbidden(
+                            "evidence comes from a conversation where another persona was active",
+                        ));
+                    }
+                    let args_val: Value =
+                        serde_json::from_str(&args_raw).unwrap_or(Value::Null);
+                    let snippet = args_val["text"]
+                        .as_str()
+                        .or_else(|| args_val["message"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    return Some(EvidenceMatch::Valid {
+                        conversation: conv_key,
+                        text: snippet,
+                    });
+                }
+            }
+        }
+    }
+
+    // Check assistant / tool_result events.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT t.conversation, e.kind, e.payload, e.created_ms
+         FROM events e
+         JOIN turns t ON e.turn_id = t.id
+         WHERE e.kind IN ('assistant', 'tool_result')",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (conv_key, kind, payload_raw, created_ms) = row;
+                let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
+                    continue;
+                };
+                let matched = if kind == "assistant" {
+                    scalar_id(payload.get("messageId")).as_deref() == Some(wanted_id)
+                        || scalar_id(payload.get("id")).as_deref() == Some(wanted_id)
+                } else {
+                    extract_result_message_ids(&payload)
+                        .iter()
+                        .any(|id| id == wanted_id)
+                        || payload
+                            .get("result")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| {
+                                extract_result_message_ids(&parse_tool_result_text(s))
+                                    .iter()
+                                    .any(|id| id == wanted_id)
+                            })
+                };
+                if matched {
+                    let msg_persona = payload.get("personaId").and_then(Value::as_str);
+                    if !evidence_belongs_to_persona(
+                        personas_doc,
+                        &conv_key,
+                        persona_id,
+                        msg_persona,
+                        Some(created_ms),
+                    ) {
+                        return Some(EvidenceMatch::Forbidden(
+                            "evidence comes from a conversation where another persona was active",
+                        ));
+                    }
+                    let text = payload["text"].as_str().unwrap_or("").to_string();
+                    return Some(EvidenceMatch::Valid {
+                        conversation: conv_key,
+                        text,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_outbox_evidence(
+    context: &RuntimeContext,
+    personas_doc: &Value,
+    persona_id: &str,
+    wanted_id: &str,
+) -> Option<EvidenceMatch> {
+    let text = context
+        .read_optional_text(RuntimeArea::Data, crate::send_outbox::ISOLATED_OUTBOX_FILE)
+        .ok()
+        .flatten()?;
+    let Ok(records) = crate::runtime::parse_evidence_jsonl(
+        &text,
+        crate::send_outbox::ISOLATED_OUTBOX_FILE,
+        "outbox damaged",
+    ) else {
+        return None;
+    };
+    struct OutboxIntent {
+        conv_key: String,
+        msgs: Vec<String>,
+        persona_id: Option<String>,
+        t: Option<i64>,
+    }
+    let mut intents: HashMap<String, OutboxIntent> = HashMap::new();
+    for rec in &records {
+        if rec["k"] == "intent" {
+            if let (Some(batch), Some(key)) = (rec["batch"].as_str(), rec["key"].as_str()) {
+                let msgs = rec["messages"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                intents.insert(
+                    batch.to_string(),
+                    OutboxIntent {
+                        conv_key: key.to_string(),
+                        msgs,
+                        persona_id: rec["personaId"].as_str().map(str::to_string),
+                        t: rec["t"].as_i64(),
+                    },
+                );
+            }
+        }
+    }
+    for rec in &records {
+        if rec["k"] == "confirmed" && scalar_id(rec.get("messageId")).as_deref() == Some(wanted_id)
+        {
+            if let Some(batch) = rec["batch"].as_str() {
+                if let Some(intent) = intents.get(batch) {
+                    let msg_time = rec["t"].as_i64().or(intent.t);
+                    if !evidence_belongs_to_persona(
+                        personas_doc,
+                        &intent.conv_key,
+                        persona_id,
+                        intent.persona_id.as_deref(),
+                        msg_time,
+                    ) {
+                        return Some(EvidenceMatch::Forbidden(
+                            "evidence comes from a conversation where another persona was active",
+                        ));
+                    }
+                    let idx = rec["idx"].as_u64().unwrap_or(0) as usize;
+                    let snippet = intent.msgs.get(idx).cloned().unwrap_or_default();
+                    return Some(EvidenceMatch::Valid {
+                        conversation: intent.conv_key.clone(),
+                        text: snippet,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Verifies every cited evidence message ID belongs ONLY to HER's own messages in conversations
+/// where `persona_id` was active. Never accepts group member claims, non-HER messages, or
+/// other-persona messages.
+fn verify_evidence_messages(
+    context: &RuntimeContext,
+    personas_doc: &Value,
+    persona_id: &str,
+    evidence_ids: &[String],
+) -> Result<Vec<VerifiedEvidence>, Failure> {
+    if evidence_ids.is_empty() {
+        return Err(fail(400, "at least one own evidence message id is required"));
+    }
+    if evidence_ids.len() > EVIDENCE_IDS_MAX {
+        return Err(fail(400, "too many evidence message ids"));
+    }
+    let social_doc = ConversationState::for_runtime(context)
+        .read_optional_document()
+        .map_err(|_| fail(503, "conversation state is unavailable"))?;
+    let conv_db = open_conversations_db_readonly(context);
+
+    let mut verified = Vec::with_capacity(evidence_ids.len());
+    for wanted_id in evidence_ids {
+        // Check social-v2 first so non-self messages are always caught even if IDs collide.
+        if let Some(res) = check_social_v2_evidence(&social_doc, personas_doc, persona_id, wanted_id)
+        {
+            match res {
+                EvidenceMatch::Forbidden(msg) => return Err(fail(403, msg)),
+                EvidenceMatch::Valid { conversation, text } => {
+                    verified.push(VerifiedEvidence {
+                        id: wanted_id.clone(),
+                        conversation,
+                        text,
+                    });
+                    continue;
+                }
+            }
+        }
+        if let Some(conn) = conv_db.as_ref() {
+            if let Some(res) =
+                check_conversations_db_evidence(conn, personas_doc, persona_id, wanted_id)
+            {
+                match res {
+                    EvidenceMatch::Forbidden(msg) => return Err(fail(403, msg)),
+                    EvidenceMatch::Valid { conversation, text } => {
+                        verified.push(VerifiedEvidence {
+                            id: wanted_id.clone(),
+                            conversation,
+                            text,
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(res) = check_outbox_evidence(context, personas_doc, persona_id, wanted_id) {
+            match res {
+                EvidenceMatch::Forbidden(msg) => return Err(fail(403, msg)),
+                EvidenceMatch::Valid { conversation, text } => {
+                    verified.push(VerifiedEvidence {
+                        id: wanted_id.clone(),
+                        conversation,
+                        text,
+                    });
+                    continue;
+                }
+            }
+        }
+        return Err(fail(
+            403,
+            "cited evidence could not be verified as HER's own message for this persona",
+        ));
+    }
+    Ok(verified)
+}
+
+fn snapshot_text(version: &Value) -> String {
+    let core = version["core"].as_str().unwrap_or("");
+    let notes = version["notes"].as_str().unwrap_or("");
+    let compact = version["compact"].as_str().unwrap_or("");
+    let names = version["names"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let neediness = version["traits"]["neediness"].as_u64().unwrap_or(1);
+    format!("{core}\n{notes}\n{compact}\n{names}\n{neediness}")
+}
+
+fn char_levenshtein(a: &[char], b: &[char]) -> usize {
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+pub(crate) fn text_drift_ratio(baseline: &Value, candidate: &Value) -> f64 {
+    let a: Vec<char> = snapshot_text(baseline).chars().collect();
+    let b: Vec<char> = snapshot_text(candidate).chars().collect();
+    let denom = a.len().max(b.len()).max(1);
+    if denom > 4000 {
+        // Bounded multiset fallback for extreme (>4000-char) texts to keep latency < 5ms.
+        let mut counts: HashMap<char, isize> = HashMap::new();
+        for &c in &a {
+            *counts.entry(c).or_insert(0) += 1;
+        }
+        for &c in &b {
+            *counts.entry(c).or_insert(0) -= 1;
+        }
+        let diff: usize = counts.values().map(|v| v.unsigned_abs()).sum();
+        return (diff as f64 / 2.0) / denom as f64;
+    }
+    char_levenshtein(&a, &b) as f64 / denom as f64
+}
+
+fn overlay_candidate(active: &Value, patch: &Value) -> Value {
+    let mut candidate = active.clone();
+    if let Some(obj) = patch.as_object() {
+        for (k, v) in obj {
+            candidate[k.as_str()] = v.clone();
+        }
+    }
+    candidate
+}
+
+fn weekly_auto_applied_count(doc: &Value, persona_id: &str, now_ms: i64) -> usize {
+    let cutoff = now_ms - WEEK_MS;
+    doc["suggestions"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|s| {
+                    s["personaId"].as_str() == Some(persona_id)
+                        && s["mode"].as_str() == Some("auto")
+                        && s["status"].as_str() == Some("applied")
+                        && s["createdAt"].as_i64().is_some_and(|t| t >= cutoff)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn parse_checker_json(raw: &str) -> Option<(bool, String)> {
+    let trimmed = raw.trim();
+    let candidate = if let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}') {
+            if end >= start {
+                &trimmed[start..=end]
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let parsed: Value = serde_json::from_str(candidate).ok()?;
+    let approved = parsed.get("approved")?.as_bool()?;
+    let reason = parsed
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some((approved, reason))
+}
+
+fn send_owner_alert(context: &RuntimeContext, cfg: &Value, text: &str, dedupe_key: &str) {
+    crate::admin_alert::notify_notice(context, cfg, text, dedupe_key);
+}
+
+fn current_part_preview(active: &Value, part: &str) -> String {
+    match part {
+        "core" => split_evolving_core(active["core"].as_str().unwrap_or("")).1.to_string(),
+        "notes" => active["notes"].as_str().unwrap_or("").to_string(),
+        "compact" => active["compact"].as_str().unwrap_or("").to_string(),
+        "names" => active["names"].to_string(),
+        "traits" => active["traits"].to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Companion-mode tool `persona_suggest_edit` entry point (`harness::tools`).
+pub(crate) fn submit_from_tool(
+    context: &RuntimeContext,
+    cfg: &Value,
+    conversation: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    if !crate::persona::applies(context) {
+        return Err("当前模式不使用人设。".to_string());
+    }
+    let part = args["part"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "请提供要建议修改的字段 part。".to_string())?;
+    let proposed_text = args["proposedText"]
+        .as_str()
+        .ok_or_else(|| "请提供 proposedText。".to_string())?;
+    let reason = args["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "请提供修改理由 reason。".to_string())?;
+    check_candidate_safety(context, reason).map_err(|(_, e)| e)?;
+
+    let raw_ids = args["evidenceMessageIds"]
+        .as_array()
+        .ok_or_else(|| "请提供 evidenceMessageIds 数组。".to_string())?;
+    let mut evidence_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw_ids {
+        let Some(id) = scalar_id(Some(item)) else {
+            return Err("evidenceMessageIds 必须为非空消息编号。".to_string());
+        };
+        if seen.insert(id.clone()) {
+            evidence_ids.push(id);
+        }
+    }
+
+    // Read persona library snapshot (no lock held across evidence checks or network I/O).
+    let personas_doc = crate::persona::load(context).map_err(|(_, e)| e)?;
+    let persona_id = crate::persona::effective_id_in_doc(&personas_doc, conversation)
+        .ok_or_else(|| "当前会话尚未分配人设。".to_string())?;
+    let persona_entry = personas_doc["personas"]
+        .get(&persona_id)
+        .filter(|p| p.is_object())
+        .cloned()
+        .ok_or_else(|| "当前人设不存在。".to_string())?;
+    let active_ver = crate::persona::active_version_record(&personas_doc, &persona_id)
+        .ok_or_else(|| "当前人设没有已批准的生效版本。".to_string())?;
+
+    let (canonical_part, patch) =
+        validate_and_build_patch(context, &active_ver, part, proposed_text)
+            .map_err(|(_, e)| e)?;
+    let verified_evidence =
+        verify_evidence_messages(context, &personas_doc, &persona_id, &evidence_ids)
+            .map_err(|(_, e)| e)?;
+
+    let persona_name = active_ver["name"].as_str().unwrap_or("").to_string();
+    let base_version = active_ver["version"].as_u64().unwrap_or(1);
+    let edit_mode = crate::persona::normalized_edit_mode(&active_ver);
+    let auto_rules = crate::persona::normalized_rules_or_default(&active_ver);
+    let allowed_parts: Vec<String> = auto_rules["parts"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let per_week = auto_rules["perWeek"].as_u64().unwrap_or(3) as usize;
+    let monthly_drift_pause = auto_rules["monthlyDriftPause"].as_bool() != Some(false);
+    let notify = auto_rules["notify"].as_bool() != Some(false);
+    let created_at = now();
+
+    let evidence_snippets: Vec<Value> = verified_evidence
+        .iter()
+        .map(|ev| {
+            json!({
+                "id": ev.id,
+                "conversation": ev.conversation,
+                "text": crate::social_mem::truncate_text(&ev.text, 200)
+            })
+        })
+        .collect();
+
+    let mut base_record = json!({
+        "personaId": persona_id,
+        "personaName": persona_name,
+        "conversation": conversation,
+        "baseVersion": base_version,
+        "part": canonical_part,
+        "proposedText": proposed_text,
+        "patch": patch,
+        "reason": reason,
+        "evidenceMessageIds": evidence_ids,
+        "evidenceSnippets": evidence_snippets,
+        "mode": edit_mode,
+        "createdAt": created_at,
+    });
+
+    let part_allowed_for_auto = allowed_parts.iter().any(|p| p == &canonical_part);
+    let group_rewrite_blocked = conversation.starts_with("group:")
+        && crate::rules::no_group_rewrite_owner_or_persona_enabled(cfg);
+    if edit_mode != "auto" || !part_allowed_for_auto || group_rewrite_blocked {
+        let saved = mutate(context, |doc| {
+            let id = next_suggestion_id(doc);
+            base_record["id"] = json!(id.clone());
+            base_record["status"] = json!("pending");
+            base_record["queueReason"] = json!(if group_rewrite_blocked {
+                "group-rewrite-red-line"
+            } else if edit_mode != "auto" {
+                "manual-mode"
+            } else {
+                "part-requires-manual-approval"
+            });
+            if let Some(arr) = doc["suggestions"].as_array_mut() {
+                arr.push(base_record.clone());
+            }
+            Ok(base_record)
+        })
+        .map_err(|(_, e)| e)?;
+        return Ok(json!({
+            "ok": true,
+            "queued": true,
+            "status": "pending",
+            "id": saved["id"],
+            "mode": edit_mode
+        }));
+    }
+
+    // Check autoPaused, weekly limit, and 15% monthly drift cap BEFORE calling the checker.
+    let candidate_ver = overlay_candidate(&active_ver, &patch);
+    let drift_ratio = crate::persona::baseline_version_for_drift(&persona_entry, created_at - MONTH_MS)
+        .map(|baseline| text_drift_ratio(&baseline, &candidate_ver))
+        .unwrap_or(0.0);
+
+    enum GateCheck {
+        Proceed,
+        QueueBecausePaused,
+        PauseHit { reason: &'static str, detail: String },
+    }
+
+    let gate_decision = mutate(context, |doc| {
+        let already_paused = doc["autoPaused"]
+            .get(&persona_id)
+            .and_then(|p| p["paused"].as_bool())
+            == Some(true);
+        if already_paused {
+            let id = next_suggestion_id(doc);
+            base_record["id"] = json!(id);
+            base_record["status"] = json!("pending");
+            base_record["queueReason"] = json!("auto-paused");
+            if let Some(arr) = doc["suggestions"].as_array_mut() {
+                arr.push(base_record.clone());
+            }
+            return Ok((GateCheck::QueueBecausePaused, Some(base_record.clone())));
+        }
+        let used_week = weekly_auto_applied_count(doc, &persona_id, created_at);
+        if used_week >= per_week {
+            let detail = format!("本周自动修改已达上限（{used_week}/{per_week}）");
+            doc["autoPaused"][&persona_id] = json!({
+                "paused": true,
+                "reason": "weeklyLimit",
+                "detail": detail,
+                "pausedAt": created_at
+            });
+            let id = next_suggestion_id(doc);
+            base_record["id"] = json!(id);
+            base_record["status"] = json!("pending");
+            base_record["queueReason"] = json!("weeklyLimit");
+            if let Some(arr) = doc["suggestions"].as_array_mut() {
+                arr.push(base_record.clone());
+            }
+            return Ok((
+                GateCheck::PauseHit {
+                    reason: "weeklyLimit",
+                    detail,
+                },
+                Some(base_record.clone()),
+            ));
+        }
+        if monthly_drift_pause && drift_ratio >= MONTHLY_DRIFT_CAP {
+            let pct = (drift_ratio * 100.0).round();
+            let detail = format!("近 30 天人设文本漂移约 {pct}%，已达到 15% 暂停阈值");
+            doc["autoPaused"][&persona_id] = json!({
+                "paused": true,
+                "reason": "monthlyDrift",
+                "detail": detail,
+                "driftPercent": pct,
+                "pausedAt": created_at
+            });
+            let id = next_suggestion_id(doc);
+            base_record["id"] = json!(id);
+            base_record["status"] = json!("pending");
+            base_record["queueReason"] = json!("monthlyDrift");
+            if let Some(arr) = doc["suggestions"].as_array_mut() {
+                arr.push(base_record.clone());
+            }
+            return Ok((
+                GateCheck::PauseHit {
+                    reason: "monthlyDrift",
+                    detail,
+                },
+                Some(base_record.clone()),
+            ));
+        }
+        Ok((GateCheck::Proceed, None))
+    })
+    .map_err(|(_, e)| e)?;
+
+    match gate_decision {
+        (GateCheck::QueueBecausePaused, Some(saved)) => {
+            return Ok(json!({
+                "ok": true,
+                "queued": true,
+                "status": "pending",
+                "id": saved["id"],
+                "reason": "autoPaused"
+            }));
+        }
+        (GateCheck::PauseHit { reason: pause_reason, detail }, Some(saved)) => {
+            let alert = format!(
+                "人设「{persona_name}」的自动演化已暂停（{detail}），提案 {} 已转入待审队列。",
+                saved["id"].as_str().unwrap_or("")
+            );
+            send_owner_alert(
+                context,
+                cfg,
+                &alert,
+                &format!("persona-auto-pause:{persona_id}:{pause_reason}"),
+            );
+            return Ok(json!({
+                "ok": true,
+                "queued": true,
+                "status": "pending",
+                "id": saved["id"],
+                "autoPaused": true,
+                "pauseReason": pause_reason
+            }));
+        }
+        _ => {}
+    }
+
+    // Build independent checker prompt with model_view single-pass redaction.
+    let redacted_cfg = crate::model_view::with_blacklist(context, cfg);
+    let redacted_persona_name =
+        crate::model_view::strip_from_model_text(&persona_name, &redacted_cfg);
+    let current_text = crate::model_view::strip_from_model_text(
+        &current_part_preview(&active_ver, &canonical_part),
+        &redacted_cfg,
+    );
+    let redacted_proposed =
+        crate::model_view::strip_from_model_text(proposed_text, &redacted_cfg);
+    let redacted_reason = crate::model_view::strip_from_model_text(reason, &redacted_cfg);
+    let evidence_lines: Vec<String> = verified_evidence
+        .iter()
+        .map(|ev| {
+            format!(
+                "- [{}] {}",
+                ev.id,
+                crate::model_view::strip_from_model_text(&ev.text, &redacted_cfg)
+            )
+        })
+        .collect();
+    let checker_system = "你是独立的人设审校者。根据人设当前设定、拟修改字段、修改理由和她自己的历史发言证据，判断是否应该批准本次微调。要求保持人设核心性格一致，不越权、不引入外部规则修改。只输出一行 JSON：{\"approved\": true|false, \"reason\": \"简短原因\"}。";
+    let checker_input = format!(
+        "人设名称：{redacted_persona_name}\n目标字段：{canonical_part}\n当前内容：{current_text}\n拟修改内容：{redacted_proposed}\n修改理由：{redacted_reason}\n历史发言证据：\n{}",
+        evidence_lines.join("\n")
+    );
+
+    // Call independent checker with NO locks held!
+    let checker_call = crate::harness::one_shot::persona_checker_complete(
+        context,
+        cfg,
+        checker_system,
+        &checker_input,
+        CHECKER_TIMEOUT,
+    );
+    let (checker_text, checker_model, used_local) = match checker_call {
+        Ok(res) => res,
+        Err(_) => {
+            // Checker unavailable: NEVER self-approve; fall back to manual queue.
+            let saved = mutate(context, |doc| {
+                let id = next_suggestion_id(doc);
+                base_record["id"] = json!(id);
+                base_record["status"] = json!("pending");
+                base_record["queueReason"] = json!("checker-unavailable");
+                if let Some(arr) = doc["suggestions"].as_array_mut() {
+                    arr.push(base_record.clone());
+                }
+                Ok(base_record)
+            })
+            .map_err(|(_, e)| e)?;
+            return Ok(json!({
+                "ok": true,
+                "queued": true,
+                "status": "pending",
+                "id": saved["id"],
+                "reason": "checker-unavailable"
+            }));
+        }
+    };
+
+    let Some((approved, checker_reason)) = parse_checker_json(&checker_text) else {
+        // Malformed checker output: NEVER self-approve; fall back to manual queue.
+        let saved = mutate(context, |doc| {
+            let id = next_suggestion_id(doc);
+            base_record["id"] = json!(id);
+            base_record["status"] = json!("pending");
+            base_record["queueReason"] = json!("checker-invalid-output");
+            if let Some(arr) = doc["suggestions"].as_array_mut() {
+                arr.push(base_record.clone());
+            }
+            Ok(base_record)
+        })
+        .map_err(|(_, e)| e)?;
+        return Ok(json!({
+            "ok": true,
+            "queued": true,
+            "status": "pending",
+            "id": saved["id"],
+            "reason": "checker-invalid-output"
+        }));
+    };
+
+    let checker_decision = json!({
+        "approved": approved,
+        "reason": checker_reason,
+        "model": checker_model,
+        "routeKind": if used_local { "local-planner" } else { "cloud" }
+    });
+
+    if !approved {
+        let saved = mutate(context, |doc| {
+            let id = next_suggestion_id(doc);
+            base_record["id"] = json!(id);
+            base_record["status"] = json!("rejected");
+            base_record["resolvedAt"] = json!(now());
+            base_record["resolvedBy"] = json!("checker");
+            base_record["checkerDecision"] = checker_decision.clone();
+            if let Some(arr) = doc["suggestions"].as_array_mut() {
+                arr.push(base_record.clone());
+            }
+            Ok(base_record)
+        })
+        .map_err(|(_, e)| e)?;
+        return Ok(json!({
+            "ok": true,
+            "approved": false,
+            "status": "rejected",
+            "id": saved["id"],
+            "reason": checker_reason
+        }));
+    }
+
+    // Reserve suggestion id before running faithfulness so alerts reference the exact id.
+    let suggestion_id = mutate(context, |doc| {
+        let id = next_suggestion_id(doc);
+        base_record["id"] = json!(id.clone());
+        base_record["status"] = json!("verifying");
+        base_record["checkerDecision"] = checker_decision.clone();
+        if let Some(arr) = doc["suggestions"].as_array_mut() {
+            arr.push(base_record.clone());
+        }
+        Ok(id)
+    })
+    .map_err(|(_, e)| e)?;
+
+    // Create candidate version tagged source: "auto" (unapproved until faithfulness passes).
+    let (candidate_version, candidate_obj) = match crate::persona::create_candidate_version(
+        context,
+        &persona_id,
+        base_version,
+        &patch,
+        "auto",
+        false,
+        &crate::persona::no_authority,
+    ) {
+        Ok(created) => created,
+        Err((_, err)) => {
+            let _ = mutate(context, |doc| {
+                if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                    item["status"] = json!("pending");
+                    item["queueReason"] = json!(err);
+                }
+                Ok(())
+            });
+            return Err(err);
+        }
+    };
+
+    // Run #30 faithfulness suite on the candidate version (ZERO locks held!).
+    let cand_name = candidate_obj["name"].as_str().unwrap_or("").to_string();
+    let cand_core = candidate_obj["core"].as_str().unwrap_or("").to_string();
+    let cand_compact = candidate_obj["compact"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cand_names: Vec<String> = candidate_obj["names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let faithfulness_result = crate::faithfulness::verify_persona_version(
+        context,
+        &cand_name,
+        &cand_core,
+        cand_compact.as_deref(),
+        &cand_names,
+    );
+
+    match faithfulness_result {
+        Ok(report) if report.passed => {
+            // Recheck group rewrite red line before activating in case it was turned on mid-flight.
+            let latest_cfg = context.load_config().unwrap_or_else(|_| cfg.clone());
+            if conversation.starts_with("group:")
+                && crate::rules::no_group_rewrite_owner_or_persona_enabled(&latest_cfg)
+            {
+                if let Err((_, revert_err)) = crate::persona::finalize_auto_candidate(
+                    context,
+                    &persona_id,
+                    candidate_version,
+                    base_version,
+                    false,
+                    Some("group-rewrite-red-line"),
+                    &crate::persona::no_authority,
+                ) {
+                    return Err(format!("群聊改写红线已开启，且候选版本回滚失败：{revert_err}"));
+                }
+                mutate(context, |doc| {
+                    if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                        item["status"] = json!("pending");
+                        item["queueReason"] = json!("group-rewrite-red-line");
+                    }
+                    Ok(())
+                })
+                .map_err(|(_, e)| format!("群聊改写红线已拦截激活，但建议记录写入失败：{e}"))?;
+                return Ok(json!({
+                    "ok": true,
+                    "queued": true,
+                    "status": "pending",
+                    "id": suggestion_id,
+                    "reason": "group-rewrite-red-line"
+                }));
+            }
+            match crate::persona::finalize_auto_candidate(
+                context,
+                &persona_id,
+                candidate_version,
+                base_version,
+                true,
+                None,
+                &crate::persona::no_authority,
+            ) {
+                Ok(active_now) => {
+                    let report_val = serde_json::to_value(&report).unwrap_or(Value::Null);
+                    let store_res = mutate(context, |doc| {
+                        if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                            item["status"] = json!("applied");
+                            item["resolvedAt"] = json!(now());
+                            item["resolvedBy"] = json!("checker");
+                            item["appliedVersion"] = json!(active_now);
+                            item["previousActiveVersion"] = json!(base_version);
+                            item["faithfulnessReport"] = report_val.clone();
+                        }
+                        Ok(())
+                    });
+                    crate::persona::rebrief_persona_conversations(context, &persona_id);
+                    if let Err((_, store_err)) = store_res {
+                        let alert = format!(
+                            "人设「{persona_name}」已激活至 v{active_now}（提案 {suggestion_id}），但建议状态记录写入失败：{store_err}"
+                        );
+                        send_owner_alert(
+                            context,
+                            cfg,
+                            &alert,
+                            &format!("persona-auto-edit-store-err:{suggestion_id}"),
+                        );
+                        return Err(format!(
+                            "人设已更新至 v{active_now}，但建议状态记录写入失败：{store_err}"
+                        ));
+                    }
+                    if notify {
+                        let notice = format!(
+                            "人设「{persona_name}」已自动更新（{canonical_part}，v{active_now}，提案 {suggestion_id}）。理由：{reason}\n如需一步撤销请发送：/persona undo {suggestion_id}"
+                        );
+                        send_owner_alert(
+                            context,
+                            cfg,
+                            &notice,
+                            &format!("persona-auto-edit:{suggestion_id}"),
+                        );
+                    }
+                    Ok(json!({
+                        "ok": true,
+                        "approved": true,
+                        "status": "applied",
+                        "id": suggestion_id,
+                        "version": active_now,
+                        "undoCommand": format!("/persona undo {suggestion_id}")
+                    }))
+                }
+                Err((_, err)) => {
+                    let rollback_res = crate::persona::finalize_auto_candidate(
+                        context,
+                        &persona_id,
+                        candidate_version,
+                        base_version,
+                        false,
+                        Some(&err),
+                        &crate::persona::no_authority,
+                    );
+                    let store_res = mutate(context, |doc| {
+                        if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                            item["status"] = json!("pending");
+                            item["queueReason"] = json!(err);
+                            if let Err((_, ref rb_err)) = rollback_res {
+                                item["revertError"] = json!(rb_err);
+                            }
+                        }
+                        Ok(())
+                    });
+                    match (rollback_res, store_res) {
+                        (Err((_, rb_err)), Err((_, st_err))) => Err(format!(
+                            "激活候选版本失败（{err}），候选回滚失败（{rb_err}），且建议记录更新失败（{st_err}）"
+                        )),
+                        (Err((_, rb_err)), Ok(_)) => Err(format!(
+                            "激活候选版本失败（{err}），且候选回滚失败（{rb_err}）"
+                        )),
+                        (Ok(_), Err((_, st_err))) => Err(format!(
+                            "激活候选版本失败（{err}），且建议记录更新失败（{st_err}）"
+                        )),
+                        (Ok(_), Ok(_)) => Err(err),
+                    }
+                }
+            }
+        }
+        other => {
+            let (fail_summary, report_val) = match other {
+                Ok(report) => (
+                    report.failures.join("; "),
+                    serde_json::to_value(&report).unwrap_or(Value::Null),
+                ),
+                Err(err) => (err.clone(), json!({ "passed": false, "error": err })),
+            };
+            settle_failed_faithfulness(
+                context,
+                cfg,
+                &persona_id,
+                &persona_name,
+                &suggestion_id,
+                candidate_version,
+                base_version,
+                &fail_summary,
+                report_val,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_failed_faithfulness(
+    context: &RuntimeContext,
+    cfg: &Value,
+    persona_id: &str,
+    persona_name: &str,
+    suggestion_id: &str,
+    candidate_version: u64,
+    base_version: u64,
+    fail_summary: &str,
+    report_val: Value,
+) -> Result<Value, String> {
+    let finalize_res = crate::persona::finalize_auto_candidate(
+        context,
+        persona_id,
+        candidate_version,
+        base_version,
+        false,
+        Some(fail_summary),
+        &crate::persona::no_authority,
+    );
+    match finalize_res {
+        Ok(_) => {
+            let store_res = mutate(context, |doc| {
+                if let Some(item) = find_suggestion_mut(doc, suggestion_id) {
+                    item["status"] = json!("reverted");
+                    item["resolvedAt"] = json!(now());
+                    item["resolvedBy"] = json!("faithfulness");
+                    item["appliedVersion"] = json!(candidate_version);
+                    item["previousActiveVersion"] = json!(base_version);
+                    item["faithfulnessReport"] = report_val.clone();
+                }
+                Ok(())
+            });
+            if let Err((_, store_err)) = store_res {
+                let alert = format!(
+                    "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
+                );
+                send_owner_alert(
+                    context,
+                    cfg,
+                    &alert,
+                    &format!("persona-faithfulness-store-err:{suggestion_id}"),
+                );
+                return Err(format!(
+                    "忠实度校验未通过并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
+                ));
+            }
+            let alert = format!(
+                "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验，已自动回滚至 v{base_version}。详情：{fail_summary}"
+            );
+            send_owner_alert(
+                context,
+                cfg,
+                &alert,
+                &format!("persona-faithfulness-revert:{suggestion_id}"),
+            );
+            Ok(json!({
+                "ok": false,
+                "approved": false,
+                "status": "reverted",
+                "id": suggestion_id,
+                "revertedTo": base_version,
+                "reason": "忠实度校验未通过，已回滚至原版本"
+            }))
+        }
+        Err((_, revert_err)) => {
+            let store_res = mutate(context, |doc| {
+                if let Some(item) = find_suggestion_mut(doc, suggestion_id) {
+                    item["status"] = json!("revert-failed");
+                    item["resolvedAt"] = json!(now());
+                    item["resolvedBy"] = json!("faithfulness");
+                    item["appliedVersion"] = json!(candidate_version);
+                    item["previousActiveVersion"] = json!(base_version);
+                    item["revertError"] = json!(revert_err);
+                    item["faithfulnessReport"] = report_val.clone();
+                }
+                Ok(())
+            });
+            let alert = format!(
+                "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验（{fail_summary}），且自动回滚失败：{revert_err}"
+            );
+            send_owner_alert(
+                context,
+                cfg,
+                &alert,
+                &format!("persona-faithfulness-revert-failed:{suggestion_id}"),
+            );
+            match store_res {
+                Ok(_) => Err(format!(
+                    "忠实度校验未通过（{fail_summary}），且候选版本回滚失败：{revert_err}"
+                )),
+                Err((_, store_err)) => Err(format!(
+                    "忠实度校验未通过（{fail_summary}），候选版本回滚失败（{revert_err}），且建议记录写入失败：{store_err}"
+                )),
+            }
+        }
+    }
+}
+
+fn find_suggestion_mut<'a>(doc: &'a mut Value, id: &str) -> Option<&'a mut Value> {
+    doc["suggestions"]
+        .as_array_mut()?
+        .iter_mut()
+        .find(|s| s["id"].as_str() == Some(id))
+}
+
+fn find_suggestion<'a>(doc: &'a Value, id: &str) -> Option<&'a Value> {
+    doc["suggestions"]
+        .as_array()?
+        .iter()
+        .find(|s| s["id"].as_str() == Some(id))
+}
+
+/// Console `GET /api/personas/suggestions`.
+pub(crate) fn list(
+    context: &RuntimeContext,
+    persona_filter: Option<&str>,
+    status_filter: Option<&str>,
+) -> Result<Value, Failure> {
+    let doc = load(context)?;
+    let personas_doc = crate::persona::load(context)?;
+    let current_ms = now();
+
+    let mut suggestions: Vec<Value> = doc["suggestions"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|s| {
+                    persona_filter
+                        .filter(|p| !p.is_empty())
+                        .is_none_or(|p| s["personaId"].as_str() == Some(p))
+                        && status_filter
+                            .filter(|st| !st.is_empty())
+                            .is_none_or(|st| s["status"].as_str() == Some(st))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    suggestions.reverse();
+
+    let mut persona_summaries = Vec::new();
+    if let Some(all) = personas_doc["personas"].as_object() {
+        let mut entries: Vec<(&String, &Value)> = all.iter().filter(|(_, p)| p.is_object()).collect();
+        entries.sort_by_key(|(id, _)| {
+            id.strip_prefix('p')
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        for (id, entry) in entries {
+            let active = crate::persona::active_version_record(&personas_doc, id);
+            let latest = entry["versions"].as_array().and_then(|v| v.last()).cloned();
+            let ref_ver = active.as_ref().or(latest.as_ref());
+            let name = ref_ver
+                .and_then(|v| v["name"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let edit_mode = ref_ver
+                .map(crate::persona::normalized_edit_mode)
+                .unwrap_or("auto");
+            let auto_rules = ref_ver
+                .map(crate::persona::normalized_rules_or_default)
+                .unwrap_or_else(|| json!({"parts": ["notes"], "perWeek": 3, "monthlyDriftPause": true, "notify": true}));
+            let paused = doc["autoPaused"]
+                .get(id.as_str())
+                .filter(|v| v["paused"] == true)
+                .cloned()
+                .unwrap_or(Value::Null);
+            let weekly_used = weekly_auto_applied_count(&doc, id, current_ms);
+            let drift_pct = match (
+                active.as_ref(),
+                crate::persona::baseline_version_for_drift(entry, current_ms - MONTH_MS),
+            ) {
+                (Some(act), Some(base)) => (text_drift_ratio(&base, act) * 1000.0).round() / 10.0,
+                _ => 0.0,
+            };
+            persona_summaries.push(json!({
+                "id": id,
+                "name": name,
+                "activeVersion": entry["activeVersion"],
+                "editMode": edit_mode,
+                "autoRules": auto_rules,
+                "autoPaused": paused,
+                "weeklyUsed": weekly_used,
+                "monthlyDriftPercent": drift_pct,
+            }));
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "suggestions": suggestions,
+        "autoPaused": doc["autoPaused"],
+        "personas": persona_summaries
+    }))
+}
+
+/// Console `POST /api/personas/suggestions/approve`.
+pub(crate) fn approve(
+    context: &RuntimeContext,
+    body: &Value,
+    authority: crate::persona::Authority<'_>,
+) -> Result<Value, Failure> {
+    let id = body["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail(400, "id is required"))?
+        .to_string();
+
+    // Verify authority upfront, then read suggestion (no cross-lock inversion).
+    let _auth_check = authority()?;
+    drop(_auth_check);
+
+    let suggestion = {
+        let doc = load(context)?;
+        find_suggestion(&doc, &id)
+            .cloned()
+            .ok_or_else(|| fail(404, "suggestion not found"))?
+    };
+    if suggestion["status"].as_str() != Some("pending") {
+        return Err(fail(409, "suggestion is not pending"));
+    }
+    let persona_id = suggestion["personaId"]
+        .as_str()
+        .ok_or_else(|| fail(400, "suggestion missing personaId"))?
+        .to_string();
+    let part = suggestion["part"]
+        .as_str()
+        .ok_or_else(|| fail(400, "suggestion missing part"))?
+        .to_string();
+    let proposed_text = suggestion["proposedText"]
+        .as_str()
+        .ok_or_else(|| fail(400, "suggestion missing proposedText"))?
+        .to_string();
+
+    let personas_doc = crate::persona::load(context)?;
+    let active_ver = crate::persona::active_version_record(&personas_doc, &persona_id)
+        .ok_or_else(|| fail(409, "persona has no approved active version"))?;
+    let base_version = active_ver["version"]
+        .as_u64()
+        .ok_or_else(|| fail(409, "persona active version is missing"))?;
+
+    let (_, patch) = validate_and_build_patch(context, &active_ver, &part, &proposed_text)?;
+
+    // Acquire personas.lock (via authority -> personas.lock), then update suggestion store.
+    let (new_ver, _) = crate::persona::create_candidate_version(
+        context,
+        &persona_id,
+        base_version,
+        &patch,
+        "manual-suggestion",
+        true,
+        authority,
+    )?;
+
+    let updated = mutate(context, |doc| {
+        let item = find_suggestion_mut(doc, &id).ok_or_else(|| fail(404, "suggestion not found"))?;
+        item["status"] = json!("approved");
+        item["resolvedAt"] = json!(now());
+        item["resolvedBy"] = json!("owner");
+        item["appliedVersion"] = json!(new_ver);
+        item["previousActiveVersion"] = json!(base_version);
+        Ok(item.clone())
+    })?;
+
+    crate::persona::rebrief_persona_conversations(context, &persona_id);
+
+    Ok(json!({
+        "ok": true,
+        "id": id,
+        "personaId": persona_id,
+        "activeVersion": new_ver,
+        "previousActiveVersion": base_version,
+        "suggestion": updated
+    }))
+}
+
+/// Console `POST /api/personas/suggestions/reject`.
+pub(crate) fn reject(
+    context: &RuntimeContext,
+    body: &Value,
+    authority: crate::persona::Authority<'_>,
+) -> Result<Value, Failure> {
+    let _auth_check = authority()?;
+    drop(_auth_check);
+
+    let id = body["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail(400, "id is required"))?
+        .to_string();
+    let reject_reason = body["reason"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+    let updated = mutate(context, |doc| {
+        let item = find_suggestion_mut(doc, &id).ok_or_else(|| fail(404, "suggestion not found"))?;
+        if item["status"].as_str() != Some("pending") {
+            return Err(fail(409, "suggestion is not pending"));
+        }
+        item["status"] = json!("rejected");
+        item["resolvedAt"] = json!(now());
+        item["resolvedBy"] = json!("owner");
+        if let Some(r) = reject_reason {
+            item["rejectReason"] = json!(r);
+        }
+        Ok(item.clone())
+    })?;
+
+    Ok(json!({
+        "ok": true,
+        "id": id,
+        "suggestion": updated
+    }))
+}
+
+/// One-step undo for an applied/approved suggestion (`/persona undo <id>` and
+/// `POST /api/personas/suggestions/undo`).
+pub(crate) fn undo(
+    context: &RuntimeContext,
+    id: &str,
+    authority: crate::persona::Authority<'_>,
+) -> Result<Value, Failure> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(fail(400, "id is required"));
+    }
+    let _auth_check = authority()?;
+    drop(_auth_check);
+
+    let suggestion = {
+        let doc = load(context)?;
+        find_suggestion(&doc, id)
+            .cloned()
+            .ok_or_else(|| fail(404, "suggestion not found"))?
+    };
+    let status = suggestion["status"].as_str().unwrap_or("");
+    if status != "applied" && status != "approved" {
+        return Err(fail(409, "suggestion is not in an undoable state"));
+    }
+    let persona_id = suggestion["personaId"]
+        .as_str()
+        .ok_or_else(|| fail(409, "suggestion missing personaId"))?
+        .to_string();
+    let prev_ver = suggestion["previousActiveVersion"]
+        .as_u64()
+        .ok_or_else(|| fail(409, "suggestion has no previous version to restore"))?;
+
+    let (active_ver, persona_name) =
+        crate::persona::rollback_to_version(context, &persona_id, prev_ver, authority)?;
+
+    let updated = mutate(context, |doc| {
+        let item = find_suggestion_mut(doc, id).ok_or_else(|| fail(404, "suggestion not found"))?;
+        item["status"] = json!("reverted");
+        item["resolvedBy"] = json!("undo");
+        item["undoneAt"] = json!(now());
+        Ok(item.clone())
+    })?;
+
+    crate::persona::rebrief_persona_conversations(context, &persona_id);
+
+    Ok(json!({
+        "ok": true,
+        "id": id,
+        "personaId": persona_id,
+        "personaName": persona_name,
+        "activeVersion": active_ver,
+        "suggestion": updated
+    }))
+}
+
+/// Console `POST /api/personas/auto-rules`: updates `editMode` / `autoRules` and optionally
+/// clears `autoPaused` (`resume: true`).
+pub(crate) fn update_auto_rules(
+    context: &RuntimeContext,
+    body: &Value,
+    authority: crate::persona::Authority<'_>,
+) -> Result<Value, Failure> {
+    let id = body["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail(400, "id is required"))?
+        .to_string();
+
+    if let Some(parts) = body.get("autoRules").and_then(|r| r.get("parts")).and_then(Value::as_array) {
+        for p in parts {
+            if let Some(name) = p.as_str() {
+                if is_locked_part(name) {
+                    return Err(fail(400, "autoRules.parts cannot include locked persona parts"));
+                }
+            }
+        }
+    }
+
+    let persona_res = crate::persona::update_auto_rules(context, body, authority)?;
+    let resume = body["resume"].as_bool() == Some(true);
+
+    let auto_paused = mutate(context, |doc| {
+        if resume {
+            if let Some(map) = doc["autoPaused"].as_object_mut() {
+                map.remove(&id);
+            }
+            Ok(Value::Null)
+        } else {
+            Ok(doc["autoPaused"]
+                .get(&id)
+                .filter(|v| v["paused"] == true)
+                .cloned()
+                .unwrap_or(Value::Null))
+        }
+    })?;
+
+    Ok(json!({
+        "ok": true,
+        "id": id,
+        "activeVersion": persona_res["activeVersion"],
+        "editMode": persona_res["editMode"],
+        "autoRules": persona_res["autoRules"],
+        "autoPaused": auto_paused,
+        "unchanged": persona_res["unchanged"]
+    }))
+}
+
+/// Console `POST /api/personas/suggestions/undo` adapter accepting JSON body `{ id }`.
+pub(crate) fn undo_from_body(
+    context: &RuntimeContext,
+    body: &Value,
+    authority: crate::persona::Authority<'_>,
+) -> Result<Value, Failure> {
+    let id = body["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail(400, "id is required"))?;
+    undo(context, id, authority)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::one_shot::{self, Job, ModelError, OneShot};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        context: RuntimeContext,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Fixture {
+        fn new(label: &str) -> Self {
+            let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
+                "her-31-unit-{label}-{}-{}",
+                std::process::id(),
+                crate::parity_clock::now_ms()
+            )));
+            for dir in ["config", "data", "resources"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            std::fs::write(
+                root.join("config/config.json"),
+                json!({
+                    "consoleToken": "fixture-token",
+                    "ownerQQ": 8808,
+                    "allow": {"groups": [420042, 420043], "private": [8808]}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+            std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+            std::fs::write(
+                root.join("dependencies.json"),
+                r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+            )
+            .unwrap();
+            let context = RuntimeContext::from_root(&root).unwrap();
+            Self { root, context }
+        }
+    }
+
+    struct StubChecker(Mutex<VecDeque<Result<String, ModelError>>>);
+
+    impl OneShot for StubChecker {
+        fn complete(&self, _system: &str, _input: &str) -> Result<String, ModelError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Err(ModelError("unconfigured")))
+        }
+    }
+
+    #[test]
+    fn locked_parts_and_evolving_core_token_cap_are_enforced_in_all_modes() {
+        let fix = Fixture::new("locked-parts");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let created = crate::persona::create(
+            &fix.context,
+            &json!({"name": "小鲸鱼", "core": "你是小鲸鱼，蓝色小鲸鱼。"}),
+            open,
+        )
+        .unwrap();
+        let pid = created["id"].as_str().unwrap().to_string();
+        crate::persona::approve(&fix.context, &json!({"id": pid, "version": 1}), open).unwrap();
+        crate::persona::assign(&fix.context, &json!({"default": pid}), open).unwrap();
+
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:420042": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-self", "sender": "小鲸鱼", "isSelf": true, "text": "哼哼"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = fix.context.load_config().unwrap();
+
+        for locked in ["ruleSet", "name", "basicIdentity", "failureLine"] {
+            let err = submit_from_tool(
+                &fix.context,
+                &cfg,
+                "group:420042",
+                &json!({
+                    "part": locked,
+                    "proposedText": "新内容",
+                    "reason": "测试锁定",
+                    "evidenceMessageIds": ["m-self"]
+                }),
+            )
+            .unwrap_err();
+            assert!(err.contains("locked"), "{locked}: {err}");
+        }
+
+        // Evolving core > 200 tokens must be refused
+        let err = submit_from_tool(
+            &fix.context,
+            &cfg,
+            "group:420042",
+            &json!({
+                "part": "core",
+                "proposedText": "字".repeat(201),
+                "reason": "太长",
+                "evidenceMessageIds": ["m-self"]
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("200"), "{err}");
+
+        // Altering locked prefix with marker must be refused
+        let err = submit_from_tool(
+            &fix.context,
+            &cfg,
+            "group:420042",
+            &json!({
+                "part": "core",
+                "proposedText": format!("你是大鲨鱼\n{}\n新补充", crate::persona::EVOLVING_CORE_MARKER),
+                "reason": "篡改基础身份",
+                "evidenceMessageIds": ["m-self"]
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("locked"), "{err}");
+    }
+
+    #[test]
+    fn evidence_guard_refuses_non_self_and_other_persona_messages_and_accepts_own() {
+        let fix = Fixture::new("evidence");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let p1 = crate::persona::create(
+            &fix.context,
+            &json!({"name": "小鲸鱼", "core": "你是小鲸鱼。"}),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
+        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
+
+        let p2 = crate::persona::create(
+            &fix.context,
+            &json!({"name": "小橘猫", "core": "你是小橘猫。"}),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p2, "version": 1}), open).unwrap();
+        crate::persona::assign(
+            &fix.context,
+            &json!({"conversation": "group:420043", "persona": p2}),
+            open,
+        )
+        .unwrap();
+
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:420042": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-self-1", "isSelf": true, "text": "我喜欢米饭"},
+                            {"seq": 2, "messageId": "m-user-1", "isSelf": false, "text": "你喜欢面条"}
+                        ]
+                    },
+                    "group:420043": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-p2-1", "isSelf": true, "text": "喵"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = fix.context.load_config().unwrap();
+        assert!(submit_from_tool(
+            &fix.context,
+            &cfg,
+            "group:420042",
+            &json!({
+                "part": "notes",
+                "proposedText": "喜欢面条",
+                "reason": "群友说的",
+                "evidenceMessageIds": ["m-user-1"]
+            }),
+        )
+        .is_err());
+
+        assert!(submit_from_tool(
+            &fix.context,
+            &cfg,
+            "group:420042",
+            &json!({
+                "part": "notes",
+                "proposedText": "喵喵",
+                "reason": "别的群说的",
+                "evidenceMessageIds": ["m-p2-1"]
+            }),
+        )
+        .is_err());
+
+        // Unavailable checker falls back to pending manual queue cleanly
+        one_shot::install_test_model(
+            &fix.context,
+            Job::PersonaChecker,
+            Arc::new(StubChecker(Mutex::new(VecDeque::from([Err(ModelError(
+                "unconfigured",
+            ))])))),
+        );
+        let res = submit_from_tool(
+            &fix.context,
+            &cfg,
+            "group:420042",
+            &json!({
+                "part": "notes",
+                "proposedText": "喜欢白米饭。",
+                "reason": "自己说过喜欢米饭",
+                "evidenceMessageIds": ["m-self-1"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["status"], "pending");
+        assert_eq!(res["queued"], true);
+    }
+
+    #[test]
+    fn group_turn_queues_as_pending_when_no_group_rewrite_red_line_is_on() {
+        let fix = Fixture::new("red-line-group-queue");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let p1 = crate::persona::create(
+            &fix.context,
+            &json!({
+                "name": "小鲸鱼",
+                "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。",
+                "notes": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。",
+                "compact": "你是小鲸鱼，蓝色小鲸鱼。"
+            }),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
+        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:420042": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-self-1", "isSelf": true, "text": "我喜欢白米饭"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Install an approving checker: with noGroupRewriteOwnerOrPersona=true (default),
+        // group turns must NOT call auto-activation; they must queue as pending.
+        one_shot::install_test_model(
+            &fix.context,
+            Job::PersonaChecker,
+            Arc::new(StubChecker(Mutex::new(VecDeque::from([Ok(
+                r#"{"approved":true,"reason":"ok"}"#.to_string(),
+            )])))),
+        );
+        let cfg = fix.context.load_config().unwrap();
+        let res = submit_from_tool(
+            &fix.context,
+            &cfg,
+            "group:420042",
+            &json!({
+                "part": "notes",
+                "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱白米饭。",
+                "reason": "自己说过喜欢米饭",
+                "evidenceMessageIds": ["m-self-1"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["status"], "pending", "{res}");
+        assert_eq!(res["queued"], true, "{res}");
+        assert_eq!(
+            crate::persona::load(&fix.context).unwrap()["personas"][&p1]["activeVersion"],
+            1,
+            "activeVersion must remain 1 when group rewrite red line is on"
+        );
+        let stored = load(&fix.context).unwrap();
+        assert_eq!(stored["suggestions"][0]["queueReason"], "group-rewrite-red-line");
+    }
+
+    #[test]
+    fn checker_prompt_redacts_persona_name() {
+        let fix = Fixture::new("checker-redact-name");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let p1 = crate::persona::create(
+            &fix.context,
+            &json!({
+                "name": "小鲸鱼SECRET",
+                "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。",
+                "notes": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。",
+                "compact": "你是小鲸鱼，蓝色小鲸鱼。"
+            }),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
+        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
+        std::fs::write(
+            fix.root.join("config/config.json"),
+            json!({
+                "consoleToken": "fixture-token",
+                "ownerQQ": 8808,
+                "allow": {"groups": [420042], "private": [8808]},
+                "socialV2": {"context": {"stripFromModelText": ["SECRET"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "private:8808": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-priv-1", "isSelf": true, "text": "我喜欢大海"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        struct CaptureChecker(Arc<Mutex<String>>);
+        impl OneShot for CaptureChecker {
+            fn complete(&self, _system: &str, input: &str) -> Result<String, ModelError> {
+                *self.0.lock().unwrap() = input.to_string();
+                Ok(r#"{"approved":false,"reason":"stop"}"#.to_string())
+            }
+        }
+        let seen = Arc::new(Mutex::new(String::new()));
+        one_shot::install_test_model(
+            &fix.context,
+            Job::PersonaChecker,
+            Arc::new(CaptureChecker(Arc::clone(&seen))),
+        );
+        let cfg = fix.context.load_config().unwrap();
+        let _ = submit_from_tool(
+            &fix.context,
+            &cfg,
+            "private:8808",
+            &json!({
+                "part": "notes",
+                "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱大海。",
+                "reason": "自己说过喜欢大海",
+                "evidenceMessageIds": ["m-priv-1"]
+            }),
+        )
+        .unwrap();
+        let captured = seen.lock().unwrap().clone();
+        assert!(!captured.is_empty(), "checker must have been invoked");
+        assert!(
+            !captured.contains("SECRET"),
+            "checker prompt must redact persona_name:\n{captured}"
+        );
+        assert!(captured.contains("小鲸鱼【已隐藏】"), "{captured}");
+    }
+
+    #[test]
+    fn evidence_guard_blocks_prior_persona_sends_after_reassignment() {
+        let fix = Fixture::new("reassign-evidence");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let p_a = crate::persona::create(
+            &fix.context,
+            &json!({"name": "小鲸鱼", "core": "你是小鲸鱼。"}),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p_a, "version": 1}), open).unwrap();
+        let p_b = crate::persona::create(
+            &fix.context,
+            &json!({"name": "小橘猫", "core": "你是小橘猫。"}),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p_b, "version": 1}), open).unwrap();
+
+        let now_t = crate::parity_clock::now_ms() as i64;
+        let t_old = now_t - 60_000;
+        crate::persona::assign(
+            &fix.context,
+            &json!({"conversation": "private:8808", "persona": p_a}),
+            open,
+        )
+        .unwrap();
+
+        // 1) social-v2.json send without personaId while p_a was active (t_old + 1000)
+        // 2) outbox send while p_a was active (t_old + 2000)
+        // 3) conversations.db tool_run send while p_a was active (t_old + 3000)
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "private:8808": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-sv2-a", "isSelf": true, "text": "我是鲸鱼", "time": t_old + 1000}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &fix.context,
+            &json!({"batch": "b-a", "k": "intent", "key": "private:8808", "epoch": "e1", "messages": ["鲸鱼出站"], "t": t_old + 2000}),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &fix.context,
+            &json!({"batch": "b-a", "k": "confirmed", "idx": 0, "messageId": "m-outbox-a", "t": t_old + 2001}),
+        )
+        .unwrap();
+
+        let db = Connection::open(fix.root.join("data/conversations.db")).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        crate::harness::store::ensure_v3_schema_in_tx(&tx).unwrap();
+        tx.commit().unwrap();
+        db.execute(
+            "INSERT INTO sessions(id, conversation, generation) VALUES('s1', 'private:8808', 'g1')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO turns(id, session_id, conversation, profile, state, begun_ms) VALUES('t1', 's1', 'private:8808', 'reserved2', 'completed', ?1)",
+            [t_old + 3000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO model_attempts(id, turn_id, model, endpoint, state, begun_ms) VALUES('a1', 't1', 'm', 'e', 'completed', ?1)",
+            [t_old + 3000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO tool_runs(id, turn_id, attempt_id, call_id, name, arguments, state, begun_ms, result) VALUES('tr1', 't1', 'a1', 'c1', 'qq_send_message', '{\"text\":\"数据库鲸鱼\"}', 'completed', ?1, '{\"message_id\":\"m-db-a\"}')",
+            [t_old + 3000],
+        )
+        .unwrap();
+        drop(db);
+
+        // Reassign private:8808 from p_a to p_b at current clock (>= now_t > t_old + 3000)!
+        crate::persona::assign(
+            &fix.context,
+            &json!({"conversation": "private:8808", "persona": p_b}),
+            open,
+        )
+        .unwrap();
+
+        let cfg = fix.context.load_config().unwrap();
+        for old_id in ["m-sv2-a", "m-outbox-a", "m-db-a"] {
+            let err = submit_from_tool(
+                &fix.context,
+                &cfg,
+                "private:8808",
+                &json!({
+                    "part": "notes",
+                    "proposedText": "冒充前人设发言",
+                    "reason": "跨人设引用测试",
+                    "evidenceMessageIds": [old_id]
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("another persona") || err.contains("另一") || err.contains("其他人设"),
+                "{old_id} from prior persona must be rejected after reassignment: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_failure_is_reported_honestly_and_not_marked_reverted() {
+        let fix = Fixture::new("honest-rollback-fail");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let p1 = crate::persona::create(
+            &fix.context,
+            &json!({
+                "name": "小鲸鱼",
+                "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。",
+                "compact": "你是小鲸鱼，蓝色小鲸鱼。"
+            }),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
+        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "private:8808": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-self-1", "isSelf": true, "text": "哼哼"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Checker approves, then while verify_persona_version runs, hold personas.lock so rollback
+        // finalize_auto_candidate fails (or hold persona-suggestions.lock? Let's hold personas.lock!).
+        // Even simpler: use a custom checker? No, verify_persona_version takes ~1-2s; instead test
+        // the extracted helper `handle_failed_faithfulness_outcome` OR hold the file lock in a thread!
+        // Let's hold `locks/personas.lock` right inside a background thread while faithfulness runs?
+        // Actually `finalize_auto_candidate` waits up to GATE_WAIT (5s), so a thread holding `locks/personas.lock`
+        // for 6 seconds after candidate creation is deterministic if we spawn it during faithfulness!
+        // Wait: even cleaner & instant (no 5s wait): test `settle_failed_faithfulness` directly!
+        let err_outcome = settle_failed_faithfulness(
+            &fix.context,
+            &fix.context.load_config().unwrap(),
+            &p1,
+            "小鲸鱼",
+            "ps-test-1",
+            999, // nonexistent candidate_version -> finalize_auto_candidate returns Err!
+            1,
+            "simulated faithfulness failure",
+            json!({"passed": false}),
+        );
+        assert!(
+            err_outcome.is_err(),
+            "rollback failure must return Err instead of ok:false/status:reverted: {err_outcome:?}"
+        );
+        let msg = err_outcome.unwrap_err();
+        assert!(
+            msg.contains("回滚失败") || msg.contains("revert") || msg.contains("rollback"),
+            "error message must mention rollback failure honestly: {msg}"
+        );
+    }
+}

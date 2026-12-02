@@ -6,8 +6,10 @@ use std::path::PathBuf;
 
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 pub use her_memory::{
-    index_hint, search_error_message, DigestCursor, ForgetError, Hit, MemoryStore, NewMemory,
-    VerifiedMessage,
+    index_hint, search_error_message, CardEvidenceInput, DigestCardWrite, DigestCursor,
+    EventSourceLink, ForgetError, Hit, ImpressionCardEvidence, MemoryMigrator, MemoryStore,
+    MigrationPhaseState, MigrationStatus, NewDatedEvent, NewMemory, PersonCardDetail, StepOutcome,
+    VerifiedMessage, VisibleCard,
 };
 #[cfg(test)]
 pub use her_memory::{list_acl_json, segment, write_memory, MemoryInput};
@@ -139,6 +141,236 @@ pub(crate) fn open_store_under_gate(
         Some(guard) => store.with_guard(guard),
         None => store,
     })
+}
+
+/// Lock order (`CODING_STANDARDS.md`):
+/// 1. `locks/memory-migration.lock` (exclusive to the active background/triggered migration runner)
+/// 2. `locks/restore-writers.lock` (shared per batch via `restore::writer_gate_shared`)
+/// 3. SQLite `memory.db` short `IMMEDIATE` transaction (never held across embedding inference)
+///
+/// Never acquired alongside `locks/social-v2.lock`, `.await`, or network I/O.
+const MEMORY_MIGRATION_LOCK: &str = "locks/memory-migration.lock";
+
+/// Handle for the background migration worker; stops and joins cleanly on shutdown/drop.
+pub struct MigrationHandle {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MigrationHandle {
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for MigrationHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn default_migration_status() -> MigrationStatus {
+    let phase = |key: &str| MigrationPhaseState {
+        key: key.to_string(),
+        status: her_memory::migrate::STATUS_PENDING.to_string(),
+        last_id: 0,
+        backup_path: None,
+        updated_at: 0,
+    };
+    MigrationStatus {
+        complete: false,
+        backup_path: None,
+        provenance: phase(her_memory::migrate::PHASE_PROVENANCE),
+        embeddings: phase(her_memory::migrate::PHASE_EMBEDDINGS),
+        initial_cards: phase(her_memory::migrate::PHASE_INITIAL_CARDS),
+    }
+}
+
+fn memory_db_exists(context: &RuntimeContext) -> Result<bool, String> {
+    let path = validated_db_path_for_runtime(context)?;
+    path.try_exists().map_err(|e| e.to_string())
+}
+
+fn migration_permitted(
+    context: &RuntimeContext,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("memory migration stopped".to_string());
+    }
+    if crate::restore::recovery_pending(context) {
+        return Err("memory migration deferred during restore recovery".to_string());
+    }
+    if !matches!(
+        crate::supervisor::desired(context),
+        crate::lifecycle::Effective::Act { wants, .. } if wants.jobs
+    ) {
+        return Err("memory migration held by desired state".to_string());
+    }
+    Ok(())
+}
+
+/// Read current memory migration status without mutating the database.
+pub fn migration_status(context: &RuntimeContext) -> Result<(bool, MigrationStatus), String> {
+    if !memory_db_exists(context)? {
+        return Ok((false, default_migration_status()));
+    }
+    let _restore_gate = crate::restore::writer_gate_shared(context)?;
+    let conn = open_read_only_for_runtime(context)?;
+    let status = her_memory::migrate::status_readonly(&conn).map_err(|e| e.to_string())?;
+    Ok((true, status))
+}
+
+fn acquire_migration_lock(
+    context: &RuntimeContext,
+    wait: std::time::Duration,
+) -> Result<Option<std::fs::File>, String> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match context.open_locked_file(RuntimeArea::Data, MEMORY_MIGRATION_LOCK) {
+            Ok(file) => return Ok(Some(file)),
+            Err(error) if error == "runtime file is already locked" => {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Run migration batches (creating the pre-migration backup once if needed) while respecting `stop`.
+pub fn run_migration_once(
+    context: &RuntimeContext,
+    stop: &std::sync::atomic::AtomicBool,
+    max_steps: Option<usize>,
+) -> Result<MigrationStatus, String> {
+    if !memory_db_exists(context)? {
+        return Ok(default_migration_status());
+    }
+    let _migration_lock = acquire_migration_lock(context, std::time::Duration::from_secs(5))?
+        .ok_or_else(|| "another memory migration run is active".to_string())?;
+    run_migration_locked(context, stop, max_steps, false)
+}
+
+fn run_migration_locked(
+    context: &RuntimeContext,
+    stop: &std::sync::atomic::AtomicBool,
+    max_steps: Option<usize>,
+    background: bool,
+) -> Result<MigrationStatus, String> {
+    migration_permitted(context, stop)?;
+    let precheck = {
+        let _restore_gate = crate::restore::writer_gate_shared(context)?;
+        let ro = open_read_only_for_runtime(context)?;
+        her_memory::migrate::precheck_readonly(&ro).map_err(|e| e.to_string())?
+    };
+    if !precheck.has_memory_table {
+        return Ok(default_migration_status());
+    }
+    if precheck.user_version > her_memory::SCHEMA_VERSION {
+        return Err("unsupported memory database version".to_string());
+    }
+    if background && !precheck.needs_migration {
+        return migration_status(context).map(|(_, status)| status);
+    }
+
+    let created_backup =
+        if precheck.needs_backup || (!precheck.complete && precheck.has_rows && precheck.backup_path.is_none()) {
+        migration_permitted(context, stop)?;
+        let _restore_gate = crate::restore::writer_gate_shared(context)?;
+        let check = || migration_permitted(context, stop);
+        let path = crate::backup::create_pre_migration_memory_backup(context, &check)?;
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    if let Some(backup_path) = created_backup {
+        migration_permitted(context, stop)?;
+        let _restore_gate = crate::restore::writer_gate_shared(context)?;
+        let conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
+        let migrator = MemoryMigrator::new(&conn).map_err(|e| e.to_string())?;
+        migrator
+            .record_backup_path(&backup_path)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let resources: std::sync::Arc<dyn her_memory::ModelResources> =
+        std::sync::Arc::new(RuntimeModelResources(context.clone()));
+    #[cfg(test)]
+    let fixture_model = fixture::model(context);
+    #[cfg(not(test))]
+    let fixture_model: Option<her_memory::DenseModel> = None;
+
+    let steps_limit = max_steps.unwrap_or(usize::MAX);
+    for _ in 0..steps_limit {
+        if migration_permitted(context, stop).is_err() {
+            break;
+        }
+        let outcome = {
+            let _restore_gate = crate::restore::writer_gate_shared(context)?;
+            let conn = her_memory::prepare_connection(open_for_runtime_unlocked(context)?)?;
+            let mut migrator = MemoryMigrator::new(&conn)
+                .map_err(|e| e.to_string())?
+                .with_model_resources(std::sync::Arc::clone(&resources))
+                .with_dense_model(fixture_model.as_ref());
+            migrator.step().map_err(|e| e.to_string())?
+        };
+        if matches!(outcome, StepOutcome::Completed) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+
+    migration_status(context).map(|(_, status)| status)
+}
+
+/// Spawn background first-start migration if an existing `memory.db` needs migration.
+/// Respects `RuntimeContext` guards and stops cleanly when the returned handle is shut down or dropped.
+pub fn spawn_background_migration(context: RuntimeContext) -> MigrationHandle {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_stop = std::sync::Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name("memory-migration".into())
+        .spawn(move || {
+            if migration_permitted(&context, &thread_stop).is_err() {
+                return;
+            }
+            let Ok(true) = memory_db_exists(&context) else {
+                return;
+            };
+            let needs_migration = {
+                let Ok(_restore_gate) = crate::restore::writer_gate_shared(&context) else {
+                    return;
+                };
+                let Ok(ro) = open_read_only_for_runtime(&context) else {
+                    return;
+                };
+                her_memory::migrate::precheck_readonly(&ro)
+                    .map(|p| p.needs_migration)
+                    .unwrap_or(false)
+            };
+            if !needs_migration {
+                return;
+            }
+            let Ok(Some(_migration_lock)) =
+                acquire_migration_lock(&context, std::time::Duration::ZERO)
+            else {
+                return;
+            };
+            if let Err(error) = run_migration_locked(&context, &thread_stop, None, true) {
+                if !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    crate::safe_eprintln!("[memory] background migration stopped: {error}");
+                }
+            }
+        })
+        .ok();
+    MigrationHandle { stop, thread }
 }
 
 #[cfg(test)]
@@ -413,7 +645,7 @@ mod tests {
         let (root, context) = isolated_fixture();
         drop(open_ready_for_runtime(&context).unwrap());
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
-        conn.execute_batch("DROP TABLE memory_embedding_cache; DROP TRIGGER memory_embedding_delete; DROP TRIGGER memory_embedding_update; DROP TABLE memory_provenance; DROP TRIGGER remove_memory_provenance; DROP TABLE digest_cursor; PRAGMA user_version=1;").unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS dated_events; DROP TABLE IF EXISTS impression_card_evidence; DROP TABLE IF EXISTS impression_card_versions; DROP TABLE IF EXISTS impression_cards; DROP TABLE IF EXISTS digest_token_usage; DROP TABLE memory_embedding_cache; DROP TRIGGER memory_embedding_delete; DROP TRIGGER memory_embedding_update; DROP TABLE memory_provenance; DROP TRIGGER remove_memory_provenance; DROP TABLE digest_cursor; PRAGMA user_version=1;").unwrap();
         drop(conn);
         let conn = open_ready_for_runtime(&context).unwrap();
         assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), her_memory::SCHEMA_VERSION);
@@ -427,7 +659,7 @@ mod tests {
         let (root, context) = isolated_fixture();
         drop(open_ready_for_runtime(&context).unwrap());
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
-        conn.execute_batch("DROP TABLE memory_embedding_cache; DROP TRIGGER memory_embedding_delete; DROP TRIGGER memory_embedding_update; DROP TABLE memory_provenance; DROP TRIGGER remove_memory_provenance; DROP TABLE digest_cursor; PRAGMA user_version=1; PRAGMA wal_autocheckpoint=0;").unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS dated_events; DROP TABLE IF EXISTS impression_card_evidence; DROP TABLE IF EXISTS impression_card_versions; DROP TABLE IF EXISTS impression_cards; DROP TABLE IF EXISTS digest_token_usage; DROP TABLE memory_embedding_cache; DROP TRIGGER memory_embedding_delete; DROP TRIGGER memory_embedding_update; DROP TABLE memory_provenance; DROP TRIGGER remove_memory_provenance; DROP TABLE digest_cursor; PRAGMA user_version=1; PRAGMA wal_autocheckpoint=0;").unwrap();
         write_memory(&conn, &MemoryInput {
             owner_type: "session", owner_id: "group:55", scope: "group", kind: "fact",
             subject: Some("topic"), content: "version one marker", tags: None, source: "fixture", importance: 0.5,

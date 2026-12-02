@@ -451,3 +451,64 @@ fn ticket336_rewriting_archived_message_returns_archived_state_until_unarchived(
     );
     assert!(!tool_dedup.contains("已更新使用时间"), "{tool_dedup}");
 }
+
+#[test]
+fn seam2_live_note_event_via_console_and_tool_writes_dated_events_with_distinct_dates() {
+    let (_root, context) = ticket24_memory_fixture();
+    let (port, server) = start_http_fixture(context.clone(), 1);
+    let (status, written) = ticket24_memory_request(
+        port,
+        "write",
+        "owner-token",
+        json!({
+            "key": "private:7001",
+            "kind": "event",
+            "subject": "一起吃火锅",
+            "content": "上周五晚上和管理员一起去吃了麻辣火锅",
+            "occurredAt": "2025-11-14",
+            "participants": ["7001", "小鲸鱼"],
+            "sources": [{"messageSeq": 12, "quote": "上周五火锅真香"}]
+        }),
+    );
+    server.join().unwrap();
+    assert_eq!(status, 200, "{written}");
+
+    let tool_out = crate::mcp::call_tool(
+        "memory_write",
+        &json!({
+            "key": "group:101",
+            "token": "group-token",
+            "kind": "event",
+            "content": "群友约定下个月去露营",
+            "occurredAt": "2025-12-28",
+            "participants": ["202", "303"],
+            "sources": [{"messageSeq": 88, "quote": "下个月去露营吧"}]
+        }),
+        &context,
+    )
+    .unwrap();
+    assert!(tool_out.contains("已记住"), "{tool_out}");
+
+    let cfg = context.load_config().unwrap();
+    let store = crate::memory::open_store(&context, &cfg).unwrap();
+    let owner_events = store
+        .for_reader("private:7001")
+        .dated_events(Some("private:7001"), 10)
+        .unwrap();
+    assert_eq!(owner_events.len(), 1, "{owner_events:?}");
+    assert_eq!(owner_events[0].occurred_at, "2025-11-14");
+    assert!(owner_events[0].saved_at > 1_000_000_000_000);
+    assert_eq!(owner_events[0].source_kind, "live_note");
+    assert_eq!(owner_events[0].participants, vec!["7001".to_string(), "小鲸鱼".to_string()]);
+    assert!(owner_events[0]
+        .sources
+        .iter()
+        .any(|s| s.conversation == "private:7001" && s.message_seq == Some(12)));
+
+    let group_events = store.for_reader("group:101").dated_events(None, 10).unwrap();
+    assert_eq!(group_events.len(), 1, "group reader must only see group event: {group_events:?}");
+    assert_eq!(group_events[0].occurred_at, "2025-12-28");
+    assert_eq!(group_events[0].source_kind, "live_note");
+    assert_eq!(group_events[0].provenance, "inference");
+    assert_eq!(group_events[0].participants, vec!["202".to_string(), "303".to_string()]);
+}

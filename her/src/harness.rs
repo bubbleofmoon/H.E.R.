@@ -15,7 +15,7 @@ pub(crate) mod usage;
 pub use routes::{ModelRoute, RouteFailure};
 pub use tools::Tools;
 #[cfg(test)]
-pub(crate) use tools::session_instruction;
+pub(crate) use tools::{persona_suggest_edit_definition, session_instruction};
 pub(crate) use routes::{redact, redact_credential};
 
 use crate::runtime::{RuntimeArea, RuntimeContext};
@@ -165,6 +165,8 @@ pub(crate) struct TurnDelivery {
     pub recalled: Vec<i64>,
     pub reserved2_budget: Option<crate::pipeline::Reserved2Budget>,
     pub memory_store: Option<TurnMemoryStore>,
+    pub wake_reason: Option<String>,
+    pub self_identity_line: Option<String>,
     #[cfg(test)]
     pub cap_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
 }
@@ -822,8 +824,18 @@ async fn tool_loop(
     let session = history.session.clone();
     let mut attempt_id = history.attempt.clone();
     // #6: the session's idle rotation and budget checkpoint, before the turn's first request.
-    let (mut messages, rounds, checkpoint_clipped) =
-        handover::prepare(context, store, request, history, user, instruction, &mut cancelled, deadline).await?;
+    let (mut messages, rounds, checkpoint_clipped) = handover::prepare(
+        context,
+        store,
+        request,
+        history,
+        user,
+        instruction,
+        memory_store,
+        &mut cancelled,
+        deadline,
+    )
+    .await?;
     let mut chain = routes::ChainExecutor::new(routes::ChainConfig {
         context: context.clone(),
         route: request.route.clone(),
@@ -859,8 +871,9 @@ async fn tool_loop(
                 store,
                 request,
                 delivery,
+                memory_store,
                 rounds: &rounds,
-                messages: &messages,
+                messages: &mut messages,
                 checkpoint_clipped,
                 progress,
                 deadline,
@@ -1038,6 +1051,151 @@ fn missed_step(
     }
 }
 
+/// Mechanical check after compaction or idle rotation: verifies the active persona core (or
+/// approved compact form), forms of address, and (in owner private chat) the owner's active
+/// impression card are present in the outgoing model request messages.
+fn audit_request_identity(
+    context: &RuntimeContext,
+    cfg: &Value,
+    request: &TurnRequest,
+    delivery: &TurnDelivery,
+    memory_store: &TurnMemoryStore,
+    delivered: &[ChatMessage],
+) -> Result<(), String> {
+    let delivery_cfg = crate::model_view::with_blacklist(context, cfg);
+    let tokens = crate::activity::known_session_tokens(context);
+    let transform = |text: &str| -> String {
+        let stripped = crate::model_view::strip_from_model_text(text, &delivery_cfg);
+        let redacted = request.route.redact(&stripped);
+        crate::activity::mask_session_tokens(&redacted, &tokens)
+    };
+    let joined: String = delivered
+        .iter()
+        .filter_map(|m| m.content.joined_texts())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    match crate::persona::lookup(context, &request.conversation) {
+        crate::persona::PersonaLookup::Unassigned => {}
+        crate::persona::PersonaLookup::Unavailable { reason, .. } => return Err(reason),
+        crate::persona::PersonaLookup::Active(active) => {
+            let limit = crate::prompt::role_inject_limit(&delivery_cfg);
+            let expected_core = transform(&crate::persona::format_block(
+                &active.name,
+                &active.core,
+                limit,
+            ));
+            let expected_compact = active
+                .compact
+                .as_deref()
+                .map(|c| transform(&crate::persona::format_block(&active.name, c, limit)));
+            let has_core = joined.contains(expected_core.trim());
+            let has_compact = expected_compact
+                .as_deref()
+                .is_some_and(|c| joined.contains(c.trim()));
+            if !has_core && !has_compact {
+                return Err("missing active persona core or approved compact form".to_string());
+            }
+            if let Some(primary) =
+                crate::persona::active_forms_of_address(context, &request.conversation).first()
+            {
+                let expected_primary = transform(primary);
+                if !expected_primary.trim().is_empty() && !joined.contains(expected_primary.trim())
+                {
+                    return Err("missing active persona primary form of address".to_string());
+                }
+            }
+
+            let identity =
+                crate::prompt::read_data_json(context, "identity.json").unwrap_or_default();
+            let nick = identity["nickname"].as_str().unwrap_or("");
+            let uid = identity["userId"].as_str().unwrap_or("");
+            if !nick.is_empty() || !uid.is_empty() {
+                let expected_line = transform(&crate::prompt::identity_line(
+                    &crate::model_view::strip_from_model_text(nick, &delivery_cfg),
+                    uid,
+                ));
+                if !joined.contains(expected_line.trim()) {
+                    return Err("missing bot identity form of address".to_string());
+                }
+            } else if delivery.self_identity_line.is_some() && !joined.contains("【你的身份】") {
+                return Err("missing bot identity form of address".to_string());
+            }
+
+            if !request.conversation.starts_with("private:") {
+                let conv = crate::conversation_state::ConversationState::for_runtime(context)
+                    .read_optional_document()
+                    .ok()
+                    .and_then(|doc| doc.conversation(&request.conversation))
+                    .unwrap_or_default();
+                let wake_line = crate::wake_words::briefing_line_for_model(
+                    context,
+                    &request.conversation,
+                    &conv.to_value(),
+                    &delivery_cfg,
+                );
+                if !wake_line.is_empty() && !joined.contains(transform(wake_line.trim()).as_str())
+                {
+                    return Err("missing active persona wake names".to_string());
+                }
+            }
+        }
+    }
+
+    let owner = crate::config::owner_id(&delivery_cfg);
+    let is_owner_private = owner
+        .as_ref()
+        .is_some_and(|id| id.matches_conversation(&request.conversation));
+    if is_owner_private
+        && crate::memory::db_path_for_runtime(context).is_ok_and(|p| p.exists())
+    {
+        let owner_card_lines = memory_store
+            .with_store(context, &delivery_cfg, |store| {
+                let reader = store.for_reader(&request.conversation);
+                let owner_card = owner
+                    .as_ref()
+                    .and_then(|id| {
+                        reader
+                            .visible_card_for_person(id.as_str(), Some(&request.conversation))
+                            .ok()
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        reader.visible_cards().ok().and_then(|cards| {
+                            cards
+                                .into_iter()
+                                .find(|c| c.card.scope == request.conversation)
+                        })
+                    });
+                owner_card
+                    .map(|vc| {
+                        vc.version
+                            .summary
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if !owner_card_lines.is_empty() {
+            if !joined.contains("【对管理员的印象】") {
+                return Err("missing owner active impression card marker".to_string());
+            }
+            for line in owner_card_lines {
+                let expected = format!("- {}", transform(&line));
+                if !joined.contains(&expected) {
+                    return Err("missing owner active impression card summary".to_string());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Streaming turn adapter for `routes::ChainExecutor`.
 struct TurnStep<'turn> {
     context: &'turn RuntimeContext,
@@ -1045,8 +1203,9 @@ struct TurnStep<'turn> {
     store: &'turn store::Store,
     request: &'turn TurnRequest,
     delivery: &'turn TurnDelivery,
+    memory_store: &'turn TurnMemoryStore,
     rounds: &'turn [std::ops::Range<usize>],
-    messages: &'turn [ChatMessage],
+    messages: &'turn mut Vec<ChatMessage>,
     checkpoint_clipped: bool,
     progress: &'turn std::sync::Mutex<Progress>,
     deadline: tokio::time::Instant,
@@ -1137,10 +1296,176 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
             }
             let max_tokens = ctx.max_tokens;
-            let delivered = match finalize_model_messages(self.context, delivered) {
+            let mut delivered = match finalize_model_messages(self.context, delivered) {
                 Ok(finalized) => finalized,
                 Err(reason) => return abort(Failure::Failed(reason)),
             };
+            if crate::config::Mode::parse(&self.request.profile) == Some(crate::config::Mode::Reserved2)
+                && crate::persona::applies(self.context)
+            {
+                let compacted = self.checkpoint_clipped
+                    || match self
+                        .store
+                        .has_compaction_checkpoint(&self.request.conversation, &self.request.generation)
+                    {
+                        Ok(has) => has,
+                        Err(reason) => return abort(Failure::Failed(reason)),
+                    };
+                if compacted {
+                    let effective_memory_store = self
+                        .delivery
+                        .memory_store
+                        .as_ref()
+                        .unwrap_or(self.memory_store);
+                    if let Err(miss_detail) = audit_request_identity(
+                        self.context,
+                        &cfg,
+                        self.request,
+                        self.delivery,
+                        effective_memory_store,
+                        &delivered,
+                    ) {
+                        let mut record = match self
+                            .store
+                            .wake_briefing(&self.request.conversation, &self.request.generation)
+                        {
+                            Ok(r) => r,
+                            Err(reason) => return abort(Failure::Failed(reason)),
+                        };
+                        crate::briefing_delivery::next_generation(&mut record);
+                        let gen_num = record["generation"].as_u64().unwrap_or(0);
+                        crate::briefing::alert_compaction_miss(
+                            self.context,
+                            &cfg,
+                            &self.request.conversation,
+                            &self.request.generation,
+                            &self.request.generation,
+                            gen_num,
+                            &miss_detail,
+                        );
+                        if let Err(reason) = self.store.append_wake_briefing(&self.request.id, &record) {
+                            return abort(Failure::Failed(reason));
+                        }
+                        let mut reassembly_record = record.clone();
+                        let ctx_clone = self.context.clone();
+                        let cfg_clone = cfg.clone();
+                        let key = self.request.conversation.clone();
+                        let sid = self.request.generation.clone();
+                        let turn_id = self.request.id.clone();
+                        let wake_reason = self.delivery.wake_reason.clone();
+                        let prebuilt = self
+                            .delivery
+                            .self_identity_line
+                            .clone()
+                            .unwrap_or_else(|| self.request.prompt.clone());
+                        let orig_prompt = self.request.prompt.clone();
+                        let memory_store = effective_memory_store.clone();
+                        let rebuilt = tokio::task::spawn_blocking(move || {
+                            let reason = wake_reason
+                                .as_deref()
+                                .filter(|r| *r != "wakeReminder")
+                                .unwrap_or("atMention");
+                            let mut wake = crate::briefing::reassemble_full_for_audit(
+                                &ctx_clone,
+                                &cfg_clone,
+                                &key,
+                                &sid,
+                                &sid,
+                                &turn_id,
+                                reason,
+                                &prebuilt,
+                                &mut reassembly_record,
+                                Some(&memory_store),
+                            )?;
+                            if wake_reason.as_deref() == Some("wakeReminder") {
+                                let reminder_lines: Vec<&str> = orig_prompt
+                                    .lines()
+                                    .filter(|line| line.starts_with("【提醒】"))
+                                    .collect();
+                                if !reminder_lines.is_empty() {
+                                    wake.text.push_str("\n\n");
+                                    wake.text.push_str(&reminder_lines.join("\n"));
+                                }
+                            }
+                            Ok::<_, crate::briefing::BriefingError>((wake, reassembly_record))
+                        })
+                        .await;
+                        let (wake, mut reassembly_record) = match rebuilt {
+                            Ok(Ok(pair)) => pair,
+                            Ok(Err(err)) => return abort(Failure::Failed(err.into_message())),
+                            Err(_) => {
+                                return abort(Failure::Failed(
+                                    "compaction audit briefing worker stopped".into(),
+                                ))
+                            }
+                        };
+                        let mut mask_tokens = crate::activity::known_session_tokens(self.context);
+                        if !self.request.generation.is_empty()
+                            && !mask_tokens.contains(&self.request.generation)
+                        {
+                            mask_tokens.push(self.request.generation.clone());
+                        }
+                        let mut spans = wake.instruction_spans;
+                        let masked = crate::model_view::transform_preserving_spans(
+                            &wake.text,
+                            &mut spans,
+                            |text| crate::activity::mask_session_tokens(text, &mask_tokens),
+                        );
+                        let redacted = crate::model_view::transform_preserving_spans(
+                            &masked,
+                            &mut spans,
+                            |text| self.request.route.redact(text),
+                        );
+                        let current = self.rounds.last().map_or_else(
+                            || {
+                                usize::from(
+                                    self.messages
+                                        .first()
+                                        .is_some_and(|message| message.role == ChatRole::System),
+                                )
+                            },
+                            |last| last.end,
+                        );
+                        let rebuilt_user = bridge_user_message(
+                            user_message(&redacted, &self.request.media),
+                            &PromptSource::Rendered {
+                                snapshot: wake.has_snapshot,
+                                briefing: true,
+                                instruction_spans: spans,
+                            },
+                        );
+                        if let Err(reason) = self.store.commit_reassembled_wake_briefing(
+                            &self.request.id,
+                            &mut reassembly_record,
+                            &redacted,
+                            &rebuilt_user,
+                        ) {
+                            return abort(Failure::Failed(reason));
+                        }
+                        self.messages[current] = rebuilt_user;
+                        let (_, refitted) = match fit(self.messages.to_vec()) {
+                            Ok(fitted) => fitted,
+                            Err(reason) => return abort(Failure::Failed(reason)),
+                        };
+                        delivered = match finalize_model_messages(self.context, refitted) {
+                            Ok(finalized) => finalized,
+                            Err(reason) => return abort(Failure::Failed(reason)),
+                        };
+                        if let Err(still_missing) = audit_request_identity(
+                            self.context,
+                            &cfg,
+                            self.request,
+                            self.delivery,
+                            effective_memory_store,
+                            &delivered,
+                        ) {
+                            return abort(Failure::Failed(format!(
+                                "post-compaction identity missing after re-briefing: {still_missing}"
+                            )));
+                        }
+                    }
+                }
+            }
             // #183: a capture the operator armed takes this request as `model_step` hands it to the
             // model client, which adds only the OpenAI wire framing.
             crate::upstream_capture::offer(self.context, crate::upstream_capture::Route::Harness, || {

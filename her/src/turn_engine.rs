@@ -374,6 +374,9 @@ pub(crate) enum TurnDisposition {
     Held {
         blocking_turn: String,
     },
+    Deferred {
+        reason: String,
+    },
     ExpiredBeforeAdmission,
     Cancelled {
         reason: String,
@@ -417,6 +420,10 @@ impl TurnOutcome {
         matches!(self.disposition, TurnDisposition::Held { .. })
     }
 
+    pub(crate) fn is_deferred(&self) -> bool {
+        matches!(self.disposition, TurnDisposition::Deferred { .. })
+    }
+
     pub(crate) fn is_model_error(&self) -> bool {
         matches!(
             self.disposition,
@@ -435,6 +442,7 @@ impl TurnOutcome {
                 unsubmitted: true,
                 ..
             } | TurnDisposition::Held { .. }
+                | TurnDisposition::Deferred { .. }
                 | TurnDisposition::ExpiredBeforeAdmission
         )
     }
@@ -443,6 +451,7 @@ impl TurnOutcome {
         match &self.disposition {
             TurnDisposition::Completed { .. } => None,
             TurnDisposition::Held { blocking_turn } => Some(blocking_turn.as_str()),
+            TurnDisposition::Deferred { reason } => Some(reason.as_str()),
             TurnDisposition::ExpiredBeforeAdmission => Some("reserved2 wake reached turnTimeout before admission"),
             TurnDisposition::Cancelled { reason } => Some(reason.as_str()),
             TurnDisposition::Paused { detail, .. } => Some(detail.as_str()),
@@ -1099,13 +1108,43 @@ impl TurnEngine {
                         let nick = nick.clone();
                         let self_id = self_id.clone();
                         match tokio::task::spawn_blocking(move || {
-                            crate::prompt::build_text_only_for_wake_with_refs(
+                            crate::prompt::try_build_text_only_for_wake_with_refs(
                                 &context, &key, &reason, &nick, &self_id,
                             )
                         })
                         .await
                         {
-                            Ok(pair) => pair,
+                            Ok(Ok(pair)) => pair,
+                            Ok(Err(crate::briefing::BriefingError::IdentityUnavailable(reason))) => {
+                                crate::briefing::alert_identity_unavailable(
+                                    &self.context,
+                                    cli_cfg,
+                                    &active.key,
+                                    &active.turn_epoch,
+                                    &active.turn_epoch,
+                                    0,
+                                    &reason,
+                                );
+                                self.finish_turn(active, "cancelled", &reason);
+                                return TurnOutcome {
+                                    disposition: TurnDisposition::Deferred { reason },
+                                    adapter: adapter_id,
+                                    turn_id: active.turn_id(),
+                                    admitted_token: Some(token),
+                                    end_kind: Some("deferred".into()),
+                                };
+                            }
+                            Ok(Err(err)) => {
+                                let error = err.into_message();
+                                self.finish_turn(active, "failed", &error);
+                                return TurnOutcome::bridge_failure(
+                                    adapter_id,
+                                    active.turn_id(),
+                                    Some(token),
+                                    active.unsubmitted,
+                                    error,
+                                );
+                            }
                             Err(_) => {
                                 let error = "cli wake prompt worker stopped".to_owned();
                                 self.finish_turn(active, "failed", &error);
@@ -1353,7 +1392,7 @@ impl TurnEngine {
         let delivered = if let Some(chat_prompt) = active.chat_prompt.as_mut() {
             let prefix =
                 crate::prompt::wrap_for_delivery_with_runtime(&self.context, "", cfg, at);
-            chat_prompt.prefix.insert_str(0, &prefix);
+            chat_prompt.prepend_prefix(&prefix);
             chat_prompt.render(&Value::Null)
         } else {
             crate::prompt::wrap_for_delivery_with_runtime(&self.context, raw_prompt, cfg, at)
@@ -3031,14 +3070,21 @@ impl TurnEngine {
                 );
             }
 
-            let (context, send_key, send_token, send_text) = (
+            let (context, send_key, send_token, send_text, send_at) = (
                 self.context.clone(),
                 key.clone(),
                 active.turn_token.clone(),
                 text.clone(),
+                self.reminder_group_target_uid(&key, &active.reason),
             );
             let sent = tokio::task::spawn_blocking(move || {
-                crate::qq_tools::send_reserved2_reply(&context, &send_key, &send_token, &send_text)
+                crate::qq_tools::send_reserved2_reply_with_at(
+                    &context,
+                    &send_key,
+                    &send_token,
+                    &send_text,
+                    send_at,
+                )
             })
             .await;
             let sent = match sent {
@@ -3267,6 +3313,26 @@ impl TurnEngine {
         unreachable!("bounded CLI revision loop always returns")
     }
 
+    fn reminder_group_target_uid(&self, key: &str, reason: &str) -> Option<i64> {
+        if !key.starts_with("group:") {
+            return None;
+        }
+        let id = reason.strip_prefix(crate::schedule::REMINDER_REASON)?;
+        let item = crate::schedule::ScheduleStore::new(&self.context)
+            .item(id)
+            .ok()
+            .flatten()?;
+        if item.conversation != key {
+            return None;
+        }
+        item.target_user_id
+            .as_deref()?
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&uid| uid > 0)
+    }
+
     async fn run_harness(
         &self,
         active: &mut ActiveTurn,
@@ -3347,6 +3413,7 @@ impl TurnEngine {
             recorder: Some(recorder.clone()),
             reserved2_budget: active.reserved2_budget,
             memory_store: Some(memory_store.clone()),
+            wake_reason: (active.mode == Mode::Reserved2).then(|| active.reason.clone()),
             prompt: Some(
                 active
                     .chat_prompt
@@ -3367,7 +3434,9 @@ impl TurnEngine {
 
         let (prompt, layers) = if active.mode == Mode::Reserved2 && active.reason != "wakeReminder" {
             let prep = async {
-                let mut record = harness.wake_briefing(&key, &active.turn_epoch)?;
+                let mut record = harness
+                    .wake_briefing(&key, &active.turn_epoch)
+                    .map_err(crate::briefing::BriefingError::Other)?;
                 let (context, config, wake_key, token, reason, prebuilt) = (
                     self.context.clone(),
                     cfg.clone(),
@@ -3379,6 +3448,10 @@ impl TurnEngine {
                 let turn = recorder.id.clone();
                 let alert_epoch = active.turn_epoch.clone();
                 let wake_store = memory_store.clone();
+                let prebuilt_identity_line = prebuilt
+                    .lines()
+                    .find(|line| line.starts_with("【你的身份】"))
+                    .map(str::to_string);
                 let (wake, record) = tokio::task::spawn_blocking(move || {
                     let snapshot = crate::briefing::ConsoleHttpWakeSnapshot {
                         context: &context,
@@ -3402,10 +3475,10 @@ impl TurnEngine {
                         },
                         &mut record,
                     )?;
-                    Ok::<_, String>((wake, record))
+                    Ok::<_, crate::briefing::BriefingError>((wake, record))
                 })
                 .await
-                .map_err(|_| "wake briefing worker stopped".to_owned())??;
+                .map_err(|_| crate::briefing::BriefingError::Other("wake briefing worker stopped".to_owned()))??;
                 active.carried_messages.clear();
                 crate::model_failure::merge_refs(
                     &mut active.carried_messages,
@@ -3423,13 +3496,30 @@ impl TurnEngine {
                     briefing: true,
                     instruction_spans: wake.instruction_spans,
                 });
+                delivery.self_identity_line = prebuilt_identity_line.or_else(|| {
+                    wake.text
+                        .lines()
+                        .find(|line| line.starts_with("【你的身份】"))
+                        .map(str::to_string)
+                });
                 delivery.recalled = wake.recalled;
-                Ok::<_, String>((wake.text, Some(layers)))
+                Ok::<_, crate::briefing::BriefingError>((wake.text, Some(layers)))
             }
             .await;
             match prep {
                 Ok(v) => v,
-                Err(error) => {
+                Err(crate::briefing::BriefingError::IdentityUnavailable(reason)) => {
+                    self.finish_turn(active, "cancelled", &reason);
+                    return TurnOutcome {
+                        disposition: TurnDisposition::Deferred { reason },
+                        adapter: "harness",
+                        turn_id: Some(recorder.id),
+                        admitted_token: Some(active.turn_token.clone()),
+                        end_kind: Some("deferred".into()),
+                    };
+                }
+                Err(other) => {
+                    let error = other.into_message();
                     if active.unsubmitted && !active.turn_final && self.admission_expired(active) {
                         let _ = self.expire_unadmitted_harness(active);
                         return TurnOutcome {
@@ -3451,6 +3541,10 @@ impl TurnEngine {
                 }
             }
         } else if active.mode == Mode::Reserved2 {
+            delivery.self_identity_line = prompt
+                .lines()
+                .find(|line| line.starts_with("【你的身份】"))
+                .map(str::to_string);
             (
                 prompt
                     .lines()
@@ -3531,7 +3625,8 @@ impl TurnEngine {
         ) {
             Ok(t) => t
                 .with_interactions(self.owner_interactions.clone())
-                .with_memory_store(memory_store),
+                .with_memory_store(memory_store)
+                .with_reminder_target(self.reminder_group_target_uid(&key, &active.reason)),
             Err(e) => {
                 self.finish_turn(active, "failed", &e);
                 return TurnOutcome::bridge_failure(
@@ -7166,6 +7261,198 @@ mod tests {
         assert_eq!(
             opens, 1,
             "reserved2 harness turn must open MemoryStore once across recall, memory tools, and hit count"
+        );
+    }
+
+    #[tokio::test]
+    async fn seam1_turn_engine_group_request_injects_visible_speaker_cards_hides_private_and_opens_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned()
+        }
+
+        let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console_port = console_listener.local_addr().unwrap().port();
+        let console_srv = tokio::spawn(async move {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), console_listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = read_http_body(&mut socket).await;
+            let body = "null";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_port = model_listener.local_addr().unwrap().port();
+        let model_srv = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            let c1 = json!({"id":"fake-seam1","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
+            let c2 = json!({"id":"fake-seam1","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":2,"total_tokens":20}});
+            let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+            let sse = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            requests.push(read_http_body(&mut socket).await);
+            socket.write_all(sse.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            requests
+        });
+
+        let fix = EngineFixture::new(
+            "seam1-cards-single-store",
+            "reserved2",
+            json!({
+                "consoleToken": "synthetic-console-token-seam1",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]},
+                "harness": {"model": "fake-m", "summaries": false},
+                "memory": {"enabled": true}
+            }),
+        );
+        std::fs::write(
+            fix.root.join("dependencies.json"),
+            json!({
+                "model": format!("http://127.0.0.1:{model_port}"),
+                "onebot": "http://127.0.0.1:1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(fix.root.join("config/harness-api-key"), "synthetic-api-key-seam1").unwrap();
+        let key = "group:42";
+        let token = crate::social_state::ensure_or_rotate(&fix.context, key, false).unwrap();
+        crate::conversation_state::update_raw(&fix.context, |state| {
+            state["conversations"][key]["unread"] = json!([
+                {"userId": 1100, "sender": "Alice", "text": "早上好", "time": 1000},
+                {"userId": 2200, "sender": "Bob", "text": "我也来了", "time": 2000}
+            ]);
+            Ok(())
+        })
+        .unwrap();
+        let cfg = fix.cfg();
+        {
+            let seed_store = crate::memory::open_store(&fix.context, &cfg).unwrap();
+            seed_store
+                .for_reader(key)
+                .save_card_version(&crate::memory::DigestCardWrite {
+                    person_id: "1100",
+                    scope: key,
+                    summary: "喜欢咖啡和Rust",
+                    provenance: "inference",
+                    pending: false,
+                    source_run: Some("seed-seam1"),
+                    clear_active: false,
+                    superseded_evidence_ids: &[],
+                    evidence: &[crate::memory::CardEvidenceInput {
+                        conversation: key.into(),
+                        scope: "group".into(),
+                        message_seq: Some(1),
+                        quote: "早上好".into(),
+                        owner_fact: false,
+                    }],
+                })
+                .unwrap();
+            seed_store
+                .for_reader("private:8808")
+                .save_card_version(&crate::memory::DigestCardWrite {
+                    person_id: "2200",
+                    scope: key,
+                    summary: "PRIVATE-LEAK-CARD-SECRET",
+                    provenance: "inference",
+                    pending: false,
+                    source_run: Some("seed-seam1"),
+                    clear_active: false,
+                    superseded_evidence_ids: &[],
+                    evidence: &[crate::memory::CardEvidenceInput {
+                        conversation: "private:8808".into(),
+                        scope: "private".into(),
+                        message_seq: Some(2),
+                        quote: "owner secret note".into(),
+                        owner_fact: false,
+                    }],
+                })
+                .unwrap();
+        }
+
+        let ctx = RuntimeContext::from_root(&fix.root)
+            .unwrap()
+            .with_console_port(console_port);
+        let probe = crate::memory::install_open_probe(&ctx);
+        let engine = TurnEngine::new(&ctx, &cfg, true).unwrap();
+        let outcome = engine
+            .run(TurnRequest {
+                key: key.into(),
+                reason: "atMention".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: cfg.clone(),
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: "wake".into(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    self_identity: None,
+                    dispatch_token: Some(token),
+                    dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+                cli_provider: None,
+            })
+            .await;
+
+        let _ = console_srv.await;
+        let requests = model_srv.await.unwrap();
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Completed { .. }),
+            "expected completed turn: {outcome:?}"
+        );
+        assert!(
+            requests[0].contains("【对群友的印象卡】") && requests[0].contains("喜欢咖啡和Rust"),
+            "group model request must inject visible speaker card: {}",
+            requests[0]
+        );
+        assert!(
+            !requests[0].contains("PRIVATE-LEAK-CARD-SECRET"),
+            "group model request must never leak private-evidence card: {}",
+            requests[0]
+        );
+        assert_eq!(
+            probe.opens(),
+            1,
+            "turn engine must reuse the single TurnMemoryStore across impression cards and briefing"
         );
     }
 

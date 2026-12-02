@@ -6,6 +6,46 @@ use genai::chat::{Tool, ToolCall};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+pub(crate) const PERSONA_SUGGEST_EDIT: &str = "persona_suggest_edit";
+
+pub(crate) fn persona_suggest_edit_definition() -> Value {
+    json!({
+        "name": PERSONA_SUGGEST_EDIT,
+        "description": "对当前人设的可演化部分提出微调建议，必须引用你自己在当前人设生效对话中的发言编号作为依据。不可修改人设名、基础核心设定、失败提示或规则开关。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "part": {
+                    "type": "string",
+                    "description": "拟修改的人设字段（notes、core 中的补充段落、compact、names 或 traits）。"
+                },
+                "proposedText": {
+                    "type": "string",
+                    "description": "建议的新内容或补充文本。"
+                },
+                "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "提出本次微调的原因。"
+                },
+                "evidenceMessageIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {
+                        "anyOf": [
+                            {"type": "string", "minLength": 1},
+                            {"type": "integer"}
+                        ]
+                    },
+                    "description": "引用的你自己的消息编号列表。"
+                }
+            },
+            "required": ["part", "proposedText", "reason", "evidenceMessageIds"]
+        }
+    })
+}
+
 #[derive(Clone)]
 pub struct Tools {
     definitions: Vec<Value>,
@@ -15,6 +55,8 @@ pub struct Tools {
     /// The profile's mode prompt (#140) as the configuration read at capture holds it, model-view
     /// stripped; empty when none is set.
     mode_prompt: String,
+    /// Target member QQ ID for a group `reminder:<id>` turn, defaulted onto `atUserId` when omitted.
+    reminder_at_user_id: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -87,6 +129,7 @@ impl Tools {
             interactions: None,
             memory_store: super::TurnMemoryStore::new(),
             mode_prompt,
+            reminder_at_user_id: None,
         })
     }
 
@@ -97,6 +140,11 @@ impl Tools {
 
     pub(crate) fn with_memory_store(mut self, memory_store: super::TurnMemoryStore) -> Self {
         self.memory_store = memory_store;
+        self
+    }
+
+    pub(crate) fn with_reminder_target(mut self, user_id: Option<i64>) -> Self {
+        self.reminder_at_user_id = user_id;
         self
     }
 
@@ -117,6 +165,7 @@ impl Tools {
             interactions: None,
             memory_store: super::TurnMemoryStore::new(),
             mode_prompt: String::new(),
+            reminder_at_user_id: None,
         }
     }
 
@@ -262,6 +311,15 @@ impl Tools {
                 args[field] = json!(bound);
             }
         }
+        if let Some(uid) = self.reminder_at_user_id {
+            if matches!(
+                call.fn_name.as_str(),
+                "qq_send_message" | "qq_send_group_message" | "qq_reply" | "qq_send_sticker"
+            ) && args.get("atUserId").is_none_or(Value::is_null)
+            {
+                args["atUserId"] = json!(uid);
+            }
+        }
         Ok(args)
     }
 
@@ -300,6 +358,17 @@ impl Tools {
                 &call.fn_name,
                 args,
             );
+        }
+        if call.fn_name == PERSONA_SUGGEST_EDIT {
+            return match crate::persona_suggestions::submit_from_tool(
+                &authority.context,
+                &cfg,
+                &authority.conversation,
+                args,
+            ) {
+                Ok(payload) => text(&payload.to_string(), false),
+                Err(msg) => error(&msg),
+            };
         }
         match call.fn_name.as_str() {
             "web_search" | "web_fetch" | "snowluma_status" => {
@@ -366,6 +435,7 @@ fn definitions(cfg: &Value, profile: Profile, conversation: &str) -> Vec<Value> 
     tools.extend(crate::aux_mcp::tool_list());
     tools.push(super::interactions::question_definition());
     tools.extend(super::reminders::definitions());
+    tools.push(persona_suggest_edit_definition());
     tools
         .into_iter()
         .filter(|d| {
@@ -554,10 +624,34 @@ mod tests {
     }
 
     #[test]
+    fn reminder_tools_persist_and_render_target_member_fields() {
+        let fixture = Fixture::new("reminder-target-member", "reserved2");
+        let tools = fixture.capture(crate::config::Mode::Reserved2, OWNER_KEY).unwrap();
+        let at = crate::parity_clock::now_ms() + 3_600_000;
+        let created = reminder_payload(reminder_call(
+            &tools,
+            "reminder_create",
+            json!({
+                "text": "记得交周报",
+                "at": at,
+                "targetName": "小张"
+            }),
+        ));
+        assert_eq!(created["item"]["targetName"], "小张");
+        let id = created["item"]["id"].as_str().unwrap();
+        let rendered = crate::schedule::reminder_line(&fixture.context, &format!("reminder:{id}"));
+        assert!(
+            rendered.contains("小张") && rendered.contains("记得交周报"),
+            "rendered reminder line must include target member info: {rendered}"
+        );
+    }
+
+    #[test]
     fn group_reminder_writes_require_approval() {
         use crate::schedule::{Creator, NewItem, Repeat, ScheduleStore};
 
         let fixture = Fixture::new("group-reminders", "reserved2");
+        fixture.edit_config(|cfg| cfg["reminders"] = json!({"maxPerConversation": 2}));
         let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
         let now = crate::parity_clock::now_ms();
         let at = now + 3_600_000;
@@ -569,26 +663,32 @@ mod tests {
                     text: "喝茶".into(),
                     at,
                     repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
                 },
                 now,
             )
             .unwrap();
         for (name, args) in [
-            ("reminder_create", json!({"text": "喝水", "at": at})),
+            ("reminder_create", json!({"text": "喝水", "at": at, "targetUserId": "1001", "targetName": "小李"})),
             (
                 "reminder_change",
-                json!({"id": existing.id, "text": "喝水"}),
+                json!({"id": existing.id, "text": "换绿茶"}),
             ),
         ] {
             let outcome = reminder_call(&tools, name, args);
-            assert_eq!(
-                outcome["content"][0]["text"], "群聊提醒需要管理员批准，目前无法创建或修改",
-                "group reminder write must require approval"
-            );
-            assert_eq!(outcome["isError"], true);
+            assert_eq!(outcome["isError"], false, "expected pending approval, got: {outcome}");
+            let payload = reminder_payload(outcome);
+            assert_eq!(payload["pending"], true, "{payload}");
+            assert!(payload["requestId"].as_str().is_some_and(|s| !s.is_empty()), "{payload}");
         }
+        // Neither pending create nor pending change has activated/applied yet.
         let listed = reminder_payload(reminder_call(&tools, "reminder_list", json!({})));
         assert_eq!(listed["items"], json!([existing]));
+        // Capacity counts existing + pending create (1 + 1 = 2), so a third create is refused.
+        let over = reminder_call(&tools, "reminder_create", json!({"text": "超限", "at": at}));
+        assert_eq!(over["isError"], true);
+        assert_eq!(over["content"][0]["text"], "本会话的提醒已达上限（2 条）");
     }
 
     /// Check the profile table and the offered private-chat tools with and without an owner.
@@ -639,6 +739,7 @@ mod tests {
                 "web_search",
                 "web_fetch",
                 "snowluma_status",
+                "persona_suggest_edit",
             ],
         );
     }
@@ -659,6 +760,7 @@ mod tests {
                 "web_search",
                 "web_fetch",
                 "snowluma_status",
+                "persona_suggest_edit",
             ],
         );
     }
@@ -741,6 +843,7 @@ mod tests {
                 "reminder_list",
                 "reminder_change",
                 "reminder_cancel",
+                "persona_suggest_edit",
             ],
         );
     }
@@ -799,6 +902,7 @@ mod tests {
                 "reminder_list",
                 "reminder_change",
                 "reminder_cancel",
+                "persona_suggest_edit",
             ],
         );
     }
@@ -857,6 +961,13 @@ mod tests {
                         || (profile == Profile::ClosedAgent && *name == "ask_owner")
                         || (matches!(profile, Profile::Reserved2 | Profile::Reserved2Owner)
                             && super::super::reminders::NAMES.contains(name))
+                        || (matches!(
+                            profile,
+                            Profile::Chat
+                                | Profile::OwnerPrivate
+                                | Profile::Reserved2
+                                | Profile::Reserved2Owner
+                        ) && *name == PERSONA_SUGGEST_EDIT)
                         || ["web_search", "web_fetch", "snowluma_status"].contains(name),
                     "{profile:?} offers {name}"
                 );

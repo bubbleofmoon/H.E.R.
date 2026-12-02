@@ -10,7 +10,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { ApiRequestError } from '../../api/client';
@@ -845,21 +844,6 @@ export const MemoryLibraryTab: React.FC = () => {
                 </div>
               </div>
             )}
-          </div>
-        </Card>
-
-        <Card className="border-dashed">
-          <CardHeader
-            title={
-              <span className="flex items-center gap-2">
-                <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                <span>印象卡 (#26 预留槽位)</span>
-              </span>
-            }
-            subtitle="成员与群聊长期结构化印象卡浏览、溯源对照与编辑视图将在 #26 接入此处。"
-          />
-          <div className="p-4 text-xs text-[var(--text-muted)]">
-            此位置为 #26 印象卡预留工作区；当前版本已支持上方长期记忆的「事实 / 推断」溯源筛选与按会话只读轻记忆快照预览。
           </div>
         </Card>
       </div>

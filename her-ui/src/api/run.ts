@@ -38,7 +38,7 @@ export interface PendingQuestionItem {
 
 export interface PendingItem {
   key: string;
-  kind: 'question' | 'approval';
+  kind: 'question' | 'approval' | 'reminderApproval';
   sessionId?: string;
   toolName?: string | null;
   target?: string;
