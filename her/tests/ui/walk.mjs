@@ -1142,9 +1142,15 @@ export const walks = {
       await click(page, sw, 'POST', '/api/rules/toggle');
     },
     'triggered-toggle': async ({ page }) => {
-      const sw = page.getByRole('switch', { name: '坦诚非真人身份（按轮触发）' });
-      await click(page, sw, 'POST', '/api/rules/toggle');
-      await click(page, sw, 'POST', '/api/rules/toggle');
+      for (const name of [
+        '坦诚非真人身份（按轮触发）',
+        '危机信号认真回应（按轮触发）',
+        '危机信号私聊通知管理员',
+      ]) {
+        const sw = page.getByRole('switch', { name });
+        await click(page, sw, 'POST', '/api/rules/toggle');
+        await click(page, sw, 'POST', '/api/rules/toggle');
+      }
     },
     'boundary-toggle': async ({ page }) => {
       const sw = page.getByRole('switch', { name: '被冒犯时可回怼拒绝' });

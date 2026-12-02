@@ -66,6 +66,30 @@ pub(crate) const ADMIT_AI: Setting = Setting {
     secret: false,
 };
 
+pub(crate) const CRISIS: Setting = Setting {
+    key: "rules.triggered.crisis",
+    pointer: "/rules/triggered/crisis",
+    kind: &Switch::new(true),
+    applies: "live",
+    group: RULES_GROUP,
+    label: "Triggered rule: crisis response",
+    hint: "Adds a one-turn instruction to drop the playful tone, answer seriously, never dismiss as faked, and point to real help when a crisis signal triggers.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const CRISIS_ALERT: Setting = Setting {
+    key: "rules.triggered.crisisAlert",
+    pointer: "/rules/triggered/crisisAlert",
+    kind: &Switch::new(true),
+    applies: "live",
+    group: RULES_GROUP,
+    label: "Triggered rule: crisis administrator alert",
+    hint: "Sends a private alert to the administrator through the owner-alert rate limiter when a crisis signal triggers.",
+    chat: false,
+    secret: false,
+};
+
 pub(crate) const PUSH_BACK: Setting = Setting {
     key: "rules.boundary.pushBack",
     pointer: "/rules/boundary/pushBack",
@@ -96,6 +120,8 @@ pub(super) const SETTINGS: &[Setting] = &[
     NO_ACT_AS_OWNER,
     NO_GROUP_REWRITE_OWNER_OR_PERSONA,
     ADMIT_AI,
+    CRISIS,
+    CRISIS_ALERT,
     PUSH_BACK,
     ENCOURAGE_OTHER_RELATIONSHIPS,
 ];

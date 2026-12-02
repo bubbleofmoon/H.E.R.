@@ -39,7 +39,7 @@ const CATEGORY_META: Record<RuleCategory, CategoryMeta> = {
   },
   triggered: {
     title: '按轮触发规则',
-    subtitle: '仅在当前轮来信命中检测条件时注入单轮指令，下一轮自动消退。',
+    subtitle: '仅在当前轮来信命中检测条件时注入单轮指令（并在开启危机通知时私聊管理员），下一轮自动消退。',
     badgeLabel: '按轮触发',
     badgeTone: 'accent',
     dangerCard: false,
