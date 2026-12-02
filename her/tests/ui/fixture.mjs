@@ -218,6 +218,38 @@ export async function withFixture(cli, action) {
       memory.prepare(
         "INSERT INTO memory (id, owner_type, owner_id, scope, kind, subject, content, tags, source, created_at) VALUES (1, 'session', ?, 'group', 'fact', 'fixture', 'Fixture seeded memory', 'fixture', 'manual', 1)",
       ).run(GROUP_KEY);
+      memory.exec(`
+        CREATE TABLE IF NOT EXISTS impression_cards (
+          id INTEGER PRIMARY KEY, person_id TEXT NOT NULL, scope TEXT NOT NULL,
+          active_version INTEGER, pending_version INTEGER, updated_at INTEGER NOT NULL,
+          UNIQUE(person_id, scope)
+        );
+        CREATE TABLE IF NOT EXISTS impression_card_versions (
+          id INTEGER PRIMARY KEY, card_id INTEGER NOT NULL REFERENCES impression_cards(id),
+          version INTEGER NOT NULL, summary TEXT NOT NULL,
+          provenance TEXT NOT NULL CHECK(provenance IN ('inference','owner_fact')),
+          status TEXT NOT NULL CHECK(status IN ('active','pending','superseded')),
+          created_at INTEGER NOT NULL, source_run TEXT, UNIQUE(card_id, version)
+        );
+        CREATE TABLE IF NOT EXISTS impression_card_evidence (
+          id INTEGER PRIMARY KEY, card_version_id INTEGER NOT NULL REFERENCES impression_card_versions(id),
+          conversation TEXT NOT NULL, scope TEXT NOT NULL, message_seq INTEGER,
+          quote TEXT NOT NULL, owner_fact INTEGER NOT NULL DEFAULT 0, superseded_by INTEGER,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS digest_token_usage (
+          day TEXT PRIMARY KEY, tokens_used INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+      `);
+      memory.prepare(
+        "INSERT INTO impression_cards (id, person_id, scope, active_version, pending_version, updated_at) VALUES (1, '5001', ?, 1, NULL, 1000)",
+      ).run(GROUP_KEY);
+      memory.prepare(
+        "INSERT INTO impression_card_versions (id, card_id, version, summary, provenance, status, created_at, source_run) VALUES (1, 1, 1, 'Fixture seeded impression card', 'inference', 'active', 1000, 'digest:fixture')",
+      ).run();
+      memory.prepare(
+        "INSERT INTO impression_card_evidence (id, card_version_id, conversation, scope, message_seq, quote, owner_fact, superseded_by, created_at) VALUES (1, 1, ?, 'group', 1, 'Fixture seeded quote', 0, NULL, 1000)",
+      ).run(GROUP_KEY);
     } finally {
       memory.close();
     }

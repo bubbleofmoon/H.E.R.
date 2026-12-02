@@ -7265,6 +7265,198 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn seam1_turn_engine_group_request_injects_visible_speaker_cards_hides_private_and_opens_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned()
+        }
+
+        let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console_port = console_listener.local_addr().unwrap().port();
+        let console_srv = tokio::spawn(async move {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), console_listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = read_http_body(&mut socket).await;
+            let body = "null";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_port = model_listener.local_addr().unwrap().port();
+        let model_srv = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            let c1 = json!({"id":"fake-seam1","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
+            let c2 = json!({"id":"fake-seam1","object":"chat.completion.chunk","model":"fake-m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":2,"total_tokens":20}});
+            let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+            let sse = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            requests.push(read_http_body(&mut socket).await);
+            socket.write_all(sse.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            requests
+        });
+
+        let fix = EngineFixture::new(
+            "seam1-cards-single-store",
+            "reserved2",
+            json!({
+                "consoleToken": "synthetic-console-token-seam1",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]},
+                "harness": {"model": "fake-m", "summaries": false},
+                "memory": {"enabled": true}
+            }),
+        );
+        std::fs::write(
+            fix.root.join("dependencies.json"),
+            json!({
+                "model": format!("http://127.0.0.1:{model_port}"),
+                "onebot": "http://127.0.0.1:1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(fix.root.join("config/harness-api-key"), "synthetic-api-key-seam1").unwrap();
+        let key = "group:42";
+        let token = crate::social_state::ensure_or_rotate(&fix.context, key, false).unwrap();
+        crate::conversation_state::update_raw(&fix.context, |state| {
+            state["conversations"][key]["unread"] = json!([
+                {"userId": 1100, "sender": "Alice", "text": "早上好", "time": 1000},
+                {"userId": 2200, "sender": "Bob", "text": "我也来了", "time": 2000}
+            ]);
+            Ok(())
+        })
+        .unwrap();
+        let cfg = fix.cfg();
+        {
+            let seed_store = crate::memory::open_store(&fix.context, &cfg).unwrap();
+            seed_store
+                .for_reader(key)
+                .save_card_version(&crate::memory::DigestCardWrite {
+                    person_id: "1100",
+                    scope: key,
+                    summary: "喜欢咖啡和Rust",
+                    provenance: "inference",
+                    pending: false,
+                    source_run: Some("seed-seam1"),
+                    clear_active: false,
+                    superseded_evidence_ids: &[],
+                    evidence: &[crate::memory::CardEvidenceInput {
+                        conversation: key.into(),
+                        scope: "group".into(),
+                        message_seq: Some(1),
+                        quote: "早上好".into(),
+                        owner_fact: false,
+                    }],
+                })
+                .unwrap();
+            seed_store
+                .for_reader("private:8808")
+                .save_card_version(&crate::memory::DigestCardWrite {
+                    person_id: "2200",
+                    scope: key,
+                    summary: "PRIVATE-LEAK-CARD-SECRET",
+                    provenance: "inference",
+                    pending: false,
+                    source_run: Some("seed-seam1"),
+                    clear_active: false,
+                    superseded_evidence_ids: &[],
+                    evidence: &[crate::memory::CardEvidenceInput {
+                        conversation: "private:8808".into(),
+                        scope: "private".into(),
+                        message_seq: Some(2),
+                        quote: "owner secret note".into(),
+                        owner_fact: false,
+                    }],
+                })
+                .unwrap();
+        }
+
+        let ctx = RuntimeContext::from_root(&fix.root)
+            .unwrap()
+            .with_console_port(console_port);
+        let probe = crate::memory::install_open_probe(&ctx);
+        let engine = TurnEngine::new(&ctx, &cfg, true).unwrap();
+        let outcome = engine
+            .run(TurnRequest {
+                key: key.into(),
+                reason: "atMention".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg: cfg.clone(),
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Reserved2 {
+                    harness_prompt: "wake".into(),
+                    cli_prompt: String::new(),
+                    cli_prompt_refs: vec![],
+                    self_identity: None,
+                    dispatch_token: Some(token),
+                    dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
+                    dispatch_wake: None,
+                    retries_remaining: Some(false),
+                },
+                cli_provider: None,
+            })
+            .await;
+
+        let _ = console_srv.await;
+        let requests = model_srv.await.unwrap();
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Completed { .. }),
+            "expected completed turn: {outcome:?}"
+        );
+        assert!(
+            requests[0].contains("【对群友的印象卡】") && requests[0].contains("喜欢咖啡和Rust"),
+            "group model request must inject visible speaker card: {}",
+            requests[0]
+        );
+        assert!(
+            !requests[0].contains("PRIVATE-LEAK-CARD-SECRET"),
+            "group model request must never leak private-evidence card: {}",
+            requests[0]
+        );
+        assert_eq!(
+            probe.opens(),
+            1,
+            "turn engine must reuse the single TurnMemoryStore across impression cards and briefing"
+        );
+    }
+
+    #[tokio::test]
     async fn reserved2_briefing_without_snapshot_preserves_spans_and_strips_cfg_on_replay() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

@@ -1,6 +1,6 @@
 //! The memory and digest group.
 
-use crate::settings::kinds::{FileRule, Integer, Switch};
+use crate::settings::kinds::{Choice, FileRule, Integer, Switch};
 use crate::settings::Setting;
 
 pub(crate) const RELATED_TOP_K: Setting = Setting {
@@ -71,6 +71,42 @@ pub(crate) const DIGEST_MAX_INPUT_CHARS: Setting = Setting {
     group: "memory and digest",
     label: "Digest input characters",
     hint: "Maximum characters included in a digest request.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const DIGEST_DAILY_TOKEN_CAP: Setting = Setting {
+    key: "memory.digest.dailyTokenCap",
+    pointer: "/memory/digest/dailyTokenCap",
+    kind: &Integer { min: 0, max: 10_000_000, default: Some(50_000), file: FileRule::Clamp },
+    applies: "live",
+    group: "memory and digest",
+    label: "Daily digest token cap",
+    hint: "Maximum prompt plus completion tokens the digest may spend per day. Zero pauses digest calls.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const CARDS_PRIVATE_APPROVAL: Setting = Setting {
+    key: "memory.cards.privateApproval",
+    pointer: "/memory/cards/privateApproval",
+    kind: &Choice { options: &["auto", "manual"], default: "auto" },
+    applies: "live",
+    group: "memory and digest",
+    label: "Owner private card approval",
+    hint: "Whether owner-private impression card rebuilds take effect automatically or wait for console approval.",
+    chat: false,
+    secret: false,
+};
+
+pub(crate) const CARDS_MAX_TOKENS: Setting = Setting {
+    key: "memory.cards.maxTokens",
+    pointer: "/memory/cards/maxTokens",
+    kind: &Integer { min: 50, max: 4000, default: Some(600), file: FileRule::Clamp },
+    applies: "live",
+    group: "memory and digest",
+    label: "Impression card token cap",
+    hint: "Estimated token cap per impression card; excess detail moves into linked notes.",
     chat: false,
     secret: false,
 };
@@ -149,6 +185,9 @@ pub(super) const SETTINGS: &[Setting] = &[
     AUTO_FLUSH_MAX_SESSIONS,
     AUTO_FLUSH_MIN_INTERVAL,
     DIGEST_MAX_INPUT_CHARS,
+    DIGEST_DAILY_TOKEN_CAP,
+    CARDS_PRIVATE_APPROVAL,
+    CARDS_MAX_TOKENS,
     LAYER_IDENTITY,
     LAYER_RELATIONSHIP,
     LAYER_CONVERSATION,

@@ -24,6 +24,116 @@ pub struct Reader<'a> {
 pub struct Admin<'a> {
     conn: &'a Connection,
     has_provenance: bool,
+    owner: Option<&'a str>,
+}
+
+/// An impression card header (`impression_cards` table).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImpressionCard {
+    pub id: i64,
+    pub person_id: String,
+    pub scope: String,
+    pub active_version: Option<i64>,
+    pub pending_version: Option<i64>,
+    pub updated_at: i64,
+}
+
+/// One immutable version of an impression card (`impression_card_versions` table).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImpressionCardVersion {
+    pub id: i64,
+    pub card_id: i64,
+    pub version: i64,
+    pub summary: String,
+    pub provenance: String,
+    pub status: String,
+    pub created_at: i64,
+    pub source_run: Option<String>,
+}
+
+/// One verbatim evidence quote linked to an impression card version (`impression_card_evidence` table).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImpressionCardEvidence {
+    pub id: i64,
+    pub card_version_id: i64,
+    pub conversation: String,
+    pub scope: String,
+    pub message_seq: Option<i64>,
+    pub quote: String,
+    pub owner_fact: bool,
+    pub superseded_by: Option<i64>,
+    pub created_at: i64,
+}
+
+/// An active impression card version paired with its evidence rows, returned only when every
+/// evidence row is visible to the reader.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisibleCard {
+    pub card: ImpressionCard,
+    pub version: ImpressionCardVersion,
+    pub evidence: Vec<ImpressionCardEvidence>,
+}
+
+/// Evidence row specification for creating a new card version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardEvidenceInput {
+    pub conversation: String,
+    pub scope: String,
+    pub message_seq: Option<i64>,
+    pub quote: String,
+    pub owner_fact: bool,
+}
+
+/// Input for writing or clearing one impression card inside a digest transaction.
+#[derive(Debug, Clone)]
+pub struct DigestCardWrite<'a> {
+    pub person_id: &'a str,
+    pub scope: &'a str,
+    pub summary: &'a str,
+    pub provenance: &'a str,
+    pub pending: bool,
+    pub source_run: Option<&'a str>,
+    pub evidence: &'a [CardEvidenceInput],
+    pub superseded_evidence_ids: &'a [i64],
+    pub clear_active: bool,
+}
+
+/// Console summary row for `GET /api/memory/people`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonCardSummary {
+    pub person_id: String,
+    pub scope: String,
+    pub active_version: Option<i64>,
+    pub pending_version: Option<i64>,
+    pub active_count: i64,
+    pub pending_count: i64,
+    pub version_count: i64,
+    pub summary: Option<String>,
+    pub provenance: Option<String>,
+    pub updated_at: i64,
+}
+
+/// A single version paired with all of its evidence rows for console history inspection.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardVersionWithEvidence {
+    pub version: ImpressionCardVersion,
+    pub evidence: Vec<ImpressionCardEvidence>,
+}
+
+/// Full read-only person card detail for `GET /api/memory/person`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonCardDetail {
+    pub card: ImpressionCard,
+    pub active: Option<CardVersionWithEvidence>,
+    pub pending: Option<CardVersionWithEvidence>,
+    pub versions: Vec<CardVersionWithEvidence>,
 }
 
 /// A memory a conversation writes; its owner is always the reader's conversation.
@@ -111,12 +221,236 @@ impl MemoryStore {
         Admin {
             conn: &self.conn,
             has_provenance: self.has_provenance,
+            owner: self.owner.as_deref(),
         }
     }
 
     /// Count one hit (`hits` +1, `last_used_at` updated) for each delivered memory ID.
     pub fn record_hits(&self, ids: &[i64]) -> rusqlite::Result<()> {
         super::record_hits(&self.conn, ids)
+    }
+
+    /// Total digest tokens recorded for civil day `day` (`YYYY-MM-DD`).
+    pub fn digest_token_usage(&self, day: &str) -> rusqlite::Result<i64> {
+        self.conn
+            .query_row(
+                "SELECT tokens_used FROM digest_token_usage WHERE day=?1",
+                [day],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(|v| v.unwrap_or(0))
+    }
+
+    /// Add `delta` tokens to `digest_token_usage` for civil day `day` and return the updated total.
+    pub fn add_digest_token_usage(&self, day: &str, delta: i64) -> rusqlite::Result<i64> {
+        let delta = delta.max(0);
+        let now = super::now_ms();
+        super::atomic(&self.conn, |conn| {
+            conn.execute(
+                "INSERT INTO digest_token_usage(day, tokens_used, updated_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(day) DO UPDATE SET
+                   tokens_used = digest_token_usage.tokens_used + excluded.tokens_used,
+                   updated_at = excluded.updated_at",
+                params![day, delta, now],
+            )?;
+            conn.query_row(
+                "SELECT tokens_used FROM digest_token_usage WHERE day=?1",
+                [day],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// Owner correction on an impression card: writes an `owner_fact` version superseding any
+    /// matching prior inference entry without deleting history. Subsequent digest rebuilds must
+    /// preserve `owner_fact` entries verbatim.
+    pub fn correct_card_line(
+        &self,
+        person_id: &str,
+        scope: &str,
+        old_line: Option<&str>,
+        new_line: &str,
+        source_run: Option<&str>,
+    ) -> rusqlite::Result<VisibleCard> {
+        let new_line = new_line.trim();
+        if new_line.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "correction line cannot be empty".into(),
+            ));
+        }
+        let owner_fallback = self.owner.as_deref();
+        super::atomic(&self.conn, |conn| {
+            let now = super::now_ms();
+            let existing = load_card_header(conn, person_id, scope)?;
+            let old_trimmed = old_line.map(str::trim).filter(|s| !s.is_empty());
+
+            let (prev_active, prev_evidence) = match &existing {
+                Some(card) if card.active_version.is_some() => {
+                    let ver_num = card.active_version.unwrap_or(0);
+                    let ver = load_card_version_by_num(conn, card.id, ver_num)?;
+                    let ev = match &ver {
+                        Some(v) => load_version_evidence(conn, v.id)?,
+                        None => Vec::new(),
+                    };
+                    (ver, ev)
+                }
+                _ => (None, Vec::new()),
+            };
+
+            let mut lines: Vec<String> = prev_active
+                .as_ref()
+                .map(|v| {
+                    v.summary
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut replaced = false;
+            if let Some(target) = old_trimmed {
+                for line in &mut lines {
+                    if line == target {
+                        *line = new_line.to_string();
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    if let Some(line) = lines.iter_mut().find(|l| l.contains(target)) {
+                        *line = new_line.to_string();
+                        replaced = true;
+                    }
+                }
+            }
+            if !replaced && !lines.iter().any(|l| l == new_line) {
+                lines.push(new_line.to_string());
+            } else {
+                // Deduplicate identical lines while preserving order.
+                let mut seen = std::collections::HashSet::new();
+                lines.retain(|l| seen.insert(l.clone()));
+            }
+            let summary = lines.join("\n");
+
+            let card_id = match existing {
+                Some(ref card) => card.id,
+                None => {
+                    conn.execute(
+                        "INSERT INTO impression_cards(person_id, scope, active_version, pending_version, updated_at)
+                         VALUES(?1, ?2, NULL, NULL, ?3)",
+                        params![person_id, scope, now],
+                    )?;
+                    conn.last_insert_rowid()
+                }
+            };
+            let next_version: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM impression_card_versions WHERE card_id=?1",
+                [card_id],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "UPDATE impression_card_versions SET status='superseded' WHERE card_id=?1 AND status='active'",
+                [card_id],
+            )?;
+            conn.execute(
+                "INSERT INTO impression_card_versions(card_id, version, summary, provenance, status, created_at, source_run)
+                 VALUES(?1, ?2, ?3, 'owner_fact', 'active', ?4, ?5)",
+                params![card_id, next_version, summary, now, source_run],
+            )?;
+            let new_version_id = conn.last_insert_rowid();
+
+            let (ev_conv, ev_scope) = if scope.starts_with("private:") {
+                (scope.to_string(), "private".to_string())
+            } else if scope.starts_with("group:") {
+                (scope.to_string(), "group".to_string())
+            } else if scope == "private" {
+                (
+                    owner_fallback.unwrap_or("private:owner").to_string(),
+                    "private".to_string(),
+                )
+            } else {
+                (scope.to_string(), "group".to_string())
+            };
+
+            let mut superseded_old_ids = Vec::new();
+            for ev in &prev_evidence {
+                if ev.superseded_by.is_some() {
+                    continue;
+                }
+                let matches_target = old_trimmed.is_some_and(|t| {
+                    ev.quote.trim() == t
+                        || t.contains(ev.quote.trim())
+                        || ev.quote.trim().contains(t)
+                });
+                if matches_target {
+                    superseded_old_ids.push(ev.id);
+                    continue;
+                }
+                conn.execute(
+                    "INSERT INTO impression_card_evidence(card_version_id, conversation, scope, message_seq, quote, owner_fact, superseded_by, created_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+                    params![
+                        new_version_id,
+                        ev.conversation,
+                        ev.scope,
+                        ev.message_seq,
+                        ev.quote,
+                        i64::from(ev.owner_fact),
+                        ev.created_at,
+                    ],
+                )?;
+            }
+
+            conn.execute(
+                "INSERT INTO impression_card_evidence(card_version_id, conversation, scope, message_seq, quote, owner_fact, superseded_by, created_at)
+                 VALUES(?1, ?2, ?3, NULL, ?4, 1, NULL, ?5)",
+                params![new_version_id, ev_conv, ev_scope, new_line, now],
+            )?;
+            let new_ev_id = conn.last_insert_rowid();
+
+            for old_ev_id in superseded_old_ids {
+                conn.execute(
+                    "UPDATE impression_card_evidence SET superseded_by=?1 WHERE id=?2",
+                    params![new_ev_id, old_ev_id],
+                )?;
+            }
+
+            conn.execute(
+                "UPDATE impression_cards SET active_version=?1, updated_at=?2 WHERE id=?3",
+                params![next_version, now, card_id],
+            )?;
+            super::audit(
+                conn,
+                "owner",
+                "correct-card",
+                None,
+                Some(&format!("{person_id}@{scope}")),
+            )?;
+
+            load_visible_card_for_version(conn, card_id, new_version_id)
+        })
+    }
+
+    /// List all cards belonging to `scope` (with active & pending versions) for digest verification
+    /// and rebuilding.
+    pub fn cards_in_scope(&self, scope: &str) -> rusqlite::Result<Vec<PersonCardDetail>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, person_id, scope, active_version, pending_version, updated_at
+             FROM impression_cards WHERE scope=?1 ORDER BY person_id ASC",
+        )?;
+        let cards: Vec<ImpressionCard> = stmt
+            .query_map([scope], read_card_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::with_capacity(cards.len());
+        for card in cards {
+            if let Some(detail) = load_card_detail(&self.conn, card)? {
+                out.push(detail);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -340,6 +674,19 @@ impl Reader<'_> {
         replies: (i64, i64),
         memories: &[NewMemory<'_>],
     ) -> rusqlite::Result<Option<Vec<UpsertOutcome>>> {
+        self.write_digest_with_cards(space, expected, through, replies, memories, &[])
+    }
+
+    /// Atomically write a digest's memories, impression card updates, and cursor advance in one transaction.
+    pub fn write_digest_with_cards(
+        &self,
+        space: &str,
+        expected: i64,
+        through: i64,
+        replies: (i64, i64),
+        memories: &[NewMemory<'_>],
+        cards: &[DigestCardWrite<'_>],
+    ) -> rusqlite::Result<Option<Vec<UpsertOutcome>>> {
         super::atomic(self.conn, |conn| {
             use rusqlite::OptionalExtension;
             let current: Option<i64> = conn
@@ -356,12 +703,99 @@ impl Reader<'_> {
             for memory in memories {
                 written.push(self.write(memory)?);
             }
+            for card in cards {
+                write_card_version_tx(conn, card)?;
+            }
             conn.execute("INSERT INTO digest_cursor(conversation,space,through_seq,updated_at,replies_ms,replies_seq,failed_at) VALUES(?1,?2,?3,?4,?5,?6,0)
                 ON CONFLICT(conversation,space) DO UPDATE SET through_seq=excluded.through_seq, updated_at=excluded.updated_at,
                 replies_ms=excluded.replies_ms, replies_seq=excluded.replies_seq, failed_at=0",
                 rusqlite::params![self.key, space, through, super::now_ms(), replies.0, replies.1])?;
             Ok(Some(written))
         })
+    }
+
+    /// Persist one impression card version (or clear active version when `clear_active` is set).
+    pub fn save_card_version(
+        &self,
+        write: &DigestCardWrite<'_>,
+    ) -> rusqlite::Result<Option<VisibleCard>> {
+        super::atomic(self.conn, |conn| write_card_version_tx(conn, write))
+    }
+
+    /// All active impression cards visible to this reader under the intersection visibility rule
+    /// (every active evidence row linked to the card version must be visible to this reader, and
+    /// private evidence is strictly hidden from non-owner readers).
+    pub fn visible_cards(&self) -> rusqlite::Result<Vec<VisibleCard>> {
+        let scope_acl = super::resolve_reader_scope(self.conn, &self.key, self.is_owner)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.person_id, c.scope, c.active_version, c.pending_version, c.updated_at,
+                    v.id, v.card_id, v.version, v.summary, v.provenance, v.status, v.created_at, v.source_run
+             FROM impression_cards c
+             JOIN impression_card_versions v
+               ON v.card_id = c.id AND v.version = c.active_version AND v.status = 'active'
+             ORDER BY (c.scope = ?1) DESC, c.updated_at DESC, c.id ASC",
+        )?;
+        let candidates: Vec<(ImpressionCard, ImpressionCardVersion)> = stmt
+            .query_map([&self.key], |r| {
+                Ok((read_card_row_offset(r, 0)?, read_version_row_offset(r, 6)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut visible = Vec::new();
+        for (card, version) in candidates {
+            let evidence = load_version_evidence(self.conn, version.id)?;
+            if is_card_visible_to_reader(&self.key, self.is_owner, &scope_acl, &card, &evidence) {
+                visible.push(VisibleCard {
+                    card,
+                    version,
+                    evidence,
+                });
+            }
+        }
+        Ok(visible)
+    }
+
+    /// Active visible impression card for `person_id` (optionally matching `scope`), strictly
+    /// enforcing the intersection visibility rule.
+    pub fn visible_card_for_person(
+        &self,
+        person_id: &str,
+        scope: Option<&str>,
+    ) -> rusqlite::Result<Option<VisibleCard>> {
+        let mut cards = self.visible_cards_for_people(&[person_id], scope, 1)?;
+        Ok(cards.pop())
+    }
+
+    /// Active visible impression cards for the given `person_ids` in speaker priority order, up to
+    /// `limit`, strictly enforcing the intersection visibility rule.
+    pub fn visible_cards_for_people(
+        &self,
+        person_ids: &[&str],
+        scope: Option<&str>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<VisibleCard>> {
+        if person_ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let all_visible = self.visible_cards()?;
+        let mut out = Vec::new();
+        let mut seen_people = std::collections::HashSet::new();
+        for &pid in person_ids {
+            if out.len() >= limit {
+                break;
+            }
+            if !seen_people.insert(pid) {
+                continue;
+            }
+            // `visible_cards()` orders `c.scope = self.key` first, then `updated_at DESC`.
+            if let Some(found) = all_visible
+                .iter()
+                .find(|vc| vc.card.person_id == pid && scope.is_none_or(|s| vc.card.scope == s))
+            {
+                out.push(found.clone());
+            }
+        }
+        Ok(out)
     }
 
     /// Record that a digest's model call or answer failed now; its progress stays as it was.
@@ -447,6 +881,496 @@ impl Admin<'_> {
             super::archive_memory(conn, id, archived, actor)
         })
     }
+
+    /// Read-only list of all impression cards across scopes for the console memory view.
+    pub fn list_people_cards(
+        &self,
+        scope_filter: Option<&str>,
+    ) -> rusqlite::Result<Vec<PersonCardSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.person_id, c.scope, c.active_version, c.pending_version, c.updated_at,
+                    (SELECT COUNT(*) FROM impression_card_versions v WHERE v.card_id = c.id),
+                    (SELECT COUNT(*) FROM impression_card_versions v WHERE v.card_id = c.id AND v.status = 'active'),
+                    (SELECT COUNT(*) FROM impression_card_versions v WHERE v.card_id = c.id AND v.status = 'pending'),
+                    av.summary, av.provenance
+             FROM impression_cards c
+             LEFT JOIN impression_card_versions av
+               ON av.card_id = c.id AND av.version = c.active_version AND av.status = 'active'
+             ORDER BY c.updated_at DESC, c.person_id ASC, c.scope ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PersonCardSummary {
+                person_id: r.get(1)?,
+                scope: r.get(2)?,
+                active_version: r.get(3)?,
+                pending_version: r.get(4)?,
+                version_count: r.get(6)?,
+                active_count: r.get(7)?,
+                pending_count: r.get(8)?,
+                summary: r.get(9)?,
+                provenance: r.get(10)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let item = row?;
+            if scope_filter.is_none_or(|s| item.scope == s) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Full read-only detail of one `(person_id, scope)` card: header, active/pending versions,
+    /// full version history, and linked verbatim evidence quotes.
+    pub fn person_card_detail(
+        &self,
+        person_id: &str,
+        scope: &str,
+    ) -> rusqlite::Result<Option<PersonCardDetail>> {
+        let Some(card) = load_card_header(self.conn, person_id, scope)? else {
+            return Ok(None);
+        };
+        load_card_detail(self.conn, card)
+    }
+
+    /// Approve or reject the current `pending` version of an impression card.
+    pub fn approve_pending_card(
+        &self,
+        person_id: &str,
+        scope: &str,
+        approve: bool,
+    ) -> rusqlite::Result<Option<PersonCardDetail>> {
+        let _ = self.owner;
+        super::atomic(self.conn, |conn| {
+            let Some(card) = load_card_header(conn, person_id, scope)? else {
+                return Ok(None);
+            };
+            let Some(pending_ver) = card.pending_version else {
+                return Ok(None);
+            };
+            let Some(pending_row) = load_card_version_by_num(conn, card.id, pending_ver)? else {
+                return Ok(None);
+            };
+            let now = super::now_ms();
+            if approve {
+                // Carry forward any owner_fact lines from the active version that aren't already in pending.
+                let active_owner_facts: Vec<ImpressionCardEvidence> = match card.active_version {
+                    Some(av) => match load_card_version_by_num(conn, card.id, av)? {
+                        Some(v) => load_version_evidence(conn, v.id)?
+                            .into_iter()
+                            .filter(|e| e.owner_fact && e.superseded_by.is_none())
+                            .collect(),
+                        None => Vec::new(),
+                    },
+                    None => Vec::new(),
+                };
+                let pending_ev = load_version_evidence(conn, pending_row.id)?;
+                let missing_facts: Vec<ImpressionCardEvidence> = active_owner_facts
+                    .into_iter()
+                    .filter(|fact| {
+                        !pending_ev
+                            .iter()
+                            .any(|e| e.owner_fact && e.quote.trim() == fact.quote.trim())
+                    })
+                    .collect();
+                if missing_facts.is_empty() {
+                    conn.execute(
+                        "UPDATE impression_card_versions SET status='superseded' WHERE card_id=?1 AND status='active'",
+                        [card.id],
+                    )?;
+                    conn.execute(
+                        "UPDATE impression_card_versions SET status='active' WHERE id=?1",
+                        [pending_row.id],
+                    )?;
+                    conn.execute(
+                        "UPDATE impression_cards SET active_version=?1, pending_version=NULL, updated_at=?2 WHERE id=?3",
+                        params![pending_ver, now, card.id],
+                    )?;
+                } else {
+                    let mut lines: Vec<String> = pending_row
+                        .summary
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    for fact in &missing_facts {
+                        let q = fact.quote.trim();
+                        if !q.is_empty() && !lines.iter().any(|l| l == q) {
+                            lines.push(q.to_string());
+                        }
+                    }
+                    let merged_summary = lines.join("\n");
+                    let next_ver: i64 = conn.query_row(
+                        "SELECT COALESCE(MAX(version), 0) + 1 FROM impression_card_versions WHERE card_id=?1",
+                        [card.id],
+                        |r| r.get(0),
+                    )?;
+                    conn.execute(
+                        "UPDATE impression_card_versions SET status='superseded' WHERE card_id=?1 AND status IN ('active','pending')",
+                        [card.id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO impression_card_versions(card_id, version, summary, provenance, status, created_at, source_run)
+                         VALUES(?1, ?2, ?3, ?4, 'active', ?5, ?6)",
+                        params![
+                            card.id,
+                            next_ver,
+                            merged_summary,
+                            pending_row.provenance,
+                            now,
+                            pending_row.source_run,
+                        ],
+                    )?;
+                    let new_ver_id = conn.last_insert_rowid();
+                    for ev in pending_ev.into_iter().chain(missing_facts) {
+                        conn.execute(
+                            "INSERT INTO impression_card_evidence(card_version_id, conversation, scope, message_seq, quote, owner_fact, superseded_by, created_at)
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+                            params![
+                                new_ver_id,
+                                ev.conversation,
+                                ev.scope,
+                                ev.message_seq,
+                                ev.quote,
+                                i64::from(ev.owner_fact),
+                                ev.created_at,
+                            ],
+                        )?;
+                    }
+                    conn.execute(
+                        "UPDATE impression_cards SET active_version=?1, pending_version=NULL, updated_at=?2 WHERE id=?3",
+                        params![next_ver, now, card.id],
+                    )?;
+                }
+                super::audit(
+                    conn,
+                    "console",
+                    "approve-card",
+                    None,
+                    Some(&format!("{person_id}@{scope}")),
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE impression_card_versions SET status='superseded' WHERE id=?1",
+                    [pending_row.id],
+                )?;
+                conn.execute(
+                    "UPDATE impression_cards SET pending_version=NULL, updated_at=?1 WHERE id=?2",
+                    params![now, card.id],
+                )?;
+                super::audit(
+                    conn,
+                    "console",
+                    "reject-card",
+                    None,
+                    Some(&format!("{person_id}@{scope}")),
+                )?;
+            }
+            let updated_card = load_card_header(conn, person_id, scope)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            load_card_detail(conn, updated_card)
+        })
+    }
+}
+
+fn read_card_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ImpressionCard> {
+    read_card_row_offset(r, 0)
+}
+
+fn read_card_row_offset(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<ImpressionCard> {
+    Ok(ImpressionCard {
+        id: r.get(off)?,
+        person_id: r.get(off + 1)?,
+        scope: r.get(off + 2)?,
+        active_version: r.get(off + 3)?,
+        pending_version: r.get(off + 4)?,
+        updated_at: r.get(off + 5)?,
+    })
+}
+
+fn read_version_row_offset(
+    r: &rusqlite::Row<'_>,
+    off: usize,
+) -> rusqlite::Result<ImpressionCardVersion> {
+    Ok(ImpressionCardVersion {
+        id: r.get(off)?,
+        card_id: r.get(off + 1)?,
+        version: r.get(off + 2)?,
+        summary: r.get(off + 3)?,
+        provenance: r.get(off + 4)?,
+        status: r.get(off + 5)?,
+        created_at: r.get(off + 6)?,
+        source_run: r.get(off + 7)?,
+    })
+}
+
+fn read_evidence_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ImpressionCardEvidence> {
+    Ok(ImpressionCardEvidence {
+        id: r.get(0)?,
+        card_version_id: r.get(1)?,
+        conversation: r.get(2)?,
+        scope: r.get(3)?,
+        message_seq: r.get(4)?,
+        quote: r.get(5)?,
+        owner_fact: r.get::<_, i64>(6)? != 0,
+        superseded_by: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
+fn load_card_header(
+    conn: &Connection,
+    person_id: &str,
+    scope: &str,
+) -> rusqlite::Result<Option<ImpressionCard>> {
+    conn.query_row(
+        "SELECT id, person_id, scope, active_version, pending_version, updated_at
+         FROM impression_cards WHERE person_id=?1 AND scope=?2",
+        params![person_id, scope],
+        read_card_row,
+    )
+    .optional()
+}
+
+fn load_card_version_by_num(
+    conn: &Connection,
+    card_id: i64,
+    version: i64,
+) -> rusqlite::Result<Option<ImpressionCardVersion>> {
+    conn.query_row(
+        "SELECT id, card_id, version, summary, provenance, status, created_at, source_run
+         FROM impression_card_versions WHERE card_id=?1 AND version=?2",
+        params![card_id, version],
+        |r| read_version_row_offset(r, 0),
+    )
+    .optional()
+}
+
+fn load_version_evidence(
+    conn: &Connection,
+    version_id: i64,
+) -> rusqlite::Result<Vec<ImpressionCardEvidence>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, card_version_id, conversation, scope, message_seq, quote, owner_fact, superseded_by, created_at
+         FROM impression_card_evidence WHERE card_version_id=?1 ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map([version_id], read_evidence_row)?
+        .collect::<rusqlite::Result<Vec<_>>>();
+    rows
+}
+
+fn load_visible_card_for_version(
+    conn: &Connection,
+    card_id: i64,
+    version_id: i64,
+) -> rusqlite::Result<VisibleCard> {
+    let card = conn.query_row(
+        "SELECT id, person_id, scope, active_version, pending_version, updated_at
+         FROM impression_cards WHERE id=?1",
+        [card_id],
+        read_card_row,
+    )?;
+    let version = conn.query_row(
+        "SELECT id, card_id, version, summary, provenance, status, created_at, source_run
+         FROM impression_card_versions WHERE id=?1",
+        [version_id],
+        |r| read_version_row_offset(r, 0),
+    )?;
+    let evidence = load_version_evidence(conn, version_id)?;
+    Ok(VisibleCard {
+        card,
+        version,
+        evidence,
+    })
+}
+
+fn load_card_detail(
+    conn: &Connection,
+    card: ImpressionCard,
+) -> rusqlite::Result<Option<PersonCardDetail>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, card_id, version, summary, provenance, status, created_at, source_run
+         FROM impression_card_versions WHERE card_id=?1 ORDER BY version DESC",
+    )?;
+    let vers: Vec<ImpressionCardVersion> = stmt
+        .query_map([card.id], |r| read_version_row_offset(r, 0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut versions = Vec::with_capacity(vers.len());
+    let mut active = None;
+    let mut pending = None;
+    for ver in vers {
+        let evidence = load_version_evidence(conn, ver.id)?;
+        let item = CardVersionWithEvidence {
+            version: ver,
+            evidence,
+        };
+        if card.active_version == Some(item.version.version) && item.version.status == "active" {
+            active = Some(item.clone());
+        }
+        if card.pending_version == Some(item.version.version) && item.version.status == "pending" {
+            pending = Some(item.clone());
+        }
+        versions.push(item);
+    }
+    Ok(Some(PersonCardDetail {
+        card,
+        active,
+        pending,
+        versions,
+    }))
+}
+
+fn is_evidence_visible(
+    reader_key: &str,
+    is_owner: bool,
+    scope_acl: &super::ReaderScope,
+    conversation: &str,
+    ev_scope: &str,
+) -> bool {
+    if !is_owner && ev_scope == "private" && conversation != reader_key {
+        return false;
+    }
+    scope_acl.allow_all || scope_acl.ids.iter().any(|id| id == conversation)
+}
+
+fn is_card_visible_to_reader(
+    reader_key: &str,
+    is_owner: bool,
+    scope_acl: &super::ReaderScope,
+    card: &ImpressionCard,
+    evidence: &[ImpressionCardEvidence],
+) -> bool {
+    if card.scope.starts_with("private:") {
+        if !is_evidence_visible(reader_key, is_owner, scope_acl, &card.scope, "private") {
+            return false;
+        }
+    } else if card.scope.starts_with("group:") {
+        if !is_evidence_visible(reader_key, is_owner, scope_acl, &card.scope, "group") {
+            return false;
+        }
+    } else if card.scope == "private" && !is_owner {
+        let has_active_ev = evidence.iter().any(|ev| ev.superseded_by.is_none());
+        if !has_active_ev {
+            return false;
+        }
+    }
+
+    evidence
+        .iter()
+        .filter(|ev| ev.superseded_by.is_none())
+        .all(|ev| is_evidence_visible(reader_key, is_owner, scope_acl, &ev.conversation, &ev.scope))
+}
+
+fn write_card_version_tx(
+    conn: &Connection,
+    write: &DigestCardWrite<'_>,
+) -> rusqlite::Result<Option<VisibleCard>> {
+    let now = super::now_ms();
+    let existing = load_card_header(conn, write.person_id, write.scope)?;
+    if write.clear_active {
+        let Some(card) = existing else {
+            return Ok(None);
+        };
+        if let Some(av) = card.active_version {
+            if let Some(ver) = load_card_version_by_num(conn, card.id, av)? {
+                conn.execute(
+                    "UPDATE impression_card_versions SET status='superseded' WHERE id=?1",
+                    [ver.id],
+                )?;
+            }
+        }
+        for &ev_id in write.superseded_evidence_ids {
+            conn.execute(
+                "UPDATE impression_card_evidence SET superseded_by=0 WHERE id=?1 AND owner_fact=0 AND superseded_by IS NULL",
+                [ev_id],
+            )?;
+        }
+        conn.execute(
+            "UPDATE impression_cards SET active_version=NULL, updated_at=?1 WHERE id=?2",
+            params![now, card.id],
+        )?;
+        return Ok(None);
+    }
+
+    let card_id = match existing {
+        Some(card) => card.id,
+        None => {
+            conn.execute(
+                "INSERT INTO impression_cards(person_id, scope, active_version, pending_version, updated_at)
+                 VALUES(?1, ?2, NULL, NULL, ?3)",
+                params![write.person_id, write.scope, now],
+            )?;
+            conn.last_insert_rowid()
+        }
+    };
+    let next_version: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) + 1 FROM impression_card_versions WHERE card_id=?1",
+        [card_id],
+        |r| r.get(0),
+    )?;
+    let status = if write.pending { "pending" } else { "active" };
+    if write.pending {
+        conn.execute(
+            "UPDATE impression_card_versions SET status='superseded' WHERE card_id=?1 AND status='pending'",
+            [card_id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE impression_card_versions SET status='superseded' WHERE card_id=?1 AND status='active'",
+            [card_id],
+        )?;
+    }
+    conn.execute(
+        "INSERT INTO impression_card_versions(card_id, version, summary, provenance, status, created_at, source_run)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            card_id,
+            next_version,
+            write.summary,
+            write.provenance,
+            status,
+            now,
+            write.source_run,
+        ],
+    )?;
+    let version_id = conn.last_insert_rowid();
+    for ev in write.evidence {
+        conn.execute(
+            "INSERT INTO impression_card_evidence(card_version_id, conversation, scope, message_seq, quote, owner_fact, superseded_by, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+            params![
+                version_id,
+                ev.conversation,
+                ev.scope,
+                ev.message_seq,
+                ev.quote,
+                i64::from(ev.owner_fact),
+                now,
+            ],
+        )?;
+    }
+    for &ev_id in write.superseded_evidence_ids {
+        conn.execute(
+            "UPDATE impression_card_evidence SET superseded_by=?1 WHERE id=?2 AND owner_fact=0 AND superseded_by IS NULL",
+            params![version_id, ev_id],
+        )?;
+    }
+    if write.pending {
+        conn.execute(
+            "UPDATE impression_cards SET pending_version=?1, updated_at=?2 WHERE id=?3",
+            params![next_version, now, card_id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE impression_cards SET active_version=?1, updated_at=?2 WHERE id=?3",
+            params![next_version, now, card_id],
+        )?;
+    }
+    load_visible_card_for_version(conn, card_id, version_id).map(Some)
 }
 
 #[cfg(test)]
@@ -897,5 +1821,272 @@ mod tests {
             "undelivered memory hit must remain zero"
         );
         assert!(hit_second.last_used_at.is_none());
+    }
+
+    #[test]
+    fn impression_card_intersection_visibility_hides_card_with_any_private_evidence_from_groups() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), Some(OWNER.into()))
+                .unwrap();
+        store
+            .admin()
+            .grant("session", "group:7", "*", "*", "read", "fixture")
+            .unwrap();
+
+        // Card A in group:1 with purely group:1 evidence -> visible to group:1, group:7 (wildcard), and owner; hidden from group:3.
+        store
+            .for_reader("group:1")
+            .save_card_version(&DigestCardWrite {
+                person_id: "1001",
+                scope: "group:1",
+                summary: "喜欢打羽毛球",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[CardEvidenceInput {
+                    conversation: "group:1".into(),
+                    scope: "group".into(),
+                    message_seq: Some(10),
+                    quote: "周末打羽毛球".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+
+        // Card B in group:1 with BOTH group:1 evidence AND private:9 evidence -> suppressed in group:1 AND group:7 (even with wildcard!), visible ONLY to owner!
+        store
+            .for_reader("group:1")
+            .save_card_version(&DigestCardWrite {
+                person_id: "1002",
+                scope: "group:1",
+                summary: "私下提到想辞职",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[
+                    CardEvidenceInput {
+                        conversation: "group:1".into(),
+                        scope: "group".into(),
+                        message_seq: Some(11),
+                        quote: "今天好累".into(),
+                        owner_fact: false,
+                    },
+                    CardEvidenceInput {
+                        conversation: OWNER.into(),
+                        scope: "private".into(),
+                        message_seq: Some(4),
+                        quote: "他私下跟我说想辞职".into(),
+                        owner_fact: false,
+                    },
+                ],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+
+        let g1 = store.for_reader("group:1").visible_cards().unwrap();
+        assert_eq!(g1.len(), 1);
+        assert_eq!(g1[0].card.person_id, "1001");
+
+        let g7 = store.for_reader("group:7").visible_cards().unwrap();
+        assert_eq!(
+            g7.len(),
+            1,
+            "wildcard group must never see private-evidence card"
+        );
+        assert_eq!(g7[0].card.person_id, "1001");
+
+        let g3 = store.for_reader("group:3").visible_cards().unwrap();
+        assert!(g3.is_empty(), "ungranted group cannot see group:1 card");
+
+        let owner_cards = store.for_reader(OWNER).visible_cards().unwrap();
+        assert_eq!(owner_cards.len(), 2, "owner sees all visible cards");
+    }
+
+    #[test]
+    fn impression_card_owner_correction_creates_owner_fact_without_deleting_prior_inference() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), Some(OWNER.into()))
+                .unwrap();
+        store
+            .for_reader("group:1")
+            .save_card_version(&DigestCardWrite {
+                person_id: "1001",
+                scope: "group:1",
+                summary: "喜欢喝黑咖啡\n周末常去爬山",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[
+                    CardEvidenceInput {
+                        conversation: "group:1".into(),
+                        scope: "group".into(),
+                        message_seq: Some(1),
+                        quote: "喜欢喝黑咖啡".into(),
+                        owner_fact: false,
+                    },
+                    CardEvidenceInput {
+                        conversation: "group:1".into(),
+                        scope: "group".into(),
+                        message_seq: Some(2),
+                        quote: "周末常去爬山".into(),
+                        owner_fact: false,
+                    },
+                ],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+
+        let corrected = store
+            .correct_card_line(
+                "1001",
+                "group:1",
+                Some("喜欢喝黑咖啡"),
+                "其实只喝拿铁，不喝黑咖啡",
+                Some("owner:console"),
+            )
+            .unwrap();
+        assert_eq!(corrected.version.version, 2);
+        assert_eq!(corrected.version.provenance, "owner_fact");
+        assert_eq!(corrected.version.status, "active");
+        assert_eq!(
+            corrected.version.summary,
+            "其实只喝拿铁，不喝黑咖啡\n周末常去爬山"
+        );
+        assert!(corrected
+            .evidence
+            .iter()
+            .any(|e| e.owner_fact && e.quote == "其实只喝拿铁，不喝黑咖啡"));
+
+        let detail = store
+            .admin()
+            .person_card_detail("1001", "group:1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.versions.len(),
+            2,
+            "prior inference version must be preserved"
+        );
+        let v1 = detail
+            .versions
+            .iter()
+            .find(|v| v.version.version == 1)
+            .unwrap();
+        assert_eq!(v1.version.status, "superseded");
+        assert_eq!(v1.version.provenance, "inference");
+        assert!(
+            v1.evidence
+                .iter()
+                .any(|e| e.quote == "喜欢喝黑咖啡" && e.superseded_by.is_some()),
+            "prior inference evidence must be marked superseded_by without deletion: {:?}",
+            v1.evidence
+        );
+    }
+
+    #[test]
+    fn impression_card_pending_approval_and_rejection_preserve_active_and_owner_facts() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), Some(OWNER.into()))
+                .unwrap();
+        store
+            .correct_card_line("9", OWNER, None, "对芒果过敏", Some("owner:console"))
+            .unwrap();
+
+        // Pending update arrives via digest (manual approval).
+        store
+            .for_reader(OWNER)
+            .save_card_version(&DigestCardWrite {
+                person_id: "9",
+                scope: OWNER,
+                summary: "对芒果过敏\n最近在学 Rust",
+                provenance: "inference",
+                pending: true,
+                source_run: Some("digest:2"),
+                evidence: &[
+                    CardEvidenceInput {
+                        conversation: OWNER.into(),
+                        scope: "private".into(),
+                        message_seq: None,
+                        quote: "对芒果过敏".into(),
+                        owner_fact: true,
+                    },
+                    CardEvidenceInput {
+                        conversation: OWNER.into(),
+                        scope: "private".into(),
+                        message_seq: Some(8),
+                        quote: "今天在学 Rust".into(),
+                        owner_fact: false,
+                    },
+                ],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+
+        let active_before = store
+            .for_reader(OWNER)
+            .visible_card_for_person("9", Some(OWNER))
+            .unwrap()
+            .unwrap();
+        assert_eq!(active_before.version.version, 1);
+        assert_eq!(active_before.version.summary, "对芒果过敏");
+
+        // Approve promotes pending to active.
+        let detail = store
+            .admin()
+            .approve_pending_card("9", OWNER, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.card.active_version, Some(2));
+        assert_eq!(detail.card.pending_version, None);
+
+        // Next pending update rejected leaves active unchanged.
+        store
+            .for_reader(OWNER)
+            .save_card_version(&DigestCardWrite {
+                person_id: "9",
+                scope: OWNER,
+                summary: "对芒果过敏\n错误的推测",
+                provenance: "inference",
+                pending: true,
+                source_run: Some("digest:3"),
+                evidence: &[CardEvidenceInput {
+                    conversation: OWNER.into(),
+                    scope: "private".into(),
+                    message_seq: Some(9),
+                    quote: "推测".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        let after_reject = store
+            .admin()
+            .approve_pending_card("9", OWNER, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_reject.card.active_version, Some(2));
+        assert_eq!(after_reject.card.pending_version, None);
+    }
+
+    #[test]
+    fn digest_token_usage_tracks_per_day_totals() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), None).unwrap();
+        assert_eq!(store.digest_token_usage("2026-12-01").unwrap(), 0);
+        assert_eq!(
+            store.add_digest_token_usage("2026-12-01", 1200).unwrap(),
+            1200
+        );
+        assert_eq!(
+            store.add_digest_token_usage("2026-12-01", 800).unwrap(),
+            2000
+        );
+        assert_eq!(store.digest_token_usage("2026-12-02").unwrap(), 0);
     }
 }

@@ -55,6 +55,11 @@ pub(crate) trait OneShot: Send + Sync {
     /// One completion: the `system` text (left out when empty), then the user `input`.
     fn complete(&self, system: &str, input: &str) -> Result<String, ModelError>;
 
+    /// One completion returning `(answer, prompt_plus_completion_tokens)`.
+    fn complete_with_usage(&self, system: &str, input: &str) -> Result<(String, u64), ModelError> {
+        self.complete(system, input).map(|text| (text, 0))
+    }
+
     /// One completion returning the classified `Failure` (preserving `errorCode`) on miss.
     fn complete_failure(&self, system: &str, input: &str) -> Result<String, Failure> {
         self.complete(system, input)
@@ -118,6 +123,10 @@ impl OneShot for NormalizedTestModel {
         // Keep raw `complete` passthrough for direct `Digest::run_conversation` unit fixtures
         // (`session_rotation/tests.rs` distinguishes `DigestError::Output("refusal-or-error")`).
         self.0.complete(system, input)
+    }
+
+    fn complete_with_usage(&self, system: &str, input: &str) -> Result<(String, u64), ModelError> {
+        self.0.complete_with_usage(system, input)
     }
 
     fn complete_failure(&self, system: &str, input: &str) -> Result<String, Failure> {
@@ -429,11 +438,11 @@ struct WalkRequest {
 }
 
 /// Async one-shot route walk over `request.route` via `routes::ChainExecutor` and `OneShotStep`,
-/// returning classified failures and the failing route model.
-async fn run_walk_failure_async(
+/// returning `(answer, spent_tokens)` on success or classified failure and the failing route model.
+async fn run_walk_failure_with_usage_async(
     mut request: WalkRequest,
     cancel: &mut Cancellation,
-) -> Result<String, JobFailure> {
+) -> Result<(String, u64), JobFailure> {
     let fallback_model = |route: &ModelRoute| {
         route
             .routes
@@ -489,7 +498,7 @@ async fn run_walk_failure_async(
     executor
         .next_answer(&mut adapter, cancel)
         .await
-        .map(|success| success.value)
+        .map(|success| (success.value, u64::from(success.spent_tokens)))
         .map_err(|error| JobFailure {
             failure: chain_failure(error),
             model: adapter.last_model.unwrap_or(default_model),
@@ -501,8 +510,9 @@ async fn run_walk_async(
     request: WalkRequest,
     cancel: &mut Cancellation,
 ) -> Result<String, ModelError> {
-    run_walk_failure_async(request, cancel)
+    run_walk_failure_with_usage_async(request, cancel)
         .await
+        .map(|(value, _)| value)
         .map_err(|err| ModelError(err.failure.class))
 }
 
@@ -582,13 +592,13 @@ impl RouteWalk {
         self
     }
 
-    fn run_within_failure(
+    fn run_within_failure_with_usage(
         &self,
         system: &str,
         input: &str,
         within: Duration,
         mut cancel: Cancellation,
-    ) -> Result<String, JobFailure> {
+    ) -> Result<(String, u64), JobFailure> {
         let default_model = self
             .route
             .routes
@@ -608,13 +618,26 @@ impl RouteWalk {
             within,
             policy: self.policy,
         };
-        routes::block_on_shared(async move { run_walk_failure_async(request, &mut cancel).await })
-            .unwrap_or_else(|_| {
-                Err(JobFailure {
-                    failure: Failure::new("network", "MODEL_CONNECTION_ERROR"),
-                    model: default_model,
-                })
+        routes::block_on_shared(async move {
+            run_walk_failure_with_usage_async(request, &mut cancel).await
+        })
+        .unwrap_or_else(|_| {
+            Err(JobFailure {
+                failure: Failure::new("network", "MODEL_CONNECTION_ERROR"),
+                model: default_model,
             })
+        })
+    }
+
+    fn run_within_failure(
+        &self,
+        system: &str,
+        input: &str,
+        within: Duration,
+        cancel: Cancellation,
+    ) -> Result<String, JobFailure> {
+        self.run_within_failure_with_usage(system, input, within, cancel)
+            .map(|(value, _)| value)
     }
 }
 
@@ -622,6 +645,11 @@ impl OneShot for RouteWalk {
     fn complete(&self, system: &str, input: &str) -> Result<String, ModelError> {
         self.complete_failure(system, input)
             .map_err(|f| ModelError(f.class))
+    }
+
+    fn complete_with_usage(&self, system: &str, input: &str) -> Result<(String, u64), ModelError> {
+        self.run_within_failure_with_usage(system, input, self.timeout, Cancellation::none())
+            .map_err(|err| ModelError(err.failure.class))
     }
 
     fn complete_failure(&self, system: &str, input: &str) -> Result<String, Failure> {

@@ -623,6 +623,15 @@ export const walks = {
         assert.match(String(liveSend.error ?? ''), /ffprobe/i, `Unexpected voice send error: ${JSON.stringify(liveSend)}`);
       }
     },
+    'people-cards-list': async ({ page }) => {
+      await switchTab(page, '人物印象卡');
+      await click(page, page.getByRole('button', { name: '刷新人物卡' }), 'GET', '/api/memory/people');
+      await usable(page.getByText('Fixture seeded impression card').first());
+    },
+    'people-cards-detail': async ({ page }) => {
+      await click(page, page.getByRole('button', { name: /5001/ }).first(), 'GET', '/api/memory/person');
+      await usable(page.getByText('Fixture seeded quote').first());
+    },
   },
 
   behavior: {

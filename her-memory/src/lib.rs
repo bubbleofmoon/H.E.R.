@@ -10,13 +10,15 @@ mod store;
 pub use dense::{DenseModel, EmbeddingFn, FileStamp, ModelResources, SemanticQuery};
 use parity_clock::now_ms;
 pub use store::{
-    Admin, DigestCursor, ForgetError, MemoryStore, NewMemory, Reader, VerifiedMessage,
+    Admin, CardEvidenceInput, CardVersionWithEvidence, DigestCardWrite, DigestCursor, ForgetError,
+    ImpressionCard, ImpressionCardEvidence, ImpressionCardVersion, MemoryStore, NewMemory,
+    PersonCardDetail, PersonCardSummary, Reader, VerifiedMessage, VisibleCard,
 };
 
 /// Current memory schema version (`PRAGMA user_version`). Version 1 is the frozen
 /// `spec/memory-schema.sql`, version 2 adds `digest_cursor`, version 3 adds `memory_provenance`,
-/// and version 4 adds the derived embedding cache.
-pub const SCHEMA_VERSION: i64 = 4;
+/// version 4 adds the derived embedding cache, and version 5 adds impression cards and digest token usage.
+pub const SCHEMA_VERSION: i64 = 5;
 const PROVENANCE_V3: &str = "CREATE TABLE IF NOT EXISTS memory_provenance (
   memory_id INTEGER PRIMARY KEY, message_id TEXT, attributed_to TEXT, author_id TEXT, message_at INTEGER, message_seq INTEGER, superseded_by INTEGER
 );
@@ -28,6 +30,46 @@ const DIGEST_CURSOR_V2: &str = "CREATE TABLE IF NOT EXISTS digest_cursor (
   conversation TEXT NOT NULL, space TEXT NOT NULL, through_seq INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   replies_ms INTEGER NOT NULL DEFAULT 0, replies_seq INTEGER NOT NULL DEFAULT 0, failed_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (conversation, space));";
+/// Version 5: versioned evidence-linked impression cards and daily digest token accounting.
+const IMPRESSION_CARDS_V5: &str = "CREATE TABLE IF NOT EXISTS impression_cards (
+  id INTEGER PRIMARY KEY,
+  person_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  active_version INTEGER,
+  pending_version INTEGER,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(person_id, scope)
+);
+CREATE INDEX IF NOT EXISTS idx_impression_cards_scope ON impression_cards(scope, updated_at DESC);
+CREATE TABLE IF NOT EXISTS impression_card_versions (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER NOT NULL REFERENCES impression_cards(id),
+  version INTEGER NOT NULL,
+  summary TEXT NOT NULL,
+  provenance TEXT NOT NULL CHECK(provenance IN ('inference','owner_fact')),
+  status TEXT NOT NULL CHECK(status IN ('active','pending','superseded')),
+  created_at INTEGER NOT NULL,
+  source_run TEXT,
+  UNIQUE(card_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_card_versions_card ON impression_card_versions(card_id, version DESC);
+CREATE TABLE IF NOT EXISTS impression_card_evidence (
+  id INTEGER PRIMARY KEY,
+  card_version_id INTEGER NOT NULL REFERENCES impression_card_versions(id),
+  conversation TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  message_seq INTEGER,
+  quote TEXT NOT NULL,
+  owner_fact INTEGER NOT NULL DEFAULT 0,
+  superseded_by INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_card_evidence_version ON impression_card_evidence(card_version_id);
+CREATE TABLE IF NOT EXISTS digest_token_usage (
+  day TEXT PRIMARY KEY,
+  tokens_used INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);";
 
 /// Prepare an opened memory connection for the current schema. A newer version refuses to open.
 pub fn prepare_connection(conn: Connection) -> Result<Connection, String> {
@@ -74,6 +116,11 @@ fn migrate(conn: &Connection) -> rusqlite::Result<i64> {
     if version == 3 {
         conn.execute_batch(dense::CACHE_SCHEMA_V4)?;
         version = 4;
+        conn.pragma_update(None, "user_version", version)?;
+    }
+    if version == 4 {
+        conn.execute_batch(IMPRESSION_CARDS_V5)?;
+        version = 5;
         conn.pragma_update(None, "user_version", version)?;
     }
     Ok(version)
@@ -2092,5 +2139,23 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!(matches!(hits[0].provenance, Provenance::Fact));
         assert_eq!(hits[0].message_id.as_deref(), Some("msg-1"));
+    }
+
+    #[test]
+    fn schema_v5_migrates_v4_and_adds_impression_cards_and_token_usage() {
+        let conn = prepare_connection(Connection::open_in_memory().unwrap()).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+        for table in [
+            "impression_cards",
+            "impression_card_versions",
+            "impression_card_evidence",
+            "digest_token_usage",
+        ] {
+            conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        }
     }
 }

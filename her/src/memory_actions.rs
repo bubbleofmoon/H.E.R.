@@ -704,6 +704,127 @@ fn open_store_under_gate(
         .map_err(|e| (500, format!("打开记忆库失败：{e}")))
 }
 
+/// Admin-only console memory view & audited owner card actions (`/api/memory/people`,
+/// `/api/memory/person`, `/api/memory/person/approve`, `/api/memory/person/correct`).
+pub(crate) fn handle_person_card_route(
+    req: &Request,
+    context: &RuntimeContext,
+) -> Result<Value, (u16, String)> {
+    let restore_gate = crate::restore::writer_gate_shared(context).map_err(|e| (503, e))?;
+    let _gate = crate::conversation_state::acquire(context)?;
+    let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
+    let store = open_store_under_gate(context, &cfg, restore_gate)?;
+    let detail_json = |detail: crate::memory::PersonCardDetail| {
+        json!({
+            "ok": true,
+            "readOnly": true,
+            "card": detail.card,
+            "active": detail.active,
+            "pending": detail.pending,
+            "versions": detail.versions,
+        })
+    };
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/memory/people") => {
+            let scope = req
+                .query
+                .get("scope")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let people = store
+                .admin()
+                .list_people_cards(scope)
+                .map_err(|e| (500, format!("读取人物印象卡列表失败：{e}")))?;
+            Ok(json!({
+                "ok": true,
+                "readOnly": true,
+                "people": people,
+            }))
+        }
+        ("GET", "/api/memory/person") => {
+            let person = req
+                .query
+                .get("person")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "person 不能为空".to_string()))?;
+            let scope = req
+                .query
+                .get("scope")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "scope 不能为空".to_string()))?;
+            let detail = store
+                .admin()
+                .person_card_detail(person, scope)
+                .map_err(|e| (500, format!("读取人物印象卡详情失败：{e}")))?
+                .ok_or_else(|| (404, "未找到对应的人物印象卡".to_string()))?;
+            Ok(detail_json(detail))
+        }
+        ("POST", "/api/memory/person/approve") => {
+            let body = crate::console::parse_object_body(&req.body)?;
+            let person = body
+                .get("person")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "person 不能为空".to_string()))?;
+            let scope = body
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "scope 不能为空".to_string()))?;
+            let approve = body
+                .get("approve")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| (400, "approve 必须为布尔值".to_string()))?;
+            let detail = store
+                .admin()
+                .approve_pending_card(person, scope, approve)
+                .map_err(|e| (500, format!("审批印象卡失败：{e}")))?
+                .ok_or_else(|| (404, "未找到待审批的印象卡版本".to_string()))?;
+            Ok(detail_json(detail))
+        }
+        ("POST", "/api/memory/person/correct") => {
+            let body = crate::console::parse_object_body(&req.body)?;
+            let person = body
+                .get("person")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "person 不能为空".to_string()))?;
+            let scope = body
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "scope 不能为空".to_string()))?;
+            let old_line = body
+                .get("oldLine")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let new_line = body
+                .get("newLine")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "newLine 不能为空".to_string()))?;
+            store
+                .correct_card_line(person, scope, old_line, new_line, Some("owner:console"))
+                .map_err(|e| (500, format!("纠正印象卡失败：{e}")))?;
+            let detail = store
+                .admin()
+                .person_card_detail(person, scope)
+                .map_err(|e| (500, format!("读取纠正后印象卡失败：{e}")))?
+                .ok_or_else(|| (404, "未找到对应的人物印象卡".to_string()))?;
+            Ok(detail_json(detail))
+        }
+        _ => Err((404, format!("未知动作: {}", req.path))),
+    }
+}
+
 /// Use plain incoming text so a quoted reply cannot acquire the quoting sender's authority.
 fn verified_message<'a>(
     conversation: &'a Value, key: &str, id: &'a str, content: &str,

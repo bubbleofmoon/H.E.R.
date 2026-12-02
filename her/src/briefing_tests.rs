@@ -765,3 +765,181 @@ fn identity_unavailable_alert_deduplicates_per_conv_session_epoch_and_generation
     ));
     assert_eq!(sent.borrow().len(), 4);
 }
+
+#[test]
+fn seam1_owner_private_briefing_injects_owner_card_with_model_view_redaction() {
+    let (_root, context) = fixture_runtime("seam1 owner private card", "fixture-console-token-26");
+    let owner_key = "private:8808";
+    let state = json!({"conversations":{owner_key:{
+        "agentToken":"epoch-owner-26","bootstrapSent":true,"lastUnreadSeq":1,"lastReadThroughSeq":0,"lastIncomingAt":1_000,
+        "unread":[{"seq":1,"sender":"主人","userId":"8808","text":"晚上好","time":1_000,"isSelf":false}],
+        "recentMessages":[],
+        "wakeConfig":{"mode":"active","infinite":true,"confirmedAt":1,"triggers":{"private":true}}}}});
+    context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
+    context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
+    crate::session_map::bind(&context, owner_key, "sid-owner-26", None).unwrap();
+    let mut cfg = context.load_config().unwrap();
+    cfg["ownerQQ"] = json!(8808);
+    cfg["allow"]["private"] = json!([8808]);
+    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["SECRETWORD"]);
+    context.write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
+
+    drop(initialize_fixture_memory_database(&context));
+    let store = crate::memory::open_store(&context, &cfg).unwrap();
+    store
+        .for_reader(owner_key)
+        .save_card_version(&crate::memory::DigestCardWrite {
+            person_id: "8808",
+            scope: owner_key,
+            summary: "喜欢喝冰美式，保密词 SECRETWORD",
+            provenance: "inference",
+            pending: false,
+            source_run: Some("digest:1"),
+            evidence: &[crate::memory::CardEvidenceInput {
+                conversation: owner_key.into(),
+                scope: "private".into(),
+                message_seq: Some(1),
+                quote: "我只喝冰美式".into(),
+                owner_fact: false,
+            }],
+            superseded_evidence_ids: &[],
+            clear_active: false,
+        })
+        .unwrap();
+    drop(store);
+
+    let turn_store = crate::harness::TurnMemoryStore::new();
+    let probe = crate::memory::install_open_probe(&context);
+    let snapshot = crate::briefing::InMemoryWakeSnapshot::from_runtime(&context, &cfg);
+    let w = crate::briefing::assemble_test_wake(&crate::briefing::WakeRequest {
+        context: &context,
+        cfg: &cfg,
+        key: owner_key,
+        sid: "sid-owner-26",
+        alert_epoch: "epoch-owner-26",
+        token: "epoch-owner-26",
+        turn_id: "t-owner-26",
+        receipt_id: "t-owner-26",
+        reason: "private",
+        prebuilt: "",
+        include_token: false,
+        snapshot: &snapshot,
+        memory_store: Some(&turn_store),
+    })
+    .unwrap();
+    let imp = section(&w.text, "impressions");
+    assert!(imp.contains("喜欢喝冰美式"), "owner card must appear in Relationship layer:\n{}", w.text);
+    assert!(!imp.contains("SECRETWORD"), "model_view redaction must apply to Relationship card:\n{}", imp);
+    assert!(imp.contains("【已隐藏】"), "redaction marker expected:\n{}", imp);
+    assert!(w.layers.relationship >= 1, "Relationship count must include injected card");
+    assert_eq!(probe.opens(), 1, "cards + recall must reuse single TurnMemoryStore");
+}
+
+#[test]
+fn seam1_group_briefing_injects_newest_speakers_and_hides_private_evidence_card() {
+    let (_root, context) = fixture_runtime("seam1 group speaker cards", "fixture-console-token-26b");
+    let group_key = "group:202";
+    let state = json!({"conversations":{group_key:{
+        "agentToken":"epoch-g-26","bootstrapSent":true,"lastUnreadSeq":4,"lastReadThroughSeq":0,"lastIncomingAt":4_000,
+        "unread":[
+            {"seq":1,"sender":"老一","userId":"1001","text":"早","time":1_000,"isSelf":false},
+            {"seq":2,"sender":"老二","userId":"1002","text":"在吗","time":2_000,"isSelf":false},
+            {"seq":3,"sender":"老三","userId":"1003","text":"来了","time":3_000,"isSelf":false},
+            {"seq":4,"sender":"老四","userId":"1004","text":"开聊","time":4_000,"isSelf":false}
+        ],
+        "recentMessages":[],
+        "wakeConfig":{"mode":"diving","infinite":true,"confirmedAt":1,"triggers":{"atMention":true}}}}});
+    context.write_atomic(RuntimeArea::Data, "social-v2.json", state.to_string().as_bytes()).unwrap();
+    context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"reserved2"}"#).unwrap();
+    crate::session_map::bind(&context, group_key, "sid-g-26", None).unwrap();
+    let mut cfg = context.load_config().unwrap();
+    cfg["ownerQQ"] = json!(8808);
+    cfg["allow"]["groups"] = json!([202]);
+    context.write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes()).unwrap();
+
+    drop(initialize_fixture_memory_database(&context));
+    let store = crate::memory::open_store(&context, &cfg).unwrap();
+    // Seed group cards for 1001, 1002, 1003 (pure group), and 1004 (tainted with private evidence!).
+    for (pid, text) in [
+        ("1001", "最早发言的老一印象"),
+        ("1002", "老二喜欢摄影"),
+        ("1003", "老三爱吃抹茶"),
+    ] {
+        store
+            .for_reader(group_key)
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: pid,
+                scope: group_key,
+                summary: text,
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: group_key.into(),
+                    scope: "group".into(),
+                    message_seq: Some(1),
+                    quote: text.into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+    }
+    // 1004 has a private evidence row -> MUST NEVER appear in group:202!
+    store
+        .for_reader(group_key)
+        .save_card_version(&crate::memory::DigestCardWrite {
+            person_id: "1004",
+            scope: group_key,
+            summary: "老四私聊秘密绝对不能进群",
+            provenance: "inference",
+            pending: false,
+            source_run: Some("digest:1"),
+            evidence: &[
+                crate::memory::CardEvidenceInput {
+                    conversation: group_key.into(),
+                    scope: "group".into(),
+                    message_seq: Some(4),
+                    quote: "开聊".into(),
+                    owner_fact: false,
+                },
+                crate::memory::CardEvidenceInput {
+                    conversation: "private:8808".into(),
+                    scope: "private".into(),
+                    message_seq: Some(9),
+                    quote: "私聊秘密".into(),
+                    owner_fact: false,
+                },
+            ],
+            superseded_evidence_ids: &[],
+            clear_active: false,
+        })
+        .unwrap();
+    drop(store);
+
+    let turn_store = crate::harness::TurnMemoryStore::new();
+    let probe = crate::memory::install_open_probe(&context);
+    let snapshot = crate::briefing::InMemoryWakeSnapshot::from_runtime(&context, &cfg);
+    let w = crate::briefing::assemble_test_wake(&crate::briefing::WakeRequest {
+        context: &context,
+        cfg: &cfg,
+        key: group_key,
+        sid: "sid-g-26",
+        alert_epoch: "epoch-g-26",
+        token: "epoch-g-26",
+        turn_id: "t-g-26",
+        receipt_id: "t-g-26",
+        reason: "atMention",
+        prebuilt: "",
+        include_token: false,
+        snapshot: &snapshot,
+        memory_store: Some(&turn_store),
+    })
+    .unwrap();
+    let imp = section(&w.text, "impressions");
+    assert!(!imp.contains("老四私聊秘密"), "private-evidence card MUST NEVER appear in group:\n{}", w.text);
+    assert!(imp.contains("老三爱吃抹茶"), "newest visible speaker 1003 must appear:\n{}", imp);
+    assert!(imp.contains("老二喜欢摄影"), "recent visible speaker 1002 must appear:\n{}", imp);
+    assert_eq!(probe.opens(), 1);
+}

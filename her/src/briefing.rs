@@ -453,6 +453,7 @@ impl WakeSnapshot for PreviewWakeSnapshot<'_> {
 }
 
 /// Optional shared memory-store source for recall during wake assembly or preview.
+#[derive(Clone, Copy)]
 pub(crate) enum RecallStore<'a> {
     Turn(&'a crate::harness::TurnMemoryStore),
     Borrowed(&'a crate::memory::MemoryStore),
@@ -591,6 +592,30 @@ fn assemble_core(
         String::new()
     };
     let now = crate::prompt::now_ms();
+    let local_store: Option<crate::memory::MemoryStore> = if recall_store.is_none()
+        && crate::memory::db_path_for_runtime(context).is_ok_and(|p| p.exists())
+    {
+        crate::memory::open_store(context, cfg).ok()
+    } else {
+        None
+    };
+    let effective_store = match recall_store {
+        Some(rs) => Some(rs),
+        None => local_store.as_ref().map(RecallStore::Borrowed),
+    };
+    let impression_groups = match effective_store {
+        Some(RecallStore::Turn(turn_store)) => turn_store
+            .with_store(context, cfg, |store| {
+                crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, true, cfg)
+            })
+            .unwrap_or_else(|_| {
+                crate::prompt::impression_groups_with_store(cfg, None, conv, key, true, cfg)
+            }),
+        Some(RecallStore::Borrowed(store)) => {
+            crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, true, cfg)
+        }
+        None => crate::prompt::impression_groups_with_store(cfg, None, conv, key, true, cfg),
+    };
     let assembly = assemble(
         vec![
             Section::parts(
@@ -611,7 +636,7 @@ fn assemble_core(
             Section::groups(
                 "impressions",
                 Some(Layer::Relationship),
-                vec![crate::prompt::impression_group(conv, cfg, true, cfg)],
+                impression_groups,
             ),
             Section::groups(
                 "memory",
@@ -769,7 +794,7 @@ fn assemble_core(
     {
         (String::new(), Vec::new())
     } else {
-        match recall_store {
+        match effective_store {
             Some(RecallStore::Turn(turn_store)) => {
                 match turn_store.with_store(context, cfg, |store| {
                     crate::prompt::recall_block_with_conversation_and_store(
