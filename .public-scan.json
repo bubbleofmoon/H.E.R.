@@ -7247,6 +7247,54 @@
       "value": "7-6-5-3-5-5-7",
       "line_sha256": "6a99-44c3-77bd-46cb-5742-76cf-44da-d8d6-9d59-b709-d22c-c755-cc8e-c9ec-6299-c8a2",
       "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "0-8-7-9-8-4-2-4-0",
+      "line_sha256": "d4e6-0f0a-907a-cc94-0c6d-6655-894c-d196-70bb-8f31-3d29-3dcf-5729-7ff5-b782-f61c",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "7-2-5-8-0-5-7-0-6-0",
+      "line_sha256": "0bf6-0674-68ae-033a-1772-5ab2-6691-8806-bb32-331b-c258-3792-415d-373f-add0-12a4",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "3-3-0-1-8-1-2-5-5-5-6-2",
+      "line_sha256": "7876-6572-b82b-de6b-d70c-1915-075a-ae21-fe49-c492-1597-3d03-0399-c950-5867-fc8b",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "3-1-4-7-4-4-5",
+      "line_sha256": "d731-f642-d322-70b4-cc28-590f-5735-7ca0-d99f-7d87-35c9-8297-e361-4cbe-de73-b471",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her/Cargo.lock",
+      "value": "4-3-1-7-0-0-5-9",
+      "line_sha256": "26dd-fbc1-cc45-250d-049a-6f9c-6095-8749-3fb0-142d-773b-82fb-9ff6-cf40-4b02-b138",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-memory/Cargo.lock",
+      "value": "3-0-4-2-8-4-7-8",
+      "line_sha256": "3c12-e0a2-6e4a-c4c6-a949-31c9-1da8-1e7f-6a47-ac82-4f7a-2ca8-237d-2abb-700d-e3dd",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-memory/Cargo.lock",
+      "value": "7-2-5-8-0-5-7-0-6-0",
+      "line_sha256": "0bf6-0674-68ae-033a-1772-5ab2-6691-8806-bb32-331b-c258-3792-415d-373f-add0-12a4",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-memory/Cargo.lock",
+      "value": "3-3-0-1-8-1-2-5-5-5-6-2",
+      "line_sha256": "7876-6572-b82b-de6b-d70c-1915-075a-ae21-fe49-c492-1597-3d03-0399-c950-5867-fc8b",
+      "reason": "Cargo.lock package checksum"
     }
   ],
   "path_exceptions": [
