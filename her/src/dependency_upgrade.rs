@@ -693,6 +693,9 @@ fn install_snow(
         }
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
             .map_err(|_| "SnowLuma ZIP is invalid")?;
+        if archive.has_duplicate_names() {
+            return Err("SnowLuma ZIP contains redirected or duplicate entries".into());
+        }
         if archive.len() > 100_000 {
             return Err("SnowLuma ZIP has too many entries".into());
         }
@@ -1784,7 +1787,7 @@ mod dependency_upgrade_tests {
         let file = fs::File::create(path).unwrap();
         let mut zip = zip::ZipWriter::new(file);
         for (name, bytes, mode) in entries {
-            let options = zip::write::FileOptions::default().unix_permissions(*mode);
+            let options = zip::write::SimpleFileOptions::default().unix_permissions(*mode);
             zip.start_file(*name, options).unwrap();
             zip.write_all(bytes).unwrap();
         }

@@ -64,11 +64,11 @@ impl Fixture {
                 name.into(),
                 json!({"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(&bytes))}),
             );
-            zip.start_file(name, zip::write::FileOptions::default())
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
                 .unwrap();
             zip.write_all(&bytes).unwrap();
         }
-        zip.start_file("manifest.json", zip::write::FileOptions::default())
+        zip.start_file("manifest.json", zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.write_all(json!({"version":1,"files":files}).to_string().as_bytes())
             .unwrap();

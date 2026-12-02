@@ -534,7 +534,7 @@ fn rewrite_archive(archive: &Path, name: &str, payload: &str, bytes: &[u8]) -> P
         let mut entry = source.by_index(index).unwrap();
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).unwrap();
-        files.push((entry.name().to_string(), bytes));
+        files.push((entry.name().unwrap().into_owned(), bytes));
     }
     drop(source);
     files.retain(|(name, _)| name != payload);
@@ -547,7 +547,7 @@ fn rewrite_archive(archive: &Path, name: &str, payload: &str, bytes: &[u8]) -> P
     let path = archive.with_file_name(name);
     let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
     for (name, bytes) in files {
-        writer.start_file(name, zip::write::FileOptions::default()).unwrap();
+        writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
         writer.write_all(&bytes).unwrap();
     }
     writer.finish().unwrap();
