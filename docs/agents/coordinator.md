@@ -6,21 +6,16 @@ Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 core
 
 1. Pick ready open issues (`docs/agents/issue-tracker.md`), claim `in-progress`, cut `her/<n>-<slug>` from `origin/main` in `C:/her-wt/<n>`.
 2. Implement directly or via Antigravity subagents (`docs/agents/implementer-protocol.md`), test-first (`tdd` / `diagnosing-bugs`).
-3. Gate every diff with two-axis `code-review`: Standards (`CODING_STANDARDS.md` via `research` subagent) + Spec/Rust-contract (separate `research` subagent with `Model: "pro"`), plus optional Codex second review when needed.
+3. Gate every diff with two-axis `code-review` (Standards against `CODING_STANDARDS.md` + Spec/Rust-contract in fresh independent subagents), and use the `second-opinion` skill for risk-area plans/PRs, architecture forks, or hard bugs.
 4. For `her-ui/` edits, run `npm --prefix her-ui run typecheck`, `npm --prefix her-ui run build` (persist `ui-build.log`), inline-style `git grep`, `python scripts/check-repo.py --eol-base origin/main`, and `python scripts/scan-public.py --root .`.
 5. Merge `origin/main` (`python -I scripts/merge-check.py` with no flags during an active `MERGE_HEAD` merge; `--ours`/`--theirs`/`--base` only post-merge), push cleanly, open PR via `scripts/gh-public.ps1` from the branch worktree (no `--base`/`--head`), and wait via `scripts/ci-wait.py`.
 6. Run required native/elevated checks via `scripts/cargo-slot.ps1`, and dispatch `quick.yml` (`os=windows`, using `python -I scripts/ci/affected-targets.py --base origin/main --windows-only` or `unit` / touched target) pre-merge whenever a PR edits `#[cfg(windows)]` code, subprocess/CLI spawn fixtures, wake/settings defaults, or poll-timing tests.
 7. Merge on green gates, remove both `C:/her-wt/<n>` and `C:/her-targets/<n>`, close the issue, and verify the `main` push `checks.yml` run via `scripts/ci-wait.py --workflow checks.yml --event push --sha <merge sha>`.
 
-## Model and review routing
+## Review and planning gates
 
-- **Default coordinator & planner:** `Orchestrator (Neon)` (`Gemini 4 Neon` for planning/slicing; fast execution model for routine steps).
-- **Optional Codex second opinion:** `scripts/codex-task.ps1 -Model gpt-6.2-sol -Effort high -Sandbox read-only` — invoke only for a second review or second opinion when needed.
-- **Tiered planning & adversarial checks:**
-  - **Tier 1 (scoped):** Neon plans alone; Standards (`research`) + Spec/Rust-contract (`research` `Model: "pro"`), plus optional Codex second review.
-  - **Tier 2 (cross-cutting/multi-module):** Neon gathers read-only grep inventory and drafts plan; adversarial red-team pass with a fresh `research` (`Model: "pro"`) reviewer (and optional Codex second opinion on CI/UI/rollback/scope), returning `file:line` deltas only.
-  - **Tier 3 (greenfield/architecture forks):** blind planners (`gemini-4-neon-high`, independent subagent planners, and optional Codex second opinion) in parallel on identical prompt + inventory, writing separate files (`@coordinator DONE: <path>`), merged by Neon.
-- **Deep single-model:** `Gemini 4 Neon (High/XHigh)` for deep backend bugs, UI architecture, or Rust concurrency/lifecycle.
+- **Two-axis diff gate:** run parallel fresh reviewers for Standards (`CODING_STANDARDS.md`) and Spec/Rust-contract on every diff before opening or merging a PR.
+- **Independent second opinion:** use the `second-opinion` skill for risk-area plans or PRs (auth, tokens, ACLs, crypto, migrations/backups/restore, production ops), cross-cutting/multi-module red-teaming, greenfield/architecture forks, or hard bugs.
 - **Review cap:** verify findings in code before requiring fixes; file non-blocking medium/low items as follow-up issues (new tickets).
 
 ## Staged tracks (`implement-spec`)
