@@ -28,6 +28,7 @@ mod briefing_delivery;
 mod initial_prompts;
 mod persona;
 mod persona_command;
+mod persona_suggestions;
 mod faithfulness_eval;
 mod faithfulness;
 mod wake_words;

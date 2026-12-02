@@ -35,7 +35,7 @@ import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import { INPUT_CLASS, isSingleLineWithin, utf16Length } from '../../utils/herHelpers';
 
 export const PersonaLibraryTab: React.FC = () => {
-  const { conversations, setInspector, openConfirm, pushToast } = useConsole();
+  const { conversations, setActiveTab, setInspector, openConfirm, pushToast } = useConsole();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -967,18 +967,27 @@ export const PersonaLibraryTab: React.FC = () => {
             </div>
           </Card>
 
-          <Card className="border-dashed">
+          <Card>
             <CardHeader
               title={
                 <span className="flex items-center gap-2">
                   <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                  <span>人设建议 (#31 预留槽位)</span>
+                  <span>人设自改建议与策略</span>
                 </span>
               }
-              subtitle="自动化/手动人设微调提案审阅列表将在 #31 接入此处。"
+              subtitle="在「自改建议」标签页查看待审建议、切换 auto/manual 模式、编辑上限与一键撤销。"
+              actions={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setActiveTab('persona', 'suggestions')}
+                >
+                  前往自改建议
+                </Button>
+              }
             />
             <div className="p-4 text-xs text-[var(--text-muted)]">
-              当前已为每个人设维护好 editMode（auto / manual）与每周修改频率、可编辑段落等自演化策略；待 #31 后端提案队列完成后，将在此卡片展示待审人设建议。
+              每个人设的自改模式（auto / manual）、每周上限、30 天漂移暂停阈值、独立校验记录与一键撤销均可在「自改建议」标签页统一管理。
             </div>
           </Card>
         </div>

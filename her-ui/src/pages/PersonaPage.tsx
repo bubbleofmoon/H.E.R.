@@ -2,16 +2,20 @@ import React from 'react';
 import { PageHeader, Tabs } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { PersonaLibraryTab } from './persona/PersonaLibraryTab';
+import { PersonaSuggestionsTab } from './persona/PersonaSuggestionsTab';
 import { SimPromptTab } from './persona/SimPromptTab';
 
 const PERSONA_TABS = [
   { id: 'personas', label: '人设库' },
+  { id: 'suggestions', label: '自改建议' },
   { id: 'prompts', label: '仿真提示词' },
 ];
 
 export const PersonaPage: React.FC = () => {
   const { activeTabs, setActiveTab, dirtyEntry, openConfirm } = useConsole();
-  const currentTab = activeTabs['persona'] === 'prompts' ? 'prompts' : 'personas';
+  const rawTab = activeTabs['persona'];
+  const currentTab =
+    rawTab === 'prompts' || rawTab === 'suggestions' ? rawTab : 'personas';
 
   const handleTabChange = (nextTab: string) => {
     if (nextTab === currentTab) return;
@@ -40,7 +44,13 @@ export const PersonaPage: React.FC = () => {
 
       <Tabs tabs={PERSONA_TABS} active={currentTab} onChange={handleTabChange} />
 
-      {currentTab === 'personas' ? <PersonaLibraryTab /> : <SimPromptTab />}
+      {currentTab === 'personas' ? (
+        <PersonaLibraryTab />
+      ) : currentTab === 'suggestions' ? (
+        <PersonaSuggestionsTab />
+      ) : (
+        <SimPromptTab />
+      )}
     </div>
   );
 };

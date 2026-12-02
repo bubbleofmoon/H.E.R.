@@ -21,6 +21,8 @@ mod walk_tests;
 
 /// The output cap of one digest request.
 pub(crate) const DIGEST_MAX_TOKENS: u32 = 2048;
+/// The output cap of one persona suggestion checker request.
+pub(crate) const PERSONA_CHECKER_MAX_TOKENS: u32 = 1024;
 
 /// A fixed failure class (`quota`, `timeout`, `backend`, `network`, `refusal`, `empty-response`,
 /// `unconfigured`, ...); never provider text.
@@ -39,6 +41,7 @@ pub(crate) struct JobFailure {
 pub(crate) enum Job {
     Digest,
     SlangLearner,
+    PersonaChecker,
 }
 
 impl Job {
@@ -47,6 +50,7 @@ impl Job {
         match self {
             Job::Digest => usage::DIGEST,
             Job::SlangLearner => usage::SLANG,
+            Job::PersonaChecker => usage::PERSONA_CHECKER,
         }
     }
 }
@@ -175,7 +179,7 @@ impl WalkPolicy {
         Self {
             allow_retries: true,
             retry_empty: matches!(job, Job::Digest),
-            use_failover_memory: true,
+            use_failover_memory: !matches!(job, Job::PersonaChecker),
             record_events: true,
         }
     }
@@ -362,6 +366,106 @@ pub(crate) fn slang_complete(
         model: fallback_model,
     })?;
     walker.run_within_failure("", prompt, timeout, Cancellation::none())
+}
+
+fn is_local_planner_route(cfg: &Value, route_id: &str) -> bool {
+    if let Some(configured) = cfg
+        .pointer("/harness/localPlannerRoute")
+        .and_then(Value::as_str)
+    {
+        if route_id == configured {
+            return true;
+        }
+    }
+    let lower = route_id.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "local-planner" | "local_planner" | "planner" | "local"
+    ) || lower.starts_with("local-planner")
+        || lower.starts_with("local_planner")
+}
+
+/// Resolves the independent persona checker route walk: explicit local planner model or local
+/// planner route first when configured, otherwise the configured cloud route chain (`None` when
+/// unconfigured).
+pub(crate) fn persona_checker_walk_of(cfg: &Value) -> Option<(Walk, bool)> {
+    for pointer in ["/persona/checker/model", "/harness/localPlannerModel"] {
+        if let Some(raw) = cfg.pointer(pointer) {
+            if let Some(model) = crate::settings::HARNESS_MODEL
+                .normalize(raw)
+                .and_then(|v| v.as_str().map(str::to_string))
+            {
+                return Some((
+                    Walk {
+                        routes: vec![RouteSpec::implicit(model)],
+                        chain: false,
+                    },
+                    true,
+                ));
+            }
+        }
+    }
+    let mut routes = routes::chain(cfg).ok()?;
+    let local_idx = routes
+        .iter()
+        .position(|route| is_local_planner_route(cfg, &route.id));
+    let has_local = local_idx.is_some();
+    if let Some(idx) = local_idx {
+        if idx > 0 {
+            let local_route = routes.remove(idx);
+            routes.insert(0, local_route);
+        }
+    }
+    Some((Walk { routes, chain: true }, has_local))
+}
+
+/// Runs an independent persona suggestion checker completion via `one_shot`, preferring a
+/// configured local planner route when available and falling back to configured cloud routes.
+/// Returns `(response_text, chosen_model_id, used_local_planner)`.
+pub(crate) fn persona_checker_complete(
+    context: &RuntimeContext,
+    cfg: &Value,
+    system: &str,
+    input: &str,
+    timeout: Duration,
+) -> Result<(String, String, bool), JobFailure> {
+    let walk_info = persona_checker_walk_of(cfg);
+    let first_model = walk_info
+        .as_ref()
+        .and_then(|(w, _)| w.routes.first())
+        .map_or_else(|| "unspecified".to_string(), |r| r.model.clone());
+    #[cfg(test)]
+    let has_local = walk_info.as_ref().is_some_and(|(_, local)| *local);
+
+    #[cfg(test)]
+    if let Some(model) = context.test_one_shot(Job::PersonaChecker) {
+        return NormalizedTestModel(model)
+            .complete_failure(system, input)
+            .map(|text| (text, first_model.clone(), has_local))
+            .map_err(|failure| JobFailure {
+                failure,
+                model: first_model,
+            });
+    }
+
+    let (walk, is_local) = walk_info.ok_or_else(|| JobFailure {
+        failure: Failure::new("unconfigured", "unconfigured"),
+        model: "unspecified".to_string(),
+    })?;
+    let walker = RouteWalk::new(
+        context,
+        Job::PersonaChecker,
+        usage::PERSONA_CHECKER_KEY,
+        walk,
+        timeout,
+        PERSONA_CHECKER_MAX_TOKENS,
+    )
+    .map_err(|error| JobFailure {
+        failure: Failure::new(error.0, error.0),
+        model: first_model.clone(),
+    })?;
+    let text = walker.run_within_failure(system, input, timeout, Cancellation::none())?;
+    Ok((text, first_model, is_local))
 }
 
 /// The model `job` asks on `context` through a route walk (`RouteWalk`) over `walk` (`None`: not

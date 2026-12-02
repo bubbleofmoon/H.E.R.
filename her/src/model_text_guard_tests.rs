@@ -278,6 +278,10 @@ fn no_model_visible_text_names_a_harness_the_model_its_maker_the_install_layout_
     // Tool definitions: every QQ, memory and settings tool, and the auxiliary servers' tools.
     surfaces.push(("tool list".into(), crate::mcp::tool_list(&cfg).to_string()));
     surfaces.push(("auxiliary tool list".into(), Value::Array(crate::aux_mcp::tool_list()).to_string()));
+    surfaces.push((
+        "persona suggest edit tool".into(),
+        crate::harness::persona_suggest_edit_definition().to_string(),
+    ));
 
     // The digest and slang learner prompts.
     surfaces.push(("digest prompt".into(), crate::digest::DIGEST_PROMPT.to_string()));

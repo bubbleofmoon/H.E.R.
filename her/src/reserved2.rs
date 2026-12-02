@@ -410,10 +410,36 @@ impl Hub {
         out
     }
 
-    fn reach_out_eligible_for_conv(key: &str, conv: &Value) -> bool {
-        !key.starts_with("group:")
-            || crate::conversation_state::Conversation::from_value(conv)
-                .is_some_and(|c| crate::wake_sm::select_reach_out_target(&c, key).is_some())
+    fn reach_out_eligible_for_conv(&self, cfg: &Value, key: &str, conv: &Value) -> bool {
+        Self::reach_out_eligible_for_context(&self.context, cfg, key, conv)
+    }
+
+    fn reach_out_eligible_for_context(
+        context: &RuntimeContext,
+        cfg: &Value,
+        key: &str,
+        conv: &Value,
+    ) -> bool {
+        if !key.starts_with("group:") {
+            return true;
+        }
+        if crate::conversation_state::Conversation::from_value(conv)
+            .is_some_and(|c| crate::wake_sm::select_reach_out_target(&c, key).is_some())
+        {
+            return true;
+        }
+        if crate::memory::db_path_for_runtime(context).is_ok_and(|p| p.exists()) {
+            if let Ok(store) = crate::memory::open_store(context, cfg) {
+                if store
+                    .for_reader(key)
+                    .visible_cards()
+                    .is_ok_and(|cards| !cards.is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn taken(&self, key: &str) -> bool {
@@ -849,7 +875,7 @@ impl Hub {
         }
         let wc_record = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]);
         let init_cfg = self.wake_cfg_for_conv(&cfg, &key);
-        let init_eligible = Self::reach_out_eligible_for_conv(&key, conv);
+        let init_eligible = self.reach_out_eligible_for_conv(&cfg, &key, conv);
         let conv_unanswered = crate::conversation_state::Conversation::from_value(conv)
             .map_or(0, |c| c.unanswered_reach_outs());
         let driver = self.drivers.entry(key.clone()).or_insert_with(|| {
@@ -1045,7 +1071,7 @@ impl Hub {
                             crate::text_seed(key, None),
                         );
                         created.sched.reach_out_eligible =
-                            Self::reach_out_eligible_for_conv(key, conv);
+                            self.reach_out_eligible_for_conv(&cfg, key, conv);
                         self.drivers.insert(key.clone(), created);
                     }
                 }
@@ -1093,7 +1119,8 @@ impl Hub {
                 d.sched.proactive_at = None;
             }
             d.sched.cfg = next_cfg;
-            d.sched.reach_out_eligible = Self::reach_out_eligible_for_conv(key, conv);
+            d.sched.reach_out_eligible =
+                Self::reach_out_eligible_for_context(ctx_ref, &cfg, key, conv);
             d.refresh_observed_state(conv, now);
             self.tokens
                 .entry(key.clone())
@@ -1304,8 +1331,9 @@ impl Hub {
             self.drain_rollback_pending();
             self.drain_rearm_pending(&cfg);
             let completed_state = self.state()?;
+            let conv = &completed_state["conversations"][&key];
+            let reach_out_eligible = self.reach_out_eligible_for_conv(&cfg, &key, conv);
             if let Some(d) = self.drivers.get_mut(&key) {
-                let conv = &completed_state["conversations"][&key];
                 if let Some(record) = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]) {
                     let outcome = wake_sm::sync_driver_wake_config(d, &record, now);
                     if matches!(outcome, wake_sm::WakeSyncOutcome::Unchanged)
@@ -1315,7 +1343,7 @@ impl Hub {
                         wake_sm::sync_driver_deadline(d, &record, now);
                     }
                 }
-                d.sched.reach_out_eligible = Self::reach_out_eligible_for_conv(&key, conv);
+                d.sched.reach_out_eligible = reach_out_eligible;
                 d.refresh_observed_state(conv, now);
                 d.sched.prompt_running = false;
                 if held || retry || deferred {

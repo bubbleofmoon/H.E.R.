@@ -15,7 +15,7 @@ pub(crate) mod usage;
 pub use routes::{ModelRoute, RouteFailure};
 pub use tools::Tools;
 #[cfg(test)]
-pub(crate) use tools::session_instruction;
+pub(crate) use tools::{persona_suggest_edit_definition, session_instruction};
 pub(crate) use routes::{redact, redact_credential};
 
 use crate::runtime::{RuntimeArea, RuntimeContext};

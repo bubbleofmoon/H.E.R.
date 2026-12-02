@@ -2,7 +2,7 @@
   "inventory": {
     "overview": 4,
     "conversations": 17,
-    "persona": 21,
+    "persona": 26,
     "memory": 30,
     "rules": 3,
     "behavior": 11,
@@ -194,6 +194,46 @@
       "section": "personas",
       "sources": [
         "persona.approve"
+      ]
+    },
+    "persona-suggestions-load": {
+      "label": "加载人设自改建议与策略",
+      "area": "persona",
+      "section": "suggestions",
+      "sources": [
+        "persona.suggestions-load"
+      ]
+    },
+    "persona-suggestions-rules": {
+      "label": "保存人设自改模式与策略",
+      "area": "persona",
+      "section": "suggestions",
+      "sources": [
+        "persona.suggestions-rules"
+      ]
+    },
+    "persona-suggestions-approve": {
+      "label": "批准人设自改建议",
+      "area": "persona",
+      "section": "suggestions",
+      "sources": [
+        "persona.suggestions-approve"
+      ]
+    },
+    "persona-suggestions-undo": {
+      "label": "撤销已应用的人设建议",
+      "area": "persona",
+      "section": "suggestions",
+      "sources": [
+        "persona.suggestions-undo"
+      ]
+    },
+    "persona-suggestions-reject": {
+      "label": "拒绝人设自改建议",
+      "area": "persona",
+      "section": "suggestions",
+      "sources": [
+        "persona.suggestions-reject"
       ]
     },
     "sim-prompt-view": {

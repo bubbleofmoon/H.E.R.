@@ -1537,7 +1537,7 @@ fn build_inner_with_refs(
     out.push_str(&recommendation_line(&cfg, "wake", "唤醒建议"));
     out.push_str(&crate::schedule::reminder_line_for_model(context, reason, &cfg));
     let proactive_target = (reason == "proactiveCheck")
-        .then(|| crate::wake_sm::proactive_target_label(&conv, key))
+        .then(|| crate::wake_sm::proactive_target_label_for_runtime(context, &cfg, &conv, key))
         .flatten();
     out.push_str(&tail_for_model_with_target(
         reason,
@@ -1745,7 +1745,7 @@ fn build_text_only_inner(
         }
     }
     if reason == "proactiveCheck" && key.starts_with("group:") {
-        if let Some(target) = crate::wake_sm::proactive_target_label(&conv, key) {
+        if let Some(target) = crate::wake_sm::proactive_target_label_for_runtime(context, &cfg, &conv, key) {
             let target = crate::model_view::strip_from_model_text(&target, &cfg);
             if !target.is_empty() {
                 out.push_str(&format!("\n【主动机会】{key}\n对象：若要开口，请明确找「{target}」搭话或接对方的近期话题（如 @ 或点名），不要面向整个群泛泛群发；不想说就只输出 [SILENT]。\n"));

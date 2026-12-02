@@ -26,9 +26,18 @@ pub(crate) struct ReachOutTarget {
 }
 
 /// Select a specific recently active or known member for a `proactiveCheck` wake.
-/// Groups select the most recent non-bot speaker from `recentMessages`/`unread`, falling back to
-/// `memberImpressions` (ready for #26 impression-card holders once landed); empty groups return `None`.
+/// Groups prefer v5 impression-card holders (visible under `MemoryStore::for_reader(key)`) when
+/// available (`select_reach_out_target_with_cards`), else select the most recent non-bot speaker from
+/// `recentMessages`/`unread`, falling back to `memberImpressions`; empty groups return `None`.
 pub(crate) fn select_reach_out_target(conv: &Conversation, key: &str) -> Option<ReachOutTarget> {
+    select_reach_out_target_with_cards(conv, key, &[])
+}
+
+pub(crate) fn select_reach_out_target_with_cards(
+    conv: &Conversation,
+    key: &str,
+    visible_cards: &[her_memory::VisibleCard],
+) -> Option<ReachOutTarget> {
     if !key.starts_with("group:") {
         return key
             .strip_prefix("private:")
@@ -39,7 +48,6 @@ pub(crate) fn select_reach_out_target(conv: &Conversation, key: &str) -> Option<
                 display: id.to_string(),
             });
     }
-    let mut best_msg: Option<(i64, usize, String, String)> = None;
     let recent = conv
         .field("recentMessages")
         .and_then(Value::as_array)
@@ -47,6 +55,7 @@ pub(crate) fn select_reach_out_target(conv: &Conversation, key: &str) -> Option<
         .flatten()
         .filter_map(crate::conversation_state::UnreadMessage::from_value);
     let unread = conv.unread().iter().cloned();
+    let mut speakers: Vec<(i64, usize, String, String)> = Vec::new();
     for (idx, msg) in recent.chain(unread).enumerate() {
         if msg.is_self() {
             continue;
@@ -58,6 +67,65 @@ pub(crate) fn select_reach_out_target(conv: &Conversation, key: &str) -> Option<
             continue;
         }
         let time = msg.time().unwrap_or(0);
+        speakers.push((time, idx, user_id, sender));
+    }
+
+    if !visible_cards.is_empty() {
+        let mut best_card_speaker: Option<(i64, usize, String, String)> = None;
+        for (time, idx, user_id, sender) in &speakers {
+            let has_card = visible_cards.iter().any(|vc| {
+                (!user_id.is_empty() && vc.card.person_id == *user_id)
+                    || (!sender.is_empty() && vc.card.person_id == *sender)
+            });
+            if !has_card {
+                continue;
+            }
+            let replace = match &best_card_speaker {
+                None => true,
+                Some((best_t, best_idx, _, _)) => (*time, *idx) > (*best_t, *best_idx),
+            };
+            if replace {
+                best_card_speaker = Some((*time, *idx, user_id.clone(), sender.clone()));
+            }
+        }
+        if let Some((_, _, user_id, sender)) = best_card_speaker {
+            let match_id = if !user_id.is_empty() {
+                user_id.clone()
+            } else {
+                sender.clone()
+            };
+            let display = match (sender.is_empty(), user_id.is_empty()) {
+                (false, false) if sender != user_id => format!("{sender}（QQ {user_id}）"),
+                (false, _) => sender,
+                (true, false) => format!("QQ {user_id}"),
+                (true, true) => unreachable!(),
+            };
+            return Some(ReachOutTarget { match_id, display });
+        }
+        if let Some(top_card) = visible_cards.first() {
+            let pid = top_card.card.person_id.trim();
+            if !pid.is_empty() {
+                let matched_name = speakers
+                    .iter()
+                    .rev()
+                    .find(|(_, _, uid, sender)| uid == pid || sender == pid)
+                    .and_then(|(_, _, _, sender)| (!sender.is_empty()).then(|| sender.clone()));
+                let display = match matched_name {
+                    Some(name) if name != pid => format!("{name}（QQ {pid}）"),
+                    Some(name) => name,
+                    None if pid.bytes().all(|b| b.is_ascii_digit()) => format!("QQ {pid}"),
+                    None => pid.to_string(),
+                };
+                return Some(ReachOutTarget {
+                    match_id: pid.to_string(),
+                    display,
+                });
+            }
+        }
+    }
+
+    let mut best_msg: Option<(i64, usize, String, String)> = None;
+    for (time, idx, user_id, sender) in speakers {
         let replace = match &best_msg {
             None => true,
             Some((best_t, best_idx, _, _)) => (time, idx) > (*best_t, *best_idx),
@@ -96,13 +164,37 @@ pub(crate) fn select_reach_out_target(conv: &Conversation, key: &str) -> Option<
 }
 
 /// Group proactive tail target display label, or `None` outside groups / when no target exists.
-pub(crate) fn proactive_target_label(conv: &Conversation, key: &str) -> Option<String> {
+pub(crate) fn proactive_target_label_with_store(
+    conv: &Conversation,
+    key: &str,
+    store: Option<&crate::memory::MemoryStore>,
+) -> Option<String> {
     if !key.starts_with("group:") {
         return None;
     }
-    select_reach_out_target(conv, key)
+    let visible_cards = store
+        .and_then(|s| s.for_reader(key).visible_cards().ok())
+        .unwrap_or_default();
+    select_reach_out_target_with_cards(conv, key, &visible_cards)
         .map(|target| target.display)
         .or_else(|| conv.last_reach_out_target().map(str::to_string))
+}
+
+pub(crate) fn proactive_target_label_for_runtime(
+    context: &RuntimeContext,
+    cfg: &Value,
+    conv: &Conversation,
+    key: &str,
+) -> Option<String> {
+    if !key.starts_with("group:") {
+        return None;
+    }
+    let store = if crate::memory::db_path_for_runtime(context).is_ok_and(|p| p.exists()) {
+        crate::memory::open_store(context, cfg).ok()
+    } else {
+        None
+    };
+    proactive_target_label_with_store(conv, key, store.as_ref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +228,10 @@ pub(crate) trait WakeStateStore {
     ) -> Result<T, SocialError>;
 
     fn conversation_keys(&self) -> Result<Vec<String>, SocialError>;
+
+    fn reach_out_visible_cards(&self, _key: &str) -> Vec<her_memory::VisibleCard> {
+        Vec::new()
+    }
 }
 
 /// Production store backed by `ConversationState` (`social-v2.json` under `locks/social-v2.lock`).
@@ -209,6 +305,21 @@ impl WakeStateStore for RuntimeWakeStore<'_> {
             .read_optional_document()
             .map(|doc| doc.conversation_keys())
             .map_err(SocialError::from_http)
+    }
+
+    fn reach_out_visible_cards(&self, key: &str) -> Vec<her_memory::VisibleCard> {
+        if !key.starts_with("group:")
+            || !crate::memory::db_path_for_runtime(self.context).is_ok_and(|p| p.exists())
+        {
+            return Vec::new();
+        }
+        let Ok(cfg) = self.context.load_config() else {
+            return Vec::new();
+        };
+        crate::memory::open_store(self.context, &cfg)
+            .ok()
+            .and_then(|store| store.for_reader(key).visible_cards().ok())
+            .unwrap_or_default()
     }
 }
 
@@ -420,6 +531,11 @@ fn claim_wake_inner(
     expected_sleep: Option<&str>,
     require_active_deadline: bool,
 ) -> Result<(Value, String), SocialError> {
+    let visible_cards = if reason == "proactiveCheck" && key.starts_with("group:") {
+        store.reach_out_visible_cards(key)
+    } else {
+        Vec::new()
+    };
     store.update_for_claim(key, |env, conv| {
         if !env.admitted {
             return Err(SocialError::Forbidden(WAKE_ACCESS_REFUSED.to_string()));
@@ -451,11 +567,11 @@ fn claim_wake_inner(
         let reach_out_target = if reason == "proactiveCheck" {
             if key.starts_with("group:") {
                 Some(
-                    select_reach_out_target(conv, key)
+                    select_reach_out_target_with_cards(conv, key, &visible_cards)
                         .ok_or_else(|| SocialError::Conflict(WAKE_PROACTIVE_SKIPPED.to_string()))?,
                 )
             } else {
-                select_reach_out_target(conv, key)
+                select_reach_out_target_with_cards(conv, key, &visible_cards)
             }
         } else {
             None
@@ -1676,6 +1792,55 @@ mod tests {
             Some(ReachOutTarget {
                 match_id: "7001".to_string(),
                 display: "7001".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn select_reach_out_target_prefers_v5_impression_card_holders_in_group() {
+        let conv = Conversation::from_value(&json!({
+            "recentMessages": [
+                {"sender": "小红", "userId": "1002", "text": "早", "isSelf": false, "time": 2000},
+                {"sender": "阿明", "userId": "1001", "text": "午安", "isSelf": false, "time": 5000}
+            ]
+        }))
+        .unwrap();
+        let card_1002 = her_memory::VisibleCard {
+            card: her_memory::ImpressionCard {
+                id: 1,
+                person_id: "1002".to_string(),
+                scope: "group:1".to_string(),
+                active_version: Some(1),
+                pending_version: None,
+                updated_at: 1000,
+            },
+            version: her_memory::ImpressionCardVersion {
+                id: 1,
+                card_id: 1,
+                version: 1,
+                summary: "小红喜欢猫猫".to_string(),
+                provenance: "inference".to_string(),
+                status: "active".to_string(),
+                created_at: 1000,
+                source_run: None,
+            },
+            evidence: Vec::new(),
+        };
+        // Recent speaker holding a v5 impression card (1002) wins over newer non-card speaker (1001).
+        assert_eq!(
+            select_reach_out_target_with_cards(&conv, "group:1", std::slice::from_ref(&card_1002)),
+            Some(ReachOutTarget {
+                match_id: "1002".to_string(),
+                display: "小红（QQ 1002）".to_string(),
+            })
+        );
+        // Empty recentMessages falls back to the top visible v5 impression card holder.
+        let empty = Conversation::from_value(&json!({})).unwrap();
+        assert_eq!(
+            select_reach_out_target_with_cards(&empty, "group:1", &[card_1002]),
+            Some(ReachOutTarget {
+                match_id: "1002".to_string(),
+                display: "QQ 1002".to_string(),
             })
         );
     }
