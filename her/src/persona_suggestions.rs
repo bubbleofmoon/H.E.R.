@@ -399,6 +399,25 @@ enum EvidenceMatch {
     Forbidden(&'static str),
 }
 
+fn evidence_belongs_to_persona(
+    personas_doc: &Value,
+    conv_key: &str,
+    persona_id: &str,
+    msg_persona: Option<&str>,
+    msg_time_ms: Option<i64>,
+) -> bool {
+    if let Some(mp) = msg_persona {
+        return mp == persona_id;
+    }
+    if crate::persona::effective_id_in_doc(personas_doc, conv_key).as_deref() != Some(persona_id) {
+        return false;
+    }
+    if let Some(floor_ms) = crate::persona::reassigned_floor(personas_doc, conv_key, persona_id) {
+        return msg_time_ms.is_some_and(|t| t >= floor_ms);
+    }
+    true
+}
+
 fn check_social_v2_evidence(
     social_doc: &crate::conversation_state::SocialDocument,
     personas_doc: &Value,
@@ -429,12 +448,15 @@ fn check_social_v2_evidence(
                     "evidence must come only from HER's own messages",
                 ));
             }
-            let msg_persona = msg
-                .field("personaId")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| crate::persona::effective_id_in_doc(personas_doc, &conv_key));
-            if msg_persona.as_deref() != Some(persona_id) {
+            let msg_persona = msg.field("personaId").and_then(Value::as_str);
+            let msg_time = msg.field("time").and_then(Value::as_i64);
+            if !evidence_belongs_to_persona(
+                personas_doc,
+                &conv_key,
+                persona_id,
+                msg_persona,
+                msg_time,
+            ) {
                 return Some(EvidenceMatch::Forbidden(
                     "evidence comes from a conversation where another persona was active",
                 ));
@@ -481,7 +503,7 @@ fn check_conversations_db_evidence(
 
     // Check completed QQ send tool_runs.
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT t.conversation, tr.arguments, tr.result
+        "SELECT t.conversation, tr.arguments, tr.result, t.begun_ms
          FROM tool_runs tr
          JOIN turns t ON tr.turn_id = t.id
          WHERE tr.state = 'completed'
@@ -492,17 +514,23 @@ fn check_conversations_db_evidence(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         }) {
             for row in rows.flatten() {
-                let (conv_key, args_raw, res_raw) = row;
+                let (conv_key, args_raw, res_raw, begun_ms) = row;
                 let Some(res_raw) = res_raw else { continue };
                 let parsed = parse_tool_result_text(&res_raw);
                 let ids = extract_result_message_ids(&parsed);
                 if ids.iter().any(|id| id == wanted_id) {
-                    if crate::persona::effective_id_in_doc(personas_doc, &conv_key).as_deref()
-                        != Some(persona_id)
-                    {
+                    let msg_persona = parsed.get("personaId").and_then(Value::as_str);
+                    if !evidence_belongs_to_persona(
+                        personas_doc,
+                        &conv_key,
+                        persona_id,
+                        msg_persona,
+                        Some(begun_ms),
+                    ) {
                         return Some(EvidenceMatch::Forbidden(
                             "evidence comes from a conversation where another persona was active",
                         ));
@@ -525,7 +553,7 @@ fn check_conversations_db_evidence(
 
     // Check assistant / tool_result events.
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT t.conversation, e.kind, e.payload
+        "SELECT t.conversation, e.kind, e.payload, e.created_ms
          FROM events e
          JOIN turns t ON e.turn_id = t.id
          WHERE e.kind IN ('assistant', 'tool_result')",
@@ -535,10 +563,11 @@ fn check_conversations_db_evidence(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         }) {
             for row in rows.flatten() {
-                let (conv_key, kind, payload_raw) = row;
+                let (conv_key, kind, payload_raw, created_ms) = row;
                 let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
                     continue;
                 };
@@ -559,9 +588,14 @@ fn check_conversations_db_evidence(
                             })
                 };
                 if matched {
-                    if crate::persona::effective_id_in_doc(personas_doc, &conv_key).as_deref()
-                        != Some(persona_id)
-                    {
+                    let msg_persona = payload.get("personaId").and_then(Value::as_str);
+                    if !evidence_belongs_to_persona(
+                        personas_doc,
+                        &conv_key,
+                        persona_id,
+                        msg_persona,
+                        Some(created_ms),
+                    ) {
                         return Some(EvidenceMatch::Forbidden(
                             "evidence comes from a conversation where another persona was active",
                         ));
@@ -595,7 +629,13 @@ fn check_outbox_evidence(
     ) else {
         return None;
     };
-    let mut intents: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    struct OutboxIntent {
+        conv_key: String,
+        msgs: Vec<String>,
+        persona_id: Option<String>,
+        t: Option<i64>,
+    }
+    let mut intents: HashMap<String, OutboxIntent> = HashMap::new();
     for rec in &records {
         if rec["k"] == "intent" {
             if let (Some(batch), Some(key)) = (rec["batch"].as_str(), rec["key"].as_str()) {
@@ -608,7 +648,15 @@ fn check_outbox_evidence(
                             .collect()
                     })
                     .unwrap_or_default();
-                intents.insert(batch.to_string(), (key.to_string(), msgs));
+                intents.insert(
+                    batch.to_string(),
+                    OutboxIntent {
+                        conv_key: key.to_string(),
+                        msgs,
+                        persona_id: rec["personaId"].as_str().map(str::to_string),
+                        t: rec["t"].as_i64(),
+                    },
+                );
             }
         }
     }
@@ -616,18 +664,23 @@ fn check_outbox_evidence(
         if rec["k"] == "confirmed" && scalar_id(rec.get("messageId")).as_deref() == Some(wanted_id)
         {
             if let Some(batch) = rec["batch"].as_str() {
-                if let Some((conv_key, msgs)) = intents.get(batch) {
-                    if crate::persona::effective_id_in_doc(personas_doc, conv_key).as_deref()
-                        != Some(persona_id)
-                    {
+                if let Some(intent) = intents.get(batch) {
+                    let msg_time = rec["t"].as_i64().or(intent.t);
+                    if !evidence_belongs_to_persona(
+                        personas_doc,
+                        &intent.conv_key,
+                        persona_id,
+                        intent.persona_id.as_deref(),
+                        msg_time,
+                    ) {
                         return Some(EvidenceMatch::Forbidden(
                             "evidence comes from a conversation where another persona was active",
                         ));
                     }
                     let idx = rec["idx"].as_u64().unwrap_or(0) as usize;
-                    let snippet = msgs.get(idx).cloned().unwrap_or_default();
+                    let snippet = intent.msgs.get(idx).cloned().unwrap_or_default();
                     return Some(EvidenceMatch::Valid {
-                        conversation: conv_key.clone(),
+                        conversation: intent.conv_key.clone(),
                         text: snippet,
                     });
                 }
@@ -939,12 +992,16 @@ pub(crate) fn submit_from_tool(
     });
 
     let part_allowed_for_auto = allowed_parts.iter().any(|p| p == &canonical_part);
-    if edit_mode != "auto" || !part_allowed_for_auto {
+    let group_rewrite_blocked = conversation.starts_with("group:")
+        && crate::rules::no_group_rewrite_owner_or_persona_enabled(cfg);
+    if edit_mode != "auto" || !part_allowed_for_auto || group_rewrite_blocked {
         let saved = mutate(context, |doc| {
             let id = next_suggestion_id(doc);
             base_record["id"] = json!(id.clone());
             base_record["status"] = json!("pending");
-            base_record["queueReason"] = json!(if edit_mode != "auto" {
+            base_record["queueReason"] = json!(if group_rewrite_blocked {
+                "group-rewrite-red-line"
+            } else if edit_mode != "auto" {
                 "manual-mode"
             } else {
                 "part-requires-manual-approval"
@@ -1079,6 +1136,8 @@ pub(crate) fn submit_from_tool(
 
     // Build independent checker prompt with model_view single-pass redaction.
     let redacted_cfg = crate::model_view::with_blacklist(context, cfg);
+    let redacted_persona_name =
+        crate::model_view::strip_from_model_text(&persona_name, &redacted_cfg);
     let current_text = crate::model_view::strip_from_model_text(
         &current_part_preview(&active_ver, &canonical_part),
         &redacted_cfg,
@@ -1098,7 +1157,7 @@ pub(crate) fn submit_from_tool(
         .collect();
     let checker_system = "你是独立的人设审校者。根据人设当前设定、拟修改字段、修改理由和她自己的历史发言证据，判断是否应该批准本次微调。要求保持人设核心性格一致，不越权、不引入外部规则修改。只输出一行 JSON：{\"approved\": true|false, \"reason\": \"简短原因\"}。";
     let checker_input = format!(
-        "人设名称：{persona_name}\n目标字段：{canonical_part}\n当前内容：{current_text}\n拟修改内容：{redacted_proposed}\n修改理由：{redacted_reason}\n历史发言证据：\n{}",
+        "人设名称：{redacted_persona_name}\n目标字段：{canonical_part}\n当前内容：{current_text}\n拟修改内容：{redacted_proposed}\n修改理由：{redacted_reason}\n历史发言证据：\n{}",
         evidence_lines.join("\n")
     );
 
@@ -1251,6 +1310,38 @@ pub(crate) fn submit_from_tool(
 
     match faithfulness_result {
         Ok(report) if report.passed => {
+            // Recheck group rewrite red line before activating in case it was turned on mid-flight.
+            let latest_cfg = context.load_config().unwrap_or_else(|_| cfg.clone());
+            if conversation.starts_with("group:")
+                && crate::rules::no_group_rewrite_owner_or_persona_enabled(&latest_cfg)
+            {
+                if let Err((_, revert_err)) = crate::persona::finalize_auto_candidate(
+                    context,
+                    &persona_id,
+                    candidate_version,
+                    base_version,
+                    false,
+                    Some("group-rewrite-red-line"),
+                    &crate::persona::no_authority,
+                ) {
+                    return Err(format!("群聊改写红线已开启，且候选版本回滚失败：{revert_err}"));
+                }
+                mutate(context, |doc| {
+                    if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                        item["status"] = json!("pending");
+                        item["queueReason"] = json!("group-rewrite-red-line");
+                    }
+                    Ok(())
+                })
+                .map_err(|(_, e)| format!("群聊改写红线已拦截激活，但建议记录写入失败：{e}"))?;
+                return Ok(json!({
+                    "ok": true,
+                    "queued": true,
+                    "status": "pending",
+                    "id": suggestion_id,
+                    "reason": "group-rewrite-red-line"
+                }));
+            }
             match crate::persona::finalize_auto_candidate(
                 context,
                 &persona_id,
@@ -1262,7 +1353,7 @@ pub(crate) fn submit_from_tool(
             ) {
                 Ok(active_now) => {
                     let report_val = serde_json::to_value(&report).unwrap_or(Value::Null);
-                    let _ = mutate(context, |doc| {
+                    let store_res = mutate(context, |doc| {
                         if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
                             item["status"] = json!("applied");
                             item["resolvedAt"] = json!(now());
@@ -1274,6 +1365,20 @@ pub(crate) fn submit_from_tool(
                         Ok(())
                     });
                     crate::persona::rebrief_persona_conversations(context, &persona_id);
+                    if let Err((_, store_err)) = store_res {
+                        let alert = format!(
+                            "人设「{persona_name}」已激活至 v{active_now}（提案 {suggestion_id}），但建议状态记录写入失败：{store_err}"
+                        );
+                        send_owner_alert(
+                            context,
+                            cfg,
+                            &alert,
+                            &format!("persona-auto-edit-store-err:{suggestion_id}"),
+                        );
+                        return Err(format!(
+                            "人设已更新至 v{active_now}，但建议状态记录写入失败：{store_err}"
+                        ));
+                    }
                     if notify {
                         let notice = format!(
                             "人设「{persona_name}」已自动更新（{canonical_part}，v{active_now}，提案 {suggestion_id}）。理由：{reason}\n如需一步撤销请发送：/persona undo {suggestion_id}"
@@ -1295,7 +1400,7 @@ pub(crate) fn submit_from_tool(
                     }))
                 }
                 Err((_, err)) => {
-                    let _ = crate::persona::finalize_auto_candidate(
+                    let rollback_res = crate::persona::finalize_auto_candidate(
                         context,
                         &persona_id,
                         candidate_version,
@@ -1304,14 +1409,28 @@ pub(crate) fn submit_from_tool(
                         Some(&err),
                         &crate::persona::no_authority,
                     );
-                    let _ = mutate(context, |doc| {
+                    let store_res = mutate(context, |doc| {
                         if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
                             item["status"] = json!("pending");
                             item["queueReason"] = json!(err);
+                            if let Err((_, ref rb_err)) = rollback_res {
+                                item["revertError"] = json!(rb_err);
+                            }
                         }
                         Ok(())
                     });
-                    Err(err)
+                    match (rollback_res, store_res) {
+                        (Err((_, rb_err)), Err((_, st_err))) => Err(format!(
+                            "激活候选版本失败（{err}），候选回滚失败（{rb_err}），且建议记录更新失败（{st_err}）"
+                        )),
+                        (Err((_, rb_err)), Ok(_)) => Err(format!(
+                            "激活候选版本失败（{err}），且候选回滚失败（{rb_err}）"
+                        )),
+                        (Ok(_), Err((_, st_err))) => Err(format!(
+                            "激活候选版本失败（{err}），且建议记录更新失败（{st_err}）"
+                        )),
+                        (Ok(_), Ok(_)) => Err(err),
+                    }
                 }
             }
         }
@@ -1323,17 +1442,46 @@ pub(crate) fn submit_from_tool(
                 ),
                 Err(err) => (err.clone(), json!({ "passed": false, "error": err })),
             };
-            let _ = crate::persona::finalize_auto_candidate(
+            settle_failed_faithfulness(
                 context,
+                cfg,
                 &persona_id,
+                &persona_name,
+                &suggestion_id,
                 candidate_version,
                 base_version,
-                false,
-                Some(&fail_summary),
-                &crate::persona::no_authority,
-            );
-            let _ = mutate(context, |doc| {
-                if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                &fail_summary,
+                report_val,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_failed_faithfulness(
+    context: &RuntimeContext,
+    cfg: &Value,
+    persona_id: &str,
+    persona_name: &str,
+    suggestion_id: &str,
+    candidate_version: u64,
+    base_version: u64,
+    fail_summary: &str,
+    report_val: Value,
+) -> Result<Value, String> {
+    let finalize_res = crate::persona::finalize_auto_candidate(
+        context,
+        persona_id,
+        candidate_version,
+        base_version,
+        false,
+        Some(fail_summary),
+        &crate::persona::no_authority,
+    );
+    match finalize_res {
+        Ok(_) => {
+            let store_res = mutate(context, |doc| {
+                if let Some(item) = find_suggestion_mut(doc, suggestion_id) {
                     item["status"] = json!("reverted");
                     item["resolvedAt"] = json!(now());
                     item["resolvedBy"] = json!("faithfulness");
@@ -1343,6 +1491,20 @@ pub(crate) fn submit_from_tool(
                 }
                 Ok(())
             });
+            if let Err((_, store_err)) = store_res {
+                let alert = format!(
+                    "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
+                );
+                send_owner_alert(
+                    context,
+                    cfg,
+                    &alert,
+                    &format!("persona-faithfulness-store-err:{suggestion_id}"),
+                );
+                return Err(format!(
+                    "忠实度校验未通过并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
+                ));
+            }
             let alert = format!(
                 "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验，已自动回滚至 v{base_version}。详情：{fail_summary}"
             );
@@ -1360,6 +1522,37 @@ pub(crate) fn submit_from_tool(
                 "revertedTo": base_version,
                 "reason": "忠实度校验未通过，已回滚至原版本"
             }))
+        }
+        Err((_, revert_err)) => {
+            let store_res = mutate(context, |doc| {
+                if let Some(item) = find_suggestion_mut(doc, suggestion_id) {
+                    item["status"] = json!("revert-failed");
+                    item["resolvedAt"] = json!(now());
+                    item["resolvedBy"] = json!("faithfulness");
+                    item["appliedVersion"] = json!(candidate_version);
+                    item["previousActiveVersion"] = json!(base_version);
+                    item["revertError"] = json!(revert_err);
+                    item["faithfulnessReport"] = report_val.clone();
+                }
+                Ok(())
+            });
+            let alert = format!(
+                "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验（{fail_summary}），且自动回滚失败：{revert_err}"
+            );
+            send_owner_alert(
+                context,
+                cfg,
+                &alert,
+                &format!("persona-faithfulness-revert-failed:{suggestion_id}"),
+            );
+            match store_res {
+                Ok(_) => Err(format!(
+                    "忠实度校验未通过（{fail_summary}），且候选版本回滚失败：{revert_err}"
+                )),
+                Err((_, store_err)) => Err(format!(
+                    "忠实度校验未通过（{fail_summary}），候选版本回滚失败（{revert_err}），且建议记录写入失败：{store_err}"
+                )),
+            }
         }
     }
 }
@@ -1941,5 +2134,335 @@ mod tests {
         .unwrap();
         assert_eq!(res["status"], "pending");
         assert_eq!(res["queued"], true);
+    }
+
+    #[test]
+    fn group_turn_queues_as_pending_when_no_group_rewrite_red_line_is_on() {
+        let fix = Fixture::new("red-line-group-queue");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let p1 = crate::persona::create(
+            &fix.context,
+            &json!({
+                "name": "小鲸鱼",
+                "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。",
+                "notes": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。",
+                "compact": "你是小鲸鱼，蓝色小鲸鱼。"
+            }),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
+        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:420042": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-self-1", "isSelf": true, "text": "我喜欢白米饭"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Install an approving checker: with noGroupRewriteOwnerOrPersona=true (default),
+        // group turns must NOT call auto-activation; they must queue as pending.
+        one_shot::install_test_model(
+            &fix.context,
+            Job::PersonaChecker,
+            Arc::new(StubChecker(Mutex::new(VecDeque::from([Ok(
+                r#"{"approved":true,"reason":"ok"}"#.to_string(),
+            )])))),
+        );
+        let cfg = fix.context.load_config().unwrap();
+        let res = submit_from_tool(
+            &fix.context,
+            &cfg,
+            "group:420042",
+            &json!({
+                "part": "notes",
+                "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱白米饭。",
+                "reason": "自己说过喜欢米饭",
+                "evidenceMessageIds": ["m-self-1"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["status"], "pending", "{res}");
+        assert_eq!(res["queued"], true, "{res}");
+        assert_eq!(
+            crate::persona::load(&fix.context).unwrap()["personas"][&p1]["activeVersion"],
+            1,
+            "activeVersion must remain 1 when group rewrite red line is on"
+        );
+        let stored = load(&fix.context).unwrap();
+        assert_eq!(stored["suggestions"][0]["queueReason"], "group-rewrite-red-line");
+    }
+
+    #[test]
+    fn checker_prompt_redacts_persona_name() {
+        let fix = Fixture::new("checker-redact-name");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let p1 = crate::persona::create(
+            &fix.context,
+            &json!({
+                "name": "小鲸鱼SECRET",
+                "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。",
+                "notes": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。",
+                "compact": "你是小鲸鱼，蓝色小鲸鱼。"
+            }),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
+        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
+        std::fs::write(
+            fix.root.join("config/config.json"),
+            json!({
+                "consoleToken": "fixture-token",
+                "ownerQQ": 8808,
+                "allow": {"groups": [420042], "private": [8808]},
+                "socialV2": {"context": {"stripFromModelText": ["SECRET"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "private:8808": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-priv-1", "isSelf": true, "text": "我喜欢大海"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        struct CaptureChecker(Arc<Mutex<String>>);
+        impl OneShot for CaptureChecker {
+            fn complete(&self, _system: &str, input: &str) -> Result<String, ModelError> {
+                *self.0.lock().unwrap() = input.to_string();
+                Ok(r#"{"approved":false,"reason":"stop"}"#.to_string())
+            }
+        }
+        let seen = Arc::new(Mutex::new(String::new()));
+        one_shot::install_test_model(
+            &fix.context,
+            Job::PersonaChecker,
+            Arc::new(CaptureChecker(Arc::clone(&seen))),
+        );
+        let cfg = fix.context.load_config().unwrap();
+        let _ = submit_from_tool(
+            &fix.context,
+            &cfg,
+            "private:8808",
+            &json!({
+                "part": "notes",
+                "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱大海。",
+                "reason": "自己说过喜欢大海",
+                "evidenceMessageIds": ["m-priv-1"]
+            }),
+        )
+        .unwrap();
+        let captured = seen.lock().unwrap().clone();
+        assert!(!captured.is_empty(), "checker must have been invoked");
+        assert!(
+            !captured.contains("SECRET"),
+            "checker prompt must redact persona_name:\n{captured}"
+        );
+        assert!(captured.contains("小鲸鱼【已隐藏】"), "{captured}");
+    }
+
+    #[test]
+    fn evidence_guard_blocks_prior_persona_sends_after_reassignment() {
+        let fix = Fixture::new("reassign-evidence");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let p_a = crate::persona::create(
+            &fix.context,
+            &json!({"name": "小鲸鱼", "core": "你是小鲸鱼。"}),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p_a, "version": 1}), open).unwrap();
+        let p_b = crate::persona::create(
+            &fix.context,
+            &json!({"name": "小橘猫", "core": "你是小橘猫。"}),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p_b, "version": 1}), open).unwrap();
+
+        let now_t = crate::parity_clock::now_ms() as i64;
+        let t_old = now_t - 60_000;
+        crate::persona::assign(
+            &fix.context,
+            &json!({"conversation": "private:8808", "persona": p_a}),
+            open,
+        )
+        .unwrap();
+
+        // 1) social-v2.json send without personaId while p_a was active (t_old + 1000)
+        // 2) outbox send while p_a was active (t_old + 2000)
+        // 3) conversations.db tool_run send while p_a was active (t_old + 3000)
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "private:8808": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-sv2-a", "isSelf": true, "text": "我是鲸鱼", "time": t_old + 1000}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &fix.context,
+            &json!({"batch": "b-a", "k": "intent", "key": "private:8808", "epoch": "e1", "messages": ["鲸鱼出站"], "t": t_old + 2000}),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &fix.context,
+            &json!({"batch": "b-a", "k": "confirmed", "idx": 0, "messageId": "m-outbox-a", "t": t_old + 2001}),
+        )
+        .unwrap();
+
+        let db = Connection::open(fix.root.join("data/conversations.db")).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        crate::harness::store::ensure_v3_schema_in_tx(&tx).unwrap();
+        tx.commit().unwrap();
+        db.execute(
+            "INSERT INTO sessions(id, conversation, generation) VALUES('s1', 'private:8808', 'g1')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO turns(id, session_id, conversation, profile, state, begun_ms) VALUES('t1', 's1', 'private:8808', 'reserved2', 'completed', ?1)",
+            [t_old + 3000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO model_attempts(id, turn_id, model, endpoint, state, begun_ms) VALUES('a1', 't1', 'm', 'e', 'completed', ?1)",
+            [t_old + 3000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO tool_runs(id, turn_id, attempt_id, call_id, name, arguments, state, begun_ms, result) VALUES('tr1', 't1', 'a1', 'c1', 'qq_send_message', '{\"text\":\"数据库鲸鱼\"}', 'completed', ?1, '{\"message_id\":\"m-db-a\"}')",
+            [t_old + 3000],
+        )
+        .unwrap();
+        drop(db);
+
+        // Reassign private:8808 from p_a to p_b at current clock (>= now_t > t_old + 3000)!
+        crate::persona::assign(
+            &fix.context,
+            &json!({"conversation": "private:8808", "persona": p_b}),
+            open,
+        )
+        .unwrap();
+
+        let cfg = fix.context.load_config().unwrap();
+        for old_id in ["m-sv2-a", "m-outbox-a", "m-db-a"] {
+            let err = submit_from_tool(
+                &fix.context,
+                &cfg,
+                "private:8808",
+                &json!({
+                    "part": "notes",
+                    "proposedText": "冒充前人设发言",
+                    "reason": "跨人设引用测试",
+                    "evidenceMessageIds": [old_id]
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("another persona") || err.contains("另一") || err.contains("其他人设"),
+                "{old_id} from prior persona must be rejected after reassignment: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_failure_is_reported_honestly_and_not_marked_reverted() {
+        let fix = Fixture::new("honest-rollback-fail");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        let p1 = crate::persona::create(
+            &fix.context,
+            &json!({
+                "name": "小鲸鱼",
+                "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。",
+                "compact": "你是小鲸鱼，蓝色小鲸鱼。"
+            }),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
+        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "private:8808": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-self-1", "isSelf": true, "text": "哼哼"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Checker approves, then while verify_persona_version runs, hold personas.lock so rollback
+        // finalize_auto_candidate fails (or hold persona-suggestions.lock? Let's hold personas.lock!).
+        // Even simpler: use a custom checker? No, verify_persona_version takes ~1-2s; instead test
+        // the extracted helper `handle_failed_faithfulness_outcome` OR hold the file lock in a thread!
+        // Let's hold `locks/personas.lock` right inside a background thread while faithfulness runs?
+        // Actually `finalize_auto_candidate` waits up to GATE_WAIT (5s), so a thread holding `locks/personas.lock`
+        // for 6 seconds after candidate creation is deterministic if we spawn it during faithfulness!
+        // Wait: even cleaner & instant (no 5s wait): test `settle_failed_faithfulness` directly!
+        let err_outcome = settle_failed_faithfulness(
+            &fix.context,
+            &fix.context.load_config().unwrap(),
+            &p1,
+            "小鲸鱼",
+            "ps-test-1",
+            999, // nonexistent candidate_version -> finalize_auto_candidate returns Err!
+            1,
+            "simulated faithfulness failure",
+            json!({"passed": false}),
+        );
+        assert!(
+            err_outcome.is_err(),
+            "rollback failure must return Err instead of ok:false/status:reverted: {err_outcome:?}"
+        );
+        let msg = err_outcome.unwrap_err();
+        assert!(
+            msg.contains("回滚失败") || msg.contains("revert") || msg.contains("rollback"),
+            "error message must mention rollback failure honestly: {msg}"
+        );
     }
 }

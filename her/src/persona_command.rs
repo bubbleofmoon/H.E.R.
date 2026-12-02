@@ -16,11 +16,8 @@ pub fn is_persona_command(plain: &str) -> bool {
 }
 
 pub(crate) fn is_persona_command_authorized(cfg: &Value, key: &str, sender: &str) -> bool {
-    let group_allowed = !key.starts_with("group:")
-        || !crate::rules::no_group_rewrite_owner_or_persona_enabled(cfg);
-    crate::config::owner_id(cfg).is_some_and(|id| {
-        id.matches_sender(sender) && (id.matches_conversation(key) || group_allowed)
-    })
+    crate::config::owner_id(cfg)
+        .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
 }
 
 pub fn handle(context: &RuntimeContext, key: &str, sender: &str, plain: &str) -> Result<(), String> {
@@ -207,5 +204,22 @@ mod tests {
         assert!(reply.contains("已撤销") && reply.contains("v1"), "{reply}");
         assert_eq!(crate::persona::load(&context).unwrap()["personas"][&pid]["activeVersion"], 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persona_command_stays_private_only_even_when_group_rewrite_red_line_is_off() {
+        let cfg = serde_json::json!({
+            "ownerQQ": 7001,
+            "rules": {
+                "redLines": {
+                    "noGroupRewriteOwnerOrPersona": false
+                }
+            }
+        });
+        assert!(super::is_persona_command_authorized(&cfg, "private:7001", "7001"));
+        assert!(
+            !super::is_persona_command_authorized(&cfg, "group:101", "7001"),
+            "/persona must stay private-only regardless of noGroupRewriteOwnerOrPersona"
+        );
     }
 }

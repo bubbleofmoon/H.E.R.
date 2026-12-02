@@ -3,7 +3,7 @@ use super::evidence;
 use crate::harness::one_shot::OneShot;
 use crate::memory::{
     CardEvidenceInput, DigestCardWrite, DigestCursor, EventSourceLink, MemoryStore, NewDatedEvent,
-    NewMemory, PersonCardDetail,
+    NewMemory, VisibleCard,
 };
 use crate::runtime::RuntimeContext;
 use serde_json::Value;
@@ -239,7 +239,7 @@ fn civil_day(cfg: &Value, now_ms: i64) -> String {
 }
 
 struct VerifiedCardState {
-    detail: PersonCardDetail,
+    card: VisibleCard,
     owner_facts: Vec<crate::memory::ImpressionCardEvidence>,
     verified_inference: Vec<crate::memory::ImpressionCardEvidence>,
     unsupported_ids: Vec<i64>,
@@ -286,44 +286,50 @@ struct ParsedOutput {
 
 impl Digest<'_> {
     fn verify_existing_cards(&self, key: &str) -> Result<Vec<VerifiedCardState>, DigestError> {
-        let details = self.store.cards_in_scope(key).map_err(|_| DigestError::Storage)?;
-        let mut out = Vec::with_capacity(details.len());
-        for detail in details {
+        let visible = self
+            .store
+            .for_reader(key)
+            .visible_cards()
+            .map_err(|_| DigestError::Storage)?;
+        let scoped: Vec<VisibleCard> = visible
+            .into_iter()
+            .filter(|vc| vc.card.scope == key)
+            .collect();
+        let mut out = Vec::with_capacity(scoped.len());
+        for card in scoped {
             let mut owner_facts = Vec::new();
             let mut verified_inference = Vec::new();
             let mut unsupported_ids = Vec::new();
             let mut unsupported_quotes = Vec::new();
-            if let Some(active) = &detail.active {
-                for ev in &active.evidence {
-                    if ev.superseded_by.is_some() {
-                        continue;
-                    }
-                    if ev.owner_fact {
-                        owner_facts.push(ev.clone());
-                        continue;
-                    }
-                    let supported = match ev.message_seq {
-                        None => false,
-                        Some(seq) => match evidence::lookup_message_text(self.context, self.cfg, &ev.conversation, seq) {
-                            Ok(evidence::MessageLookup::Found(text)) => {
-                                let q = ev.quote.trim();
-                                !q.is_empty() && text.contains(q)
-                            }
-                            Ok(evidence::MessageLookup::Missing) => false,
-                            Ok(evidence::MessageLookup::Unknown) => true,
-                            Err(_) => true,
-                        },
-                    };
-                    if supported {
-                        verified_inference.push(ev.clone());
-                    } else {
-                        unsupported_ids.push(ev.id);
-                        unsupported_quotes.push(ev.quote.clone());
-                    }
+            for ev in &card.evidence {
+                if ev.superseded_by.is_some() {
+                    continue;
+                }
+                if ev.owner_fact {
+                    owner_facts.push(ev.clone());
+                    continue;
+                }
+                let supported = match ev.message_seq {
+                    None => false,
+                    Some(seq) => match evidence::lookup_message_text(self.context, self.cfg, &ev.conversation, seq) {
+                        Ok(evidence::MessageLookup::Found(text)) => {
+                            let q = ev.quote.trim();
+                            !q.is_empty() && text.contains(q)
+                        }
+                        Ok(evidence::MessageLookup::Missing) => false,
+                        Ok(evidence::MessageLookup::Unknown) => true,
+                        Err(_) => true,
+                    },
+                };
+                if supported {
+                    verified_inference.push(ev.clone());
+                } else {
+                    unsupported_ids.push(ev.id);
+                    unsupported_quotes.push(ev.quote.clone());
                 }
             }
             out.push(VerifiedCardState {
-                detail,
+                card,
                 owner_facts,
                 verified_inference,
                 unsupported_ids,
@@ -348,20 +354,15 @@ impl Digest<'_> {
         let mut lines = Vec::new();
         for vc in verified_cards {
             let mut kept_lines: Vec<String> = vc
-                .detail
-                .active
-                .as_ref()
-                .map(|a| {
-                    a.version
-                        .summary
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .filter(|l| !vc.unsupported_quotes.iter().any(|uq| l == uq || (!uq.trim().is_empty() && l.contains(uq.trim()))))
-                        .map(|l| crate::model_view::strip_from_model_text(l, &view))
-                        .collect()
-                })
-                .unwrap_or_default();
+                .card
+                .version
+                .summary
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .filter(|l| !vc.unsupported_quotes.iter().any(|uq| l == uq || (!uq.trim().is_empty() && l.contains(uq.trim()))))
+                .map(|l| crate::model_view::strip_from_model_text(l, &view))
+                .collect();
             for fact in &vc.owner_facts {
                 let q = crate::model_view::strip_from_model_text(fact.quote.trim(), &view);
                 if !q.is_empty() && !kept_lines.iter().any(|l| l == &q) {
@@ -369,7 +370,7 @@ impl Digest<'_> {
                 }
             }
             if !kept_lines.is_empty() {
-                lines.push(format!("- {}: {}", vc.detail.card.person_id, kept_lines.join(" / ")));
+                lines.push(format!("- {}: {}", vc.card.card.person_id, kept_lines.join(" / ")));
             }
         }
         for (name, traits) in short_term {
@@ -427,7 +428,7 @@ impl Digest<'_> {
             if !touched_people.insert(person_id.clone()) {
                 continue;
             }
-            let existing = verified_cards.iter().find(|vc| vc.detail.card.person_id == person_id);
+            let existing = verified_cards.iter().find(|vc| vc.card.card.person_id == person_id);
             let mut evidence_out: Vec<CardEvidenceInput> = Vec::new();
             let mut seen_quotes = HashSet::new();
 
@@ -538,7 +539,7 @@ impl Digest<'_> {
 
         // Also supersede unsupported inference lines on untouched existing cards in this scope.
         for vc in verified_cards {
-            if vc.unsupported_ids.is_empty() || touched_people.contains(&vc.detail.card.person_id) {
+            if vc.unsupported_ids.is_empty() || touched_people.contains(&vc.card.card.person_id) {
                 continue;
             }
             let remaining_ev: Vec<CardEvidenceInput> = vc
@@ -555,7 +556,7 @@ impl Digest<'_> {
                 .collect();
             if remaining_ev.is_empty() {
                 plans.push(CardWritePlan {
-                    person_id: vc.detail.card.person_id.clone(),
+                    person_id: vc.card.card.person_id.clone(),
                     summary: String::new(),
                     provenance: "inference".to_string(),
                     pending: false,
@@ -571,21 +572,16 @@ impl Digest<'_> {
                     .filter(|s| !s.is_empty())
                     .collect();
                 let mut kept_lines: Vec<String> = vc
-                    .detail
-                    .active
-                    .as_ref()
-                    .map(|a| {
-                        a.version
-                            .summary
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .filter(|l| !vc.unsupported_quotes.iter().any(|uq| !uq.trim().is_empty() && l.contains(uq.trim())))
-                            .filter(|l| !owner_fact_lines.iter().any(|f| f == l))
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                    .card
+                    .version
+                    .summary
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .filter(|l| !vc.unsupported_quotes.iter().any(|uq| !uq.trim().is_empty() && l.contains(uq.trim())))
+                    .filter(|l| !owner_fact_lines.iter().any(|f| f == l))
+                    .map(str::to_string)
+                    .collect();
                 if kept_lines.is_empty() && !vc.verified_inference.is_empty() {
                     kept_lines = vc.verified_inference.iter().map(|e| e.quote.clone()).collect();
                 }
@@ -596,7 +592,7 @@ impl Digest<'_> {
                     "inference"
                 };
                 plans.push(CardWritePlan {
-                    person_id: vc.detail.card.person_id.clone(),
+                    person_id: vc.card.card.person_id.clone(),
                     summary,
                     provenance: provenance.to_string(),
                     pending: false,

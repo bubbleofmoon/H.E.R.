@@ -49,8 +49,22 @@ function draftFromSummary(summary: PersonaSuggestionSummary): RulesDraft {
   };
 }
 
+function draftsEqual(a: RulesDraft, b: RulesDraft): boolean {
+  if (
+    a.editMode !== b.editMode ||
+    a.perWeek !== b.perWeek ||
+    a.monthlyDriftPause !== b.monthlyDriftPause ||
+    a.notify !== b.notify ||
+    a.parts.length !== b.parts.length
+  ) {
+    return false;
+  }
+  const bSet = new Set(b.parts);
+  return a.parts.every((part) => bSet.has(part));
+}
+
 export const PersonaSuggestionsTab: React.FC = () => {
-  const { openConfirm, pushToast } = useConsole();
+  const { openConfirm, pushToast, setDirtyEntry } = useConsole();
   const [loading, setLoading] = useState(true);
   const [savingRules, setSavingRules] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -104,10 +118,80 @@ export const PersonaSuggestionsTab: React.FC = () => {
   const setDraft = useCallback(
     (next: RulesDraft) => {
       if (!activePersona) return;
-      setDraftOverrides((prev) => ({ ...prev, [activePersona.id]: next }));
+      const baseline = draftFromSummary(activePersona);
+      setDraftOverrides((prev) => {
+        if (draftsEqual(next, baseline)) {
+          if (!(activePersona.id in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[activePersona.id];
+          return rest;
+        }
+        return { ...prev, [activePersona.id]: next };
+      });
     },
     [activePersona],
   );
+
+  const dirtyPersonaIds = useMemo(
+    () =>
+      Object.entries(draftOverrides)
+        .filter(([id, d]) => {
+          const summary = personas.find((p) => p.id === id);
+          return summary ? !draftsEqual(d, draftFromSummary(summary)) : false;
+        })
+        .map(([id]) => id),
+    [draftOverrides, personas],
+  );
+
+  const handleSaveAllDirty = useCallback(async () => {
+    if (savingRules || dirtyPersonaIds.length === 0) return;
+    setSavingRules(true);
+    try {
+      for (const id of dirtyPersonaIds) {
+        const d = draftOverrides[id];
+        if (!d) continue;
+        const autoRules: PersonaAutoRules = {
+          parts: d.parts,
+          perWeek: Math.max(0, Math.min(20, Math.round(d.perWeek ?? 3))),
+          monthlyDriftPause: d.monthlyDriftPause,
+          notify: d.notify,
+        };
+        await updatePersonaAutoRules({
+          id,
+          editMode: d.editMode,
+          autoRules,
+        });
+      }
+      setDraftOverrides({});
+      pushToast('已保存人设自改策略', 'success');
+      await loadData();
+    } catch (err) {
+      pushToast(`保存策略失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+    } finally {
+      setSavingRules(false);
+    }
+  }, [dirtyPersonaIds, draftOverrides, loadData, pushToast, savingRules]);
+
+  const handleDiscardDirty = useCallback(() => {
+    setDraftOverrides({});
+  }, []);
+
+  useEffect(() => {
+    if (dirtyPersonaIds.length > 0) {
+      setDirtyEntry({
+        count: dirtyPersonaIds.length,
+        label: '人设自改策略',
+        onSave: handleSaveAllDirty,
+        onDiscard: handleDiscardDirty,
+      });
+    } else {
+      setDirtyEntry(null);
+    }
+  }, [dirtyPersonaIds.length, handleDiscardDirty, handleSaveAllDirty, setDirtyEntry]);
+
+  useEffect(() => {
+    return () => setDirtyEntry(null);
+  }, [setDirtyEntry]);
 
   const filteredSuggestions = useMemo(() => {
     return suggestions.filter((item) => {

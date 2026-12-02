@@ -351,7 +351,7 @@ export const PersonaLibraryTab: React.FC = () => {
           pushToast(`已删除人设「${name}」`, 'success');
           emitPersonaUpdated();
         } catch (err) {
-          pushToast(formatErrorMessage(err, '删除人设失败'), 'danger');
+          throw new Error(formatErrorMessage(err, '删除人设失败'));
         } finally {
           if (mountedRef.current) setBusy(false);
         }
@@ -376,7 +376,7 @@ export const PersonaLibraryTab: React.FC = () => {
           );
           emitPersonaUpdated();
         } catch (err) {
-          pushToast(formatErrorMessage(err, '导入角色卡失败'), 'danger');
+          throw new Error(formatErrorMessage(err, '导入角色卡失败'));
         } finally {
           if (mountedRef.current) setBusy(false);
         }
@@ -420,7 +420,7 @@ export const PersonaLibraryTab: React.FC = () => {
           pushToast(`已撤销 ${targetConv} 唤醒词记录 #${logId}`, 'success');
           await loadWakeWords(targetConv);
         } catch (err) {
-          pushToast(formatErrorMessage(err, '撤销唤醒词变更失败'), 'danger');
+          throw new Error(formatErrorMessage(err, '撤销唤醒词变更失败'));
         } finally {
           if (mountedRef.current) setBusy(false);
         }

@@ -931,6 +931,45 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
 
     rig.start_live();
 
+    // 0. With rules.redLines.noGroupRewriteOwnerOrPersona=true (default), a group turn's
+    // persona_suggest_edit must queue as pending rather than auto-activating.
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-redline-group".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也喜欢蓝鲸。", "reason": "群聊红线拦截测试", "evidenceMessageIds": ["90001"]}),
+    });
+    rig.model.push_turn(ModelAction::Text("先记下来。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 先试试红线", 81000);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let (_, s) = rig.console("GET", "/api/personas/suggestions", None);
+            s["suggestions"].as_array().is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item["reason"] == "群聊红线拦截测试"
+                        && item["status"] == "pending"
+                        && item["queueReason"] == "group-rewrite-red-line"
+                })
+            })
+        },
+        || "group turn queues as pending while noGroupRewriteOwnerOrPersona is true".into(),
+    );
+    let (_, item_redline) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
+    assert_eq!(
+        item_redline["persona"]["activeVersion"], base_ver,
+        "group rewrite red line must prevent auto-activation"
+    );
+
+    // Toggle noGroupRewriteOwnerOrPersona off (with confirm: true) so the remaining group auto-edit
+    // lifecycle assertions exercise checker, faithfulness, limits, and undo end-to-end.
+    let (toggle_st, _) = rig.console(
+        "POST",
+        "/api/rules/toggle",
+        Some(&json!({"id": "rules.redLines.noGroupRewriteOwnerOrPersona", "enabled": false, "confirm": true})),
+    );
+    assert_eq!(toggle_st, 200);
+
     // 1. Trigger a turn in GROUP_KEY testing bad evidence, other-persona evidence, locked part, and valid evolving core edit
     rig.model.push_turn(ModelAction::ToolCall {
         id: "call-bad-evidence".into(),

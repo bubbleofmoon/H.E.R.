@@ -1103,3 +1103,70 @@ fn seam2_digest_writes_dated_events_with_occurred_at_participants_and_source_lin
         ev.sources
     );
 }
+
+#[test]
+fn group_digest_excludes_group_card_with_private_evidence_from_prompt() {
+    let (root, context) = fixture(
+        None,
+        json!({"consoleToken": "digest-unit", "ownerQQ": 9001}),
+        "http://127.0.0.1:1",
+    );
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+
+    // Group-scoped card for 5001 in group:42 that includes private evidence.
+    store
+        .for_reader("private:9001")
+        .save_card_version(&crate::memory::DigestCardWrite {
+            person_id: "5001",
+            scope: "group:42",
+            summary: "SECRET_PRIVATE_MEDICAL_DETAIL\n群里经常加班",
+            provenance: "inference",
+            pending: false,
+            source_run: Some("digest:mixed"),
+            evidence: &[
+                crate::memory::CardEvidenceInput {
+                    conversation: "group:42".into(),
+                    scope: "group".into(),
+                    message_seq: Some(1),
+                    quote: "昨晚又加班了".into(),
+                    owner_fact: false,
+                },
+                crate::memory::CardEvidenceInput {
+                    conversation: "private:9001".into(),
+                    scope: "private".into(),
+                    message_seq: Some(9),
+                    quote: "SECRET_PRIVATE_MEDICAL_DETAIL".into(),
+                    owner_fact: false,
+                },
+            ],
+            superseded_evidence_ids: &[],
+            clear_active: false,
+        })
+        .unwrap();
+
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq": 1, "sender": "甲", "userId": "5001", "text": "昨晚又加班了", "isSelf": false},
+            {"seq": 2, "sender": "乙", "userId": "5002", "text": "今天一起吃午饭", "isSelf": false}
+        ]),
+    );
+
+    let model = Fake::new(vec![Ok(r#"{"memories":[],"cards":[],"events":[]}"#)]);
+    let res = Digest::new(&context, &cfg, &*model, &store)
+        .run_conversation("group:42", &ANY, &AtomicBool::new(false));
+    assert!(res.is_ok(), "{res:?}");
+
+    let inputs = model.inputs();
+    let prompt_seen = inputs.first().expect("model should have been called");
+    assert!(
+        !prompt_seen.contains("SECRET_PRIVATE_MEDICAL_DETAIL"),
+        "group digest must never leak private-evidence card into prompt:\n{prompt_seen}"
+    );
+    assert!(
+        !prompt_seen.contains("群里经常加班"),
+        "group digest must exclude the entire hidden mixed-evidence card:\n{prompt_seen}"
+    );
+}

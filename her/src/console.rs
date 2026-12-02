@@ -6431,7 +6431,8 @@ where
                 .get("data")
                 .and_then(|data| data.get("message_id"))
                 .map(|value| js_scalar(Some(value)));
-            recent_messages.push(json!({
+            let sticker_persona_id = crate::persona::active_id_for_conversation(context, &storage_key);
+            let mut sticker_entry = json!({
                 "messageId": message_id,
                 "replyToMessageId": actual_reply,
                 "replyToUserId": quoted["userId"],
@@ -6453,7 +6454,11 @@ where
                     "localNote": entry_for_history.get("localNote").cloned().unwrap_or(json!("")),
                 },
                 "time": used_at,
-            }));
+            });
+            if let Some(pid) = sticker_persona_id {
+                sticker_entry["personaId"] = json!(pid);
+            }
+            recent_messages.push(sticker_entry);
             let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
             if recent_messages.len() > recent_limit {
                 let excess = recent_messages.len() - recent_limit;
@@ -7095,6 +7100,7 @@ fn finish_send_batch(
                 .as_object_mut()
                 .map(|fields| fields.entry("recentMessages".to_string()).or_insert_with(|| json!([])));
             if let Some(list) = recent.and_then(Value::as_array_mut) {
+                let active_persona_id = crate::persona::active_id_for_conversation(context, key);
                 for (i, text) in sent_texts.iter().enumerate() {
                     let redacted: String = crate::social_mem::redact_tokens(text, &tokens).chars().take(200).collect();
                     let mut own = json!({
@@ -7107,6 +7113,9 @@ fn finish_send_batch(
                         "isSelf": true,
                         "time": if timed_reply {sent_at} else {now + i as i64 * 1000}
                     });
+                    if let Some(pid) = active_persona_id.as_deref() {
+                        own["personaId"] = json!(pid);
+                    }
                     if i == 0 {
                         if let Some(fields) = targeting.as_object() {
                             for (key,value) in fields { if !value.is_null() { own[key] = value.clone(); } }

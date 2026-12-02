@@ -1505,16 +1505,61 @@ fn is_card_visible_to_reader(
         .all(|ev| is_evidence_visible(reader_key, is_owner, scope_acl, &ev.conversation, &ev.scope))
 }
 
+fn load_active_owner_facts_for_card(
+    conn: &Connection,
+    card: Option<&ImpressionCard>,
+) -> rusqlite::Result<Vec<ImpressionCardEvidence>> {
+    let Some(card) = card else {
+        return Ok(Vec::new());
+    };
+    let Some(av) = card.active_version else {
+        return Ok(Vec::new());
+    };
+    let Some(ver) = load_card_version_by_num(conn, card.id, av)? else {
+        return Ok(Vec::new());
+    };
+    Ok(load_version_evidence(conn, ver.id)?
+        .into_iter()
+        .filter(|ev| ev.owner_fact && ev.superseded_by.is_none())
+        .collect())
+}
+
+fn load_superseded_owner_fact_quotes(
+    conn: &Connection,
+    card_id: i64,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT e.quote
+         FROM impression_card_evidence e
+         JOIN impression_card_versions v ON v.id = e.card_version_id
+         WHERE v.card_id = ?1 AND e.owner_fact = 1 AND e.superseded_by IS NOT NULL",
+    )?;
+    let quotes = stmt
+        .query_map([card_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(quotes.into_iter().map(|q| q.trim().to_string()).collect())
+}
+
 fn write_card_version_tx(
     conn: &Connection,
     write: &DigestCardWrite<'_>,
 ) -> rusqlite::Result<Option<VisibleCard>> {
     let now = super::now_ms();
     let existing = load_card_header(conn, write.person_id, write.scope)?;
+    let active_owner_facts = load_active_owner_facts_for_card(conn, existing.as_ref())?;
     if write.clear_active {
         let Some(card) = existing else {
             return Ok(None);
         };
+        for &ev_id in write.superseded_evidence_ids {
+            conn.execute(
+                "UPDATE impression_card_evidence SET superseded_by=0 WHERE id=?1 AND owner_fact=0 AND superseded_by IS NULL",
+                [ev_id],
+            )?;
+        }
+        if !active_owner_facts.is_empty() {
+            return Ok(None);
+        }
         if let Some(av) = card.active_version {
             if let Some(ver) = load_card_version_by_num(conn, card.id, av)? {
                 conn.execute(
@@ -1522,12 +1567,6 @@ fn write_card_version_tx(
                     [ver.id],
                 )?;
             }
-        }
-        for &ev_id in write.superseded_evidence_ids {
-            conn.execute(
-                "UPDATE impression_card_evidence SET superseded_by=0 WHERE id=?1 AND owner_fact=0 AND superseded_by IS NULL",
-                [ev_id],
-            )?;
         }
         conn.execute(
             "UPDATE impression_cards SET active_version=NULL, updated_at=?1 WHERE id=?2",
@@ -1547,6 +1586,74 @@ fn write_card_version_tx(
             conn.last_insert_rowid()
         }
     };
+    let superseded_owner_quotes =
+        if active_owner_facts.is_empty() && write.evidence.iter().all(|e| !e.owner_fact) {
+            std::collections::HashSet::new()
+        } else {
+            load_superseded_owner_fact_quotes(conn, card_id)?
+        };
+    let active_owner_quotes: std::collections::HashSet<String> = active_owner_facts
+        .iter()
+        .map(|ev| ev.quote.trim().to_string())
+        .filter(|q| !q.is_empty())
+        .collect();
+
+    let mut merged_evidence: Vec<CardEvidenceInput> = Vec::new();
+    let mut seen_owner_quotes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for fact in &active_owner_facts {
+        let q = fact.quote.trim().to_string();
+        if !q.is_empty() && seen_owner_quotes.insert(q.clone()) {
+            merged_evidence.push(CardEvidenceInput {
+                conversation: fact.conversation.clone(),
+                scope: fact.scope.clone(),
+                message_seq: fact.message_seq,
+                quote: q,
+                owner_fact: true,
+            });
+        }
+    }
+    for ev in write.evidence {
+        if ev.owner_fact {
+            let q = ev.quote.trim().to_string();
+            if q.is_empty()
+                || seen_owner_quotes.contains(&q)
+                || (!active_owner_quotes.contains(&q) && superseded_owner_quotes.contains(&q))
+            {
+                continue;
+            }
+            seen_owner_quotes.insert(q);
+        }
+        merged_evidence.push(ev.clone());
+    }
+
+    let mut summary_lines: Vec<String> = write
+        .summary
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter(|l| active_owner_quotes.contains(*l) || !superseded_owner_quotes.contains(*l))
+        .map(str::to_string)
+        .collect();
+    let mut prefix_owner_lines: Vec<String> = Vec::new();
+    for fact in &active_owner_facts {
+        let q = fact.quote.trim();
+        if !q.is_empty()
+            && !summary_lines.iter().any(|l| l == q)
+            && !prefix_owner_lines.iter().any(|l| l == q)
+        {
+            prefix_owner_lines.push(q.to_string());
+        }
+    }
+    prefix_owner_lines.extend(summary_lines);
+    summary_lines = prefix_owner_lines;
+    let merged_summary = summary_lines.join("\n");
+    let merged_provenance =
+        if !merged_evidence.is_empty() && merged_evidence.iter().all(|e| e.owner_fact) {
+            "owner_fact"
+        } else {
+            write.provenance
+        };
+
     let next_version: i64 = conn.query_row(
         "SELECT COALESCE(MAX(version), 0) + 1 FROM impression_card_versions WHERE card_id=?1",
         [card_id],
@@ -1570,15 +1677,15 @@ fn write_card_version_tx(
         params![
             card_id,
             next_version,
-            write.summary,
-            write.provenance,
+            merged_summary,
+            merged_provenance,
             status,
             now,
             write.source_run,
         ],
     )?;
     let version_id = conn.last_insert_rowid();
-    for ev in write.evidence {
+    for ev in &merged_evidence {
         conn.execute(
             "INSERT INTO impression_card_evidence(card_version_id, conversation, scope, message_seq, quote, owner_fact, superseded_by, created_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
@@ -2448,5 +2555,120 @@ mod tests {
             3,
             "admin private sees all non-superseded events"
         );
+    }
+
+    #[test]
+    fn digest_commit_preserves_concurrent_owner_corrections() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), Some(OWNER.into()))
+                .unwrap();
+
+        // 1) Initial card v1 with one owner_fact ("喜欢黑咖啡") and one inference ("周末去爬山").
+        store
+            .correct_card_line("1001", "group:1", None, "喜欢黑咖啡", Some("owner:console"))
+            .unwrap();
+
+        // 2) Simulate digest snapshotting v1, then while digest model runs:
+        //    (a) owner adds a brand-new correction "对花生过敏", AND
+        //    (b) owner replaces "喜欢黑咖啡" with "只喝燕麦拿铁".
+        store
+            .correct_card_line("1001", "group:1", None, "对花生过敏", Some("owner:console"))
+            .unwrap();
+        store
+            .correct_card_line(
+                "1001",
+                "group:1",
+                Some("喜欢黑咖啡"),
+                "只喝燕麦拿铁",
+                Some("owner:console"),
+            )
+            .unwrap();
+
+        // 3) Now digest commits its stale snapshot (which only knew "喜欢黑咖啡") plus a new inference.
+        store
+            .for_reader("group:1")
+            .save_card_version(&DigestCardWrite {
+                person_id: "1001",
+                scope: "group:1",
+                summary: "喜欢黑咖啡\n周末常去爬山",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:stale-snapshot"),
+                evidence: &[
+                    CardEvidenceInput {
+                        conversation: "group:1".into(),
+                        scope: "group".into(),
+                        message_seq: None,
+                        quote: "喜欢黑咖啡".into(),
+                        owner_fact: true,
+                    },
+                    CardEvidenceInput {
+                        conversation: "group:1".into(),
+                        scope: "group".into(),
+                        message_seq: Some(2),
+                        quote: "周末常去爬山".into(),
+                        owner_fact: false,
+                    },
+                ],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+
+        let active = store
+            .for_reader(OWNER)
+            .visible_card_for_person("1001", Some("group:1"))
+            .unwrap()
+            .unwrap();
+        let owner_quotes: Vec<&str> = active
+            .evidence
+            .iter()
+            .filter(|e| e.owner_fact && e.superseded_by.is_none())
+            .map(|e| e.quote.as_str())
+            .collect();
+        assert!(
+            owner_quotes.contains(&"对花生过敏"),
+            "concurrently added owner_fact must be preserved: {owner_quotes:?}"
+        );
+        assert!(
+            owner_quotes.contains(&"只喝燕麦拿铁"),
+            "concurrent replacement owner_fact must be preserved: {owner_quotes:?}"
+        );
+        assert!(
+            !owner_quotes.contains(&"喜欢黑咖啡"),
+            "concurrently superseded owner_fact must not be resurrected from stale snapshot: {owner_quotes:?}"
+        );
+        assert!(
+            active.version.summary.contains("对花生过敏")
+                && active.version.summary.contains("只喝燕麦拿铁")
+                && active.version.summary.contains("周末常去爬山"),
+            "merged active summary must keep concurrent owner_facts and new inference: {}",
+            active.version.summary
+        );
+
+        // 4) Also ensure clear_active from stale digest snapshot never wipes an active owner_fact card.
+        store
+            .for_reader("group:1")
+            .save_card_version(&DigestCardWrite {
+                person_id: "1001",
+                scope: "group:1",
+                summary: "",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:stale-clear"),
+                evidence: &[],
+                superseded_evidence_ids: &[],
+                clear_active: true,
+            })
+            .unwrap();
+        let still_active = store
+            .for_reader(OWNER)
+            .visible_card_for_person("1001", Some("group:1"))
+            .unwrap()
+            .expect("clear_active must not wipe a card with active owner_facts");
+        assert!(still_active
+            .evidence
+            .iter()
+            .any(|e| e.owner_fact && e.quote == "对花生过敏"));
     }
 }

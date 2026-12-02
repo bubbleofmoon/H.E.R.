@@ -529,13 +529,7 @@ pub fn decide_with_group_admin(
         return Decision::Ignore("silent-mode");
     }
     let admin_commands = f.is_owner || allow_group_admin;
-    // A member's slash text is never input: DSH executes leading-slash prompts as its own
-    // commands, so it is dropped here (no refusal, nothing sent to DSH or a model).
-    if !admin_commands && f.plain.trim_start().starts_with('/') {
-        return Decision::Ignore("member-slash");
-    }
-    // Commands are the owner's whole-message slash forms and nothing else: command words inside
-    // a message are ordinary input for the model.
+    // Commands are the owner's (or allowed group admin's) recognized bridge slash forms.
     if admin_commands && f.plain.starts_with('/') {
         match f.plain.to_ascii_lowercase().as_str() {
             "/reset" | "/new" => return Decision::Reset,
@@ -564,8 +558,13 @@ pub fn decide_with_group_admin(
                 let say = format!("已切换角色：{name}。");
                 return Decision::SetRole { name: Some(name), say };
             }
-            _ => {} // other slash text goes to DSH unchanged
+            _ => {}
         }
+    }
+    // A member's unrecognized slash text is never input: DSH executes leading-slash prompts as its
+    // own commands, so it is dropped here even when allow_group_admin is true.
+    if !f.is_owner && f.plain.trim_start().starts_with('/') {
+        return Decision::Ignore("member-slash");
     }
     Decision::Forward
 }
@@ -577,15 +576,22 @@ pub(crate) struct Prompt {
     sender: Option<String>,
     text: String,
     suffix: String,
+    #[serde(default)]
+    prefix_instruction_spans: Vec<(usize, usize)>,
 }
 
 impl Prompt {
     pub(crate) fn render(&self, view: &Value) -> String {
         let redact = |text| crate::model_view::strip_from_model_text(text, view);
+        let prefix = crate::model_view::strip_from_model_text_with_instructions(
+            &self.prefix,
+            view,
+            &self.prefix_instruction_spans,
+        );
         let sender = self.sender.as_deref().map(|sender| format!("{}：", redact(sender)));
         format!(
             "{}{}{}{}",
-            redact(&self.prefix),
+            prefix,
             sender.as_deref().unwrap_or(""),
             redact(&self.text),
             redact(&self.suffix),
@@ -593,10 +599,31 @@ impl Prompt {
     }
 
     pub(crate) fn map_text(&mut self, map: impl Fn(&str) -> String) {
-        self.prefix = map(&self.prefix);
+        self.prefix = crate::model_view::transform_preserving_spans(
+            &self.prefix,
+            &mut self.prefix_instruction_spans,
+            &map,
+        );
         self.sender = self.sender.as_deref().map(&map);
         self.text = map(&self.text);
         self.suffix = map(&self.suffix);
+    }
+
+    pub(crate) fn prepend_prefix(&mut self, extra: &str) {
+        if extra.is_empty() {
+            return;
+        }
+        self.prefix.insert_str(0, extra);
+        let shift = extra.len();
+        for (start, end) in &mut self.prefix_instruction_spans {
+            *start += shift;
+            *end += shift;
+        }
+    }
+
+    pub(crate) fn clear_prefix(&mut self) {
+        self.prefix.clear();
+        self.prefix_instruction_spans.clear();
     }
 }
 
@@ -608,6 +635,17 @@ impl From<&str> for Prompt {
 }
 
 pub(crate) fn build_prompt(role_hint: &str, is_owner: bool, group_sender: Option<&str>, text: &str, media_hint: &str) -> Prompt {
+    build_prompt_with_spans(role_hint, Vec::new(), is_owner, group_sender, text, media_hint)
+}
+
+pub(crate) fn build_prompt_with_spans(
+    role_hint: &str,
+    prefix_instruction_spans: Vec<(usize, usize)>,
+    is_owner: bool,
+    group_sender: Option<&str>,
+    text: &str,
+    media_hint: &str,
+) -> Prompt {
     let mut prefix = String::new();
     if !role_hint.is_empty() {
         prefix.push_str(role_hint);
@@ -616,7 +654,45 @@ pub(crate) fn build_prompt(role_hint: &str, is_owner: bool, group_sender: Option
     if is_owner {
         prefix.push_str("【管理员】");
     }
-    Prompt { prefix, sender: group_sender.map(str::to_owned), text: text.to_owned(), suffix: media_hint.to_owned() }
+    Prompt {
+        prefix,
+        sender: group_sender.map(str::to_owned),
+        text: text.to_owned(),
+        suffix: media_hint.to_owned(),
+        prefix_instruction_spans,
+    }
+}
+
+pub(crate) fn build_companion_role_hint_with_spans(
+    base_hint: &str,
+    boundary: &str,
+    admit: Option<&str>,
+    crisis: Option<&str>,
+) -> (String, Vec<(usize, usize)>) {
+    let mut hint = base_hint.to_string();
+    let mut spans = Vec::new();
+    let mut push_static = |block: &str| {
+        if !hint.is_empty() {
+            hint.push_str("\n\n");
+        }
+        let start = hint.len();
+        hint.push_str(block);
+        let end = hint.len();
+        if crate::rules::is_static_instruction_text(&hint[start..end]) {
+            spans.push((start, end));
+        }
+    };
+    let boundary_trimmed = boundary.trim_end();
+    if !boundary_trimmed.is_empty() {
+        push_static(boundary_trimmed);
+    }
+    if let Some(admit) = admit {
+        push_static(admit);
+    }
+    if let Some(crisis) = crisis {
+        push_static(crisis);
+    }
+    (hint, spans)
 }
 
 /// What to do with a finished turn.
@@ -1240,26 +1316,12 @@ impl Hub {
                 } else {
                     inb.user_id.to_string()
                 };
-                let mut hint = crate::prompt::identity_hint_v1(&self.context, cfg, &key);
-                if crate::persona::applies(&self.context) {
+                let base_hint = crate::prompt::identity_hint_v1(&self.context, cfg, &key);
+                let (hint, prefix_instruction_spans) = if crate::persona::applies(&self.context) {
                     let boundary = crate::rules::boundary_core_block(cfg);
-                    if !boundary.is_empty() {
-                        if !hint.is_empty() {
-                            hint.push_str("\n\n");
-                        }
-                        hint.push_str(boundary.trim_end());
-                    }
-                    if let Some(admit) = crate::rules::admit_ai_instruction_for_messages(cfg, [plain.as_str()]) {
-                        if !hint.is_empty() {
-                            hint.push_str("\n\n");
-                        }
-                        hint.push_str(admit);
-                    }
-                    if let Some(crisis) = crate::rules::crisis_instruction_for_messages(cfg, [plain.as_str()]) {
-                        if !hint.is_empty() {
-                            hint.push_str("\n\n");
-                        }
-                        hint.push_str(crisis);
+                    let admit = crate::rules::admit_ai_instruction_for_messages(cfg, [plain.as_str()]);
+                    let crisis = crate::rules::crisis_instruction_for_messages(cfg, [plain.as_str()]);
+                    if crisis.is_some() {
                         let matched = crate::rules::CrisisMatch {
                             seq: 0,
                             sender: crate::rules::format_crisis_sender(&sender, &sender_str, ""),
@@ -1273,9 +1335,13 @@ impl Hub {
                             &matched,
                         );
                     }
-                }
-                let prompt = build_prompt(
+                    build_companion_role_hint_with_spans(&base_hint, &boundary, admit, crisis)
+                } else {
+                    (base_hint, Vec::new())
+                };
+                let prompt = build_prompt_with_spans(
                     &hint,
+                    prefix_instruction_spans,
                     is_owner,
                     group.as_ref().map(|_| sender.as_str()),
                     &text,
@@ -2135,5 +2201,79 @@ mod tests {
         assert!(store.pending_approvals().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn decide_with_group_admin_ignores_unrecognized_member_slash_when_group_admin_allowed() {
+        let member_unknown = Facts {
+            plain: "/arbitrary_dsh_cmd",
+            is_owner: false,
+            quote_self: false,
+            role: None,
+            role_mode: "active".to_string(),
+            session: None,
+            allowed: true,
+        };
+        assert_eq!(
+            decide_with_group_admin(&member_unknown, true, &|_| false),
+            Decision::Ignore("member-slash"),
+            "non-owner unrecognized slash must remain ignored even when allow_group_admin=true"
+        );
+        let member_leading_space = Facts {
+            plain: " /arbitrary",
+            is_owner: false,
+            quote_self: false,
+            role: None,
+            role_mode: "active".to_string(),
+            session: None,
+            allowed: true,
+        };
+        assert_eq!(
+            decide_with_group_admin(&member_leading_space, true, &|_| false),
+            Decision::Ignore("member-slash"),
+            "leading-space unrecognized slash from non-owner must remain ignored"
+        );
+        let member_status = Facts {
+            plain: "/status",
+            ..member_unknown
+        };
+        assert!(
+            matches!(
+                decide_with_group_admin(&member_status, true, &|_| false),
+                Decision::Say(_)
+            ),
+            "recognized bridge command should still run when allow_group_admin=true"
+        );
+    }
+
+    #[test]
+    fn prompt_render_preserves_static_crisis_and_admit_ai_instructions_under_blacklist() {
+        let view = serde_json::json!({
+            "socialV2": {
+                "context": {
+                    "stripFromModelText": ["真人", "自伤", "心理危机", "SECRET"]
+                }
+            }
+        });
+        let (hint, spans) = build_companion_role_hint_with_spans(
+            "人设SECRET",
+            "",
+            Some(crate::rules::ADMIT_AI_INSTRUCTION),
+            Some(crate::rules::CRISIS_INSTRUCTION),
+        );
+        let prompt = build_prompt_with_spans(&hint, spans, false, Some("甲SECRET"), "你好SECRET", "");
+        let rendered = prompt.render(&view);
+        assert!(
+            rendered.contains(crate::rules::ADMIT_AI_INSTRUCTION),
+            "ADMIT_AI_INSTRUCTION must stay intact despite blacklist overlap:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(crate::rules::CRISIS_INSTRUCTION),
+            "CRISIS_INSTRUCTION must stay intact despite blacklist overlap:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("SECRET"),
+            "non-instruction text in prefix/sender/body must still be redacted:\n{rendered}"
+        );
     }
 }

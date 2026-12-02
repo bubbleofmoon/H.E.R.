@@ -168,4 +168,79 @@ describe('RulesPage', () => {
       { id: 'rules.redLines.noLeaks', enabled: false, confirm: true },
     ]);
   });
+
+  it('shows noLeaks dependencyNote when effectiveEnabled is false and keeps ConfirmModal open with inlineError on 500', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return new Response(
+            JSON.stringify({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/rules') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              rules: [
+                {
+                  id: 'rules.redLines.noLeaks',
+                  category: 'redLine',
+                  label: '禁止外发泄露',
+                  description: '出站防泄密红线',
+                  enabled: true,
+                  effectiveEnabled: false,
+                  dependencyNote: '全局配置 security.outboundGuard 当前为 false，出站防泄密拦截暂未生效。',
+                  default: true,
+                  requiresConfirm: true,
+                  lastAudit: null,
+                },
+              ],
+              recentAudit: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/rules/toggle') {
+          return new Response(JSON.stringify({ ok: false, error: 'settings store unavailable' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, settings: [], conversations: [], pending: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <RulesPage />
+          <ConfirmModal />
+        </ConsoleProvider>,
+      );
+    });
+
+    expect(
+      await screen.findByText(/全局配置 security\.outboundGuard 当前为 false/),
+    ).toBeInTheDocument();
+    expect(screen.getByText('未生效（前置开关关闭）')).toBeInTheDocument();
+
+    const sw = screen.getByRole('switch', { name: '禁止外发泄露' });
+    await act(async () => {
+      fireEvent.click(sw);
+    });
+    const confirmBtn = await screen.findByRole('button', { name: '确认关闭红线' });
+    await act(async () => {
+      fireEvent.click(confirmBtn);
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/settings store unavailable/);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
 });

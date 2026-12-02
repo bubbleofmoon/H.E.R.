@@ -18,6 +18,8 @@ export interface RuleEntryView {
   label: string;
   description: string;
   enabled: boolean;
+  effectiveEnabled?: boolean;
+  dependencyNote?: string | null;
   default: boolean;
   requiresConfirm: boolean;
   lastAudit: RuleAuditSummary | null;

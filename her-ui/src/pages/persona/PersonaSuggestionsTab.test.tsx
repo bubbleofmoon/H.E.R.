@@ -1,7 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ConfirmModal } from '../../components/Primitives';
+import { ConfirmModal, StickySaveBar } from '../../components/Primitives';
 import { ConsoleProvider } from '../../stores/consoleStore';
 import { PersonaSuggestionsTab } from './PersonaSuggestionsTab';
 
@@ -239,5 +239,81 @@ describe('PersonaSuggestionsTab', () => {
       fireEvent.click(screen.getByRole('button', { name: '确认拒绝' }));
     });
     expect(calls.some((c) => c.url === '/api/personas/suggestions/reject')).toBe(true);
+  });
+
+  it('wires setDirtyEntry for unsaved rule edits and clears on discard and save', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        let payload: Record<string, unknown> = { ok: true };
+        if (url === '/api/auth/status') {
+          payload = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
+        } else if (url === '/api/settings') {
+          payload = { ok: true, settings: [] };
+        } else if (url === '/api/socialV2/states') {
+          payload = { ok: true, conversations: [] };
+        } else if (url === '/api/pending') {
+          payload = { ok: true, pending: [] };
+        } else if (url === '/api/qq/login') {
+          payload = { ok: true, state: 'ready' };
+        } else if (url === '/api/personas/suggestions') {
+          payload = {
+            ok: true,
+            suggestions: [],
+            autoPaused: {},
+            personas: [
+              {
+                id: 'p1',
+                name: '小汐',
+                activeVersion: 1,
+                editMode: 'auto',
+                autoRules: { parts: ['notes'], perWeek: 3, monthlyDriftPause: true, notify: true },
+                autoPaused: null,
+                weeklyUsed: 0,
+                monthlyDriftPercent: 0,
+              },
+            ],
+          };
+        } else if (url === '/api/personas/auto-rules') {
+          payload = { ok: true, id: 'p1', activeVersion: 2 };
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <PersonaSuggestionsTab />
+          <StickySaveBar />
+          <ConfirmModal />
+        </ConsoleProvider>,
+      );
+    });
+
+    await screen.findByLabelText('自改模式 (editMode)');
+    expect(screen.queryByRole('button', { name: '放弃' })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('自改模式 (editMode)'), {
+      target: { value: 'manual' },
+    });
+    expect(await screen.findByRole('button', { name: '放弃' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '放弃' }));
+    expect(screen.queryByRole('button', { name: '放弃' })).not.toBeInTheDocument();
+    expect((screen.getByLabelText('自改模式 (editMode)') as HTMLSelectElement).value).toBe('auto');
+
+    fireEvent.change(screen.getByLabelText('自改模式 (editMode)'), {
+      target: { value: 'manual' },
+    });
+    expect(await screen.findByRole('button', { name: '保存' })).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    });
+    expect(screen.queryByRole('button', { name: '放弃' })).not.toBeInTheDocument();
   });
 });

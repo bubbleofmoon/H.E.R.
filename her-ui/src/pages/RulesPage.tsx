@@ -137,7 +137,7 @@ export const RulesPage: React.FC = () => {
   }, [rules]);
 
   const commitToggle = useCallback(
-    async (rule: RuleEntryView, nextEnabled: boolean, confirm?: boolean) => {
+    async (rule: RuleEntryView, nextEnabled: boolean, confirm?: boolean, rethrow = false) => {
       setBusyId(rule.id);
       try {
         const res = await toggleRule({
@@ -155,8 +155,13 @@ export const RulesPage: React.FC = () => {
           pushToast(`${rule.label} 已${nextEnabled ? '开启' : '关闭'}`, 'success');
         }
       } catch (err) {
-        if (!mountedRef.current) return;
-        pushToast(formatErrorMessage(err, `切换规则「${rule.label}」失败`), 'danger');
+        const msg = formatErrorMessage(err, `切换规则「${rule.label}」失败`);
+        if (rethrow) {
+          throw new Error(msg);
+        }
+        if (mountedRef.current) {
+          pushToast(msg, 'danger');
+        }
       } finally {
         if (mountedRef.current) {
           setBusyId(null);
@@ -175,11 +180,11 @@ export const RulesPage: React.FC = () => {
           description: `${rule.description} 关闭后桥接层将放开该项防护，且该操作会记入审计日志。`,
           confirmLabel: '确认关闭红线',
           danger: true,
-          onConfirm: () => commitToggle(rule, false, true),
+          onConfirm: () => commitToggle(rule, false, true, true),
         });
         return;
       }
-      void commitToggle(rule, nextEnabled, rule.requiresConfirm ? true : undefined);
+      void commitToggle(rule, nextEnabled, rule.requiresConfirm ? true : undefined, false);
     },
     [busyId, commitToggle, openConfirm],
   );
@@ -266,11 +271,19 @@ export const RulesPage: React.FC = () => {
                         <Badge tone={rule.enabled ? 'success' : 'warn'}>
                           {rule.enabled ? '已开启' : '已关闭'}
                         </Badge>
+                        {rule.enabled && rule.effectiveEnabled === false && (
+                          <Badge tone="warn">未生效（前置开关关闭）</Badge>
+                        )}
                         {rule.requiresConfirm && <Badge tone="danger">关闭需确认</Badge>}
                       </div>
                       <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
                         {rule.description}
                       </p>
+                      {rule.dependencyNote && (
+                        <p className="text-xs leading-relaxed text-[var(--warn)]">
+                          {rule.dependencyNote}
+                        </p>
+                      )}
                       {rule.lastAudit && (
                         <p className="text-[11px] text-[var(--text-muted)]">
                           最近审计：{formatAuditTime(rule.lastAudit.ts)} · 操作者{' '}

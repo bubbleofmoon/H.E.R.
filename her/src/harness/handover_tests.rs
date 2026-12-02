@@ -645,6 +645,8 @@ async fn handover_prepare_excludes_system_instructions_and_protected_briefing_se
     let briefing_prompt = concat!(
         "【当前时间】2026/12/2 14:00:00（UTC）\n\n",
         "【简报 revision=abc generation=0】\n以下各节是本代会话的当前完整简报。\n\n",
+        "【简报节 memory】\n回忆：上次聊到周末计划。\n\n",
+        "【简报节 rules】\n【边界原则】\nPROTECTED_RULES_SECTION\n\n",
         "【简报节 behaviour】\n【在群里怎么说话】\nPROTECTED_BEHAVIOUR_RULE\n\n",
         "【简报节 identity】\n【人设】小鲸鱼\nPROTECTED_PERSONA_PARA_1\n\nPROTECTED_PERSONA_PARA_2\n\n",
         "【你的身份】你当前 QQ 昵称为「小鲸鱼」（QQ 9001）。PROTECTED_SELF_IDENTITY\n\n",
@@ -656,6 +658,8 @@ async fn handover_prepare_excludes_system_instructions_and_protected_briefing_se
     );
     let delta_prompt = concat!(
         "【唤醒增量】沿用简报；当前 revision=def generation=0。仅下列替换/删除改变旧简报。\n\n",
+        "【替换简报节 memory】完整替换旧节：\n回忆：继续聊计划。\n\n",
+        "【替换简报节 rules】完整替换旧节：\n【边界原则】\nPROTECTED_REPLACED_RULES\n\n",
         "【替换简报节 identity】完整替换旧节：\n【人设】小鲸鱼\nPROTECTED_REPLACED_CORE\n\n",
         "【替换简报节 operator】完整替换旧节：\nPROTECTED_REPLACED_OPERATOR\n\n",
         "【本轮发送】文本输出不会发送到 QQ。\n\n",
@@ -684,9 +688,11 @@ async fn handover_prepare_excludes_system_instructions_and_protected_briefing_se
         "PROTECTED_PERSONA_PARA_2",
         "PROTECTED_SELF_IDENTITY",
         "PROTECTED_IMPRESSION_CARD",
+        "PROTECTED_RULES_SECTION",
         "PROTECTED_OPERATOR_BACKGROUND",
         "PROTECTED_RETRIEVAL_TEXT",
         "PROTECTED_REPLACED_CORE",
+        "PROTECTED_REPLACED_RULES",
         "PROTECTED_REPLACED_OPERATOR",
     ] {
         assert!(

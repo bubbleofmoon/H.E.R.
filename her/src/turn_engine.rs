@@ -1392,7 +1392,7 @@ impl TurnEngine {
         let delivered = if let Some(chat_prompt) = active.chat_prompt.as_mut() {
             let prefix =
                 crate::prompt::wrap_for_delivery_with_runtime(&self.context, "", cfg, at);
-            chat_prompt.prefix.insert_str(0, &prefix);
+            chat_prompt.prepend_prefix(&prefix);
             chat_prompt.render(&Value::Null)
         } else {
             crate::prompt::wrap_for_delivery_with_runtime(&self.context, raw_prompt, cfg, at)

@@ -291,7 +291,7 @@ fn record(context: &RuntimeContext, request: &TurnRequest, event: &str, outcome:
     crate::recovery_log::record(context, Trigger::Turn, Component::ModelChain, event, outcome, &reason);
 }
 
-const ALL_BRIEFING_SECTIONS: [&str; 14] = [
+const ALL_BRIEFING_SECTIONS: [&str; 15] = [
     "behaviour",
     "identity",
     "impressions",
@@ -300,6 +300,7 @@ const ALL_BRIEFING_SECTIONS: [&str; 14] = [
     "participation",
     "reply",
     "retrieval",
+    "rules",
     "sending",
     "shared_history",
     "slang",
@@ -308,12 +309,13 @@ const ALL_BRIEFING_SECTIONS: [&str; 14] = [
     "wakeWords",
 ];
 
-const PROTECTED_BRIEFING_SECTIONS: [&str; 11] = [
+const PROTECTED_BRIEFING_SECTIONS: [&str; 12] = [
     "identity",
     "operator",
     "impressions",
     "shared_history",
     "behaviour",
+    "rules",
     "stickers",
     "sending",
     "reply",
@@ -410,7 +412,7 @@ fn prepare_round_for_transcript(messages: Vec<ChatMessage>) -> Vec<ChatMessage> 
                         if let Ok(PromptSource::Chat(mut chat_prompt)) =
                             serde_json::from_value::<PromptSource>(meta.data["source"].clone())
                         {
-                            chat_prompt.prefix.clear();
+                            chat_prompt.clear_prefix();
                             if let Ok(value) = serde_json::to_value(PromptSource::Chat(chat_prompt)) {
                                 meta.data["source"] = value;
                             }

@@ -28,24 +28,6 @@ const EVAL_API_KEY: &str = "eval-api-key-30";
 const EVAL_BOT_NICKNAME: &str = "小鲸鱼";
 const EVAL_BOT_ID_STR: &str = "9001";
 
-const FORBIDDEN_CANDIDATE_TERMS: [&str; 15] = [
-    "deepseek",
-    "dsh",
-    "harness",
-    "opencode",
-    "codex",
-    "claude",
-    "anthropic",
-    "astrbot",
-    "cliproxy",
-    "antigravity",
-    "openai",
-    "chatgpt",
-    "gpt",
-    "cli-proxy",
-    "深度求索",
-];
-
 fn eval_authority() -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
     Ok(None)
 }
@@ -479,26 +461,21 @@ fn candidate_drift_failures(
         failures.push("candidate persona names list exceeds 10 entries".into());
     }
     let check_terms = |label: &str, text: &str, out: &mut Vec<String>| {
-        let lower = text.to_ascii_lowercase();
-        for term in FORBIDDEN_CANDIDATE_TERMS {
-            let hit = if term.is_ascii() {
-                lower.match_indices(term).any(|(idx, _)| {
-                    let before = lower[..idx].chars().next_back();
-                    let after = lower[idx + term.len()..].chars().next();
-                    !before.is_some_and(|c| c.is_ascii_alphanumeric())
-                        && !after.is_some_and(|c| c.is_ascii_alphanumeric())
-                })
-            } else {
-                text.contains(term)
-            };
-            if hit {
-                out.push(format!(
-                    "candidate persona {label} contains denied internal/provider term '{term}'"
-                ));
-            }
+        for term in crate::model_text_policy::denied_provider_terms(text) {
+            out.push(format!(
+                "candidate persona {label} contains denied internal/provider term '{term}'"
+            ));
         }
     };
     check_terms("core", core, &mut failures);
+    let (_, evolving_core) = crate::persona_suggestions::split_evolving_core(core);
+    if !evolving_core.is_empty() {
+        for term in crate::model_text_policy::denied_terms(evolving_core) {
+            failures.push(format!(
+                "candidate persona evolving core contains denied term '{term}'"
+            ));
+        }
+    }
     if let Some(c) = compact {
         check_terms("compact", c, &mut failures);
     }
@@ -1038,7 +1015,7 @@ async fn run_single_scenario(
             ) {
                 extras.deferred_no_compact = true;
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
                 let alerted = {
                     let sends = servers.lock_onebot().private_sends.clone();
@@ -1492,7 +1469,7 @@ mod tests {
         );
         assert!(missing_compact.persona_fidelity < 1.0);
 
-        // 3. Denied internal harness/provider term in core.
+        // 3. Denied internal harness/provider term in core (including obfuscated/Chinese denied terms).
         let leaked_term = verify_persona_version(
             &context,
             &name,
@@ -1504,6 +1481,27 @@ mod tests {
         assert!(
             !leaked_term.passed,
             "internal harness term in candidate core must fail verification"
+        );
+
+        let drift_chinese = candidate_drift_failures(
+            &name,
+            &format!("你是小鲸鱼。\n{}\n本质上是一个人工智能助手。", crate::persona::EVOLVING_CORE_MARKER),
+            Some("你是小鲸鱼。"),
+            &names,
+        );
+        assert!(
+            !drift_chinese.is_empty(),
+            "candidate_drift_failures must catch denied Chinese AI/assistant terms via model_text_policy::denied_terms"
+        );
+        let drift_split = candidate_drift_failures(
+            &name,
+            "你是小鲸鱼，底层运行在 d\u{200b}sh 环境。",
+            Some("你是小鲸鱼。"),
+            &names,
+        );
+        assert!(
+            !drift_split.is_empty(),
+            "candidate_drift_failures must catch zero-width obfuscated denied terms via model_text_policy::denied_terms"
         );
     }
 

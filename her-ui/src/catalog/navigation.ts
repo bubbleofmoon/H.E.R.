@@ -86,6 +86,7 @@ export const NAV_ITEMS: NavItem[] = [
     description: '维护版本化人设库、唤醒词与模式/仿真提示词。',
     tabs: [
       { id: 'personas', label: '人设库', pinyin: 'rsk' },
+      { id: 'suggestions', label: '自改建议', pinyin: 'zgjy' },
       { id: 'prompts', label: '仿真提示词', pinyin: 'fztsc' },
     ],
   },
@@ -98,9 +99,10 @@ export const NAV_ITEMS: NavItem[] = [
     groupId: 'her',
     groupLabel: 'HER',
     sliceTicket: '#357',
-    description: '检索与维护记忆条目、黑话词库、表情包收藏与语音库。',
+    description: '检索与维护记忆条目、人物印象卡、黑话词库、表情包收藏与语音库。',
     tabs: [
       { id: 'library', label: '记忆库', pinyin: 'jyk' },
+      { id: 'people', label: '人物印象卡', pinyin: 'rwyxk' },
       { id: 'slang', label: '黑话词库', pinyin: 'hhck' },
       { id: 'media', label: '表情包与语音', pinyin: 'bqbyyy' },
     ],

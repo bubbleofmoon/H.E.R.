@@ -380,7 +380,7 @@ pub fn strip_model_chat_data(data: &Value, cfg: &Value) -> Value {
                     | "formatted" | "block" | "meaning" | "usage" | "example"
                     | "pendingQuestion" | "motivation" | "reason"
                     | "memory" | "desc" | "localNote" | "risk" | "context"
-                    | "summary" | "group_name" | "remark" | "lastContext" | "note", Value::String(text)) => {
+                    | "summary" | "group_name" | "remark" | "lastContext" | "note" | "targetName", Value::String(text)) => {
                     Value::String(strip_from_model_text(text, cfg))
                 }
                 ("terms" | "messages" | "keywords" | "pendingQuestions" | "traits"
@@ -866,6 +866,7 @@ mod tests {
             "remark": "SECRET remark",
             "lastContext": "SECRET ctx",
             "note": "SECRET note",
+            "targetName": "SECRET target",
             "token": "SECRET-tok"
         });
         let filtered = strip_model_chat_data(&extra, &cfg2);
@@ -874,6 +875,7 @@ mod tests {
         assert_eq!(filtered["remark"], "【已隐藏】 remark");
         assert_eq!(filtered["lastContext"], "【已隐藏】 ctx");
         assert_eq!(filtered["note"], "【已隐藏】 note");
+        assert_eq!(filtered["targetName"], "【已隐藏】 target");
         assert_eq!(filtered["token"], "SECRET-tok");
 
         let with_bookkeeping = json!({

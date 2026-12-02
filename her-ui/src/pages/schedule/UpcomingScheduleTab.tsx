@@ -106,7 +106,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
       return;
     }
 
-    const execute = async () => {
+    const execute = async (rethrow = false) => {
       setBusy(true);
       try {
         const body: Record<string, unknown> = {};
@@ -120,7 +120,11 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
           action === 'cancel'
         ) {
           if (typeof entry.nextRunAt !== 'number') {
-            pushToast('缺少该计时器的计划触发时间戳，请先刷新列表', 'warn');
+            const msg = '缺少该计时器的计划触发时间戳，请先刷新列表';
+            if (rethrow) {
+              throw new Error(msg);
+            }
+            pushToast(msg, 'warn');
             return;
           }
           body.at = entry.nextRunAt;
@@ -129,7 +133,11 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
         pushToast(`已提交操作：${entry.id} -> ${action}`, 'success');
         await onRefreshUpcoming();
       } catch (err) {
-        pushToast(formatErrorMessage(err, '执行日程操作失败'), 'danger');
+        const msg = formatErrorMessage(err, '执行日程操作失败');
+        if (rethrow) {
+          throw new Error(msg);
+        }
+        pushToast(msg, 'danger');
       } finally {
         if (mountedRef.current) setBusy(false);
       }
@@ -149,11 +157,11 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                 : '此操作将取消该条日程/计时器，无法撤回。',
         confirmLabel: '确认执行',
         danger: action === 'cancel' || action === 'deny',
-        onConfirm: execute,
+        onConfirm: () => execute(true),
       });
       return;
     }
-    void execute();
+    void execute(false);
   };
 
   const handleSaveEdit = async () => {

@@ -419,13 +419,14 @@ impl<'a> MemoryMigrator<'a> {
         let Some((model_hash, vectors)) = model.encode_batch(resources.as_ref(), &texts) else {
             return self.mark_embeddings_unavailable();
         };
-        let Some(last_id) = pending.last().map(|(id, _, _)| *id) else {
+        let Some(batch_last_id) = pending.last().map(|(id, _, _)| *id) else {
             return Ok(StepOutcome::PhaseCompleted {
                 phase: MigrationPhase::Embeddings,
             });
         };
 
-        let processed = pending.len();
+        let mut processed = 0usize;
+        let mut checkpoint_last_id = batch_last_id;
         atomic(self.conn, |tx| {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO memory_embedding_cache(memory_id, model, embedding)
@@ -436,15 +437,27 @@ impl<'a> MemoryMigrator<'a> {
                     OR length(memory_embedding_cache.embedding) = 0",
             )?;
             let model_slice = model_hash.as_slice();
+            let mut first_skipped_id: Option<i64> = None;
+            let mut written = 0usize;
             for ((id, subject, content), vector) in pending.iter().zip(vectors.iter()) {
-                stmt.execute(params![model_slice, vector, id, subject, content])?;
+                let changed = stmt.execute(params![model_slice, vector, id, subject, content])?;
+                if changed == 0 && first_skipped_id.is_none() {
+                    first_skipped_id = Some(*id);
+                } else if changed > 0 {
+                    written += 1;
+                }
             }
             drop(stmt);
+
+            checkpoint_last_id = first_skipped_id
+                .map(|id| (id - 1).max(prev_last_id))
+                .unwrap_or(batch_last_id);
+            processed = written;
 
             let now = now_ms();
             tx.execute(
                 "UPDATE memory_migration_state SET status = ?1, last_id = ?2, updated_at = ?3 WHERE key = ?4",
-                params![STATUS_IN_PROGRESS, last_id, now, PHASE_EMBEDDINGS],
+                params![STATUS_IN_PROGRESS, checkpoint_last_id, now, PHASE_EMBEDDINGS],
             )?;
             Ok(())
         })?;
@@ -452,7 +465,7 @@ impl<'a> MemoryMigrator<'a> {
         Ok(StepOutcome::Progressed {
             phase: MigrationPhase::Embeddings,
             processed,
-            last_id,
+            last_id: checkpoint_last_id,
         })
     }
 
@@ -1005,5 +1018,92 @@ mod tests {
         assert_eq!(status.embeddings.status, STATUS_SKIPPED_UNAVAILABLE);
         assert_eq!(status.initial_cards.status, STATUS_COMPLETED);
         assert_eq!(store.admin().list_people_cards(None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn embedding_migration_does_not_checkpoint_past_concurrently_mutated_row() {
+        let dir =
+            std::env::temp_dir().join(format!("her-migrate-concurrent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("memory.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        seed_legacy_db(&conn);
+        let conn = prepare_connection(conn).unwrap();
+        let store = MemoryStore::open_prepared(conn, Some("private:7001".to_string())).unwrap();
+
+        let resources = Arc::new(TestResources(PathBuf::from("synthetic-resources")));
+        let mutated_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mutated_flag = Arc::clone(&mutated_once);
+        let db_path_for_loader = db_path.clone();
+        let model = DenseModel::with_loader(move |_| {
+            let flag = Arc::clone(&mutated_flag);
+            let path = db_path_for_loader.clone();
+            Some(Box::new(move |texts| {
+                // During the first non-empty batch encoding (outside any SQLite tx),
+                // concurrently mutate row id=2's content so its conditional insert skips.
+                if !texts.is_empty() && !flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let c = Connection::open(&path).unwrap();
+                    c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    c.execute(
+                        "UPDATE memory SET content = ?1 WHERE id = 2",
+                        ["并发修改后的新内容：周六下午改去博物馆"],
+                    )
+                    .unwrap();
+                }
+                Some(texts.iter().map(|_| unit_vector(0.8)).collect())
+            }))
+        });
+
+        let mut migrator = store
+            .migrator()
+            .unwrap()
+            .with_batch_size(10)
+            .with_embedding_batch_size(3)
+            .with_model_resources(resources)
+            .with_dense_model(Some(&model));
+
+        // Advance past provenance first.
+        loop {
+            match migrator.step().unwrap() {
+                StepOutcome::Progressed {
+                    phase: MigrationPhase::Embeddings,
+                    last_id,
+                    ..
+                } => {
+                    assert!(
+                        last_id < 2,
+                        "last_id must NOT advance past skipped row id=2 (got {last_id})"
+                    );
+                    break;
+                }
+                StepOutcome::Completed => panic!("completed before embeddings"),
+                _ => {}
+            }
+        }
+
+        // Complete migration; the next embeddings step must retry row id=2 and populate its embedding!
+        let status = migrator.run_to_completion().unwrap();
+        assert!(status.complete);
+        assert_eq!(status.embeddings.status, STATUS_COMPLETED);
+
+        let verify_conn = Connection::open(&db_path).unwrap();
+        let emb_len: i64 = verify_conn
+            .query_row(
+                "SELECT length(embedding) FROM memory_embedding_cache WHERE memory_id = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            emb_len > 0,
+            "mutated row id=2 must have its embedding populated after retry"
+        );
+        drop(verify_conn);
+        drop(migrator);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

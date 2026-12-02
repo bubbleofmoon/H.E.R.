@@ -1387,11 +1387,11 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                                     wake.text.push_str(&reminder_lines.join("\n"));
                                 }
                             }
-                            Ok::<_, crate::briefing::BriefingError>(wake)
+                            Ok::<_, crate::briefing::BriefingError>((wake, reassembly_record))
                         })
                         .await;
-                        let wake = match rebuilt {
-                            Ok(Ok(wake)) => wake,
+                        let (wake, mut reassembly_record) = match rebuilt {
+                            Ok(Ok(pair)) => pair,
                             Ok(Err(err)) => return abort(Failure::Failed(err.into_message())),
                             Err(_) => {
                                 return abort(Failure::Failed(
@@ -1434,6 +1434,14 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                                 instruction_spans: spans,
                             },
                         );
+                        if let Err(reason) = self.store.commit_reassembled_wake_briefing(
+                            &self.request.id,
+                            &mut reassembly_record,
+                            &redacted,
+                            &rebuilt_user,
+                        ) {
+                            return abort(Failure::Failed(reason));
+                        }
                         self.messages[current] = rebuilt_user;
                         let (_, refitted) = match fit(self.messages.to_vec()) {
                             Ok(fitted) => fitted,

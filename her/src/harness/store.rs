@@ -493,6 +493,49 @@ impl Store {
         Ok(())
     }
 
+    /// Install and persist the reassembled `wake_briefing` and user message for `turn` so
+    /// `needsBriefing`, `fullSeq`, `generation`, rule watermarks, and the reassembled prompt
+    /// survive into subsequent wakes and history replays.
+    pub(super) fn commit_reassembled_wake_briefing(
+        &self,
+        turn: &str,
+        record: &mut Value,
+        reassembled_text: &str,
+        reassembled_user: &ChatMessage,
+    ) -> Result<(), String> {
+        let known = record_credentials(&self.context)?;
+        let mut conn = self.conn.lock().map_err(|_| STORAGE_ERROR)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE_ERROR)?;
+        let session = running_session(&tx, turn)?;
+        let user_seq: i64 = tx
+            .query_row(
+                "SELECT seq FROM events WHERE session_id=?1 AND turn_id=?2 AND kind='user' ORDER BY seq DESC LIMIT 1",
+                params![session, turn],
+                |r| r.get(0),
+            )
+            .map_err(|_| STORAGE_ERROR)?;
+        if record["pending"]["full"] == true {
+            record["fullSeq"] = json!(user_seq);
+        }
+        if !crate::briefing_delivery::delivered(record, turn, user_seq) {
+            return Err(STORAGE_ERROR.into());
+        }
+        append(&known, &tx, &session, turn, None, "wake_briefing", record.clone())?;
+        append(
+            &known,
+            &tx,
+            &session,
+            turn,
+            None,
+            "user_reassembled",
+            json!({"text": reassembled_text, "message": reassembled_user}),
+        )?;
+        tx.commit().map_err(|_| STORAGE_ERROR)?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn admit(&self, request: &TurnRequest) -> Result<History, String> {
         self.admit_with_briefing(request, &request.user_message(), None)
@@ -538,7 +581,7 @@ impl Store {
         let attempt = crate::turn_ledger::mint_id("model-attempt-");
         let history = {
             let mut stmt = tx.prepare("SELECT e.seq,e.turn_id,e.kind,e.payload FROM events e JOIN turns t ON e.turn_id=t.id
-                WHERE e.session_id=?1 AND e.seq>?2 AND t.state='completed' AND e.kind IN ('user','assistant','tool_result') ORDER BY e.seq").map_err(|_| STORAGE_ERROR)?;
+                WHERE e.session_id=?1 AND e.seq>?2 AND t.state='completed' AND e.kind IN ('user','user_reassembled','assistant','tool_result') ORDER BY e.seq").map_err(|_| STORAGE_ERROR)?;
             let facts = stmt
                 .query_map(params![session, through], |r| {
                     Ok((
@@ -560,7 +603,7 @@ impl Store {
                     // Version 1 events predate tools. Preserve their append-only bytes.
                     None => {
                         let text = payload["text"].as_str().ok_or(STORAGE_ERROR)?.to_string();
-                        if kind == "user" {
+                        if kind == "user" || kind == "user_reassembled" {
                             ChatMessage::user(text)
                         } else {
                             ChatMessage::assistant(text).with_reasoning_content(
@@ -574,7 +617,11 @@ impl Store {
                 match rounds.last_mut() {
                     Some((last, round)) if *last == turn => {
                         round.through = seq;
-                        round.messages.push(message);
+                        if kind == "user_reassembled" && !round.messages.is_empty() {
+                            round.messages[0] = message;
+                        } else {
+                            round.messages.push(message);
+                        }
                     }
                     _ => rounds.push((turn, Round { through: seq, messages: vec![message] })),
                 }

@@ -446,11 +446,10 @@ fn seam3_chat_and_persona_guards_change_when_red_lines_off() {
         200
     );
     let updated_cfg = context.load_config().unwrap();
-    assert!(crate::persona_command::is_persona_command_authorized(
-        &updated_cfg,
-        "group:101",
-        "7001"
-    ));
+    assert!(
+        !crate::persona_command::is_persona_command_authorized(&updated_cfg, "group:101", "7001"),
+        "/persona must stay private-only even when noGroupRewriteOwnerOrPersona is off"
+    );
     assert!(crate::rules::act_as_owner_refusal(&updated_cfg, "act_as_owner_say").is_some());
 
     // Group persona writes refused when noGroupRewriteOwnerOrPersona=true and allowed once off.
@@ -702,4 +701,34 @@ fn crisis_alert_dedup_and_switch_behavior() {
     // When crisisAlert is false, alert is suppressed without claiming future seqs.
     cfg["rules"] = json!({"triggered": {"crisis": true, "crisisAlert": false}});
     assert!(!crate::rules::maybe_notify_crisis_alert(&context, &cfg, "group:101", "seq:43", &matched));
+}
+
+#[test]
+fn rules_api_surfaces_effective_enabled_and_dependency_note_when_outbound_guard_is_off() {
+    let (_root, context) = fixture_runtime("rules effective noleaks", "fixture-rules-effective-22");
+    let mut cfg = context.load_config().unwrap();
+    cfg["security"] = json!({"outboundGuard": false});
+    context
+        .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+        .unwrap();
+
+    let (status, listed) = admin_request(&context, "GET", "/api/rules", None);
+    assert_eq!(status, 200, "{listed}");
+    let no_leaks = listed["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "rules.redLines.noLeaks")
+        .unwrap();
+    assert_eq!(no_leaks["enabled"], true);
+    assert_eq!(
+        no_leaks["effectiveEnabled"], false,
+        "noLeaks must report effectiveEnabled=false when security.outboundGuard is false: {no_leaks}"
+    );
+    assert!(
+        no_leaks["dependencyNote"]
+            .as_str()
+            .is_some_and(|s| s.contains("security.outboundGuard")),
+        "dependencyNote must explain security.outboundGuard dependency: {no_leaks}"
+    );
 }

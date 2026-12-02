@@ -484,8 +484,40 @@ pub fn assign(context: &RuntimeContext, body: &Value, authority: Authority<'_>) 
     // `rebriefDue` {key: stamp} survives a failed or interrupted re-brief, so any later assignment
     // (repeating the same one included) re-runs it.
     let (result, due, stamp) = mutate(context, authority, |doc| {
+        let old_default = doc["default"].as_str().map(str::to_string);
+        let old_target = target.as_deref().and_then(|key| effective_id(doc, key));
         let before: Vec<Option<String>> = keys.iter().map(|key| effective_id(doc, key)).collect();
         apply_assignment(doc, target.as_deref(), wanted.as_deref())?;
+        let assigned_at = now();
+        if target.is_none() {
+            let new_default = doc["default"].as_str().map(str::to_string);
+            if new_default != old_default {
+                let had_prior = old_default.is_some() || doc["defaultHadPrior"] == true;
+                if old_default.is_some() {
+                    doc["defaultHadPrior"] = json!(true);
+                }
+                if had_prior && new_default.is_some() {
+                    doc["defaultReassignedAt"] = json!(assigned_at);
+                }
+            }
+        } else if let Some(key) = target.as_deref() {
+            let new_target = effective_id(doc, key);
+            if new_target != old_target {
+                let had_prior = old_target.is_some() || doc["hadPriorPersona"][key] == true;
+                if old_target.is_some() {
+                    if !doc["hadPriorPersona"].is_object() {
+                        doc["hadPriorPersona"] = json!({});
+                    }
+                    doc["hadPriorPersona"][key] = json!(true);
+                }
+                if had_prior && new_target.is_some() {
+                    if !doc["reassignedAt"].is_object() {
+                        doc["reassignedAt"] = json!({});
+                    }
+                    doc["reassignedAt"][key] = json!(assigned_at);
+                }
+            }
+        }
         let view: &Value = doc;
         let mut due: Vec<String> = keys
             .iter()
@@ -847,6 +879,29 @@ pub(crate) fn wake_names(context: &RuntimeContext, key: &str) -> Vec<String> {
 
 pub(crate) fn effective_id_in_doc(doc: &Value, key: &str) -> Option<String> {
     effective_id(doc, key)
+}
+
+pub(crate) fn active_id_for_conversation(context: &RuntimeContext, key: &str) -> Option<String> {
+    let doc = load(context).ok()?;
+    effective_id(&doc, key)
+}
+
+/// Minimum timestamp (`ms`) a legacy/unstamped message on `key` must have to be attributed to
+/// `persona_id`, when `key` was previously assigned to a different persona.
+pub(crate) fn reassigned_floor(doc: &Value, key: &str, persona_id: &str) -> Option<i64> {
+    if effective_id(doc, key).as_deref() != Some(persona_id) {
+        return None;
+    }
+    let has_override = doc["overrides"].get(key).and_then(Value::as_str).is_some();
+    let conv_ts = doc["reassignedAt"].get(key).and_then(Value::as_i64);
+    if has_override {
+        conv_ts
+    } else {
+        [conv_ts, doc["defaultReassignedAt"].as_i64()]
+            .into_iter()
+            .flatten()
+            .max()
+    }
 }
 
 pub(crate) fn active_version_record(doc: &Value, id: &str) -> Option<Value> {

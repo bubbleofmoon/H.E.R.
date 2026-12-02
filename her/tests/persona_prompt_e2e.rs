@@ -2357,6 +2357,37 @@ fn t20_simulated_compaction_dropping_core_triggers_alert_and_full_rebriefing() {
         }),
         "compaction miss must alert the owner: {alerts:?}"
     );
+
+    // Verify persisted wake_briefing record reflects reassembly (generation=1, needsBriefing=false),
+    // and the next wake receives an incremental delta rather than repeating full reassembly.
+    {
+        let db = rusqlite::Connection::open(rig.root.join("data/conversations.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let raw_after: String = db
+            .query_row(
+                "SELECT payload FROM events WHERE kind = 'wake_briefing' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let persisted: Value = serde_json::from_str(&raw_after).unwrap();
+        assert_eq!(
+            persisted["generation"], 1,
+            "persisted generation: {persisted}"
+        );
+        assert_eq!(
+            persisted["needsBriefing"], false,
+            "compaction audit reassembly must persist needsBriefing=false: {persisted}"
+        );
+    }
+
+    rig.send_mention(20303, "重整后的第三轮");
+    let third = rig.wait_prompts(3);
+    assert!(
+        third[2].text.contains("【唤醒增量】") && third[2].text.contains("generation=1"),
+        "wake after persisted audit reassembly must use delta on generation=1:\n{}",
+        third[2].text
+    );
 }
 
 #[test]

@@ -70,12 +70,25 @@ fn rule_audit_map(context: &RuntimeContext) -> (HashMap<&'static str, Value>, Ve
 }
 
 fn rule_view(entry: &crate::rules::RuleEntry, cfg: &Value, last_audit: Option<&Value>) -> Value {
+    let enabled = crate::rules::enabled(entry, cfg);
+    let (effective_enabled, dependency_note) = if entry.id == "rules.redLines.noLeaks" {
+        let legacy_guard = crate::settings::OUTBOUND_GUARD.switch(cfg);
+        let eff = enabled && legacy_guard;
+        let note = (enabled && !legacy_guard).then_some(
+            "全局配置 security.outboundGuard 当前为 false，出站防泄密拦截暂未生效；请先开启 security.outboundGuard。",
+        );
+        (eff, note)
+    } else {
+        (enabled, None)
+    };
     json!({
         "id": entry.id,
         "category": entry.category.as_str(),
         "label": entry.label,
         "description": entry.description,
-        "enabled": crate::rules::enabled(entry, cfg),
+        "enabled": enabled,
+        "effectiveEnabled": effective_enabled,
+        "dependencyNote": dependency_note,
         "default": entry.setting.default_value(),
         "requiresConfirm": entry.requires_confirm,
         "lastAudit": last_audit.cloned().unwrap_or(Value::Null),
