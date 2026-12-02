@@ -421,6 +421,7 @@ struct CoreAssembly {
     hashes: BTreeMap<&'static str, String>,
     carried: Vec<i64>,
     delivery_cfg: Value,
+    admit_ai_through_seq: i64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,6 +563,11 @@ fn assemble_core(
                 None,
                 vec![crate::wake_words::briefing_line_for_model(context, key, st, cfg)],
             ),
+            Section::parts(
+                "rules",
+                None,
+                vec![crate::rules::boundary_core_block(cfg).trim_end().to_string()],
+            ),
         ],
         &Budgets::from_cfg(cfg),
     );
@@ -595,7 +601,7 @@ fn assemble_core(
                     body.push_str(&format!("【简报节 {name}】\n"));
                     let start = body.len();
                     body.push_str(text);
-                    if *name == "retrieval" {
+                    if *name == "retrieval" || *name == "rules" {
                         spans.push((start, body.len()));
                     }
                     body.push_str("\n\n");
@@ -607,7 +613,7 @@ fn assemble_core(
                     body.push_str(&format!("【替换简报节 {name}】完整替换旧节：\n"));
                     let start = body.len();
                     body.push_str(text);
-                    if *name == "retrieval" {
+                    if *name == "retrieval" || *name == "rules" {
                         spans.push((start, body.len()));
                     }
                     body.push_str("\n\n");
@@ -696,6 +702,45 @@ fn assemble_core(
     ));
 
     let packet = snapshot.fetch(key, epoch_token, turn_id)?;
+    let through = st["lastReadThroughSeq"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(delivery.admit_ai_through_seq);
+    let mut admit_ai_through_seq = delivery.admit_ai_through_seq;
+    let mut delta_spans: Vec<(usize, usize)> = Vec::new();
+    let mut incoming_texts: Vec<&str> = Vec::new();
+    for m in conv.unread() {
+        let seq = m.safe_seq().or_else(|| m.raw_i64_seq()).unwrap_or(0);
+        if seq > admit_ai_through_seq {
+            admit_ai_through_seq = seq;
+        }
+        if !m.is_self() && m.safe_seq().is_none_or(|s| s > through) {
+            if let Some(t) = m.field("plain").and_then(Value::as_str).or_else(|| m.text()) {
+                incoming_texts.push(t);
+            }
+        }
+    }
+    if conv.unread().is_empty() {
+        if let Some(arr) = packet.as_ref().and_then(|p| p["messages"].as_array()) {
+            for m in arr {
+                let seq = m["seq"].as_i64().unwrap_or(0);
+                if seq > admit_ai_through_seq {
+                    admit_ai_through_seq = seq;
+                }
+                if m["isSelf"].as_bool() != Some(true) && (seq == 0 || seq > through) {
+                    if let Some(t) = m["plain"].as_str().or_else(|| m["text"].as_str()) {
+                        incoming_texts.push(t);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(cfg, incoming_texts) {
+        let start = delta.len();
+        delta.push_str(instr);
+        delta_spans.push((start, delta.len()));
+        delta.push_str("\n\n");
+    }
     let snapshot_text = crate::qq_tools::format_wake_snapshot(
         packet.as_ref(),
         cfg,
@@ -703,20 +748,23 @@ fn assemble_core(
     );
     let carried = held.iter().chain(&recalled).copied().collect();
     let clock = format!("{}\n\n", crate::prompt::clock_line(cfg, now));
-    let shift = |spans: Vec<(usize, usize)>| -> Vec<(usize, usize)> {
+    let shift = |spans: Vec<(usize, usize)>, extra_offset: usize| -> Vec<(usize, usize)> {
         spans
             .into_iter()
-            .map(|(s, e)| (s + clock.len(), e + clock.len()))
+            .map(|(s, e)| (s + extra_offset, e + extra_offset))
             .collect()
     };
     let (hdr, hdr_spans) = header(full);
-    let instruction_spans = shift(hdr_spans);
+    let mut instruction_spans = shift(hdr_spans, clock.len());
+    instruction_spans.extend(shift(delta_spans.clone(), clock.len() + hdr.len()));
     let text = format!("{clock}{hdr}{delta}{snapshot_text}");
     let (full_text, full_instruction_spans) = if !include_token && !full {
         let (full_hdr, full_hdr_spans) = header(true);
+        let mut full_spans = shift(full_hdr_spans, clock.len());
+        full_spans.extend(shift(delta_spans, clock.len() + full_hdr.len()));
         (
             Some(format!("{clock}{full_hdr}{delta}{snapshot_text}")),
-            shift(full_hdr_spans),
+            full_spans,
         )
     } else {
         (None, Vec::new())
@@ -735,6 +783,7 @@ fn assemble_core(
         hashes,
         carried,
         delivery_cfg,
+        admit_ai_through_seq,
     })
 }
 
@@ -831,14 +880,18 @@ pub(crate) fn assemble_wake(
     record: &mut Value,
 ) -> Result<AssembledWake, String> {
     assemble_wake_with_hold(req, record, |record, delivery, out, _| {
-        Ok(crate::briefing_delivery::hold(
+        let held = crate::briefing_delivery::hold(
             record,
             delivery,
             req.receipt_id,
             &out.revision,
             &out.hashes,
             &out.carried,
-        ))
+        );
+        if held {
+            crate::briefing_delivery::note_admit_ai_seq(record, out.admit_ai_through_seq);
+        }
+        Ok(held)
     })
 }
 
@@ -861,6 +914,9 @@ pub(crate) fn assemble_test_wake(req: &WakeRequest<'_>) -> Result<AssembledWake,
                 &out.hashes,
                 &out.carried,
             );
+            if held_ok {
+                crate::briefing_delivery::note_admit_ai_seq(rec, out.admit_ai_through_seq);
+            }
         })?;
         Ok(updated && held_ok)
     })

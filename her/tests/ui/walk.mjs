@@ -14,6 +14,7 @@ export const pages = {
   },
   persona: { route: '/persona', marker: 'h1', heading: '人设与提示词', ready: ['/api/personas'] },
   memory: { route: '/memory', marker: 'h1', heading: '记忆与知识', ready: [] },
+  rules: { route: '/rules', marker: 'h1', heading: '规则集', ready: ['/api/rules'] },
   behavior: { route: '/behavior', marker: 'h1', heading: '参与模式与参数', ready: ['/api/status'] },
   models: { route: '/models', marker: 'h1', heading: '模型与用量', ready: ['/api/settings/models'] },
   settings: { route: '/settings', marker: 'h1', heading: '全部设置与变更历史', ready: ['/api/settings'] },
@@ -1123,6 +1124,23 @@ export const walks = {
     'token-rotate': async ({ page }) => {
       await page.getByPlaceholder('可选：手动指定新控制台令牌（留空则自动生成）').fill('fixture-rotated-console-token-01');
       await clickConfirm(page, page.getByRole('button', { name: '轮换控制台令牌' }), 'POST', '/api/console/token', 200, /轮换|确认/);
+    },
+  },
+  rules: {
+    'redline-toggle': async ({ page }) => {
+      const sw = page.getByRole('switch', { name: '禁止外发泄露' });
+      await clickConfirm(page, sw, 'POST', '/api/rules/toggle', 200, /确认关闭红线/);
+      await click(page, sw, 'POST', '/api/rules/toggle');
+    },
+    'triggered-toggle': async ({ page }) => {
+      const sw = page.getByRole('switch', { name: '坦诚非真人身份（按轮触发）' });
+      await click(page, sw, 'POST', '/api/rules/toggle');
+      await click(page, sw, 'POST', '/api/rules/toggle');
+    },
+    'boundary-toggle': async ({ page }) => {
+      const sw = page.getByRole('switch', { name: '被冒犯时可回怼拒绝' });
+      await click(page, sw, 'POST', '/api/rules/toggle');
+      await click(page, sw, 'POST', '/api/rules/toggle');
     },
   },
 };

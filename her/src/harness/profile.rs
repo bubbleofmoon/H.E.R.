@@ -231,16 +231,25 @@ impl Profile {
 
     /// Shared profile and live capability rules for discovered tools.
     pub(crate) fn allows_tool(self, cfg: &Value, conversation: Option<&str>, name: &str) -> bool {
-        self.menu().contains(&name)
+        if crate::rules::no_act_as_owner_enabled(cfg) && crate::rules::is_act_as_owner_tool(name) {
+            return false;
+        }
+        let group_admin_unlocked = matches!(self, Self::Chat | Self::Reserved2)
+            && !crate::rules::no_group_admin_enabled(cfg)
+            && conversation.is_some_and(|key| key.starts_with("group:"))
+            && matches!(name, "memory_acl" | "settings_get" | "settings_set");
+        (self.menu().contains(&name) || group_admin_unlocked)
             && (!matches!(self, Self::Reserved2 | Self::Reserved2Owner)
                 || crate::social_state::reserved2_menu_tool(cfg, conversation, name))
             && match name {
                 "qq_send_private_message" => crate::settings::tool_enabled(cfg, "sendPrivate"),
                 "qq_send_group_message" => crate::settings::tool_enabled(cfg, "sendGroup"),
                 "qq_reply" => crate::settings::tool_enabled(cfg, "reply"),
-                "memory_acl" | "settings_get" | "settings_set" =>
-                    crate::social_state::owner_conversation(cfg)
-                        .is_some_and(|owner| conversation.is_none_or(|key| key == owner)),
+                "memory_acl" | "settings_get" | "settings_set" => {
+                    group_admin_unlocked
+                        || crate::social_state::owner_conversation(cfg)
+                            .is_some_and(|owner| conversation.is_none_or(|key| key == owner))
+                }
                 _ => true,
             }
     }

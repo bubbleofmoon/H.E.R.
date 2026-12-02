@@ -8867,6 +8867,12 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
         let (status, content_type, body) = crate::console_persona::route(admin_caller, &req.method, &req.path, &req.query, &req.body);
         return (status, content_type.to_string(), body);
     }
+    if crate::console_rules::is_route(&req.path) {
+        let Some(admin_caller) = caller.admin() else { return admin_required(); };
+        let (status, content_type, body, diff) = crate::console_rules::route(admin_caller, &req.method, &req.path, &req.body);
+        caller.record_config_diff(diff);
+        return (status, content_type.to_string(), body);
+    }
     if schedule_routes::is_schedule_path(&req.path) {
         let Some(admin_caller) = caller.admin() else { return admin_required(); };
         return schedule_routes::route(admin_caller, cfg, req);
@@ -23038,5 +23044,6 @@ pub(super) mod tests {
     mod model_text_guard_tests { include!("model_text_guard_tests.rs"); }
     mod config_overlay_tests { include!("config_overlay_tests.rs"); }
     mod self_avatar_tests { include!("self_avatar_tests.rs"); }
+    mod rules_ticket22_tests { include!("rules_ticket22_tests.rs"); }
     mod settings_tests { include!("settings/tests/mod.rs"); }
 }

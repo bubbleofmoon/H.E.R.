@@ -1,0 +1,133 @@
+import React from 'react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ConfirmModal } from '../components/Primitives';
+import { ConsoleProvider } from '../stores/consoleStore';
+import { RulesPage } from './RulesPage';
+
+describe('RulesPage', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/rules');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('lists rules by category, toggles non-red-line directly, and requires ConfirmModal to disable red lines', async () => {
+    const toggleCalls: Array<Record<string, unknown>> = [];
+    let noLeaksEnabled = true;
+    let admitAiEnabled = true;
+
+    const buildRules = () => [
+      {
+        id: 'rules.redLines.noLeaks',
+        category: 'redLine',
+        label: '禁止外泄隐私与内部标识',
+        description: '由桥接层在出站发送前拦截内部令牌与敏感标识。',
+        enabled: noLeaksEnabled,
+        default: true,
+        requiresConfirm: true,
+        lastAudit: null,
+      },
+      {
+        id: 'rules.triggered.admitAi',
+        category: 'triggered',
+        label: '坦诚回应 AI 身份追问',
+        description: '当用户认真追问是否为 AI 时，仅在该轮注入承认指令。',
+        enabled: admitAiEnabled,
+        default: true,
+        requiresConfirm: false,
+        lastAudit: null,
+      },
+      {
+        id: 'rules.boundary.pushBack',
+        category: 'boundary',
+        label: '保留拒绝与反驳边界',
+        description: '被刻意为难或提出过分要求时可以拒绝或呛回去。',
+        enabled: true,
+        default: true,
+        requiresConfirm: false,
+        lastAudit: null,
+      },
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        let payload: Record<string, unknown> = { ok: true };
+        if (url === '/api/auth/status') {
+          payload = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
+        } else if (url === '/api/rules') {
+          payload = { ok: true, rules: buildRules(), recentAudit: [] };
+        } else if (url === '/api/rules/toggle') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            id: string;
+            enabled: boolean;
+            confirm?: boolean;
+          };
+          toggleCalls.push(body);
+          if (body.id === 'rules.redLines.noLeaks') {
+            noLeaksEnabled = body.enabled;
+          } else if (body.id === 'rules.triggered.admitAi') {
+            admitAiEnabled = body.enabled;
+          }
+          const updated = buildRules().find((r) => r.id === body.id);
+          payload = {
+            ok: true,
+            id: body.id,
+            enabled: body.enabled,
+            changed: true,
+            rule: updated,
+          };
+        } else if (url === '/api/settings') {
+          payload = { ok: true, settings: [] };
+        } else if (url === '/api/socialV2/states') {
+          payload = { ok: true, conversations: [] };
+        } else if (url === '/api/pending') {
+          payload = { ok: true, pending: [] };
+        } else if (url === '/api/qq/login') {
+          payload = { ok: true, state: 'ready' };
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <RulesPage />
+          <ConfirmModal />
+        </ConsoleProvider>,
+      );
+    });
+
+    expect(await screen.findByText('禁止外泄隐私与内部标识')).toBeInTheDocument();
+    expect(screen.getByText('坦诚回应 AI 身份追问')).toBeInTheDocument();
+    expect(screen.getByText('保留拒绝与反驳边界')).toBeInTheDocument();
+
+    const admitAiSwitch = screen.getByRole('switch', { name: '坦诚回应 AI 身份追问' });
+    await act(async () => {
+      fireEvent.click(admitAiSwitch);
+    });
+    expect(toggleCalls).toEqual([{ id: 'rules.triggered.admitAi', enabled: false }]);
+
+    const noLeaksSwitch = screen.getByRole('switch', { name: '禁止外泄隐私与内部标识' });
+    await act(async () => {
+      fireEvent.click(noLeaksSwitch);
+    });
+    expect(toggleCalls).toHaveLength(1);
+    const confirmBtn = await screen.findByRole('button', { name: '确认关闭红线' });
+    await act(async () => {
+      fireEvent.click(confirmBtn);
+    });
+    expect(toggleCalls).toEqual([
+      { id: 'rules.triggered.admitAi', enabled: false },
+      { id: 'rules.redLines.noLeaks', enabled: false, confirm: true },
+    ]);
+  });
+});

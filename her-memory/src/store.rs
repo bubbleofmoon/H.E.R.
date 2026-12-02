@@ -166,7 +166,16 @@ impl Reader<'_> {
         message: VerifiedMessage<'_>,
         supersedes: Option<i64>,
     ) -> rusqlite::Result<Option<UpsertOutcome>> {
-        let attribution = (!self.is_owner).then_some(message.author_id);
+        self.write_message_with_policy(message, supersedes, true)
+    }
+
+    pub fn write_message_with_policy(
+        &self,
+        message: VerifiedMessage<'_>,
+        supersedes: Option<i64>,
+        enforce_attribution: bool,
+    ) -> rusqlite::Result<Option<UpsertOutcome>> {
+        let attribution = (enforce_attribution && !self.is_owner).then_some(message.author_id);
         let content = match attribution {
             Some(speaker) => format!("{speaker}说：{}", message.text),
             None => message.text.to_string(),

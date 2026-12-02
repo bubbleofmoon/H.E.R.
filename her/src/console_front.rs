@@ -231,6 +231,9 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
         RoutePolicy::admin_bounded(BACKUPS_ERR),
     ),
     ("POST", "/api/conversations/scope", RoutePolicy::admin(SCOPE_ERR)),
+    // Rule set routes.
+    ("GET", "/api/rules", RoutePolicy::admin("rules routes are restricted to administrators")),
+    ("POST", "/api/rules/toggle", RoutePolicy::admin_bounded("rules routes are restricted to administrators")),
     // Memory archive/history.
     (
         "POST",
@@ -2830,6 +2833,8 @@ mod tests {
             ("POST", "/api/whitelist"),
             ("GET", "/api/security"),
             ("POST", "/api/security"),
+            ("GET", "/api/rules"),
+            ("POST", "/api/rules/toggle"),
             ("POST", "/api/console/token"),
             ("POST", "/api/authorize/read"),
             ("GET", "/api/audit/recent"),

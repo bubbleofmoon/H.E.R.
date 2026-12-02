@@ -50,6 +50,8 @@ pub(crate) struct WakePlan {
     pub held: Vec<i64>,
     /// The installed briefing's section hashes by section name.
     installed: BTreeMap<String, String>,
+    /// Highest unread message sequence already evaluated for one-turn `admitAi` delivery.
+    pub admit_ai_through_seq: i64,
 }
 
 impl WakePlan {
@@ -83,7 +85,15 @@ pub(crate) fn plan(record: &Value) -> WakePlan {
                 .collect()
         })
         .unwrap_or_default();
-    WakePlan { generation, full: needs_briefing || !current, needs_briefing, held, installed: sections }
+    let admit_ai_through_seq = record["admitAiThroughSeq"].as_i64().unwrap_or(0);
+    WakePlan {
+        generation,
+        full: needs_briefing || !current,
+        needs_briefing,
+        held,
+        installed: sections,
+        admit_ai_through_seq,
+    }
 }
 
 /// Hold a prepared prompt's briefing as pending under `receipt` (the id the engine reports on delivery), only while
@@ -114,6 +124,12 @@ pub(crate) fn hold(
     true
 }
 
+pub(crate) fn note_admit_ai_seq(record: &mut Value, through_seq: i64) {
+    if through_seq > 0 && record["pending"].is_object() {
+        record["pending"]["admitAiThroughSeq"] = json!(through_seq);
+    }
+}
+
 /// The engine reports that the prompt with `receipt` reached its history at `seq`. The pending briefing becomes the
 /// installed one when it is that prompt's and of the current generation, and "needs a full briefing again" clears; a
 /// foreign receipt, or a pending briefing of an earlier generation, changes nothing. Returns whether it installed.
@@ -124,6 +140,10 @@ pub(crate) fn delivered(record: &mut Value, receipt: &str, seq: i64) -> bool {
     record["installed"] = record["pending"].take();
     record["needsBriefing"] = json!(false);
     record["installed"]["seq"] = json!(seq);
+    if let Some(ai_seq) = record["installed"]["admitAiThroughSeq"].as_i64() {
+        let prev = record["admitAiThroughSeq"].as_i64().unwrap_or(0);
+        record["admitAiThroughSeq"] = json!(prev.max(ai_seq));
+    }
     true
 }
 

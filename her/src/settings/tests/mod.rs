@@ -56,6 +56,7 @@ const SETTINGS_SOURCES: &[(&str, &str)] = &[
     ("settings/registry/model.rs", include_str!("../registry/model.rs")),
     ("settings/registry/prompt.rs", include_str!("../registry/prompt.rs")),
     ("settings/registry/reply.rs", include_str!("../registry/reply.rs")),
+    ("settings/registry/rules.rs", include_str!("../registry/rules.rs")),
     ("settings/registry/send.rs", include_str!("../registry/send.rs")),
     ("settings/registry/wake.rs", include_str!("../registry/wake.rs")),
     ("settings/registry/schedule.rs", include_str!("../registry/schedule.rs")),

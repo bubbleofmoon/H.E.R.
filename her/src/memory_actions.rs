@@ -155,6 +155,7 @@ enum MemoryOpKind {
         importance: f64,
         supersedes: Option<i64>,
         verified: Option<VerifiedWrite>,
+        enforce_attribution: bool,
     },
     History {
         key: String,
@@ -294,6 +295,21 @@ pub(crate) fn handle(
     )
 }
 
+fn admin_token_ok(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    agent_token: &str,
+) -> Result<bool, authority::SocialError> {
+    if crate::rules::no_group_admin_enabled(cfg) {
+        authority::owner_holds_token(context, cfg, key, agent_token)
+    } else if key.starts_with("group:") {
+        authority::holds_token(context, key, agent_token)
+    } else {
+        authority::owner_holds_token(context, cfg, key, agent_token)
+    }
+}
+
 /// One memory or settings action; native query parameters and JSON still merge, body first.
 fn handle_inner(
     action: &str,
@@ -398,7 +414,7 @@ fn parse_and_authorize(
     // `acl` 在 key 校验**之前**处理：控制台调用可以不带 key（JS 同序）
     if action == "acl" {
         let key0 = b.get("key").and_then(Value::as_str).unwrap_or("").trim();
-        let owner_ok = authority::owner_holds_token(context, cfg, key0, &agent_token)
+        let owner_ok = admin_token_ok(context, cfg, key0, &agent_token)
             .map_err(|e| unavailable(e.to_string()))?;
         if !console_ok && !owner_ok {
             return Err((403, "权限调整仅限管理端私聊或控制台操作".to_string()));
@@ -413,7 +429,7 @@ fn parse_and_authorize(
     // `settings-*` 允许管理员私聊调用；控制台令牌拥有管理全权，不能从聊天上下文借用。
     if action == "settings-get" || action == "settings-set" {
         let key0 = b.get("key").and_then(Value::as_str).unwrap_or("").trim();
-        if !authority::owner_holds_token(context, cfg, key0, &agent_token)
+        if !admin_token_ok(context, cfg, key0, &agent_token)
             .map_err(|e| unavailable(e.to_string()))?
         {
             return Err((403, "配置调整仅限管理员私聊".to_string()));
@@ -448,7 +464,7 @@ fn parse_and_authorize(
     }
     if action == "archive" {
         let key = b.get("key").and_then(Value::as_str).unwrap_or("");
-        let owner_ok = authority::owner_holds_token(context, cfg, key, &agent_token)
+        let owner_ok = admin_token_ok(context, cfg, key, &agent_token)
             .map_err(|e| unavailable(e.to_string()))?;
         if !console_ok && !owner_ok {
             return Err((403, "条目归档仅限管理端私聊或控制台执行".to_string()));
@@ -504,10 +520,17 @@ fn parse_and_authorize(
                 }
                 None
             };
+            let owner_type = b.get("ownerType").and_then(|v| v.as_str()).unwrap_or("session").to_string();
+            let scope = b.get("scope").and_then(|v| v.as_str()).map(str::to_string);
+            let is_owner_conv = authority::owner_conversation(cfg).as_deref() == Some(key.as_str());
+            let enforce_attribution = crate::rules::no_group_rewrite_owner_or_persona_enabled(cfg);
+            if !is_owner_conv && enforce_attribution && (owner_type != "session" || scope.as_deref() == Some("private")) {
+                return Err((403, "群聊或非管理员对话无权改写管理员或私聊记忆".to_string()));
+            }
             Ok(Err(PreparedMemoryOp(MemoryOpKind::Write {
                 key,
-                owner_type: b.get("ownerType").and_then(|v| v.as_str()).unwrap_or("session").to_string(),
-                scope: b.get("scope").and_then(|v| v.as_str()).map(str::to_string),
+                owner_type,
+                scope,
                 kind,
                 subject,
                 content,
@@ -516,6 +539,7 @@ fn parse_and_authorize(
                 importance,
                 supersedes,
                 verified,
+                enforce_attribution,
             })))
         }
         "history" => {
@@ -601,7 +625,7 @@ fn execute_memory_op(
             Ok(json!({"ok":true,"changed":changed,"id":id,"archived":archived}))
         }
         MemoryOpKind::Write {
-            key, owner_type, scope, kind, subject, content, tags, source, importance, supersedes, verified,
+            key, owner_type, scope, kind, subject, content, tags, source, importance, supersedes, verified, enforce_attribution,
         } => {
             let reader = store.for_reader(&key);
             let write_failed = |error| (500, format!("写入记忆失败：{}", crate::memory::search_error_message(&error)));
@@ -612,7 +636,7 @@ fn execute_memory_op(
                     author_id: &v.author_id,
                     position: v.position,
                 };
-                reader.write_message(message, supersedes).map_err(write_failed)?
+                reader.write_message_with_policy(message, supersedes, enforce_attribution).map_err(write_failed)?
                     .ok_or((409, "该记忆无法由此消息更正".to_string()))?
             } else {
                 reader.write(&NewMemory {
