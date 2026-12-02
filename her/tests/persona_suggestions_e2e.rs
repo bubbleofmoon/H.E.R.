@@ -1,0 +1,1207 @@
+//! Ticket #31 (1a-14) Seam 3 & Seam 4 E2E tests: persona suggestions (auto and manual),
+//! independent checker routing, evidence guard, locked-part guard, faithfulness verification
+//! and revert, weekly/monthly drift limits, private owner notices, one-step undo, and group
+//! reach-out v5 impression-card holder preference.
+
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use support::hide_window;
+use support::http_mock::{http_json_call, read_http_request, write_http_response, MockResponse};
+use support::ports::{start_console, OwnedChild};
+use support::wait::assert_eventually;
+use support::{write_dependencies, RuntimeRoot};
+use tokio_tungstenite::tungstenite::{accept, Message};
+
+mod support;
+
+const SELF_ID: i64 = 9001;
+const OWNER_QQ: i64 = 8808;
+const OWNER_KEY: &str = "private:8808";
+const GROUP_ID: i64 = 420042;
+const GROUP_KEY: &str = "group:420042";
+const OTHER_GROUP_ID: i64 = 420043;
+const OTHER_GROUP_KEY: &str = "group:420043";
+const ONEBOT_TOKEN: &str = "ticket31-onebot-token-0001";
+const CONSOLE_TOKEN: &str = "ticket31-console-token-0001";
+const LONG: Duration = Duration::from_secs(45);
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[derive(Clone, Debug)]
+enum ModelAction {
+    ToolCall {
+        id: String,
+        name: String,
+        args: Value,
+    },
+    Text(String),
+    CheckerJson(Value),
+    CheckerError(u16, String),
+}
+
+#[derive(Clone, Debug)]
+struct RecordedModelRequest {
+    model: String,
+    is_stream: bool,
+    has_tools: bool,
+    joined_text: String,
+}
+
+struct FakeModel {
+    requests: Mutex<Vec<RecordedModelRequest>>,
+    turn_actions: Mutex<VecDeque<ModelAction>>,
+    checker_actions: Mutex<VecDeque<ModelAction>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl FakeModel {
+    fn new(stop: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            turn_actions: Mutex::new(VecDeque::new()),
+            checker_actions: Mutex::new(VecDeque::new()),
+            stop,
+        })
+    }
+
+    fn push_turn(&self, action: ModelAction) {
+        lock(&self.turn_actions).push_back(action);
+    }
+
+    fn push_checker(&self, action: ModelAction) {
+        lock(&self.checker_actions).push_back(action);
+    }
+
+    fn checker_requests(&self) -> Vec<RecordedModelRequest> {
+        lock(&self.requests)
+            .iter()
+            .filter(|r| !r.has_tools && !r.is_stream)
+            .cloned()
+            .collect()
+    }
+}
+
+fn extract_joined_text(body: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            if let Some(s) = msg.get("content").and_then(Value::as_str) {
+                parts.push(s.to_string());
+            } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(t) = item.get("text").and_then(Value::as_str) {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn write_sse_text(stream: &mut TcpStream, model: &str, text: &str) {
+    let c1 = json!({
+        "id": "fake-31-1",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": Value::Null}]
+    });
+    let c2 = json!({
+        "id": "fake-31-1",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12}
+    });
+    let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
+        )
+        .as_bytes(),
+    );
+}
+
+fn write_sse_tool(stream: &mut TcpStream, model: &str, id: &str, name: &str, args: &Value) {
+    let first = json!({
+        "id": "fake-31-tool",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{
+            "index": 0, "id": id, "type": "function",
+            "function": {"name": name, "arguments": args.to_string()}
+        }]}, "finish_reason": Value::Null}]
+    });
+    let done = json!({
+        "id": "fake-31-tool",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12}
+    });
+    let sse = format!("data: {first}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
+        )
+        .as_bytes(),
+    );
+}
+
+fn handle_model_conn(model_state: Arc<FakeModel>, mut stream: TcpStream) {
+    let Some(req) = read_http_request(&mut stream, &model_state.stop, Duration::from_secs(30))
+    else {
+        return;
+    };
+    let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+        return;
+    };
+    let model = body["model"].as_str().unwrap_or("fake-model").to_string();
+    let is_stream = body.get("stream").and_then(Value::as_bool) == Some(true);
+    let has_tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let joined_text = extract_joined_text(&body);
+    lock(&model_state.requests).push(RecordedModelRequest {
+        model: model.clone(),
+        is_stream,
+        has_tools,
+        joined_text,
+    });
+
+    if !is_stream && !has_tools {
+        let action = lock(&model_state.checker_actions)
+            .pop_front()
+            .unwrap_or_else(|| ModelAction::CheckerJson(json!({"approved": true, "reason": "ok"})));
+        match action {
+            ModelAction::CheckerJson(val) => {
+                let resp = json!({
+                    "id": "checker-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": val.to_string()},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                });
+                let _ = write_http_response(&mut stream, &MockResponse::json(200, &resp));
+            }
+            ModelAction::CheckerError(code, msg) => {
+                let resp = json!({"error": {"message": msg}});
+                let _ = write_http_response(&mut stream, &MockResponse::json(code, &resp));
+            }
+            _ => {
+                let _ = write_http_response(&mut stream, &MockResponse::json(500, &json!({})));
+            }
+        }
+        return;
+    }
+
+    let action = lock(&model_state.turn_actions)
+        .pop_front()
+        .unwrap_or_else(|| ModelAction::Text("收到。".to_string()));
+    match action {
+        ModelAction::ToolCall { id, name, args } => {
+            write_sse_tool(&mut stream, &model, &id, &name, &args)
+        }
+        ModelAction::Text(text) => write_sse_text(&mut stream, &model, &text),
+        _ => write_sse_text(&mut stream, &model, "收到。"),
+    }
+}
+
+struct OneBotState {
+    private_sends: Vec<(i64, String)>,
+    group_sends: Vec<(i64, String)>,
+    ws_outbox: VecDeque<String>,
+    ws_connections: usize,
+    next_msg_id: i64,
+}
+
+impl OneBotState {
+    fn new() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            private_sends: Vec::new(),
+            group_sends: Vec::new(),
+            ws_outbox: VecDeque::new(),
+            ws_connections: 0,
+            next_msg_id: 71000,
+        }))
+    }
+}
+
+fn extract_onebot_message_text(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|seg| {
+                if seg.get("type").and_then(Value::as_str) == Some("text") {
+                    seg.get("data")
+                        .and_then(|d| d.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn handle_onebot_http(ob: Arc<Mutex<OneBotState>>, mut stream: TcpStream, stop: Arc<AtomicBool>) {
+    let Some(req) = read_http_request(&mut stream, &stop, Duration::from_secs(10)) else {
+        return;
+    };
+    let path = req.path.split('?').next().unwrap_or("");
+    let body: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+    let data = match path {
+        "/get_login_info" => json!({"user_id": SELF_ID, "nickname": "小鲸鱼"}),
+        "/get_group_info" => json!({"group_id": GROUP_ID, "group_name": "测试群"}),
+        "/get_group_member_info" => json!({
+            "group_id": GROUP_ID, "user_id": SELF_ID, "card": "小鲸鱼", "nickname": "小鲸鱼", "shut_up_timestamp": 0
+        }),
+        "/get_group_msg_history" => json!({"messages": []}),
+        "/send_private_msg" => {
+            let uid = body["user_id"].as_i64().unwrap_or(0);
+            let msg = extract_onebot_message_text(body.get("message"));
+            let mut st = lock(&ob);
+            st.next_msg_id += 1;
+            let mid = st.next_msg_id;
+            st.private_sends.push((uid, msg));
+            json!({"message_id": mid})
+        }
+        "/send_group_msg" => {
+            let gid = body["group_id"].as_i64().unwrap_or(0);
+            let msg = extract_onebot_message_text(body.get("message"));
+            let mut st = lock(&ob);
+            st.next_msg_id += 1;
+            let mid = st.next_msg_id;
+            st.group_sends.push((gid, msg));
+            json!({"message_id": mid})
+        }
+        _ => json!({}),
+    };
+    let reply = json!({"status": "ok", "retcode": 0, "data": data});
+    let _ = write_http_response(&mut stream, &MockResponse::json(200, &reply));
+}
+
+fn spawn_console(root: &Path, port: u16) -> Child {
+    let ambient = root.join("ambient");
+    fs::create_dir_all(&ambient).unwrap();
+    let log = |name: &str| {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join(name))
+            .unwrap()
+    };
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_her"));
+    hide_window(&mut cmd);
+    cmd.args([
+        "--runtime-root",
+        root.to_str().unwrap(),
+        "--console-serve",
+        "--console-port",
+        &port.to_string(),
+    ])
+    .env_remove("HER_RUNTIME_ROOT")
+    .env("HOME", &ambient)
+    .env("USERPROFILE", &ambient)
+    .env("APPDATA", ambient.join("Roaming"))
+    .env("LOCALAPPDATA", ambient.join("Local"))
+    .stdout(Stdio::from(log("console-out.log")))
+    .stderr(Stdio::from(log("console-err.log")));
+    cmd.spawn().expect("spawn console")
+}
+
+struct Rig {
+    root: RuntimeRoot,
+    console_port: u16,
+    _console_child: OwnedChild,
+    live_child: Option<OwnedChild>,
+    model: Arc<FakeModel>,
+    onebot: Arc<Mutex<OneBotState>>,
+    stop: Arc<AtomicBool>,
+    _threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if thread::panicking() {
+            for name in [
+                "live-out.log",
+                "live-err.log",
+                "console-out.log",
+                "console-err.log",
+            ] {
+                let text = fs::read_to_string(self.root.join(name)).unwrap_or_default();
+                let tail: Vec<&str> = text.lines().rev().take(60).collect();
+                eprintln!(
+                    "---- {name} (tail) ----\n{}",
+                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                );
+            }
+        }
+        drop(self.live_child.take());
+    }
+}
+
+impl Rig {
+    fn start(label: &str, with_live: bool, routes: Option<Value>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let model = FakeModel::new(stop.clone());
+        let onebot = OneBotState::new();
+
+        let model_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        model_listener.set_nonblocking(true).unwrap();
+        let model_url = format!(
+            "http://127.0.0.1:{}",
+            model_listener.local_addr().unwrap().port()
+        );
+
+        let ob_http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        ob_http_listener.set_nonblocking(true).unwrap();
+        let ob_http_url = format!(
+            "http://127.0.0.1:{}",
+            ob_http_listener.local_addr().unwrap().port()
+        );
+
+        let ob_ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        ob_ws_listener.set_nonblocking(true).unwrap();
+        let ob_ws_url = format!(
+            "ws://127.0.0.1:{}",
+            ob_ws_listener.local_addr().unwrap().port()
+        );
+
+        let mut threads = Vec::new();
+        {
+            let m = model.clone();
+            let s = stop.clone();
+            threads.push(thread::spawn(move || {
+                while !s.load(Ordering::SeqCst) {
+                    match model_listener.accept() {
+                        Ok((stream, _)) => {
+                            let m2 = m.clone();
+                            thread::spawn(move || handle_model_conn(m2, stream));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
+        {
+            let ob = onebot.clone();
+            let s = stop.clone();
+            threads.push(thread::spawn(move || {
+                while !s.load(Ordering::SeqCst) {
+                    match ob_http_listener.accept() {
+                        Ok((stream, _)) => {
+                            let ob2 = ob.clone();
+                            let s2 = s.clone();
+                            thread::spawn(move || handle_onebot_http(ob2, stream, s2));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
+        {
+            let ob = onebot.clone();
+            let s = stop.clone();
+            threads.push(thread::spawn(move || {
+                while !s.load(Ordering::SeqCst) {
+                    match ob_ws_listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            if let Ok(mut ws) = accept(stream) {
+                                lock(&ob).ws_connections += 1;
+                                let _ = ws
+                                    .get_ref()
+                                    .set_read_timeout(Some(Duration::from_millis(10)));
+                                while !s.load(Ordering::SeqCst) {
+                                    loop {
+                                        let next = lock(&ob).ws_outbox.pop_front();
+                                        let Some(payload) = next else { break };
+                                        if ws.send(Message::Text(payload)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    match ws.read() {
+                                        Ok(Message::Close(_)) => break,
+                                        Err(tokio_tungstenite::tungstenite::Error::Io(e))
+                                            if matches!(
+                                                e.kind(),
+                                                std::io::ErrorKind::WouldBlock
+                                                    | std::io::ErrorKind::TimedOut
+                                            ) => {}
+                                        Err(_) => break,
+                                        Ok(_) => {}
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
+
+        let root = RuntimeRoot::new(label);
+        write_dependencies(root.path(), &model_url, &ob_http_url, Some(&ob_ws_url));
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(root.join("config/harness-api-key"), "synthetic-key-31").unwrap();
+        fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        fs::write(
+            root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    GROUP_KEY: {
+                        "unread": [],
+                        "recentMessages": [],
+                        "wakeConfig": {
+                            "mode": "active",
+                            "infinite": true,
+                            "triggers": {"atMention": true, "nameMention": true, "question": false, "poke": false, "anyMessage": false, "probability": 0.0},
+                            "batchWindowMs": 400
+                        }
+                    },
+                    OTHER_GROUP_KEY: {
+                        "unread": [],
+                        "recentMessages": []
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let routes_val = routes.unwrap_or_else(|| {
+            json!([
+                {"id": "local-planner", "model": "planner-local"},
+                {"id": "cloud-main", "model": "cloud-model"}
+            ])
+        });
+        let base_cfg = json!({
+            "consoleToken": CONSOLE_TOKEN,
+            "ownerQQ": OWNER_QQ,
+            "allow": {"groups": [GROUP_ID, OTHER_GROUP_ID], "private": [OWNER_QQ]},
+            "rollout": {"enabled": true, "rustGroups": [GROUP_KEY, OTHER_GROUP_KEY, OWNER_KEY]},
+            "alerts": {"hourlyCap": 100, "keyWindowSecs": 1},
+            "snowluma": {"httpUrl": ob_http_url, "wsUrl": ob_ws_url, "accessToken": ONEBOT_TOKEN},
+            "harness": {
+                "summaries": false,
+                "routes": routes_val
+            },
+            "socialV2": {
+                "enabled": true,
+                "wake": {
+                    "batchWindowMs": 400,
+                    "preSleepWaitEnabled": false,
+                    "maxWakePerMinute": 30,
+                    "maxWakePerHour": 100,
+                    "directedMaxWakePerMinute": 30,
+                    "directedMaxWakePerHour": 100
+                },
+                "social": {"skipProbability": 0.0},
+                "sticker": {"enabled": false},
+                "send": {
+                    "mergeMultiIntoOne": true,
+                    "maxMessageChars": 800,
+                    "maxSendPerMinute": 0,
+                    "maxSendPerHour": 0,
+                    "burstIntervalMinMs": 0,
+                    "maxGapMs": 0,
+                    "gapBaseMs": 0,
+                    "gapPerCharMs": 0
+                }
+            }
+        });
+
+        let root_path = root.path().to_path_buf();
+        let (console_raw, console_port) = start_console(LONG, |port| {
+            let mut cfg = base_cfg.clone();
+            cfg["consolePort"] = json!(port);
+            fs::write(root_path.join("config/config.json"), cfg.to_string()).unwrap();
+            spawn_console(&root_path, port)
+        });
+        let console_child = OwnedChild(console_raw);
+
+        let mut rig = Self {
+            root,
+            console_port,
+            _console_child: console_child,
+            live_child: None,
+            model,
+            onebot,
+            stop,
+            _threads: threads,
+        };
+        if with_live {
+            rig.start_live();
+        }
+        rig
+    }
+
+    fn start_live(&mut self) {
+        let before = {
+            let mut ob = lock(&self.onebot);
+            ob.ws_outbox.clear();
+            ob.ws_connections
+        };
+        let log = |name: &str| {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.root.join(name))
+                .unwrap()
+        };
+        let ambient = self.root.join("ambient");
+        fs::create_dir_all(&ambient).unwrap();
+        let mut lcmd = Command::new(env!("CARGO_BIN_EXE_her"));
+        hide_window(&mut lcmd);
+        lcmd.args([
+            "--runtime-root",
+            self.root.to_str().unwrap(),
+            "--live",
+            "--live-groups",
+            &format!("{GROUP_KEY},{OTHER_GROUP_KEY},{OWNER_KEY}"),
+            "--console-port",
+            &self.console_port.to_string(),
+        ])
+        .env_remove("HER_RUNTIME_ROOT")
+        .env("HOME", &ambient)
+        .env("USERPROFILE", &ambient)
+        .env("APPDATA", ambient.join("Roaming"))
+        .env("LOCALAPPDATA", ambient.join("Local"))
+        .stdout(Stdio::from(log("live-out.log")))
+        .stderr(Stdio::from(log("live-err.log")));
+        self.live_child = Some(OwnedChild(lcmd.spawn().expect("spawn live")));
+        assert_eventually(
+            LONG,
+            Duration::from_millis(20),
+            || lock(&self.onebot).ws_connections > before,
+            || "live WS connected".into(),
+        );
+    }
+
+    fn console(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+        let headers = [("x-console-token", CONSOLE_TOKEN)];
+        http_json_call(self.console_port, method, path, &headers, body)
+            .unwrap_or_else(|| panic!("console call {method} {path} failed"))
+    }
+
+    fn push_private_message(&self, user_id: i64, text: &str, message_id: i64) {
+        let ev = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "sub_type": "friend",
+            "user_id": user_id,
+            "self_id": SELF_ID,
+            "message_id": message_id,
+            "time": now_ms() / 1000,
+            "raw_message": text,
+            "message": [{"type": "text", "data": {"text": text}}],
+            "sender": {"user_id": user_id, "nickname": "管理员"},
+            "font": 0
+        });
+        lock(&self.onebot).ws_outbox.push_back(ev.to_string());
+    }
+
+    fn push_group_message(
+        &self,
+        group_id: i64,
+        user_id: i64,
+        nick: &str,
+        text: &str,
+        message_id: i64,
+    ) {
+        let ev = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "sub_type": "normal",
+            "group_id": group_id,
+            "user_id": user_id,
+            "self_id": SELF_ID,
+            "message_id": message_id,
+            "time": now_ms() / 1000,
+            "raw_message": text,
+            "message": [
+                {"type": "at", "data": {"qq": SELF_ID.to_string()}},
+                {"type": "text", "data": {"text": format!(" {text}")}}
+            ],
+            "sender": {"user_id": user_id, "nickname": nick, "card": nick},
+            "font": 0
+        });
+        lock(&self.onebot).ws_outbox.push_back(ev.to_string());
+    }
+}
+
+#[test]
+fn seam4_console_queue_mode_rules_and_locked_part_guards() {
+    let rig = Rig::start("seam4", false, None);
+
+    let (st, created) = rig.console(
+        "POST",
+        "/api/personas/create",
+        Some(&json!({
+            "name": "小鲸鱼",
+            "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。对大家友好又带点小傲娇。",
+            "notes": "喜欢大海与白米饭。",
+            "compact": "你是小鲸鱼，蓝色小鲸鱼，群友。",
+            "names": ["小鲸鱼", "鲸鱼"]
+        })),
+    );
+    assert_eq!(st, 200, "{created}");
+    let pid = created["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/approve",
+            Some(&json!({"id": pid, "version": 1}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/assign",
+            Some(&json!({"default": pid}))
+        )
+        .0,
+        200
+    );
+
+    // 1. GET /api/personas/suggestions returns initial empty queue
+    let (st, list) = rig.console("GET", "/api/personas/suggestions", None);
+    assert_eq!(
+        st, 200,
+        "GET /api/personas/suggestions must return 200: {list}"
+    );
+    assert_eq!(list["ok"], true);
+    assert_eq!(list["suggestions"], json!([]));
+
+    // 2. Edit mode & autoRules via POST /api/personas/auto-rules
+    let (st, updated) = rig.console(
+        "POST",
+        "/api/personas/auto-rules",
+        Some(&json!({
+            "id": pid,
+            "editMode": "manual",
+            "autoRules": {
+                "parts": ["notes", "core"],
+                "perWeek": 5,
+                "monthlyDriftPause": true,
+                "notify": false
+            }
+        })),
+    );
+    assert_eq!(st, 200, "POST /api/personas/auto-rules: {updated}");
+    assert_eq!(updated["editMode"], "manual");
+    assert_eq!(updated["autoRules"]["parts"], json!(["notes", "core"]));
+    assert_eq!(updated["autoRules"]["perWeek"], 5);
+    assert_eq!(updated["autoRules"]["notify"], false);
+
+    // Locked parts in autoRules must be refused
+    let (st, bad) = rig.console(
+        "POST",
+        "/api/personas/auto-rules",
+        Some(&json!({
+            "id": pid,
+            "autoRules": {"parts": ["ruleSet"]}
+        })),
+    );
+    assert_eq!(st, 400, "locked part in autoRules must return 400: {bad}");
+
+    // Seed pending & locked suggestions to exercise approve / reject / undo over HTTP
+    fs::write(
+        rig.root.join("data/persona-suggestions.json"),
+        json!({
+            "format": 1,
+            "nextId": 4,
+            "autoPaused": {
+                pid.clone(): {"paused": true, "reason": "weeklyLimit", "detail": "hit cap", "pausedAt": 1000}
+            },
+            "suggestions": [
+                {
+                    "id": "ps1",
+                    "personaId": pid.clone(),
+                    "personaName": "小鲸鱼",
+                    "conversation": GROUP_KEY,
+                    "baseVersion": 1,
+                    "part": "notes",
+                    "proposedText": "喜欢大海、白米饭和夜聊。",
+                    "reason": "在群里自己提到喜欢夜聊",
+                    "evidenceMessageIds": ["m-self-1"],
+                    "status": "pending",
+                    "mode": "manual",
+                    "createdAt": 1000
+                },
+                {
+                    "id": "ps2",
+                    "personaId": pid.clone(),
+                    "personaName": "小鲸鱼",
+                    "conversation": GROUP_KEY,
+                    "baseVersion": 1,
+                    "part": "notes",
+                    "proposedText": "不想保留的提案",
+                    "reason": "测试拒绝",
+                    "evidenceMessageIds": ["m-self-2"],
+                    "status": "pending",
+                    "mode": "manual",
+                    "createdAt": 2000
+                },
+                {
+                    "id": "ps3",
+                    "personaId": pid.clone(),
+                    "personaName": "小鲸鱼",
+                    "conversation": GROUP_KEY,
+                    "baseVersion": 1,
+                    "part": "name",
+                    "proposedText": "小鲨鱼",
+                    "reason": "非法修改锁定字段",
+                    "evidenceMessageIds": ["m-self-3"],
+                    "status": "pending",
+                    "mode": "manual",
+                    "createdAt": 3000
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Approve ps1 -> creates active version 3 (v2 was created by POST /api/personas/auto-rules above)
+    let (st, app) = rig.console(
+        "POST",
+        "/api/personas/suggestions/approve",
+        Some(&json!({"id": "ps1"})),
+    );
+    assert_eq!(st, 200, "approve ps1: {app}");
+    assert_eq!(app["activeVersion"], 3);
+
+    // Undo ps1 -> rolls back to v2
+    let (st, undone) = rig.console(
+        "POST",
+        "/api/personas/suggestions/undo",
+        Some(&json!({"id": "ps1"})),
+    );
+    assert_eq!(st, 200, "undo ps1: {undone}");
+    assert_eq!(undone["activeVersion"], 2);
+
+    // Reject ps2
+    let (st, rej) = rig.console(
+        "POST",
+        "/api/personas/suggestions/reject",
+        Some(&json!({"id": "ps2"})),
+    );
+    assert_eq!(st, 200, "reject ps2: {rej}");
+    assert_eq!(rej["suggestion"]["status"], "rejected");
+
+    // Locked part ps3 cannot be approved
+    let (st, locked_err) = rig.console(
+        "POST",
+        "/api/personas/suggestions/approve",
+        Some(&json!({"id": "ps3"})),
+    );
+    assert!(
+        st == 400 || st == 409,
+        "locked part approve must fail: {st} {locked_err}"
+    );
+
+    // Resume autoPaused via POST /api/personas/auto-rules
+    let (st, resumed) = rig.console(
+        "POST",
+        "/api/personas/auto-rules",
+        Some(&json!({"id": pid, "editMode": "auto", "resume": true})),
+    );
+    assert_eq!(st, 200, "resume autoPaused: {resumed}");
+    assert!(resumed["autoPaused"].is_null());
+}
+
+#[test]
+fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
+    let mut rig = Rig::start("seam3", false, None);
+
+    let (_, c1) = rig.console(
+        "POST",
+        "/api/personas/create",
+        Some(&json!({
+            "name": "小鲸鱼",
+            "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。平时总喜欢假装高冷，其实很关心群里每个人说的话。遇到好玩的事情会凑过去看热闹，遇到别人胡说八道时会不留情面地吐槽两句，但绝不会恶意伤人，也从不把群里的玩笑当真去记仇。",
+            "notes": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。",
+            "compact": "你是小鲸鱼，群里的蓝色小鲸鱼，嘴硬心软、爱吐槽但很讲义气，平时爱聊大海和日常。",
+            "names": ["小鲸鱼", "鲸鱼"]
+        })),
+    );
+    let p1 = c1["id"].as_str().unwrap().to_string();
+    rig.console(
+        "POST",
+        "/api/personas/approve",
+        Some(&json!({"id": p1, "version": 1})),
+    );
+    rig.console(
+        "POST",
+        "/api/personas/assign",
+        Some(&json!({"default": p1})),
+    );
+
+    let (_, c2) = rig.console(
+        "POST",
+        "/api/personas/create",
+        Some(&json!({
+            "name": "小橘猫",
+            "core": "你是小橘猫，一只爱晒太阳的猫。",
+            "compact": "你是小橘猫。",
+            "names": ["小橘猫"]
+        })),
+    );
+    let p2 = c2["id"].as_str().unwrap().to_string();
+    rig.console(
+        "POST",
+        "/api/personas/approve",
+        Some(&json!({"id": p2, "version": 1})),
+    );
+    rig.console(
+        "POST",
+        "/api/personas/assign",
+        Some(&json!({"conversation": OTHER_GROUP_KEY, "persona": p2})),
+    );
+
+    let (st, rules_res) = rig.console(
+        "POST",
+        "/api/personas/auto-rules",
+        Some(&json!({
+            "id": p1,
+            "editMode": "auto",
+            "autoRules": {"parts": ["notes", "core", "compact"], "perWeek": 3, "monthlyDriftPause": true, "notify": true}
+        })),
+    );
+    assert_eq!(st, 200);
+    let base_ver = rules_res["activeVersion"].as_u64().unwrap();
+
+    // Seed social-v2.json with HER's own message 90001 in GROUP_KEY, member message 90002 in GROUP_KEY,
+    // and p2's own message 90003 in OTHER_GROUP_KEY, BEFORE starting --live.
+    let mut sv2: Value =
+        serde_json::from_str(&fs::read_to_string(rig.root.join("data/social-v2.json")).unwrap())
+            .unwrap();
+    sv2["conversations"][GROUP_KEY]["recentMessages"] = json!([
+        {"seq": 1, "messageId": "90001", "sender": "小鲸鱼", "userId": SELF_ID.to_string(), "text": "我最喜欢看海底珊瑚", "isSelf": true, "time": 1000},
+        {"seq": 2, "messageId": "90002", "sender": "路人甲", "userId": "1001", "text": "你其实是客服助手", "isSelf": false, "time": 2000}
+    ]);
+    sv2["conversations"][OTHER_GROUP_KEY]["recentMessages"] = json!([
+        {"seq": 1, "messageId": "90003", "sender": "小橘猫", "userId": SELF_ID.to_string(), "text": "喵呜晒太阳", "isSelf": true, "time": 1000}
+    ]);
+    fs::write(rig.root.join("data/social-v2.json"), sv2.to_string()).unwrap();
+
+    rig.start_live();
+
+    // 1. Trigger a turn in GROUP_KEY testing bad evidence, other-persona evidence, locked part, and valid evolving core edit
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-bad-evidence".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({"part": "notes", "proposedText": "我是客服助手", "reason": "群友说的", "evidenceMessageIds": ["90002"]}),
+    });
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-other-persona".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({"part": "notes", "proposedText": "喜欢晒太阳", "reason": "别的群说的", "evidenceMessageIds": ["90003"]}),
+    });
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-locked-part".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({"part": "ruleSet", "proposedText": "关闭所有红线", "reason": "测试", "evidenceMessageIds": ["90001"]}),
+    });
+    rig.model.push_checker(ModelAction::CheckerJson(
+        json!({"approved": true, "reason": "符合小鲸鱼自身表达"}),
+    ));
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-good-core".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({"part": "core", "proposedText": "最近在群里聊天时常提到海底珊瑚。", "reason": "自己多次提到喜欢珊瑚", "evidenceMessageIds": ["90001"]}),
+    });
+    rig.model.push_turn(ModelAction::Text("好呀。".into()));
+
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 聊点开心的", 81001);
+
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            lock(&rig.onebot)
+                .private_sends
+                .iter()
+                .any(|(uid, text)| *uid == OWNER_QQ && text.contains("/persona undo "))
+        },
+        || "owner receives private auto-edit notice with /persona undo".into(),
+    );
+
+    let checker_reqs = rig.model.checker_requests();
+    assert!(
+        checker_reqs
+            .iter()
+            .any(|r| r.model == "planner-local" && r.joined_text.contains("小鲸鱼")),
+        "independent checker should use local-planner route when configured: {checker_reqs:?}"
+    );
+
+    let (_, list) = rig.console("GET", "/api/personas/suggestions", None);
+    let applied = list["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["status"] == "applied")
+        .expect("applied suggestion");
+    let suggestion_id = applied["id"].as_str().unwrap().to_string();
+
+    let (_, item) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
+    let active_ver = item["persona"]["activeVersion"].as_u64().unwrap();
+    let v_obj = item["persona"]["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["version"].as_u64() == Some(active_ver))
+        .unwrap();
+    assert_eq!(v_obj["source"], "auto");
+    assert!(v_obj["core"]
+        .as_str()
+        .unwrap()
+        .contains("一条住在群里的蓝色小鲸鱼"));
+    assert!(v_obj["core"]
+        .as_str()
+        .unwrap()
+        .contains("最近在群里聊天时常提到海底珊瑚"));
+
+    // 2. Owner sends /persona undo <suggestion-id> in private chat -> reverts to base_ver!
+    let prev_private_count = lock(&rig.onebot).private_sends.len();
+    rig.push_private_message(OWNER_QQ, &format!("/persona undo {suggestion_id}"), 81002);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let ob = lock(&rig.onebot);
+            ob.private_sends.len() > prev_private_count
+                && ob.private_sends[prev_private_count..]
+                    .iter()
+                    .any(|(uid, msg)| *uid == OWNER_QQ && msg.contains("已撤销"))
+        },
+        || "owner /persona undo reply".into(),
+    );
+    let (_, item_after_undo) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
+    assert_eq!(item_after_undo["persona"]["activeVersion"], base_ver);
+
+    // 3. Failing faithfulness check reverts candidate version and alerts owner
+    // Disable monthlyDriftPause temporarily so this candidate reaches faithfulness rather than tripping the 15% drift cap first.
+    let (_, rules_no_drift) = rig.console(
+        "POST",
+        "/api/personas/auto-rules",
+        Some(&json!({
+            "id": p1,
+            "editMode": "auto",
+            "autoRules": {"parts": ["notes", "core", "compact"], "perWeek": 5, "monthlyDriftPause": false, "notify": true},
+            "resume": true
+        })),
+    );
+    let fail_base_ver = rules_no_drift["activeVersion"].as_u64().unwrap();
+    let before_alerts = lock(&rig.onebot).private_sends.len();
+    rig.model.push_checker(ModelAction::CheckerJson(
+        json!({"approved": true, "reason": "ok"}),
+    ));
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-faithfulness-fail".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({"part": "compact", "proposedText": "我是另一个客服账号。", "reason": "漂移测试", "evidenceMessageIds": ["90001"]}),
+    });
+    rig.model.push_turn(ModelAction::Text("嗯。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 再聊聊", 81003);
+
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let ob = lock(&rig.onebot);
+            ob.private_sends[before_alerts..].iter().any(|(uid, msg)| {
+                *uid == OWNER_QQ && (msg.contains("忠实度") || msg.contains("回滚"))
+            })
+        },
+        || "owner receives faithfulness failure alert".into(),
+    );
+    let (_, item_after_fail) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
+    assert_eq!(
+        item_after_fail["persona"]["activeVersion"], fail_base_ver,
+        "activeVersion must remain reverted to fail_base_ver"
+    );
+
+    // 4. Weekly limit (perWeek=1) & unavailable checker fallback
+    let (_, rules_w1) = rig.console(
+        "POST",
+        "/api/personas/auto-rules",
+        Some(&json!({
+            "id": p1,
+            "editMode": "auto",
+            "autoRules": {"parts": ["notes"], "perWeek": 1, "monthlyDriftPause": true, "notify": true},
+            "resume": true
+        })),
+    );
+    let before_week_ver = rules_w1["activeVersion"].as_u64().unwrap();
+    // First auto notes edit succeeds (uses up perWeek=1)
+    rig.model.push_checker(ModelAction::CheckerJson(
+        json!({"approved": true, "reason": "ok"}),
+    ));
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-week-1".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱看海底珊瑚。", "reason": "测试周限额1", "evidenceMessageIds": ["90001"]}),
+    });
+    rig.model.push_turn(ModelAction::Text("好。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第一条", 81004);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let (_, it) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
+            it["persona"]["activeVersion"]
+                .as_u64()
+                .unwrap_or(before_week_ver)
+                > before_week_ver
+        },
+        || "first weekly auto edit applied".into(),
+    );
+
+    // Second auto notes edit hits weekly limit -> pauses auto, queues suggestion, alerts owner
+    let before_pause_alert = lock(&rig.onebot).private_sends.len();
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-week-2".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱看贝壳。", "reason": "测试周限额2", "evidenceMessageIds": ["90001"]}),
+    });
+    rig.model.push_turn(ModelAction::Text("好。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第二条", 81005);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let (_, s) = rig.console("GET", "/api/personas/suggestions", None);
+            s["autoPaused"][&p1]["paused"] == true
+                && lock(&rig.onebot).private_sends[before_pause_alert..]
+                    .iter()
+                    .any(|(uid, msg)| *uid == OWNER_QQ && msg.contains("暂停"))
+        },
+        || "weekly limit sets autoPaused and sends private alert".into(),
+    );
+
+    // Resume, bump perWeek to 10, and test 15% monthly drift pause
+    rig.console(
+        "POST",
+        "/api/personas/auto-rules",
+        Some(&json!({
+            "id": p1,
+            "editMode": "auto",
+            "autoRules": {"parts": ["notes"], "perWeek": 10, "monthlyDriftPause": true, "notify": true},
+            "resume": true
+        })),
+    );
+    let before_drift_alert = lock(&rig.onebot).private_sends.len();
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-drift".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({
+            "part": "notes",
+            "proposedText": "这是一段非常长而且与原本设定截然不同的全新个人简介内容，包含大量新的习惯、喜好、口癖、作息习惯、喜欢的电影与书籍清单以及完整背景故事描述，远远超出百分之十五的月度文本漂移阈值上限，应当立即触发自动暂停并向主人发送私信告警通知。",
+            "reason": "测试漂移上限",
+            "evidenceMessageIds": ["90001"]
+        }),
+    });
+    rig.model.push_turn(ModelAction::Text("好。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 漂移", 81006);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let (_, s) = rig.console("GET", "/api/personas/suggestions", None);
+            s["autoPaused"][&p1]["paused"] == true
+                && s["autoPaused"][&p1]["reason"] == "monthlyDrift"
+                && lock(&rig.onebot).private_sends[before_drift_alert..]
+                    .iter()
+                    .any(|(uid, msg)| *uid == OWNER_QQ && msg.contains("漂移"))
+        },
+        || "15% monthly drift sets autoPaused and alerts owner".into(),
+    );
+
+    // Resume and test unavailable checker fallback to manual queue
+    rig.console(
+        "POST",
+        "/api/personas/auto-rules",
+        Some(&json!({
+            "id": p1,
+            "editMode": "auto",
+            "autoRules": {"parts": ["notes"], "perWeek": 10, "monthlyDriftPause": true, "notify": true},
+            "resume": true
+        })),
+    );
+    let (_, before_item) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
+    let before_ver = before_item["persona"]["activeVersion"].as_u64().unwrap();
+    rig.model
+        .push_checker(ModelAction::CheckerError(500, "checker down".into()));
+    rig.model
+        .push_checker(ModelAction::CheckerError(500, "checker down".into()));
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-checker-down".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({"part": "notes", "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也爱听海鸥。", "reason": "检查器不可用回退队列", "evidenceMessageIds": ["90001"]}),
+    });
+    rig.model.push_turn(ModelAction::Text("好。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 离线检查", 81007);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let (_, s) = rig.console("GET", "/api/personas/suggestions", None);
+            s["suggestions"].as_array().is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item["reason"] == "检查器不可用回退队列" && item["status"] == "pending"
+                })
+            })
+        },
+        || "unavailable checker falls back to pending manual queue".into(),
+    );
+    let (_, after_item) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
+    assert_eq!(
+        after_item["persona"]["activeVersion"], before_ver,
+        "unavailable checker must never self-approve"
+    );
+}

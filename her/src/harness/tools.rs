@@ -6,6 +6,46 @@ use genai::chat::{Tool, ToolCall};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+pub(crate) const PERSONA_SUGGEST_EDIT: &str = "persona_suggest_edit";
+
+pub(crate) fn persona_suggest_edit_definition() -> Value {
+    json!({
+        "name": PERSONA_SUGGEST_EDIT,
+        "description": "对当前人设的可演化部分提出微调建议，必须引用你自己在当前人设生效对话中的发言编号作为依据。不可修改人设名、基础核心设定、失败提示或规则开关。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "part": {
+                    "type": "string",
+                    "description": "拟修改的人设字段（notes、core 中的补充段落、compact、names 或 traits）。"
+                },
+                "proposedText": {
+                    "type": "string",
+                    "description": "建议的新内容或补充文本。"
+                },
+                "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "提出本次微调的原因。"
+                },
+                "evidenceMessageIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {
+                        "anyOf": [
+                            {"type": "string", "minLength": 1},
+                            {"type": "integer"}
+                        ]
+                    },
+                    "description": "引用的你自己的消息编号列表。"
+                }
+            },
+            "required": ["part", "proposedText", "reason", "evidenceMessageIds"]
+        }
+    })
+}
+
 #[derive(Clone)]
 pub struct Tools {
     definitions: Vec<Value>,
@@ -319,6 +359,17 @@ impl Tools {
                 args,
             );
         }
+        if call.fn_name == PERSONA_SUGGEST_EDIT {
+            return match crate::persona_suggestions::submit_from_tool(
+                &authority.context,
+                &cfg,
+                &authority.conversation,
+                args,
+            ) {
+                Ok(payload) => text(&payload.to_string(), false),
+                Err(msg) => error(&msg),
+            };
+        }
         match call.fn_name.as_str() {
             "web_search" | "web_fetch" | "snowluma_status" => {
                 crate::aux_mcp::call_tool(&call.fn_name, args, &authority.context)
@@ -384,6 +435,7 @@ fn definitions(cfg: &Value, profile: Profile, conversation: &str) -> Vec<Value> 
     tools.extend(crate::aux_mcp::tool_list());
     tools.push(super::interactions::question_definition());
     tools.extend(super::reminders::definitions());
+    tools.push(persona_suggest_edit_definition());
     tools
         .into_iter()
         .filter(|d| {
@@ -687,6 +739,7 @@ mod tests {
                 "web_search",
                 "web_fetch",
                 "snowluma_status",
+                "persona_suggest_edit",
             ],
         );
     }
@@ -707,6 +760,7 @@ mod tests {
                 "web_search",
                 "web_fetch",
                 "snowluma_status",
+                "persona_suggest_edit",
             ],
         );
     }
@@ -789,6 +843,7 @@ mod tests {
                 "reminder_list",
                 "reminder_change",
                 "reminder_cancel",
+                "persona_suggest_edit",
             ],
         );
     }
@@ -847,6 +902,7 @@ mod tests {
                 "reminder_list",
                 "reminder_change",
                 "reminder_cancel",
+                "persona_suggest_edit",
             ],
         );
     }
@@ -905,6 +961,13 @@ mod tests {
                         || (profile == Profile::ClosedAgent && *name == "ask_owner")
                         || (matches!(profile, Profile::Reserved2 | Profile::Reserved2Owner)
                             && super::super::reminders::NAMES.contains(name))
+                        || (matches!(
+                            profile,
+                            Profile::Chat
+                                | Profile::OwnerPrivate
+                                | Profile::Reserved2
+                                | Profile::Reserved2Owner
+                        ) && *name == PERSONA_SUGGEST_EDIT)
                         || ["web_search", "web_fetch", "snowluma_status"].contains(name),
                     "{profile:?} offers {name}"
                 );

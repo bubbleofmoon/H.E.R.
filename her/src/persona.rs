@@ -18,12 +18,18 @@ const VERSIONS_MAX: usize = 50;
 /// Estimated tokens (`briefing::estimate_tokens`) a newly approved core and compact form may use.
 pub const CORE_TOKENS_MAX: usize = 1500;
 pub const COMPACT_TOKENS_MAX: usize = 300;
+/// Marker separating locked basic identity in `core` from the bounded (~200-token) evolving section.
+pub(crate) const EVOLVING_CORE_MARKER: &str = "【自我补充】";
+/// Estimated token cap for the evolving section of `core`.
+pub(crate) const EVOLVING_CORE_TOKENS_MAX: usize = 200;
 /// Default `traits.neediness` when omitted or when no persona is assigned.
 pub(crate) const DEFAULT_NEEDINESS: u8 = 1;
 /// The fields a save compares with the latest version.
 const CONTENT: [&str; 8] = ["name", "core", "notes", "compact", "names", "traits", "editMode", "autoRules"];
 /// Parts auto edits may change. Name, failure line and rule set are owner-edited.
 const PARTS: [&str; 5] = ["core", "notes", "compact", "names", "traits"];
+/// Lock order: `social-v2.lock` (authority) -> `personas.lock` -> `persona-suggestions.lock`.
+/// Never acquire `social-v2.lock` while holding `personas.lock`, and never hold across `.await`.
 static GATE: Mutex<()> = Mutex::new(());
 
 type Failure = (u16, String);
@@ -31,6 +37,10 @@ type Failure = (u16, String);
 /// Checked by every write before the library lock is taken; the returned guard is held until the
 /// write commits (the console: configuration gate + fresh credential; `/persona`: gate + fresh owner).
 pub type Authority<'a> = &'a dyn Fn() -> Result<Option<crate::conversation_state::Gate>, (u16, String)>;
+
+pub(crate) fn no_authority() -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
+    Ok(None)
+}
 
 #[cfg(test)]
 pub(crate) fn open_authority() -> Result<Option<crate::conversation_state::Gate>, (u16, String)> {
@@ -832,6 +842,242 @@ pub(crate) fn wake_names(context: &RuntimeContext, key: &str) -> Vec<String> {
     match lookup(context, key) {
         PersonaLookup::Active(persona) => persona.names,
         PersonaLookup::Unassigned | PersonaLookup::Unavailable { .. } => Vec::new(),
+    }
+}
+
+pub(crate) fn effective_id_in_doc(doc: &Value, key: &str) -> Option<String> {
+    effective_id(doc, key)
+}
+
+pub(crate) fn active_version_record(doc: &Value, id: &str) -> Option<Value> {
+    let entry = doc["personas"].get(id).filter(|p| p.is_object())?;
+    active(entry).cloned()
+}
+
+pub(crate) fn normalized_rules_or_default(version: &Value) -> Value {
+    rules(&version["autoRules"]).unwrap_or_else(|_| default_rules())
+}
+
+pub(crate) fn normalized_edit_mode(version: &Value) -> &'static str {
+    if version["editMode"].as_str() == Some("manual") {
+        "manual"
+    } else {
+        "auto"
+    }
+}
+
+/// Baseline approved version for rolling 30-day drift measurement: latest approved version at or
+/// before `cutoff_ms`, falling back to the earliest approved version.
+pub(crate) fn baseline_version_for_drift(entry: &Value, cutoff_ms: i64) -> Option<Value> {
+    let versions = entry["versions"].as_array()?;
+    let at_or_before = versions
+        .iter()
+        .rfind(|v| {
+            v["approved"] == true
+                && complete(v)
+                && v["createdAt"].as_i64().is_some_and(|ts| ts <= cutoff_ms)
+        });
+    if let Some(found) = at_or_before {
+        return Some(found.clone());
+    }
+    versions
+        .iter()
+        .find(|v| v["approved"] == true && complete(v))
+        .cloned()
+}
+
+/// Updates `editMode` and/or `autoRules` on persona `id` without altering `core`/`compact`, so the
+/// active version advances immediately when an active version exists.
+pub(crate) fn update_auto_rules(
+    context: &RuntimeContext,
+    body: &Value,
+    authority: Authority<'_>,
+) -> Result<Value, Failure> {
+    guard_group_write(context, body["originKey"].as_str(), body["source"].as_str())?;
+    let id = id_of(body)?;
+    mutate(context, authority, |doc| {
+        let found = persona(doc, &id)?;
+        let base = active(found).or_else(|| latest(found)).cloned().ok_or_else(|| fail(409, "persona has no versions"))?;
+        let mut patch = json!({});
+        if let Some(mode) = body.get("editMode") {
+            patch["editMode"] = mode.clone();
+        }
+        if let Some(auto_rules) = body.get("autoRules") {
+            patch["autoRules"] = auto_rules.clone();
+        }
+        let next = build(&base, &patch, latest(found).and_then(|v| v["version"].as_u64()).unwrap_or(0) + 1, "console")?;
+        if CONTENT.iter().all(|field| next[*field] == base[*field])
+            && literal_failure_line(&base["failureLine"])? == next["failureLine"].as_str()
+        {
+            return Ok(json!({
+                "ok": true,
+                "id": id,
+                "version": base["version"],
+                "activeVersion": found["activeVersion"],
+                "editMode": next["editMode"],
+                "autoRules": next["autoRules"],
+                "unchanged": true
+            }));
+        }
+        if name_taken(doc, next["name"].as_str().unwrap_or(""), Some(&id)) {
+            return Err(fail(409, "persona name already exists"));
+        }
+        let entry = doc["personas"].get_mut(id.as_str()).ok_or_else(|| fail(404, "persona not found"))?;
+        let edit_mode = next["editMode"].clone();
+        let auto_rules = next["autoRules"].clone();
+        let number = settle(entry, next);
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "version": number,
+            "activeVersion": entry["activeVersion"],
+            "editMode": edit_mode,
+            "autoRules": auto_rules,
+            "unchanged": false
+        }))
+    })
+}
+
+/// Appends a candidate version built on top of `expected_base_version` with `source` (`"auto"` or
+/// `"manual-suggestion"`). When `auto_activate` is false, `activeVersion` remains untouched until
+/// faithfulness verification completes.
+pub(crate) fn create_candidate_version(
+    context: &RuntimeContext,
+    persona_id: &str,
+    expected_base_version: u64,
+    patched_fields: &Value,
+    source: &str,
+    auto_activate: bool,
+    authority: Authority<'_>,
+) -> Result<(u64, Value), Failure> {
+    mutate(context, authority, |doc| {
+        let found = persona(doc, persona_id)?;
+        let current_active = active(found).ok_or_else(|| fail(409, "persona has no approved active version"))?;
+        if current_active["version"].as_u64() != Some(expected_base_version) {
+            return Err(fail(409, "persona active version changed concurrently"));
+        }
+        let next_num = latest(found).and_then(|v| v["version"].as_u64()).unwrap_or(0) + 1;
+        let mut next = build(current_active, patched_fields, next_num, source)?;
+        if let Some(error) = over_budget(&next) {
+            return Err(fail(409, &error));
+        }
+        if name_taken(doc, next["name"].as_str().unwrap_or(""), Some(persona_id)) {
+            return Err(fail(409, "persona name already exists"));
+        }
+        if auto_activate {
+            next["approved"] = json!(true);
+            next["approvedAt"] = json!(now());
+        }
+        let entry = doc["personas"].get_mut(persona_id).ok_or_else(|| fail(404, "persona not found"))?;
+        if auto_activate {
+            entry["activeVersion"] = json!(next_num);
+        }
+        match entry["versions"].as_array_mut() {
+            Some(list) => list.push(next.clone()),
+            None => entry["versions"] = json!([next.clone()]),
+        }
+        prune(entry);
+        Ok((next_num, next))
+    })
+}
+
+/// Activates or reverts a candidate auto version after faithfulness verification.
+pub(crate) fn finalize_auto_candidate(
+    context: &RuntimeContext,
+    persona_id: &str,
+    candidate_version: u64,
+    expected_base_version: u64,
+    activate: bool,
+    revert_reason: Option<&str>,
+    authority: Authority<'_>,
+) -> Result<u64, Failure> {
+    mutate(context, authority, |doc| {
+        let found = persona(doc, persona_id)?;
+        let target = version(found, candidate_version).ok_or_else(|| fail(404, "version not found"))?;
+        if activate {
+            if !complete(target) {
+                return Err(fail(409, "version is damaged"));
+            }
+            if let Some(error) = over_budget(target) {
+                return Err(fail(409, &error));
+            }
+            if name_taken(doc, target["name"].as_str().unwrap_or(""), Some(persona_id)) {
+                return Err(fail(409, "persona name already exists"));
+            }
+            if found["activeVersion"].as_u64() != Some(expected_base_version) {
+                return Err(fail(409, "persona active version changed concurrently"));
+            }
+        }
+        let entry = doc["personas"].get_mut(persona_id).ok_or_else(|| fail(404, "persona not found"))?;
+        let at = now();
+        let list = entry["versions"].as_array_mut().ok_or_else(|| fail(503, "persona library is damaged"))?;
+        let candidate = list
+            .iter_mut()
+            .find(|v| v["version"].as_u64() == Some(candidate_version))
+            .ok_or_else(|| fail(404, "version not found"))?;
+        if activate {
+            candidate["approved"] = json!(true);
+            candidate["approvedAt"] = json!(at);
+            entry["activeVersion"] = json!(candidate_version);
+            Ok(candidate_version)
+        } else {
+            candidate["approved"] = json!(false);
+            candidate["approvedAt"] = Value::Null;
+            candidate["faithfulnessFailed"] = json!(true);
+            if let Some(reason) = revert_reason {
+                candidate["revertReason"] = json!(reason);
+            }
+            if entry["activeVersion"].as_u64() == Some(candidate_version) {
+                entry["activeVersion"] = json!(expected_base_version);
+            }
+            Ok(expected_base_version)
+        }
+    })
+}
+
+/// Rolls `persona_id` back to `target_version` (used by one-step undo).
+pub(crate) fn rollback_to_version(
+    context: &RuntimeContext,
+    persona_id: &str,
+    target_version: u64,
+    authority: Authority<'_>,
+) -> Result<(u64, String), Failure> {
+    mutate(context, authority, |doc| {
+        let found = persona(doc, persona_id)?;
+        let target = version(found, target_version).ok_or_else(|| fail(404, "previous version not found"))?;
+        if !complete(target) || target["approved"] != true {
+            return Err(fail(409, "previous version is not approved or is damaged"));
+        }
+        let name = target["name"].as_str().unwrap_or("").to_string();
+        if name_taken(doc, &name, Some(persona_id)) {
+            return Err(fail(409, "persona name already exists"));
+        }
+        let entry = doc["personas"].get_mut(persona_id).ok_or_else(|| fail(404, "persona not found"))?;
+        entry["activeVersion"] = json!(target_version);
+        Ok((target_version, name))
+    })
+}
+
+/// Triggers `rebrief` for every mapped/harness conversation currently assigned `persona_id`.
+/// Must be called with NO `personas.lock` or `persona-suggestions.lock` held.
+pub(crate) fn rebrief_persona_conversations(context: &RuntimeContext, persona_id: &str) {
+    let Ok(doc) = load(context) else {
+        return;
+    };
+    let mut keys: Vec<String> = crate::session_map::all(context)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    for key in crate::harness::conversations(context).unwrap_or_default() {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    for key in keys {
+        if effective_id(&doc, &key).as_deref() == Some(persona_id) {
+            let _ = rebrief(context, &key);
+        }
     }
 }
 

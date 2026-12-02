@@ -182,6 +182,45 @@ export async function withFixture(cli, action) {
     await write('data/initial-prompts.json', {
       [GROUP_KEY]: { text: 'Seeded fixture prompt', createdAt: 1, updatedAt: 1 },
     });
+    await write('data/persona-suggestions.json', {
+      format: 1,
+      nextId: 3,
+      autoPaused: {
+        p2: { paused: true, reason: 'weeklyLimit', detail: 'fixture paused', pausedAt: 1 },
+      },
+      suggestions: [
+        {
+          id: 'ps1',
+          personaId: 'p2',
+          personaName: 'Fixture persona v2',
+          conversation: GROUP_KEY,
+          baseVersion: 2,
+          part: 'notes',
+          proposedText: 'Fixture suggestion note.',
+          reason: 'Fixture seeded suggestion 1',
+          evidenceMessageIds: ['7001'],
+          patch: { notes: 'Fixture suggestion note.' },
+          status: 'pending',
+          mode: 'manual',
+          createdAt: 1,
+        },
+        {
+          id: 'ps2',
+          personaId: 'p2',
+          personaName: 'Fixture persona v2',
+          conversation: GROUP_KEY,
+          baseVersion: 2,
+          part: 'notes',
+          proposedText: 'Fixture rejected suggestion note.',
+          reason: 'Fixture seeded suggestion 2',
+          evidenceMessageIds: ['7002'],
+          patch: { notes: 'Fixture rejected suggestion note.' },
+          status: 'pending',
+          mode: 'manual',
+          createdAt: 2,
+        },
+      ],
+    });
     await write('data/releases.json', {
       version: 3, trust: await releaseFixtureTrust(), feedUrl, available: { tag: 'v99.0.0', assets: [] },
     });

@@ -3507,7 +3507,7 @@ fn offered_tools(request: &Value) -> Vec<String> {
 }
 
 /// The chat mode profile's menu: groups and private chats other than the owner's (#160).
-const CHAT_MENU: [&str; 8] = [
+const CHAT_MENU: [&str; 9] = [
     "qq_status",
     "memory_write",
     "memory_search",
@@ -3516,10 +3516,11 @@ const CHAT_MENU: [&str; 8] = [
     "web_search",
     "web_fetch",
     "snowluma_status",
+    "persona_suggest_edit",
 ];
 
 /// The owner's private chat in chat mode (#160).
-const OWNER_CHAT_MENU: [&str; 11] = [
+const OWNER_CHAT_MENU: [&str; 12] = [
     "qq_status",
     "memory_write",
     "memory_search",
@@ -3531,6 +3532,7 @@ const OWNER_CHAT_MENU: [&str; 11] = [
     "web_search",
     "web_fetch",
     "snowluma_status",
+    "persona_suggest_edit",
 ];
 
 /// The owner's private chat in closed-agent mode (#160).

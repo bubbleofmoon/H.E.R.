@@ -876,9 +876,15 @@ pub(crate) fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
     if matches!(method, "GET" | "POST")
         && (path == "/api/personas" || path.starts_with("/api/personas/"))
     {
-        return Some(RoutePolicy::admin(
-            "persona routes are restricted to administrators",
-        ));
+        let body_limit = if method == "POST" {
+            BodyLimit::Max1Mb
+        } else {
+            BodyLimit::None
+        };
+        return Some(
+            RoutePolicy::admin("persona routes are restricted to administrators")
+                .with_body(body_limit),
+        );
     }
     if matches!(method, "GET" | "POST")
         && (path == "/api/schedule" || path.starts_with("/api/schedule/"))

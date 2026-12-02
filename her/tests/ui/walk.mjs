@@ -441,6 +441,31 @@ export const walks = {
       const undoBtn = page.locator('section').filter({ hasText: '唤醒词' }).getByRole('button', { name: '撤销' }).first();
       await clickConfirm(page, undoBtn, 'POST', '/api/personas/wake-words/undo', 200, /撤销|确认/);
     },
+    'suggestions-load': async ({ page, state }) => {
+      await observe(page, 'GET', '/api/personas/suggestions', () => switchTab(page, '自改建议'));
+      const personaFilter = page.getByLabel('按人设筛选');
+      await usable(personaFilter);
+      if (state.persona) {
+        await personaFilter.selectOption(state.persona);
+      }
+      await usable(page.getByText('Fixture suggestion note.').first());
+    },
+    'suggestions-rules': async ({ page }) => {
+      await page.getByLabel('每周自动次数上限').fill('4');
+      await click(page, page.getByRole('button', { name: '恢复自动' }), 'POST', '/api/personas/auto-rules');
+    },
+    'suggestions-approve': async ({ page }) => {
+      const btn = page.getByRole('button', { name: '批准', exact: true }).first();
+      await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/approve', 200, /批准并应用/);
+    },
+    'suggestions-undo': async ({ page }) => {
+      const btn = page.getByRole('button', { name: '撤销', exact: true }).first();
+      await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/undo', 200, /一键撤销/);
+    },
+    'suggestions-reject': async ({ page }) => {
+      const btn = page.getByRole('button', { name: '拒绝', exact: true }).first();
+      await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/reject', 200, /确认拒绝/);
+    },
     'sim-prompt-show': async ({ page }) => {
       await switchTab(page, '仿真提示词');
       await usable(page.getByLabel('仿真预设提示词正文'));

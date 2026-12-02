@@ -45,6 +45,7 @@ const CHAT: &[&str] = &[
     "web_search",
     "web_fetch",
     "snowluma_status",
+    "persona_suggest_edit",
 ];
 
 /// `CHAT` plus the owner-only ACL and settings tools.
@@ -60,6 +61,7 @@ const OWNER_PRIVATE: &[&str] = &[
     "web_search",
     "web_fetch",
     "snowluma_status",
+    "persona_suggest_edit",
 ];
 
 /// The legacy reads the console serves in `closed-agent`, the direct private send (the console
@@ -135,6 +137,7 @@ const RESERVED2: &[&str] = &[
     super::reminders::LIST,
     super::reminders::CHANGE,
     super::reminders::CANCEL,
+    "persona_suggest_edit",
 ];
 
 /// `RESERVED2` plus the owner-only ACL and settings tools.
@@ -188,6 +191,7 @@ const RESERVED2_OWNER: &[&str] = &[
     super::reminders::LIST,
     super::reminders::CHANGE,
     super::reminders::CANCEL,
+    "persona_suggest_edit",
 ];
 
 /// The digest is one completion over stored evidence.

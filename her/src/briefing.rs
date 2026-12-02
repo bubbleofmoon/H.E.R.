@@ -841,9 +841,22 @@ fn assemble_core(
     cut.material = offered.get() - recalled.len();
     delta.push_str(&recall_block);
     delta.push_str(&crate::schedule::reminder_line_for_model(context, reason, cfg));
-    let proactive_target = (reason == "proactiveCheck")
-        .then(|| crate::wake_sm::proactive_target_label(conv, key))
-        .flatten();
+    let proactive_target = if reason == "proactiveCheck" {
+        match effective_store {
+            Some(RecallStore::Turn(turn_store)) => turn_store
+                .with_store(context, cfg, |store| {
+                    crate::wake_sm::proactive_target_label_with_store(conv, key, Some(store))
+                })
+                .ok()
+                .flatten(),
+            Some(RecallStore::Borrowed(store)) => {
+                crate::wake_sm::proactive_target_label_with_store(conv, key, Some(store))
+            }
+            None => crate::wake_sm::proactive_target_label_with_store(conv, key, None),
+        }
+    } else {
+        None
+    };
     delta.push_str(&crate::prompt::tail_for_model_with_target(
         reason,
         key,
