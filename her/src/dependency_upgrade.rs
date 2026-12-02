@@ -693,6 +693,9 @@ fn install_snow(
         }
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
             .map_err(|_| "SnowLuma ZIP is invalid")?;
+        if archive.has_duplicate_names() {
+            return Err("SnowLuma ZIP contains redirected or duplicate entries".into());
+        }
         if archive.len() > 100_000 {
             return Err("SnowLuma ZIP has too many entries".into());
         }

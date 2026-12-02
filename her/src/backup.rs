@@ -1645,6 +1645,9 @@ fn verify_payload(
     restored: &Path,
 ) -> Result<VerifiedArchive, String> {
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+    if archive.has_duplicate_names() {
+        return Err("backup contains unsafe or duplicate paths".into());
+    }
     let manifest: Manifest = {
         let file = archive
             .by_name("manifest.json")
@@ -2619,13 +2622,15 @@ mod tests {
                 }
                 "missing" => files.retain(|(n, _)| n != "config.json"),
                 "extra" => files.push(("extra.txt".into(), b"unexpected".to_vec())),
-                "duplicate" => files.push(
-                    files
+                "duplicate" => {
+                    let dup_bytes = files
                         .iter()
                         .find(|(n, _)| n == "config.json")
                         .unwrap()
-                        .clone(),
-                ),
+                        .1
+                        .clone();
+                    files.push(("xconfig.txt".into(), dup_bytes));
+                }
                 "database" | "conversation-database" => {
                     let name = if case == "database" {
                         "memory.db"
@@ -2656,7 +2661,22 @@ mod tests {
                 writer.write_all(&bytes).unwrap();
             }
             writer.finish().unwrap();
+            if case == "duplicate" {
+                let mut raw = fs::read(&damaged).unwrap();
+                let mut replaced = 0usize;
+                for pos in 0..=raw.len().saturating_sub(b"xconfig.txt".len()) {
+                    if &raw[pos..pos + b"xconfig.txt".len()] == b"xconfig.txt" {
+                        raw[pos..pos + b"xconfig.txt".len()].copy_from_slice(b"config.json");
+                        replaced += 1;
+                    }
+                }
+                assert_eq!(replaced, 2, "expected local and central directory headers");
+                fs::write(&damaged, raw).unwrap();
+            }
             let error = verify_archive(&damaged, &|| Ok(())).expect_err(case);
+            if case == "duplicate" {
+                assert!(error.contains("duplicate"), "{error}");
+            }
             if case == "hash" {
                 assert!(error.contains("hash mismatch"), "{error}");
             }
