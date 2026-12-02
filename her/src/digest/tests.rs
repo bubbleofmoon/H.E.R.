@@ -718,3 +718,324 @@ fn digest_run_shares_one_memory_store_across_multiple_conversations() {
         "digest::run batch must open MemoryStore once across all conversations"
     );
 }
+
+fn completion_with_usage(content: &str, prompt_tokens: u32, completion_tokens: u32) -> String {
+    json!({
+        "id": "fixture",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "digest-unit-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens
+        }
+    })
+    .to_string()
+}
+
+fn claim_digest_task(context: &RuntimeContext) -> crate::task_runs::RunHandle {
+    let task_store = crate::task_runs::TaskStore::open(
+        context.data_dir().join("tasks"),
+        crate::task_runs::StoreLimits::default(),
+        crate::task_runs::credential_redactor(Vec::new()),
+    )
+    .unwrap();
+    let crate::task_runs::Claim::Started(run_handle) = task_store.claim(
+        "memory-digest",
+        crate::task_runs::RunSource::Manual,
+        None,
+        None,
+        "test",
+        crate::social_state::now_ms(),
+    ) else {
+        panic!("expected task claim");
+    };
+    run_handle
+}
+
+#[test]
+fn seam2_digest_with_fake_relay_writes_inference_cards_with_verbatim_evidence_and_overflow_notes() {
+    let long_detail = format!("最近在学摄影准备买新镜头并且整理了{}", "很多笔记".repeat(12));
+    let card_reply = json!({
+        "memories": [{"subject": "茶饮", "content": "甲每天早上喝乌龙茶"}],
+        "cards": [{
+            "personId": "5001",
+            "summary": format!("每天早上喝乌龙茶\n周末常去西山爬山看风景\n{long_detail}"),
+            "evidence": [
+                {"seq": 1, "quote": "我每天早上都要泡乌龙茶"},
+                {"seq": 2, "quote": "周末一般去西山爬山"}
+            ]
+        }]
+    })
+    .to_string();
+    let (url, seen) = relay(vec![(200, completion_with_usage(&card_reply, 120, 80), 0)]);
+    let (root, context) = fixture(
+        None,
+        json!({
+            "consoleToken": "digest-unit",
+            "ownerQQ": 9001,
+            "harness": {"model": "digest-unit-model"},
+            "memory": {"cards": {"maxTokens": 50}}
+        }),
+        &url,
+    );
+    std::fs::write(root.0.join("config/harness-api-key"), "digest-unit-key").unwrap();
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq": 1, "sender": "甲", "userId": "5001", "text": "我每天早上都要泡乌龙茶", "isSelf": false},
+            {"seq": 2, "sender": "甲", "userId": "5001", "text": "周末一般去西山爬山，最近在看镜头", "isSelf": false}
+        ]),
+    );
+    let mut handle = claim_digest_task(&context);
+    let outcome = crate::digest::run(
+        &context,
+        crate::tasks::task_def(crate::tasks::TaskId::MemoryDigest),
+        &mut handle,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(outcome, Finish::Succeeded);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+    let card = store
+        .for_reader("group:42")
+        .visible_card_for_person("5001", Some("group:42"))
+        .unwrap()
+        .expect("digest must write visible impression card for speaker 5001");
+    assert_eq!(card.version.provenance, "inference");
+    assert_eq!(card.version.status, "active");
+    assert!(
+        crate::briefing::estimate_tokens(&card.version.summary) <= 50,
+        "card summary must respect memory.cards.maxTokens=50: {}",
+        card.version.summary
+    );
+    assert!(
+        card.evidence
+            .iter()
+            .any(|e| e.message_seq == Some(1) && e.quote.contains("乌龙茶") && !e.owner_fact),
+        "card must link verbatim evidence quote and message_seq: {:?}",
+        card.evidence
+    );
+    let conn = rusqlite::Connection::open(root.0.join("data/memory.db")).unwrap();
+    let overflow_notes: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM memory WHERE kind='impression' AND source LIKE 'digest:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        overflow_notes >= 1,
+        "excess card detail over maxTokens must move into linked notes"
+    );
+}
+
+#[test]
+fn seam2_digest_daily_token_cap_stops_mid_batch_and_resumes_next_day() {
+    let day1_ms = 1_760_000_000_000_i64; // 2025-10-09 UTC
+    let day2_ms = day1_ms + 86_400_000;
+    struct ClockCleanup;
+    impl Drop for ClockCleanup {
+        fn drop(&mut self) {
+            crate::console::test_clock::uninstall();
+        }
+    }
+    let _clock = ClockCleanup;
+    crate::console::test_clock::install(day1_ms, |_| {});
+
+    let reply_a = json!({"memories": [{"subject": "甲", "content": "甲第一天记录"}], "cards": []}).to_string();
+    let reply_b = json!({"memories": [{"subject": "乙", "content": "乙第二天记录"}], "cards": []}).to_string();
+    let (url, seen) = relay(vec![
+        (200, completion_with_usage(&reply_a, 70, 40), 0), // 110 tokens >= cap 100
+        (200, completion_with_usage(&reply_b, 50, 30), 0),
+    ]);
+    let (root, context) = fixture(
+        None,
+        json!({
+            "consoleToken": "digest-unit",
+            "ownerQQ": 9001,
+            "time": {"zone": "UTC"},
+            "harness": {"model": "digest-unit-model"},
+            "memory": {"digest": {"dailyTokenCap": 100}}
+        }),
+        &url,
+    );
+    std::fs::write(root.0.join("config/harness-api-key"), "digest-unit-key").unwrap();
+    std::fs::write(
+        root.0.join("data/social-v2.json"),
+        json!({
+            "conversations": {
+                "group:1": {"agentToken": "t1", "recentMessages": [{"seq": 1, "sender": "甲", "userId": "5001", "text": "第一天话题", "isSelf": false}]},
+                "group:2": {"agentToken": "t2", "recentMessages": [{"seq": 1, "sender": "乙", "userId": "5002", "text": "第二天话题", "isSelf": false}]}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut handle1 = claim_digest_task(&context);
+    let out1 = crate::digest::run(
+        &context,
+        crate::tasks::task_def(crate::tasks::TaskId::MemoryDigest),
+        &mut handle1,
+        &AtomicBool::new(false),
+    );
+    let _ = handle1.finish(out1.clone(), day1_ms);
+    assert_eq!(out1, Finish::Succeeded);
+    assert_eq!(seen.lock().unwrap().len(), 1, "cap hit after group:1 must stop before calling model for group:2");
+    assert_eq!(cursor(&root, "group:1", "msg"), Some(1));
+    assert_eq!(cursor(&root, "group:2", "msg"), None, "group:2 cursor must remain unadvanced on cap stop");
+
+    // Advance clock to next day: group:2 resumes and finishes!
+    crate::console::test_clock::set(day2_ms);
+    let mut handle2 = claim_digest_task(&context);
+    let out2 = crate::digest::run(
+        &context,
+        crate::tasks::task_def(crate::tasks::TaskId::MemoryDigest),
+        &mut handle2,
+        &AtomicBool::new(false),
+    );
+    let _ = handle2.finish(out2.clone(), day2_ms);
+    assert_eq!(out2, Finish::Succeeded);
+    assert_eq!(seen.lock().unwrap().len(), 2, "next day must resume remaining conversation");
+    assert_eq!(cursor(&root, "group:2", "msg"), Some(1));
+}
+
+#[test]
+fn seam2_digest_verifies_evidence_and_supersedes_unsupported_inference_preserving_owner_facts() {
+    let (root, context) = fixture(
+        None,
+        json!({"consoleToken": "digest-unit", "ownerQQ": 9001}),
+        "http://127.0.0.1:1",
+    );
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+    // Seed a card with one unsupported inference evidence (seq 1 quote doesn't match seq 1 message)
+    // and one owner_fact line.
+    store
+        .for_reader("group:42")
+        .save_card_version(&crate::memory::DigestCardWrite {
+            person_id: "5001",
+            scope: "group:42",
+            summary: "编造的旧推断",
+            provenance: "inference",
+            pending: false,
+            source_run: Some("digest:old"),
+            evidence: &[crate::memory::CardEvidenceInput {
+                conversation: "group:42".into(),
+                scope: "group".into(),
+                message_seq: Some(1),
+                quote: "根本没说过这句话".into(),
+                owner_fact: false,
+            }],
+            superseded_evidence_ids: &[],
+            clear_active: false,
+        })
+        .unwrap();
+    store
+        .correct_card_line("5001", "group:42", None, "对海鲜过敏", Some("owner:console"))
+        .unwrap();
+
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq": 1, "sender": "甲", "userId": "5001", "text": "今天天气真好", "isSelf": false},
+            {"seq": 2, "sender": "甲", "userId": "5001", "text": "周末去图书馆", "isSelf": false}
+        ]),
+    );
+    let reply = json!({
+        "memories": [],
+        "cards": [{
+            "personId": "5001",
+            "summary": "尝试篡改\n周末去图书馆",
+            "evidence": [{"seq": 2, "quote": "周末去图书馆"}]
+        }]
+    })
+    .to_string();
+    let model = Fake::new(vec![Ok(&reply)]);
+    let res = Digest::new(&context, &cfg, &*model, &store)
+        .run_conversation("group:42", &ANY, &AtomicBool::new(false));
+    assert!(res.is_ok(), "{res:?}");
+
+    let detail = store
+        .admin()
+        .person_card_detail("5001", "group:42")
+        .unwrap()
+        .unwrap();
+    let active = detail.active.unwrap();
+    assert!(
+        active.version.summary.contains("对海鲜过敏"),
+        "owner_fact must survive digest rebuild verbatim: {}",
+        active.version.summary
+    );
+    assert!(
+        !active.version.summary.contains("编造的旧推断"),
+        "unsupported inference must be superseded: {}",
+        active.version.summary
+    );
+    assert!(
+        active.evidence.iter().any(|e| e.owner_fact && e.quote == "对海鲜过敏"),
+        "owner_fact evidence must remain intact: {:?}",
+        active.evidence
+    );
+    assert!(
+        !active.evidence.iter().any(|e| e.quote == "根本没说过这句话"),
+        "unsupported inference evidence must not remain active: {:?}",
+        active.evidence
+    );
+}
+
+#[test]
+fn seam2_digest_private_approval_manual_queues_pending_owner_card() {
+    let (root, context) = fixture(
+        None,
+        json!({
+            "consoleToken": "digest-unit",
+            "ownerQQ": 9001,
+            "memory": {"cards": {"privateApproval": "manual"}}
+        }),
+        "http://127.0.0.1:1",
+    );
+    social(
+        &root,
+        "private:9001",
+        json!([
+            {"seq": 1, "sender": "管理员", "userId": "9001", "isOwner": true, "text": "最近很喜欢喝手冲咖啡", "isSelf": false}
+        ]),
+    );
+    let reply = json!({
+        "memories": [],
+        "cards": [{
+            "personId": "9001",
+            "summary": "最近喜欢喝手冲咖啡",
+            "evidence": [{"seq": 1, "quote": "最近很喜欢喝手冲咖啡"}]
+        }]
+    })
+    .to_string();
+    let model = Fake::new(vec![Ok(&reply)]);
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+    assert!(matches!(
+        Digest::new(&context, &cfg, &*model, &store).run_conversation("private:9001", &ANY, &AtomicBool::new(false)),
+        Ok(Outcome::Written { .. })
+    ));
+
+    let detail = store
+        .admin()
+        .person_card_detail("9001", "private:9001")
+        .unwrap()
+        .expect("pending owner private card must be created");
+    assert_eq!(detail.card.active_version, None, "manual mode must not activate immediately");
+    assert_eq!(detail.card.pending_version, Some(1));
+    assert_eq!(detail.pending.unwrap().version.status, "pending");
+}

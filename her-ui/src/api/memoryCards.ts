@@ -1,0 +1,98 @@
+import { apiRequest } from './client';
+
+export interface ImpressionCard {
+  id: number;
+  personId: string;
+  scope: string;
+  activeVersion: number | null;
+  pendingVersion: number | null;
+  updatedAt: number;
+}
+
+export interface ImpressionCardVersion {
+  id: number;
+  cardId: number;
+  version: number;
+  summary: string;
+  provenance: 'inference' | 'owner_fact' | string;
+  status: 'active' | 'pending' | 'superseded' | string;
+  createdAt: number;
+  sourceRun: string | null;
+}
+
+export interface ImpressionCardEvidence {
+  id: number;
+  cardVersionId: number;
+  conversation: string;
+  scope: string;
+  messageSeq: number | null;
+  quote: string;
+  ownerFact: boolean;
+  supersededBy: number | null;
+  createdAt: number;
+}
+
+export interface CardVersionWithEvidence {
+  version: ImpressionCardVersion;
+  evidence: ImpressionCardEvidence[];
+}
+
+export interface PersonCardSummary {
+  personId: string;
+  scope: string;
+  activeVersion: number | null;
+  pendingVersion: number | null;
+  activeCount: number;
+  pendingCount: number;
+  versionCount: number;
+  summary: string | null;
+  provenance: string | null;
+  updatedAt: number;
+}
+
+export interface PersonCardDetailResponse {
+  ok: boolean;
+  readOnly?: boolean;
+  card: ImpressionCard;
+  active: CardVersionWithEvidence | null;
+  pending: CardVersionWithEvidence | null;
+  versions: CardVersionWithEvidence[];
+}
+
+export async function fetchMemoryPeople(
+  scope?: string,
+): Promise<{ ok: boolean; readOnly?: boolean; people: PersonCardSummary[] }> {
+  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+  return apiRequest(`/api/memory/people${qs}`, { method: 'GET' });
+}
+
+export async function fetchMemoryPerson(
+  person: string,
+  scope: string,
+): Promise<PersonCardDetailResponse> {
+  const params = new URLSearchParams({ person, scope });
+  return apiRequest(`/api/memory/person?${params.toString()}`, { method: 'GET' });
+}
+
+export async function approvePersonCard(
+  person: string,
+  scope: string,
+  approve: boolean,
+): Promise<PersonCardDetailResponse> {
+  return apiRequest('/api/memory/person/approve', {
+    method: 'POST',
+    body: { person, scope, approve },
+  });
+}
+
+export async function correctPersonCard(payload: {
+  person: string;
+  scope: string;
+  oldLine?: string;
+  newLine: string;
+}): Promise<PersonCardDetailResponse> {
+  return apiRequest('/api/memory/person/correct', {
+    method: 'POST',
+    body: payload,
+  });
+}

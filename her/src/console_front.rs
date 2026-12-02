@@ -136,6 +136,7 @@ const DEPS_ERR: &str = "dependency upgrades are restricted to administrators";
 const RELEASES_ERR: &str = "release settings are restricted to administrators";
 const BACKUPS_ERR: &str = "backup settings are restricted to administrators";
 const SCOPE_ERR: &str = "此操作仅开放给控制台访问";
+const MEMORY_CARDS_ERR: &str = "人物印象卡接口仅限管理员控制台";
 
 const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
     // Public probes (unauthenticated health & icons per ADR 0003).
@@ -241,6 +242,26 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
         "POST",
         "/api/memory/history",
         RoutePolicy::console_or_agent(KeyPreflight::SessionKeyDeferMemoryAgent),
+    ),
+    (
+        "GET",
+        "/api/memory/people",
+        RoutePolicy::admin(MEMORY_CARDS_ERR),
+    ),
+    (
+        "GET",
+        "/api/memory/person",
+        RoutePolicy::admin(MEMORY_CARDS_ERR),
+    ),
+    (
+        "POST",
+        "/api/memory/person/approve",
+        RoutePolicy::admin_bounded(MEMORY_CARDS_ERR),
+    ),
+    (
+        "POST",
+        "/api/memory/person/correct",
+        RoutePolicy::admin_bounded(MEMORY_CARDS_ERR),
     ),
     // Session reset & machine token rotation.
     (
@@ -1074,8 +1095,19 @@ pub(crate) fn is_public_probe(method: &str, path: &str) -> bool {
     )
 }
 
+pub(crate) fn is_admin_only_memory_card_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/memory/people"
+            | "/api/memory/person"
+            | "/api/memory/person/approve"
+            | "/api/memory/person/correct"
+    )
+}
+
 pub(crate) fn memory_agent_call(req: &Request) -> bool {
     req.path.starts_with("/api/memory/")
+        && !is_admin_only_memory_card_route(&req.path)
         && req
             .headers
             .get("x-agent-token")
@@ -1472,7 +1504,8 @@ fn admit_selected_request(
         config
     };
     let expected = context.effective_console_token(&config);
-    let memory_route = req.path.starts_with("/api/memory/");
+    let memory_route =
+        req.path.starts_with("/api/memory/") && !is_admin_only_memory_card_route(&req.path);
     let (proof, renewal, browser_acl) = if let Some(presented) = explicit {
         (
             crate::console_auth::admit_explicit_authority(
@@ -2656,6 +2689,12 @@ mod tests {
             );
         }
         assert!(supports_request(&context, "POST", "/api/memory/archive"));
+        assert!(supports_request(&context, "GET", "/api/memory/people"));
+        assert!(supports_request(&context, "GET", "/api/memory/person"));
+        assert!(supports_request(&context, "POST", "/api/memory/person/approve"));
+        assert!(supports_request(&context, "POST", "/api/memory/person/correct"));
+        assert!(!supports_request(&context, "POST", "/api/memory/people"));
+        assert!(!supports_request(&context, "GET", "/api/memory/person/approve"));
     }
 
     #[test]

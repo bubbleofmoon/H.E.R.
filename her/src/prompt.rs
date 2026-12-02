@@ -903,6 +903,158 @@ pub(crate) fn impression_group(conv: &Conversation, cfg: &Value, stable: bool, v
     ("【对群友的印象】".to_string(), lines)
 }
 
+fn current_group_speakers(conv: &Conversation, limit: usize) -> Vec<(String, String)> {
+    let mut raw_msgs: Vec<(i64, i64, String, String)> = Vec::new();
+    let push_msg = |out: &mut Vec<(i64, i64, String, String)>, m: &crate::conversation_state::UnreadMessage| {
+        if m.is_self() {
+            return;
+        }
+        let pid = m
+            .user_id_scalar()
+            .or_else(|| m.sender().map(str::to_string))
+            .unwrap_or_default();
+        let pid = pid.trim().to_string();
+        if pid.is_empty() {
+            return;
+        }
+        let name = m
+            .sender()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "私聊")
+            .unwrap_or(&pid)
+            .to_string();
+        out.push((m.time().unwrap_or(0), m.raw_i64_seq().unwrap_or(0), pid, name));
+    };
+    for m in conv.unread() {
+        push_msg(&mut raw_msgs, m);
+    }
+    if let Some(arr) = conv.field("recentMessages").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(m) = crate::conversation_state::UnreadMessage::from_value(item) {
+                push_msg(&mut raw_msgs, &m);
+            }
+        }
+    }
+    raw_msgs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut seen = std::collections::HashSet::new();
+    let mut speakers = Vec::new();
+    for (_, _, pid, name) in raw_msgs {
+        if seen.insert(pid.clone()) {
+            speakers.push((pid, name));
+            if speakers.len() >= limit {
+                break;
+            }
+        }
+    }
+    speakers
+}
+
+/// Relationship layer: active visible impression cards from `memory.db` (owner's card in private
+/// chat, up to 3 newest visible speakers' cards in groups, strictly filtered by
+/// `MemoryStore::for_reader`), plus any uncovered legacy `memberImpressions` entries, all redacted
+/// through single-pass `model_view` (`view`).
+pub(crate) fn impression_groups_with_store(
+    cfg: &Value,
+    store: Option<&crate::memory::MemoryStore>,
+    conv: &Conversation,
+    key: &str,
+    stable: bool,
+    view: &Value,
+) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(store) = store {
+        let reader = store.for_reader(key);
+        let owner = crate::config::owner_id(cfg);
+        let is_owner_private = owner.as_ref().is_some_and(|id| id.matches_conversation(key));
+        if is_owner_private {
+            let owner_card = owner
+                .as_ref()
+                .and_then(|id| {
+                    reader
+                        .visible_card_for_person(id.as_str(), Some(key))
+                        .ok()
+                        .flatten()
+                })
+                .or_else(|| {
+                    reader
+                        .visible_cards()
+                        .ok()
+                        .and_then(|cards| cards.into_iter().find(|c| c.card.scope == key))
+                });
+            if let Some(vc) = owner_card {
+                covered.insert(vc.card.person_id.clone());
+                let lines: Vec<String> = vc
+                    .version
+                    .summary
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| format!("- {}", crate::model_view::strip_from_model_text(l, view)))
+                    .collect();
+                if !lines.is_empty() {
+                    groups.push(("【对管理员的印象】".to_string(), lines));
+                }
+            }
+        } else {
+            let speakers = current_group_speakers(conv, 12);
+            let speaker_ids: Vec<&str> = speakers.iter().map(|(id, _)| id.as_str()).collect();
+            let cards = reader
+                .visible_cards_for_people(&speaker_ids, None, 3)
+                .unwrap_or_default();
+            let mut card_lines = Vec::new();
+            for vc in cards {
+                let display = speakers
+                    .iter()
+                    .find(|(pid, _)| pid == &vc.card.person_id)
+                    .map(|(_, name)| name.as_str())
+                    .unwrap_or(vc.card.person_id.as_str());
+                covered.insert(vc.card.person_id.clone());
+                covered.insert(display.to_string());
+                let clean_name = crate::model_view::strip_from_model_text(display, view);
+                let parts: Vec<String> = vc
+                    .version
+                    .summary
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| crate::model_view::strip_from_model_text(l, view))
+                    .collect();
+                if !parts.is_empty() {
+                    card_lines.push(format!("- {clean_name}：{}", parts.join("；")));
+                }
+            }
+            if !card_lines.is_empty() {
+                groups.push(("【对群友的印象卡】".to_string(), card_lines));
+            }
+        }
+    }
+
+    let legacy = impression_group(conv, cfg, stable, view);
+    if !legacy.1.is_empty() {
+        let filtered: Vec<String> = if covered.is_empty() {
+            legacy.1
+        } else {
+            legacy
+                .1
+                .into_iter()
+                .filter(|line| {
+                    let who = line
+                        .strip_prefix("- ")
+                        .and_then(|rest| rest.split('：').next())
+                        .unwrap_or("");
+                    !covered.contains(who)
+                })
+                .collect()
+        };
+        if !filtered.is_empty() {
+            groups.push((legacy.0, filtered));
+        }
+    }
+    groups
+}
+
 pub(crate) fn participation_block_conversation(conv: &Conversation) -> String {
     participation_block_at(conv, now_ms())
 }

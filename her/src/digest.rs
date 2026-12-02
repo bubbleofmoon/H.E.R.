@@ -127,6 +127,10 @@ pub fn run(context: &RuntimeContext, def: &TaskDef, log: &mut RunHandle, cancel:
         }
         match digest.run_conversation(&key, &limits, &hold) {
             Ok(Outcome::Quiet) => quiet += 1,
+            Ok(Outcome::TokenCapReached) => {
+                log.log(LogStream::Meta, "digest stopped: daily token cap reached");
+                break;
+            }
             Ok(Outcome::Written { memories: count, .. }) => {
                 written += 1;
                 memories += count;

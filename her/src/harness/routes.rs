@@ -1067,12 +1067,17 @@ impl RouteStep for OneShotStep {
             };
             let mut response = response;
             let usage = std::mem::take(&mut response.usage);
+            let charged = usage
+                .prompt_tokens
+                .unwrap_or(0)
+                .max(0)
+                .saturating_add(usage.completion_tokens.unwrap_or(0).max(0)) as u32;
             if matches!(response.stop_reason, Some(StopReason::ContentFilter(_))) {
                 return StepResult::Missed {
                     miss: Miss::Failed { class: "refusal" },
                     summary: crate::model_failure::Failure::new("refusal", "MODEL_REFUSAL").summary(),
                     response_usage: Some(Some(usage)),
-                    tokens_charged: 0,
+                    tokens_charged: charged,
                     request_bytes,
                     message_refs: Vec::new(),
                     observe_health: true,
@@ -1086,7 +1091,7 @@ impl RouteStep for OneShotStep {
                     miss: Miss::Failed { class: "backend" },
                     summary: crate::model_failure::Failure::new("backend", "UNSAFE_FINISH_REASON").summary(),
                     response_usage: Some(Some(usage)),
-                    tokens_charged: 0,
+                    tokens_charged: charged,
                     request_bytes,
                     message_refs: Vec::new(),
                     observe_health: true,
@@ -1110,7 +1115,7 @@ impl RouteStep for OneShotStep {
                         miss,
                         summary: failure.summary(),
                         response_usage: Some(Some(usage)),
-                        tokens_charged: 0,
+                        tokens_charged: charged,
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
@@ -1120,7 +1125,7 @@ impl RouteStep for OneShotStep {
             StepResult::Answered {
                 value: text,
                 response_usage: Some(Some(usage)),
-                tokens_charged: 0,
+                tokens_charged: charged,
             }
         })
     }

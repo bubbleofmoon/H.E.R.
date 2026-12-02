@@ -8699,7 +8699,8 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
         return (503, "application/json; charset=utf-8".to_string(),
             json!({"ok":false,"error":error}).to_string());
     }
-    let memory_route = req.path.starts_with("/api/memory/");
+    let memory_route =
+        req.path.starts_with("/api/memory/") && !front::is_admin_only_memory_card_route(&req.path);
     let memory_agent_call = front::memory_agent_call(req);
     if memory_route && !caller.is_admitted() && !memory_agent_call {
         return (
@@ -8748,6 +8749,16 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             "application/json; charset=utf-8".to_string(),
             json!({ "ok": false, "error": BODY_TOO_LARGE_ERROR }).to_string(),
         );
+    }
+    if front::is_admin_only_memory_card_route(&req.path) {
+        return match crate::memory_actions::handle_person_card_route(req, context) {
+            Ok(value) => (200, "application/json; charset=utf-8".to_string(), value.to_string()),
+            Err((status, message)) => (
+                status,
+                "application/json; charset=utf-8".to_string(),
+                json!({ "ok": false, "error": message }).to_string(),
+            ),
+        };
     }
     if req.method == "GET" && req.path == "/api/qq/login" {
         return (200, "application/json; charset=utf-8".into(), crate::qq_login::probe(context, cfg).to_string());
@@ -19330,6 +19341,263 @@ pub(super) mod tests {
         // 不带 key 的请求行为不变（列表类端点）。
         let r = get_with_query("/api/socialV2/initial-prompt", Some(TOKEN), &[]);
         assert_eq!(route_test(&r, &c, &context).0, 200, "不带 key 的列表请求不受影响");
+    }
+
+    #[test]
+    fn seam4_memory_person_cards_routes_require_admin_and_return_readonly_versions_and_evidence() {
+        let (_root, context) = fixture_runtime("seam4 people cards", TOKEN);
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        store
+            .for_reader("group:7002")
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: "5001",
+                scope: "group:7002",
+                summary: "喜欢在群里分享咖啡豆",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: "group:7002".into(),
+                    scope: "group".into(),
+                    message_seq: Some(12),
+                    quote: "刚买了一包埃塞俄比亚豆子".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        drop(store);
+
+        // Agent credential must be rejected (403), unauthenticated must be 401.
+        let (agent_status, _) = agent_request(&context, "GET", "/api/memory/people", None, "agent-tok");
+        assert_eq!(agent_status, 403, "agent credential must not read /api/memory/people");
+        let (agent_detail_status, _) = agent_request(
+            &context,
+            "GET",
+            "/api/memory/person?person=5001&scope=group:7002",
+            None,
+            "agent-tok",
+        );
+        assert_eq!(agent_detail_status, 403, "agent credential must not read /api/memory/person");
+        let unauth_req = Request {
+            method: "GET".into(),
+            path: "/api/memory/people".into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: String::new(),
+            body_too_large: false,
+        };
+        assert_eq!(route_test(&unauth_req, &cfg, &context).0, 401);
+
+        // Admin receives people list + read-only detail with versions & verbatim evidence.
+        let (status, list) = admin_request(&context, "GET", "/api/memory/people", None);
+        assert_eq!(status, 200, "{list}");
+        assert_eq!(list["readOnly"], true);
+        let people = list["people"].as_array().unwrap();
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0]["personId"], "5001");
+        assert_eq!(people[0]["scope"], "group:7002");
+        assert_eq!(people[0]["activeCount"], 1);
+        assert_eq!(people[0]["pendingCount"], 0);
+
+        let (status, detail) = admin_request(
+            &context,
+            "GET",
+            "/api/memory/person?person=5001&scope=group:7002",
+            None,
+        );
+        assert_eq!(status, 200, "{detail}");
+        assert_eq!(detail["readOnly"], true);
+        assert_eq!(detail["card"]["personId"], "5001");
+        assert_eq!(detail["active"]["version"]["summary"], "喜欢在群里分享咖啡豆");
+        assert_eq!(detail["versions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            detail["versions"][0]["evidence"][0]["quote"],
+            "刚买了一包埃塞俄比亚豆子"
+        );
+        assert_eq!(detail["versions"][0]["evidence"][0]["messageSeq"], 12);
+    }
+
+    #[test]
+    fn seam4_owner_card_correction_persists_as_owner_fact_and_survives_next_digest_run() {
+        let (root, context) = fixture_runtime("seam4 correction survives digest", TOKEN);
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        store
+            .for_reader("group:7002")
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: "5001",
+                scope: "group:7002",
+                summary: "平时只喝美式咖啡",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: "group:7002".into(),
+                    scope: "group".into(),
+                    message_seq: Some(1),
+                    quote: "今天点了一杯美式".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        drop(store);
+
+        let (status, corrected) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/correct",
+            Some(&json!({
+                "person": "5001",
+                "scope": "group:7002",
+                "oldLine": "平时只喝美式咖啡",
+                "newLine": "其实对咖啡因敏感只喝无因咖啡"
+            })),
+        );
+        assert_eq!(status, 200, "{corrected}");
+        assert_eq!(corrected["active"]["version"]["provenance"], "owner_fact");
+        assert_eq!(
+            corrected["active"]["version"]["summary"],
+            "其实对咖啡因敏感只喝无因咖啡"
+        );
+        assert_eq!(corrected["versions"].as_array().unwrap().len(), 2);
+
+        // Run digest with new message and a model trying to overwrite the card.
+        std::fs::write(
+            root.0.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "group:7002": {
+                        "agentToken": "t",
+                        "recentMessages": [
+                            {"seq": 1, "sender": "甲", "userId": "5001", "text": "今天点了一杯美式", "isSelf": false},
+                            {"seq": 2, "sender": "甲", "userId": "5001", "text": "周末去公园散步", "isSelf": false}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        struct OverwriteAttempt;
+        impl crate::harness::one_shot::OneShot for OverwriteAttempt {
+            fn complete(&self, _system: &str, _input: &str) -> Result<String, crate::harness::one_shot::ModelError> {
+                Ok(json!({
+                    "memories": [],
+                    "cards": [{
+                        "personId": "5001",
+                        "summary": "周末去公园散步",
+                        "evidence": [{"seq": 2, "quote": "周末去公园散步"}]
+                    }]
+                })
+                .to_string())
+            }
+        }
+        crate::harness::one_shot::install_test_model(
+            &context,
+            crate::harness::one_shot::Job::Digest,
+            std::sync::Arc::new(OverwriteAttempt),
+        );
+        let task_store = crate::task_runs::TaskStore::open(
+            context.data_dir().join("tasks"),
+            crate::task_runs::StoreLimits::default(),
+            crate::task_runs::credential_redactor(Vec::new()),
+        )
+        .unwrap();
+        let crate::task_runs::Claim::Started(mut run_handle) = task_store.claim(
+            "memory-digest",
+            crate::task_runs::RunSource::Manual,
+            None,
+            None,
+            "test",
+            crate::social_state::now_ms(),
+        ) else {
+            panic!("expected task claim");
+        };
+        let finish = crate::digest::run(
+            &context,
+            crate::tasks::task_def(crate::tasks::TaskId::MemoryDigest),
+            &mut run_handle,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert_eq!(finish, crate::task_runs::Finish::Succeeded);
+
+        let (status, after) = admin_request(
+            &context,
+            "GET",
+            "/api/memory/person?person=5001&scope=group:7002",
+            None,
+        );
+        assert_eq!(status, 200, "{after}");
+        let summary = after["active"]["version"]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("其实对咖啡因敏感只喝无因咖啡"),
+            "owner correction must survive subsequent digest run verbatim: {summary}"
+        );
+        assert!(summary.contains("周末去公园散步"), "{summary}");
+    }
+
+    #[test]
+    fn seam4_pending_owner_card_approval_and_rejection_via_console_http() {
+        let (_root, context) = fixture_runtime("seam4 pending approval", TOKEN);
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        store
+            .for_reader("private:7001")
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: "7001",
+                scope: "private:7001",
+                summary: "初版激活印象",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: "private:7001".into(),
+                    scope: "private".into(),
+                    message_seq: Some(1),
+                    quote: "第一句".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        store
+            .for_reader("private:7001")
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: "7001",
+                scope: "private:7001",
+                summary: "新版待审印象",
+                provenance: "inference",
+                pending: true,
+                source_run: Some("digest:2"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: "private:7001".into(),
+                    scope: "private".into(),
+                    message_seq: Some(2),
+                    quote: "第二句".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        drop(store);
+
+        let (status, approved) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/approve",
+            Some(&json!({"person": "7001", "scope": "private:7001", "approve": true})),
+        );
+        assert_eq!(status, 200, "{approved}");
+        assert_eq!(approved["card"]["activeVersion"], 2);
+        assert_eq!(approved["card"]["pendingVersion"], Value::Null);
+        assert_eq!(approved["active"]["version"]["summary"], "新版待审印象");
     }
 
     #[test]

@@ -3,10 +3,12 @@ import { PageHeader, Tabs } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { MediaVoiceTab } from './memory/MediaVoiceTab';
 import { MemoryLibraryTab } from './memory/MemoryLibraryTab';
+import { PeopleCardsTab } from './memory/PeopleCardsTab';
 import { SlangTab } from './memory/SlangTab';
 
 const MEMORY_TABS = [
   { id: 'library', label: '记忆库' },
+  { id: 'people', label: '人物印象卡' },
   { id: 'slang', label: '黑话词库' },
   { id: 'media', label: '表情包与语音' },
 ];
@@ -14,7 +16,8 @@ const MEMORY_TABS = [
 export const MemoryPage: React.FC = () => {
   const { activeTabs, setActiveTab, dirtyEntry, openConfirm } = useConsole();
   const rawTab = activeTabs['memory'];
-  const currentTab = rawTab === 'slang' || rawTab === 'media' ? rawTab : 'library';
+  const currentTab =
+    rawTab === 'people' || rawTab === 'slang' || rawTab === 'media' ? rawTab : 'library';
 
   const handleTabChange = (nextTab: string) => {
     if (nextTab === currentTab) return;
@@ -45,6 +48,8 @@ export const MemoryPage: React.FC = () => {
 
       {currentTab === 'library' ? (
         <MemoryLibraryTab />
+      ) : currentTab === 'people' ? (
+        <PeopleCardsTab />
       ) : currentTab === 'slang' ? (
         <SlangTab />
       ) : (
