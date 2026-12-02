@@ -101,6 +101,44 @@ impl DenseModel {
             })),
         }
     }
+
+    /// Encode a batch of texts outside any SQLite transaction for background migration.
+    /// Returns `None` if the local ONNX runtime or model weights are unavailable (or busy).
+    pub(crate) fn encode_batch(
+        &self,
+        resources: &dyn ModelResources,
+        texts: &[String],
+    ) -> Option<([u8; 32], Vec<Vec<u8>>)> {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let state = loop {
+            let attempt = match self.runner.state.try_lock() {
+                Ok(mut guard) => guard.take(),
+                Err(TryLockError::Poisoned(error)) => error.into_inner().take(),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if let Some(state) = attempt {
+                break state;
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let mut lease = ModelLease {
+            runner: Arc::clone(&self.runner),
+            state: Some(state),
+        };
+        let model = lease
+            .state
+            .as_mut()?
+            .model(resources, &*lease.runner.load)?;
+        let fingerprint = model.fingerprint;
+        let mut vectors = Vec::with_capacity(texts.len());
+        for text in texts {
+            vectors.push(encode_one(&mut model.embed, text.clone()).unwrap_or_default());
+        }
+        Some((fingerprint, vectors))
+    }
 }
 
 pub struct SemanticQuery<'a> {
@@ -388,16 +426,20 @@ struct PendingRow {
     content: String,
 }
 
+pub(crate) fn format_embedding_text(subject: Option<&str>, content: &str) -> String {
+    let subject = subject.unwrap_or("");
+    // The tokenizer also truncates to the model's input length.
+    subject
+        .chars()
+        .chain(['\n'])
+        .chain(content.chars())
+        .take(2_000)
+        .collect()
+}
+
 impl PendingRow {
     fn text(&self) -> String {
-        let subject = self.subject.as_deref().unwrap_or("");
-        // The tokenizer also truncates to the model's input length.
-        subject
-            .chars()
-            .chain(['\n'])
-            .chain(self.content.chars())
-            .take(2_000)
-            .collect()
+        format_embedding_text(self.subject.as_deref(), &self.content)
     }
 }
 

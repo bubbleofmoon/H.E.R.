@@ -4,10 +4,15 @@
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
 
 mod dense;
+pub mod migrate;
 pub mod parity_clock;
 mod store;
 
 pub use dense::{DenseModel, EmbeddingFn, FileStamp, ModelResources, SemanticQuery};
+pub use migrate::{
+    MemoryMigrator, MigrationPhase, MigrationPhaseState, MigrationPrecheck, MigrationStatus,
+    StepOutcome,
+};
 use parity_clock::now_ms;
 pub use store::{
     Admin, CardEvidenceInput, CardVersionWithEvidence, DatedEvent, DigestCardWrite, DigestCursor,

@@ -965,6 +965,27 @@ fn create_memory_snapshot(
     check: Check<'_>,
     run: &mut RunHandle,
 ) -> Result<PathBuf, String> {
+    create_memory_snapshot_with(context, at, check, |warning| {
+        run.log(LogStream::Meta, warning);
+    })
+}
+
+/// Create a verified memory-only backup ZIP before running first-time memory migration.
+pub(crate) fn create_pre_migration_memory_backup(
+    context: &RuntimeContext,
+    check: Check<'_>,
+) -> Result<PathBuf, String> {
+    create_memory_snapshot_with(context, crate::parity_clock::now_ms(), check, |warning| {
+        crate::safe_eprintln!("[backup] {warning}");
+    })
+}
+
+fn create_memory_snapshot_with(
+    context: &RuntimeContext,
+    at: i64,
+    check: Check<'_>,
+    mut on_prune_warn: impl FnMut(&str),
+) -> Result<PathBuf, String> {
     check()?;
     let destination = memory_destination(context)?;
     ensure_destination(&destination)?;
@@ -1008,10 +1029,9 @@ fn create_memory_snapshot(
     let target = publish_memory(&candidate, &destination, at, check)?;
     if let Err(error) = prune_memory(&destination, &target, check) {
         let name = target.file_name().unwrap_or_default().to_string_lossy();
-        run.log(
-            LogStream::Meta,
-            &format!("warning: memory backup {name} succeeded; retention could not finish: {error}"),
-        );
+        on_prune_warn(&format!(
+            "warning: memory backup {name} succeeded; retention could not finish: {error}"
+        ));
     }
     Ok(target)
 }

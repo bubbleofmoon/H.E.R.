@@ -266,6 +266,16 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
         "/api/memory/person/correct",
         RoutePolicy::admin_bounded(MEMORY_CARDS_ERR),
     ),
+    (
+        "GET",
+        "/api/memory/migration",
+        RoutePolicy::admin(MEMORY_CARDS_ERR),
+    ),
+    (
+        "POST",
+        "/api/memory/migration/run",
+        RoutePolicy::admin_bounded(MEMORY_CARDS_ERR),
+    ),
     // Session reset & machine token rotation.
     (
         "POST",
@@ -1105,6 +1115,8 @@ pub(crate) fn is_admin_only_memory_card_route(path: &str) -> bool {
             | "/api/memory/person"
             | "/api/memory/person/approve"
             | "/api/memory/person/correct"
+            | "/api/memory/migration"
+            | "/api/memory/migration/run"
     )
 }
 

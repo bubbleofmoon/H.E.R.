@@ -862,11 +862,48 @@ fn open_store_under_gate(
 }
 
 /// Admin-only console memory view & audited owner card actions (`/api/memory/people`,
-/// `/api/memory/person`, `/api/memory/person/approve`, `/api/memory/person/correct`).
+/// `/api/memory/person`, `/api/memory/person/approve`, `/api/memory/person/correct`,
+/// `/api/memory/migration`, `/api/memory/migration/run`).
 pub(crate) fn handle_person_card_route(
     req: &Request,
     context: &RuntimeContext,
 ) -> Result<Value, (u16, String)> {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/memory/migration") => {
+            let (db_exists, status) =
+                crate::memory::migration_status(context).map_err(|e| (503, e))?;
+            return Ok(json!({
+                "ok": true,
+                "dbExists": db_exists,
+                "status": status,
+            }));
+        }
+        ("POST", "/api/memory/migration/run") => {
+            let max_steps = if req.body.trim().is_empty() {
+                None
+            } else {
+                let body = crate::console::parse_object_body(&req.body)?;
+                match body.get("maxSteps") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let steps = v
+                            .as_u64()
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| (400, "maxSteps 必须为正整数".to_string()))?;
+                        Some(steps as usize)
+                    }
+                }
+            };
+            let stop = AtomicBool::new(false);
+            let status = crate::memory::run_migration_once(context, &stop, max_steps)
+                .map_err(|e| (503, e))?;
+            return Ok(json!({
+                "ok": true,
+                "status": status,
+            }));
+        }
+        _ => {}
+    }
     let restore_gate = crate::restore::writer_gate_shared(context).map_err(|e| (503, e))?;
     let _gate = crate::conversation_state::acquire(context)?;
     let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
