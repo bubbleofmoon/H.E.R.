@@ -1049,9 +1049,16 @@ pub(crate) fn tail_for_model(reason: &str, key: &str, pre_sleep_ms: i64, view: &
         "proactiveCheck" => format!(
             "【主动机会】{key}\n原因：当前对话安静了一段时间，已满足主动冒泡的条件。请先结合眼下气氛斟酌是否适合插话；没有合适话头的话，直接推进已读或配置下次唤醒即可离场。"
         ),
-        r if r.starts_with("reminder:") => format!(
-            "【提醒】{key}\n原因：一条提醒到时间了，内容见上方【提醒内容】。\n用发送工具在本会话自然地把提醒告诉对方；不要提到日程、系统或提醒编号。说完后按当前唤醒规则收尾。"
-        ),
+        r if r.starts_with("reminder:") => {
+            let mention = if key.starts_with("group:") {
+                "若【提醒内容】指定了提醒对象（atUserId），发送时请带上对应的 atUserId 来 @ 对方。"
+            } else {
+                ""
+            };
+            format!(
+                "【提醒】{key}\n原因：一条提醒到时间了，内容见上方【提醒内容】。\n用发送工具在本会话自然地把提醒告诉对方；{mention}不要提到日程、系统或提醒编号。说完后按当前唤醒规则收尾。"
+            )
+        }
         other => {
             let reason_text = crate::model_view::strip_from_model_text(other, view);
             format!(
@@ -1312,7 +1319,8 @@ fn build_text_only_inner(
         let _ = mode;
     }
 
-    let reminder = crate::schedule::reminder_line_for_model(context, reason, &cfg);
+    let view = crate::model_view::with_blacklist(context, &cfg);
+    let reminder = crate::schedule::reminder_line_for_model(context, reason, &view);
     if !reminder.is_empty() {
         out.push('\n');
         out.push_str(&reminder);
@@ -1434,7 +1442,8 @@ mod tests {
         let now = crate::parity_clock::now_ms();
         let item = crate::schedule::ScheduleStore::new(&context)
             .create(crate::schedule::NewItem { creator: crate::schedule::Creator::Owner, conversation: "group:1".into(),
-                text: "记得交周报".into(), at: now + 60_000, repeat: crate::schedule::Repeat::Once }, now)
+                text: "记得交周报".into(), at: now + 60_000, repeat: crate::schedule::Repeat::Once,
+                target_user_id: None, target_name: None }, now)
             .unwrap();
         let reminder = build_text_only_for_wake(&context, "group:1", &format!("reminder:{}", item.id), "bot", "9001");
         let ordinary = build_text_only_for_wake(&context, "group:1", "atMention", "bot", "9001");

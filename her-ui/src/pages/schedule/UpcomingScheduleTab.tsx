@@ -26,6 +26,7 @@ import {
 const KIND_LABELS: Record<string, string> = {
   job: '系统任务',
   reminder: '提醒',
+  reminderApproval: '群聊提醒待批',
   sleep: '潜水定时',
   replyCheck: '回复检查',
   reachOut: '主动冒泡',
@@ -134,18 +135,20 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
       }
     };
 
-    const needsConfirm = entry.creator === 'system' || action === 'cancel';
+    const needsConfirm = entry.creator === 'system' || action === 'cancel' || action === 'deny';
     if (needsConfirm) {
       openConfirm({
         title: `确认对 ${entry.id} 执行「${action}」？`,
         description:
-          entry.kind === 'reachOut' && action === 'cancel'
-            ? '取消本次主动冒泡机会后，下一次机会会在之后重新安排。'
-            : entry.creator === 'system'
-              ? '系统任务控制需要显式确认。'
-              : '此操作将取消该条日程/计时器，无法撤回。',
+          action === 'deny'
+            ? '拒绝该条群聊提醒审批请求后，该请求将被移除且不会触发。'
+            : entry.kind === 'reachOut' && action === 'cancel'
+              ? '取消本次主动冒泡机会后，下一次机会会在之后重新安排。'
+              : entry.creator === 'system'
+                ? '系统任务控制需要显式确认。'
+                : '此操作将取消该条日程/计时器，无法撤回。',
         confirmLabel: '确认执行',
-        danger: action === 'cancel',
+        danger: action === 'cancel' || action === 'deny',
         onConfirm: execute,
       });
       return;
@@ -461,6 +464,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
               ['all', '全部'],
               ['job', '系统任务'],
               ['reminder', '提醒'],
+              ['reminderApproval', '群聊提醒待批'],
               ['sleep', '潜水定时'],
               ['replyCheck', '回复检查'],
               ['reachOut', '主动冒泡'],
@@ -552,10 +556,18 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                       </div>
                     </td>
                     <td className="px-3 py-2.5">
-                      <Badge tone="neutral">{entry.creator}</Badge>
+                      <Badge tone={entry.creator === 'her' ? 'accent' : 'neutral'}>
+                        {entry.creator === 'her' ? 'HER' : entry.creator}
+                      </Badge>
                       <div className="mt-1 font-mono text-[11px] text-[var(--text-secondary)]">
                         {entry.conversation || '全局'}
                       </div>
+                      {(entry.targetName || entry.targetUserId) && (
+                        <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          @{entry.targetName || entry.targetUserId}
+                          {entry.targetName && entry.targetUserId ? ` (${entry.targetUserId})` : ''}
+                        </div>
+                      )}
                     </td>
                     <td className="max-w-xs px-3 py-2.5 text-[var(--text-primary)] break-all">
                       {entry.action}
@@ -586,6 +598,26 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                     </td>
                     <td className="px-4 py-2.5 text-right">
                       <div className="inline-flex flex-wrap justify-end gap-1">
+                        {entry.actions.includes('approve') && (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={busy}
+                            onClick={() => handleScheduleAction(entry, 'approve')}
+                          >
+                            批准
+                          </Button>
+                        )}
+                        {entry.actions.includes('deny') && (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={busy}
+                            onClick={() => handleScheduleAction(entry, 'deny')}
+                          >
+                            拒绝
+                          </Button>
+                        )}
                         {entry.actions.includes('run') &&
                           entry.id !== 'system:console-restart' && (
                             <Button

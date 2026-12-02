@@ -13,8 +13,21 @@ export interface OptionalResult<T> {
   data?: T;
 }
 
-export type ScheduleKind = 'job' | 'reminder' | 'sleep' | 'replyCheck' | 'reachOut';
-export type ScheduleActionName = 'pause' | 'resume' | 'edit' | 'cancel' | 'run';
+export type ScheduleKind =
+  | 'job'
+  | 'reminder'
+  | 'reminderApproval'
+  | 'sleep'
+  | 'replyCheck'
+  | 'reachOut';
+export type ScheduleActionName =
+  | 'pause'
+  | 'resume'
+  | 'edit'
+  | 'cancel'
+  | 'run'
+  | 'approve'
+  | 'deny';
 
 export interface ScheduleLastResult {
   at: number;
@@ -30,10 +43,12 @@ export interface ScheduleEntry {
   nextRunAt: number | null;
   repeat: string;
   action: string;
-  status: 'running' | 'paused' | 'disabled' | 'active' | 'overdue' | 'stale' | string;
+  status: 'running' | 'paused' | 'disabled' | 'active' | 'overdue' | 'stale' | 'pending' | string;
   createdAt: number | null;
   lastResult: ScheduleLastResult | null;
   actions: ScheduleActionName[];
+  targetUserId?: string;
+  targetName?: string;
   observedAt?: number;
 }
 

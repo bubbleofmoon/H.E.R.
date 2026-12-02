@@ -40,6 +40,11 @@ impl Mode {
     pub const fn is_companion(self) -> bool {
         !matches!(self, Self::ClosedAgent)
     }
+
+    /// Whether this mode executes scheduled reminders (`reserved2` only).
+    pub const fn supports_reminders(self) -> bool {
+        matches!(self, Self::Reserved2)
+    }
 }
 
 impl fmt::Display for Mode {

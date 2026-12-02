@@ -5709,6 +5709,16 @@ fn handle_activity_post(context: &RuntimeContext, body: &str) -> Result<Value, (
         doc.set_paused(paused);
         Ok(())
     })?;
+    let schedule = crate::schedule::ScheduleStore::new(context);
+    if paused {
+        schedule
+            .pause_active_by_mode()
+            .map_err(|e| (e.status(), e.message()))?;
+    } else if crate::social_state::mode(context).supports_reminders() {
+        schedule
+            .resume_mode_paused()
+            .map_err(|e| (e.status(), e.message()))?;
+    }
     Ok(json!({ "ok": true, "paused": paused }))
 }
 /// 列出仿真提示词历史备份快照。
@@ -20634,6 +20644,8 @@ pub(super) mod tests {
         let writes = [
             ("/api/schedule", json!({"conversation": "private:7001", "text": "喝水", "at": now + 3_600_000})),
             ("/api/schedule/item:rem-fixture/cancel", json!({})),
+            ("/api/schedule/approval:remapp-fixture/approve", json!({})),
+            ("/api/schedule/approval:remapp-fixture/deny", json!({})),
             ("/api/schedule/system:backup/pause", json!({"confirm": true})),
             ("/api/schedule/system:backup/run", json!({"confirm": true, "requestId": "fixture-request-33"})),
             ("/api/schedule/reachOut:private:7001/cancel", json!({"at": now + 60_000})),
@@ -20658,6 +20670,144 @@ pub(super) mod tests {
         let (status, _, response) = schedule_routes::route(front::AdminCaller::new(&admitted), &context.load_config().unwrap(), &request);
         assert_eq!(status, 200, "{response}");
         assert!(crate::schedule::ScheduleStore::new(&context).system_paused("backup"));
+    }
+
+    #[test]
+    fn schedule_and_pending_routes_expose_and_resolve_group_reminder_approvals() {
+        use crate::schedule::{Creator, NewItem, PendingApprovalRequest, Repeat, ScheduleStore};
+
+        const TOKEN: &str = "fixture-schedule-approval-token";
+        let (_root, context) = fixture_runtime("ticket34 group approval routes", TOKEN);
+        let store = ScheduleStore::new(&context);
+        let now = crate::parity_clock::now_ms();
+        let req_approve = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:420042".into(),
+                    text: "群提醒批准测试".into(),
+                    at: now + 3_600_000,
+                    repeat: Repeat::Once,
+                    target_user_id: Some("1001".into()),
+                    target_name: Some("小明".into()),
+                }),
+                now,
+            )
+            .unwrap();
+        let req_deny = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:420042".into(),
+                    text: "群提醒拒绝测试".into(),
+                    at: now + 7_200_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                }),
+                now,
+            )
+            .unwrap();
+
+        let pending = crate::closed_agent::pending_view(&context).unwrap();
+        let pending_list = pending["pending"].as_array().unwrap();
+        assert!(
+            pending_list.iter().any(|item| item["requestId"] == req_approve.id && item["target"] == "group:420042"),
+            "/api/pending must include pending group reminder approval: {pending}"
+        );
+
+        let cfg = context.load_config().unwrap();
+        let mut admitted = context.clone();
+        admitted.console_authority = Some(crate::console_auth::ConsoleAuthority::Machine {
+            token_digest: credential_digest(TOKEN),
+        });
+        let list_req = req("GET", "/api/schedule", Some(TOKEN));
+        let (status, _, body) = schedule_routes::route(front::AdminCaller::new(&admitted), &cfg, &list_req);
+        assert_eq!(status, 200, "{body}");
+        let listed: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            listed["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["id"] == format!("approval:{}", req_approve.id) && e["status"] == "pending"),
+            "/api/schedule must list pending approval entry: {listed}"
+        );
+
+        let mut approve_req = req("POST", &format!("/api/schedule/approval:{}/approve", req_approve.id), Some(TOKEN));
+        approve_req.body = "{}".into();
+        let (status, _, body) = schedule_routes::route(front::AdminCaller::new(&admitted), &cfg, &approve_req);
+        assert_eq!(status, 200, "{body}");
+        let approved_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(approved_json["item"]["text"], "群提醒批准测试");
+        assert_eq!(approved_json["item"]["targetUserId"], "1001");
+
+        let mut deny_req = req("POST", &format!("/api/schedule/approval:{}/deny", req_deny.id), Some(TOKEN));
+        deny_req.body = "{}".into();
+        let (status, _, body) = schedule_routes::route(front::AdminCaller::new(&admitted), &cfg, &deny_req);
+        assert_eq!(status, 200, "{body}");
+        assert!(store.pending_approvals().unwrap().is_empty());
+        assert_eq!(store.items().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn activity_pause_pauses_active_reminders_and_resume_restores_only_mode_paused() {
+        use crate::schedule::{Creator, ItemStatus, NewItem, Repeat, ScheduleStore};
+
+        let (root, context) = fixture_runtime("ticket34 activity pause reminders", "fixture-activity-rem-token");
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(root.0.join("data/social-v2.json"), r#"{"paused":false,"conversations":{}}"#).unwrap();
+        let store = ScheduleStore::new(&context);
+        let now = crate::parity_clock::now_ms();
+        let active = store
+            .create(
+                NewItem {
+                    creator: Creator::Her,
+                    conversation: "private:7001".into(),
+                    text: "活动状态测试提醒".into(),
+                    at: now + 3_600_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                },
+                now,
+            )
+            .unwrap();
+        let owner_paused = store
+            .create(
+                NewItem {
+                    creator: Creator::Owner,
+                    conversation: "private:7001".into(),
+                    text: "管理员手动暂停".into(),
+                    at: now + 7_200_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                },
+                now,
+            )
+            .unwrap();
+        store.set_item_paused(&owner_paused.id, true).unwrap();
+
+        let res = handle_activity_post(&context, r#"{"paused":true}"#).unwrap();
+        assert_eq!(res["paused"], json!(true));
+        let paused_active = store.item(&active.id).unwrap().unwrap();
+        assert_eq!(paused_active.status, ItemStatus::Paused);
+        assert!(paused_active.paused_by_mode);
+        let still_owner_paused = store.item(&owner_paused.id).unwrap().unwrap();
+        assert_eq!(still_owner_paused.status, ItemStatus::Paused);
+        assert!(!still_owner_paused.paused_by_mode);
+
+        let res = handle_activity_post(&context, r#"{"paused":false}"#).unwrap();
+        assert_eq!(res["paused"], json!(false));
+        let resumed = store.item(&active.id).unwrap().unwrap();
+        assert_eq!(resumed.status, ItemStatus::Active);
+        assert!(!resumed.paused_by_mode);
+        assert_eq!(
+            store.item(&owner_paused.id).unwrap().unwrap().status,
+            ItemStatus::Paused,
+            "owner-paused reminder must stay paused across activity resume"
+        );
     }
 
     #[test]

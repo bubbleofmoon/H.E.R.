@@ -147,6 +147,16 @@ pub struct Item {
     /// When the item became Done or Cancelled; compaction keeps the most recently finished items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused_by_mode: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +166,8 @@ pub struct NewItem {
     pub text: String,
     pub at: i64,
     pub repeat: Repeat,
+    pub target_user_id: Option<String>,
+    pub target_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -163,6 +175,8 @@ pub struct ItemChange {
     pub text: Option<String>,
     pub at: Option<i64>,
     pub repeat: Option<Repeat>,
+    pub target_user_id: Option<Option<String>>,
+    pub target_name: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -203,6 +217,48 @@ pub struct HistoryRecord {
     pub late: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalKind {
+    Create,
+    Change,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApproval {
+    pub id: String,
+    pub kind: ApprovalKind,
+    pub conversation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<Repeat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_target_user_id: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_target_name: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingApprovalRequest {
+    Create(NewItem),
+    Change {
+        conversation: String,
+        item_id: String,
+        change: ItemChange,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Document {
@@ -215,11 +271,20 @@ struct Document {
     timer_cancels: Vec<TimerCancel>,
     #[serde(default)]
     history: Vec<HistoryRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_approvals: Vec<PendingApproval>,
 }
 
 impl Document {
     fn empty() -> Self {
-        Self { version: 1, items: Vec::new(), system_paused: Vec::new(), timer_cancels: Vec::new(), history: Vec::new() }
+        Self {
+            version: 1,
+            items: Vec::new(),
+            system_paused: Vec::new(),
+            timer_cancels: Vec::new(),
+            history: Vec::new(),
+            pending_approvals: Vec::new(),
+        }
     }
 }
 
@@ -258,6 +323,10 @@ pub struct Entry {
     actions: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     observed_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,6 +410,31 @@ fn clean_text(text: &str) -> Result<String, StoreError> {
     Ok(trimmed.to_string())
 }
 
+const MAX_TARGET_NAME_CHARS: usize = 64;
+
+fn clean_target_user_id(conversation: &str, raw: Option<&str>) -> Result<Option<String>, StoreError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !conversation.starts_with("group:") {
+        return Err(StoreError::Invalid("私聊提醒不需要指定群成员 targetUserId".into()));
+    }
+    if trimmed.len() > 20 || !trimmed.bytes().all(|b| b.is_ascii_digit()) || trimmed.starts_with('0') {
+        return Err(StoreError::Invalid("targetUserId 须为正整数账号".into()));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn clean_target_name(raw: Option<&str>) -> Result<Option<String>, StoreError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().count() > MAX_TARGET_NAME_CHARS {
+        return Err(StoreError::Invalid(format!("提醒对象名称不能超过 {MAX_TARGET_NAME_CHARS} 个字符")));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 fn check_at(at: i64, now: i64) -> Result<(), StoreError> {
     if at >= now - LATE_GRACE_MS && at <= now + MAX_AHEAD_MS {
         Ok(())
@@ -374,6 +468,7 @@ pub(crate) fn optional_time(
 fn check_her_capacity(
     config: &Value,
     items: &[Item],
+    pending_approvals: &[PendingApproval],
     conversation: &str,
 ) -> Result<(), StoreError> {
     let (mut in_conversation, mut total) = (0, 0);
@@ -383,6 +478,15 @@ fn check_her_capacity(
     {
         total += 1;
         if item.conversation == conversation {
+            in_conversation += 1;
+        }
+    }
+    for pending in pending_approvals
+        .iter()
+        .filter(|pending| pending.kind == ApprovalKind::Create)
+    {
+        total += 1;
+        if pending.conversation == conversation {
             in_conversation += 1;
         }
     }
@@ -527,6 +631,8 @@ impl ScheduleStore {
             return Err(StoreError::Invalid("会话标识无效".into()));
         }
         let text = clean_text(&new.text)?;
+        let target_user_id = clean_target_user_id(&new.conversation, new.target_user_id.as_deref())?;
+        let target_name = clean_target_name(new.target_name.as_deref())?;
         check_at(new.at, now)?;
         new.repeat.validate()?;
         let item = Item {
@@ -541,6 +647,9 @@ impl ScheduleStore {
             run_now: false,
             last_result: None,
             finished_at: None,
+            target_user_id,
+            target_name,
+            paused_by_mode: false,
         };
         let her_cfg = if item.creator == Creator::Her {
             Some(self.context.load_config_requiring_settings()?)
@@ -550,7 +659,7 @@ impl ScheduleStore {
         let stored = item.clone();
         self.update(|doc| {
             if let Some(cfg) = her_cfg.as_ref() {
-                check_her_capacity(cfg, &doc.items, &item.conversation)?;
+                check_her_capacity(cfg, &doc.items, &doc.pending_approvals, &item.conversation)?;
                 check_her_timing(cfg, Some(item.next_at), Some(item.repeat), now)?;
             }
             doc.items.push(item);
@@ -608,6 +717,14 @@ impl ScheduleStore {
                 return Err(finished_conflict());
             }
             let text = change.text.as_deref().map(clean_text).transpose()?;
+            let target_user_id = match &change.target_user_id {
+                None => None,
+                Some(raw) => Some(clean_target_user_id(&item.conversation, raw.as_deref())?),
+            };
+            let target_name = match &change.target_name {
+                None => None,
+                Some(raw) => Some(clean_target_name(raw.as_deref())?),
+            };
             if let Some(at) = change.at {
                 check_at(at, now)?;
             }
@@ -626,6 +743,12 @@ impl ScheduleStore {
             if let Some(repeat) = change.repeat {
                 item.repeat = repeat;
             }
+            if let Some(target_user_id) = target_user_id {
+                item.target_user_id = target_user_id;
+            }
+            if let Some(target_name) = target_name {
+                item.target_name = target_name;
+            }
             Ok(item.clone())
         })
     }
@@ -635,11 +758,311 @@ impl ScheduleStore {
             let item = find_mut(doc, id, None)?;
             match item.status {
                 ItemStatus::Done | ItemStatus::Cancelled => return Err(finished_conflict()),
-                ItemStatus::Active if paused => item.status = ItemStatus::Paused,
-                ItemStatus::Paused if !paused => item.status = ItemStatus::Active,
+                ItemStatus::Active if paused => {
+                    item.status = ItemStatus::Paused;
+                    item.paused_by_mode = false;
+                }
+                ItemStatus::Paused if !paused => {
+                    item.status = ItemStatus::Active;
+                    item.paused_by_mode = false;
+                }
+                ItemStatus::Paused if paused => {
+                    item.paused_by_mode = false;
+                }
                 _ => {}
             }
             Ok(item.clone())
+        })
+    }
+
+    /// Pause every active reminder on a mode exit or global pause, preserving owner-paused items.
+    pub fn pause_active_by_mode(&self) -> Result<usize, StoreError> {
+        if self
+            .context
+            .read_optional_text(RuntimeArea::Data, STORE_FILE)
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?
+            .is_none()
+        {
+            return Ok(0);
+        }
+        self.update(|doc| {
+            let mut count = 0usize;
+            for item in &mut doc.items {
+                if item.status == ItemStatus::Active {
+                    item.status = ItemStatus::Paused;
+                    item.paused_by_mode = true;
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+    }
+
+    /// Resume reminders that were paused by a mode switch or global pause, leaving owner-paused items paused.
+    pub fn resume_mode_paused(&self) -> Result<usize, StoreError> {
+        if self
+            .context
+            .read_optional_text(RuntimeArea::Data, STORE_FILE)
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?
+            .is_none()
+        {
+            return Ok(0);
+        }
+        self.update(|doc| {
+            let mut count = 0usize;
+            for item in &mut doc.items {
+                if item.status == ItemStatus::Paused && item.paused_by_mode {
+                    item.status = ItemStatus::Active;
+                    item.paused_by_mode = false;
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+    }
+
+    pub fn pending_approvals(&self) -> Result<Vec<PendingApproval>, StoreError> {
+        Ok(self.read()?.pending_approvals)
+    }
+
+    pub fn pending_approval(&self, id: &str) -> Result<Option<PendingApproval>, StoreError> {
+        Ok(self
+            .read()?
+            .pending_approvals
+            .into_iter()
+            .find(|entry| entry.id == id))
+    }
+
+    pub(crate) fn request_group_approval(
+        &self,
+        req: PendingApprovalRequest,
+        now: i64,
+    ) -> Result<PendingApproval, StoreError> {
+        let her_cfg = self.context.load_config_requiring_settings()?;
+        match req {
+            PendingApprovalRequest::Create(new) => {
+                if new.creator != Creator::Her {
+                    return Err(StoreError::Invalid("仅支持为 HER 的群聊提醒发起审批".into()));
+                }
+                if !new.conversation.starts_with("group:") || !valid_conversation(&new.conversation) {
+                    return Err(StoreError::Invalid("会话标识无效".into()));
+                }
+                let text = clean_text(&new.text)?;
+                let target_user_id =
+                    clean_target_user_id(&new.conversation, new.target_user_id.as_deref())?;
+                let target_name = clean_target_name(new.target_name.as_deref())?;
+                check_at(new.at, now)?;
+                new.repeat.validate()?;
+                check_her_timing(&her_cfg, Some(new.at), Some(new.repeat), now)?;
+                let approval = PendingApproval {
+                    id: crate::turn_ledger::mint_id("remapp-"),
+                    kind: ApprovalKind::Create,
+                    conversation: new.conversation,
+                    item_id: None,
+                    text: Some(text),
+                    at: Some(new.at),
+                    repeat: Some(new.repeat),
+                    target_user_id,
+                    clear_target_user_id: false,
+                    target_name,
+                    clear_target_name: false,
+                    created_at: now,
+                };
+                self.update(|doc| {
+                    check_her_capacity(
+                        &her_cfg,
+                        &doc.items,
+                        &doc.pending_approvals,
+                        &approval.conversation,
+                    )?;
+                    doc.pending_approvals.push(approval.clone());
+                    Ok(approval)
+                })
+            }
+            PendingApprovalRequest::Change {
+                conversation,
+                item_id,
+                change,
+            } => {
+                if !conversation.starts_with("group:") || !valid_conversation(&conversation) {
+                    return Err(StoreError::Invalid("会话标识无效".into()));
+                }
+                let text = change.text.as_deref().map(clean_text).transpose()?;
+                let (target_user_id, clear_target_user_id) = match &change.target_user_id {
+                    None => (None, false),
+                    Some(raw) => match clean_target_user_id(&conversation, raw.as_deref())? {
+                        Some(uid) => (Some(uid), false),
+                        None => (None, true),
+                    },
+                };
+                let (target_name, clear_target_name) = match &change.target_name {
+                    None => (None, false),
+                    Some(raw) => match clean_target_name(raw.as_deref())? {
+                        Some(name) => (Some(name), false),
+                        None => (None, true),
+                    },
+                };
+                if let Some(at) = change.at {
+                    check_at(at, now)?;
+                }
+                if let Some(repeat) = change.repeat {
+                    repeat.validate()?;
+                }
+                if change.at.is_some() || change.repeat.is_some() {
+                    check_her_timing(&her_cfg, change.at, change.repeat, now)?;
+                }
+                let approval = PendingApproval {
+                    id: crate::turn_ledger::mint_id("remapp-"),
+                    kind: ApprovalKind::Change,
+                    conversation: conversation.clone(),
+                    item_id: Some(item_id.clone()),
+                    text,
+                    at: change.at,
+                    repeat: change.repeat,
+                    target_user_id,
+                    clear_target_user_id,
+                    target_name,
+                    clear_target_name,
+                    created_at: now,
+                };
+                self.update(|doc| {
+                    let item = find_mut(doc, &item_id, Some(&conversation))?;
+                    if is_finished(item.status) {
+                        return Err(finished_conflict());
+                    }
+                    doc.pending_approvals.push(approval.clone());
+                    Ok(approval)
+                })
+            }
+        }
+    }
+
+    pub fn approve_group_approval(
+        &self,
+        id: &str,
+        paused_by_mode: bool,
+        now: i64,
+    ) -> Result<(PendingApproval, Item), StoreError> {
+        let her_cfg = self.context.load_config_requiring_settings()?;
+        self.update(|doc| {
+            let pos = doc
+                .pending_approvals
+                .iter()
+                .position(|entry| entry.id == id)
+                .ok_or(StoreError::NotFound)?;
+            let approval = doc.pending_approvals.remove(pos);
+            if approval.at.is_some_and(|at| at > now + MAX_AHEAD_MS) {
+                return Err(StoreError::Invalid("提醒时间必须在现在起一年之内".into()));
+            }
+            if let Some(repeat) = approval.repeat {
+                repeat.validate()?;
+            }
+            check_her_timing(&her_cfg, approval.at, approval.repeat, now)?;
+            let item = match approval.kind {
+                ApprovalKind::Create => {
+                    check_her_capacity(
+                        &her_cfg,
+                        &doc.items,
+                        &doc.pending_approvals,
+                        &approval.conversation,
+                    )?;
+                    let text = approval
+                        .text
+                        .as_deref()
+                        .ok_or_else(|| StoreError::Invalid("提醒内容不能为空".into()))?;
+                    let at = approval
+                        .at
+                        .ok_or_else(|| StoreError::Invalid("请提供提醒时间".into()))?;
+                    let item = Item {
+                        id: crate::turn_ledger::mint_id("rem-"),
+                        creator: Creator::Her,
+                        conversation: approval.conversation.clone(),
+                        text: clean_text(text)?,
+                        next_at: at,
+                        repeat: approval.repeat.unwrap_or(Repeat::Once),
+                        status: if paused_by_mode {
+                            ItemStatus::Paused
+                        } else {
+                            ItemStatus::Active
+                        },
+                        created_at: now,
+                        run_now: false,
+                        last_result: None,
+                        finished_at: None,
+                        target_user_id: approval.target_user_id.clone(),
+                        target_name: approval.target_name.clone(),
+                        paused_by_mode,
+                    };
+                    doc.items.push(item.clone());
+                    item
+                }
+                ApprovalKind::Change => {
+                    let item_id = approval
+                        .item_id
+                        .as_deref()
+                        .ok_or(StoreError::NotFound)?;
+                    let item = find_mut(doc, item_id, Some(&approval.conversation))?;
+                    if is_finished(item.status) {
+                        return Err(finished_conflict());
+                    }
+                    if let Some(text) = &approval.text {
+                        item.text = clean_text(text)?;
+                    }
+                    if let Some(at) = approval.at {
+                        item.next_at = at;
+                    }
+                    if let Some(repeat) = approval.repeat {
+                        item.repeat = repeat;
+                    }
+                    if approval.clear_target_user_id {
+                        item.target_user_id = None;
+                    } else if let Some(uid) = &approval.target_user_id {
+                        item.target_user_id = Some(uid.clone());
+                    }
+                    if approval.clear_target_name {
+                        item.target_name = None;
+                    } else if let Some(name) = &approval.target_name {
+                        item.target_name = Some(name.clone());
+                    }
+                    item.clone()
+                }
+            };
+            Ok((approval, item))
+        })
+    }
+
+    pub fn deny_group_approval(&self, id: &str, now: i64) -> Result<PendingApproval, StoreError> {
+        self.update(|doc| {
+            let pos = doc
+                .pending_approvals
+                .iter()
+                .position(|entry| entry.id == id)
+                .ok_or(StoreError::NotFound)?;
+            let approval = doc.pending_approvals.remove(pos);
+            doc.history.push(HistoryRecord {
+                at: now,
+                id: approval.id.clone(),
+                conversation: approval.conversation.clone(),
+                summary: "已拒绝群聊提醒审批".into(),
+                late: false,
+            });
+            Ok(approval)
+        })
+    }
+
+    pub fn retire_pending_approvals(&self) -> Result<usize, StoreError> {
+        if self
+            .context
+            .read_optional_text(RuntimeArea::Data, STORE_FILE)
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?
+            .is_none()
+        {
+            return Ok(0);
+        }
+        self.update(|doc| {
+            let count = doc.pending_approvals.len();
+            doc.pending_approvals.clear();
+            Ok(count)
         })
     }
 
@@ -865,6 +1288,8 @@ impl ScheduleStore {
                 last_result: job.last_result.clone(),
                 actions,
                 observed_at: None,
+                target_user_id: None,
+                target_name: None,
             });
         }
         for item in doc.items.iter().filter(|item| matches!(item.status, ItemStatus::Active | ItemStatus::Paused)) {
@@ -889,6 +1314,37 @@ impl ScheduleStore {
                 last_result: item.last_result.clone(),
                 actions: vec![if paused { "resume" } else { "pause" }, "edit", "cancel", "run"],
                 observed_at: None,
+                target_user_id: item.target_user_id.clone(),
+                target_name: item.target_name.clone(),
+            });
+        }
+        for approval in &doc.pending_approvals {
+            let action = match approval.kind {
+                ApprovalKind::Create => approval.text.clone().unwrap_or_default(),
+                ApprovalKind::Change => {
+                    let target = approval.item_id.as_deref().unwrap_or("");
+                    let text = approval.text.as_deref().unwrap_or("（修改时间/重复/对象）");
+                    format!("修改 {target}：{text}")
+                }
+            };
+            entries.push(Entry {
+                id: format!("approval:{}", approval.id),
+                kind: "reminderApproval",
+                creator: Creator::Her,
+                conversation: Some(approval.conversation.clone()),
+                next_run_at: approval.at,
+                repeat: approval
+                    .repeat
+                    .map(|r| r.describe())
+                    .unwrap_or_else(|| "不变".to_string()),
+                action,
+                status: "pending",
+                created_at: Some(approval.created_at),
+                last_result: None,
+                actions: vec!["approve", "deny"],
+                observed_at: None,
+                target_user_id: approval.target_user_id.clone(),
+                target_name: approval.target_name.clone(),
             });
         }
         let (published_at, timers) = self.timers();
@@ -916,6 +1372,8 @@ impl ScheduleStore {
                 last_result: None,
                 actions,
                 observed_at: Some(published_at),
+                target_user_id: None,
+                target_name: None,
             });
         }
         entries.sort_by_key(|entry| (entry.next_run_at.is_none(), entry.next_run_at));
@@ -957,6 +1415,159 @@ fn reminder_prompt_text(text: &str) -> String {
         .replace('】', "〕")
 }
 
+pub(crate) fn format_pending_approval_summary(
+    cfg: &Value,
+    approval: &PendingApproval,
+) -> String {
+    let zone = crate::local_time::configured_zone(cfg);
+    let mut lines = Vec::new();
+    match approval.kind {
+        ApprovalKind::Create => {
+            lines.push(format!("🔔 请求在 {} 创建群聊提醒：", approval.conversation));
+        }
+        ApprovalKind::Change => {
+            lines.push(format!(
+                "🔔 请求修改 {} 的群聊提醒（{}）：",
+                approval.conversation,
+                approval.item_id.as_deref().unwrap_or("")
+            ));
+        }
+    }
+    if let Some(at) = approval.at {
+        let local = crate::local_time::at(at, &zone);
+        lines.push(format!(
+            "时间：{}（{}）",
+            crate::local_time::display(&local),
+            crate::local_time::label(&local)
+        ));
+    }
+    if let Some(repeat) = approval.repeat {
+        lines.push(format!("重复：{}", repeat.describe()));
+    }
+    match (
+        approval.target_name.as_deref(),
+        approval.target_user_id.as_deref(),
+    ) {
+        (Some(name), Some(uid)) => lines.push(format!("对象：{name}（QQ {uid}）")),
+        (Some(name), None) => lines.push(format!("对象：{name}")),
+        (None, Some(uid)) => lines.push(format!("对象：QQ {uid}")),
+        (None, None) => {}
+    }
+    if let Some(text) = approval.text.as_deref() {
+        lines.push(format!("内容：{text}"));
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn reminders_paused_by_mode(context: &RuntimeContext) -> bool {
+    !crate::social_state::mode(context).supports_reminders()
+        || crate::conversation_state::ConversationState::for_runtime(context)
+            .read_optional_document()
+            .map(|doc| doc.paused())
+            .unwrap_or(false)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OwnerApprovalOutcome {
+    NotCommand,
+    Reply(String),
+    DeferToClosedAgent,
+}
+
+pub(crate) fn is_approval_command(plain: &str) -> bool {
+    plain
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("/approve") || w.eq_ignore_ascii_case("/deny"))
+}
+
+/// Resolve an owner-private `/approve <id>` or `/deny <id>` command against pending group
+/// reminder approvals across all modes, deferring to `ClosedAgent` mailbox when no group
+/// reminder matches in `closed-agent` mode.
+pub(crate) fn resolve_owner_approval_command(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    sender: &str,
+    plain: &str,
+) -> OwnerApprovalOutcome {
+    if !crate::config::owner_id(cfg)
+        .is_some_and(|id| id.matches_conversation(key) && id.matches_sender(sender))
+    {
+        return OwnerApprovalOutcome::NotCommand;
+    }
+    let mut words = plain.split_whitespace();
+    let approve = match words.next() {
+        Some(w) if w.eq_ignore_ascii_case("/approve") => true,
+        Some(w) if w.eq_ignore_ascii_case("/deny") => false,
+        _ => return OwnerApprovalOutcome::NotCommand,
+    };
+    let id = words.next();
+    let extra = words.next();
+    let mode = crate::social_state::mode(context);
+    let Some(id) = id.filter(|_| extra.is_none()) else {
+        if mode == crate::config::Mode::ClosedAgent {
+            return OwnerApprovalOutcome::DeferToClosedAgent;
+        }
+        return match ScheduleStore::new(context).pending_approvals() {
+            Ok(list) if list.len() == 1 => OwnerApprovalOutcome::Reply(format!(
+                "回复 /approve {} 或 /deny {}",
+                list[0].id, list[0].id
+            )),
+            Ok(list) if !list.is_empty() => {
+                let ids = list.iter().map(|a| a.id.as_str()).collect::<Vec<_>>().join("、");
+                OwnerApprovalOutcome::Reply(format!(
+                    "待审批群聊提醒：{ids}\n回复 /approve <编号> 或 /deny <编号>"
+                ))
+            }
+            _ => OwnerApprovalOutcome::Reply("没有待处理的请求。".to_string()),
+        };
+    };
+    let Ok(_gate) = crate::social_state::acquire_config_gate(context) else {
+        return OwnerApprovalOutcome::Reply("⚠️ 系统繁忙，请稍后再试。".to_string());
+    };
+    let Ok(latest) = context.load_config() else {
+        return OwnerApprovalOutcome::Reply("⚠️ 配置不可用，请稍后再试。".to_string());
+    };
+    if !crate::config::owner_id(&latest)
+        .is_some_and(|owner| owner.matches_conversation(key) && owner.matches_sender(sender))
+    {
+        return OwnerApprovalOutcome::NotCommand;
+    }
+    let store = ScheduleStore::new(context);
+    match store.pending_approval(id) {
+        Ok(Some(_)) => {
+            let now = crate::parity_clock::now_ms();
+            if approve {
+                let paused_by_mode = reminders_paused_by_mode(context);
+                match store.approve_group_approval(id, paused_by_mode, now) {
+                    Ok((approval, item)) => OwnerApprovalOutcome::Reply(format!(
+                        "已批准群聊提醒（{}）：{}「{}」",
+                        approval.id, item.conversation, item.text
+                    )),
+                    Err(err) => OwnerApprovalOutcome::Reply(format!("批准失败：{}", err.message())),
+                }
+            } else {
+                match store.deny_group_approval(id, now) {
+                    Ok(approval) => OwnerApprovalOutcome::Reply(format!(
+                        "已拒绝群聊提醒申请（{}）：{}",
+                        approval.id, approval.conversation
+                    )),
+                    Err(err) => OwnerApprovalOutcome::Reply(format!("拒绝失败：{}", err.message())),
+                }
+            }
+        }
+        Ok(None) => {
+            if crate::social_state::mode(context) == crate::config::Mode::ClosedAgent {
+                OwnerApprovalOutcome::DeferToClosedAgent
+            } else {
+                OwnerApprovalOutcome::Reply("没有待处理的请求。".to_string())
+            }
+        }
+        Err(err) => OwnerApprovalOutcome::Reply(format!("暂时无法读取待审批列表：{}", err.message())),
+    }
+}
+
 /// The model-facing line for a reminder wake: the reminder text, or a note that it was cancelled or deleted.
 /// Empty for other reasons and when the store cannot be read.
 #[cfg(test)]
@@ -975,7 +1586,25 @@ pub(crate) fn reminder_line_for_model(context: &RuntimeContext, reason: &str, vi
                 Creator::Her => ("你自己", reminder_prompt_text(&item.text)),
                 Creator::System => ("系统", item.text),
             };
-            format!("【提醒内容】{}\n（由{label}设置）\n\n", crate::model_view::strip_from_model_text(&text, view))
+            let target = match (
+                item.target_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                item.target_user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(name), Some(uid)) => {
+                    let safe_name = crate::model_view::strip_from_model_text(&reminder_prompt_text(name), view);
+                    format!("\n提醒对象：{safe_name}（atUserId={uid}）")
+                }
+                (Some(name), None) => {
+                    let safe_name = crate::model_view::strip_from_model_text(&reminder_prompt_text(name), view);
+                    format!("\n提醒对象：{safe_name}")
+                }
+                (None, Some(uid)) => format!("\n提醒对象：atUserId={uid}"),
+                (None, None) => String::new(),
+            };
+            format!(
+                "【提醒内容】{}{target}\n（由{label}设置）\n\n",
+                crate::model_view::strip_from_model_text(&text, view)
+            )
         }
         Ok(_) => REMINDER_GONE.to_string(),
         Err(_) => String::new(),
@@ -1022,7 +1651,15 @@ mod tests {
     }
 
     fn owner(conversation: &str, text: &str, at: i64, repeat: Repeat) -> NewItem {
-        NewItem { creator: Creator::Owner, conversation: conversation.into(), text: text.into(), at, repeat }
+        NewItem {
+            creator: Creator::Owner,
+            conversation: conversation.into(),
+            text: text.into(),
+            at,
+            repeat,
+            target_user_id: None,
+            target_name: None,
+        }
     }
 
     fn her_reminder(conversation: &str) -> NewItem {
@@ -1308,6 +1945,8 @@ mod tests {
                     text: "记得回".into(),
                     at: NOW + 60_000,
                     repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
                 },
                 NOW,
             )
@@ -1381,11 +2020,11 @@ mod tests {
         let item = store.create(owner("group:9", "喝水", at, Repeat::Every { minutes: 60 }), NOW).unwrap();
         assert!(matches!(store.update_item("rem-missing", ItemChange::default(), NOW), Err(StoreError::NotFound)));
         let edited = store
-            .update_item(&item.id, ItemChange { text: Some("  多喝水 ".into()), at: Some(at + 60_000), repeat: None }, NOW)
+            .update_item(&item.id, ItemChange { text: Some("  多喝水 ".into()), at: Some(at + 60_000), ..ItemChange::default() }, NOW)
             .unwrap();
         assert_eq!(edited.text, "多喝水");
         assert_eq!(edited.next_at, at + 60_000);
-        let refused = store.update_item(&item.id, ItemChange { text: Some("改".into()), at: Some(NOW + MAX_AHEAD_MS + 1), repeat: None }, NOW);
+        let refused = store.update_item(&item.id, ItemChange { text: Some("改".into()), at: Some(NOW + MAX_AHEAD_MS + 1), ..ItemChange::default() }, NOW);
         assert!(matches!(refused, Err(StoreError::Invalid(_))));
         assert_eq!(store.item(&item.id).unwrap().unwrap().text, "多喝水", "a refused edit changes nothing");
 
@@ -1535,7 +2174,8 @@ mod tests {
 
     fn finished_item(id: &str, created_at: i64, finished_at: i64) -> Item {
         Item { id: id.into(), creator: Creator::Owner, conversation: "group:2".into(), text: "旧".into(), next_at: created_at,
-            repeat: Repeat::Once, status: ItemStatus::Cancelled, created_at, run_now: false, last_result: None, finished_at: Some(finished_at) }
+            repeat: Repeat::Once, status: ItemStatus::Cancelled, created_at, run_now: false, last_result: None, finished_at: Some(finished_at),
+            target_user_id: None, target_name: None, paused_by_mode: false }
     }
 
     #[test]
@@ -1545,7 +2185,8 @@ mod tests {
         let mut doc = Document::empty();
         // The oldest item by creation: a reminder set far ahead. More than the cap of newer items finish before it fires.
         doc.items.push(Item { id: "rem-ahead".into(), creator: Creator::Owner, conversation: "group:1".into(), text: "半年后的提醒".into(),
-            next_at: NOW + 180 * DAY, repeat: Repeat::Once, status: ItemStatus::Active, created_at: NOW, run_now: false, last_result: None, finished_at: None });
+            next_at: NOW + 180 * DAY, repeat: Repeat::Once, status: ItemStatus::Active, created_at: NOW, run_now: false, last_result: None, finished_at: None,
+            target_user_id: None, target_name: None, paused_by_mode: false });
         // Finished more than a day ago on the real clock, so they are droppable; the earliest finish is rem-f0.
         let real = crate::parity_clock::now_ms() as i64;
         for index in 0..FINISHED_ITEM_CAP + 5 {
@@ -1649,7 +2290,7 @@ mod tests {
         let at = NOW + 60_000;
         let by_owner = store.create(owner("group:1", "喝水", at, Repeat::Once), NOW).unwrap();
         let by_her = store
-            .create(NewItem { creator: Creator::Her, conversation: "private:7001".into(), text: "问候".into(), at, repeat: Repeat::Once }, NOW)
+            .create(NewItem { creator: Creator::Her, conversation: "private:7001".into(), text: "问候".into(), at, repeat: Repeat::Once, target_user_id: None, target_name: None }, NOW)
             .unwrap();
 
         assert_eq!(reminder_line(&context, &format!("reminder:{}", by_owner.id)), "【提醒内容】喝水\n（由管理员设置）\n\n");
@@ -1667,5 +2308,74 @@ mod tests {
     #[test]
     fn t45_f40_upstream_check_is_not_pausable() {
         assert!(!PAUSABLE_JOBS.contains(&"upstream-check"));
+    }
+
+    #[test]
+    fn group_target_validation_redaction_delayed_approval_and_retirement() {
+        let fixture = Fixture::new();
+        let context = fixture.context();
+        let store = ScheduleStore::new(&context);
+
+        let private_with_target = NewItem {
+            creator: Creator::Her,
+            conversation: "private:7001".into(),
+            text: "私聊不能艾特".into(),
+            at: NOW + 60_000,
+            repeat: Repeat::Once,
+            target_user_id: Some("1001".into()),
+            target_name: Some("小明".into()),
+        };
+        assert!(
+            matches!(store.create(private_with_target, NOW), Err(StoreError::Invalid(_))),
+            "private reminder must reject targetUserId"
+        );
+
+        let group_req = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:420042".into(),
+                    text: "喊 SECRET 交周报".into(),
+                    at: NOW + 60_000,
+                    repeat: Repeat::Once,
+                    target_user_id: Some("1001".into()),
+                    target_name: Some("SECRET小名".into()),
+                }),
+                NOW,
+            )
+            .unwrap();
+
+        // Approve long after `at` passed (> LATE_GRACE_MS); must still activate and fire once late.
+        let delayed_now = NOW + LATE_GRACE_MS + 120_000;
+        let (_, item) = store.approve_group_approval(&group_req.id, false, delayed_now).unwrap();
+        let view = serde_json::json!({"socialV2":{"context":{"stripFromModelText":["SECRET"]}}});
+        let rendered = reminder_line_for_model(&context, &format!("reminder:{}", item.id), &view);
+        assert!(!rendered.contains("SECRET"), "targetName and text must both be redacted in single pass: {rendered}");
+        assert!(rendered.contains("【已隐藏】"), "{rendered}");
+        assert!(rendered.contains("atUserId=1001"), "{rendered}");
+
+        let claimed = store.claim_due(delayed_now, &jiff::tz::TimeZone::UTC, |_| true).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, item.id);
+        assert!(claimed[0].last_result.as_ref().is_some_and(|r| r.late));
+
+        let extra_req = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:420042".into(),
+                    text: "待撤销请求".into(),
+                    at: delayed_now + 60_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                }),
+                delayed_now,
+            )
+            .unwrap();
+        assert_eq!(store.pending_approvals().unwrap().len(), 1);
+        assert!(store.pending_approval(&extra_req.id).unwrap().is_some());
+        assert_eq!(store.retire_pending_approvals().unwrap(), 1);
+        assert!(store.pending_approvals().unwrap().is_empty());
     }
 }

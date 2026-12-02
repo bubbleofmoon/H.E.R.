@@ -617,11 +617,19 @@ fn put(map: &mut Map<String, Value>, key: &str, value: Option<&Value>) {
 }
 
 /// Reserved2 CLI drafts share the authenticated QQ send endpoint.
-pub(crate) fn send_reserved2_reply(
-    context: &RuntimeContext, key: &str, token: &str, text: &str,
+pub(crate) fn send_reserved2_reply_with_at(
+    context: &RuntimeContext,
+    key: &str,
+    token: &str,
+    text: &str,
+    at_user_id: Option<i64>,
 ) -> Result<(u16, Value), ApiFailure> {
+    let mut body = json!({"key": key, "messages": [text]});
+    if let Some(uid) = at_user_id.filter(|&uid| uid > 0 && key.starts_with("group:")) {
+        body["atUserId"] = json!(uid);
+    }
     Api { context, filter_reads: false }.response(
-        ApiCall::post("/api/socialV2/send-message", json!({"key":key,"messages":[text]}))
+        ApiCall::post("/api/socialV2/send-message", body)
             .token(token).timeout(300_000).connect_timeout(1000),
         true,
     )
@@ -796,6 +804,9 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
             } else {
                 body.insert("message".to_string(), Value::String(message));
                 put(&mut body, "replyToMessageId", args.get("replyToMessageId"));
+            }
+            if name != "qq_send_private_message" {
+                put(&mut body, "atUserId", args.get("atUserId").filter(|v| !v.is_null()));
             }
             if truthy(args.get("token")) {
                 body.insert("token".to_string(), args["token"].clone());

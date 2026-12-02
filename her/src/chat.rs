@@ -141,6 +141,41 @@ pub fn is_update_command(plain: &str) -> bool {
         }
 }
 
+pub(crate) fn send_owner_approval_reply(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    uid_str: &str,
+    reply: &str,
+) {
+    let Ok(ob) = onebot_of(context, cfg) else {
+        return;
+    };
+    let guard = || {
+        let latest = context.load_config().map_err(str::to_string)?;
+        if crate::config::owner_id(&latest)
+            .is_some_and(|owner| owner.matches_conversation(key) && owner.matches_sender(uid_str))
+        {
+            Ok(())
+        } else {
+            Err("administrator changed".into())
+        }
+    };
+    let report = send_recorded(
+        context,
+        &ob,
+        key,
+        "chat",
+        "group-reminder-approval",
+        reply,
+        0,
+        &guard,
+    );
+    if let Some(err) = report.error {
+        println!("[schedule] {key} 审批回复发送失败：{err}");
+    }
+}
+
 pub fn handle_update_command(
     context: &RuntimeContext,
     key: &str,
@@ -1060,6 +1095,25 @@ impl Hub {
         }
         let sender_str = inb.user_id.to_string();
         let is_owner = crate::config::owner_id(cfg).is_some_and(|id| id.matches_sender(&sender_str));
+        if is_owner && inb.kind == "private" && crate::schedule::is_approval_command(&plain) {
+            let ctx = self.context.clone();
+            let cfg_copy = cfg.clone();
+            let key_copy = key.clone();
+            let sender_copy = sender_str.clone();
+            let plain_copy = plain.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::schedule::resolve_owner_approval_command(
+                    &ctx, &cfg_copy, &key_copy, &sender_copy, &plain_copy,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if let crate::schedule::OwnerApprovalOutcome::Reply(reply) = outcome {
+                self.say(cfg, &key, &reply);
+                self.settle(inbound_key).await?;
+                return Ok(Outcome::Done);
+            }
+        }
         if is_owner
             && !plain.is_empty()
             && crate::social_state::mode(&self.context) == crate::config::Mode::ClosedAgent
@@ -1940,5 +1994,100 @@ mod tests {
             rendered,
             "prefix-【已隐藏】\n\nsender-【已隐藏】：body-【已隐藏】\nsuffix-【已隐藏】"
         );
+    }
+
+    #[test]
+    fn owner_private_approval_command_resolves_and_ignores_stray_or_group() {
+        use crate::schedule::{
+            Creator, NewItem, OwnerApprovalOutcome, PendingApprovalRequest, Repeat, ScheduleStore,
+            is_approval_command, resolve_owner_approval_command,
+        };
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-t34-chat-approve-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"consoleToken":"fixture-token","ownerQQ":8808,"allow":{"groups":[42]}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let cfg = context.load_config().unwrap();
+        let store = ScheduleStore::new(&context);
+        let now = crate::parity_clock::now_ms();
+        let req_a = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:42".into(),
+                    text: "聊天模式群审批".into(),
+                    at: now + 3_600_000,
+                    repeat: Repeat::Once,
+                    target_user_id: Some("1001".into()),
+                    target_name: Some("小明".into()),
+                }),
+                now,
+            )
+            .unwrap();
+        let req_b = store
+            .request_group_approval(
+                PendingApprovalRequest::Create(NewItem {
+                    creator: Creator::Her,
+                    conversation: "group:42".into(),
+                    text: "拒绝审批".into(),
+                    at: now + 7_200_000,
+                    repeat: Repeat::Once,
+                    target_user_id: None,
+                    target_name: None,
+                }),
+                now,
+            )
+            .unwrap();
+
+        assert!(is_approval_command(&format!("/approve {}", req_a.id)));
+        assert_eq!(
+            resolve_owner_approval_command(&context, &cfg, "group:42", "8808", &format!("/approve {}", req_a.id)),
+            OwnerApprovalOutcome::NotCommand,
+            "group conversation must not resolve owner approval command"
+        );
+        assert_eq!(
+            resolve_owner_approval_command(&context, &cfg, "private:8808", "9999", &format!("/approve {}", req_a.id)),
+            OwnerApprovalOutcome::NotCommand,
+            "non-owner sender must not resolve owner approval command"
+        );
+        let stray = resolve_owner_approval_command(&context, &cfg, "private:8808", "8808", "/approve remapp-missing");
+        assert!(matches!(stray, OwnerApprovalOutcome::Reply(ref msg) if msg.contains("没有待处理的请求")), "{stray:?}");
+
+        let approved = resolve_owner_approval_command(
+            &context,
+            &cfg,
+            "private:8808",
+            "8808",
+            &format!("/approve {}", req_a.id),
+        );
+        assert!(matches!(approved, OwnerApprovalOutcome::Reply(ref msg) if msg.contains("已批准群聊提醒")), "{approved:?}");
+        assert_eq!(store.items().unwrap().len(), 1);
+
+        let denied = resolve_owner_approval_command(
+            &context,
+            &cfg,
+            "private:8808",
+            "8808",
+            &format!("/deny {}", req_b.id),
+        );
+        assert!(matches!(denied, OwnerApprovalOutcome::Reply(ref msg) if msg.contains("已拒绝群聊提醒")), "{denied:?}");
+        assert!(store.pending_approvals().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
