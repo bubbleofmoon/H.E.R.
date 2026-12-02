@@ -15,6 +15,8 @@ pub(super) struct EvidenceMessage {
     pub person_id: String,
     pub speaker: String,
     pub raw_text: String,
+    pub time_ms: Option<i64>,
+    pub message_id: Option<String>,
 }
 
 pub(super) enum MessageLookup {
@@ -267,11 +269,15 @@ fn social(context: &RuntimeContext, key: &str, cursor: DigestCursor, max_chars: 
         let rendered = (!text.is_empty() && (own || !is_command(plain, owner))).then(|| line(view, seq.filter(|_| !own), speaker, &text));
         let ev = if let (false, Some(seq), true) = (own, seq, rendered.is_some()) {
             let person_id = scalar_id(&m["userId"]).unwrap_or_else(|| speaker.to_string());
+            let time_ms = m["time"].as_i64();
+            let message_id = m["messageId"].as_str().map(str::to_string);
             Some(EvidenceMessage {
                 seq,
                 person_id,
                 speaker: speaker.to_string(),
                 raw_text: text,
+                time_ms,
+                message_id,
             })
         } else {
             None
@@ -387,6 +393,8 @@ fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCurso
                 person_id,
                 speaker,
                 raw_text,
+                time_ms: Some(received_ms),
+                message_id: None,
             });
         }
         if first == 0 { first = seq; }

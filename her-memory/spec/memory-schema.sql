@@ -1,5 +1,6 @@
 -- Schema v1 (frozen). Subsequent versions (v2 digest_cursor, v3 memory_provenance,
--- v4 memory_embedding_cache, v5 impression_cards/impression_card_versions/impression_card_evidence/digest_token_usage)
+-- v4 memory_embedding_cache, v5 impression_cards/impression_card_versions/impression_card_evidence/digest_token_usage,
+-- v6 dated_events)
 -- are applied in single-transaction migrations in her-memory/src/lib.rs.
 
 PRAGMA journal_mode = WAL;

@@ -84,7 +84,9 @@ static CHAT_SETTINGS_LIMITER: LazyLock<
 use crate::console::Request;
 use crate::console_auth::{credential_digest, digests_equal, ConsoleAuthority};
 use crate::social_state as authority;
-use crate::memory::{ForgetError, MemoryStore, NewMemory, VerifiedMessage};
+use crate::memory::{
+    EventSourceLink, ForgetError, MemoryStore, NewDatedEvent, NewMemory, VerifiedMessage,
+};
 use crate::runtime::RuntimeContext;
 
 /// The MCP memory tools use the same authorization and mutations as the HTTP surface.
@@ -130,6 +132,26 @@ struct VerifiedWrite {
 
 pub(crate) struct PreparedMemoryOp(MemoryOpKind);
 
+struct MemoryWriteOp {
+    key: String,
+    owner_type: String,
+    scope: Option<String>,
+    kind: String,
+    subject: Option<String>,
+    content: String,
+    tags: Option<String>,
+    source: String,
+    importance: f64,
+    supersedes: Option<i64>,
+    verified: Option<VerifiedWrite>,
+    enforce_attribution: bool,
+    is_owner_conv: bool,
+    occurred_at: Option<String>,
+    default_occurred_at: String,
+    participants: Vec<String>,
+    sources: Vec<EventSourceLink>,
+}
+
 enum MemoryOpKind {
     Acl {
         action: Option<AclAction>,
@@ -143,20 +165,7 @@ enum MemoryOpKind {
         id: i64,
         archived: bool,
     },
-    Write {
-        key: String,
-        owner_type: String,
-        scope: Option<String>,
-        kind: String,
-        subject: Option<String>,
-        content: String,
-        tags: Option<String>,
-        source: String,
-        importance: f64,
-        supersedes: Option<i64>,
-        verified: Option<VerifiedWrite>,
-        enforce_attribution: bool,
-    },
+    Write(Box<MemoryWriteOp>),
     History {
         key: String,
         id: i64,
@@ -527,20 +536,42 @@ fn parse_and_authorize(
             if !is_owner_conv && enforce_attribution && (owner_type != "session" || scope.as_deref() == Some("private")) {
                 return Err((403, "群聊或非管理员对话无权改写管理员或私聊记忆".to_string()));
             }
-            Ok(Err(PreparedMemoryOp(MemoryOpKind::Write {
-                key,
-                owner_type,
-                scope,
-                kind,
-                subject,
-                content,
-                tags,
-                source,
-                importance,
-                supersedes,
-                verified,
-                enforce_attribution,
-            })))
+            let occurred_at = b
+                .get("occurredAt")
+                .or_else(|| b.get("occurred_at"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(64).collect());
+            let default_occurred_at = crate::local_time::at(
+                authority::now_ms(),
+                &crate::local_time::configured_zone(cfg),
+            )
+            .date()
+            .to_string();
+            let participants = parse_event_participants(b.get("participants"));
+            let sources = parse_event_sources(&key, b.get("sources"));
+            Ok(Err(PreparedMemoryOp(MemoryOpKind::Write(Box::new(
+                MemoryWriteOp {
+                    key,
+                    owner_type,
+                    scope,
+                    kind,
+                    subject,
+                    content,
+                    tags,
+                    source,
+                    importance,
+                    supersedes,
+                    verified,
+                    enforce_attribution,
+                    is_owner_conv,
+                    occurred_at,
+                    default_occurred_at,
+                    participants,
+                    sources,
+                },
+            )))))
         }
         "history" => {
             let id = b.get("id").and_then(Value::as_i64).filter(|id| *id > 0)
@@ -587,6 +618,73 @@ fn parse_and_authorize(
     }
 }
 
+fn parse_event_participants(value: Option<&Value>) -> Vec<String> {
+    let mut participants = Vec::new();
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return participants;
+    };
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .map(str::to_string)
+            .or_else(|| item.as_i64().map(|n| n.to_string()))
+            .unwrap_or_default();
+        let s: String = s.chars().take(64).collect();
+        if !s.is_empty() && !participants.contains(&s) {
+            participants.push(s);
+            if participants.len() >= 20 {
+                break;
+            }
+        }
+    }
+    participants
+}
+
+fn parse_event_sources(key: &str, value: Option<&Value>) -> Vec<EventSourceLink> {
+    let mut sources = Vec::new();
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return sources;
+    };
+    for item in arr.iter().take(20) {
+        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            sources.push(EventSourceLink {
+                conversation: key.to_string(),
+                message_seq: None,
+                message_id: Some(s.chars().take(128).collect()),
+                quote: None,
+            });
+        } else if let Some(obj) = item.as_object() {
+            let message_seq = obj
+                .get("messageSeq")
+                .or_else(|| obj.get("seq"))
+                .and_then(Value::as_i64)
+                .filter(|seq| *seq > 0);
+            let message_id = obj
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(128).collect());
+            let quote = obj
+                .get("quote")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(240).collect());
+            if message_seq.is_some() || message_id.is_some() || quote.is_some() {
+                sources.push(EventSourceLink {
+                    conversation: key.to_string(),
+                    message_seq,
+                    message_id,
+                    quote,
+                });
+            }
+        }
+    }
+    sources
+}
+
 fn parse_acl_op(action: Option<AclAction>, b: &Value) -> PreparedMemoryOp {
     PreparedMemoryOp(MemoryOpKind::Acl {
         action,
@@ -624,11 +722,47 @@ fn execute_memory_op(
             let changed = store.admin().archive(id, archived, "console").map_err(|e| (500, e.to_string()))?;
             Ok(json!({"ok":true,"changed":changed,"id":id,"archived":archived}))
         }
-        MemoryOpKind::Write {
-            key, owner_type, scope, kind, subject, content, tags, source, importance, supersedes, verified, enforce_attribution,
-        } => {
+        MemoryOpKind::Write(write_op) => {
+            let MemoryWriteOp {
+                key,
+                owner_type,
+                scope,
+                kind,
+                subject,
+                content,
+                tags,
+                source,
+                importance,
+                supersedes,
+                verified,
+                enforce_attribution,
+                is_owner_conv,
+                occurred_at,
+                default_occurred_at,
+                participants,
+                mut sources,
+            } = *write_op;
             let reader = store.for_reader(&key);
             let write_failed = |error| (500, format!("写入记忆失败：{}", crate::memory::search_error_message(&error)));
+            let verified_provenance = if verified.is_some() {
+                if is_owner_conv || !enforce_attribution {
+                    "fact"
+                } else {
+                    "inference"
+                }
+            } else {
+                "inference"
+            };
+            if let Some(v) = &verified {
+                if sources.is_empty() {
+                    sources.push(EventSourceLink {
+                        conversation: key.clone(),
+                        message_seq: Some(v.position.1),
+                        message_id: Some(v.id.clone()),
+                        quote: Some(v.text.clone()),
+                    });
+                }
+            }
             let out = if let Some(v) = verified {
                 let message = VerifiedMessage {
                     id: &v.id,
@@ -650,15 +784,38 @@ fn execute_memory_op(
                     importance,
                 }).map_err(write_failed)?
             };
+            let event_id = if kind == "event" {
+                let occurred = occurred_at.as_deref().unwrap_or(&default_occurred_at);
+                let saved_at = authority::now_ms();
+                Some(
+                    reader
+                        .write_dated_event(&NewDatedEvent {
+                            occurred_at: occurred,
+                            saved_at: Some(saved_at),
+                            participants: &participants,
+                            summary: &content,
+                            sources: &sources,
+                            provenance: verified_provenance,
+                            source_kind: "live_note",
+                        })
+                        .map_err(write_failed)?,
+                )
+            } else {
+                None
+            };
             use sha1::{Digest, Sha1};
             let hash = format!("{:x}", Sha1::digest(content.as_bytes()));
-            Ok(json!({
+            let mut result = json!({
                 "ok": true,
                 "id": out.id,
                 "deduped": out.deduped,
                 "archived": out.archived,
                 "hash": hash
-            }))
+            });
+            if let Some(eid) = event_id {
+                result["eventId"] = json!(eid);
+            }
+            Ok(result)
         }
         MemoryOpKind::History { key, id } => {
             store.for_reader(&key).correction_history(id)

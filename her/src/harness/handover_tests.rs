@@ -699,3 +699,40 @@ async fn handover_prepare_excludes_system_instructions_and_protected_briefing_se
         "ordinary chat facts must remain in transcript:\n{transcript}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn seam2_compaction_and_idle_rotation_record_dated_events() {
+    let rig = rig("compaction-events", rotating(json!({})), |_| {
+        Ok(concat!(
+            "摘要：管理员和小鲸鱼去海边放了烟花。\n",
+            "EVENTS_JSON:[{\"occurredAt\":\"2025-09-15\",\"participants\":[\"8808\",\"小鲸鱼\"],\"summary\":\"去海边放烟花\",\"quote\":\"海边烟花真好看\"}]"
+        ).to_string())
+    })
+    .await;
+    rig.seed(1..=5, long_prompt, json!({"captured_usage":{"prompt_tokens":30_000}}));
+    rig.sleep(10);
+    let _body = rig.turn("compaction-ev-6", "现在回复", answer("好的", 30_000)).await;
+    let checkpoints = rig.events("checkpoint");
+    assert_eq!(checkpoints.len(), 1, "rotation checkpoint expected: {checkpoints:?}");
+    assert_eq!(checkpoints[0]["purpose"], "rotation");
+    assert_eq!(
+        checkpoints[0]["summary"],
+        "摘要：管理员和小鲸鱼去海边放了烟花。",
+        "EVENTS_JSON metadata must not leak into prose summary"
+    );
+
+    let store = crate::memory::open_store(&rig.context, &rig.cfg).unwrap();
+    let events = store.for_reader(OWNER).dated_events(Some(OWNER), 10).unwrap();
+    assert_eq!(events.len(), 1, "rotation compaction must record dated event: {events:?}");
+    assert_eq!(events[0].occurred_at, "2025-09-15");
+    assert!(events[0].saved_at > 0);
+    assert_eq!(events[0].source_kind, "compaction");
+    assert_eq!(events[0].provenance, "inference");
+    assert_eq!(events[0].participants, vec!["8808".to_string(), "小鲸鱼".to_string()]);
+    assert!(events[0].summary.contains("去海边放烟花"));
+    assert!(
+        events[0].sources.iter().any(|s| s.conversation == OWNER),
+        "compaction event must carry bridge source link: {:?}",
+        events[0].sources
+    );
+}

@@ -824,8 +824,18 @@ async fn tool_loop(
     let session = history.session.clone();
     let mut attempt_id = history.attempt.clone();
     // #6: the session's idle rotation and budget checkpoint, before the turn's first request.
-    let (mut messages, rounds, checkpoint_clipped) =
-        handover::prepare(context, store, request, history, user, instruction, &mut cancelled, deadline).await?;
+    let (mut messages, rounds, checkpoint_clipped) = handover::prepare(
+        context,
+        store,
+        request,
+        history,
+        user,
+        instruction,
+        memory_store,
+        &mut cancelled,
+        deadline,
+    )
+    .await?;
     let mut chain = routes::ChainExecutor::new(routes::ChainConfig {
         context: context.clone(),
         route: request.route.clone(),
@@ -861,6 +871,7 @@ async fn tool_loop(
                 store,
                 request,
                 delivery,
+                memory_store,
                 rounds: &rounds,
                 messages: &mut messages,
                 checkpoint_clipped,
@@ -1041,19 +1052,16 @@ fn missed_step(
 }
 
 /// Mechanical check after compaction or idle rotation: verifies the active persona core (or
-/// approved compact form) and forms of address are present in the outgoing model request messages.
+/// approved compact form), forms of address, and (in owner private chat) the owner's active
+/// impression card are present in the outgoing model request messages.
 fn audit_request_identity(
     context: &RuntimeContext,
     cfg: &Value,
     request: &TurnRequest,
     delivery: &TurnDelivery,
+    memory_store: &TurnMemoryStore,
     delivered: &[ChatMessage],
 ) -> Result<(), String> {
-    let active = match crate::persona::lookup(context, &request.conversation) {
-        crate::persona::PersonaLookup::Unassigned => return Ok(()),
-        crate::persona::PersonaLookup::Unavailable { reason, .. } => return Err(reason),
-        crate::persona::PersonaLookup::Active(active) => active,
-    };
     let delivery_cfg = crate::model_view::with_blacklist(context, cfg);
     let tokens = crate::activity::known_session_tokens(context);
     let transform = |text: &str| -> String {
@@ -1067,60 +1075,121 @@ fn audit_request_identity(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let limit = crate::prompt::role_inject_limit(&delivery_cfg);
-    let expected_core = transform(&crate::persona::format_block(
-        &active.name,
-        &active.core,
-        limit,
-    ));
-    let expected_compact = active
-        .compact
-        .as_deref()
-        .map(|c| transform(&crate::persona::format_block(&active.name, c, limit)));
-    let has_core = joined.contains(expected_core.trim());
-    let has_compact = expected_compact
-        .as_deref()
-        .is_some_and(|c| joined.contains(c.trim()));
-    if !has_core && !has_compact {
-        return Err("missing active persona core or approved compact form".to_string());
+    match crate::persona::lookup(context, &request.conversation) {
+        crate::persona::PersonaLookup::Unassigned => {}
+        crate::persona::PersonaLookup::Unavailable { reason, .. } => return Err(reason),
+        crate::persona::PersonaLookup::Active(active) => {
+            let limit = crate::prompt::role_inject_limit(&delivery_cfg);
+            let expected_core = transform(&crate::persona::format_block(
+                &active.name,
+                &active.core,
+                limit,
+            ));
+            let expected_compact = active
+                .compact
+                .as_deref()
+                .map(|c| transform(&crate::persona::format_block(&active.name, c, limit)));
+            let has_core = joined.contains(expected_core.trim());
+            let has_compact = expected_compact
+                .as_deref()
+                .is_some_and(|c| joined.contains(c.trim()));
+            if !has_core && !has_compact {
+                return Err("missing active persona core or approved compact form".to_string());
+            }
+            if let Some(primary) =
+                crate::persona::active_forms_of_address(context, &request.conversation).first()
+            {
+                let expected_primary = transform(primary);
+                if !expected_primary.trim().is_empty() && !joined.contains(expected_primary.trim())
+                {
+                    return Err("missing active persona primary form of address".to_string());
+                }
+            }
+
+            let identity =
+                crate::prompt::read_data_json(context, "identity.json").unwrap_or_default();
+            let nick = identity["nickname"].as_str().unwrap_or("");
+            let uid = identity["userId"].as_str().unwrap_or("");
+            if !nick.is_empty() || !uid.is_empty() {
+                let expected_line = transform(&crate::prompt::identity_line(
+                    &crate::model_view::strip_from_model_text(nick, &delivery_cfg),
+                    uid,
+                ));
+                if !joined.contains(expected_line.trim()) {
+                    return Err("missing bot identity form of address".to_string());
+                }
+            } else if delivery.self_identity_line.is_some() && !joined.contains("【你的身份】") {
+                return Err("missing bot identity form of address".to_string());
+            }
+
+            if !request.conversation.starts_with("private:") {
+                let conv = crate::conversation_state::ConversationState::for_runtime(context)
+                    .read_optional_document()
+                    .ok()
+                    .and_then(|doc| doc.conversation(&request.conversation))
+                    .unwrap_or_default();
+                let wake_line = crate::wake_words::briefing_line_for_model(
+                    context,
+                    &request.conversation,
+                    &conv.to_value(),
+                    &delivery_cfg,
+                );
+                if !wake_line.is_empty() && !joined.contains(transform(wake_line.trim()).as_str())
+                {
+                    return Err("missing active persona wake names".to_string());
+                }
+            }
+        }
     }
-    if let Some(primary) = crate::persona::active_forms_of_address(context, &request.conversation).first()
+
+    let owner = crate::config::owner_id(&delivery_cfg);
+    let is_owner_private = owner
+        .as_ref()
+        .is_some_and(|id| id.matches_conversation(&request.conversation));
+    if is_owner_private
+        && crate::memory::db_path_for_runtime(context).is_ok_and(|p| p.exists())
     {
-        let expected_primary = transform(primary);
-        if !expected_primary.trim().is_empty() && !joined.contains(expected_primary.trim()) {
-            return Err("missing active persona primary form of address".to_string());
-        }
-    }
-
-    let identity = crate::prompt::read_data_json(context, "identity.json").unwrap_or_default();
-    let nick = identity["nickname"].as_str().unwrap_or("");
-    let uid = identity["userId"].as_str().unwrap_or("");
-    if !nick.is_empty() || !uid.is_empty() {
-        let expected_line = transform(&crate::prompt::identity_line(
-            &crate::model_view::strip_from_model_text(nick, &delivery_cfg),
-            uid,
-        ));
-        if !joined.contains(expected_line.trim()) {
-            return Err("missing bot identity form of address".to_string());
-        }
-    } else if delivery.self_identity_line.is_some() && !joined.contains("【你的身份】") {
-        return Err("missing bot identity form of address".to_string());
-    }
-
-    if !request.conversation.starts_with("private:") {
-        let conv = crate::conversation_state::ConversationState::for_runtime(context)
-            .read_optional_document()
-            .ok()
-            .and_then(|doc| doc.conversation(&request.conversation))
+        let owner_card_lines = memory_store
+            .with_store(context, &delivery_cfg, |store| {
+                let reader = store.for_reader(&request.conversation);
+                let owner_card = owner
+                    .as_ref()
+                    .and_then(|id| {
+                        reader
+                            .visible_card_for_person(id.as_str(), Some(&request.conversation))
+                            .ok()
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        reader.visible_cards().ok().and_then(|cards| {
+                            cards
+                                .into_iter()
+                                .find(|c| c.card.scope == request.conversation)
+                        })
+                    });
+                owner_card
+                    .map(|vc| {
+                        vc.version
+                            .summary
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
             .unwrap_or_default();
-        let wake_line = crate::wake_words::briefing_line_for_model(
-            context,
-            &request.conversation,
-            &conv.to_value(),
-            &delivery_cfg,
-        );
-        if !wake_line.is_empty() && !joined.contains(transform(wake_line.trim()).as_str()) {
-            return Err("missing active persona wake names".to_string());
+        if !owner_card_lines.is_empty() {
+            if !joined.contains("【对管理员的印象】") {
+                return Err("missing owner active impression card marker".to_string());
+            }
+            for line in owner_card_lines {
+                let expected = format!("- {}", transform(&line));
+                if !joined.contains(&expected) {
+                    return Err("missing owner active impression card summary".to_string());
+                }
+            }
         }
     }
 
@@ -1134,6 +1203,7 @@ struct TurnStep<'turn> {
     store: &'turn store::Store,
     request: &'turn TurnRequest,
     delivery: &'turn TurnDelivery,
+    memory_store: &'turn TurnMemoryStore,
     rounds: &'turn [std::ops::Range<usize>],
     messages: &'turn mut Vec<ChatMessage>,
     checkpoint_clipped: bool,
@@ -1242,11 +1312,17 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         Err(reason) => return abort(Failure::Failed(reason)),
                     };
                 if compacted {
+                    let effective_memory_store = self
+                        .delivery
+                        .memory_store
+                        .as_ref()
+                        .unwrap_or(self.memory_store);
                     if let Err(miss_detail) = audit_request_identity(
                         self.context,
                         &cfg,
                         self.request,
                         self.delivery,
+                        effective_memory_store,
                         &delivered,
                     ) {
                         let mut record = match self
@@ -1283,7 +1359,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                             .clone()
                             .unwrap_or_else(|| self.request.prompt.clone());
                         let orig_prompt = self.request.prompt.clone();
-                        let memory_store = self.delivery.memory_store.clone();
+                        let memory_store = effective_memory_store.clone();
                         let rebuilt = tokio::task::spawn_blocking(move || {
                             let reason = wake_reason
                                 .as_deref()
@@ -1299,7 +1375,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                                 reason,
                                 &prebuilt,
                                 &mut reassembly_record,
-                                memory_store.as_ref(),
+                                Some(&memory_store),
                             )?;
                             if wake_reason.as_deref() == Some("wakeReminder") {
                                 let reminder_lines: Vec<&str> = orig_prompt
@@ -1372,6 +1448,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                             &cfg,
                             self.request,
                             self.delivery,
+                            effective_memory_store,
                             &delivered,
                         ) {
                             return abort(Failure::Failed(format!(

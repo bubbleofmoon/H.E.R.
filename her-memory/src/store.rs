@@ -136,6 +136,50 @@ pub struct PersonCardDetail {
     pub versions: Vec<CardVersionWithEvidence>,
 }
 
+/// Source link attached to a dated event (conversation + optional message sequence/id/quote).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventSourceLink {
+    pub conversation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+}
+
+/// A dated shared-history event (`dated_events` table). `occurred_at` is strictly separate
+/// from `saved_at`, and dated events never decay or expire.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatedEvent {
+    pub id: i64,
+    pub conversation: String,
+    pub scope: String,
+    pub occurred_at: String,
+    pub saved_at: i64,
+    pub participants: Vec<String>,
+    pub summary: String,
+    pub sources: Vec<EventSourceLink>,
+    pub provenance: String,
+    pub source_kind: String,
+    pub superseded_by: Option<i64>,
+    pub created_at: i64,
+}
+
+/// Input specification for recording a dated event in the reader's conversation.
+#[derive(Debug, Clone)]
+pub struct NewDatedEvent<'a> {
+    pub occurred_at: &'a str,
+    pub saved_at: Option<i64>,
+    pub participants: &'a [String],
+    pub summary: &'a str,
+    pub sources: &'a [EventSourceLink],
+    pub provenance: &'a str,
+    pub source_kind: &'a str,
+}
+
 /// A memory a conversation writes; its owner is always the reader's conversation.
 pub struct NewMemory<'a> {
     pub owner_type: &'a str,
@@ -687,6 +731,29 @@ impl Reader<'_> {
         memories: &[NewMemory<'_>],
         cards: &[DigestCardWrite<'_>],
     ) -> rusqlite::Result<Option<Vec<UpsertOutcome>>> {
+        self.write_digest_with_cards_and_events(
+            space,
+            expected,
+            through,
+            replies,
+            memories,
+            cards,
+            &[],
+        )
+    }
+
+    /// Atomically write a digest's memories, impression card updates, dated events, and cursor advance in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_digest_with_cards_and_events(
+        &self,
+        space: &str,
+        expected: i64,
+        through: i64,
+        replies: (i64, i64),
+        memories: &[NewMemory<'_>],
+        cards: &[DigestCardWrite<'_>],
+        events: &[NewDatedEvent<'_>],
+    ) -> rusqlite::Result<Option<Vec<UpsertOutcome>>> {
         super::atomic(self.conn, |conn| {
             use rusqlite::OptionalExtension;
             let current: Option<i64> = conn
@@ -706,12 +773,90 @@ impl Reader<'_> {
             for card in cards {
                 write_card_version_tx(conn, card)?;
             }
+            for event in events {
+                write_dated_event_tx(conn, &self.key, event)?;
+            }
             conn.execute("INSERT INTO digest_cursor(conversation,space,through_seq,updated_at,replies_ms,replies_seq,failed_at) VALUES(?1,?2,?3,?4,?5,?6,0)
                 ON CONFLICT(conversation,space) DO UPDATE SET through_seq=excluded.through_seq, updated_at=excluded.updated_at,
                 replies_ms=excluded.replies_ms, replies_seq=excluded.replies_seq, failed_at=0",
                 rusqlite::params![self.key, space, through, super::now_ms(), replies.0, replies.1])?;
             Ok(Some(written))
         })
+    }
+
+    /// Record one dated event in this conversation (`occurred_at` kept strictly separate from `saved_at`).
+    pub fn write_dated_event(&self, event: &NewDatedEvent<'_>) -> rusqlite::Result<i64> {
+        super::atomic(self.conn, |conn| {
+            write_dated_event_tx(conn, &self.key, event)
+        })
+    }
+
+    /// Supersede an existing dated event in this conversation without deleting it.
+    pub fn supersede_dated_event(
+        &self,
+        old_id: i64,
+        replacement_id: i64,
+    ) -> rusqlite::Result<bool> {
+        super::atomic(self.conn, |conn| {
+            let changed = conn.execute(
+                "UPDATE dated_events SET superseded_by=?1 WHERE id=?2 AND conversation=?3 AND superseded_by IS NULL",
+                params![replacement_id, old_id, self.key],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Visible, non-superseded dated events ordered newest-first (`occurred_at DESC`, `saved_at DESC`, `id DESC`).
+    /// Enforces `MemoryStore::for_reader` scope isolation: private events are visible only to the owning
+    /// conversation and admin private; group events are visible to that group, ACL grants, and admin private.
+    pub fn dated_events(
+        &self,
+        conversation_filter: Option<&str>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<DatedEvent>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let scope_acl = super::resolve_reader_scope(self.conn, &self.key, self.is_owner)?;
+        let rows = if let Some(target) = conversation_filter {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, conversation, scope, occurred_at, saved_at, participants_json, summary, sources_json, provenance, source_kind, superseded_by, created_at
+                 FROM dated_events
+                 WHERE superseded_by IS NULL AND conversation=?1
+                 ORDER BY occurred_at DESC, saved_at DESC, id DESC",
+            )?;
+            let out = stmt
+                .query_map([target], read_dated_event_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, conversation, scope, occurred_at, saved_at, participants_json, summary, sources_json, provenance, source_kind, superseded_by, created_at
+                 FROM dated_events
+                 WHERE superseded_by IS NULL
+                 ORDER BY occurred_at DESC, saved_at DESC, id DESC",
+            )?;
+            let out = stmt
+                .query_map([], read_dated_event_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out
+        };
+        let mut visible = Vec::new();
+        for ev in rows {
+            if is_dated_event_visible(
+                &self.key,
+                self.is_owner,
+                &scope_acl,
+                &ev.conversation,
+                &ev.scope,
+            ) {
+                visible.push(ev);
+                if visible.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(visible)
     }
 
     /// Persist one impression card version (or clear active version when `clear_active` is set).
@@ -1119,6 +1264,91 @@ fn read_evidence_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ImpressionCardEv
         superseded_by: r.get(7)?,
         created_at: r.get(8)?,
     })
+}
+
+fn read_dated_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DatedEvent> {
+    let participants_json: String = r.get(5)?;
+    let sources_json: String = r.get(7)?;
+    let participants: Vec<String> = serde_json::from_str(&participants_json).unwrap_or_default();
+    let sources: Vec<EventSourceLink> = serde_json::from_str(&sources_json).unwrap_or_default();
+    Ok(DatedEvent {
+        id: r.get(0)?,
+        conversation: r.get(1)?,
+        scope: r.get(2)?,
+        occurred_at: r.get(3)?,
+        saved_at: r.get(4)?,
+        participants,
+        summary: r.get(6)?,
+        sources,
+        provenance: r.get(8)?,
+        source_kind: r.get(9)?,
+        superseded_by: r.get(10)?,
+        created_at: r.get(11)?,
+    })
+}
+
+fn is_dated_event_visible(
+    reader_key: &str,
+    is_owner: bool,
+    scope_acl: &super::ReaderScope,
+    event_conversation: &str,
+    event_scope: &str,
+) -> bool {
+    if is_owner {
+        return true;
+    }
+    if event_scope == "private" || event_conversation.starts_with("private:") {
+        return event_conversation == reader_key;
+    }
+    scope_acl.allow_all || scope_acl.ids.iter().any(|id| id == event_conversation)
+}
+
+fn write_dated_event_tx(
+    conn: &Connection,
+    conversation: &str,
+    event: &NewDatedEvent<'_>,
+) -> rusqlite::Result<i64> {
+    let scope = if conversation.starts_with("private:") {
+        "private"
+    } else {
+        "group"
+    };
+    let occurred_at = event.occurred_at.trim();
+    let summary = event.summary.trim();
+    if let Some(existing_id) = conn
+        .query_row(
+            "SELECT id FROM dated_events
+             WHERE conversation=?1 AND occurred_at=?2 AND summary=?3 AND source_kind=?4 AND superseded_by IS NULL
+             ORDER BY id ASC LIMIT 1",
+            params![conversation, occurred_at, summary, event.source_kind],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Ok(existing_id);
+    }
+    let now = super::now_ms();
+    let saved_at = event.saved_at.unwrap_or(now);
+    let participants_json =
+        serde_json::to_string(event.participants).unwrap_or_else(|_| "[]".to_string());
+    let sources_json = serde_json::to_string(event.sources).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "INSERT INTO dated_events(conversation, scope, occurred_at, saved_at, participants_json, summary, sources_json, provenance, source_kind, superseded_by, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+        params![
+            conversation,
+            scope,
+            occurred_at,
+            saved_at,
+            participants_json,
+            summary,
+            sources_json,
+            event.provenance,
+            event.source_kind,
+            now,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
 }
 
 fn load_card_header(
@@ -2088,5 +2318,125 @@ mod tests {
             2000
         );
         assert_eq!(store.digest_token_usage("2026-12-02").unwrap(), 0);
+    }
+
+    #[test]
+    fn dated_events_enforce_reader_scope_hide_superseded_and_separate_occurred_at_from_saved_at() {
+        let store =
+            MemoryStore::open_prepared(Connection::open_in_memory().unwrap(), Some(OWNER.into()))
+                .unwrap();
+        // Grant wildcard ACL to group:7 to prove private dated_events STILL stay private.
+        store
+            .admin()
+            .grant("session", "group:7", "*", "*", "read", "test")
+            .unwrap();
+        // Grant group:1 read access to group:3.
+        store
+            .admin()
+            .grant("session", "group:1", "session", "group:3", "read", "test")
+            .unwrap();
+
+        let p_owner = vec!["9".to_string(), "小鲸鱼".to_string()];
+        let s_owner = vec![EventSourceLink {
+            conversation: OWNER.to_string(),
+            message_seq: Some(11),
+            message_id: Some("m-11".to_string()),
+            quote: Some("去年冬天一起看海".to_string()),
+        }];
+        let owner_ev_id = store
+            .for_reader(OWNER)
+            .write_dated_event(&NewDatedEvent {
+                occurred_at: "2025-12-20",
+                saved_at: Some(1_765_000_000_000),
+                participants: &p_owner,
+                summary: "管理员私聊约定看海",
+                sources: &s_owner,
+                provenance: "owner_fact",
+                source_kind: "live_note",
+            })
+            .unwrap();
+
+        let p_other_priv = vec!["2".to_string()];
+        store
+            .for_reader("private:2")
+            .write_dated_event(&NewDatedEvent {
+                occurred_at: "2026-01-05",
+                saved_at: Some(1_767_000_000_000),
+                participants: &p_other_priv,
+                summary: "private:2 的秘密事件",
+                sources: &[],
+                provenance: "fact",
+                source_kind: "live_note",
+            })
+            .unwrap();
+
+        let p_group3 = vec!["1001".to_string(), "1002".to_string()];
+        let old_g3_id = store
+            .for_reader("group:3")
+            .write_dated_event(&NewDatedEvent {
+                occurred_at: "2026-02-01",
+                saved_at: Some(1_770_000_000_000),
+                participants: &p_group3,
+                summary: "旧版聚餐日期",
+                sources: &[],
+                provenance: "inference",
+                source_kind: "digest",
+            })
+            .unwrap();
+        let new_g3_id = store
+            .for_reader("group:3")
+            .write_dated_event(&NewDatedEvent {
+                occurred_at: "2026-02-02",
+                saved_at: Some(1_770_000_001_000),
+                participants: &p_group3,
+                summary: "新版聚餐改到周日",
+                sources: &[],
+                provenance: "inference",
+                source_kind: "compaction",
+            })
+            .unwrap();
+        assert!(store
+            .for_reader("group:3")
+            .supersede_dated_event(old_g3_id, new_g3_id)
+            .unwrap());
+
+        // Wildcard group:7 sees group:3 (non-superseded) but NEVER private:9 or private:2.
+        let g7 = store.for_reader("group:7").dated_events(None, 20).unwrap();
+        assert_eq!(g7.len(), 1, "group:7 must see only group events: {g7:?}");
+        assert_eq!(g7[0].summary, "新版聚餐改到周日");
+
+        // group:1 sees ACL-granted group:3 (excluding superseded old_g3_id) and no private events.
+        let g1 = store.for_reader("group:1").dated_events(None, 20).unwrap();
+        assert_eq!(g1.len(), 1);
+        assert_eq!(g1[0].id, new_g3_id);
+
+        // private:2 sees only private:2, never owner private:9 or group:3.
+        let p2 = store
+            .for_reader("private:2")
+            .dated_events(None, 20)
+            .unwrap();
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].summary, "private:2 的秘密事件");
+
+        // Owner private:9 sees own private event (and when unfiltered, sees all visible).
+        let owner_own = store
+            .for_reader(OWNER)
+            .dated_events(Some(OWNER), 20)
+            .unwrap();
+        assert_eq!(owner_own.len(), 1);
+        assert_eq!(owner_own[0].id, owner_ev_id);
+        assert_eq!(owner_own[0].occurred_at, "2025-12-20");
+        assert_eq!(owner_own[0].saved_at, 1_765_000_000_000);
+        assert_eq!(owner_own[0].participants, p_owner);
+        assert_eq!(owner_own[0].sources, s_owner);
+        assert_eq!(owner_own[0].provenance, "owner_fact");
+        assert_eq!(owner_own[0].source_kind, "live_note");
+
+        let owner_all = store.for_reader(OWNER).dated_events(None, 20).unwrap();
+        assert_eq!(
+            owner_all.len(),
+            3,
+            "admin private sees all non-superseded events"
+        );
     }
 }

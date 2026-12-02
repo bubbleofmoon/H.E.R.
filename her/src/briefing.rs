@@ -336,7 +336,7 @@ pub(crate) fn alert_compaction_miss(
         return false;
     }
     let text = format!(
-        "会话 {key} 在历史压缩或轮换后未能保留人设核心或身份称呼，已触发完整简报重发。（{detail}）"
+        "会话 {key} 在历史压缩或轮换后未能保留人设核心、身份称呼或管理员印象卡，已触发完整简报重发。（{detail}）"
     );
     crate::admin_alert::notify_memory(context, cfg, &text, &format!("memory-compaction-audit-{key}"));
     true
@@ -603,18 +603,28 @@ fn assemble_core(
         Some(rs) => Some(rs),
         None => local_store.as_ref().map(RecallStore::Borrowed),
     };
-    let impression_groups = match effective_store {
+    let (impression_groups, shared_history_groups) = match effective_store {
         Some(RecallStore::Turn(turn_store)) => turn_store
             .with_store(context, cfg, |store| {
-                crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, true, cfg)
+                (
+                    crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, true, cfg),
+                    crate::prompt::shared_history_groups_with_store(cfg, Some(store), key, cfg),
+                )
             })
             .unwrap_or_else(|_| {
-                crate::prompt::impression_groups_with_store(cfg, None, conv, key, true, cfg)
+                (
+                    crate::prompt::impression_groups_with_store(cfg, None, conv, key, true, cfg),
+                    Vec::new(),
+                )
             }),
-        Some(RecallStore::Borrowed(store)) => {
-            crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, true, cfg)
-        }
-        None => crate::prompt::impression_groups_with_store(cfg, None, conv, key, true, cfg),
+        Some(RecallStore::Borrowed(store)) => (
+            crate::prompt::impression_groups_with_store(cfg, Some(store), conv, key, true, cfg),
+            crate::prompt::shared_history_groups_with_store(cfg, Some(store), key, cfg),
+        ),
+        None => (
+            crate::prompt::impression_groups_with_store(cfg, None, conv, key, true, cfg),
+            Vec::new(),
+        ),
     };
     let assembly = assemble(
         vec![
@@ -637,6 +647,11 @@ fn assemble_core(
                 "impressions",
                 Some(Layer::Relationship),
                 impression_groups,
+            ),
+            Section::groups(
+                "shared_history",
+                Some(Layer::Relationship),
+                shared_history_groups,
             ),
             Section::groups(
                 "memory",
