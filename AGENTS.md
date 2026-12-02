@@ -23,7 +23,7 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 
 ## Agent workflow
 
-- Coordinator workflow, model routing, two-axis review, merge flow and GitHub API budget (`scripts/ci-wait.py`; never poll GitHub): `docs/agents/coordinator.md`.
+- Coordinator workflow, two-axis review, merge flow and GitHub API budget (`scripts/ci-wait.py`; never poll GitHub): `docs/agents/coordinator.md`.
 - Ticket work runs on `her/<n>-<slug>` branches cut from `origin/main` in `C:/her-wt/<ticket>` (never push directly to `main`, never force-push) and merges through CI-gated PRs (`checks.yml`).
 - Hosted CI compiles, lints, formats and tests Rust; native build/test rules, `fmt-patch`/`clippy` handling and Windows shell notes live in `docs/agents/rust-validation.md`.
 - A case called "bounded" or "unlikely" is a finding: fix it or name a follow-up.
@@ -44,7 +44,7 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 - `docs/adr/0001-cleanup-retention.md`: Repository retention.
 - `docs/adr/0002-public-repo-polyform-noncommercial.md`: Public development repo, vault and license.
 - `docs/adr/0011-gpl-3-0-license.md`: GPL-3.0 license adoption.
-- `docs/agents/coordinator.md`: Coordinator workflow, model selection and GitHub API budget.
+- `docs/agents/coordinator.md`: Coordinator workflow, review gates and GitHub API budget.
 - `docs/agents/issue-tracker.md`: GitHub Issues, claims, the scanned-text rule (published text versus numeric relation and state operations), wayfinding operations and ready queries.
 - `docs/agents/implementer-protocol.md`: Subagent worker context, evidence and reports.
 - `docs/agents/windows-lifecycle.md`: Windows launchers and scheduler fixtures.
