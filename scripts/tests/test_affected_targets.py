@@ -145,6 +145,47 @@ class AffectedTargetsTests(unittest.TestCase):
         for bad in (0, -5, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 mod.pack_batches(["unit"], max_minutes=bad)
+        for bad_max in (0, -1, True):
+            with self.assertRaises(ValueError):
+                mod.pack_batches(["unit"], max_minutes=18.0, max_targets=bad_max)
+
+    def test_track04_rules_and_max_targets_cap(self):
+        mod = load_module()
+        rules_targets = set(mod.affected_targets(["her/src/rules.rs"], root=ROOT))
+        self.assertTrue({"crisis_rule_e2e", "companion_faithfulness_e2e"}.issubset(rules_targets))
+        faith_targets = set(mod.affected_targets(["her/src/faithfulness.rs"], root=ROOT))
+        self.assertTrue({"companion_faithfulness_e2e", "persona_suggestions_e2e"}.issubset(faith_targets))
+        ps_targets = set(mod.affected_targets(["her/src/persona_suggestions.rs"], root=ROOT))
+        self.assertIn("persona_suggestions_e2e", ps_targets)
+        mem_targets = set(mod.affected_targets(["her/src/memory.rs"], root=ROOT))
+        self.assertIn("memory_migration_e2e", mem_targets)
+        mig_targets = set(mod.affected_targets(["her-memory/src/migrate.rs"], root=ROOT))
+        self.assertIn("memory_migration_e2e", mig_targets)
+
+        fourteen = [
+            "crisis_rule_e2e",
+            "her_binaries",
+            "install_root",
+            "isolated_live_e2e",
+            "lifecycle_cli",
+            "mcp_runtime",
+            "memory_digest_e2e",
+            "memory_migration_e2e",
+            "persona_prompt_e2e",
+            "persona_suggestions_e2e",
+            "retired_cli",
+            "scheduled_task",
+            "supervisor_dependencies",
+            "voice_e2e",
+        ]
+        batches = mod.pack_batches(fourteen, max_minutes=18.0, max_targets=7)
+        self.assertGreaterEqual(len(batches), 2)
+        self.assertEqual(sorted(t for b in batches for t in b), sorted(fourteen))
+        weights = mod._load_ci_suite().WEIGHTS
+        default_w = mod._load_ci_suite().DEFAULT_WEIGHT
+        for batch in batches:
+            self.assertLessEqual(len(batch), 7)
+            self.assertLessEqual(sum(weights.get(t, default_w) for t in batch), 18.0 + 1e-9)
 
     def test_cli_batch_minutes_plain_json_and_validation(self):
         import json
@@ -204,6 +245,16 @@ class AffectedTargetsTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(bad.returncode, 2)
+
+        bad_cap = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--batch-minutes", "18", "--max-targets", "0", "her/src/wake.rs"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(bad_cap.returncode, 2)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Tests for scripts/ci/dispatch-windows-quick.py.
+
+Run: python -I scripts/tests/test_dispatch_windows_quick.py
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+SCRIPT = ROOT / "scripts" / "ci" / "dispatch-windows-quick.py"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("dispatch_windows_quick", SCRIPT)
+    assert spec is not None and spec.loader is not None, f"missing {SCRIPT}"
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class DispatchWindowsQuickTests(unittest.TestCase):
+    def test_empty_paths_prints_notice_without_calling_gh(self):
+        mod = load_module()
+        calls: list[list[str]] = []
+
+        def runner(cmd, _cwd):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = mod.dispatch_and_wait([], ref="her/demo", runner=runner, sleep=lambda _: None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("no affected windows targets", out.getvalue())
+
+    def test_dry_run_builds_batches_and_skips_gh(self):
+        mod = load_module()
+        specs = mod.build_dispatches(
+            ["her/src/wake.rs", "her/src/rules.rs"],
+            root=ROOT,
+            batch_minutes=18.0,
+            max_targets=7,
+            include_console_ui=True,
+        )
+        self.assertTrue(any(s.os_name == "windows" and "unit" in s.target for s in specs))
+        self.assertTrue(any(s.os_name == "linux" and s.target == "console_ui" for s in specs))
+        self.assertTrue(any(s.os_name == "windows" and s.target == "console_ui" for s in specs))
+
+        calls: list[list[str]] = []
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = mod.dispatch_and_wait(
+                specs,
+                ref="her/demo",
+                dry_run=True,
+                runner=lambda cmd, _cwd: calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0),
+                sleep=lambda _: None,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("[dry-run] ui-linux:", out.getvalue())
+        self.assertIn("--ref her/demo", out.getvalue())
+
+    def test_dispatches_all_batches_and_waits_with_single_ci_wait_call(self):
+        mod = load_module()
+        specs = [
+            mod.DispatchSpec("windows", "unit,harness_e2e", "win-1"),
+            mod.DispatchSpec("windows", "crisis_rule_e2e", "win-2"),
+            mod.DispatchSpec("linux", "console_ui", "ui-linux"),
+        ]
+        calls: list[list[str]] = []
+        run_counter = iter(["12341", "12342", "12343"])
+
+        def runner(cmd, _cwd):
+            calls.append(list(cmd))
+            if cmd[0] == "gh":
+                rid = next(run_counter)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=f"https://github.com/bubbleofmoon/H.E.R./actions/runs/{rid}\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="CI success\n", stderr="")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = mod.dispatch_and_wait(
+                specs,
+                ref="her/demo",
+                wait_label="demo-win",
+                runner=runner,
+                sleep=lambda _: None,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 4)
+        wait_cmd = calls[-1]
+        self.assertIn("scripts", wait_cmd[2])
+        self.assertTrue(wait_cmd[2].endswith("ci-wait.py"))
+        self.assertIn("--run", wait_cmd)
+        for rid in ("12341", "12342", "12343"):
+            self.assertIn(rid, wait_cmd)
+
+    def test_failed_dispatch_or_missing_url_stops_before_wait_and_propagates_wait_code(self):
+        mod = load_module()
+        specs = [mod.DispatchSpec("windows", "unit", "win-1")]
+
+        calls: list[list[str]] = []
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = mod.dispatch_and_wait(
+                specs,
+                ref="her/demo",
+                runner=lambda cmd, _cwd: calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 1, stderr="auth error"),
+                sleep=lambda _: None,
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("failed to dispatch win-1", err.getvalue())
+
+        calls.clear()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = mod.dispatch_and_wait(
+                specs,
+                ref="her/demo",
+                runner=lambda cmd, _cwd: calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, stdout="queued\n"),
+                sleep=lambda _: None,
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("without a run URL", err.getvalue())
+
+        def runner_wait_fail(cmd, _cwd):
+            if cmd[0] == "gh":
+                return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/bubbleofmoon/H.E.R./actions/runs/54321\n")
+            return subprocess.CompletedProcess(cmd, 3, stdout="CI cancelled\n")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = mod.dispatch_and_wait(specs, ref="her/demo", runner=runner_wait_fail, sleep=lambda _: None)
+        self.assertEqual(rc, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
