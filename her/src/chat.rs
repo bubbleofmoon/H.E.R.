@@ -1318,7 +1318,6 @@ impl Hub {
                 };
                 let base_hint = crate::prompt::identity_hint_v1(&self.context, cfg, &key);
                 let (hint, prefix_instruction_spans) = if crate::persona::applies(&self.context) {
-                    let boundary = crate::rules::boundary_core_block(cfg);
                     let admit = crate::rules::admit_ai_instruction_for_messages(cfg, [plain.as_str()]);
                     let crisis = crate::rules::crisis_instruction_for_messages(cfg, [plain.as_str()]);
                     if crisis.is_some() {
@@ -1335,7 +1334,7 @@ impl Hub {
                             &matched,
                         );
                     }
-                    build_companion_role_hint_with_spans(&base_hint, &boundary, admit, crisis)
+                    build_companion_role_hint_with_spans(&base_hint, "", admit, crisis)
                 } else {
                     (base_hint, Vec::new())
                 };

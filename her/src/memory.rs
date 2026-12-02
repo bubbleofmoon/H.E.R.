@@ -279,7 +279,8 @@ fn run_migration_locked(
         return migration_status(context).map(|(_, status)| status);
     }
 
-    let created_backup = if precheck.needs_backup || (!precheck.complete && precheck.backup_path.is_none()) {
+    let created_backup =
+        if precheck.needs_backup || (!precheck.complete && precheck.has_rows && precheck.backup_path.is_none()) {
         migration_permitted(context, stop)?;
         let _restore_gate = crate::restore::writer_gate_shared(context)?;
         let check = || migration_permitted(context, stop);

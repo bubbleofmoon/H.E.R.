@@ -154,7 +154,7 @@ pub fn precheck_readonly(conn: &Connection) -> rusqlite::Result<MigrationPrechec
     }
     let has_rows: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM memory)", [], |r| r.get(0))?;
     let status = status_readonly(conn)?;
-    let needs_migration = !status.complete && (user_version < SCHEMA_VERSION || has_rows);
+    let needs_migration = !status.complete && has_rows;
     let needs_backup = needs_migration && status.backup_path.is_none();
     Ok(MigrationPrecheck {
         has_memory_table,

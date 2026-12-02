@@ -518,7 +518,10 @@ impl WakeScheduler {
 
     /// Schedule a deferred reply check after `auto_reply_check_ms`.
     pub fn schedule_reply_check(&mut self, now: i64, _recent_self: &[SelfMessage]) -> Outcome {
-        if !self.cfg.enabled || self.paused {
+        if !self.cfg.enabled
+            || self.paused
+            || self.unanswered_reach_outs >= PROACTIVE_UNANSWERED_CAP
+        {
             return Outcome::Skipped("不满足条件");
         }
         // Skip scheduling when a wake, finite sleep, or reply-check timer is already pending.
@@ -756,10 +759,11 @@ impl WakeScheduler {
         if let Some(at) = self.reply_check_at {
             if at <= now {
                 self.reply_check_at = None;
-                // Suppress redundant replyCheck when an outbound reply already covered the latest inbound.
+                // Suppress redundant replyCheck when an outbound reply already covered the latest inbound
+                // or when unanswered reach-outs hit the cap.
                 let already_replied =
                     self.last_ai_reply_at > 0 && self.last_ai_reply_at >= self.last_incoming_at;
-                if !already_replied {
+                if !already_replied && self.unanswered_reach_outs < PROACTIVE_UNANSWERED_CAP {
                     out.push("replyCheck".to_string());
                 }
             }
@@ -2282,5 +2286,27 @@ mod tests {
         assert!(stripped.get("lastReachOutTarget").is_none());
         assert!(stripped.get("reachOutPending").is_none());
         assert_eq!(stripped["mode"], serde_json::json!("diving"));
+    }
+
+    #[test]
+    fn reply_check_is_suppressed_at_unanswered_cap_and_resumes_after_reset() {
+        let mut s = sched();
+        s.cfg.enabled = true;
+        s.cfg.auto_reply_check_ms = 30_000;
+        let now = 1_000_000;
+        s.unanswered_reach_outs = PROACTIVE_UNANSWERED_CAP;
+        assert!(matches!(
+            s.schedule_reply_check(now, &[]),
+            Outcome::Skipped(_)
+        ));
+        assert_eq!(s.reply_check_at, None);
+        s.reply_check_at = Some(now + 10_000);
+        s.last_incoming_at = now + 5_000;
+        assert!(s.fire_due(now + 10_000).is_empty());
+
+        s.unanswered_reach_outs = 0;
+        assert_eq!(s.schedule_reply_check(now, &[]), Outcome::Armed);
+        assert_eq!(s.reply_check_at, Some(now + 30_000));
+        assert_eq!(s.fire_due(now + 30_000), vec!["replyCheck".to_string()]);
     }
 }

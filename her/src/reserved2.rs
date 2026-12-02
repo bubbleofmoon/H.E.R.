@@ -410,16 +410,26 @@ impl Hub {
         out
     }
 
-    fn reach_out_eligible_for_conv(&self, cfg: &Value, key: &str, conv: &Value) -> bool {
-        Self::reach_out_eligible_for_context(&self.context, cfg, key, conv)
+    fn reach_out_eligible_for_conv(
+        &self,
+        cfg: &Value,
+        wake_cfg: &crate::wake::WakeCfg,
+        key: &str,
+        conv: &Value,
+    ) -> bool {
+        Self::reach_out_eligible_for_context(&self.context, cfg, wake_cfg, key, conv)
     }
 
     fn reach_out_eligible_for_context(
         context: &RuntimeContext,
         cfg: &Value,
+        wake_cfg: &crate::wake::WakeCfg,
         key: &str,
         conv: &Value,
     ) -> bool {
+        if !wake_cfg.proactive_enabled || wake_cfg.proactive_neediness == 0 {
+            return true;
+        }
         if !key.starts_with("group:") {
             return true;
         }
@@ -875,7 +885,7 @@ impl Hub {
         }
         let wc_record = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]);
         let init_cfg = self.wake_cfg_for_conv(&cfg, &key);
-        let init_eligible = self.reach_out_eligible_for_conv(&cfg, &key, conv);
+        let init_eligible = self.reach_out_eligible_for_conv(&cfg, &init_cfg, &key, conv);
         let conv_unanswered = crate::conversation_state::Conversation::from_value(conv)
             .map_or(0, |c| c.unanswered_reach_outs());
         let driver = self.drivers.entry(key.clone()).or_insert_with(|| {
@@ -1066,12 +1076,13 @@ impl Hub {
                         && !self.drivers.contains_key(key)
                     {
                         let init_cfg = self.wake_cfg_for_conv(&cfg, key);
+                        let reach_out_eligible =
+                            self.reach_out_eligible_for_conv(&cfg, &init_cfg, key, conv);
                         let mut created = session::Driver::new(
                             session::scheduler_from_state(init_cfg, conv),
                             crate::text_seed(key, None),
                         );
-                        created.sched.reach_out_eligible =
-                            self.reach_out_eligible_for_conv(&cfg, key, conv);
+                        created.sched.reach_out_eligible = reach_out_eligible;
                         self.drivers.insert(key.clone(), created);
                     }
                 }
@@ -1120,7 +1131,7 @@ impl Hub {
             }
             d.sched.cfg = next_cfg;
             d.sched.reach_out_eligible =
-                Self::reach_out_eligible_for_context(ctx_ref, &cfg, key, conv);
+                Self::reach_out_eligible_for_context(ctx_ref, &cfg, &d.sched.cfg, key, conv);
             d.refresh_observed_state(conv, now);
             self.tokens
                 .entry(key.clone())
@@ -1332,7 +1343,9 @@ impl Hub {
             self.drain_rearm_pending(&cfg);
             let completed_state = self.state()?;
             let conv = &completed_state["conversations"][&key];
-            let reach_out_eligible = self.reach_out_eligible_for_conv(&cfg, &key, conv);
+            let wake_cfg = self.wake_cfg_for_conv(&cfg, &key);
+            let reach_out_eligible =
+                self.reach_out_eligible_for_conv(&cfg, &wake_cfg, &key, conv);
             if let Some(d) = self.drivers.get_mut(&key) {
                 if let Some(record) = crate::conversation_state::WakeConfigRecord::from_value(&conv["wakeConfig"]) {
                     let outcome = wake_sm::sync_driver_wake_config(d, &record, now);

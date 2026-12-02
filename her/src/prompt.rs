@@ -1735,8 +1735,7 @@ fn build_text_only_inner(
         let _ = mode;
     }
 
-    let view = crate::model_view::with_blacklist(context, &cfg);
-    let reminder = crate::schedule::reminder_line_for_model(context, reason, &view);
+    let reminder = crate::schedule::reminder_line_for_model(context, reason, &cfg);
     if !reminder.is_empty() {
         out.push('\n');
         out.push_str(&reminder);

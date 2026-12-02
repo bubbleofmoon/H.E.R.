@@ -142,7 +142,8 @@ impl Driver {
         self.sched.turn_has_sent = self.sched.turn_started_at.is_some_and(|start| self.sched.last_ai_reply_at >= start);
         self.pending_thoughts = conv["pendingThoughts"].as_array().map(|a| a.iter().filter(|t| t["expiresAt"].as_i64().is_none_or(|at| at == 0 || at > now)).count()).unwrap_or(0);
         if self.sched.last_ai_reply_at > previous_reply {
-            self.sched.schedule_reply_check(now, &self.recent_self);
+            let reply_anchor = self.sched.last_ai_reply_at.min(now);
+            self.sched.schedule_reply_check(reply_anchor, &self.recent_self);
         }
     }
     pub fn new(sched: WakeScheduler, seed: u64) -> Self {
