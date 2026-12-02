@@ -136,3 +136,66 @@ fn harness_history_budget_settings_overlay_live_reads_and_reset_defaults() {
     assert_eq!(crate::harness::budget::share(&reset_cfg), 0.82);
     assert!(crate::settings::HARNESS_SUMMARIES.switch(&reset_cfg));
 }
+
+#[test]
+fn gateway_kind_setting_sets_resets_overlays_and_refuses_invalid() {
+    let (_root, context) = settings_fixture("gateway kind setting");
+    let cfg = context.load_config().unwrap();
+    assert_eq!(cfg["gateway"]["kind"], "snowluma");
+
+    let (status, body) = admin_request(
+        &context,
+        "POST",
+        "/api/settings/set",
+        Some(&json!({"setting": "gateway.kind", "value": "onebot11"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(context.load_config().unwrap()["gateway"]["kind"], "onebot11");
+
+    let (status, body) = admin_request(
+        &context,
+        "POST",
+        "/api/settings/set",
+        Some(&json!({"setting": "gateway.kind", "value": "invalid"})),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(context.load_config().unwrap()["gateway"]["kind"], "onebot11");
+
+    let (status, body) = admin_request(
+        &context,
+        "POST",
+        "/api/settings/reset",
+        Some(&json!({"setting": "gateway.kind"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(context.load_config().unwrap()["gateway"]["kind"], "snowluma");
+
+    let (_chat_root, chat_ctx) = chat_fixture("gateway kind chat refused");
+    assert!(!crate::config_tx::is_setting_writable("gateway.kind"));
+    let get_res = crate::mcp::call_prepared(
+        "settings_get",
+        &owner_chat_args(json!({"settingKey": "gateway.kind"})),
+        &chat_ctx,
+    );
+    assert_eq!(get_res["isError"], true, "{get_res}");
+    assert!(
+        get_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(crate::config_tx::SETTINGS_READ_REFUSED),
+        "{get_res}"
+    );
+    let set_res = crate::mcp::call_prepared(
+        "settings_set",
+        &owner_chat_args(json!({"settingKey": "gateway.kind", "value": "onebot11"})),
+        &chat_ctx,
+    );
+    assert_eq!(set_res["isError"], true, "{set_res}");
+    assert!(
+        set_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("禁止在对话中更改此项"),
+        "{set_res}"
+    );
+}

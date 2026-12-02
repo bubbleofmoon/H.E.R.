@@ -145,8 +145,48 @@ fn observe(context: &RuntimeContext, cfg: &Value) -> Result<(), String> {
 
 pub fn probe(context: &RuntimeContext, cfg: &Value) -> Value {
     let deadline = Instant::now() + Duration::from_secs(2);
-    let processes = webui_processes(context, cfg);
-    let online = crate::dependency_watch::probe_status(context, cfg, Some(deadline))
+    let kind = crate::onebot::GatewayKind::from_config(cfg);
+    let processes = if kind.is_snowluma() {
+        webui_processes(context, cfg)
+    } else {
+        None
+    };
+    let status = crate::dependency_watch::probe_status(context, cfg, Some(deadline));
+    probe_with(kind, status, processes)
+}
+
+#[cfg(test)]
+fn probe_with_onebot(
+    kind: crate::onebot::GatewayKind,
+    ob: &crate::onebot::OneBot,
+    webui: Option<Vec<Value>>,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = ob.request_with_deadline("get_status", json!({}), deadline);
+    probe_with(kind, status, webui)
+}
+
+fn probe_with(
+    kind: crate::onebot::GatewayKind,
+    status: Result<Value, String>,
+    processes: Option<Vec<Value>>,
+) -> Value {
+    if kind.is_onebot11() {
+        let online = status
+            .ok()
+            .filter(|body| {
+                body.get("status").and_then(Value::as_str) == Some("ok")
+                    && body.get("retcode").is_none_or(|v| v.as_i64() == Some(0))
+            })
+            .and_then(|body| body.pointer("/data/online").and_then(Value::as_bool));
+        let state = if online == Some(true) {
+            "logged-in"
+        } else {
+            "unknown"
+        };
+        return json!({"ok": true, "state": state, "processes": []});
+    }
+    let online = status
         .ok()
         .filter(|body| body["status"] == "ok" && body["retcode"] == 0)
         .and_then(|body| body["data"]["online"].as_bool());
@@ -259,4 +299,160 @@ fn verified_target(process: &Value) -> Option<Value> {
     }
     // Only PID/start cross the console boundary; neither paths nor account IDs do.
     Some(json!({"pid":native.pid,"start":native.start}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn onebot11_mode_ignores_decoy_webui_and_derives_state_from_get_status() {
+        let webui_hits = Arc::new(AtomicUsize::new(0));
+        let webui_stop = Arc::new(AtomicBool::new(false));
+        let webui_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let webui_port = webui_listener.local_addr().unwrap().port();
+        webui_listener.set_nonblocking(true).unwrap();
+        let hits = webui_hits.clone();
+        let stop = webui_stop.clone();
+        let webui_worker = std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match webui_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 256];
+                        let _ = stream.read(&mut buf);
+                        let body = r#"{"list":[{"pid":123,"path":"C:/QQ.exe","injected":true,"connected":true,"loggedIn":false,"status":"loaded"}]}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ob_online = Arc::new(AtomicBool::new(true));
+        let ob_stop = Arc::new(AtomicBool::new(false));
+        let ob_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ob_port = ob_listener.local_addr().unwrap().port();
+        ob_listener.set_nonblocking(true).unwrap();
+        let online_flag = ob_online.clone();
+        let stop2 = ob_stop.clone();
+        let ob_worker = std::thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                match ob_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let online = online_flag.load(Ordering::SeqCst);
+                        let body = json!({"status":"ok","retcode":0,"data":{"online":online}}).to_string();
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-qq-login-ob11-{}", crate::turn_ledger::mint_id(""))),
+        );
+        let cfg = json!({
+            "consoleToken": "fixture-console-token",
+            "gateway": {"kind": "onebot11", "accessToken": "tok"},
+            "snowluma": {"webuiUrl": format!("http://127.0.0.1:{webui_port}")}
+        });
+        let fixture = crate::runtime::tests::runtime_fixture(
+            root,
+            &cfg,
+            &json!({"onebot": format!("http://127.0.0.1:{ob_port}"), "dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        context
+            .write_atomic(RuntimeArea::Data, "snowluma-webui-token", b"decoy-webui-token")
+            .unwrap();
+
+        let logged_in = probe(&context, &cfg);
+        assert_eq!(logged_in, json!({"ok": true, "state": "logged-in", "processes": []}));
+
+        ob_online.store(false, Ordering::SeqCst);
+        let offline = probe(&context, &cfg);
+        assert_eq!(offline, json!({"ok": true, "state": "unknown", "processes": []}));
+        assert_eq!(webui_hits.load(Ordering::SeqCst), 0, "onebot11 mode must never probe snowluma.webuiUrl");
+
+        webui_stop.store(true, Ordering::SeqCst);
+        ob_stop.store(true, Ordering::SeqCst);
+        let _ = webui_worker.join();
+        let _ = ob_worker.join();
+    }
+
+    #[test]
+    fn onebot11_mode_memory_onebot_maps_online_unknown_and_ignores_webui_data() {
+        let mem = crate::onebot::MemoryOneBot::new();
+        let ob = crate::onebot::OneBot::in_memory(mem.clone());
+        let decoy_webui = Some(vec![json!({
+            "pid": 123,
+            "path": "C:/QQ.exe",
+            "injected": true,
+            "connected": true,
+            "loggedIn": false,
+            "status": "loaded"
+        })]);
+
+        // online: true -> logged-in even with decoy WebUI loaded/not-logged-in process
+        mem.push_reply(
+            "get_status",
+            crate::onebot::MemoryReply::Ok(json!({"online": true})),
+        );
+        assert_eq!(
+            probe_with_onebot(crate::onebot::GatewayKind::OneBot11, &ob, decoy_webui.clone()),
+            json!({"ok": true, "state": "logged-in", "processes": []})
+        );
+
+        // online: false -> unknown (never needs-login)
+        mem.push_reply(
+            "get_status",
+            crate::onebot::MemoryReply::Ok(json!({"online": false})),
+        );
+        assert_eq!(
+            probe_with_onebot(crate::onebot::GatewayKind::OneBot11, &ob, decoy_webui.clone()),
+            json!({"ok": true, "state": "unknown", "processes": []})
+        );
+
+        // online: null -> unknown
+        mem.push_reply(
+            "get_status",
+            crate::onebot::MemoryReply::Ok(json!({"online": null})),
+        );
+        assert_eq!(
+            probe_with_onebot(crate::onebot::GatewayKind::OneBot11, &ob, decoy_webui.clone()),
+            json!({"ok": true, "state": "unknown", "processes": []})
+        );
+
+        // gateway failure -> unknown
+        mem.push_reply(
+            "get_status",
+            crate::onebot::MemoryReply::Unknown("timeout".into()),
+        );
+        assert_eq!(
+            probe_with_onebot(crate::onebot::GatewayKind::OneBot11, &ob, decoy_webui),
+            json!({"ok": true, "state": "unknown", "processes": []})
+        );
+    }
 }

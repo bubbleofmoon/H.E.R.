@@ -230,6 +230,7 @@ struct Dependency {
     script: Option<PathBuf>,
     cwd: PathBuf,
     endpoint: SocketAddr,
+    autoload_hook: bool,
     relay: Option<relay::Settings>,
 }
 
@@ -266,7 +267,10 @@ fn process_match(process: &identity::Process, dependency: &Dependency) -> Result
 }
 
 fn names(cfg: &Value) -> Vec<&'static str> {
-    let mut names = vec!["snowluma"];
+    let mut names = Vec::new();
+    if crate::onebot::GatewayKind::from_config(cfg).is_snowluma() {
+        names.push("snowluma");
+    }
     if !cfg["dependencies"]["relay"].is_null() {
         names.push("relay");
     }
@@ -486,6 +490,7 @@ fn configuration(
         script,
         cwd,
         endpoint: SocketAddr::new(ip, port),
+        autoload_hook: name == "snowluma" && crate::onebot::GatewayKind::from_config(cfg).is_snowluma(),
         relay: None,
     })
 }
@@ -667,7 +672,7 @@ fn ensure(
     if dependency.relay.is_some() {
         // Upstream output may contain keys or login data. Only HER lifecycle metadata is retained.
         command.stdout(Stdio::null()).stderr(Stdio::null());
-    } else {
+    } else if dependency.autoload_hook {
         command.env("SNOWLUMA_HOOK_AUTOLOAD", "1");
     }
     #[cfg(unix)]
@@ -2012,5 +2017,15 @@ mod refusal_log_tests {
         std::fs::remove_dir(root.log(name)).unwrap();
         log_refusal(&context, name, "unavailable");
         assert_eq!(root.lines(name), 1);
+    }
+
+    #[test]
+    fn names_omits_snowluma_when_gateway_kind_is_onebot11() {
+        let ob11 = json!({"gateway": {"kind": "onebot11"}});
+        assert_eq!(names(&ob11), Vec::<&str>::new());
+        let ob11_with_relay = json!({"gateway": {"kind": "onebot11"}, "dependencies": {"relay": {}}});
+        assert_eq!(names(&ob11_with_relay), vec!["relay"]);
+        let default_cfg = json!({});
+        assert_eq!(names(&default_cfg), vec!["snowluma"]);
     }
 }

@@ -148,7 +148,15 @@ fn v8_json_error(body: &[u8], error: &serde_json::Error) -> String {
 /// JS `gatewayInfo()`.
 fn gateway_info(context: &RuntimeContext, cfg: &Value) -> Map<String, Value> {
     let mut info = Map::new();
-    let token = cfg.pointer("/snowluma/accessToken").filter(|v| js_truthy(v)).map(crate::aux_text::js_string).unwrap_or_default();
+    let token = if crate::onebot::GatewayKind::from_config(cfg).is_onebot11() {
+        cfg.pointer("/gateway/accessToken")
+            .filter(|v| js_truthy(v))
+            .or_else(|| cfg.pointer("/snowluma/accessToken").filter(|v| js_truthy(v)))
+    } else {
+        cfg.pointer("/snowluma/accessToken").filter(|v| js_truthy(v))
+    }
+    .map(crate::aux_text::js_string)
+    .unwrap_or_default();
     let reply = gateway_target(context).and_then(|(host_port, prefix)| {
         let ob = crate::onebot::OneBot::try_new_authority(&host_port, token.clone())
             .map_err(|_| "fetch failed".to_string())?;
@@ -210,15 +218,50 @@ fn snowluma_status(context: &RuntimeContext) -> Value {
     let cfg = read_config(context);
     let mut payload = gateway_info(context, &cfg);
     if payload.get("reachable") == Some(&json!(false)) {
-        let home_configured = match cfg.pointer("/snowluma/homeDir") {
-            Some(Value::Null) | None => cfg.pointer("/snowluma/launcherPath").is_some_and(js_truthy),
-            Some(v) => js_truthy(v),
-        };
-        let mut hint = "目前连不上 SnowLuma 网关，请手动检查网关程序是否已跑起（依使用约定本工具不代为下载或拉起进程）。".to_string();
-        if !home_configured {
-            hint.push_str(" 并且核实一下配置文件里的网关 HTTP 入口与实际监听端口是不是一致。");
+        if crate::onebot::GatewayKind::from_config(&cfg).is_onebot11() {
+            payload.insert(
+                "hint".into(),
+                json!("目前连不上 OneBot v11 网关，请手动检查所配置的网关程序（如 NapCat / LLOneBot）是否已启动，并核实网关 HTTP 入口与访问令牌配置。"),
+            );
+        } else {
+            let home_configured = match cfg.pointer("/snowluma/homeDir") {
+                Some(Value::Null) | None => cfg.pointer("/snowluma/launcherPath").is_some_and(js_truthy),
+                Some(v) => js_truthy(v),
+            };
+            let mut hint = "目前连不上 SnowLuma 网关，请手动检查网关程序是否已跑起（依使用约定本工具不代为下载或拉起进程）。".to_string();
+            if !home_configured {
+                hint.push_str(" 并且核实一下配置文件里的网关 HTTP 入口与实际监听端口是不是一致。");
+            }
+            payload.insert("hint".into(), json!(hint));
         }
-        payload.insert("hint".into(), json!(hint));
     }
     Value::Object(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snowluma_status_onebot11_unreachable_uses_generic_hint() {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-aux-ob11-{}", crate::turn_ledger::mint_id(""))),
+        );
+        let cfg = json!({
+            "consoleToken": "fixture-console",
+            "gateway": {"kind": "onebot11", "accessToken": "ob11-tok"},
+            "snowluma": {"homeDir": "C:/decoy-snowluma", "accessToken": "sl-tok"}
+        });
+        let fixture = crate::runtime::tests::runtime_fixture(
+            root,
+            &cfg,
+            &json!({"onebot":"http://127.0.0.1:1","dsh":"http://127.0.0.1:2","model":"http://127.0.0.1:3"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        let result = snowluma_status(&context);
+        assert_eq!(result["reachable"], false);
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("OneBot v11"), "{hint}");
+        assert!(!hint.contains("SnowLuma"), "{hint}");
+    }
 }

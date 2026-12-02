@@ -994,7 +994,7 @@ pub struct Hub {
 
 pub(crate) fn onebot_of(context: &RuntimeContext, cfg: &Value) -> Result<OneBot, String> {
     let url = context.dependency_url("onebot").ok_or_else(|| "runtime OneBot dependency is unavailable".to_string())?;
-    let token = cfg.pointer("/snowluma/accessToken").and_then(Value::as_str).unwrap_or("").to_string();
+    let token = crate::onebot::access_token_from_config(cfg);
     OneBot::try_new_url(url, token)
 }
 

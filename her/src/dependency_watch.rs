@@ -33,17 +33,35 @@ pub fn note_frame(post_type: &str, meta_event_type: &str, status: Option<&Value>
 
 fn edge_report(context: &RuntimeContext, cfg: &Value) {
     let now = crate::parity_clock::now_ms();
-    match gateway_health::with(|h| h.report(now)) {
+    let report = gateway_health::with(|h| h.report(now));
+    edge_report_for(context, cfg, report);
+}
+
+fn edge_report_for(context: &RuntimeContext, cfg: &Value, report: Report) {
+    let kind = crate::onebot::GatewayKind::from_config(cfg);
+    match report {
         Report::Steady => {}
         Report::Degraded(hint) => {
-            crate::safe_println!("[health] ⚠️ 网关依赖汇报异常状态：{hint}");
-            recovery_log::record(context, Trigger::Timer, Component::Snowluma, "degraded", Outcome::Failed, &hint);
-            crate::admin_alert::notify_notice(context, cfg, &format!("SnowLuma 上游不健康：{hint}"), "snowluma-degraded");
+            if kind.is_onebot11() {
+                crate::safe_println!("[health] ⚠️ OneBot v11 网关汇报异常状态：{hint}");
+                recovery_log::record(context, Trigger::Timer, Component::Onebot, "degraded", Outcome::Failed, &hint);
+                crate::admin_alert::notify_notice(context, cfg, &format!("OneBot v11 网关上游不健康：{hint}"), "gateway-degraded");
+            } else {
+                crate::safe_println!("[health] ⚠️ 网关依赖汇报异常状态：{hint}");
+                recovery_log::record(context, Trigger::Timer, Component::Snowluma, "degraded", Outcome::Failed, &hint);
+                crate::admin_alert::notify_notice(context, cfg, &format!("SnowLuma 上游不健康：{hint}"), "snowluma-degraded");
+            }
         }
         Report::Recovered => {
-            crate::safe_println!("[health] ✅ SnowLuma 网关事件流恢复正常（good 非 false 且心跳/事件可达）");
-            recovery_log::record(context, Trigger::Recovery, Component::Snowluma, "recovered", Outcome::Ok, "receive chain healthy again");
-            crate::admin_alert::notify_notice(context, cfg, "SnowLuma 网关接收链路已恢复", "snowluma-recovered");
+            if kind.is_onebot11() {
+                crate::safe_println!("[health] ✅ OneBot v11 网关事件流恢复正常（good 非 false 且心跳/事件可达）");
+                recovery_log::record(context, Trigger::Recovery, Component::Onebot, "recovered", Outcome::Ok, "receive chain healthy again");
+                crate::admin_alert::notify_notice(context, cfg, "OneBot v11 网关接收链路已恢复", "gateway-recovered");
+            } else {
+                crate::safe_println!("[health] ✅ SnowLuma 网关事件流恢复正常（good 非 false 且心跳/事件可达）");
+                recovery_log::record(context, Trigger::Recovery, Component::Snowluma, "recovered", Outcome::Ok, "receive chain healthy again");
+                crate::admin_alert::notify_notice(context, cfg, "SnowLuma 网关接收链路已恢复", "snowluma-recovered");
+            }
         }
     }
 }
@@ -112,6 +130,9 @@ pub async fn adopt_heal(
     http_token: &mut Option<String>,
     cfg_raw: &mut Value,
 ) -> bool {
+    if crate::onebot::GatewayKind::from_config(cfg_raw).is_onebot11() {
+        return false;
+    }
     if !throttle.allow(crate::parity_clock::now_ms()) {
         return false;
     }
@@ -799,5 +820,45 @@ mod tests {
         assert_eq!(snap["goodSource"], "heartbeat");
         assert_eq!(snap["lastPacketKind"], "meta_event/heartbeat");
         gateway_health::with(|h| *h = gateway_health::GatewayHealth::new());
+    }
+
+    #[test]
+    fn onebot11_mode_edge_report_uses_onebot_component_and_adopt_heal_skips_throttle() {
+        let root = gap_root("ob11-watch");
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let mut cfg = json!({"gateway": {"kind": "onebot11"}});
+        edge_report_for(&context, &cfg, Report::Degraded("OneBot v11 网关异常".into()));
+        edge_report_for(&context, &cfg, Report::Recovered);
+
+        let rows: Vec<Value> = std::fs::read_to_string(root.join("data/run-record.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["component"], "onebot");
+        assert_eq!(rows[0]["event"], "degraded");
+        assert_eq!(rows[1]["component"], "onebot");
+        assert_eq!(rows[1]["event"], "recovered");
+
+        let mut throttle = crate::snowluma_heal::Throttle::default();
+        let mut ws = "ws://127.0.0.1:1".to_string();
+        let mut ws_tok = Some("ws".to_string());
+        let mut http_tok = Some("http".to_string());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let changed = rt.block_on(adopt_heal(
+            &context,
+            &mut throttle,
+            "close",
+            &mut ws,
+            &mut ws_tok,
+            &mut http_tok,
+            &mut cfg,
+        ));
+        assert!(!changed);
+        assert!(throttle.allow(crate::parity_clock::now_ms()), "onebot11 mode must not burn heal throttle");
+        let run_record = std::fs::read_to_string(root.join("data/run-record.jsonl")).unwrap();
+        assert!(!run_record.contains("token-heal"), "{run_record}");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

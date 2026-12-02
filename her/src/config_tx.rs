@@ -1537,7 +1537,7 @@ pub(crate) fn is_setting_writable(path: &str) -> bool {
             return false;
         }
     }
-    if p.starts_with("snowluma.") {
+    if p.starts_with("snowluma.") || p.starts_with("gateway.") {
         return false;
     }
     SETTINGS_WRITABLE.contains(&p)

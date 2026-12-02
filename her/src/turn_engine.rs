@@ -541,12 +541,7 @@ impl TurnEngine {
             .dependency_url("onebot")
             .ok_or_else(|| "runtime OneBot dependency is unavailable".to_string())?
             .to_string();
-        let token = cfg
-            .get("snowluma")
-            .and_then(|s| s.get("accessToken"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .to_string();
+        let token = crate::onebot::access_token_from_config(cfg);
 
         let mut secrets = vec![token.clone()];
         let console_token = context.effective_console_token(cfg);

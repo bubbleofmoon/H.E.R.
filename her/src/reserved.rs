@@ -460,10 +460,7 @@ impl Hub {
         let cfg = context.load_config().map_err(|e| e.to_string())?;
         let ob = crate::onebot::OneBot::try_new_url(
             context.dependency_url("onebot").ok_or("missing OneBot")?,
-            cfg.pointer("/snowluma/accessToken")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .into(),
+            crate::onebot::access_token_from_config(&cfg),
         )?;
         mutate(context, |s| {
             *s = State {
@@ -690,10 +687,7 @@ impl Hub {
                 self.context
                     .dependency_url("onebot")
                     .ok_or("missing OneBot")?,
-                cfg.pointer("/snowluma/accessToken")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .into(),
+                crate::onebot::access_token_from_config(&cfg),
             )?;
             chat::send_recorded(
                 &self.context,

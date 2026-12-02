@@ -29,6 +29,68 @@ impl Drop for InputStatusReturned {
     }
 }
 
+/// Configured QQ gateway adapter kind (`gateway.kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GatewayKind {
+    #[default]
+    Snowluma,
+    OneBot11,
+}
+
+impl GatewayKind {
+    pub fn from_config(cfg: &serde_json::Value) -> Self {
+        match crate::settings::GATEWAY_KIND.text(cfg).as_deref() {
+            Some("onebot11") => Self::OneBot11,
+            _ => Self::Snowluma,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Snowluma => "snowluma",
+            Self::OneBot11 => "onebot11",
+        }
+    }
+
+    pub fn is_snowluma(self) -> bool {
+        matches!(self, Self::Snowluma)
+    }
+
+    pub fn is_onebot11(self) -> bool {
+        matches!(self, Self::OneBot11)
+    }
+}
+
+fn non_empty_config_str(cfg: &serde_json::Value, pointer: &str) -> Option<String> {
+    cfg.pointer(pointer)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Canonical OneBot HTTP access token from runtime config, preferring `gateway.accessToken`
+/// in `onebot11` mode and `snowluma.accessToken` in `snowluma` mode.
+pub(crate) fn access_token_from_config(cfg: &serde_json::Value) -> String {
+    match GatewayKind::from_config(cfg) {
+        GatewayKind::OneBot11 => non_empty_config_str(cfg, "/gateway/accessToken")
+            .or_else(|| non_empty_config_str(cfg, "/snowluma/accessToken"))
+            .unwrap_or_default(),
+        GatewayKind::Snowluma => non_empty_config_str(cfg, "/snowluma/accessToken")
+            .or_else(|| non_empty_config_str(cfg, "/gateway/accessToken"))
+            .unwrap_or_default(),
+    }
+}
+
+/// Canonical OneBot WebSocket access token from runtime config, preferring `gateway.wsAccessToken`
+/// in `onebot11` mode before falling back to [`access_token_from_config`].
+pub(crate) fn ws_token_from_config(cfg: &serde_json::Value) -> String {
+    match GatewayKind::from_config(cfg) {
+        GatewayKind::OneBot11 => non_empty_config_str(cfg, "/gateway/wsAccessToken")
+            .unwrap_or_else(|| access_token_from_config(cfg)),
+        GatewayKind::Snowluma => access_token_from_config(cfg),
+    }
+}
+
 /// 发送目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -2014,5 +2076,54 @@ mod tests {
         let get_calls: Vec<_> = mem.calls().into_iter().filter(|c| c.method == "GET").collect();
         assert_eq!(get_calls.len(), 2);
         assert_eq!(get_calls[0].action, "get_login_info");
+    }
+
+    #[test]
+    fn gateway_kind_and_token_readers_follow_mode_and_fallback() {
+        assert_eq!(GatewayKind::from_config(&serde_json::json!({})), GatewayKind::Snowluma);
+        assert!(GatewayKind::from_config(&serde_json::json!({})).is_snowluma());
+        assert_eq!(
+            GatewayKind::from_config(&serde_json::json!({"gateway": {"kind": "onebot11"}})),
+            GatewayKind::OneBot11
+        );
+        assert!(GatewayKind::from_config(&serde_json::json!({"gateway": {"kind": "onebot11"}})).is_onebot11());
+        assert_eq!(
+            GatewayKind::from_config(&serde_json::json!({"gateway": {"kind": "unknown"}})),
+            GatewayKind::Snowluma
+        );
+
+        let both = serde_json::json!({
+            "gateway": {"kind": "onebot11", "accessToken": "ob11-http", "wsAccessToken": "ob11-ws"},
+            "snowluma": {"accessToken": "sl-tok"}
+        });
+        assert_eq!(access_token_from_config(&both), "ob11-http");
+        assert_eq!(ws_token_from_config(&both), "ob11-ws");
+
+        let ob11_no_ws = serde_json::json!({
+            "gateway": {"kind": "onebot11", "accessToken": "ob11-http", "wsAccessToken": ""},
+            "snowluma": {"accessToken": "sl-tok"}
+        });
+        assert_eq!(ws_token_from_config(&ob11_no_ws), "ob11-http");
+
+        let ob11_fallback_sl = serde_json::json!({
+            "gateway": {"kind": "onebot11", "accessToken": ""},
+            "snowluma": {"accessToken": "sl-tok"}
+        });
+        assert_eq!(access_token_from_config(&ob11_fallback_sl), "sl-tok");
+        assert_eq!(ws_token_from_config(&ob11_fallback_sl), "sl-tok");
+
+        let sl_both = serde_json::json!({
+            "gateway": {"kind": "snowluma", "accessToken": "ob11-http", "wsAccessToken": "ob11-ws"},
+            "snowluma": {"accessToken": "sl-tok"}
+        });
+        assert_eq!(access_token_from_config(&sl_both), "sl-tok");
+        assert_eq!(ws_token_from_config(&sl_both), "sl-tok");
+
+        let sl_fallback_gw = serde_json::json!({
+            "gateway": {"accessToken": "ob11-http", "wsAccessToken": "ob11-ws"},
+            "snowluma": {"accessToken": ""}
+        });
+        assert_eq!(access_token_from_config(&sl_fallback_gw), "ob11-http");
+        assert_eq!(ws_token_from_config(&sl_fallback_gw), "ob11-http");
     }
 }

@@ -22,18 +22,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 const DECISION_NAME: &str = "logs/rbridge-live.jsonl";
 
-#[derive(Deserialize, Debug, Default)]
-struct Config {
-    #[serde(default)]
-    snowluma: Option<SnowLuma>,
-}
-
-#[derive(Deserialize, Debug, Default)]
-struct SnowLuma {
-    #[serde(rename = "accessToken", default)]
-    access_token: Option<String>,
-}
-
 const fn default_true() -> bool {
     true
 }
@@ -1015,12 +1003,8 @@ pub(crate) async fn run(
     let mut lock_touched = std::time::Instant::now();
 
     let mut cfg_raw = runtime_context.load_config().map_err(|e| e.to_string())?;
-    let cfg: Config = serde_json::from_value(cfg_raw.clone())?;
-    let mut token = cfg
-        .snowluma
-        .as_ref()
-        .and_then(|s| s.access_token.clone())
-        .filter(|t| !t.is_empty());
+    gateway_health::with(|h| h.configure(&cfg_raw));
+    let mut token = Some(onebot::ws_token_from_config(&cfg_raw)).filter(|t| !t.is_empty());
 
     println!("[her] mode: --live 已指定（是否真发消息还要看 --live-groups）");
     println!(
@@ -1250,12 +1234,9 @@ pub(crate) async fn run(
             .dependency_url("onebot")
             .ok_or("isolated runtime requires a OneBot HTTP endpoint")?
             .to_string();
-        let http_token = heal_http_token.clone().unwrap_or_else(|| {
-            cfg.snowluma
-                .as_ref()
-                .and_then(|s| s.access_token.clone())
-                .unwrap_or_default()
-        });
+        let http_token = heal_http_token
+            .clone()
+            .unwrap_or_else(|| onebot::access_token_from_config(&cfg_raw));
         let http_ob = onebot::OneBot::try_new_url(&http_base, http_token.clone())
             .map_err(|_| "isolated runtime requires a valid loopback OneBot HTTP endpoint")?;
 
@@ -1584,7 +1565,10 @@ pub(crate) async fn run(
                             ) {
                                 println!("[her] identity.json 未能写入：{error}");
                             }
-                            if !http_token.is_empty() && self_id != 0 {
+                            if (!http_token.is_empty()
+                                || onebot::GatewayKind::from_config(&cfg_raw).is_onebot11())
+                                && self_id != 0
+                            {
                                 let admitted = runtime_context
                                     .load_config()
                                     .map(|now_cfg| social_state::admitted_ids(&now_cfg, "group"))

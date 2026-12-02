@@ -5,7 +5,6 @@ use serde_json::{json, Value};
 
 /// One of `options`, given exactly as listed (not trimmed, in its own case); `default` is one of them. A `config.json`
 /// value that is not an option reads as the default.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) struct Choice {
     pub options: &'static [&'static str],
