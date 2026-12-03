@@ -852,6 +852,34 @@ fn seam4_console_queue_mode_rules_and_locked_part_guards() {
     );
     assert_eq!(st, 200, "resume autoPaused: {resumed}");
     assert!(resumed["autoPaused"].is_null());
+
+    // Evolution ledger reflects manual approve (ps1 -> accepted), owner undo (ps1 -> reverted), and manual reject (ps2 -> rejected)
+    let (st_ev, ledger) = rig.console(
+        "GET",
+        &format!("/api/evolution/ledger?targetId={pid}&limit=10"),
+        None,
+    );
+    assert_eq!(st_ev, 200, "GET /api/evolution/ledger: {ledger}");
+    assert_eq!(ledger["ok"], true);
+    let entries = ledger["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["suggestion_id"] == "ps1" && e["status"] == "accepted"),
+        "expected accepted ledger entry for ps1: {ledger}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["suggestion_id"] == "ps1" && e["status"] == "reverted"),
+        "expected reverted ledger entry for undone ps1: {ledger}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["suggestion_id"] == "ps2" && e["status"] == "rejected"),
+        "expected rejected ledger entry for ps2: {ledger}"
+    );
 }
 
 #[test]
@@ -1243,4 +1271,210 @@ fn seam3_auto_edit_checker_faithfulness_notice_undo_and_limits() {
         after_item["persona"]["activeVersion"], before_ver,
         "unavailable checker must never self-approve"
     );
+}
+
+#[test]
+fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
+    let mut rig = Rig::start(
+        "seam5",
+        false,
+        Some(json!([
+            {"id": "cloud-main", "model": "cloud-model"},
+            {"id": "local-planner", "model": "planner-local"}
+        ])),
+    );
+
+    let (_, c1) = rig.console(
+        "POST",
+        "/api/personas/create",
+        Some(&json!({
+            "name": "小鲸鱼",
+            "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。平时总喜欢假装高冷，其实很关心群里每个人说的话。",
+            "notes": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。",
+            "compact": "你是小鲸鱼，群里的蓝色小鲸鱼，嘴硬心软、爱吐槽但很讲义气，平时爱聊大海和日常。",
+            "names": ["小鲸鱼", "鲸鱼"]
+        })),
+    );
+    let p1 = c1["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/approve",
+            Some(&json!({"id": p1, "version": 1}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/assign",
+            Some(&json!({"default": p1}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/auto-rules",
+            Some(&json!({
+                "id": p1,
+                "editMode": "auto",
+                "autoRules": {"parts": ["notes", "compact"], "perWeek": 5, "monthlyDriftPause": false, "notify": true}
+            }))
+        ).0,
+        200
+    );
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/rules/toggle",
+            Some(&json!({"id": "rules.redLines.noGroupRewriteOwnerOrPersona", "enabled": false, "confirm": true}))
+        ).0,
+        200
+    );
+
+    let mut sv2: Value =
+        serde_json::from_str(&fs::read_to_string(rig.root.join("data/social-v2.json")).unwrap())
+            .unwrap();
+    sv2["conversations"][GROUP_KEY]["recentMessages"] = json!([
+        {"seq": 1, "messageId": "95001", "sender": "小鲸鱼", "userId": SELF_ID.to_string(), "text": "我最喜欢看海底珊瑚和云朵", "isSelf": true, "time": 1000}
+    ]);
+    fs::write(rig.root.join("data/social-v2.json"), sv2.to_string()).unwrap();
+
+    rig.start_live();
+
+    // 1. Round 1 on cloud-main: checker rejects -> rejected ledger entry with cloud-main provenance.
+    rig.model.push_checker(ModelAction::CheckerJson(
+        json!({"approved": false, "reason": "风格偏移"}),
+    ));
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-rej-cloud".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({
+            "part": "notes",
+            "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，喜欢喝奶茶。",
+            "reason": "尝试补充奶茶偏好",
+            "problemTag": "style-consistency",
+            "evidenceMessageIds": ["95001"]
+        }),
+    });
+    rig.model.push_turn(ModelAction::Text("好呀。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第一轮", 85001);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let (_, res) = rig.console(
+                "GET",
+                &format!(
+                    "/api/evolution/ledger?targetId={p1}&status=rejected&modelRoute=cloud-main"
+                ),
+                None,
+            );
+            res["entries"].as_array().is_some_and(|a| !a.is_empty())
+        },
+        || "rejected entry recorded with cloud-main provenance".into(),
+    );
+
+    // 2. Switch conversation route to local-planner -> checker receives prior cloud-main history & accepts.
+    let (st_set, set_res) = rig.console(
+        "POST",
+        "/api/settings/conversation/set",
+        Some(&json!({"conversation": GROUP_KEY, "setting": "conversation.route", "value": "local-planner"})),
+    );
+    assert_eq!(st_set, 200, "set conversation.route: {set_res}");
+
+    rig.model.push_checker(ModelAction::CheckerJson(
+        json!({"approved": true, "reason": "符合自身表达"}),
+    ));
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-acc-local".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({
+            "part": "notes",
+            "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。也喜欢海底珊瑚。",
+            "reason": "自己提到喜欢珊瑚",
+            "problemTag": "style-consistency",
+            "evidenceMessageIds": ["95001"]
+        }),
+    });
+    rig.model.push_turn(ModelAction::Text("好呀。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第二轮", 85002);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let (_, res) = rig.console(
+                "GET",
+                &format!(
+                    "/api/evolution/ledger?targetId={p1}&status=accepted&modelRoute=local-planner"
+                ),
+                None,
+            );
+            res["entries"].as_array().is_some_and(|a| !a.is_empty())
+        },
+        || "accepted entry recorded with local-planner provenance".into(),
+    );
+
+    let checker_reqs = rig.model.checker_requests();
+    assert!(
+        checker_reqs.len() >= 2
+            && checker_reqs[1].joined_text.contains("历史演化记录")
+            && checker_reqs[1].joined_text.contains("cloud-main"),
+        "second checker prompt must carry cross-route ledger history: {checker_reqs:?}"
+    );
+
+    // 3. Round 3 on local-planner: faithfulness fails -> reverted ledger entry.
+    rig.model.push_checker(ModelAction::CheckerJson(
+        json!({"approved": true, "reason": "ok"}),
+    ));
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-rev-local".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({
+            "part": "compact",
+            "proposedText": "我是另一个客服账号。",
+            "reason": "漂移测试",
+            "problemTag": "identity-drift",
+            "evidenceMessageIds": ["95001"]
+        }),
+    });
+    rig.model.push_turn(ModelAction::Text("嗯。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第三轮", 85003);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let (_, res) = rig.console(
+                "GET",
+                &format!(
+                    "/api/evolution/ledger?targetId={p1}&status=reverted&modelRoute=local-planner"
+                ),
+                None,
+            );
+            res["entries"].as_array().is_some_and(|a| !a.is_empty())
+        },
+        || "reverted entry recorded with local-planner provenance".into(),
+    );
+
+    // Verify bounded GET /api/evolution/ledger?limit=2 and GET /api/evolution/summary.
+    let (st_lim, lim_res) = rig.console(
+        "GET",
+        &format!("/api/evolution/ledger?targetId={p1}&limit=2"),
+        None,
+    );
+    assert_eq!(st_lim, 200, "{lim_res}");
+    assert_eq!(lim_res["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(lim_res["total"], 3);
+
+    let (st_sum, sum_res) = rig.console("GET", "/api/evolution/summary", None);
+    assert_eq!(st_sum, 200, "{sum_res}");
+    assert_eq!(sum_res["totalEntries"], 3);
+    assert_eq!(sum_res["byStatus"]["rejected"], 1);
+    assert_eq!(sum_res["byStatus"]["accepted"], 1);
+    assert_eq!(sum_res["byStatus"]["reverted"], 1);
+    assert_eq!(sum_res["byModelRoute"]["cloud-main"], 1);
+    assert_eq!(sum_res["byModelRoute"]["local-planner"], 2);
 }

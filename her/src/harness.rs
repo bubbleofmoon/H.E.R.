@@ -1240,6 +1240,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 }
             }
             self.progress.lock().unwrap_or_else(|p| p.into_inner()).model = ctx.route.model.clone();
+            self.request.tools.set_active_route(&ctx.route.id, &ctx.route.model);
             // #160: the menu is narrowed by the current authority and tool switches before every
             // request, a retry included; revoked authority ends the turn here, as in `check_bound`.
             let offered = match self.request.tools.model_tools() {

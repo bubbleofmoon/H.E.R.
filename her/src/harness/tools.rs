@@ -39,6 +39,14 @@ pub(crate) fn persona_suggest_edit_definition() -> Value {
                         ]
                     },
                     "description": "引用的你自己的消息编号列表。"
+                },
+                "problemTag": {
+                    "type": "string",
+                    "description": "可选的问题归类标签，用于串联同主题历史演化记录。"
+                },
+                "predictedOutcome": {
+                    "type": "string",
+                    "description": "可选的预期改进效果说明。"
                 }
             },
             "required": ["part", "proposedText", "reason", "evidenceMessageIds"]
@@ -57,6 +65,8 @@ pub struct Tools {
     mode_prompt: String,
     /// Target member QQ ID for a group `reminder:<id>` turn, defaulted onto `atUserId` when omitted.
     reminder_at_user_id: Option<i64>,
+    /// Active `(route_id, model_id)` for the current step of the turn (`TurnStep::step`).
+    active_route: Arc<std::sync::Mutex<Option<(String, String)>>>,
 }
 
 #[derive(Clone)]
@@ -130,7 +140,20 @@ impl Tools {
             memory_store: super::TurnMemoryStore::new(),
             mode_prompt,
             reminder_at_user_id: None,
+            active_route: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    pub(super) fn set_active_route(&self, route_id: &str, model_id: &str) {
+        *self.active_route.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((route_id.to_string(), model_id.to_string()));
+    }
+
+    fn active_route(&self) -> Option<(String, String)> {
+        self.active_route
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub(crate) fn with_interactions(mut self, mailbox: Option<Arc<super::interactions::Mailbox>>) -> Self {
@@ -166,6 +189,7 @@ impl Tools {
             memory_store: super::TurnMemoryStore::new(),
             mode_prompt: String::new(),
             reminder_at_user_id: None,
+            active_route: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -360,11 +384,13 @@ impl Tools {
             );
         }
         if call.fn_name == PERSONA_SUGGEST_EDIT {
-            return match crate::persona_suggestions::submit_from_tool(
+            let active = self.active_route();
+            return match crate::persona_suggestions::submit_from_tool_with_route(
                 &authority.context,
                 &cfg,
                 &authority.conversation,
                 args,
+                active.as_ref().map(|(r, m)| (r.as_str(), m.as_str())),
             ) {
                 Ok(payload) => text(&payload.to_string(), false),
                 Err(msg) => error(&msg),

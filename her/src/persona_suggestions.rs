@@ -889,12 +889,151 @@ fn current_part_preview(active: &Value, part: &str) -> String {
     }
 }
 
-/// Companion-mode tool `persona_suggest_edit` entry point (`harness::tools`).
+fn resolve_active_route(
+    context: &RuntimeContext,
+    cfg: &Value,
+    conversation: &str,
+    active_route: Option<(&str, &str)>,
+) -> (String, String) {
+    let mut secrets = crate::settings::stored_secrets(context).unwrap_or_default();
+    secrets.extend(crate::settings::harness_credential(context));
+    if let Some((route_id, model_id)) = active_route {
+        let r = crate::harness::routes::redact_credentials(route_id, &secrets);
+        let m = crate::harness::routes::redact_credentials(model_id, &secrets);
+        if !r.is_empty() && !m.is_empty() {
+            return (r, m);
+        }
+    }
+    if let Ok(chain) = crate::harness::routes::chain(cfg) {
+        let selected = if conversation.trim().is_empty() {
+            crate::settings::HARNESS_FIRST_ROUTE
+                .read(cfg)
+                .as_str()
+                .map(str::to_string)
+        } else {
+            crate::harness::routes::selected(context, cfg, conversation)
+        };
+        let order = crate::harness::routes::conversation_order(&chain, selected.as_deref());
+        if let Some(first) = order.first() {
+            return (
+                crate::harness::routes::redact_credentials(&first.id, &secrets),
+                crate::harness::routes::redact_credentials(&first.model, &secrets),
+            );
+        }
+    }
+    ("unspecified".to_string(), "unspecified".to_string())
+}
+
+fn summarize_edit(part: &str, proposed_text: &str) -> String {
+    let single_line: String = crate::initial_prompts::normalize_text(proposed_text)
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .collect();
+    let preview = crate::social_mem::truncate_text(single_line.trim(), 120);
+    format!("{part}: {preview}")
+}
+
+fn record_ledger_best_effort(
+    context: &RuntimeContext,
+    input: crate::evolution_ledger::NewLedgerEntry,
+) {
+    if let Err((_, err)) = crate::evolution_ledger::record_entry(context, input) {
+        crate::safe_eprintln!("[evolution-ledger] failed to record entry: {err}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ledger_entry_from_suggestion(
+    context: &RuntimeContext,
+    suggestion: &Value,
+    status: crate::evolution_ledger::LedgerStatus,
+    version_before: Option<u64>,
+    version_after: Option<u64>,
+    observed_outcome: String,
+    gate_summary: Option<Value>,
+) -> crate::evolution_ledger::NewLedgerEntry {
+    let persona_id = suggestion["personaId"].as_str().unwrap_or("").to_string();
+    let part = suggestion["part"].as_str().unwrap_or("notes").to_string();
+    let proposed_text = suggestion["proposedText"].as_str().unwrap_or("");
+    let patch = if suggestion["patch"].is_object() {
+        suggestion["patch"].clone()
+    } else {
+        json!({ part.as_str(): proposed_text })
+    };
+    let edit_fingerprint = suggestion["editFingerprint"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            crate::evolution_ledger::compute_edit_fingerprint(&persona_id, &part, &patch)
+        });
+    let edit_summary = suggestion["editSummary"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| summarize_edit(&part, proposed_text));
+    let problem_tag = crate::evolution_ledger::normalize_problem_tag(
+        suggestion["problemTag"].as_str(),
+        &part,
+    );
+    let rationale = suggestion["reason"].as_str().unwrap_or("").to_string();
+    let predicted_outcome = suggestion["predictedOutcome"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("在保持人设一致性的前提下优化 {part}"));
+
+    let (model_route, model_id) = match (
+        suggestion["modelRoute"].as_str().filter(|s| !s.is_empty()),
+        suggestion["modelId"].as_str().filter(|s| !s.is_empty()),
+    ) {
+        (Some(r), Some(m)) => (r.to_string(), m.to_string()),
+        _ => {
+            let cfg = context.load_config().unwrap_or_else(|_| json!({}));
+            let conv = suggestion["conversation"].as_str().unwrap_or("");
+            resolve_active_route(context, &cfg, conv, None)
+        }
+    };
+
+    crate::evolution_ledger::NewLedgerEntry {
+        created_at_ms: None,
+        round: None,
+        tier: crate::evolution_ledger::LedgerTier::Tier1Persona,
+        target_kind: "persona".to_string(),
+        target_id: persona_id,
+        problem_tag,
+        status,
+        edit_summary,
+        edit_fingerprint,
+        rationale,
+        predicted_outcome,
+        observed_outcome,
+        model_route,
+        model_id,
+        version_before,
+        version_after,
+        suggestion_id: suggestion["id"].as_str().map(str::to_string),
+        gate_summary,
+    }
+}
+
+/// Companion-mode tool `persona_suggest_edit` entry point for unit tests.
+#[cfg(test)]
 pub(crate) fn submit_from_tool(
     context: &RuntimeContext,
     cfg: &Value,
     conversation: &str,
     args: &Value,
+) -> Result<Value, String> {
+    submit_from_tool_with_route(context, cfg, conversation, args, None)
+}
+
+pub(crate) fn submit_from_tool_with_route(
+    context: &RuntimeContext,
+    cfg: &Value,
+    conversation: &str,
+    args: &Value,
+    active_route: Option<(&str, &str)>,
 ) -> Result<Value, String> {
     if !crate::persona::applies(context) {
         return Err("当前模式不使用人设。".to_string());
@@ -913,6 +1052,18 @@ pub(crate) fn submit_from_tool(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "请提供修改理由 reason。".to_string())?;
     check_candidate_safety(context, reason).map_err(|(_, e)| e)?;
+    let raw_problem_tag = args.get("problemTag").and_then(Value::as_str);
+    if let Some(tag) = raw_problem_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        check_candidate_safety(context, tag).map_err(|(_, e)| e)?;
+    }
+    let raw_predicted_outcome = args
+        .get("predictedOutcome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(pred) = raw_predicted_outcome {
+        check_candidate_safety(context, pred).map_err(|(_, e)| e)?;
+    }
 
     let raw_ids = args["evidenceMessageIds"]
         .as_array()
@@ -976,6 +1127,17 @@ pub(crate) fn submit_from_tool(
         })
         .collect();
 
+    let (model_route, model_id) =
+        resolve_active_route(context, cfg, conversation, active_route);
+    let problem_tag =
+        crate::evolution_ledger::normalize_problem_tag(raw_problem_tag, &canonical_part);
+    let predicted_outcome = raw_predicted_outcome
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("在保持人设一致性的前提下优化 {canonical_part}"));
+    let edit_fingerprint =
+        crate::evolution_ledger::compute_edit_fingerprint(&persona_id, &canonical_part, &patch);
+    let edit_summary = summarize_edit(&canonical_part, proposed_text);
+
     let mut base_record = json!({
         "personaId": persona_id,
         "personaName": persona_name,
@@ -985,6 +1147,12 @@ pub(crate) fn submit_from_tool(
         "proposedText": proposed_text,
         "patch": patch,
         "reason": reason,
+        "problemTag": problem_tag,
+        "predictedOutcome": predicted_outcome,
+        "editFingerprint": edit_fingerprint,
+        "editSummary": edit_summary,
+        "modelRoute": model_route,
+        "modelId": model_id,
         "evidenceMessageIds": evidence_ids,
         "evidenceSnippets": evidence_snippets,
         "mode": edit_mode,
@@ -1155,11 +1323,25 @@ pub(crate) fn submit_from_tool(
             )
         })
         .collect();
-    let checker_system = "你是独立的人设审校者。根据人设当前设定、拟修改字段、修改理由和她自己的历史发言证据，判断是否应该批准本次微调。要求保持人设核心性格一致，不越权、不引入外部规则修改。只输出一行 JSON：{\"approved\": true|false, \"reason\": \"简短原因\"}。";
-    let checker_input = format!(
-        "人设名称：{redacted_persona_name}\n目标字段：{canonical_part}\n当前内容：{current_text}\n拟修改内容：{redacted_proposed}\n修改理由：{redacted_reason}\n历史发言证据：\n{}",
-        evidence_lines.join("\n")
+    let ledger_context = crate::evolution_ledger::render_bounded_prompt_context_with_redacted_cfg(
+        context,
+        &redacted_cfg,
+        &persona_id,
+        crate::evolution_ledger::DEFAULT_PROMPT_CONTEXT_MAX_CHARS,
     );
+    let checker_system = "你是独立的人设审校者。根据人设当前设定、拟修改字段、修改理由和她自己的历史发言证据，判断是否应该批准本次微调。要求保持人设核心性格一致，不越权、不引入外部规则修改。只输出一行 JSON：{\"approved\": true|false, \"reason\": \"简短原因\"}。";
+    let checker_input = if ledger_context.is_empty() {
+        format!(
+            "人设名称：{redacted_persona_name}\n目标字段：{canonical_part}\n当前内容：{current_text}\n拟修改内容：{redacted_proposed}\n修改理由：{redacted_reason}\n历史发言证据：\n{}",
+            evidence_lines.join("\n")
+        )
+    } else {
+        format!(
+            "人设名称：{redacted_persona_name}\n目标字段：{canonical_part}\n当前内容：{current_text}\n拟修改内容：{redacted_proposed}\n修改理由：{redacted_reason}\n历史发言证据：\n{}\n\n{}",
+            evidence_lines.join("\n"),
+            ledger_context
+        )
+    };
 
     // Call independent checker with NO locks held!
     let checker_call = crate::harness::one_shot::persona_checker_complete(
@@ -1237,6 +1419,18 @@ pub(crate) fn submit_from_tool(
             Ok(base_record)
         })
         .map_err(|(_, e)| e)?;
+        record_ledger_best_effort(
+            context,
+            ledger_entry_from_suggestion(
+                context,
+                &saved,
+                crate::evolution_ledger::LedgerStatus::Rejected,
+                Some(base_version),
+                None,
+                format!("checker rejected: {checker_reason}"),
+                Some(json!({"stage": "checker", "checker": checker_decision})),
+            ),
+        );
         return Ok(json!({
             "ok": true,
             "approved": false,
@@ -1354,6 +1548,7 @@ pub(crate) fn submit_from_tool(
                 Ok(active_now) => {
                     let report_val = serde_json::to_value(&report).unwrap_or(Value::Null);
                     let store_res = mutate(context, |doc| {
+                        let mut saved_item = None;
                         if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
                             item["status"] = json!("applied");
                             item["resolvedAt"] = json!(now());
@@ -1361,23 +1556,41 @@ pub(crate) fn submit_from_tool(
                             item["appliedVersion"] = json!(active_now);
                             item["previousActiveVersion"] = json!(base_version);
                             item["faithfulnessReport"] = report_val.clone();
+                            saved_item = Some(item.clone());
                         }
-                        Ok(())
+                        Ok(saved_item)
                     });
                     crate::persona::rebrief_persona_conversations(context, &persona_id);
-                    if let Err((_, store_err)) = store_res {
-                        let alert = format!(
-                            "人设「{persona_name}」已激活至 v{active_now}（提案 {suggestion_id}），但建议状态记录写入失败：{store_err}"
-                        );
-                        send_owner_alert(
+                    let saved_item = match store_res {
+                        Ok(item) => item,
+                        Err((_, store_err)) => {
+                            let alert = format!(
+                                "人设「{persona_name}」已激活至 v{active_now}（提案 {suggestion_id}），但建议状态记录写入失败：{store_err}"
+                            );
+                            send_owner_alert(
+                                context,
+                                cfg,
+                                &alert,
+                                &format!("persona-auto-edit-store-err:{suggestion_id}"),
+                            );
+                            return Err(format!(
+                                "人设已更新至 v{active_now}，但建议状态记录写入失败：{store_err}"
+                            ));
+                        }
+                    };
+                    if let Some(item) = saved_item {
+                        record_ledger_best_effort(
                             context,
-                            cfg,
-                            &alert,
-                            &format!("persona-auto-edit-store-err:{suggestion_id}"),
+                            ledger_entry_from_suggestion(
+                                context,
+                                &item,
+                                crate::evolution_ledger::LedgerStatus::Accepted,
+                                Some(base_version),
+                                Some(active_now),
+                                format!("auto-accepted and activated as v{active_now}"),
+                                Some(json!({"stage": "auto", "checker": checker_decision, "faithfulness": report_val})),
+                            ),
                         );
-                        return Err(format!(
-                            "人设已更新至 v{active_now}，但建议状态记录写入失败：{store_err}"
-                        ));
                     }
                     if notify {
                         let notice = format!(
@@ -1481,6 +1694,7 @@ fn settle_failed_faithfulness(
     match finalize_res {
         Ok(_) => {
             let store_res = mutate(context, |doc| {
+                let mut saved_item = None;
                 if let Some(item) = find_suggestion_mut(doc, suggestion_id) {
                     item["status"] = json!("reverted");
                     item["resolvedAt"] = json!(now());
@@ -1488,22 +1702,40 @@ fn settle_failed_faithfulness(
                     item["appliedVersion"] = json!(candidate_version);
                     item["previousActiveVersion"] = json!(base_version);
                     item["faithfulnessReport"] = report_val.clone();
+                    saved_item = Some(item.clone());
                 }
-                Ok(())
+                Ok(saved_item)
             });
-            if let Err((_, store_err)) = store_res {
-                let alert = format!(
-                    "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
-                );
-                send_owner_alert(
+            let saved_item = match store_res {
+                Ok(item) => item,
+                Err((_, store_err)) => {
+                    let alert = format!(
+                        "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
+                    );
+                    send_owner_alert(
+                        context,
+                        cfg,
+                        &alert,
+                        &format!("persona-faithfulness-store-err:{suggestion_id}"),
+                    );
+                    return Err(format!(
+                        "忠实度校验未通过并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
+                    ));
+                }
+            };
+            if let Some(item) = saved_item {
+                record_ledger_best_effort(
                     context,
-                    cfg,
-                    &alert,
-                    &format!("persona-faithfulness-store-err:{suggestion_id}"),
+                    ledger_entry_from_suggestion(
+                        context,
+                        &item,
+                        crate::evolution_ledger::LedgerStatus::Reverted,
+                        Some(base_version),
+                        Some(base_version),
+                        format!("faithfulness check failed and reverted v{candidate_version} to v{base_version}: {fail_summary}"),
+                        Some(json!({"stage": "faithfulness", "candidateVersion": candidate_version, "revertedTo": base_version, "faithfulness": report_val})),
+                    ),
                 );
-                return Err(format!(
-                    "忠实度校验未通过并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
-                ));
             }
             let alert = format!(
                 "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验，已自动回滚至 v{base_version}。详情：{fail_summary}"
@@ -1725,6 +1957,19 @@ pub(crate) fn approve(
 
     crate::persona::rebrief_persona_conversations(context, &persona_id);
 
+    record_ledger_best_effort(
+        context,
+        ledger_entry_from_suggestion(
+            context,
+            &updated,
+            crate::evolution_ledger::LedgerStatus::Accepted,
+            Some(base_version),
+            Some(new_ver),
+            format!("manually approved by owner as v{new_ver}"),
+            Some(json!({"stage": "manual", "resolvedBy": "owner"})),
+        ),
+    );
+
     Ok(json!({
         "ok": true,
         "id": id,
@@ -1759,11 +2004,24 @@ pub(crate) fn reject(
         item["status"] = json!("rejected");
         item["resolvedAt"] = json!(now());
         item["resolvedBy"] = json!("owner");
-        if let Some(r) = reject_reason {
+        if let Some(r) = reject_reason.as_ref() {
             item["rejectReason"] = json!(r);
         }
         Ok(item.clone())
     })?;
+
+    record_ledger_best_effort(
+        context,
+        ledger_entry_from_suggestion(
+            context,
+            &updated,
+            crate::evolution_ledger::LedgerStatus::Rejected,
+            updated["baseVersion"].as_u64(),
+            None,
+            reject_reason.unwrap_or_else(|| "manually rejected by owner".to_string()),
+            Some(json!({"stage": "manual", "resolvedBy": "owner"})),
+        ),
+    );
 
     Ok(json!({
         "ok": true,
@@ -1816,6 +2074,19 @@ pub(crate) fn undo(
     })?;
 
     crate::persona::rebrief_persona_conversations(context, &persona_id);
+
+    record_ledger_best_effort(
+        context,
+        ledger_entry_from_suggestion(
+            context,
+            &updated,
+            crate::evolution_ledger::LedgerStatus::Reverted,
+            updated["appliedVersion"].as_u64(),
+            Some(active_ver),
+            format!("undone by owner; rolled back to v{active_ver}"),
+            Some(json!({"stage": "undo", "resolvedBy": "owner"})),
+        ),
+    );
 
     Ok(json!({
         "ok": true,
@@ -2464,5 +2735,188 @@ mod tests {
             msg.contains("回滚失败") || msg.contains("revert") || msg.contains("rollback"),
             "error message must mention rollback failure honestly: {msg}"
         );
+    }
+
+    #[test]
+    fn evolution_ledger_records_outcomes_and_injects_checker_context() {
+        let fix = Fixture::new("ledger-wiring");
+        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
+        std::fs::write(
+            fix.root.join("config/config.json"),
+            json!({
+                "consoleToken": "fixture-token",
+                "ownerQQ": 8808,
+                "allow": {"groups": [420042], "private": [8808]},
+                "harness": {
+                    "firstRoute": "cloud-main",
+                    "routes": [
+                        {"id": "cloud-main", "model": "cloud-model"},
+                        {"id": "local-planner", "model": "planner-local"}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let p1 = crate::persona::create(
+            &fix.context,
+            &json!({
+                "name": "小鲸鱼",
+                "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。",
+                "notes": "喜欢大海与晚风，记得大家常聊的日常小事。",
+                "compact": "你是小鲸鱼，蓝色小鲸鱼。"
+            }),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
+        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
+        std::fs::write(
+            fix.root.join("data/social-v2.json"),
+            json!({
+                "conversations": {
+                    "private:8808": {
+                        "recentMessages": [
+                            {"seq": 1, "messageId": "m-priv-1", "isSelf": true, "text": "我喜欢大海"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        struct CaptureChecker {
+            seen: Arc<Mutex<Vec<String>>>,
+            reply: &'static str,
+        }
+        impl OneShot for CaptureChecker {
+            fn complete(&self, _system: &str, input: &str) -> Result<String, ModelError> {
+                self.seen.lock().unwrap().push(input.to_string());
+                Ok(self.reply.to_string())
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        one_shot::install_test_model(
+            &fix.context,
+            Job::PersonaChecker,
+            Arc::new(CaptureChecker {
+                seen: Arc::clone(&seen),
+                reply: r#"{"approved":false,"reason":"语气偏移"}"#,
+            }),
+        );
+
+        let cfg = fix.context.load_config().unwrap();
+        let rej_res = submit_from_tool(
+            &fix.context,
+            &cfg,
+            "private:8808",
+            &json!({
+                "part": "notes",
+                "proposedText": "喜欢大海与晚风，也喜欢喝奶茶。",
+                "reason": "自己提到喜欢奶茶",
+                "problemTag": "preference-drift",
+                "predictedOutcome": "补充饮品偏好",
+                "evidenceMessageIds": ["m-priv-1"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(rej_res["status"], "rejected");
+
+        let (entries_after_rej, _, _) = crate::evolution_ledger::query_entries(
+            &fix.context,
+            &crate::evolution_ledger::LedgerQuery {
+                target_id: Some(&p1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(entries_after_rej.len(), 1, "{entries_after_rej:?}");
+        assert_eq!(entries_after_rej[0].status, crate::evolution_ledger::LedgerStatus::Rejected);
+        assert_eq!(entries_after_rej[0].model_route, "cloud-main");
+        assert_eq!(entries_after_rej[0].model_id, "cloud-model");
+        assert_eq!(entries_after_rej[0].problem_tag, "preference-drift");
+
+        // Second submission on local-planner must inject bounded ledger context into checker prompt.
+        let mut cfg2 = cfg.clone();
+        cfg2["harness"]["firstRoute"] = json!("local-planner");
+        let _ = submit_from_tool(
+            &fix.context,
+            &cfg2,
+            "private:8808",
+            &json!({
+                "part": "notes",
+                "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，也喜欢看云。",
+                "reason": "自己提到喜欢看云",
+                "evidenceMessageIds": ["m-priv-1"]
+            }),
+        )
+        .unwrap();
+        let prompts = seen.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[1].contains("历史演化记录") && prompts[1].contains("cloud-main"),
+            "second checker call must see cross-route ledger history: {}",
+            prompts[1]
+        );
+        drop(prompts);
+
+        // Manual mode queue -> approve -> undo -> reject must also record ledger entries.
+        update_auto_rules(
+            &fix.context,
+            &json!({"id": p1, "editMode": "manual"}),
+            open,
+        )
+        .unwrap();
+        let pending_a = submit_from_tool(
+            &fix.context,
+            &cfg2,
+            "private:8808",
+            &json!({
+                "part": "notes",
+                "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，喜欢星光。",
+                "reason": "自己提到喜欢星光",
+                "evidenceMessageIds": ["m-priv-1"]
+            }),
+        )
+        .unwrap();
+        let id_a = pending_a["id"].as_str().unwrap().to_string();
+        approve(&fix.context, &json!({"id": id_a}), open).unwrap();
+        undo(&fix.context, &id_a, open).unwrap();
+
+        let pending_b = submit_from_tool(
+            &fix.context,
+            &cfg2,
+            "private:8808",
+            &json!({
+                "part": "notes",
+                "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，喜欢月光。",
+                "reason": "自己提到喜欢月光",
+                "evidenceMessageIds": ["m-priv-1"]
+            }),
+        )
+        .unwrap();
+        let id_b = pending_b["id"].as_str().unwrap().to_string();
+        reject(&fix.context, &json!({"id": id_b, "reason": "不需要"}), open).unwrap();
+
+        let (all_entries, total, _) = crate::evolution_ledger::query_entries(
+            &fix.context,
+            &crate::evolution_ledger::LedgerQuery {
+                target_id: Some(&p1),
+                limit: Some(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(total, 5, "{all_entries:?}");
+        assert!(all_entries.iter().any(|e| e.suggestion_id.as_deref() == Some(&id_a)
+            && e.status == crate::evolution_ledger::LedgerStatus::Accepted));
+        assert!(all_entries.iter().any(|e| e.suggestion_id.as_deref() == Some(&id_a)
+            && e.status == crate::evolution_ledger::LedgerStatus::Reverted));
+        assert!(all_entries.iter().any(|e| e.suggestion_id.as_deref() == Some(&id_b)
+            && e.status == crate::evolution_ledger::LedgerStatus::Rejected));
     }
 }
