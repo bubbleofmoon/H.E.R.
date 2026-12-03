@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { AuditLogTab } from './AuditLogTab';
@@ -78,5 +78,51 @@ describe('AuditLogTab loading skeletons and empty-state variants', () => {
 
     await user.click(screen.getByRole('button', { name: '清空筛选' }));
     expect(screen.getByText('/api/settings/set')).toBeInTheDocument();
+  });
+
+  it('supports keyboard Enter/Space row activation with tabIndex={0} on audit and restore rows', () => {
+    const onInspect = vi.fn();
+    render(
+      <AuditLogTab
+        entries={[
+          {
+            id: 'audit-1',
+            ts: Date.UTC(2025, 0, 1),
+            method: 'POST',
+            path: '/api/settings/set',
+            status: 200,
+            ok: true,
+            files: [],
+          },
+          {
+            at: Date.UTC(2025, 0, 2),
+            archive: 'snap-1.zip',
+            action: 'backup.restore',
+            scope: 'memory',
+            by: 'admin',
+            result: 'succeeded',
+            rollbackStatus: 'none',
+            preRestoreArchive: null,
+            detail: 'ok',
+          },
+        ]}
+        error={null}
+        limit={50}
+        loading={false}
+        inspector={null}
+        onInspect={onInspect}
+        onRetry={vi.fn()}
+        onLoadMore={vi.fn()}
+      />,
+    );
+
+    const stdRow = screen.getByText('/api/settings/set').closest('tr');
+    const restoreRow = screen.getByText('snap-1.zip').closest('tr');
+    expect(stdRow).toHaveAttribute('tabindex', '0');
+    expect(restoreRow).toHaveAttribute('tabindex', '0');
+
+    fireEvent.keyDown(stdRow!, { key: 'Enter' });
+    fireEvent.keyDown(restoreRow!, { key: ' ' });
+    expect(onInspect).toHaveBeenCalledTimes(2);
   });
 });

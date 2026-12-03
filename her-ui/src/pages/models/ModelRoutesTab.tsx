@@ -7,7 +7,16 @@ import {
   fetchDetailedModelRoutes,
 } from '../../api/config';
 import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  IconButton,
+  SettingField,
+  TextInput,
+} from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import {
   buildConversationNameMap,
@@ -625,17 +634,19 @@ export const ModelRoutesTab: React.FC = () => {
         />
 
         {routeErrors.length > 0 && (
-          <div className="mb-3 space-y-1 rounded-md border border-[var(--warn)]/40 bg-[var(--warn-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
-            {routeErrors.map((errMsg, idx) => (
-              <div key={idx}>{errMsg}</div>
-            ))}
-          </div>
+          <Callout tone="warn" role="alert" compact className="mb-3">
+            <div className="space-y-1">
+              {routeErrors.map((errMsg, idx) => (
+                <div key={idx}>{errMsg}</div>
+              ))}
+            </div>
+          </Callout>
         )}
 
         {harnessRoutesItem?.redacted && (
-          <div className="mb-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+          <Callout tone="neutral" compact className="mb-3">
             注意：当前 `harness.routes` 已脱敏（redacted），上下移排序已禁用以免覆盖隐藏字段；如需调整首选模型请使用「设为首选」。
-          </div>
+          </Callout>
         )}
 
         {!harnessRoutesItem?.redacted &&
@@ -643,9 +654,9 @@ export const ModelRoutesTab: React.FC = () => {
           modelsData &&
           !modelsData.error &&
           !routesAlignedWithStored && (
-            <div className="mb-3 rounded-md border border-[var(--warn)]/40 bg-[var(--warn-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
+            <Callout tone="warn" compact className="mb-3">
               当前设置缓存与实时模型路由列表尚未对齐，请点击「刷新路由」后再执行上下移排序。
-            </div>
+            </Callout>
           )}
 
         {loading && !modelsData ? (
@@ -660,12 +671,12 @@ export const ModelRoutesTab: React.FC = () => {
               return (
                 <div
                   key={route.id}
-                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/35 p-3 text-xs"
+                  className="rounded-md border border-hairline bg-subtle/35 p-3 text-compact"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-semibold text-[var(--text-primary)]">
+                        <span className="font-mono font-semibold text-fg">
                           #{idx + 1} · {route.id}
                         </span>
                         <Badge tone={healthTone(route.health?.state)}>
@@ -674,11 +685,11 @@ export const ModelRoutesTab: React.FC = () => {
                         {isFirst && <Badge tone="accent">当前首选</Badge>}
                         {route.retry429 && <Badge tone="neutral">429 自动重试</Badge>}
                       </div>
-                      <div className="font-mono text-[11px] text-[var(--text-secondary)]">
+                      <div className="font-mono text-micro text-fg-secondary">
                         model: {route.model} · effort: {route.reasoningEffort || 'default'} · maxOutputTokens:{' '}
                         {route.maxOutputTokens ?? 'default'}
                       </div>
-                      <div className="text-[11px] text-[var(--text-muted)]">
+                      <div className="text-micro text-fg-muted">
                         费率: {formatPriceLine(route)}
                         {route.health?.class ? ` · 异常类型: ${route.health.class}` : ''}
                         {route.health?.since
@@ -701,24 +712,24 @@ export const ModelRoutesTab: React.FC = () => {
                       )}
                       {canReorderStoredRoutes && (
                         <>
-                          <Button
+                          <IconButton
                             size="sm"
                             variant="ghost"
+                            label={`上移 ${route.id}`}
                             disabled={reordering || idx === 0}
                             onClick={() => void handleMoveRoute(idx, -1)}
-                            aria-label={`上移 ${route.id}`}
                           >
-                            <ArrowUp className="h-3.5 w-3.5" />
-                          </Button>
-                          <Button
+                            <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                          </IconButton>
+                          <IconButton
                             size="sm"
                             variant="ghost"
+                            label={`下移 ${route.id}`}
                             disabled={reordering || idx === modelsData.routes.length - 1}
                             onClick={() => void handleMoveRoute(idx, 1)}
-                            aria-label={`下移 ${route.id}`}
                           >
-                            <ArrowDown className="h-3.5 w-3.5" />
-                          </Button>
+                            <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                          </IconButton>
                         </>
                       )}
                     </div>
@@ -743,7 +754,7 @@ export const ModelRoutesTab: React.FC = () => {
             {curatedModelSettings.map((item) => (
               <div
                 key={item.key}
-                className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/35 p-3"
+                className="rounded-md border border-hairline bg-subtle/35 p-3"
               >
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -755,7 +766,7 @@ export const ModelRoutesTab: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => jumpToSetting(item.key)}
-                    className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                    className="text-micro font-medium text-accent-fg hover:underline"
                   >
                     在设置库中定位
                   </button>
@@ -777,13 +788,13 @@ export const ModelRoutesTab: React.FC = () => {
         <CardHeader
           title="机密设置（端点 API 密钥）"
           subtitle="密钥须为 8–4096 字节可打印 ASCII（不含任何空格）；已保存密钥不在界面回显"
-          actions={<KeyRound className="h-4 w-4 text-[var(--text-muted)]" />}
+          actions={<KeyRound className="h-4 w-4 text-fg-muted" />}
         />
         {activeEndpointInfo.endpoint && (
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-3 py-2 text-xs">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-subtle/50 px-3 py-2 text-compact">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[var(--text-secondary)]">当前生效模型接口地址：</span>
-              <span className="font-mono font-medium text-[var(--text-primary)]">
+              <span className="text-fg-secondary">当前生效模型接口地址：</span>
+              <span className="font-mono font-medium text-fg">
                 {activeEndpointInfo.endpoint}
               </span>
             </div>
@@ -808,20 +819,17 @@ export const ModelRoutesTab: React.FC = () => {
               const secretErr = draft.length > 0 ? validateSettingDraft(item, draft) : null;
               const inputId = `${secretIdPrefix}-${item.key}`;
               const errorId = `${secretIdPrefix}-${item.key}-err`;
-              const borderClass = secretErr
-                ? 'border-[var(--danger)] focus:border-[var(--danger)]'
-                : 'border-[var(--border-strong)] focus:border-[var(--accent)]';
               return (
                 <div
                   key={item.key}
-                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/35 p-3 text-xs"
+                  className="rounded-md border border-hairline bg-subtle/35 p-3 text-compact"
                 >
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <label
                           htmlFor={inputId}
-                          className="font-semibold text-[var(--text-primary)]"
+                          className="font-semibold text-fg"
                         >
                           {item.label}
                         </label>
@@ -839,19 +847,19 @@ export const ModelRoutesTab: React.FC = () => {
                         )}
                         <Badge tone="neutral">{formatAppliesLabel(item.applies)}</Badge>
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                      <div className="mt-0.5 font-mono text-micro text-fg-muted">
                         {item.key}
                       </div>
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <input
+                    <TextInput
                       id={inputId}
                       type="password"
                       autoComplete="new-password"
                       value={draft}
                       disabled={anySecretBusy}
-                      aria-invalid={secretErr ? 'true' : undefined}
+                      invalid={Boolean(secretErr)}
                       aria-describedby={secretErr ? errorId : undefined}
                       onChange={(e) =>
                         setSecretDrafts((prev) => ({ ...prev, [item.key]: e.target.value }))
@@ -865,7 +873,7 @@ export const ModelRoutesTab: React.FC = () => {
                               ? '端点已变更，请重新输入当前端点密钥（8-4096 ASCII）'
                               : '输入新密钥（8-4096 ASCII）'
                       }
-                      className={`min-w-[240px] flex-1 rounded-md border bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50 ${borderClass}`}
+                      className="min-w-[240px] flex-1"
                     />
                     <Button
                       size="sm"
@@ -890,11 +898,11 @@ export const ModelRoutesTab: React.FC = () => {
                     </Button>
                   </div>
                   {secretErr && (
-                    <p id={errorId} role="alert" className="mt-1.5 text-[11.5px] text-[var(--danger)]">
+                    <p id={errorId} role="alert" className="mt-1.5 text-micro text-danger-fg">
                       {secretErr}
                     </p>
                   )}
-                  <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">{item.hint}</p>
+                  <p className="mt-1.5 text-micro text-fg-muted">{item.hint}</p>
                 </div>
               );
             })}
@@ -912,51 +920,51 @@ export const ModelRoutesTab: React.FC = () => {
           <EmptyState title="暂无会话路由记录" />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)]">
-                  <th className="py-2 pr-3 font-medium">会话</th>
-                  <th className="py-2 pr-3 font-medium">准入</th>
-                  <th className="py-2 pr-3 font-medium">存储覆盖</th>
-                  <th className="py-2 pr-3 font-medium">生效路由 / 顺位</th>
-                  <th className="py-2 pr-3 font-medium">链状态</th>
-                  <th className="py-2 text-right font-medium">操作</th>
+            <table className="w-full border-collapse text-left text-compact">
+              <thead className="border-b border-hairline bg-subtle text-fg-muted">
+                <tr>
+                  <th className="px-3 py-2 font-medium">会话</th>
+                  <th className="px-3 py-2 font-medium">准入</th>
+                  <th className="px-3 py-2 font-medium">存储覆盖</th>
+                  <th className="px-3 py-2 font-medium">生效路由 / 顺位</th>
+                  <th className="px-3 py-2 font-medium">链状态</th>
+                  <th className="px-3 py-2 text-right font-medium">操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
+              <tbody className="divide-y divide-hairline">
                 {modelsData.conversations.map((conv) => {
                   const hasExplicitRoute = Boolean(conv.route);
                   const fallbackOrderFirst = conv.order?.[0] || null;
                   const effectiveRoute =
                     conv.inChain && conv.route ? conv.route : fallbackOrderFirst || conv.route || null;
                   return (
-                    <tr key={conv.conversation} className="hover:bg-[var(--bg-subtle)]/50">
-                      <td className="py-2 pr-3">
-                        <div className="font-medium text-[var(--text-primary)]">
+                    <tr key={conv.conversation} className="hover:bg-hover/60">
+                      <td className="px-3 py-2">
+                        <div className="font-medium text-fg">
                           {convNameMap.get(conv.conversation) || conv.conversation}
                         </div>
                         {convNameMap.get(conv.conversation) && (
-                          <div className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                          <div className="font-mono text-micro text-fg-muted">
                             {conv.conversation}
                           </div>
                         )}
                       </td>
-                      <td className="py-2 pr-3">
+                      <td className="px-3 py-2">
                         <Badge tone={conv.admitted ? 'success' : 'neutral'}>
                           {conv.admitted ? '已准入' : '未准入'}
                         </Badge>
                       </td>
-                      <td className="py-2 pr-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                      <td className="px-3 py-2 font-mono text-micro text-fg-secondary">
                         {conv.stored || '跟随全局'}
                       </td>
-                      <td className="py-2 pr-3 font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                      <td className="px-3 py-2 font-mono text-micro font-semibold text-fg">
                         {effectiveRoute
                           ? conv.inChain
                             ? effectiveRoute
                             : `顺位: ${effectiveRoute}`
                           : '—'}
                       </td>
-                      <td className="py-2 pr-3">
+                      <td className="px-3 py-2">
                         {!hasExplicitRoute ? (
                           <Badge tone="neutral">
                             {fallbackOrderFirst ? '默认顺位' : '未指定'}
@@ -967,14 +975,14 @@ export const ModelRoutesTab: React.FC = () => {
                           </Badge>
                         )}
                       </td>
-                      <td className="py-2 text-right">
+                      <td className="px-3 py-2 text-right">
                         <div className="inline-flex items-center gap-2.5">
                           <button
                             type="button"
                             onClick={() =>
                               setInspector({ kind: 'conversation', id: conv.conversation })
                             }
-                            className="font-medium text-[var(--accent)] hover:underline"
+                            className="font-medium text-accent-fg hover:underline"
                           >
                             检视
                           </button>
@@ -987,7 +995,7 @@ export const ModelRoutesTab: React.FC = () => {
                                 `key=${encodeURIComponent(conv.conversation)}`,
                               );
                             }}
-                            className="font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:underline"
+                            className="font-medium text-fg-secondary hover:text-accent-fg hover:underline"
                           >
                             前往会话页
                           </button>

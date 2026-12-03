@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useId, useRef, useState } from 'react';
 import { AlertTriangle, Power, RotateCcw, Send } from 'lucide-react';
 import {
   DesiredView,
@@ -9,7 +9,7 @@ import {
   queueRestart,
   setLifecycleState,
 } from '../../api/system';
-import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
+import { Badge, Button, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatErrorMessage } from '../../utils/systemFormat';
 
@@ -38,6 +38,7 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
   onRefreshAll,
 }) => {
   const { openConfirm, pushToast, triggerQqLoginWindow, refreshLiveData } = useConsole();
+  const fieldIdPrefix = useId();
 
   const [maintMinutes, setMaintMinutes] = useState('30');
   const [lifecycleReason, setLifecycleReason] = useState('');
@@ -193,7 +194,7 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
           <CardHeader
             title={
               <span className="inline-flex items-center gap-1.5">
-                <Power className="h-4 w-4 text-[var(--accent)]" />
+                <Power className="h-4 w-4 text-accent-fg" />
                 监督进程运行状态控制
               </span>
             }
@@ -206,27 +207,27 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
               )
             }
           />
-          <div className="space-y-3 p-4 text-xs">
-            <div className="rounded bg-[var(--bg-subtle)]/60 p-2.5 space-y-1">
+          <div className="space-y-3 p-4 text-compact">
+            <div className="space-y-1 rounded-md bg-subtle/60 p-2.5">
               <div>
                 期望目标状态：<strong className="font-mono">{desired?.state || '—'}</strong>
                 {health?.pid !== undefined && (
-                  <span className="ml-2 font-mono text-[11px] text-[var(--text-muted)]">
+                  <span className="ml-2 font-mono text-micro tabular-nums text-fg-muted">
                     PID {health.pid}
                   </span>
                 )}
               </div>
               {desired && 'wants' in desired && (
-                <div className="text-[11px] text-[var(--text-muted)]">
+                <div className="text-micro text-fg-muted">
                   live={String(desired.wants.live)} · console={String(desired.wants.console)} · jobs=
                   {String(desired.wants.jobs)}
                 </div>
               )}
               {desired && 'reason' in desired && desired.state === 'unknown' && (
-                <div className="text-[11px] text-[var(--warn)]">{desired.reason}</div>
+                <div className="text-micro text-warn-fg">{desired.reason}</div>
               )}
               {health && !health.ok && (
-                <div className="text-[11px] text-[var(--danger)]">
+                <div className="text-micro text-danger-fg">
                   实测健康检查未就绪（administratorReady={String(health.administratorReady)}）：
                   {health.recoveryReason || '请排查恢复状态'}
                 </div>
@@ -234,28 +235,32 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
             </div>
 
             <div className="grid gap-2 sm:grid-cols-2">
-              <label className="space-y-1">
-                <span className="block text-[var(--text-secondary)]">维护时长（分钟，可选）</span>
-                <input
+              <div className="space-y-1">
+                <label htmlFor={`${fieldIdPrefix}-maint`} className="block text-fg-secondary">
+                  维护时长（分钟，可选）
+                </label>
+                <TextInput
+                  id={`${fieldIdPrefix}-maint`}
                   type="number"
                   min={1}
                   max={525600}
                   value={maintMinutes}
                   onChange={(e) => setMaintMinutes(e.target.value)}
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
                 />
-              </label>
-              <label className="space-y-1">
-                <span className="block text-[var(--text-secondary)]">操作原因说明（可选）</span>
-                <input
+              </div>
+              <div className="space-y-1">
+                <label htmlFor={`${fieldIdPrefix}-reason`} className="block text-fg-secondary">
+                  操作原因说明（可选）
+                </label>
+                <TextInput
+                  id={`${fieldIdPrefix}-reason`}
                   type="text"
                   maxLength={300}
                   value={lifecycleReason}
                   onChange={(e) => setLifecycleReason(e.target.value)}
                   placeholder="例如：例行维护 / 配置调整"
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
                 />
-              </label>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-2 pt-1">
@@ -292,11 +297,11 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
             title="QQ 登录探针与消息测试"
             subtitle="探测托管运行时的 QQ 登录窗口状态与连通性"
           />
-          <div className="space-y-4 p-4 text-xs">
-            <div className="flex items-center justify-between rounded bg-[var(--bg-subtle)]/60 p-2.5">
+          <div className="space-y-4 p-4 text-compact">
+            <div className="flex items-center justify-between rounded-md bg-subtle/60 p-2.5">
               <div>
-                <div className="text-[var(--text-muted)]">当前 QQ 登录状态</div>
-                <div className="mt-0.5 font-medium text-[var(--text-primary)]">
+                <div className="text-fg-muted">当前 QQ 登录状态</div>
+                <div className="mt-0.5 font-medium text-fg">
                   {effectiveQqState === 'logged-in'
                     ? '已登录'
                     : effectiveQqState === 'needs-login'
@@ -311,32 +316,31 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
               )}
             </div>
 
-            <div className="space-y-2 border-t border-[var(--border-hairline)] pt-3">
-              <div className="font-medium text-[var(--text-primary)]">
+            <div className="space-y-2 border-t border-hairline pt-3">
+              <div className="font-medium text-fg">
                 测试发送消息 (/api/test-send)
               </div>
               <div className="grid gap-2 sm:grid-cols-[120px_1fr]">
-                <select
+                <Select
                   aria-label="测试发送目标类型"
                   value={testKind}
                   onChange={(e) =>
                     setTestKind(e.target.value === 'group' ? 'group' : 'private')
                   }
-                  className="h-8 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs"
                 >
                   <option value="private">私聊</option>
                   <option value="group">群聊</option>
-                </select>
-                <input
+                </Select>
+                <TextInput
                   type="text"
+                  mono
                   value={testTargetId}
                   onChange={(e) => setTestTargetId(e.target.value)}
                   placeholder="输入白名单内的群号或 QQ 号…"
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs"
                 />
               </div>
               <div className="flex gap-2">
-                <input
+                <TextInput
                   type="text"
                   value={testMessage}
                   onChange={(e) => {
@@ -344,7 +348,7 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
                     setTestMessage(e.target.value);
                   }}
                   placeholder="测试文本…"
-                  className="h-8 flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
+                  className="flex-1"
                 />
                 <Button
                   size="sm"
@@ -361,12 +365,12 @@ export const RuntimeControlTab: React.FC<RuntimeControlTabProps> = ({
         </Card>
       </div>
 
-      <Card danger className="p-4 space-y-2.5 text-xs">
-        <div className="flex items-center gap-1.5 font-semibold text-[var(--danger)]">
+      <Card danger className="space-y-2.5 p-4 text-compact">
+        <div className="flex items-center gap-1.5 font-semibold text-danger-fg">
           <AlertTriangle className="h-4 w-4" />
           <span>危险操作</span>
         </div>
-        <p className="text-[var(--text-secondary)]">
+        <p className="text-fg-secondary">
           所有破坏性维护操作均需二次确认。重启控制台会停止并由监督进程拉起新控制台进程；工作区重置在当前隔离运行时暂未开放时会保留现场并提示。
         </p>
         <div className="flex flex-wrap gap-2 pt-1">

@@ -9,7 +9,7 @@ import {
   retryGlobalInboundGaps,
 } from '../../api/security';
 import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
+import { Badge, Button, Callout, Card, CardHeader, Select } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 
@@ -32,9 +32,6 @@ const RECOVERY_OUTCOMES = [
   { value: 'unknown', label: 'unknown' },
   { value: 'skipped', label: 'skipped' },
 ];
-
-const SELECT_CLASS =
-  'rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none';
 
 function outcomeTone(outcome: string): 'success' | 'danger' | 'warn' | 'neutral' {
   if (outcome === 'ok') return 'success';
@@ -175,7 +172,7 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
           <div className="p-4">
             {turnsError ? (
               <EmptyState
-                icon={<AlertTriangle className="h-6 w-6 text-[var(--danger)]" />}
+                icon={<AlertTriangle className="h-6 w-6 text-danger-fg" />}
                 title="回合账本读取失败"
                 description={turnsError}
                 action={
@@ -188,7 +185,7 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
               <SkeletonLines lines={3} />
             ) : mergedTurns.length === 0 ? (
               <EmptyState
-                icon={<CheckCircle2 className="h-6 w-6 text-[var(--success)]" />}
+                icon={<CheckCircle2 className="h-6 w-6 text-success-fg" />}
                 title="当前无暂停或待恢复回合"
                 description="所有已记录回合均处于正常推进或完结状态。"
               />
@@ -199,12 +196,12 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                   return (
                     <div
                       key={turn.turnId}
-                      className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 text-xs"
+                      className="rounded-md border border-hairline bg-subtle p-3 text-compact"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
                           <Badge tone={turn.isPaused ? 'warn' : 'neutral'}>{turn.state}</Badge>
-                          <span className="font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                          <span className="font-mono text-micro font-medium text-fg">
                             {turn.key}
                           </span>
                         </div>
@@ -220,20 +217,20 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                           <ArrowUpRight className="h-3 w-3" />
                         </Button>
                       </div>
-                      <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
+                      <div className="mt-1 font-mono text-micro text-fg-muted">
                         turnId: {turn.turnId}
                         {turn.backend ? ` · ${turn.backend}` : ''}
                       </div>
                       {(reasonText || turn.pauseDetail) && (
-                        <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                        <p className="mt-1 text-micro text-fg-secondary">
                           {reasonText}
                           {turn.pauseDetail ? ` — ${turn.pauseDetail}` : ''}
                         </p>
                       )}
                       {turn.isPaused && reasonText === 'send-unresolved' && (
-                        <div className="mt-1.5 rounded border border-amber-300 bg-[var(--warn-soft)] px-2 py-1 text-[10.5px] text-[var(--warn)] dark:border-amber-900">
+                        <Callout tone="warn" compact className="mt-1.5">
                           发送结果未知：重试可能引发重复消息投递，请在确认后谨慎执行。
-                        </div>
+                        </Callout>
                       )}
                       {turn.isPaused && (
                         <div className="mt-2.5 flex items-center justify-end gap-2">
@@ -273,7 +270,7 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
           <div className="p-4">
             {gapsError ? (
               <EmptyState
-                icon={<AlertTriangle className="h-6 w-6 text-[var(--danger)]" />}
+                icon={<AlertTriangle className="h-6 w-6 text-danger-fg" />}
                 title="入站缺口读取失败"
                 description={gapsError}
                 action={
@@ -286,7 +283,7 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
               <SkeletonLines lines={3} />
             ) : orderedGaps.length === 0 ? (
               <EmptyState
-                icon={<CheckCircle2 className="h-6 w-6 text-[var(--success)]" />}
+                icon={<CheckCircle2 className="h-6 w-6 text-success-fg" />}
                 title="暂无未解决的入站消息缺口"
                 description="网关断线重连后的消息补收均已完成或无缺口。"
               />
@@ -298,12 +295,12 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                   return (
                     <div
                       key={gap.id}
-                      className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 text-xs"
+                      className="rounded-md border border-hairline bg-subtle p-3 text-compact"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
                           <Badge tone={unresolved ? 'warn' : 'success'}>{gap.status}</Badge>
-                          <span className="font-mono text-[11px] font-medium">
+                          <span className="font-mono text-micro font-medium">
                             {gap.conversation}
                           </span>
                         </div>
@@ -317,12 +314,12 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                             </Button>
                           ))}
                       </div>
-                      <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                      <div className="mt-1 text-micro tabular-nums text-fg-muted">
                         区间 {formatDateTimeMs(gap.fromMs)} ~ {formatDateTimeMs(gap.toMs)} · 尝试{' '}
                         {gap.attempts} 次 · 已恢复 {gap.recoveredCount} 条
                       </div>
                       {(gap.reason || gap.detail) && (
-                        <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                        <p className="mt-1 text-micro text-fg-secondary">
                           {gap.reason}
                           {gap.detail ? `：${gap.detail}` : ''}
                         </p>
@@ -342,10 +339,11 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
           subtitle="按组件与结果过滤并按 seq 游标翻页"
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <select
+              <Select
+                controlSize="sm"
+                className="w-auto"
                 value={componentFilter}
                 onChange={(e) => setComponentFilter(e.target.value)}
-                className={SELECT_CLASS}
                 aria-label="按组件筛选"
               >
                 {RECOVERY_COMPONENTS.map((opt) => (
@@ -353,11 +351,12 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                     {opt.label}
                   </option>
                 ))}
-              </select>
-              <select
+              </Select>
+              <Select
+                controlSize="sm"
+                className="w-auto"
                 value={outcomeFilter}
                 onChange={(e) => setOutcomeFilter(e.target.value)}
-                className={SELECT_CLASS}
                 aria-label="按结果筛选"
               >
                 {RECOVERY_OUTCOMES.map((opt) => (
@@ -365,14 +364,14 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
                     {opt.label}
                   </option>
                 ))}
-              </select>
+              </Select>
             </div>
           }
         />
         <div className="p-4">
           {recoveryError ? (
             <EmptyState
-              icon={<AlertTriangle className="h-6 w-6 text-[var(--danger)]" />}
+              icon={<AlertTriangle className="h-6 w-6 text-danger-fg" />}
               title="恢复记录读取失败"
               description={recoveryError}
               action={
@@ -414,37 +413,37 @@ export const RecoveryTab: React.FC<RecoveryTabProps> = ({
           ) : (
             <div className="space-y-3">
               <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)]">
-                      <th className="py-2 pr-3 font-medium">序号 / 时间</th>
-                      <th className="py-2 pr-3 font-medium">组件</th>
-                      <th className="py-2 pr-3 font-medium">事件 / 触发</th>
-                      <th className="py-2 pr-3 font-medium">结果</th>
-                      <th className="py-2 font-medium">原因说明</th>
+                <table className="w-full border-collapse text-left text-compact">
+                  <thead className="border-b border-hairline bg-subtle text-fg-muted">
+                    <tr>
+                      <th className="px-3 py-2 font-medium">序号 / 时间</th>
+                      <th className="px-3 py-2 font-medium">组件</th>
+                      <th className="px-3 py-2 font-medium">事件 / 触发</th>
+                      <th className="px-3 py-2 font-medium">结果</th>
+                      <th className="px-3 py-2 font-medium">原因说明</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                  <tbody className="divide-y divide-hairline">
                     {recoveryRows.map((rec) => (
-                      <tr key={rec.seq}>
-                        <td className="whitespace-nowrap py-2 pr-3 text-[11px] text-[var(--text-muted)]">
+                      <tr key={rec.seq} className="hover:bg-hover/60">
+                        <td className="whitespace-nowrap px-3 py-2 text-micro tabular-nums text-fg-muted">
                           <span className="font-mono">#{rec.seq}</span> ·{' '}
                           {formatDateTimeMs(rec.ts)}
                         </td>
-                        <td className="py-2 pr-3">
+                        <td className="px-3 py-2">
                           <Badge tone="neutral">{rec.component}</Badge>
                         </td>
-                        <td className="py-2 pr-3 text-[11px]">
-                          <div className="font-mono text-[var(--text-primary)]">{rec.event}</div>
-                          <div className="text-[10.5px] text-[var(--text-muted)]">
+                        <td className="px-3 py-2 text-micro">
+                          <div className="font-mono text-fg">{rec.event}</div>
+                          <div className="text-micro tabular-nums text-fg-muted">
                             trigger={rec.trigger}
                             {rec.repeat && rec.repeat > 1 ? ` · 重复 ×${rec.repeat}` : ''}
                           </div>
                         </td>
-                        <td className="py-2 pr-3">
+                        <td className="px-3 py-2">
                           <Badge tone={outcomeTone(rec.outcome)}>{rec.outcome}</Badge>
                         </td>
-                        <td className="py-2 text-[11px] text-[var(--text-secondary)]">
+                        <td className="px-3 py-2 text-micro text-fg-secondary">
                           {rec.reason || '—'}
                         </td>
                       </tr>

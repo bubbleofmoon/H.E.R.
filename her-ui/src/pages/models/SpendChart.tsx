@@ -45,7 +45,7 @@ export const SpendChart: React.FC<SpendChartProps> = ({ buckets, metric, symbol 
 
   if (buckets.length === 0) {
     return (
-      <div className="flex h-44 items-center justify-center rounded-md border border-dashed border-[var(--border-hairline)] text-xs text-[var(--text-muted)]">
+      <div className="flex h-44 items-center justify-center rounded-md border border-dashed border-hairline text-compact text-fg-muted">
         当前时间窗口暂无时间序列数据
       </div>
     );
@@ -80,7 +80,7 @@ export const SpendChart: React.FC<SpendChartProps> = ({ buckets, metric, symbol 
                 y1={y}
                 x2={SVG_WIDTH - PAD_RIGHT}
                 y2={y}
-                className="stroke-[var(--border-hairline)]"
+                className="stroke-hairline"
                 strokeWidth={1}
                 strokeDasharray={ratio === 0 ? undefined : '3 3'}
               />
@@ -88,7 +88,7 @@ export const SpendChart: React.FC<SpendChartProps> = ({ buckets, metric, symbol 
                 x={PAD_LEFT - 6}
                 y={y + 3}
                 textAnchor="end"
-                className="fill-[var(--text-muted)] text-[10px]"
+                className="fill-fg-muted text-micro"
               >
                 {formatCompactAxis(maxVal * ratio, metric, symbol)}
               </text>
@@ -124,9 +124,7 @@ export const SpendChart: React.FC<SpendChartProps> = ({ buckets, metric, symbol 
                   width={barWidth}
                   height={barHeight}
                   rx={2}
-                  className={
-                    isSelected ? 'fill-[var(--accent)]' : 'fill-[var(--accent)]/65'
-                  }
+                  className={isSelected ? 'fill-accent-fg' : 'fill-accent-fg/65'}
                 />
               )}
             </g>
@@ -137,7 +135,7 @@ export const SpendChart: React.FC<SpendChartProps> = ({ buckets, metric, symbol 
           x={PAD_LEFT}
           y={SVG_HEIGHT - 8}
           textAnchor="start"
-          className="fill-[var(--text-muted)] text-[10px]"
+          className="fill-fg-muted text-micro"
         >
           {formatShortTime(buckets[0].t)}
         </text>
@@ -145,25 +143,25 @@ export const SpendChart: React.FC<SpendChartProps> = ({ buckets, metric, symbol 
           x={SVG_WIDTH - PAD_RIGHT}
           y={SVG_HEIGHT - 8}
           textAnchor="end"
-          className="fill-[var(--text-muted)] text-[10px]"
+          className="fill-fg-muted text-micro"
         >
           {formatShortTime(buckets[buckets.length - 1].t)}
         </text>
       </svg>
 
       {selectedBucket && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
-          <span className="font-mono text-[var(--text-primary)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-subtle/40 px-3 py-1.5 text-compact text-fg-secondary">
+          <span className="font-mono text-fg">
             {formatDateTimeMs(selectedBucket.t)}
           </span>
-          <span>
+          <span className="tabular-nums">
             花费:{' '}
-            <strong className="text-[var(--text-primary)]">
+            <strong className="text-fg">
               {symbol}
               {(selectedBucket.cost || 0).toFixed(4)}
             </strong>{' '}
             · Tokens:{' '}
-            <strong className="text-[var(--text-primary)]">
+            <strong className="text-fg">
               {(selectedBucket.tokens || 0).toLocaleString()}
             </strong>{' '}
             · 回合 {selectedBucket.turns ?? 0} / 步 {selectedBucket.steps ?? 0}

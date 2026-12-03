@@ -8,7 +8,7 @@ import {
   fetchTaskRunLog,
 } from '../../api/system';
 import { EmptyState, SkeletonRows } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
+import { Badge, Button, Callout, Card, CardHeader, Select } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import {
   RuntimeZoneInfo,
@@ -258,17 +258,17 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
   const renderLogBody = () => (
     <div className="space-y-2">
       {stdoutHidden && (
-        <div className="text-[11px] text-[var(--warn)]">
+        <Callout tone="warn" compact>
           注意：涉密或聊天输出任务的 stdout 已隐藏，仅显示元信息事件。
-        </div>
+        </Callout>
       )}
-      <div className="max-h-72 overflow-y-auto rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] leading-relaxed">
+      <div className="max-h-72 overflow-y-auto rounded-md border border-hairline bg-surface p-2.5 font-mono text-micro leading-relaxed">
         {logLines.length === 0 ? (
-          <span className="text-[var(--text-muted)]">暂无日志行</span>
+          <span className="text-fg-muted">暂无日志行</span>
         ) : (
           logLines.map((line) => (
             <div key={`${line.n}-${line.stream}`} className="break-all">
-              <span className="mr-2 text-[var(--text-muted)]">[{line.stream}]</span>
+              <span className="mr-2 text-fg-muted">[{line.stream}]</span>
               <span>{line.text}</span>
             </div>
           ))
@@ -295,7 +295,7 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
   return (
     <div className="space-y-4">
       {expandedOutsideFilteredRows && expandedRunId && (
-        <Card className="border-blue-300 dark:border-blue-900">
+        <Card className="border-accent-border">
           <CardHeader
             title={`当前跟踪运行日志：${expandedRunId}`}
             subtitle="该运行实例不在当前筛选列表中，仍持续显示其实时日志"
@@ -319,11 +319,11 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
           subtitle="查看所有已注册任务的排队、执行结果与实时日志流"
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <select
+              <Select
                 aria-label="按任务筛选运行记录"
                 value={taskFilter}
                 onChange={(e) => setTaskFilter(e.target.value)}
-                className="h-8 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
+                className="w-auto"
               >
                 <option value="">全部任务</option>
                 {tasks.map((t) => (
@@ -331,7 +331,7 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
                     {t.title} ({t.id})
                   </option>
                 ))}
-              </select>
+              </Select>
               {tasks
                 .filter((t) => t.id !== 'console-restart')
                 .slice(0, 3)
@@ -350,18 +350,18 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
           }
         />
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+          <table className="w-full border-collapse text-left text-compact">
+            <thead className="border-b border-hairline bg-subtle text-fg-muted">
               <tr>
                 <th className="px-4 py-2.5 font-medium">Run ID</th>
                 <th className="px-3 py-2.5 font-medium">任务 / 来源</th>
                 <th className="px-3 py-2.5 font-medium">状态</th>
                 <th className="px-3 py-2.5 font-medium">开始 / 结束</th>
                 <th className="px-3 py-2.5 font-medium">退出码 / 原因</th>
-                <th className="px-4 py-2.5 font-medium text-right">日志</th>
+                <th className="px-4 py-2.5 text-right font-medium">日志</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border-hairline)]">
+            <tbody className="divide-y divide-hairline">
               {runsLoading && runs.length === 0 ? (
                 <SkeletonRows rows={4} cols={6} />
               ) : runs.length === 0 ? (
@@ -385,11 +385,11 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
                   const open = expandedRunId === run.runId;
                   return (
                     <React.Fragment key={run.runId}>
-                      <tr>
+                      <tr className="hover:bg-hover/60">
                         <td className="px-4 py-2.5 font-mono">{run.runId}</td>
                         <td className="px-3 py-2.5">
                           <span className="font-mono font-medium">{run.taskId}</span>
-                          <span className="ml-1.5 text-[11px] text-[var(--text-muted)]">
+                          <span className="ml-1.5 text-micro text-fg-muted">
                             ({run.source})
                           </span>
                         </td>
@@ -408,13 +408,13 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
                             {run.state}
                           </Badge>
                         </td>
-                        <td className="px-3 py-2.5 tabular-nums text-[11px]">
+                        <td className="px-3 py-2.5 text-micro tabular-nums">
                           <div>{formatRuntimeTime(run.startedAt ?? run.queuedAt, timeZone)}</div>
-                          <div className="text-[var(--text-muted)]">
+                          <div className="text-fg-muted">
                             {formatRuntimeTime(run.endedAt, timeZone)}
                           </div>
                         </td>
-                        <td className="px-3 py-2.5 text-[11px]">
+                        <td className="px-3 py-2.5 text-micro tabular-nums">
                           {run.exitCode !== null ? `exit=${run.exitCode}` : ''}
                           {run.reason ? ` ${run.reason}` : ''}
                         </td>
@@ -440,7 +440,7 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
                       </tr>
                       {open && (
                         <tr>
-                          <td colSpan={6} className="bg-[var(--bg-subtle)]/50 px-4 py-3">
+                          <td colSpan={6} className="bg-subtle/50 px-4 py-3">
                             {renderLogBody()}
                           </td>
                         </tr>
@@ -453,7 +453,7 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
           </table>
         </div>
         {nextBefore !== null && (
-          <div className="border-t border-[var(--border-hairline)] px-4 py-2.5 text-center">
+          <div className="border-t border-hairline px-4 py-2.5 text-center">
             <Button
               size="sm"
               variant="secondary"
@@ -478,8 +478,8 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
           subtitle="迁移至 Rust 监督进程后的历史任务状态"
         />
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+          <table className="w-full border-collapse text-left text-compact">
+            <thead className="border-b border-hairline bg-subtle text-fg-muted">
               <tr>
                 <th className="px-4 py-2 font-medium">旧任务名</th>
                 <th className="px-3 py-2 font-medium">处置结论</th>
@@ -487,26 +487,26 @@ export const TaskRunsTab: React.FC<TaskRunsTabProps> = ({
                 <th className="px-4 py-2 font-medium">说明</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border-hairline)]">
+            <tbody className="divide-y divide-hairline">
               {legacyTasks.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="px-4 py-4 text-center text-[var(--text-muted)]">
+                  <td colSpan={4} className="px-4 py-4 text-center text-fg-muted">
                     暂无旧版计划任务清单
                   </td>
                 </tr>
               ) : (
                 legacyTasks.map((item) => (
-                  <tr key={item.name}>
+                  <tr key={item.name} className="hover:bg-hover/60">
                     <td className="px-4 py-2 font-mono">{item.name}</td>
                     <td className="px-3 py-2">
                       <Badge tone={item.disposition === 'migrated' ? 'success' : 'neutral'}>
                         {item.disposition}
                       </Badge>
                     </td>
-                    <td className="px-3 py-2 font-mono text-[11px]">
+                    <td className="px-3 py-2 font-mono text-micro">
                       {item.replacement || '—'}
                     </td>
-                    <td className="px-4 py-2 text-[var(--text-secondary)]">{item.note}</td>
+                    <td className="px-4 py-2 text-fg-secondary">{item.note}</td>
                   </tr>
                 ))
               )}
