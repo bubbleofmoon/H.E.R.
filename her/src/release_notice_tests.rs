@@ -250,7 +250,6 @@ fn notice_worker_child() {
     } else if phase == "queue" {
         assert!(send_private_job(
             &context,
-            &cfg,
             70001,
             "filler".into(),
             "fill".into(),
@@ -260,7 +259,6 @@ fn notice_worker_child() {
         for _ in 0..32 {
             assert!(send_private_job(
                 &context,
-                &cfg,
                 70001,
                 "filler".into(),
                 "fill".into(),

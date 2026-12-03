@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { HardDriveDownload, Play, RefreshCw } from 'lucide-react';
 import {
   MemoryMigrationStatusResponse,
   MigrationPhaseState,
   MigrationStatus,
   fetchMemoryMigration,
+  isMemoryMigrationRunning,
   runMemoryMigration,
+  subscribeMemoryMigrationRunning,
 } from '../../api/memoryCards';
 import { SkeletonLines } from '../../components/ConsoleWidgets';
 import {
@@ -52,7 +54,7 @@ function overallBadge(
   return { label: '待迁移', tone: 'warn' };
 }
 
-function phaseBadge(status: string): { label: string; tone: BadgeTone } {
+function phaseBadge(status: MigrationPhaseState['status']): { label: string; tone: BadgeTone } {
   switch (status) {
     case 'pending':
       return { label: '待执行', tone: 'neutral' };
@@ -73,12 +75,18 @@ export const MemoryMigrationCard: React.FC = () => {
 
   const [data, setData] = useState<MemoryMigrationStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [running, setRunning] = useState(false);
+  const running = useSyncExternalStore(
+    subscribeMemoryMigrationRunning,
+    isMemoryMigrationRunning,
+    () => false,
+  );
   const [error, setError] = useState<string | null>(null);
   const [maxStepsInput, setMaxStepsInput] = useState('');
 
   const mountedRef = useRef(true);
   const genRef = useRef(0);
+  const prevRunningRef = useRef(running);
+  const ownedRunRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -117,6 +125,14 @@ export const MemoryMigrationCard: React.FC = () => {
     };
   }, [loadStatus]);
 
+  useEffect(() => {
+    const wasRunning = prevRunningRef.current;
+    prevRunningRef.current = running;
+    if (wasRunning && !running && !ownedRunRef.current) {
+      void loadStatus();
+    }
+  }, [running, loadStatus]);
+
   const handleRun = async () => {
     if (loading || running || !data?.dbExists) return;
     const trimmed = maxStepsInput.trim();
@@ -131,7 +147,7 @@ export const MemoryMigrationCard: React.FC = () => {
     }
 
     const gen = ++genRef.current;
-    setRunning(true);
+    ownedRunRef.current = true;
     try {
       const res = await runMemoryMigration(parsedMaxSteps);
       if (!mountedRef.current || gen !== genRef.current) return;
@@ -149,9 +165,7 @@ export const MemoryMigrationCard: React.FC = () => {
       if (!mountedRef.current || gen !== genRef.current) return;
       pushToast(formatErrorMessage(err, '执行记忆迁移失败'), 'danger');
     } finally {
-      if (mountedRef.current && gen === genRef.current) {
-        setRunning(false);
-      }
+      ownedRunRef.current = false;
     }
   };
 

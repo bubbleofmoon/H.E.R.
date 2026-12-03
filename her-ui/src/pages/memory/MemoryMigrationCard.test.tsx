@@ -335,4 +335,70 @@ describe('MemoryMigrationCard', () => {
       expect(screen.getByText(/migration lock busy/)).toBeInTheDocument();
     });
   });
+
+  it('preserves in-flight running lock across unmount and remount', async () => {
+    let resolveRun!: (value: Response) => void;
+    let migrationComplete = false;
+    stubConsoleFetch((url, method) => {
+      if (url === '/api/memory/migration' && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            dbExists: true,
+            status: makeStatus({ complete: migrationComplete }),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === '/api/memory/migration/run' && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveRun = resolve;
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const view = render(
+      <ConsoleProvider>
+        <MemoryMigrationCard />
+        <ToastHost />
+      </ConsoleProvider>,
+    );
+
+    const startBtn = await screen.findByRole('button', { name: '执行记忆迁移' });
+    await waitFor(() => expect(startBtn).toBeEnabled());
+    fireEvent.click(startBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /迁移执行中/ })).toBeDisabled();
+    });
+
+    view.unmount();
+
+    render(
+      <ConsoleProvider>
+        <MemoryMigrationCard />
+        <ToastHost />
+      </ConsoleProvider>,
+    );
+
+    const remountedBusyBtn = await screen.findByRole('button', { name: /迁移执行中/ });
+    expect(remountedBusyBtn).toBeDisabled();
+
+    migrationComplete = true;
+    resolveRun(
+      new Response(
+        JSON.stringify({ ok: true, status: makeStatus({ complete: true }) }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '执行记忆迁移' })).toBeEnabled();
+      expect(screen.getByText('已完成')).toBeInTheDocument();
+    });
+  });
 });
