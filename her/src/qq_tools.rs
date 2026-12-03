@@ -51,7 +51,7 @@ fn tool_flag(name: &str) -> Option<&'static str> {
         "qq_memory_append" | "qq_memory_query" | "qq_memory_remove" | "qq_memory_clear" => "memory",
         "qq_slang_query" => "slangQuery",
         "qq_slang_submit" => "slangSubmit",
-        "qq_send_voice" | "qq_list_voices" => "sendVoice",
+        "qq_send_voice" | "qq_list_voices" | "qq_say_voice" => "sendVoice",
         "qq_send_poke" => "sendPoke",
         "qq_get_message_images" => "getImages",
         "qq_get_forward_msg" => "getForwardMsg",
@@ -75,7 +75,7 @@ fn needs_sticker_system(name: &str) -> bool {
 }
 
 fn needs_voice_system(name: &str) -> bool {
-    matches!(name, "qq_send_voice" | "qq_list_voices")
+    matches!(name, "qq_send_voice" | "qq_list_voices" | "qq_say_voice")
 }
 
 /// Is the tool registered under the effective config?
@@ -1017,6 +1017,23 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
             }
             result(&api, with_token(ApiCall::get(format!("/api/socialV2/voices?{}", query_string(&pairs)))), "获取语音库失败：")
         }
+        "qq_say_voice" => result(
+            &api,
+            with_token(
+                ApiCall::post(
+                    "/api/socialV2/say-voice",
+                    json!({
+                        "key": key,
+                        "text": arg_str(args, "text"),
+                        "verify": args.get("verify") != Some(&Value::Bool(false)),
+                        "readback": args.get("readback") == Some(&Value::Bool(true)),
+                        "token": token,
+                    }),
+                )
+                .timeout(300_000),
+            ),
+            "语音合成发送失败：",
+        ),
         "qq_get_self_image" => {
             let q = query_string(&[("key", key.to_string())]);
             // 45 s: the console may wait up to 15 s for another caller's avatar fetch, then fetch itself
@@ -1055,7 +1072,7 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
 fn result(api: &Api<'_>, call: ApiCall, prefix: &str) -> ToolOutcome {
     let send = matches!(call.path.as_str(), "/api/send/group" | "/api/send/private" | "/api/send/reply"
         | "/api/socialV2/send-message" | "/api/socialV2/send-burst" | "/api/socialV2/send-poke"
-        | "/api/socialV2/send-sticker" | "/api/socialV2/send-voice");
+        | "/api/socialV2/send-sticker" | "/api/socialV2/send-voice" | "/api/socialV2/say-voice");
     match api.call_classified(call, send) {
         Ok(data) => data_text(api, data),
         Err(e) => {
@@ -1238,20 +1255,20 @@ mod tests {
     #[test]
     fn spec_has_every_js_tool_and_gating_follows_the_js_flags() {
         let tools = spec()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 38);
+        assert_eq!(tools.len(), 39);
         let all = registered_tools(&json!({"socialV2": {"voice": {"enabled": true}, "tools": {"sendVoice": true, "setStickerRemark": true}}}));
-        assert_eq!(all.len(), 38);
+        assert_eq!(all.len(), 39);
         let off = json!({"socialV2": {"sticker": {"enabled": false}, "voice": {"enabled": false}, "tools": {"sendPoke": false, "memory": false, "getImages": false}}});
         let names: Vec<String> = registered_tools(&off).iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
         let gone_all = [
             "qq_list_stickers", "qq_get_sticker_image", "qq_send_sticker", "qq_collect_sticker", "qq_sticker_note", "qq_set_sticker_remark",
-            "qq_send_voice", "qq_list_voices", "qq_send_poke", "qq_memory_append", "qq_memory_query", "qq_memory_remove", "qq_memory_clear", "qq_get_message_images",
+            "qq_send_voice", "qq_list_voices", "qq_say_voice", "qq_send_poke", "qq_memory_append", "qq_memory_query", "qq_memory_remove", "qq_memory_clear", "qq_get_message_images",
         ];
         for gone in gone_all {
             assert!(!names.contains(&gone.to_string()), "{gone} must be unregistered");
         }
         assert!(names.contains(&"qq_get_self_image".to_string()), "self image only needs getSelfImage");
-        assert_eq!(names.len(), 38 - gone_all.len());
+        assert_eq!(names.len(), 39 - gone_all.len());
     }
 
     #[test]

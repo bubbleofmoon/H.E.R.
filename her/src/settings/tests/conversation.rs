@@ -637,6 +637,17 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
                 "kind": {"type": "switch"},
                 "default": false,
                 "global": crate::settings::VOICE_STT_ENABLED.key,
+            },
+            {
+                "key": crate::settings::CONVERSATION_VOICE_TTS.key,
+                "scope": "conversation",
+                "group": "voice",
+                "label": crate::settings::CONVERSATION_VOICE_TTS.label,
+                "hint": crate::settings::CONVERSATION_VOICE_TTS.hint,
+                "applies": "live",
+                "kind": {"type": "switch"},
+                "default": false,
+                "global": crate::settings::VOICE_TTS_ENABLED.key,
             }
         ]),
         "the list names the conversation scope"
@@ -646,6 +657,7 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
         json!([{"conversation": OWNER_CHAT, "admitted": true, "settings": {
             ROUTE: {"stored": null, "value": null},
             "conversation.voiceTranscription": {"stored": null, "value": false},
+            "conversation.voiceTts": {"stored": null, "value": false},
         }}])
     );
     assert!(body["note"].as_str().unwrap().contains("harness"), "the page explains the setting: {body}");
@@ -892,5 +904,54 @@ fn conversation_voice_transcription_inherits_global_resets_to_inherit_and_clears
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(crate::settings::conversation_value(&context, LOST_GROUP, stt_key), None);
+    let _ = root;
+}
+
+#[test]
+fn voice_tts_settings_conversation_override_inherits_global_resets_and_clears_on_removal() {
+    let (root, context) = access_fixture("conversation voice tts");
+    let tts_key = "conversation.voiceTts";
+    let global_key = "socialV2.voice.tts.enabled";
+    let set_tts = |conv: &str, value: Value| {
+        post(&context, "/api/settings/conversation/set", json!({"conversation": conv, "setting": tts_key, "value": value}))
+    };
+    let reset_tts = |conv: &str| {
+        post(&context, "/api/settings/conversation/reset", json!({"conversation": conv, "setting": tts_key}))
+    };
+
+    assert_eq!(
+        conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][tts_key],
+        json!({"stored": null, "value": false})
+    );
+    let (status, body) = post(&context, "/api/settings/set", json!({"setting": global_key, "value": true}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][tts_key],
+        json!({"stored": null, "value": true})
+    );
+
+    let (status, body) = set_tts(KEPT_GROUP, json!(false));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(crate::settings::conversation_value(&context, KEPT_GROUP, tts_key), Some(json!(false)));
+
+    let (status, body) = reset_tts(KEPT_GROUP);
+    assert_eq!((status, body["value"].clone(), body["changed"].clone()), (200, Value::Null, json!(true)), "{body}");
+    assert_eq!(crate::settings::conversation_value(&context, KEPT_GROUP, tts_key), None);
+
+    for invalid in [Value::Null, json!("true"), json!(1)] {
+        let (status, body) = set_tts(KEPT_GROUP, invalid.clone());
+        assert_eq!(status, 400, "{invalid}: {body}");
+        assert_eq!(body["error"], "conversation.voiceTts must be true or false");
+    }
+
+    let (status, body) = set_tts(LOST_GROUP, json!(true));
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(
+        &context,
+        "/api/conversations/scope",
+        json!({"conversation": LOST_GROUP, "action": "remove", "confirm": true}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(crate::settings::conversation_value(&context, LOST_GROUP, tts_key), None);
     let _ = root;
 }

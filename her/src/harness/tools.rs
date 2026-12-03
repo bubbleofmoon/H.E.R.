@@ -124,7 +124,7 @@ impl Tools {
             .map(|key| crate::prompt_text::model_text(context, cfg, key).trim().to_string())
             .unwrap_or_default();
         Ok(Self {
-            definitions: definitions(cfg, profile, conversation),
+            definitions: definitions_for_context(Some(context), cfg, profile, conversation),
             authority: Some(authority),
             interactions: None,
             memory_store: super::TurnMemoryStore::new(),
@@ -229,7 +229,7 @@ impl Tools {
                     .context
                     .load_config()
                     .map_err(|reason| CheckError::Unavailable(reason.into()))?;
-                Some(definitions(&cfg, authority.profile, &authority.conversation))
+                Some(definitions_for_context(Some(&authority.context), &cfg, authority.profile, &authority.conversation))
             }
             None => None,
         };
@@ -267,7 +267,7 @@ impl Tools {
             }
             Err(CheckError::Revoked(_)) => return Err(error("tool authority changed")),
         };
-        if !definitions(&current, authority.profile, &authority.conversation)
+        if !definitions_for_context(Some(&authority.context), &current, authority.profile, &authority.conversation)
             .iter()
             .any(|d| d["name"] == call.fn_name)
         {
@@ -344,7 +344,7 @@ impl Tools {
         let Ok(cfg) = authority.context.load_config() else {
             return error("tool authority changed");
         };
-        if !definitions(&cfg, authority.profile, &authority.conversation)
+        if !definitions_for_context(Some(&authority.context), &cfg, authority.profile, &authority.conversation)
             .iter()
             .any(|d| d["name"] == call.fn_name)
         {
@@ -427,7 +427,17 @@ impl Authority {
 
 /// The definitions of `profile`'s menu that `cfg` registers, in registration order: a tool the
 /// configuration switches off (#153) drops out of every menu, the direct-send switches included.
+#[cfg_attr(not(test), allow(dead_code))]
 fn definitions(cfg: &Value, profile: Profile, conversation: &str) -> Vec<Value> {
+    definitions_for_context(None, cfg, profile, conversation)
+}
+
+fn definitions_for_context(
+    context: Option<&RuntimeContext>,
+    cfg: &Value,
+    profile: Profile,
+    conversation: &str,
+) -> Vec<Value> {
     let mut tools = crate::mcp::tool_list(cfg)["tools"]
         .as_array()
         .cloned()
@@ -440,7 +450,7 @@ fn definitions(cfg: &Value, profile: Profile, conversation: &str) -> Vec<Value> 
         .into_iter()
         .filter(|d| {
             d["name"].as_str().is_some_and(|name| {
-                profile.allows_tool(cfg, Some(conversation), name)
+                profile.allows_tool_for_runtime(context, cfg, Some(conversation), name)
             })
         })
         .map(|mut definition| {
@@ -695,7 +705,7 @@ mod tests {
     fn assert_menu(profile: Profile, expected: &[&str]) {
         let mut cfg = json!({
             "socialV2": {
-                "voice": {"enabled": true},
+                "voice": {"enabled": true, "tts": {"enabled": true}},
                 "tools": {"sendVoice": true, "setStickerRemark": true}
             }
         });
@@ -828,6 +838,7 @@ mod tests {
                 "qq_collect_sticker",
                 "qq_send_voice",
                 "qq_list_voices",
+                "qq_say_voice",
                 "qq_get_self_image",
                 "qq_sticker_note",
                 "qq_set_sticker_remark",
@@ -884,6 +895,7 @@ mod tests {
                 "qq_collect_sticker",
                 "qq_send_voice",
                 "qq_list_voices",
+                "qq_say_voice",
                 "qq_get_self_image",
                 "qq_sticker_note",
                 "qq_set_sticker_remark",
@@ -919,15 +931,19 @@ mod tests {
             assert_eq!(defaults.contains(&"qq_send_private_message"), key.starts_with("private:"), "private send must match the conversation kind");
             assert_eq!(defaults.contains(&"qq_send_group_message"), key.starts_with("group:"), "group send must match the conversation kind");
             assert_eq!(defaults.contains(&"qq_reply"), key.starts_with("group:"), "direct reply must match the conversation kind");
-            for tool in ["qq_send_voice", "qq_list_voices", "qq_set_sticker_remark"] {
+            for tool in ["qq_send_voice", "qq_list_voices", "qq_say_voice", "qq_set_sticker_remark"] {
                 assert!(!defaults.contains(&tool), "{tool} must default off");
             }
             let enabled = definitions(&json!({"socialV2":{"voice":{"enabled":true},"tools":{"sendVoice":true,"setStickerRemark":true}}}), profile, key);
             for tool in ["qq_send_voice", "qq_list_voices", "qq_set_sticker_remark"] {
                 assert!(names(&enabled).contains(&tool), "{tool} must be offered when enabled");
             }
-            let no_voice = definitions(&json!({"socialV2":{"tools":{"sendVoice":true}}}), profile, key);
+            assert!(!names(&enabled).contains(&"qq_say_voice"), "qq_say_voice must stay off until TTS is opted in");
+            let tts_enabled = definitions(&json!({"socialV2":{"voice":{"enabled":true,"tts":{"enabled":true}},"tools":{"sendVoice":true,"setStickerRemark":true}}}), profile, key);
+            assert!(names(&tts_enabled).contains(&"qq_say_voice"), "qq_say_voice must be offered when TTS is enabled");
+            let no_voice = definitions(&json!({"socialV2":{"tools":{"sendVoice":true},"voice":{"tts":{"enabled":true}}}}), profile, key);
             assert!(!names(&no_voice).contains(&"qq_send_voice"), "the voice channel also requires voice.enabled");
+            assert!(!names(&no_voice).contains(&"qq_say_voice"), "qq_say_voice also requires voice.enabled");
         }
     }
 

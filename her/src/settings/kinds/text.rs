@@ -92,8 +92,10 @@ impl SettingKind for Text {
         assert_eq!(crate::prompt_text::text(&json!({}), setting.key), default, "{}", setting.key);
         assert_eq!(crate::prompt_text::text(&configured("鲸 140"), setting.key), "鲸 140", "{}", setting.key);
         assert_eq!(crate::prompt_text::text(&configured("AI 140"), setting.key), default, "{}", setting.key);
-        // Prompt text is never chat-writable, so the model cannot rewrite its own prompt.
-        assert!(setting.pointer.starts_with("/prompts/"), "{}", setting.key);
-        assert!(!setting.chat, "{}: prompt text is never chat-writable", setting.key);
+        // Prompt text lives under /prompts/ and no text setting is chat-writable.
+        if setting.group == "prompt text" {
+            assert!(setting.pointer.starts_with("/prompts/"), "{}", setting.key);
+        }
+        assert!(!setting.chat, "{}: text settings are never chat-writable", setting.key);
     }
 }

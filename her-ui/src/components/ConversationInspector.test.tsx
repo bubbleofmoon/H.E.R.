@@ -23,6 +23,7 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
 
   it('displays inherit/on/off for admitted conversations and submits set/reset with dirty-state tracking', async () => {
     let storedVoice: boolean | null = null;
+    let storedTts: boolean | null = null;
     const setCalls: Array<{ conversation: string; setting: string; value: unknown }> = [];
     const resetCalls: Array<{ conversation: string; setting: string }> = [];
 
@@ -40,6 +41,16 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
               {
                 key: 'voiceTranscription.enabled',
                 label: 'Voice transcription',
+                hint: 'Global default',
+                group: 'voice',
+                applies: 'live',
+                value: false,
+                default: false,
+                kind: { type: 'switch' },
+              },
+              {
+                key: 'socialV2.voice.tts.enabled',
+                label: 'Voice synthesis (TTS)',
                 hint: 'Global default',
                 group: 'voice',
                 applies: 'live',
@@ -65,6 +76,10 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
                     stored: storedVoice,
                     value: storedVoice ?? false,
                   },
+                  'conversation.voiceTts': {
+                    stored: storedTts,
+                    value: storedTts ?? false,
+                  },
                 },
               },
             ],
@@ -79,6 +94,8 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
           setCalls.push(body);
           if (body.setting === 'conversation.voiceTranscription') {
             storedVoice = Boolean(body.value);
+          } else if (body.setting === 'conversation.voiceTts') {
+            storedTts = Boolean(body.value);
           }
           return jsonResponse({ ok: true, conversation: body.conversation, setting: body.setting, value: body.value });
         }
@@ -90,6 +107,8 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
           resetCalls.push(body);
           if (body.setting === 'conversation.voiceTranscription') {
             storedVoice = null;
+          } else if (body.setting === 'conversation.voiceTts') {
+            storedTts = null;
           }
           return jsonResponse({ ok: true, conversation: body.conversation, setting: body.setting, value: null });
         }
@@ -149,6 +168,31 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
         { conversation: 'group:10001', setting: 'conversation.voiceTranscription' },
       ]);
     });
+
+    const ttsSelect = (await screen.findByLabelText('单会话语音合成')) as HTMLSelectElement;
+    expect(ttsSelect).toBeEnabled();
+    expect(ttsSelect.value).toBe('');
+
+    await user.selectOptions(ttsSelect, 'true');
+    expect(screen.getByText('有未保存的更改')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^保存$/ }));
+    await waitFor(() => {
+      expect(setCalls).toContainEqual({
+        conversation: 'group:10001',
+        setting: 'conversation.voiceTts',
+        value: true,
+      });
+    });
+
+    await user.click(screen.getByRole('button', { name: '恢复跟随全局' }));
+    await user.click(screen.getByRole('button', { name: /^保存$/ }));
+    await waitFor(() => {
+      expect(resetCalls).toContainEqual({
+        conversation: 'group:10001',
+        setting: 'conversation.voiceTts',
+      });
+    });
   });
 
   it('disables voice transcription selector when conversation is not admitted and shows global enabled state', async () => {
@@ -173,6 +217,16 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
                 default: false,
                 kind: { type: 'switch' },
               },
+              {
+                key: 'socialV2.voice.tts.enabled',
+                label: 'Voice synthesis (TTS)',
+                hint: 'Global default',
+                group: 'voice',
+                applies: 'live',
+                value: true,
+                default: false,
+                kind: { type: 'switch' },
+              },
             ],
           });
         }
@@ -188,6 +242,7 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
                 settings: {
                   'conversation.route': { stored: null, value: null },
                   'conversation.voiceTranscription': { stored: null, value: true },
+                  'conversation.voiceTts': { stored: null, value: true },
                 },
               },
             ],
@@ -224,6 +279,9 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
     const voiceSelect = (await screen.findByLabelText('单会话语音转文字')) as HTMLSelectElement;
     expect(voiceSelect).toBeDisabled();
     expect(voiceSelect.options[0].text).toContain('当前开启');
-    expect(screen.getByText(/需先接入会话才可修改此项/)).toBeInTheDocument();
+    const ttsSelect = (await screen.findByLabelText('单会话语音合成')) as HTMLSelectElement;
+    expect(ttsSelect).toBeDisabled();
+    expect(ttsSelect.options[0].text).toContain('当前开启');
+    expect(screen.getAllByText(/需先接入会话才可修改此项/).length).toBeGreaterThanOrEqual(2);
   });
 });

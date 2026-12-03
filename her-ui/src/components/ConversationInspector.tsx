@@ -69,6 +69,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const personaSelectId = useId();
   const routeSelectId = useId();
   const voiceSelectId = useId();
+  const ttsSelectId = useId();
 
   const [tab, setTab] = useState<'interact' | 'recovery' | 'settings'>('interact');
   const [loading, setLoading] = useState(true);
@@ -101,6 +102,9 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const [savedVoiceTranscription, setSavedVoiceTranscription] = useState<'' | 'true' | 'false'>('');
   const [draftVoiceTranscription, setDraftVoiceTranscription] = useState<'' | 'true' | 'false'>('');
   const [globalVoiceFallback, setGlobalVoiceFallback] = useState<boolean | null>(null);
+  const [savedVoiceTts, setSavedVoiceTts] = useState<'' | 'true' | 'false'>('');
+  const [draftVoiceTts, setDraftVoiceTts] = useState<'' | 'true' | 'false'>('');
+  const [globalVoiceTtsFallback, setGlobalVoiceTtsFallback] = useState<boolean | null>(null);
   const [admitted, setAdmitted] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyEntries, setHistoryEntries] = useState<SettingsHistoryEntry[]>([]);
@@ -108,10 +112,28 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
-  const editGenRef = useRef({ prompt: 0, persona: 0, route: 0, voiceTranscription: 0 });
-  const hasLoadedRef = useRef({ prompt: false, persona: false, route: false, voiceTranscription: false });
-  const savedRef = useRef({ prompt: '', persona: '', route: '', voiceTranscription: '' as '' | 'true' | 'false' });
-  const draftRef = useRef({ prompt: '', persona: '', route: '', voiceTranscription: '' as '' | 'true' | 'false' });
+  const editGenRef = useRef({ prompt: 0, persona: 0, route: 0, voiceTranscription: 0, voiceTts: 0 });
+  const hasLoadedRef = useRef({
+    prompt: false,
+    persona: false,
+    route: false,
+    voiceTranscription: false,
+    voiceTts: false,
+  });
+  const savedRef = useRef({
+    prompt: '',
+    persona: '',
+    route: '',
+    voiceTranscription: '' as '' | 'true' | 'false',
+    voiceTts: '' as '' | 'true' | 'false',
+  });
+  const draftRef = useRef({
+    prompt: '',
+    persona: '',
+    route: '',
+    voiceTranscription: '' as '' | 'true' | 'false',
+    voiceTts: '' as '' | 'true' | 'false',
+  });
 
   useEffect(() => {
     savedRef.current = {
@@ -119,22 +141,26 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       persona: savedPersona,
       route: savedRoute,
       voiceTranscription: savedVoiceTranscription,
+      voiceTts: savedVoiceTts,
     };
     draftRef.current = {
       prompt: initialPromptDraft,
       persona: draftPersona,
       route: draftRoute,
       voiceTranscription: draftVoiceTranscription,
+      voiceTts: draftVoiceTts,
     };
   }, [
     initialPromptSaved,
     savedPersona,
     savedRoute,
     savedVoiceTranscription,
+    savedVoiceTts,
     initialPromptDraft,
     draftPersona,
     draftRoute,
     draftVoiceTranscription,
+    draftVoiceTts,
   ]);
 
   useEffect(() => {
@@ -164,8 +190,10 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
   const loadAll = useCallback(
     async (opts?: {
-      forceSync?: ('prompt' | 'persona' | 'route' | 'voiceTranscription')[];
-      expectedGen?: Partial<Record<'prompt' | 'persona' | 'route' | 'voiceTranscription', number>>;
+      forceSync?: ('prompt' | 'persona' | 'route' | 'voiceTranscription' | 'voiceTts')[];
+      expectedGen?: Partial<
+        Record<'prompt' | 'persona' | 'route' | 'voiceTranscription' | 'voiceTts', number>
+      >;
     }) => {
       const seq = ++loadSeqRef.current;
       const startGen = { ...editGenRef.current };
@@ -347,6 +375,26 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
         ) {
           setDraftVoiceTranscription(storedVoice);
         }
+
+        const ttsEntry = row?.settings?.['conversation.voiceTts'];
+        const storedTts: '' | 'true' | 'false' =
+          ttsEntry?.stored === true ? 'true' : ttsEntry?.stored === false ? 'false' : '';
+        if (ttsEntry?.stored === null && typeof ttsEntry?.value === 'boolean') {
+          setGlobalVoiceTtsFallback(ttsEntry.value);
+        }
+        const prevSavedTts = savedRef.current.voiceTts;
+        const wasLoadedTts = hasLoadedRef.current.voiceTts;
+        hasLoadedRef.current.voiceTts = true;
+        setSavedVoiceTts(storedTts);
+        if (
+          editGenRef.current.voiceTts === (expectedGen?.voiceTts ?? startGen.voiceTts) &&
+          (force.has('voiceTts') ||
+            (!wasLoadedTts
+              ? editGenRef.current.voiceTts === 0
+              : draftRef.current.voiceTts === prevSavedTts))
+        ) {
+          setDraftVoiceTts(storedTts);
+        }
       } else {
         warnings.push('单会话设置');
       }
@@ -373,7 +421,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const personaDirty = draftPersona !== savedPersona;
   const routeDirty = draftRoute !== savedRoute;
   const voiceDirty = draftVoiceTranscription !== savedVoiceTranscription;
-  const hasAnyDirty = promptDirty || personaDirty || routeDirty || voiceDirty;
+  const ttsDirty = draftVoiceTts !== savedVoiceTts;
+  const hasAnyDirty = promptDirty || personaDirty || routeDirty || voiceDirty || ttsDirty;
   const hasMemoryDraft =
     memInput.trim().length > 0 || memTargetInput.trim().length > 0 || editingMemory !== null;
 
@@ -382,7 +431,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     const saveStartGen = { ...editGenRef.current };
     setBusy(true);
     let wroteAny = false;
-    const forceSync: ('prompt' | 'persona' | 'route' | 'voiceTranscription')[] = [];
+    const forceSync: ('prompt' | 'persona' | 'route' | 'voiceTranscription' | 'voiceTts')[] = [];
     const errors: string[] = [];
 
     if (promptDirty) {
@@ -454,6 +503,27 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
         }
       } catch (err) {
         errors.push(`语音转文字：${err instanceof Error ? err.message : '保存失败'}`);
+      }
+    }
+
+    if (ttsDirty) {
+      try {
+        if (draftVoiceTts === 'true' || draftVoiceTts === 'false') {
+          await setConversationSetting(
+            conversationKey,
+            'conversation.voiceTts',
+            draftVoiceTts === 'true',
+          );
+        } else {
+          await resetConversationSetting(conversationKey, 'conversation.voiceTts');
+        }
+        wroteAny = true;
+        if (editGenRef.current.voiceTts === saveStartGen.voiceTts) {
+          forceSync.push('voiceTts');
+          if (mountedRef.current) setSavedVoiceTts(draftVoiceTts);
+        }
+      } catch (err) {
+        errors.push(`语音合成：${err instanceof Error ? err.message : '保存失败'}`);
       }
     }
 
@@ -750,12 +820,14 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
             res.mirrorError ? `已撤销（回写警告：${res.mirrorError}）` : '已撤销该配置变更',
             res.mirrorError ? 'warn' : 'success',
           );
-          const candidateSync: ('route' | 'voiceTranscription')[] =
+          const candidateSync: ('route' | 'voiceTranscription' | 'voiceTts')[] =
             entry.setting === 'conversation.route'
               ? ['route']
               : entry.setting === 'conversation.voiceTranscription'
                 ? ['voiceTranscription']
-                : [];
+                : entry.setting === 'conversation.voiceTts'
+                  ? ['voiceTts']
+                  : [];
           const safeForceSync = candidateSync.filter(
             (f) => editGenRef.current[f] === actionStartGen[f],
           );
@@ -806,6 +878,11 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     typeof globalVoiceSetting?.value === 'boolean'
       ? globalVoiceSetting.value
       : (globalVoiceFallback ?? false);
+  const globalVoiceTtsSetting = settings.find((s) => s.key === 'socialV2.voice.tts.enabled');
+  const globalVoiceTtsEnabled =
+    typeof globalVoiceTtsSetting?.value === 'boolean'
+      ? globalVoiceTtsSetting.value
+      : (globalVoiceTtsFallback ?? false);
 
   const impressionEntries = Object.entries(lightMemory?.raw.memberImpressions || {});
   const totalMemoryCount =
@@ -1421,6 +1498,47 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                 </Select>
                 <p className="text-micro text-fg-muted">
                   默认关闭；仅对二代仿真（reserved2）会话的入站 QQ 语音生效，在本地转写为文本。
+                  {!admitted ? ' 需先接入会话才可修改此项。' : ''}
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor={ttsSelectId} className="block font-medium text-fg">
+                    单会话语音合成
+                  </label>
+                  {admitted && (draftVoiceTts !== '' || savedVoiceTts !== '') && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => {
+                        editGenRef.current.voiceTts += 1;
+                        setDraftVoiceTts('');
+                      }}
+                    >
+                      恢复跟随全局
+                    </Button>
+                  )}
+                </div>
+                <Select
+                  id={ttsSelectId}
+                  value={draftVoiceTts}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    editGenRef.current.voiceTts += 1;
+                    setDraftVoiceTts(val === 'true' || val === 'false' ? val : '');
+                  }}
+                  disabled={!admitted}
+                >
+                  <option value="">
+                    （跟随全局设置：当前{globalVoiceTtsEnabled ? '开启' : '关闭'}）
+                  </option>
+                  <option value="true">开启（允许本会话合成语音）</option>
+                  <option value="false">关闭（本会话禁用语音合成）</option>
+                </Select>
+                <p className="text-micro text-fg-muted">
+                  默认关闭；仅对二代仿真（reserved2）会话生效，允许通过本地语音合成工具说出语音，失败时自动退回文本。
                   {!admitted ? ' 需先接入会话才可修改此项。' : ''}
                 </p>
               </div>

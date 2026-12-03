@@ -635,7 +635,10 @@ export async function fetchModelRoutes(): Promise<ModelRoutesResponse> {
   return apiRequest<ModelRoutesResponse>('/api/settings/models', { method: 'GET' });
 }
 
-export type ConversationSettingKey = 'conversation.route' | 'conversation.voiceTranscription';
+export type ConversationSettingKey =
+  | 'conversation.route'
+  | 'conversation.voiceTranscription'
+  | 'conversation.voiceTts';
 
 export async function setConversationSetting(
   conversation: string,

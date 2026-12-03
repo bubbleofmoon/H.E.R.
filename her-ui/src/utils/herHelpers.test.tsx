@@ -57,6 +57,14 @@ describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', 
       'voiceTranscription.maxBytes',
       'voiceTranscription.maxSeconds',
       'voiceTranscription.timeoutMs',
+      'socialV2.voice.tts.enabled',
+      'socialV2.voice.tts.endpoint',
+      'socialV2.voice.tts.maxChars',
+      'socialV2.voice.tts.timeoutMs',
+      'socialV2.voice.tts.refAudioPath',
+      'socialV2.voice.tts.promptText',
+      'socialV2.voice.tts.promptLang',
+      'socialV2.voice.tts.textLang',
     ]) {
       const localized = localizeSettingItem(makeSetting({ key, label: 'EN', hint: 'EN hint', kind: { type: 'switch' } }));
       expect(localized.label).not.toBe('EN');

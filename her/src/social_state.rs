@@ -583,8 +583,20 @@ pub(crate) fn approved_group_allowed(cfg: &Value, key: &str, message: &str) -> b
         && crate::pipeline::configured_outbound_violation(cfg, message, &[]).is_none()
 }
 
-/// Additional menu gates imposed by the reserved2 runtime/console contract.
+/// Additional menu gates imposed by the reserved2 runtime/console contract (test helper without context).
+#[cfg(test)]
 pub(crate) fn reserved2_menu_tool(cfg: &Value, key: Option<&str>, name: &str) -> bool {
+    reserved2_menu_tool_for_runtime(None, cfg, key, name)
+}
+
+/// Additional menu gates imposed by the reserved2 runtime/console contract, including per-conversation
+/// settings-store overrides when `context` is available.
+pub(crate) fn reserved2_menu_tool_for_runtime(
+    context: Option<&RuntimeContext>,
+    cfg: &Value,
+    key: Option<&str>,
+    name: &str,
+) -> bool {
     if name.starts_with("qq_")
         && name != "qq_status"
         && !crate::config::social_v2_enabled(cfg)
@@ -599,6 +611,14 @@ pub(crate) fn reserved2_menu_tool(cfg: &Value, key: Option<&str>, name: &str) ->
         "qq_send_voice" | "qq_list_voices" => {
             crate::settings::VOICE_ENABLED.switch(cfg)
                 && crate::settings::tool_enabled(cfg, "sendVoice")
+        }
+        "qq_say_voice" => {
+            crate::settings::VOICE_ENABLED.switch(cfg)
+                && crate::settings::tool_enabled(cfg, "sendVoice")
+                && match (context, key) {
+                    (Some(ctx), Some(conv)) => crate::voice_tts::is_opted_in(ctx, cfg, conv),
+                    _ => crate::settings::VOICE_TTS_ENABLED.switch(cfg),
+                }
         }
         "qq_set_sticker_remark" => crate::settings::tool_enabled(cfg, "setStickerRemark"),
         _ => true,
