@@ -836,3 +836,18 @@ export const QqLoginBar: React.FC = () => {
     </div>
   );
 };
+
+export {
+  Callout,
+  IconButton,
+  Select,
+  TextInput,
+  Textarea,
+  type CalloutProps,
+  type CalloutTone,
+  type ControlSize,
+  type IconButtonProps,
+  type SelectProps,
+  type TextInputProps,
+  type TextareaProps,
+} from './DesignPrimitives';
