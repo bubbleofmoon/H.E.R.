@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::guarded_file::{is_link, no_follow};
 
 const REQUIRED_DEPENDENCIES: [&str; 2] = ["model", "onebot"];
-const OPTIONAL_DEPENDENCIES: [&str; 3] = ["dsh", "onebot_ws", "relay"];
+const OPTIONAL_DEPENDENCIES: [&str; 4] = ["dsh", "onebot_ws", "relay", "voice"];
 #[cfg(test)]
 thread_local! {
     pub(crate) static AUTHORITY_WRITE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
@@ -379,6 +379,11 @@ impl RuntimeContext {
             let endpoint = value.as_str().filter(|url| is_loopback_http_endpoint(url))
                 .ok_or("runtime relay dependency must use a local endpoint")?;
             dependencies.insert("relay".to_string(), endpoint.to_string());
+        }
+        if let Some(value) = dependency_object.get("voice") {
+            let endpoint = value.as_str().filter(|url| is_loopback_http_endpoint(url))
+                .ok_or("runtime voice dependency must use a local endpoint")?;
+            dependencies.insert("voice".to_string(), endpoint.to_string());
         }
         if let Some(value) = dependency_object.get("onebot_ws") {
             let url = value
@@ -2877,6 +2882,50 @@ pub(crate) mod tests {
             model_openai_endpoint("https://api.example.com/compatible-mode/v1/"),
             "https://api.example.com/compatible-mode/v1/"
         );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn voice_dependency_endpoint_accepts_loopback_and_rejects_non_loopback() {
+        let root = fixture_root("voice-endpoint");
+        for valid in ["http://127.0.0.1:43106", "http://[::1]:43106"] {
+            fs::write(
+                root.join("dependencies.json"),
+                json!({
+                    "model": "http://127.0.0.1:43102",
+                    "onebot": "http://127.0.0.1:43103",
+                    "voice": valid,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let context = RuntimeContext::from_root(&root)
+                .unwrap_or_else(|err| panic!("valid voice endpoint {valid} was rejected: {err}"));
+            assert_eq!(context.dependency_url("voice"), Some(valid));
+        }
+        for invalid in [
+            "https://api.example.com/v1",
+            "http://localhost:43106",
+            "http://192.0.2.1:43106",
+            "http://127.0.0.1:43106/path",
+            "http://127.0.0.1:43106?a=1",
+            "http://127.0.0.1:0",
+        ] {
+            fs::write(
+                root.join("dependencies.json"),
+                json!({
+                    "model": "http://127.0.0.1:43102",
+                    "onebot": "http://127.0.0.1:43103",
+                    "voice": invalid,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(
+                RuntimeContext::from_root(&root).is_err(),
+                "invalid voice endpoint must be rejected: {invalid}"
+            );
+        }
         cleanup(&root);
     }
 

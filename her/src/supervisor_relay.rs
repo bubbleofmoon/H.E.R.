@@ -2,21 +2,6 @@
 //! Process ownership, recovery and platform dispatch belong to supervisor_dependencies.
 use super::*;
 use std::io::{Read, Write};
-use std::path::Component;
-
-pub(super) enum ProbeError {
-    Connect(std::io::ErrorKind),
-    Request(String),
-}
-
-impl ProbeError {
-    pub(super) fn reason(self) -> String {
-        match self {
-            Self::Connect(_) => "relay health connection failed".into(),
-            Self::Request(reason) => reason,
-        }
-    }
-}
 
 pub(super) struct Settings {
     pub arguments: Vec<String>,
@@ -31,89 +16,12 @@ pub(super) fn configuration(
     endpoint: SocketAddr,
 ) -> Result<Dependency, String> {
     let value = &cfg["dependencies"]["relay"];
-    let version = pinned_version(cfg, "relay")?.ok_or("relay requires an exact pinned version")?;
-    let folder = dependency_directory(context, cfg)?
-        .join("relay")
-        .join(version);
-    regular_tree_path(&folder)?;
-    let folder =
-        std::fs::canonicalize(folder).map_err(|_| "relay version folder is unavailable")?;
-    let path = |field: &str, directory: bool| -> Result<PathBuf, String> {
-        let path = absolute(value[field].as_str())
-            .map_err(|_| "relay requires absolute configured paths")?;
-        regular_tree_path(&path)?;
-        let path =
-            std::fs::canonicalize(path).map_err(|_| "relay configured path is unavailable")?;
-        if !path.starts_with(&folder) || (!directory && path == folder) {
-            return Err("relay files must stay inside its pinned dependency folder".into());
-        }
-        let meta = std::fs::metadata(&path).map_err(|_| "relay configured path is unavailable")?;
-        if if directory {
-            !meta.is_dir()
-        } else {
-            !meta.is_file()
-        } {
-            return Err("relay configured path has the wrong type".into());
-        }
-        Ok(path)
-    };
-    let program = path("program", false)?;
-    let cwd = path("workingDirectory", true)?;
-    path("loginDirectory", true)?;
-    let key_file = path("clientKeyFile", false)?;
-    let arguments = value["arguments"]
-        .as_array()
-        .ok_or("relay arguments must be an array of strings")?
-        .iter()
-        .map(|arg| {
-            arg.as_str()
-                .filter(|arg| !arg.chars().any(char::is_control))
-                .map(str::to_string)
-                .ok_or("relay arguments must be strings without control characters")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    for argument in &arguments {
-        let operand = if argument.starts_with('-') {
-            argument
-                .split_once('=')
-                .map_or(argument.as_str(), |(_, value)| value)
-        } else {
-            argument.as_str()
-        };
-        // URLs and scalar switches are not filesystem operands. File operands, including
-        // --config=<path>, must not reuse an interim config or login outside the pin.
-        if operand.contains("://") {
-            continue;
-        }
-        let path = Path::new(operand);
-        if path.components().any(|part| part == Component::ParentDir) {
-            return Err("relay arguments must not traverse parent directories".into());
-        }
-        if path.is_absolute() || path.components().count() > 1 || cwd.join(path).exists() {
-            let candidate = cwd.join(path);
-            let mut existing = candidate.as_path();
-            loop {
-                match std::fs::symlink_metadata(existing) {
-                    Ok(_) => break,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        existing = existing
-                            .parent()
-                            .ok_or("relay argument path is unavailable")?;
-                    }
-                    Err(_) => return Err("relay argument path is unavailable".into()),
-                }
-            }
-            regular_tree_path(existing)?;
-            if !std::fs::canonicalize(existing)
-                .map_err(|_| "relay argument path is unavailable")?
-                .starts_with(&folder)
-            {
-                return Err(
-                    "relay argument files must stay inside its pinned dependency folder".into(),
-                );
-            }
-        }
-    }
+    let folder = pinned_version_folder(context, cfg, "relay")?;
+    let program = contained_path("relay", &folder, value["program"].as_str(), false)?;
+    let cwd = contained_path("relay", &folder, value["workingDirectory"].as_str(), true)?;
+    contained_path("relay", &folder, value["loginDirectory"].as_str(), true)?;
+    let key_file = contained_path("relay", &folder, value["clientKeyFile"].as_str(), false)?;
+    let arguments = validated_arguments("relay", value, &folder, &cwd, true)?;
     Ok(Dependency {
         name: "relay",
         program,
@@ -126,18 +34,12 @@ pub(super) fn configuration(
             folder,
             key_file,
         }),
+        voice: None,
     })
 }
 
 fn regular_tree_path(path: &Path) -> Result<(), String> {
-    crate::install_root::check_runtime(path, false).map_err(|_| "relay path is protected")?;
-    for ancestor in path.ancestors() {
-        let meta = std::fs::symlink_metadata(ancestor).map_err(|_| "relay path is unavailable")?;
-        if crate::guarded_file::is_link(&meta) {
-            return Err("relay paths must not be redirected".into());
-        }
-    }
-    Ok(())
+    super::regular_tree_path("relay", path)
 }
 
 impl Settings {
