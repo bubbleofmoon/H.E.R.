@@ -804,6 +804,11 @@ pub(crate) fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
                 .with_body(body_limit),
         );
     }
+    if crate::console_evolution::is_route_for(method, path) {
+        return Some(RoutePolicy::admin(
+            "evolution ledger routes are restricted to administrators",
+        ));
+    }
     if matches!(method, "GET" | "POST")
         && (path == "/api/schedule" || path.starts_with("/api/schedule/"))
     {
