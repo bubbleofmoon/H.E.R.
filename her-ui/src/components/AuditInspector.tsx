@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowUpRight,
   FileCheck2,
   History,
@@ -16,7 +15,7 @@ import {
   undoAuditEntry,
 } from '../api/security';
 import { EmptyState, KeyValueRow } from './ConsoleWidgets';
-import { Badge, Button, Card } from './Primitives';
+import { Badge, Button, Callout, Card } from './Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage, shortDigest } from '../utils/format';
 
@@ -131,7 +130,7 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
 
   if (loading && !entry) {
     return (
-      <div className="flex items-center gap-2 py-8 text-xs text-[var(--text-muted)]">
+      <div className="flex items-center gap-2 py-8 text-compact text-fg-muted">
         <RefreshCw className="h-3.5 w-3.5 animate-spin" />
         <span>正在读取审计记录详情…</span>
       </div>
@@ -163,7 +162,7 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
           <Badge tone={restoreOk ? 'success' : restoreStarted ? 'accent' : 'warn'}>
             备份恢复记录
           </Badge>
-          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+          <span className="font-mono text-micro text-fg-muted">
             {formatDateTimeMs(entry.at)}
           </span>
         </div>
@@ -190,16 +189,16 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
 
         {entry.detail && (
           <Card className="p-3">
-            <div className="mb-1 text-[11px] font-semibold text-[var(--text-muted)]">详细信息</div>
-            <p className="whitespace-pre-wrap break-all font-mono text-[11px] text-[var(--text-secondary)]">
+            <div className="mb-1 text-micro font-semibold text-fg-muted">详细信息</div>
+            <p className="whitespace-pre-wrap break-all font-mono text-micro text-fg-secondary">
               {entry.detail}
             </p>
           </Card>
         )}
 
-        <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2.5 text-[11px] text-[var(--text-muted)]">
+        <Callout tone="neutral" compact>
           备份恢复审计记录仅作归档追踪，如需再次恢复请前往「系统维护 / 备份与恢复」选择还原前备份档。
-        </div>
+        </Callout>
       </div>
     );
   }
@@ -220,7 +219,7 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
             HTTP {entry.status}
           </Badge>
         </div>
-        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+        <span className="font-mono text-micro text-fg-muted">
           {formatDateTimeMs(entry.ts)}
         </span>
       </div>
@@ -234,44 +233,47 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
         {entry.error && (
           <KeyValueRow
             label="错误信息"
-            value={<span className="text-[var(--danger)]">{entry.error}</span>}
+            value={<span className="text-danger-fg">{entry.error}</span>}
           />
         )}
       </Card>
 
       {settingsChange && (
-        <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs">
-          <span className="text-[var(--text-secondary)]">
-            审计日志记录文件摘要；设置字段值前/后对比请查看设置变更历史。
-          </span>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => navigate('settings', 'history')}
-          >
-            查看变更历史
-            <ArrowUpRight className="h-3.5 w-3.5" />
-          </Button>
-        </div>
+        <Callout
+          tone="neutral"
+          compact
+          actions={
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => navigate('settings', 'history')}
+            >
+              查看变更历史
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </Button>
+          }
+        >
+          审计日志记录文件摘要；设置字段值前/后对比请查看设置变更历史。
+        </Callout>
       )}
 
       <div className="space-y-2">
-        <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-          <FileCheck2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+        <div className="flex items-center gap-1.5 text-compact font-semibold text-fg">
+          <FileCheck2 className="h-3.5 w-3.5 text-accent-fg" />
           <span>文件校验摘要 ({entry.files.length})</span>
         </div>
         {entry.files.length === 0 ? (
-          <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 text-xs text-[var(--text-muted)]">
+          <Callout tone="neutral" compact icon={false}>
             该条操作未关联磁盘文件快照差异。
-          </div>
+          </Callout>
         ) : (
           <div className="space-y-2">
             {entry.files.map((fileDiff) => (
               <Card key={`${fileDiff.file}:${fileDiff.backup}`} className="space-y-1 p-2.5">
-                <div className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                <div className="truncate font-mono text-micro font-medium text-fg">
                   {fileDiff.file}
                 </div>
-                <div className="grid grid-cols-[68px_1fr] gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                <div className="grid grid-cols-[68px_1fr] gap-x-2 gap-y-0.5 font-mono text-micro text-fg-muted">
                   <span>beforeSha</span>
                   <span className="truncate" title={fileDiff.beforeSha}>
                     {shortDigest(fileDiff.beforeSha)}
@@ -300,9 +302,8 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
       </div>
 
       {undoResult && (
-        <Card className="border-emerald-300 bg-[var(--success-soft)]/30 p-3 text-xs dark:border-emerald-900">
-          <div className="font-semibold text-[var(--success)]">撤销已执行</div>
-          <div className="mt-1 space-y-0.5 text-[11px] text-[var(--text-secondary)]">
+        <Callout tone="success" role="status" title="撤销已执行" compact>
+          <div className="space-y-0.5 text-micro text-fg-secondary">
             <div>已恢复文件：{undoResult.restored.join(', ') || '无'}</div>
             {undoResult.revoked && undoResult.revoked.length > 0 && (
               <div>已吊销会话/令牌：{undoResult.revoked.join(', ')}</div>
@@ -311,18 +312,17 @@ export const AuditInspector: React.FC<{ auditId: string }> = ({ auditId }) => {
               <div>保留未回滚设置：{undoResult.settingsKept.join(', ')}</div>
             )}
           </div>
-        </Card>
+        </Callout>
       )}
 
-      <div className="border-t border-[var(--border-hairline)] pt-3">
+      <div className="border-t border-hairline pt-3">
         {tokenRotation ? (
-          <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-[var(--warn-soft)] p-2.5 text-xs text-[var(--warn)] dark:border-amber-900">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>控制台令牌轮换属于不可逆凭据吊销，不能通过审计撤销恢复旧令牌。</span>
-          </div>
+          <Callout tone="warn" compact>
+            控制台令牌轮换属于不可逆凭据吊销，不能通过审计撤销恢复旧令牌。
+          </Callout>
         ) : (
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-[var(--text-muted)]">
+            <span className="text-micro text-fg-muted">
               {hasUndoFiles ? '基于修改前备份文件恢复内容并校验哈希' : '无文件快照时撤销可能被拒绝'}
             </span>
             <Button

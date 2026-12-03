@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Plus, RefreshCw, X } from 'lucide-react';
+import { Plus, RefreshCw, X } from 'lucide-react';
 import {
   SocialV1Config,
   SocialV1Snapshot,
@@ -12,10 +12,13 @@ import {
   Badge,
   BadgeTone,
   Button,
+  Callout,
   Card,
   CardHeader,
+  IconButton,
   PageHeader,
   Switch,
+  TextInput,
 } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 
@@ -626,20 +629,14 @@ export const LegacyPage: React.FC = () => {
         }
       />
 
-      <Card className="border-amber-300 bg-[var(--warn-soft)]/50 px-4 py-3 dark:border-amber-900">
-        <div className="flex items-start gap-2.5 text-xs text-[var(--warn)]">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <div className="space-y-1">
-            <div className="font-semibold">隔离区说明：以下旧版功能计划于 #78 统一退役删除</div>
-            <p className="text-[var(--text-secondary)]">
-              当前隔离仅用于平滑过渡。新一代控制台已在「总览」「会话」「参与模式与参数」与「模型与用量」中提供原生替代能力。
-            </p>
-          </div>
-        </div>
-      </Card>
+      <Callout tone="warn" title="隔离区说明：以下旧版功能计划于 #78 统一退役删除">
+        当前隔离仅用于平滑过渡。新一代控制台已在「总览」「会话」「参与模式与参数」与「模型与用量」中提供原生替代能力。
+      </Callout>
 
       {loadError && (
-        <Card className="px-4 py-3 text-xs text-[var(--danger)]">{loadError}</Card>
+        <Callout tone="danger" role="alert">
+          {loadError}
+        </Callout>
       )}
 
       <Card>
@@ -670,7 +667,7 @@ export const LegacyPage: React.FC = () => {
         {boolDraft && numberInputs ? (
           <div className="space-y-4 p-4">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
+              <div className="flex items-center justify-between rounded-md border border-hairline px-3 py-2 text-compact">
                 <label htmlFor="legacy-switch-enabled">启用一代仿真</label>
                 <Switch
                   id="legacy-switch-enabled"
@@ -682,7 +679,7 @@ export const LegacyPage: React.FC = () => {
                   label="启用一代仿真"
                 />
               </div>
-              <div className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
+              <div className="flex items-center justify-between rounded-md border border-hairline px-3 py-2 text-compact">
                 <label htmlFor="legacy-switch-active-duration">启用活跃持续上限</label>
                 <Switch
                   id="legacy-switch-active-duration"
@@ -694,7 +691,7 @@ export const LegacyPage: React.FC = () => {
                   label="启用活跃持续上限"
                 />
               </div>
-              <div className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
+              <div className="flex items-center justify-between rounded-md border border-hairline px-3 py-2 text-compact">
                 <label htmlFor="legacy-switch-burst">启用分条发送（Burst）</label>
                 <Switch
                   id="legacy-switch-burst"
@@ -706,7 +703,7 @@ export const LegacyPage: React.FC = () => {
                   label="启用分条发送"
                 />
               </div>
-              <div className="flex items-center justify-between rounded-md border border-[var(--border-hairline)] px-3 py-2 text-xs">
+              <div className="flex items-center justify-between rounded-md border border-hairline px-3 py-2 text-compact">
                 <label htmlFor="legacy-switch-proactive">启用主动开话题</label>
                 <Switch
                   id="legacy-switch-proactive"
@@ -722,9 +719,12 @@ export const LegacyPage: React.FC = () => {
 
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               {RESERVED1_FIELDS.map((field) => (
-                <label key={field.key} className="space-y-1 text-xs">
-                  <span className="block text-[var(--text-secondary)]">{field.label}</span>
-                  <input
+                <div key={field.key} className="space-y-1 text-compact">
+                  <label htmlFor={`legacy-field-${field.key}`} className="block text-fg-secondary">
+                    {field.label}
+                  </label>
+                  <TextInput
+                    id={`legacy-field-${field.key}`}
                     type="number"
                     step={field.step ?? '1'}
                     min={field.min}
@@ -734,44 +734,46 @@ export const LegacyPage: React.FC = () => {
                       bumpFieldGen(field.key);
                       setNumberInputs({ ...numberInputs, [field.key]: e.target.value });
                     }}
-                    className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs tabular-nums text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    className="tabular-nums"
                   />
-                </label>
+                </div>
               ))}
             </div>
 
-            <div className="space-y-2 text-xs">
-              <span className="block text-[var(--text-secondary)]">
+            <div className="space-y-2 text-compact">
+              <span className="block text-fg-secondary">
                 必回关键词（按完整词条保存，支持包含逗号与空格的精确匹配）
               </span>
               <div className="flex flex-wrap gap-1.5">
                 {keywordsDraft.length === 0 ? (
-                  <span className="text-[var(--text-muted)]">暂无必回关键词</span>
+                  <span className="text-fg-muted">暂无必回关键词</span>
                 ) : (
                   keywordsDraft.map((kw, index) => (
                     <span
                       key={`${kw}-${index}`}
-                      className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[var(--text-primary)]"
+                      className="inline-flex items-center gap-1 rounded-sm border border-hairline bg-subtle pl-2 pr-0.5 py-0.5 font-mono text-fg"
                     >
                       <span className="whitespace-pre">{kw}</span>
-                      <button
-                        type="button"
-                        aria-label={`移除关键词 ${kw}`}
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        label={`移除关键词 ${kw}`}
                         onClick={() => {
                           bumpFieldGen('mustReplyKeywords');
                           setKeywordsDraft(keywordsDraft.filter((_, idx) => idx !== index));
                         }}
-                        className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--danger)]"
+                        className="text-fg-muted hover:text-danger-fg"
                       >
-                        <X className="h-3 w-3" />
-                      </button>
+                        <X className="h-3 w-3" aria-hidden={true} />
+                      </IconButton>
                     </span>
                   ))
                 )}
               </div>
               <div className="flex items-center gap-2">
-                <input
+                <TextInput
                   type="text"
+                  aria-label="新增必回关键词"
                   value={newKeyword}
                   onChange={(e) => setNewKeyword(e.target.value)}
                   onKeyDown={(e) => {
@@ -781,29 +783,29 @@ export const LegacyPage: React.FC = () => {
                     }
                   }}
                   placeholder="输入新关键词后点击添加…"
-                  className="h-8 max-w-xs flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  className="max-w-xs flex-1"
                 />
                 <Button size="sm" variant="secondary" onClick={handleAddKeyword}>
-                  <Plus className="h-3.5 w-3.5" />
+                  <Plus className="h-3.5 w-3.5" aria-hidden={true} />
                   添加关键词
                 </Button>
               </div>
             </div>
 
-            <div className="overflow-x-auto rounded-md border border-[var(--border-hairline)]">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+            <div className="overflow-x-auto rounded-md border border-hairline">
+              <table className="w-full border-collapse text-left text-compact">
+                <thead className="border-b border-hairline bg-subtle text-fg-muted">
                   <tr>
                     <th className="px-3 py-2 font-medium">会话</th>
                     <th className="px-3 py-2 font-medium">当前阶段</th>
                     <th className="px-3 py-2 font-medium">待摘要条数</th>
-                    <th className="px-3 py-2 font-medium text-right">操作</th>
+                    <th className="px-3 py-2 text-right font-medium">操作</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[var(--border-hairline)]">
+                <tbody className="divide-y divide-hairline">
                   {conversationKeys.length === 0 ? (
                     <tr>
-                      <td colSpan={4} className="px-3 py-4 text-center text-[var(--text-muted)]">
+                      <td colSpan={4} className="px-3 py-4 text-center text-fg-muted">
                         当前无一代仿真会话状态或待处理摘要
                       </td>
                     </tr>
@@ -813,7 +815,7 @@ export const LegacyPage: React.FC = () => {
                       const meta = phaseMeta(phase);
                       const pending = snapshot?.pendingSummaries[key] ?? 0;
                       return (
-                        <tr key={key}>
+                        <tr key={key} className="hover:bg-hover/60">
                           <td className="px-3 py-2 font-mono">{key}</td>
                           <td className="px-3 py-2">
                             <Badge tone={meta.tone}>{meta.label}</Badge>
@@ -860,7 +862,7 @@ export const LegacyPage: React.FC = () => {
             </div>
           </div>
         ) : (
-          <div className="p-4 text-xs text-[var(--text-muted)]">
+          <div className="p-4 text-compact text-fg-muted">
             {loading ? '加载一代仿真状态中…' : '暂无一代仿真配置数据'}
           </div>
         )}

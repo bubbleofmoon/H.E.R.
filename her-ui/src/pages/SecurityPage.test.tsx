@@ -115,4 +115,68 @@ describe('SecurityPage WhitelistCard inline validation', () => {
     expect(screen.getByRole('button', { name: '保存白名单' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
   });
+
+  it('renders static setup and whitelist warnings with role="note" without colliding with active role="alert"', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        let payload: Record<string, unknown> = { ok: true };
+        if (url === '/api/auth/status') {
+          payload = { ok: true, passwordSet: false, authenticated: true, authKind: 'browser' };
+        } else if (url === '/api/whitelist') {
+          payload = {
+            ok: true,
+            allow: { private: ['10001', 'bad-entry'], groups: [] },
+            deny: { private: [], groups: [] },
+            ownerQQ: '10001',
+          };
+        } else if (url === '/api/security') {
+          payload = {
+            ok: true,
+            security: {
+              interceptNotify: true,
+              outboundGuard: true,
+              requirePasswordLocally: true,
+            },
+            stateDir: { path: '/tmp/state', hardened: true },
+          };
+        } else if (url === '/api/auth/sessions') {
+          payload = { ok: true, sessions: [] };
+        } else if (url === '/api/memory/acl') {
+          payload = { ok: true, acl: [] };
+        } else if (url === '/api/settings') {
+          payload = { ok: true, settings: [] };
+        } else if (url === '/api/socialV2/states') {
+          payload = { ok: true, conversations: [] };
+        } else if (url === '/api/pending') {
+          payload = { ok: true, pending: [] };
+        } else if (url === '/api/qq/login') {
+          payload = { ok: true, state: 'ready' };
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <SecurityPage />
+        </ConsoleProvider>,
+      );
+    });
+
+    const notes = await screen.findAllByRole('note');
+    expect(notes.some((n) => n.textContent?.includes('当前尚未设定管理员密码'))).toBe(true);
+    expect(notes.some((n) => n.textContent?.includes('无效白名单条目'))).toBe(true);
+
+    const ownerInput = screen.getByLabelText(/主人 QQ 号/);
+    await act(async () => {
+      fireEvent.change(ownerInput, { target: { value: '0123' } });
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('主人 QQ 号必须是正整数');
+  });
 });

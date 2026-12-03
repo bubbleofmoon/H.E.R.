@@ -6,6 +6,7 @@ import { EmptyState, SearchInput, SegmentedControl, SkeletonLines } from '../../
 import { Badge, Button, Card } from '../../components/Primitives';
 import { InspectorTarget } from '../../catalog/navigation';
 import { formatDateTimeMs } from '../../utils/format';
+import { handleInteractiveRowKeyDown } from '../../utils/herHelpers';
 
 type AuditFilterKind = 'all' | 'undoable' | 'restore' | 'error';
 
@@ -91,7 +92,7 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
             ]}
           />
         </div>
-        <span className="text-xs text-[var(--text-muted)]">
+        <span className="text-compact tabular-nums text-fg-muted">
           当前已载入 {entries.length} 条（命中 {filteredAudits.length} 条）
         </span>
       </div>
@@ -100,7 +101,7 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
         {error ? (
           <div className="p-6">
             <EmptyState
-              icon={<AlertTriangle className="h-6 w-6 text-[var(--danger)]" />}
+              icon={<AlertTriangle className="h-6 w-6 text-danger-fg" />}
               title="审计日志读取失败"
               description={error}
               action={
@@ -144,9 +145,9 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)]">
+            <table className="w-full border-collapse text-left text-compact">
+              <thead className="border-b border-hairline bg-subtle text-fg-muted">
+                <tr>
                   <th className="px-4 py-2 font-medium">时间</th>
                   <th className="px-3 py-2 font-medium">动作 / 路径</th>
                   <th className="px-3 py-2 font-medium">结果</th>
@@ -154,28 +155,32 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                   <th className="px-4 py-2 text-right font-medium">检视</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
+              <tbody className="divide-y divide-hairline">
                 {filteredAudits.map((entry) => {
                   const entryId = auditEntryKey(entry);
                   const selected = inspector?.kind === 'audit' && inspector.id === entryId;
+                  const handleRowKeyDown = (e: React.KeyboardEvent<HTMLTableRowElement>) =>
+                    handleInteractiveRowKeyDown(e, () => onInspect(entryId));
                   if (isRestoreAuditEntry(entry)) {
                     const restoreOk = entry.result === 'succeeded' || entry.result === 'ok';
                     const restoreStarted = entry.result === 'started';
                     return (
                       <tr
                         key={entryId}
+                        tabIndex={0}
                         onClick={() => onInspect(entryId)}
-                        className={`cursor-pointer transition-colors hover:bg-[var(--bg-hover)] ${
-                          selected ? 'bg-[var(--accent-soft)]/50' : ''
+                        onKeyDown={handleRowKeyDown}
+                        className={`cursor-pointer transition-colors hover:bg-hover/60 ${
+                          selected ? 'bg-accent-soft/50' : ''
                         }`}
                       >
-                        <td className="whitespace-nowrap px-4 py-2 text-[11px] text-[var(--text-muted)]">
+                        <td className="whitespace-nowrap px-4 py-2 text-micro tabular-nums text-fg-muted">
                           {formatDateTimeMs(entry.at)}
                         </td>
                         <td className="px-3 py-2">
                           <div className="flex items-center gap-1.5">
                             <Badge tone="warn">backup.restore</Badge>
-                            <span className="font-mono text-[11px]">{entry.archive}</span>
+                            <span className="font-mono text-micro">{entry.archive}</span>
                           </div>
                         </td>
                         <td className="px-3 py-2">
@@ -183,7 +188,7 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                             {entry.result}
                           </Badge>
                         </td>
-                        <td className="px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                        <td className="px-3 py-2 text-micro text-fg-secondary">
                           scope={entry.scope} · by={entry.by}
                         </td>
                         <td className="px-4 py-2 text-right">
@@ -208,18 +213,20 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                   return (
                     <tr
                       key={entryId}
+                      tabIndex={0}
                       onClick={() => onInspect(entryId)}
-                      className={`cursor-pointer transition-colors hover:bg-[var(--bg-hover)] ${
-                        selected ? 'bg-[var(--accent-soft)]/50' : ''
+                      onKeyDown={handleRowKeyDown}
+                      className={`cursor-pointer transition-colors hover:bg-hover/60 ${
+                        selected ? 'bg-accent-soft/50' : ''
                       }`}
                     >
-                      <td className="whitespace-nowrap px-4 py-2 text-[11px] text-[var(--text-muted)]">
+                      <td className="whitespace-nowrap px-4 py-2 text-micro tabular-nums text-fg-muted">
                         {formatDateTimeMs(entry.ts)}
                       </td>
                       <td className="px-3 py-2">
                         <div className="flex items-center gap-1.5">
                           <Badge tone="neutral">{entry.method}</Badge>
-                          <span className="font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                          <span className="font-mono text-micro font-medium text-fg">
                             {entry.path}
                           </span>
                         </div>
@@ -227,9 +234,9 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                       <td className="px-3 py-2">
                         <Badge tone={okStatus ? 'success' : 'danger'}>HTTP {entry.status}</Badge>
                       </td>
-                      <td className="px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                      <td className="px-3 py-2 text-micro text-fg-secondary">
                         {entry.error ? (
-                          <span className="text-[var(--danger)]">{entry.error}</span>
+                          <span className="text-danger-fg">{entry.error}</span>
                         ) : (
                           <span>
                             {entry.files.length} 个文件快照

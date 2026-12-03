@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
@@ -11,9 +11,6 @@ import {
 } from './settingValidation';
 
 export { unicodeScalarLength, utf8ByteLength };
-
-export const INPUT_CLASS =
-  'w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50';
 
 const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
   'harness.apiBaseUrl': {
@@ -769,4 +766,22 @@ export function useGuardedTab<T extends string>(
   );
 
   return [currentTab, handleTabChange];
+}
+
+/** Keyboard Enter/Space activation handler for clickable table rows, skipping nested interactive elements. */
+export function handleInteractiveRowKeyDown(
+  event: ReactKeyboardEvent<HTMLTableRowElement>,
+  onActivate: () => void,
+) {
+  if (
+    event.target instanceof HTMLElement &&
+    event.target !== event.currentTarget &&
+    event.target.closest('button,a,input,select,textarea,[role="button"],[role="link"]')
+  ) {
+    return;
+  }
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    onActivate();
+  }
 }

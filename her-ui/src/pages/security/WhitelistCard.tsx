@@ -1,7 +1,7 @@
 import React from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { EmptyState } from '../../components/ConsoleWidgets';
-import { Button, Card, CardHeader } from '../../components/Primitives';
+import { Button, Callout, Card, CardHeader, TextInput, Textarea } from '../../components/Primitives';
 
 export interface WhitelistDraft {
   allowPrivate: string;
@@ -9,16 +9,6 @@ export interface WhitelistDraft {
   denyPrivate: string;
   denyGroups: string;
   ownerQQ: string;
-}
-
-const INPUT_BASE_CLASS =
-  'w-full rounded-md border bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50';
-
-function fieldClass(hasError: boolean, extra = ''): string {
-  const border = hasError
-    ? 'border-[var(--danger)] focus:border-[var(--danger)]'
-    : 'border-[var(--border-strong)] focus:border-[var(--accent)]';
-  return `${INPUT_BASE_CLASS} ${border}${extra ? ` ${extra}` : ''}`;
 }
 
 interface WhitelistCardProps {
@@ -117,7 +107,7 @@ export const WhitelistCard: React.FC<WhitelistCardProps> = ({
       <div className="space-y-4 p-4">
         {error && !ready ? (
           <EmptyState
-            icon={<AlertTriangle className="h-6 w-6 text-[var(--danger)]" />}
+            icon={<AlertTriangle className="h-6 w-6 text-danger-fg" />}
             title="白名单读取失败"
             description={error}
             action={
@@ -129,46 +119,49 @@ export const WhitelistCard: React.FC<WhitelistCardProps> = ({
         ) : (
           <>
             {error && (
-              <div className="flex items-center justify-between gap-2 rounded-md border border-amber-300 bg-[var(--warn-soft)] px-3 py-2 text-[11px] text-[var(--warn)] dark:border-amber-900">
-                <span>最近刷新失败，当前显示缓存名单：{error}</span>
-                <Button size="sm" variant="ghost" onClick={onRetry}>
-                  重试
-                </Button>
-              </div>
+              <Callout
+                tone="warn"
+                role="status"
+                compact
+                actions={
+                  <Button size="sm" variant="ghost" onClick={onRetry}>
+                    重试
+                  </Button>
+                }
+              >
+                最近刷新失败，当前显示缓存名单：{error}
+              </Callout>
             )}
             {ignoredCount > 0 && (
-              <div className="rounded-md border border-amber-300 bg-[var(--warn-soft)] px-3 py-2 text-[11px] text-[var(--warn)] dark:border-amber-900">
+              <Callout tone="warn" compact>
                 配置文件中有 {ignoredCount} 条被服务端忽略的无效白名单条目（例如含逗号或前导零），已过滤以免保存对应列表时意外激活。
-              </div>
+              </Callout>
             )}
             {formError && (
-              <div
-                role="alert"
-                className="rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-[11.5px] text-[var(--danger)]"
-              >
+              <Callout tone="danger" role="alert" compact>
                 {formError}
-              </div>
+              </Callout>
             )}
             <div className="max-w-sm">
               <label
                 htmlFor="wl-owner-qq"
-                className="mb-1 block text-xs font-medium text-[var(--text-primary)]"
+                className="mb-1 block text-compact font-medium text-fg"
               >
                 主人 QQ 号 (ownerQQ)
               </label>
-              <input
+              <TextInput
                 id="wl-owner-qq"
                 type="text"
+                mono
                 disabled={!ready || saving}
-                aria-invalid={ownerErr ? 'true' : undefined}
+                invalid={Boolean(ownerErr)}
                 aria-describedby={ownerErr ? 'wl-owner-qq-error' : undefined}
                 value={draft.ownerQQ}
                 onChange={(e) => onUpdateField('ownerQQ', e.target.value)}
-                className={fieldClass(Boolean(ownerErr))}
                 placeholder={ready ? '留空表示取消绑定主人 QQ' : '加载中…'}
               />
               {ownerErr && (
-                <p id="wl-owner-qq-error" role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">
+                <p id="wl-owner-qq-error" role="alert" className="mt-1 text-micro text-danger-fg">
                   {ownerErr}
                 </p>
               )}
@@ -182,23 +175,24 @@ export const WhitelistCard: React.FC<WhitelistCardProps> = ({
                   <div key={field}>
                     <label
                       htmlFor={id}
-                      className="mb-1 block text-xs font-medium text-[var(--text-primary)]"
+                      className="mb-1 block text-compact font-medium text-fg"
                     >
                       {label}
                     </label>
-                    <textarea
+                    <Textarea
                       id={id}
                       rows={rows}
+                      mono
                       disabled={!ready || saving}
-                      aria-invalid={err ? 'true' : undefined}
+                      invalid={Boolean(err)}
                       aria-describedby={err ? errId : undefined}
                       value={draft[field]}
                       onChange={(e) => onUpdateField(field, e.target.value)}
-                      className={fieldClass(Boolean(err), 'leading-relaxed')}
+                      className="leading-relaxed"
                       placeholder={placeholder}
                     />
                     {err && (
-                      <p id={errId} role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">
+                      <p id={errId} role="alert" className="mt-1 text-micro text-danger-fg">
                         {err}
                       </p>
                     )}

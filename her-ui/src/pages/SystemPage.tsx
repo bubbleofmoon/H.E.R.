@@ -26,7 +26,7 @@ import {
   nextSystemMountId,
   subscribeSystemSync,
 } from '../api/system';
-import { Badge, Button, Card, PageHeader, Tabs } from '../components/Primitives';
+import { Badge, Button, Callout, PageHeader, Tabs } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from '../utils/systemFormat';
 import {
@@ -319,12 +319,14 @@ export const SystemPage: React.FC = () => {
       />
 
       {loadNotice && (
-        <Card className="px-4 py-2.5 text-xs text-[var(--warn)]">{loadNotice}</Card>
+        <Callout tone="warn" role="status" compact>
+          {loadNotice}
+        </Callout>
       )}
       {unsupportedNotice && (
-        <Card className="px-4 py-2.5 text-xs text-[var(--text-secondary)]">
+        <Callout tone="neutral" compact>
           {unsupportedNotice}
-        </Card>
+        </Callout>
       )}
 
       {tab === 'runtime' ? (

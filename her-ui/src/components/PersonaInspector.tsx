@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Copy, History, Plus, RefreshCw, Star, Trash2, X } from 'lucide-react';
 import {
   PERSONA_UPDATED_EVENT,
@@ -17,8 +17,19 @@ import {
 } from '../api/her';
 import { useConsole } from '../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../utils/format';
-import { INPUT_CLASS, isSingleLineWithin, useLatestCallback, utf16Length } from '../utils/herHelpers';
-import { Badge, Button, Card, Switch, Tabs } from './Primitives';
+import { isSingleLineWithin, useLatestCallback, utf16Length } from '../utils/herHelpers';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  IconButton,
+  Select,
+  Switch,
+  Tabs,
+  TextInput,
+  Textarea,
+} from './Primitives';
 
 const AUTO_PARTS: { id: PersonaAutoPart; label: string }[] = [
   { id: 'core', label: '人设核心 (core)' },
@@ -86,6 +97,15 @@ function normalizeDraftForCompare(d: PersonaDraft): string {
 
 export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId }) => {
   const { setInspector, setInspectorDirty, openConfirm, pushToast } = useConsole();
+  const baseId = useId();
+  const nameId = `${baseId}-name`;
+  const coreId = `${baseId}-core`;
+  const compactId = `${baseId}-compact`;
+  const notesId = `${baseId}-notes`;
+  const failureLineId = `${baseId}-failureLine`;
+  const needinessId = `${baseId}-neediness`;
+  const editModeId = `${baseId}-editMode`;
+  const perWeekId = `${baseId}-perWeek`;
 
   const [tab, setTab] = useState<'edit' | 'versions'>('edit');
   const [loading, setLoading] = useState(true);
@@ -430,15 +450,15 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
   };
 
   if (loading && !detail) {
-    return <div className="p-4 text-xs text-[var(--text-muted)]">正在加载人设详情…</div>;
+    return <div className="p-4 text-compact text-fg-muted">正在加载人设详情…</div>;
   }
 
   if (error || !detail || !draft) {
     return (
-      <div className="space-y-3 p-4 text-xs">
-        <div className="rounded-md border border-rose-300 bg-[var(--danger-soft)] p-3 text-[var(--danger)]">
+      <div className="space-y-3 p-4 text-compact">
+        <Callout tone="danger" role="alert">
           {error || '未能加载人设数据'}
-        </div>
+        </Callout>
         <Button size="sm" variant="secondary" onClick={() => void loadPersona(true)}>
           <RefreshCw className="h-3.5 w-3.5" />
           重试
@@ -451,7 +471,7 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="border-b border-[var(--border-hairline)] px-4 pt-2">
+      <div className="border-b border-hairline px-4 pt-2">
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
           {detail.persona.activeVersion != null ? (
             <Badge tone="success">已激活 v{detail.persona.activeVersion}</Badge>
@@ -474,7 +494,7 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
         />
       </div>
 
-      <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+      <div className="flex-1 space-y-3 overflow-y-auto p-4 text-compact">
         {tab === 'edit' ? (
           <>
             <div className="flex flex-wrap items-center gap-2">
@@ -500,15 +520,17 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
             {dupOpen && (
               <Card className="p-3">
                 <form className="flex items-center gap-2" onSubmit={(e) => void handleDuplicate(e)}>
-                  <input
-                    type="text"
-                    maxLength={40}
-                    value={dupName}
-                    onChange={(e) => setDupName(e.target.value)}
-                    placeholder="输入新人设名称…"
-                    aria-label="副本名称"
-                    className={INPUT_CLASS}
-                  />
+                  <div className="min-w-0 flex-1">
+                    <TextInput
+                      controlSize="sm"
+                      type="text"
+                      maxLength={40}
+                      value={dupName}
+                      onChange={(e) => setDupName(e.target.value)}
+                      placeholder="输入新人设名称…"
+                      aria-label="副本名称"
+                    />
+                  </div>
                   <Button size="sm" variant="primary" type="submit" disabled={busy}>
                     确定复制
                   </Button>
@@ -516,11 +538,12 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
               </Card>
             )}
 
-            <label className="block space-y-1">
-              <span className="font-medium text-[var(--text-primary)]">
+            <div className="space-y-1">
+              <label htmlFor={nameId} className="block font-medium text-fg">
                 人设名称（单行，≤ 40 字符）
-              </span>
-              <input
+              </label>
+              <TextInput
+                id={nameId}
                 type="text"
                 maxLength={40}
                 disabled={busy}
@@ -529,58 +552,60 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                   const val = e.target.value;
                   updateDraft((prev) => ({ ...prev, name: val }));
                 }}
-                className={INPUT_CLASS}
               />
-            </label>
+            </div>
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="font-medium text-[var(--text-primary)]">
+                <span className="font-medium text-fg">
                   唤醒别名（独立条目，最多 10 个，支持含逗号别名）
                 </span>
-                <span className="text-[11px] text-[var(--text-muted)]">{draft.names.length}/10</span>
+                <span className="text-micro text-fg-muted">{draft.names.length}/10</span>
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {draft.names.map((alias, idx) => (
                   <span
                     key={`${alias}-${idx}`}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px]"
+                    className="inline-flex items-center gap-1 rounded-sm border border-hairline bg-subtle px-2 py-0.5 text-micro"
                   >
                     <span>{alias}</span>
-                    <button
-                      type="button"
+                    <IconButton
+                      size="sm"
+                      variant="ghost"
                       disabled={busy}
-                      aria-label={`移除别名 ${alias}`}
+                      label={`移除别名 ${alias}`}
                       onClick={() =>
                         updateDraft((prev) => ({
                           ...prev,
                           names: prev.names.filter((_, i) => i !== idx),
                         }))
                       }
-                      className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--danger)]"
+                      className="h-5 w-5 text-fg-muted hover:text-danger-fg"
                     >
                       <X className="h-3 w-3" />
-                    </button>
+                    </IconButton>
                   </span>
                 ))}
               </div>
               <div className="flex gap-1.5">
-                <input
-                  type="text"
-                  maxLength={40}
-                  disabled={busy || draft.names.length >= 10}
-                  value={aliasInput}
-                  onChange={(e) => setAliasInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleAddAlias();
-                    }
-                  }}
-                  placeholder="输入别名后点击添加…"
-                  aria-label="新增唤醒别名"
-                  className={INPUT_CLASS}
-                />
+                <div className="min-w-0 flex-1">
+                  <TextInput
+                    controlSize="sm"
+                    type="text"
+                    maxLength={40}
+                    disabled={busy || draft.names.length >= 10}
+                    value={aliasInput}
+                    onChange={(e) => setAliasInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddAlias();
+                      }
+                    }}
+                    placeholder="输入别名后点击添加…"
+                    aria-label="新增唤醒别名"
+                  />
+                </div>
                 <Button
                   size="sm"
                   variant="secondary"
@@ -593,25 +618,27 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
               </div>
             </div>
 
-            <label className="block space-y-1">
+            <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-[var(--text-primary)]">
+                <label htmlFor={coreId} className="font-medium text-fg">
                   人设核心 (core · {utf16Length(draft.core)}/20000)
-                </span>
+                </label>
                 {latestVersionObj && (
                   <span
-                    className={`font-mono text-[11px] ${
+                    className={`font-mono text-micro ${
                       latestVersionObj.coreTokens > budgets.coreTokens
-                        ? 'text-[var(--danger)]'
-                        : 'text-[var(--text-muted)]'
+                        ? 'text-danger-fg'
+                        : 'text-fg-muted'
                     }`}
                   >
                     上版 {latestVersionObj.coreTokens} / {budgets.coreTokens} tok
                   </span>
                 )}
               </div>
-              <textarea
+              <Textarea
+                id={coreId}
                 rows={7}
+                mono
                 maxLength={20000}
                 disabled={busy}
                 value={draft.core}
@@ -619,29 +646,30 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                   const val = e.target.value;
                   updateDraft((prev) => ({ ...prev, core: val }));
                 }}
-                className={`${INPUT_CLASS} font-mono`}
               />
-            </label>
+            </div>
 
-            <label className="block space-y-1">
+            <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-[var(--text-primary)]">
+                <label htmlFor={compactId} className="font-medium text-fg">
                   精简人设 (compact · {utf16Length(draft.compact)}/20000)
-                </span>
+                </label>
                 {latestVersionObj && (
                   <span
-                    className={`font-mono text-[11px] ${
+                    className={`font-mono text-micro ${
                       latestVersionObj.compactTokens > budgets.compactTokens
-                        ? 'text-[var(--danger)]'
-                        : 'text-[var(--text-muted)]'
+                        ? 'text-danger-fg'
+                        : 'text-fg-muted'
                     }`}
                   >
                     上版 {latestVersionObj.compactTokens} / {budgets.compactTokens} tok
                   </span>
                 )}
               </div>
-              <textarea
+              <Textarea
+                id={compactId}
                 rows={4}
+                mono
                 maxLength={20000}
                 disabled={busy}
                 value={draft.compact}
@@ -650,16 +678,17 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                   updateDraft((prev) => ({ ...prev, compact: val }));
                 }}
                 placeholder="用于上下文压缩后的精简人设提示…"
-                className={`${INPUT_CLASS} font-mono`}
               />
-            </label>
+            </div>
 
-            <label className="block space-y-1">
-              <span className="font-medium text-[var(--text-primary)]">
+            <div className="space-y-1">
+              <label htmlFor={notesId} className="block font-medium text-fg">
                 人设资料 (notes · {utf16Length(draft.notes)}/20000)
-              </span>
-              <textarea
+              </label>
+              <Textarea
+                id={notesId}
                 rows={4}
+                mono
                 maxLength={20000}
                 disabled={busy}
                 value={draft.notes}
@@ -668,15 +697,15 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                   updateDraft((prev) => ({ ...prev, notes: val }));
                 }}
                 placeholder="关系细节、近期口癖、人设资料（仅改动此项可自动批准激活）…"
-                className={`${INPUT_CLASS} font-mono`}
               />
-            </label>
+            </div>
 
-            <label className="block space-y-1">
-              <span className="font-medium text-[var(--text-primary)]">
+            <div className="space-y-1">
+              <label htmlFor={failureLineId} className="block font-medium text-fg">
                 终端失败提示语 (failureLine · 可选，单行 {utf16Length(draft.failureLine)}/160)
-              </span>
-              <input
+              </label>
+              <TextInput
+                id={failureLineId}
                 type="text"
                 maxLength={160}
                 disabled={busy}
@@ -686,51 +715,54 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                   updateDraft((prev) => ({ ...prev, failureLine: val }));
                 }}
                 placeholder="路由与重试均耗尽时按原文本发送的一句话（留空保持静默）…"
-                className={INPUT_CLASS}
               />
-            </label>
+            </div>
 
             <Card className="space-y-2.5 p-3">
-              <div className="font-medium text-[var(--text-primary)]">性格参数与自演化规则</div>
+              <div className="font-medium text-fg">性格参数与自演化规则</div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <label className="block space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">粘人度 (traits.neediness)</span>
-                  <select
+                <div className="space-y-1">
+                  <label htmlFor={needinessId} className="block text-micro text-fg-secondary">
+                    粘人度 (traits.neediness)
+                  </label>
+                  <Select
+                    id={needinessId}
                     disabled={busy}
                     value={draft.neediness}
                     onChange={(e) => {
                       const val = Number(e.target.value);
                       updateDraft((prev) => ({ ...prev, neediness: val }));
                     }}
-                    className={INPUT_CLASS}
                   >
                     {[0, 1, 2, 3].map((n) => (
                       <option key={n} value={n}>
                         {NEEDINESS_LABELS[n]}
                       </option>
                     ))}
-                  </select>
-                </label>
+                  </Select>
+                </div>
 
-                <label className="block space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">编辑模式 (editMode)</span>
-                  <select
+                <div className="space-y-1">
+                  <label htmlFor={editModeId} className="block text-micro text-fg-secondary">
+                    编辑模式 (editMode)
+                  </label>
+                  <Select
+                    id={editModeId}
                     disabled={busy}
                     value={draft.editMode}
                     onChange={(e) => {
                       const val = e.target.value as 'auto' | 'manual';
                       updateDraft((prev) => ({ ...prev, editMode: val }));
                     }}
-                    className={INPUT_CLASS}
                   >
                     <option value="auto">auto · 允许提案建议</option>
                     <option value="manual">manual · 仅手动维护</option>
-                  </select>
-                </label>
+                  </Select>
+                </div>
               </div>
 
               <div className="space-y-1">
-                <span className="text-[11px] text-[var(--text-secondary)]">允许自动建议修改的部分</span>
+                <span className="text-micro text-fg-secondary">允许自动建议修改的部分</span>
                 <div className="flex flex-wrap gap-1.5">
                   {AUTO_PARTS.map((part) => {
                     const checked = draft.parts.includes(part.id);
@@ -741,10 +773,10 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                         disabled={busy}
                         aria-pressed={checked}
                         onClick={() => togglePart(part.id)}
-                        className={`rounded border px-2 py-1 text-[11px] transition-colors ${
+                        className={`rounded-md border px-2 py-1 text-micro transition-colors ${
                           checked
-                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                            : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+                            ? 'border-accent-border bg-accent-soft text-accent-fg'
+                            : 'border-hairline bg-subtle text-fg-secondary hover:bg-hover'
                         }`}
                       >
                         {part.label}
@@ -755,9 +787,13 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
               </div>
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <label className="block space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">每周上限 (0–20)</span>
-                  <input
+                <div className="space-y-1">
+                  <label htmlFor={perWeekId} className="block text-micro text-fg-secondary">
+                    每周上限 (0–20)
+                  </label>
+                  <TextInput
+                    id={perWeekId}
+                    controlSize="sm"
                     type="number"
                     min={0}
                     max={20}
@@ -767,12 +803,11 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                       const val = Number(e.target.value || 0);
                       updateDraft((prev) => ({ ...prev, perWeek: val }));
                     }}
-                    className={INPUT_CLASS}
                   />
-                </label>
+                </div>
 
-                <div className="flex items-center justify-between rounded border border-[var(--border-hairline)] px-2.5 py-1.5">
-                  <span className="text-[11px] text-[var(--text-secondary)]">漂移暂停</span>
+                <div className="flex items-center justify-between rounded-md border border-hairline px-2.5 py-1.5">
+                  <span className="text-micro text-fg-secondary">漂移暂停</span>
                   <Switch
                     checked={draft.monthlyDriftPause}
                     disabled={busy}
@@ -781,8 +816,8 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                   />
                 </div>
 
-                <div className="flex items-center justify-between rounded border border-[var(--border-hairline)] px-2.5 py-1.5">
-                  <span className="text-[11px] text-[var(--text-secondary)]">通知管理员</span>
+                <div className="flex items-center justify-between rounded-md border border-hairline px-2.5 py-1.5">
+                  <span className="text-micro text-fg-secondary">通知管理员</span>
                   <Switch
                     checked={draft.notify}
                     disabled={busy}
@@ -794,9 +829,9 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
             </Card>
 
             {activeVersionObj && (
-              <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-3 py-2 text-[11px] text-[var(--text-muted)]">
+              <Callout tone="neutral" compact>
                 提示：若 core 与 compact 与当前激活版 v{activeVersionObj.version} 完全一致，保存将自动批准激活；否则将生成待批准版本，需在「版本历史」中点击批准。
-              </div>
+              </Callout>
             )}
           </>
         ) : (
@@ -810,7 +845,7 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                   <Card key={v.version} className="space-y-2 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5">
-                        <span className="font-mono font-semibold text-[var(--text-primary)]">
+                        <span className="font-mono font-semibold text-fg">
                           v{v.version}
                         </span>
                         <Badge tone={isActive ? 'success' : v.approved ? 'accent' : 'warn'}>
@@ -818,12 +853,12 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                         </Badge>
                         <Badge tone="neutral">{v.source}</Badge>
                       </div>
-                      <span className="text-[11px] text-[var(--text-muted)]">
+                      <span className="text-micro text-fg-muted">
                         {formatDateTimeMs(v.createdAt)}
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap gap-3 text-[11px] text-[var(--text-secondary)]">
+                    <div className="flex flex-wrap gap-3 text-micro text-fg-secondary">
                       <span>名称：{v.name}</span>
                       <span className="font-mono">
                         core {v.coreTokens}/{budgets.coreTokens}
@@ -863,8 +898,8 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
         )}
       </div>
 
-      <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-4 py-2.5">
-        <span className="text-[11px] text-[var(--text-muted)]">
+      <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline bg-subtle/60 px-4 py-2.5">
+        <span className="text-micro text-fg-muted">
           {isDirty ? '有未保存的人设修改' : `共 ${versions.length} 个版本`}
         </span>
         <div className="flex items-center gap-2">

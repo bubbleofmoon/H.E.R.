@@ -15,11 +15,21 @@ import {
   syncStickers,
 } from '../../api/her';
 import { EmptyState, SearchInput, SkeletonLines } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  IconButton,
+  Select,
+  SettingField,
+  TextInput,
+} from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import {
-  INPUT_CLASS,
+  handleInteractiveRowKeyDown,
   unicodeScalarLength,
   useSettingsDrafts,
   utf16Length,
@@ -417,7 +427,7 @@ export const MediaVoiceTab: React.FC = () => {
         <CardHeader
           title={
             <span className="flex items-center gap-2">
-              <ImageIcon className="h-4 w-4 text-[var(--accent)]" />
+              <ImageIcon className="h-4 w-4 text-accent-fg" aria-hidden={true} />
               <span>QQ 表情包库</span>
               <Badge tone="neutral">共 {stickerTotal} 个</Badge>
             </span>
@@ -425,43 +435,44 @@ export const MediaVoiceTab: React.FC = () => {
           subtitle={`最近同步：${formatDateTimeMs(stickerSyncedAt)}。AI 主动发表情仅在二代仿真回合中通过会话令牌执行，管理员可在此同步、预览、标注备注与收藏。`}
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={previewKey}
-                aria-label="选择表情包预览鉴权会话"
-                onChange={(e) => setManualPreviewKey(e.target.value)}
-                className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs"
-              >
-                <option value="">选择预览鉴权会话…</option>
-                {allowlistedDestinations.map((key) => {
-                  const found = conversations.find((c) => c.key === key);
-                  return (
-                    <option key={key} value={key}>
-                      {found?.name ? `${found.name} (${key})` : key}
-                    </option>
-                  );
-                })}
-              </select>
+              <div className="shrink-0">
+                <Select
+                  controlSize="sm"
+                  value={previewKey}
+                  aria-label="选择表情包预览鉴权会话"
+                  onChange={(e) => setManualPreviewKey(e.target.value)}
+                >
+                  <option value="">选择预览鉴权会话…</option>
+                  {allowlistedDestinations.map((key) => {
+                    const found = conversations.find((c) => c.key === key);
+                    return (
+                      <option key={key} value={key}>
+                        {found?.name ? `${found.name} (${key})` : key}
+                      </option>
+                    );
+                  })}
+                </Select>
+              </div>
               <Button size="sm" variant="secondary" onClick={() => setCollectOpen((v) => !v)}>
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="h-3.5 w-3.5" aria-hidden={true} />
                 收藏消息表情
               </Button>
               <Button size="sm" variant="primary" disabled={stickerBusy} onClick={() => void handleSyncStickers()}>
-                <RefreshCw className={`h-3.5 w-3.5 ${stickerBusy ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${stickerBusy ? 'animate-spin' : ''}`} aria-hidden={true} />
                 同步 QQ 表情包
               </Button>
             </div>
           }
         />
 
-        <div className="space-y-3 p-4 text-xs">
+        <div className="space-y-3 p-4 text-compact">
           {collectOpen && (
-            <Card className="bg-[var(--bg-subtle)]/40 p-3">
+            <Card className="bg-subtle/40 p-3">
               <form className="grid grid-cols-1 gap-2 sm:grid-cols-4" onSubmit={(e) => void handleCollect(e)}>
-                <select
+                <Select
                   value={collectKey}
                   aria-label="选择收藏表情来源会话"
                   onChange={(e) => setManualCollectKey(e.target.value)}
-                  className={INPUT_CLASS}
                 >
                   {allowlistedDestinations.map((key) => {
                     const found = conversations.find((c) => c.key === key);
@@ -471,28 +482,28 @@ export const MediaVoiceTab: React.FC = () => {
                       </option>
                     );
                   })}
-                </select>
-                <input
+                </Select>
+                <TextInput
                   type="text"
                   value={collectMessageId}
                   onChange={(e) => setCollectMessageId(e.target.value)}
                   placeholder="messageId（二选一）"
-                  className={INPUT_CLASS}
+                  aria-label="收藏表情消息 messageId"
                 />
-                <input
+                <TextInput
                   type="text"
                   value={collectSeq}
                   onChange={(e) => setCollectSeq(e.target.value)}
                   placeholder="消息 seq（二选一）"
-                  className={INPUT_CLASS}
+                  aria-label="收藏表情消息 seq"
                 />
                 <div className="flex gap-1.5">
-                  <input
+                  <TextInput
                     type="text"
                     value={collectRemark}
                     onChange={(e) => setCollectRemark(e.target.value)}
                     placeholder={`备注（≤ ${collectRemarkMaxChars} 字符，可选）`}
-                    className={INPUT_CLASS}
+                    aria-label="收藏表情备注"
                   />
                   <Button size="sm" variant="primary" type="submit" disabled={stickerBusy}>
                     收藏
@@ -518,13 +529,13 @@ export const MediaVoiceTab: React.FC = () => {
           </form>
 
           {editingSticker && (
-            <Card className="border-[var(--accent)] bg-[var(--accent-soft)]/25 p-3">
+            <Card className="border-accent-border bg-accent-soft/25 p-3">
               <form className="space-y-2.5" onSubmit={(e) => void handleSaveStickerEdit(e)}>
-                <div className="font-semibold text-[var(--text-primary)]">
+                <div className="font-semibold text-fg">
                   编辑表情 {editingSticker.id}
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={200}
                     value={editingSticker.note}
@@ -532,9 +543,9 @@ export const MediaVoiceTab: React.FC = () => {
                       setEditingSticker((prev) => (prev ? { ...prev, note: e.target.value } : prev))
                     }
                     placeholder="本地备注 (localNote, ≤ 200)"
-                    className={INPUT_CLASS}
+                    aria-label="表情本地备注"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={200}
                     value={editingSticker.usage}
@@ -542,7 +553,7 @@ export const MediaVoiceTab: React.FC = () => {
                       setEditingSticker((prev) => (prev ? { ...prev, usage: e.target.value } : prev))
                     }
                     placeholder="适用场景 (usage, ≤ 200)"
-                    className={INPUT_CLASS}
+                    aria-label="表情适用场景"
                   />
                 </div>
 
@@ -551,12 +562,13 @@ export const MediaVoiceTab: React.FC = () => {
                     {editingSticker.tags.map((tag, idx) => (
                       <span
                         key={`${tag}-${idx}`}
-                        className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px]"
+                        className="inline-flex items-center gap-1 rounded-sm border border-hairline bg-surface pl-2 pr-0.5 py-0.5 text-micro"
                       >
                         <span>{tag}</span>
-                        <button
-                          type="button"
-                          aria-label={`移除标签 ${tag}`}
+                        <IconButton
+                          size="sm"
+                          variant="ghost"
+                          label={`移除标签 ${tag}`}
                           onClick={() =>
                             setEditingSticker((prev) =>
                               prev
@@ -564,15 +576,15 @@ export const MediaVoiceTab: React.FC = () => {
                                 : prev,
                             )
                           }
-                          className="text-[var(--text-muted)] hover:text-[var(--danger)]"
+                          className="text-fg-muted hover:text-danger-fg"
                         >
-                          <X className="h-3 w-3" />
-                        </button>
+                          <X className="h-3 w-3" aria-hidden={true} />
+                        </IconButton>
                       </span>
                     ))}
                   </div>
                   <div className="flex gap-1.5">
-                    <input
+                    <TextInput
                       type="text"
                       disabled={editingSticker.tags.length >= 20}
                       value={editingSticker.tagDraft}
@@ -589,7 +601,6 @@ export const MediaVoiceTab: React.FC = () => {
                       }}
                       placeholder="添加标签（最多 20 个，每个 ≤ 24 字符，支持空格）"
                       aria-label="新增表情标签"
-                      className={INPUT_CLASS}
                     />
                     <Button
                       size="sm"
@@ -602,9 +613,9 @@ export const MediaVoiceTab: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2">
                   <div className="flex flex-1 items-center gap-2">
-                    <input
+                    <TextInput
                       type="text"
                       value={editingSticker.remark}
                       onChange={(e) =>
@@ -614,7 +625,7 @@ export const MediaVoiceTab: React.FC = () => {
                       }
                       placeholder="QQ 远端表情备注（≤ 50 字符）"
                       aria-label="QQ 远端表情备注"
-                      className={`${INPUT_CLASS} max-w-xs`}
+                      className="max-w-xs"
                     />
                     <Button
                       size="sm"
@@ -639,9 +650,9 @@ export const MediaVoiceTab: React.FC = () => {
           )}
 
           {previewSticker && (
-            <Card className="bg-[var(--bg-subtle)]/40 p-3">
+            <Card className="bg-subtle/40 p-3">
               <div className="mb-2 flex items-center justify-between">
-                <span className="font-medium text-[var(--text-primary)]">
+                <span className="font-medium text-fg">
                   图像预览：{previewSticker.sticker.desc || previewSticker.sticker.id}
                 </span>
                 <Button size="sm" variant="ghost" onClick={() => setPreviewSticker(null)}>
@@ -655,10 +666,10 @@ export const MediaVoiceTab: React.FC = () => {
                       <img
                         src={`data:${frame.mimeType};base64,${frame.data}`}
                         alt={previewSticker.sticker.desc || previewSticker.sticker.id}
-                        className="max-h-36 max-w-36 rounded border border-[var(--border-hairline)] object-contain"
+                        className="max-h-36 max-w-36 rounded-sm border border-hairline object-contain"
                       />
                       {frame.frameIndex != null && (
-                        <div className="text-[10px] text-[var(--text-muted)]">帧 #{frame.frameIndex}</div>
+                        <div className="text-micro tabular-nums text-fg-muted">帧 #{frame.frameIndex}</div>
                       )}
                     </div>
                   ),
@@ -668,9 +679,9 @@ export const MediaVoiceTab: React.FC = () => {
           )}
 
           {stickersError && (
-            <div className="rounded border border-rose-300 bg-[var(--danger-soft)] p-3 text-[var(--danger)]">
+            <Callout tone="danger" role="alert">
               {stickersError}
-            </div>
+            </Callout>
           )}
 
           {stickersLoading && stickers.length === 0 ? (
@@ -697,7 +708,7 @@ export const MediaVoiceTab: React.FC = () => {
                   </Button>
                 ) : (
                   <Button size="sm" variant="primary" disabled={stickerBusy} onClick={() => void handleSyncStickers()}>
-                    <RefreshCw className={`h-3.5 w-3.5 ${stickerBusy ? 'animate-spin' : ''}`} />
+                    <RefreshCw className={`h-3.5 w-3.5 ${stickerBusy ? 'animate-spin' : ''}`} aria-hidden={true} />
                     同步 QQ 表情包
                   </Button>
                 )
@@ -708,21 +719,21 @@ export const MediaVoiceTab: React.FC = () => {
               {stickers.map((st) => (
                 <div
                   key={st.id}
-                  className="flex flex-col justify-between rounded-md border border-[var(--border-hairline)] p-3"
+                  className="flex flex-col justify-between rounded-md border border-hairline p-3"
                 >
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-semibold text-[var(--text-primary)]">
+                      <span className="truncate font-semibold text-fg">
                         {st.desc || st.localNote || st.id}
                       </span>
                       <Badge tone="neutral">用过 {st.useCount}</Badge>
                     </div>
-                    <div className="font-mono text-[10.5px] text-[var(--text-muted)]">{st.id}</div>
+                    <div className="font-mono text-micro text-fg-muted">{st.id}</div>
                     {st.localNote && (
-                      <div className="text-[11px] text-[var(--text-secondary)]">备注：{st.localNote}</div>
+                      <div className="text-micro text-fg-secondary">备注：{st.localNote}</div>
                     )}
                     {st.usage && (
-                      <div className="text-[11px] text-[var(--text-muted)]">用法：{st.usage}</div>
+                      <div className="text-micro text-fg-muted">用法：{st.usage}</div>
                     )}
                     {st.tags.length > 0 && (
                       <div className="flex flex-wrap gap-1 pt-0.5">
@@ -735,7 +746,7 @@ export const MediaVoiceTab: React.FC = () => {
                     )}
                   </div>
 
-                  <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-[var(--border-hairline)] pt-2">
+                  <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-hairline pt-2">
                     <Button
                       size="sm"
                       variant="ghost"
@@ -773,7 +784,7 @@ export const MediaVoiceTab: React.FC = () => {
         <CardHeader
           title={
             <span className="flex items-center gap-2">
-              <Volume2 className="h-4 w-4 text-[var(--accent)]" />
+              <Volume2 className="h-4 w-4 text-accent-fg" aria-hidden={true} />
               <span>语音库与管理员测试发送</span>
               {voiceData && <Badge tone="neutral">{voiceData.count} 个文件</Badge>}
             </span>
@@ -781,22 +792,22 @@ export const MediaVoiceTab: React.FC = () => {
           subtitle={voiceData?.dir ? `语音目录：${voiceData.dir}` : '探测本地音频文件并验证 OneBot PTT 发送链路。'}
           actions={
             <Button size="sm" variant="secondary" disabled={voicesLoading} onClick={() => void loadVoices(true)}>
-              <RefreshCw className={`h-3.5 w-3.5 ${voicesLoading ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${voicesLoading ? 'animate-spin' : ''}`} aria-hidden={true} />
               刷新并探测
             </Button>
           }
         />
 
-        <div className="space-y-4 p-4 text-xs">
+        <div className="space-y-4 p-4 text-compact">
           {voicesError && (
-            <div className="rounded border border-rose-300 bg-[var(--danger-soft)] p-3 text-[var(--danger)]">
+            <Callout tone="danger" role="alert">
               {voicesError}
-            </div>
+            </Callout>
           )}
 
           {voiceData && (
             <div className="space-y-3">
-              <div className="flex flex-wrap gap-3 text-[11px] text-[var(--text-muted)]">
+              <div className="flex flex-wrap gap-3 text-micro tabular-nums text-fg-muted">
                 <span>上限：{voiceData.limits.maxSeconds} 秒</span>
                 <span>单文件 ≤ {(voiceData.limits.maxBytes / (1024 * 1024)).toFixed(1)} MB</span>
                 <span>每分钟 {voiceData.limits.maxPerMinute} 次</span>
@@ -806,9 +817,9 @@ export const MediaVoiceTab: React.FC = () => {
               {voiceData.voices.length === 0 ? (
                 <EmptyState title="语音目录为空" description="将音频文件放入语音目录后点击「刷新并探测」。" />
               ) : (
-                <div className="overflow-x-auto rounded-md border border-[var(--border-hairline)]">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead className="bg-[var(--bg-subtle)] text-[11px] text-[var(--text-muted)]">
+                <div className="overflow-x-auto rounded-md border border-hairline">
+                  <table className="w-full border-collapse text-left text-compact">
+                    <thead className="border-b border-hairline bg-subtle text-fg-muted">
                       <tr>
                         <th className="px-3 py-1.5 font-medium">文件名</th>
                         <th className="px-3 py-1.5 font-medium">探测状态</th>
@@ -817,19 +828,16 @@ export const MediaVoiceTab: React.FC = () => {
                         <th className="px-3 py-1.5 font-medium">详情</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[var(--border-hairline)]">
+                    <tbody className="divide-y divide-hairline">
                       {voiceData.voices.map((v) => (
                         <tr
                           key={v.name}
                           tabIndex={0}
                           onClick={() => setVoiceFile(v.name)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setVoiceFile(v.name);
-                            }
-                          }}
-                          className="cursor-pointer hover:bg-[var(--bg-hover)]/60 focus-visible:bg-[var(--bg-hover)]/60"
+                          onKeyDown={(e) =>
+                            handleInteractiveRowKeyDown(e, () => setVoiceFile(v.name))
+                          }
+                          className="cursor-pointer hover:bg-hover/60 focus-visible:bg-hover/60"
                         >
                           <td className="px-3 py-1.5 font-mono">{v.name}</td>
                           <td className="px-3 py-1.5">
@@ -843,7 +851,7 @@ export const MediaVoiceTab: React.FC = () => {
                           <td className="px-3 py-1.5 tabular-nums">
                             {typeof v.bytes === 'number' ? `${(v.bytes / 1024).toFixed(1)} KB` : '—'}
                           </td>
-                          <td className="px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
+                          <td className="px-3 py-1.5 text-micro text-fg-muted">
                             {v.error || v.detail || '—'}
                           </td>
                         </tr>
@@ -855,16 +863,15 @@ export const MediaVoiceTab: React.FC = () => {
             </div>
           )}
 
-          <Card className="bg-[var(--bg-subtle)]/35 p-3">
-            <div className="mb-2 font-semibold text-[var(--text-primary)]">
+          <Card className="bg-subtle/35 p-3">
+            <div className="mb-2 font-semibold text-fg">
               管理员语音预检与测试发送 (/api/voice/send)
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              <select
+              <Select
                 value={voiceTarget}
                 aria-label="选择语音发送目标会话"
                 onChange={(e) => setManualVoiceTarget(e.target.value)}
-                className={INPUT_CLASS}
               >
                 {allowlistedDestinations.map((key) => {
                   const found = conversations.find((c) => c.key === key);
@@ -875,26 +882,24 @@ export const MediaVoiceTab: React.FC = () => {
                   );
                 })}
                 <option value="__custom__">手动输入允许会话 Key…</option>
-              </select>
+              </Select>
               {voiceTarget === '__custom__' && (
-                <input
+                <TextInput
                   type="text"
                   value={voiceCustomTarget}
                   onChange={(e) => setVoiceCustomTarget(e.target.value)}
                   placeholder="group:<正整数> 或 private:<正整数>"
                   aria-label="手动输入语音目标会话"
-                  className={INPUT_CLASS}
                 />
               )}
-              <input
+              <TextInput
                 type="text"
                 value={voiceFile}
                 onChange={(e) => setVoiceFile(e.target.value)}
                 placeholder="音频文件名或本地路径 *"
                 aria-label="语音文件名或路径"
-                className={INPUT_CLASS}
               />
-              <input
+              <TextInput
                 type="number"
                 step="0.1"
                 min={0.1}
@@ -903,22 +908,21 @@ export const MediaVoiceTab: React.FC = () => {
                 onChange={(e) => setVoiceVolume(e.target.value)}
                 placeholder="音量倍率 (0.1–4.0)"
                 aria-label="音量倍率"
-                className={INPUT_CLASS}
+                className="tabular-nums"
               />
-              <select
+              <Select
                 value={voiceLoudness}
                 aria-label="目标响度档位"
                 onChange={(e) => setVoiceLoudness(e.target.value as 'quiet' | 'normal' | 'loud')}
-                className={INPUT_CLASS}
               >
                 <option value="quiet">响度：轻柔 (quiet)</option>
                 <option value="normal">响度：标准 (normal)</option>
                 <option value="loud">响度：响亮 (loud)</option>
-              </select>
+              </Select>
             </div>
 
             <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-4 text-[11px] text-[var(--text-secondary)]">
+              <div className="flex flex-wrap items-center gap-4 text-micro text-fg-secondary">
                 <label className="inline-flex items-center gap-1.5">
                   <input
                     type="checkbox"
@@ -949,14 +953,14 @@ export const MediaVoiceTab: React.FC = () => {
                   仅预检 (dryRun)
                 </Button>
                 <Button size="sm" variant="primary" disabled={voiceBusy} onClick={() => void handleVoiceSend(false)}>
-                  <Send className="h-3.5 w-3.5" />
+                  <Send className="h-3.5 w-3.5" aria-hidden={true} />
                   测试发送
                 </Button>
               </div>
             </div>
 
             {voiceResult && (
-              <div className="mt-2.5 space-y-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 text-[11px]">
+              <div className="mt-2.5 space-y-1 rounded-md border border-hairline bg-surface p-2.5 text-micro">
                 <div>
                   结果：{voiceResult.dryRun ? '预检通过' : '已发送'} · {voiceResult.codec} ·{' '}
                   {voiceResult.duration.toFixed(1)} s · {voiceResult.detail}
@@ -969,10 +973,10 @@ export const MediaVoiceTab: React.FC = () => {
                   )}
                 </div>
                 {voiceResult.readback && (
-                  <div className="text-[var(--text-secondary)]">回读：{voiceResult.readback}</div>
+                  <div className="text-fg-secondary">回读：{voiceResult.readback}</div>
                 )}
                 {voiceResult.warnings?.length > 0 && (
-                  <div className="text-[var(--warn)]">
+                  <div className="text-warn-fg">
                     提示：{voiceResult.warnings.join('；')}
                   </div>
                 )}
@@ -994,7 +998,7 @@ export const MediaVoiceTab: React.FC = () => {
             return (
               <div
                 key={setting.key}
-                className="rounded-md border border-[var(--border-hairline)] p-3"
+                className="rounded-md border border-hairline p-3"
               >
                 <SettingField
                   setting={setting}

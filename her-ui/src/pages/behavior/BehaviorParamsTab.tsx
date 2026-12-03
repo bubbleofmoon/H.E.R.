@@ -11,12 +11,21 @@ import {
   StatusDetail,
 } from '../../api/config';
 import { EmptyState, SearchInput, SegmentedControl } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader, SettingField, Switch } from '../../components/Primitives';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  Select,
+  SettingField,
+  Switch,
+  TextInput,
+} from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatAppliesLabel, formatErrorMessage } from '../../utils/format';
 import {
   ExtraDirtySource,
-  INPUT_CLASS,
   localizeSettingItem,
   settingValuesEqual,
   useSettingsDrafts,
@@ -313,7 +322,7 @@ export const BehaviorParamsTab: React.FC = () => {
   const renderSettingCardItem = (item: SettingItemView) => (
     <div
       key={item.key}
-      className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/35 p-3"
+      className="rounded-md border border-hairline bg-subtle/35 p-3"
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -328,7 +337,7 @@ export const BehaviorParamsTab: React.FC = () => {
         <button
           type="button"
           onClick={() => jumpToSetting(item.key)}
-          className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+          className="text-micro font-medium text-accent-fg hover:underline"
         >
           在设置库中定位
         </button>
@@ -366,27 +375,26 @@ export const BehaviorParamsTab: React.FC = () => {
         />
 
         {runtimeError && (
-          <div className="mb-3 rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
+          <Callout tone="danger" role="alert" compact className="mb-3">
             {runtimeError}
-          </div>
+          </Callout>
         )}
 
         <div className="grid gap-4 md:grid-cols-2">
-          <div className="space-y-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/30 p-3">
+          <div className="space-y-3 rounded-md border border-hairline bg-subtle/30 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-[var(--text-primary)]">运行模式</span>
+              <span className="text-compact font-semibold text-fg">运行模式</span>
               <div className="flex items-center gap-1.5">
                 <Badge tone="accent">{displayedModeNormalized || '—'}</Badge>
               </div>
             </div>
 
             <div className="space-y-2">
-              <select
+              <Select
                 aria-label="选择运行模式"
                 value={modeDraft}
                 disabled={savingMode || statusDetail === null}
                 onChange={(e) => setModeDraft(e.target.value)}
-                className={INPUT_CLASS}
               >
                 {!hasKnownModeOption && (
                   <option value={modeDraft}>{modeDraft}</option>
@@ -396,30 +404,29 @@ export const BehaviorParamsTab: React.FC = () => {
                     {opt.label}
                   </option>
                 ))}
-              </select>
+              </Select>
 
               {modeDraft === 'closed-agent' && (
                 <div>
                   <label
                     htmlFor="behavior-closed-agent-preset"
-                    className="mb-1 block text-[11px] text-[var(--text-muted)]"
+                    className="mb-1 block text-micro text-fg-muted"
                   >
                     closed-agent 预设
                   </label>
-                  <input
+                  <TextInput
                     id="behavior-closed-agent-preset"
                     type="text"
                     value={presetDraft}
                     disabled={savingMode || statusDetail === null}
                     onChange={(e) => setPresetDraft(e.target.value)}
                     placeholder="输入预设 ID（可选）"
-                    className={INPUT_CLASS}
                   />
                 </div>
               )}
 
               <div className="flex items-center justify-between gap-2 pt-1">
-                <span className="text-[11px] text-[var(--text-muted)]">
+                <span className="text-micro text-fg-muted">
                   通过 POST /api/mode 立即下发。
                 </span>
                 <Button
@@ -434,10 +441,10 @@ export const BehaviorParamsTab: React.FC = () => {
             </div>
           </div>
 
-          <div className="space-y-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/30 p-3">
+          <div className="space-y-3 rounded-md border border-hairline bg-subtle/30 p-3">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                <span className="text-compact font-semibold text-fg">
                   角色参与模式（roleMode）
                 </span>
                 <Badge tone={currentRoleMode === 'active' ? 'success' : 'warn'}>
@@ -455,12 +462,12 @@ export const BehaviorParamsTab: React.FC = () => {
               />
             </div>
 
-            <div className="flex items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-2.5">
+            <div className="flex items-center justify-between gap-3 border-t border-hairline pt-2.5">
               <div>
-                <div className="text-xs font-semibold text-[var(--text-primary)]">
+                <div className="text-compact font-semibold text-fg">
                   暂停社交调度（socialV2）
                 </div>
-                <div className="text-[11px] text-[var(--text-muted)]">
+                <div className="text-micro text-fg-muted">
                   {socialPaused
                     ? '当前处于暂停状态，仅保留人工与控制面操作。'
                     : '当前正常监听并响应会话。'}
@@ -483,12 +490,12 @@ export const BehaviorParamsTab: React.FC = () => {
           subtitle="计划用于按群组/好友编排可复用规则集；当前可先在下方参数区按全局设置调优。"
           actions={<Badge tone="neutral">规划占位</Badge>}
         />
-        <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+        <p className="text-compact leading-relaxed text-fg-secondary">
           该卡位预留给即将到来的规则集功能（#22）。在此之前，对话级覆盖请在{' '}
           <button
             type="button"
             onClick={() => navigate('conversations')}
-            className="font-medium text-[var(--accent)] hover:underline"
+            className="font-medium text-accent-fg hover:underline"
           >
             会话面板
           </button>{' '}
@@ -602,12 +609,12 @@ export const BehaviorParamsTab: React.FC = () => {
       <Card className="p-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Sliders className="h-4 w-4 text-[var(--text-muted)]" />
+            <Sliders className="h-4 w-4 text-fg-muted" />
             <div>
-              <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
+              <h2 className="text-section font-semibold text-fg">
                 高级参数（主动发言与告警）
               </h2>
-              <p className="text-xs text-[var(--text-muted)]">
+              <p className="text-compact text-fg-muted">
                 包含 proactive.* 与 alerts 组共 {advancedSettings.length} 项设置
               </p>
             </div>
@@ -641,10 +648,10 @@ export const BehaviorParamsTab: React.FC = () => {
         <CardHeader
           title="危险操作"
           subtitle="重置 socialV2 运行时状态（不会删除持久化记忆库与设置）"
-          actions={<AlertTriangle className="h-4 w-4 text-[var(--danger)]" />}
+          actions={<AlertTriangle className="h-4 w-4 text-danger-fg" />}
         />
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+          <p className="text-compact leading-relaxed text-fg-secondary">
             将清空运行时缓存、丢弃待处理提示词、注销活动会话并恢复暂停开关。该端点仅在选定运行时模式下可用。
           </p>
           <Button size="sm" variant="danger" onClick={handleResetSocialV2}>

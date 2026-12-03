@@ -32,7 +32,7 @@ import {
   runTaskNow,
   subscribeScheduleSync,
 } from '../api/system';
-import { Badge, Button, Card, PageHeader, Tabs } from '../components/Primitives';
+import { Badge, Button, Callout, PageHeader, Tabs } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { isSettingDraftDirty, parseSettingDraftForSave } from '../utils/herHelpers';
 import { validateSettingDraft } from '../utils/settingValidation';
@@ -866,7 +866,9 @@ export const SchedulePage: React.FC = () => {
       />
 
       {loadNotice && (
-        <Card className="px-4 py-2.5 text-xs text-[var(--warn)]">{loadNotice}</Card>
+        <Callout tone="warn" role="status" compact>
+          {loadNotice}
+        </Callout>
       )}
 
       {tab === 'upcoming' ? (

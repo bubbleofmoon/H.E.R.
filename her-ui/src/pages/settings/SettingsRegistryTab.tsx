@@ -2,11 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { SlidersHorizontal } from 'lucide-react';
 import { SettingItemView } from '../../api/client';
 import { EmptyState, SearchInput } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, SettingField, Switch } from '../../components/Primitives';
+import { Badge, Button, Card, Select, SettingField, Switch } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatAppliesLabel } from '../../utils/format';
 import {
-  INPUT_CLASS,
   localizeSettingItem,
   settingValuesEqual,
   useSettingsDrafts,
@@ -141,11 +140,11 @@ export const SettingsRegistryTab: React.FC = () => {
             />
           </div>
 
-          <select
+          <Select
             aria-label="按设置分组筛选"
             value={selectedGroup}
             onChange={(e) => setSelectedGroup(e.target.value)}
-            className={`${INPUT_CLASS} w-auto min-w-[220px]`}
+            className="w-auto min-w-[220px]"
           >
             <option value="all">全部分组（{localizedSettings.length} 项）</option>
             {groupCounts.map(([group, count]) => (
@@ -153,9 +152,9 @@ export const SettingsRegistryTab: React.FC = () => {
                 {groupLabel(group)} · {count}
               </option>
             ))}
-          </select>
+          </Select>
 
-          <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+          <div className="flex items-center gap-2 text-compact text-fg-secondary">
             <Switch
               checked={nonDefaultOnly}
               onChange={setNonDefaultOnly}
@@ -186,8 +185,8 @@ export const SettingsRegistryTab: React.FC = () => {
       ) : (
         groupedSections.map(([group, items]) => (
           <Card key={group} className="p-4">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2">
-              <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2">
+              <h2 className="text-section font-semibold text-fg">
                 {groupLabel(group)}
               </h2>
               <Badge tone={group === 'security' ? 'warn' : 'neutral'}>{items.length} 项</Badge>
@@ -205,8 +204,8 @@ export const SettingsRegistryTab: React.FC = () => {
                       rowRefs.current[item.key] = el;
                     }}
                     data-setting-key={item.key}
-                    className={`rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/35 p-3 ${
-                      isHighlighted ? 'row-flash ring-2 ring-[var(--accent)]' : ''
+                    className={`rounded-md border border-hairline bg-subtle/35 p-3 ${
+                      isHighlighted ? 'row-flash ring-2 ring-accent-fg' : ''
                     }`}
                   >
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -224,7 +223,7 @@ export const SettingsRegistryTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setInspector({ kind: 'setting', key: item.key })}
-                        className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                        className="text-micro font-medium text-accent-fg hover:underline"
                       >
                         详情抽屉
                       </button>

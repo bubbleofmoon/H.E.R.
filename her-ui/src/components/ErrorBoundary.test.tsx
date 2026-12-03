@@ -180,6 +180,20 @@ describe('ErrorBoundary component', () => {
     expect(text).not.toContain('sess_xyz');
     expect(text).not.toContain('SensitiveInternalFn');
   });
+
+  it('uses Callout alert and semantic tokens with zero legacy var(-- classes', () => {
+    const { container } = render(
+      <ErrorBoundary scope="page" resetKey="overview">
+        <CrashyWidget shouldThrow={true} />
+      </ErrorBoundary>,
+    );
+
+    const alert = screen.getByRole('alert');
+    expect(alert.className).toContain('bg-danger-soft');
+    expect(alert.className).toContain('border-danger-border');
+    expect(container.innerHTML).not.toContain('var(--');
+    expect(container.innerHTML).not.toContain('border-rose-');
+  });
 });
 
 const RouteAndDrawerHarness: React.FC = () => {

@@ -11,7 +11,17 @@ import {
   undoPersonaSuggestion,
   updatePersonaAutoRules,
 } from '../../api/persona';
-import { Badge, BadgeTone, Button, Card, CardHeader, Switch } from '../../components/Primitives';
+import {
+  Badge,
+  BadgeTone,
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  Select,
+  Switch,
+  TextInput,
+} from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 
 const EVOLVING_PART_OPTIONS: Array<{ id: string; label: string }> = [
@@ -304,40 +314,44 @@ export const PersonaSuggestionsTab: React.FC = () => {
               <label htmlFor="suggestion-persona-filter" className="sr-only">
                 按人设筛选
               </label>
-              <select
-                id="suggestion-persona-filter"
-                aria-label="按人设筛选"
-                value={selectedPersonaId}
-                onChange={(e) => setSelectedPersonaId(e.target.value)}
-                className="h-8 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
-              >
-                {personas.length === 0 ? (
-                  <option value="">暂无人设</option>
-                ) : (
-                  personas.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} (v{p.activeVersion ?? '-'})
-                    </option>
-                  ))
-                )}
-              </select>
+              <div className="shrink-0">
+                <Select
+                  id="suggestion-persona-filter"
+                  aria-label="按人设筛选"
+                  controlSize="sm"
+                  value={selectedPersonaId}
+                  onChange={(e) => setSelectedPersonaId(e.target.value)}
+                >
+                  {personas.length === 0 ? (
+                    <option value="">暂无人设</option>
+                  ) : (
+                    personas.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} (v{p.activeVersion ?? '-'})
+                      </option>
+                    ))
+                  )}
+                </Select>
+              </div>
 
               <label htmlFor="suggestion-status-filter" className="sr-only">
                 按状态筛选
               </label>
-              <select
-                id="suggestion-status-filter"
-                aria-label="按状态筛选"
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="h-8 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
-              >
-                <option value="all">全部状态</option>
-                <option value="pending">待审核</option>
-                <option value="applied">已应用</option>
-                <option value="rejected">已拒绝</option>
-                <option value="reverted">已撤销</option>
-              </select>
+              <div className="shrink-0">
+                <Select
+                  id="suggestion-status-filter"
+                  aria-label="按状态筛选"
+                  controlSize="sm"
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                >
+                  <option value="all">全部状态</option>
+                  <option value="pending">待审核</option>
+                  <option value="applied">已应用</option>
+                  <option value="rejected">已拒绝</option>
+                  <option value="reverted">已撤销</option>
+                </Select>
+              </div>
 
               <Button
                 size="sm"
@@ -345,7 +359,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
                 disabled={loading}
                 onClick={() => void loadData()}
               >
-                <RefreshCw className="h-3.5 w-3.5" />
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden={true} />
                 <span>刷新</span>
               </Button>
             </div>
@@ -353,19 +367,16 @@ export const PersonaSuggestionsTab: React.FC = () => {
         />
 
         {loadError && (
-          <div
-            role="alert"
-            className="m-4 rounded border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
-          >
+          <Callout tone="danger" role="alert" compact className="m-4">
             加载失败：{loadError}
-          </div>
+          </Callout>
         )}
 
         {activePersona && draft && (
           <div className="space-y-4 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-2.5">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="font-semibold text-[var(--text-primary)]">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-hairline bg-subtle/40 px-3 py-2.5">
+              <div className="flex flex-wrap items-center gap-2 text-compact">
+                <span className="font-semibold text-fg">
                   {activePersona.name}
                 </span>
                 <Badge tone="neutral">v{activePersona.activeVersion ?? '-'}</Badge>
@@ -374,14 +385,14 @@ export const PersonaSuggestionsTab: React.FC = () => {
                 </Badge>
                 {isPaused ? (
                   <Badge tone="danger">
-                    <PauseCircle className="h-3 w-3" />
+                    <PauseCircle className="h-3 w-3" aria-hidden={true} />
                     <span>自动已暂停</span>
                   </Badge>
                 ) : (
                   <Badge tone="success">运行正常</Badge>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--text-secondary)]">
+              <div className="flex flex-wrap items-center gap-3 text-compact tabular-nums text-fg-secondary">
                 <span>
                   本周自动：{activePersona.weeklyUsed} / {activePersona.autoRules.perWeek}
                 </span>
@@ -390,40 +401,39 @@ export const PersonaSuggestionsTab: React.FC = () => {
             </div>
 
             {isPaused && (
-              <div
+              <Callout
+                tone="warn"
                 role="status"
-                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-[var(--warn-soft)] px-3 py-2 text-xs text-[var(--warn)] dark:border-amber-900"
+                compact
+                icon={<ShieldAlert className="h-4 w-4" aria-hidden={true} />}
+                actions={
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={savingRules}
+                    onClick={() => void handleSaveRules(true)}
+                  >
+                    <Play className="h-3.5 w-3.5" aria-hidden={true} />
+                    <span>恢复自动</span>
+                  </Button>
+                }
               >
-                <div className="flex items-center gap-2">
-                  <ShieldAlert className="h-4 w-4 shrink-0" />
-                  <span>
-                    自动修改已暂停：
-                    {activePersona.autoPaused?.detail ||
-                      activePersona.autoPaused?.reason ||
-                      '触发周期或漂移阈值'}
-                  </span>
-                </div>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={savingRules}
-                  onClick={() => void handleSaveRules(true)}
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  <span>恢复自动</span>
-                </Button>
-              </div>
+                自动修改已暂停：
+                {activePersona.autoPaused?.detail ||
+                  activePersona.autoPaused?.reason ||
+                  '触发周期或漂移阈值'}
+              </Callout>
             )}
 
             <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
               <div className="space-y-1.5">
                 <label
                   htmlFor="auto-rules-edit-mode"
-                  className="block text-xs font-medium text-[var(--text-primary)]"
+                  className="block text-compact font-medium text-fg"
                 >
                   自改模式 (editMode)
                 </label>
-                <select
+                <Select
                   id="auto-rules-edit-mode"
                   value={draft.editMode}
                   onChange={(e) =>
@@ -432,21 +442,20 @@ export const PersonaSuggestionsTab: React.FC = () => {
                       editMode: e.target.value === 'manual' ? 'manual' : 'auto',
                     })
                   }
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
                 >
                   <option value="auto">auto（独立校验 + 忠实度门禁通过后生效）</option>
                   <option value="manual">manual（进入待审队列，人工批准后生效）</option>
-                </select>
+                </Select>
               </div>
 
               <div className="space-y-1.5">
                 <label
                   htmlFor="auto-rules-per-week"
-                  className="block text-xs font-medium text-[var(--text-primary)]"
+                  className="block text-compact font-medium text-fg"
                 >
                   每周自动次数上限
                 </label>
-                <input
+                <TextInput
                   id="auto-rules-per-week"
                   type="number"
                   min={0}
@@ -459,14 +468,14 @@ export const PersonaSuggestionsTab: React.FC = () => {
                       perWeek: Number.isNaN(parsed) ? 0 : Math.max(0, Math.min(20, parsed)),
                     });
                   }}
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)]"
+                  className="tabular-nums"
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-3 rounded border border-[var(--border-hairline)] px-3 py-2">
+              <div className="flex items-center justify-between gap-3 rounded-md border border-hairline px-3 py-2">
                 <label
                   htmlFor="auto-rules-drift-pause"
-                  className="text-xs font-medium text-[var(--text-primary)]"
+                  className="text-compact font-medium text-fg"
                 >
                   30天15%漂移自动暂停
                 </label>
@@ -478,10 +487,10 @@ export const PersonaSuggestionsTab: React.FC = () => {
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-3 rounded border border-[var(--border-hairline)] px-3 py-2">
+              <div className="flex items-center justify-between gap-3 rounded-md border border-hairline px-3 py-2">
                 <label
                   htmlFor="auto-rules-notify"
-                  className="text-xs font-medium text-[var(--text-primary)]"
+                  className="text-compact font-medium text-fg"
                 >
                   自动修改后私信通知主人
                 </label>
@@ -494,15 +503,15 @@ export const PersonaSuggestionsTab: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-hairline pt-3">
               <div className="flex flex-wrap items-center gap-4">
-                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                <span className="text-compact font-medium text-fg-secondary">
                   允许段落：
                 </span>
                 {EVOLVING_PART_OPTIONS.map((opt) => (
                   <label
                     key={opt.id}
-                    className="inline-flex items-center gap-1.5 text-xs text-[var(--text-primary)]"
+                    className="inline-flex items-center gap-1.5 text-compact text-fg"
                   >
                     <input
                       type="checkbox"
@@ -533,15 +542,15 @@ export const PersonaSuggestionsTab: React.FC = () => {
           subtitle={`共 ${filteredSuggestions.length} 条记录`}
         />
         {loading ? (
-          <div className="p-6 text-center text-xs text-[var(--text-muted)]">
+          <div className="p-6 text-center text-compact text-fg-muted">
             正在加载人设建议…
           </div>
         ) : filteredSuggestions.length === 0 ? (
-          <div className="p-6 text-center text-xs text-[var(--text-muted)]">
+          <div className="p-6 text-center text-compact text-fg-muted">
             暂无符合条件的人设自改建议。
           </div>
         ) : (
-          <ul className="divide-y divide-[var(--border-hairline)]">
+          <ul className="divide-y divide-hairline">
             {filteredSuggestions.map((item) => {
               const statusMeta = STATUS_META[item.status] ?? {
                 label: item.status,
@@ -552,7 +561,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
                 <li key={item.id} className="space-y-2.5 p-4">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                      <span className="text-compact font-semibold text-fg">
                         {item.personaName}
                       </span>
                       <Badge tone="neutral">{item.part}</Badge>
@@ -563,7 +572,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
                       {item.appliedVersion ? (
                         <Badge tone="success">v{item.appliedVersion}</Badge>
                       ) : null}
-                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                      <span className="font-mono text-micro text-fg-muted">
                         {item.id}
                       </span>
                     </div>
@@ -576,7 +585,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
                             variant="primary"
                             onClick={() => handleApprove(item)}
                           >
-                            <Check className="h-3.5 w-3.5" />
+                            <Check className="h-3.5 w-3.5" aria-hidden={true} />
                             <span>批准</span>
                           </Button>
                           <Button
@@ -584,7 +593,7 @@ export const PersonaSuggestionsTab: React.FC = () => {
                             variant="danger"
                             onClick={() => handleReject(item)}
                           >
-                            <X className="h-3.5 w-3.5" />
+                            <X className="h-3.5 w-3.5" aria-hidden={true} />
                             <span>拒绝</span>
                           </Button>
                         </>
@@ -595,23 +604,23 @@ export const PersonaSuggestionsTab: React.FC = () => {
                           variant="secondary"
                           onClick={() => handleUndo(item)}
                         >
-                          <RotateCcw className="h-3.5 w-3.5" />
+                          <RotateCcw className="h-3.5 w-3.5" aria-hidden={true} />
                           <span>撤销</span>
                         </Button>
                       )}
                     </div>
                   </div>
 
-                  <p className="text-xs text-[var(--text-secondary)]">
-                    <span className="font-medium text-[var(--text-primary)]">依据：</span>
+                  <p className="text-compact text-fg-secondary">
+                    <span className="font-medium text-fg">依据：</span>
                     {item.reason}
                   </p>
 
-                  <pre className="whitespace-pre-wrap rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-2.5 font-sans text-xs text-[var(--text-primary)]">
+                  <pre className="whitespace-pre-wrap rounded-md border border-hairline bg-subtle/50 p-2.5 font-sans text-compact text-fg">
                     {item.proposedText}
                   </pre>
 
-                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-muted)]">
+                  <div className="flex flex-wrap items-center gap-3 text-micro text-fg-muted">
                     <span>证据消息：{item.evidenceMessageIds.join(', ') || '无'}</span>
                     {item.queueReason && <span>入队原因：{item.queueReason}</span>}
                     {item.checkerDecision?.reason && (

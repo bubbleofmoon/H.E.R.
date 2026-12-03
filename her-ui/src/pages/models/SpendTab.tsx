@@ -16,7 +16,7 @@ import {
   UsageAttributionResponse,
 } from '../../api/config';
 import { EmptyState, KeyValueRow, SegmentedControl, SkeletonLines } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader, Switch } from '../../components/Primitives';
+import { Badge, Button, Callout, Card, CardHeader, Switch } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import {
   buildConversationNameMap,
@@ -24,6 +24,7 @@ import {
   formatErrorMessage,
   formatTokenUnit,
 } from '../../utils/format';
+import { handleInteractiveRowKeyDown } from '../../utils/herHelpers';
 import { SpendChart } from './SpendChart';
 
 type WindowOption = '24h' | '3d' | '7d' | '30d';
@@ -249,7 +250,7 @@ export const SpendTab: React.FC = () => {
         />
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+          <div className="flex items-center gap-2 text-compact text-fg-secondary">
             <Switch
               checked={autoRefresh}
               onChange={setAutoRefresh}
@@ -270,22 +271,22 @@ export const SpendTab: React.FC = () => {
       </div>
 
       {partialError && (
-        <div className="rounded-md border border-[var(--warn)]/40 bg-[var(--warn-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
+        <Callout tone="warn" role="alert" compact>
           {partialError}
           {windowMismatch
             ? `（当前时间序列展示 ${seriesWindow}、归因对照展示 ${attributionWindow}）`
             : ''}
-        </div>
+        </Callout>
       )}
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Card className="p-3.5">
-          <div className="text-[11px] text-[var(--text-muted)]">累计总花费（摘要账本）</div>
-          <div className="mt-1 text-lg font-semibold text-[var(--text-primary)]">
+          <div className="text-micro text-fg-muted">累计总花费（摘要账本）</div>
+          <div className="mt-1 text-title font-semibold tabular-nums text-fg">
             {symbol}
             {(summary?.totals.cost ?? 0).toFixed(4)}
           </div>
-          <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
+          <div className="mt-1 text-micro tabular-nums text-fg-secondary">
             已归因 {symbol}
             {(summary?.totals.attributedCost ?? 0).toFixed(4)} · 未归因 {symbol}
             {(summary?.totals.unattributedCost ?? 0).toFixed(4)}
@@ -293,26 +294,26 @@ export const SpendTab: React.FC = () => {
         </Card>
 
         <Card className="p-3.5">
-          <div className="text-[11px] text-[var(--text-muted)]">
+          <div className="text-micro text-fg-muted">
             窗口内花费（{seriesWindow}）
           </div>
-          <div className="mt-1 text-lg font-semibold text-[var(--text-primary)]">
+          <div className="mt-1 text-title font-semibold tabular-nums text-fg">
             {symbol}
             {(series?.totals.cost ?? 0).toFixed(4)}
           </div>
-          <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
+          <div className="mt-1 text-micro tabular-nums text-fg-secondary">
             {(series?.totals.tokens ?? 0).toLocaleString()} tokens · {series?.totals.turns ?? 0} 回合
           </div>
         </Card>
 
         <Card className="p-3.5">
-          <div className="text-[11px] text-[var(--text-muted)]">缓存命中与平均成本</div>
-          <div className="mt-1 text-lg font-semibold text-[var(--text-primary)]">
+          <div className="text-micro text-fg-muted">缓存命中与平均成本</div>
+          <div className="mt-1 text-title font-semibold tabular-nums text-fg">
             {summary?.totals.cacheHitRate != null
               ? `${(summary.totals.cacheHitRate * 100).toFixed(1)}%`
               : '—'}
           </div>
-          <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
+          <div className="mt-1 text-micro tabular-nums text-fg-secondary">
             均值/回合{' '}
             {summary?.totals.avgCostPerTurn != null
               ? `${symbol}${summary.totals.avgCostPerTurn.toFixed(4)}`
@@ -321,14 +322,14 @@ export const SpendTab: React.FC = () => {
         </Card>
 
         <Card className="p-3.5">
-          <div className="text-[11px] text-[var(--text-muted)]">当前计费档位与规模</div>
+          <div className="text-micro text-fg-muted">当前计费档位与规模</div>
           <div className="mt-1 flex items-center gap-2">
             <Badge tone="accent">{tierLabel}</Badge>
             {(summary?.nowTier?.estimated || summary?.totals.estimated) && (
               <Badge tone="warn">含估算</Badge>
             )}
           </div>
-          <div className="mt-1.5 text-[11px] text-[var(--text-secondary)]">
+          <div className="mt-1.5 text-micro tabular-nums text-fg-secondary">
             活跃会话 {summary?.totals.conversations ?? 0} · 步数 {summary?.totals.steps ?? 0}
           </div>
         </Card>
@@ -385,7 +386,7 @@ export const SpendTab: React.FC = () => {
                 />
               </div>
               {attribution.unattributed?.note && (
-                <p className="rounded bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--text-muted)]">
+                <p className="rounded-md bg-subtle px-2.5 py-1.5 text-micro text-fg-muted">
                   {attribution.unattributed.note}
                 </p>
               )}
@@ -405,21 +406,21 @@ export const SpendTab: React.FC = () => {
               {byProvider.providers.map((p) => (
                 <div
                   key={p.provider}
-                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/35 p-2.5 text-xs"
+                  className="rounded-md border border-hairline bg-subtle/35 p-2.5 text-compact"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="font-mono font-semibold text-[var(--text-primary)]">
+                      <span className="font-mono font-semibold text-fg">
                         {p.provider}
                       </span>
                       {p.estimated && <Badge tone="warn">估算</Badge>}
                     </div>
-                    <span className="font-mono font-semibold text-[var(--text-primary)]">
+                    <span className="font-mono font-semibold tabular-nums text-fg">
                       {symbol}
                       {p.cost.toFixed(4)} ({p.samples} 样本)
                     </span>
                   </div>
-                  <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  <div className="mt-1 text-micro tabular-nums text-fg-muted">
                     总 Tokens {(p.tokens?.total ?? 0).toLocaleString()} · 命中{' '}
                     {(p.tokens?.cacheHit ?? 0).toLocaleString()} · 未命中{' '}
                     {(p.tokens?.cacheMiss ?? 0).toLocaleString()} · 输出{' '}
@@ -452,55 +453,59 @@ export const SpendTab: React.FC = () => {
           <EmptyState title="暂无会话花费记录" />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)]">
-                  <th className="py-2 pr-3 font-medium">会话</th>
-                  <th className="py-2 pr-3 font-medium">回合 / 步数</th>
-                  <th className="py-2 pr-3 font-medium">花费</th>
-                  <th className="py-2 pr-3 font-medium">最近活动</th>
-                  <th className="py-2 text-right font-medium">操作</th>
+            <table className="w-full border-collapse text-left text-compact">
+              <thead className="border-b border-hairline bg-subtle text-fg-muted">
+                <tr>
+                  <th className="px-3 py-2 font-medium">会话</th>
+                  <th className="px-3 py-2 font-medium">回合 / 步数</th>
+                  <th className="px-3 py-2 font-medium">花费</th>
+                  <th className="px-3 py-2 font-medium">最近活动</th>
+                  <th className="px-3 py-2 text-right font-medium">操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
+              <tbody className="divide-y divide-hairline">
                 {summary.conversations.map((conv) => {
                   const active = selectedConvKey === conv.key;
                   return (
                     <tr
                       key={conv.key}
+                      tabIndex={0}
                       onClick={() => void loadConvTurns(conv.key)}
-                      className={`cursor-pointer transition-colors hover:bg-[var(--bg-subtle)]/60 ${
-                        active ? 'bg-[var(--accent-soft)]' : ''
+                      onKeyDown={(e) =>
+                        handleInteractiveRowKeyDown(e, () => void loadConvTurns(conv.key))
+                      }
+                      className={`cursor-pointer transition-colors hover:bg-hover/60 ${
+                        active ? 'bg-accent-soft' : ''
                       }`}
                     >
-                      <td className="py-2 pr-3">
-                        <div className="font-medium text-[var(--text-primary)]">
+                      <td className="px-3 py-2">
+                        <div className="font-medium text-fg">
                           {convNameMap.get(conv.key) || conv.key}
                         </div>
                         {convNameMap.get(conv.key) && (
-                          <div className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                          <div className="font-mono text-micro text-fg-muted">
                             {conv.key}
                           </div>
                         )}
                       </td>
-                      <td className="py-2 pr-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                      <td className="px-3 py-2 font-mono text-micro tabular-nums text-fg-secondary">
                         {conv.turns} / {conv.steps}
                       </td>
-                      <td className="py-2 pr-3 font-mono font-semibold text-[var(--text-primary)]">
+                      <td className="px-3 py-2 font-mono font-semibold tabular-nums text-fg">
                         {symbol}
                         {conv.cost.toFixed(4)}
                       </td>
-                      <td className="py-2 pr-3 font-mono text-[11px] text-[var(--text-muted)]">
+                      <td className="px-3 py-2 font-mono text-micro tabular-nums text-fg-muted">
                         {formatDateTimeMs(conv.lastAt)}
                       </td>
-                      <td className="py-2 text-right">
+                      <td className="px-3 py-2 text-right">
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             setInspector({ kind: 'conversation', id: conv.key });
                           }}
-                          className="font-medium text-[var(--accent)] hover:underline"
+                          className="font-medium text-accent-fg hover:underline"
                         >
                           检视会话
                         </button>
@@ -514,9 +519,9 @@ export const SpendTab: React.FC = () => {
         )}
 
         {selectedConvKey && (
-          <div className="mt-4 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/35 p-3">
+          <div className="mt-4 rounded-md border border-hairline bg-subtle/35 p-3">
             <div className="mb-2 flex items-center justify-between gap-2">
-              <div className="text-xs font-semibold text-[var(--text-primary)]">
+              <div className="text-compact font-semibold text-fg">
                 回合明细 · <span className="font-mono">{selectedConvKey}</span>
               </div>
               <Button
@@ -539,35 +544,35 @@ export const SpendTab: React.FC = () => {
               <EmptyState title="该会话暂无回合花费明细" />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-[11px]">
-                  <thead>
-                    <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
-                      <th className="py-1.5 pr-3 font-medium">Turn</th>
-                      <th className="py-1.5 pr-3 font-medium">模型 / 提供商</th>
-                      <th className="py-1.5 pr-3 font-medium">步 / 重试</th>
-                      <th className="py-1.5 pr-3 font-medium">档位</th>
-                      <th className="py-1.5 pr-3 font-medium">花费</th>
-                      <th className="py-1.5 font-medium">开始时间</th>
+                <table className="w-full border-collapse text-left text-compact">
+                  <thead className="border-b border-hairline bg-subtle text-fg-muted">
+                    <tr>
+                      <th className="px-3 py-1.5 font-medium">Turn</th>
+                      <th className="px-3 py-1.5 font-medium">模型 / 提供商</th>
+                      <th className="px-3 py-1.5 font-medium">步 / 重试</th>
+                      <th className="px-3 py-1.5 font-medium">档位</th>
+                      <th className="px-3 py-1.5 font-medium">花费</th>
+                      <th className="px-3 py-1.5 font-medium">开始时间</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                  <tbody className="divide-y divide-hairline">
                     {turns.map((t, idx) => (
-                      <tr key={`${t.sessionId || 's'}-${t.turn}-${idx}`}>
-                        <td className="py-1.5 pr-3 font-mono text-[var(--text-primary)]">
+                      <tr key={`${t.sessionId || 's'}-${t.turn}-${idx}`} className="hover:bg-hover/60">
+                        <td className="px-3 py-1.5 font-mono tabular-nums text-fg">
                           {t.turn}
                         </td>
-                        <td className="py-1.5 pr-3 font-mono text-[var(--text-secondary)]">
+                        <td className="px-3 py-1.5 font-mono text-fg-secondary">
                           {t.model || '—'} {t.provider ? `(${t.provider})` : ''}
                         </td>
-                        <td className="py-1.5 pr-3 font-mono text-[var(--text-secondary)]">
+                        <td className="px-3 py-1.5 font-mono tabular-nums text-fg-secondary">
                           {t.steps ?? 0} / {t.attempts ?? 0}
                         </td>
-                        <td className="py-1.5 pr-3">{t.tier || '—'}</td>
-                        <td className="py-1.5 pr-3 font-mono font-semibold text-[var(--text-primary)]">
+                        <td className="px-3 py-1.5">{t.tier || '—'}</td>
+                        <td className="px-3 py-1.5 font-mono font-semibold tabular-nums text-fg">
                           {symbol}
                           {t.cost.toFixed(4)}
                         </td>
-                        <td className="py-1.5 font-mono text-[var(--text-muted)]">
+                        <td className="px-3 py-1.5 font-mono tabular-nums text-fg-muted">
                           {formatDateTimeMs(t.startedAt)}
                         </td>
                       </tr>
@@ -590,39 +595,42 @@ export const SpendTab: React.FC = () => {
           <EmptyState title="暂无最近调用流水" />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-[11.5px]">
-              <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)]">
-                  <th className="py-1.5 pr-3 font-medium">时间</th>
-                  <th className="py-1.5 pr-3 font-medium">会话</th>
-                  <th className="py-1.5 pr-3 font-medium">模型</th>
-                  <th className="py-1.5 pr-3 font-medium">Tokens（命中/未命中/输出）</th>
-                  <th className="py-1.5 pr-3 font-medium">花费</th>
-                  <th className="py-1.5 font-medium">档位</th>
+            <table className="w-full border-collapse text-left text-compact">
+              <thead className="border-b border-hairline bg-subtle text-fg-muted">
+                <tr>
+                  <th className="px-3 py-1.5 font-medium">时间</th>
+                  <th className="px-3 py-1.5 font-medium">会话</th>
+                  <th className="px-3 py-1.5 font-medium">模型</th>
+                  <th className="px-3 py-1.5 font-medium">Tokens（命中/未命中/输出）</th>
+                  <th className="px-3 py-1.5 font-medium">花费</th>
+                  <th className="px-3 py-1.5 font-medium">档位</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
+              <tbody className="divide-y divide-hairline">
                 {recent.map((row, idx) => (
-                  <tr key={`${row.time ?? idx}-${row.sessionId || ''}-${row.step ?? idx}`}>
-                    <td className="py-1.5 pr-3 font-mono text-[var(--text-muted)]">
+                  <tr
+                    key={`${row.time ?? idx}-${row.sessionId || ''}-${row.step ?? idx}`}
+                    className="hover:bg-hover/60"
+                  >
+                    <td className="px-3 py-1.5 font-mono text-micro tabular-nums text-fg-muted">
                       {formatDateTimeMs(row.time)}
                     </td>
-                    <td className="py-1.5 pr-3 font-mono text-[var(--text-secondary)]">
+                    <td className="px-3 py-1.5 font-mono text-micro text-fg-secondary">
                       {row.key || '—'}
                     </td>
-                    <td className="py-1.5 pr-3 font-mono text-[var(--text-primary)]">
+                    <td className="px-3 py-1.5 font-mono text-micro text-fg">
                       {row.model || '—'}
                     </td>
-                    <td className="py-1.5 pr-3 font-mono text-[var(--text-secondary)]">
+                    <td className="px-3 py-1.5 font-mono text-micro tabular-nums text-fg-secondary">
                       {(row.tokens ?? 0).toLocaleString()} ({row.cacheHit ?? 0}/{row.cacheMiss ?? 0}/
                       {row.output ?? 0})
                     </td>
-                    <td className="py-1.5 pr-3 font-mono font-semibold text-[var(--text-primary)]">
+                    <td className="px-3 py-1.5 font-mono text-micro font-semibold tabular-nums text-fg">
                       {symbol}
                       {(row.cost ?? 0).toFixed(5)}
                       {row.estimated ? ' *' : ''}
                     </td>
-                    <td className="py-1.5">{row.tier || '—'}</td>
+                    <td className="px-3 py-1.5 text-micro">{row.tier || '—'}</td>
                   </tr>
                 ))}
               </tbody>
@@ -634,11 +642,11 @@ export const SpendTab: React.FC = () => {
       {summary?.priceTable && (
         <Card className="p-4">
           <details>
-            <summary className="cursor-pointer text-xs font-semibold text-[var(--text-primary)]">
+            <summary className="cursor-pointer text-compact font-semibold text-fg">
               当前计费价目表（版本 {summary.priceTable.version || summary.priceVersion || '—'} · 峰时倍率{' '}
               {summary.priceTable.peakMultiplier ?? 1}x）
             </summary>
-            <div className="mt-3 space-y-2 text-xs text-[var(--text-secondary)]">
+            <div className="mt-3 space-y-2 text-compact text-fg-secondary">
               <div>
                 计费单位: {formatTokenUnit(summary.priceTable.unit)} · 峰时时段:{' '}
                 {formatPeakWindows(summary.priceTable.peakWindows)} · 峰时星期:{' '}
@@ -646,7 +654,7 @@ export const SpendTab: React.FC = () => {
                 {summary.priceTable.holidayCount ?? 0} 天
               </div>
               {priceModels.length > 0 && (
-                <pre className="overflow-x-auto rounded bg-[var(--bg-subtle)] p-2.5 font-mono text-[11px]">
+                <pre className="overflow-x-auto rounded-md bg-subtle p-2.5 font-mono text-micro">
                   {JSON.stringify(summary.priceTable.models, null, 2)}
                 </pre>
               )}
@@ -659,10 +667,10 @@ export const SpendTab: React.FC = () => {
         <CardHeader
           title="危险操作"
           subtitle="清空统计账本中的全部 Token 与花费记录"
-          actions={<AlertTriangle className="h-4 w-4 text-[var(--danger)]" />}
+          actions={<AlertTriangle className="h-4 w-4 text-danger-fg" />}
         />
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+          <p className="text-compact leading-relaxed text-fg-secondary">
             调用 POST /api/tokens/reset 清空统计账本中的全部 Token 与花费记录，操作不可撤销。
           </p>
           <Button size="sm" variant="danger" onClick={handleResetLedger}>

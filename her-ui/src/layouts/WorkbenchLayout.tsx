@@ -18,7 +18,7 @@ import { useConsole } from '../stores/consoleStore';
 import { NavIcon } from '../components/NavIcons';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { InspectorDrawer } from '../components/InspectorDrawer';
-import { Badge, QqLoginBar, ReconnectBanner } from '../components/Primitives';
+import { Badge, IconButton, QqLoginBar, ReconnectBanner } from '../components/Primitives';
 
 export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
@@ -44,19 +44,20 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
   const firstConversationId = conversations[0]?.key ?? 'private:owner';
 
   const sidebarContent = (
-    <div className="flex h-full flex-col bg-[var(--bg-surface)]">
-      <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-3">
-        <span className="text-[13px] font-bold tracking-tight text-[var(--text-primary)]">
+    <div className="flex h-full flex-col bg-surface">
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline px-3">
+        <span className="text-body font-bold tracking-tight text-fg">
           HER · 工作台
         </span>
-        <button
-          type="button"
+        <IconButton
+          size="sm"
+          variant="ghost"
+          label="关闭菜单"
           onClick={() => setNavDrawerOpen(false)}
-          className="rounded p-1 lg:hidden"
-          aria-label="关闭菜单"
+          className="lg:hidden"
         >
           <X className="h-4 w-4" />
-        </button>
+        </IconButton>
       </div>
 
       <nav className="flex-1 space-y-2 overflow-y-auto px-2 py-2" aria-label="主导航">
@@ -64,7 +65,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
           const items = NAV_ITEMS.filter((n) => n.groupId === group.id);
           return (
             <div key={group.id}>
-              <div className="px-2 pb-0.5 text-[10px] font-semibold tracking-wider text-[var(--text-muted)]">
+              <div className="px-2 pb-0.5 text-micro font-semibold tracking-wider text-fg-muted">
                 {group.label}
               </div>
               {items.map((item) => {
@@ -75,10 +76,10 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
                     type="button"
                     aria-current={active ? 'page' : undefined}
                     onClick={() => navigate(item.id)}
-                    className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-[12px] transition-colors ${
+                    className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-compact transition-colors ${
                       active
-                        ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                        ? 'bg-accent-soft font-semibold text-accent-fg'
+                        : 'text-fg-secondary hover:bg-hover hover:text-fg'
                     }`}
                   >
                     <NavIcon id={item.id} className="h-3.5 w-3.5 shrink-0" />
@@ -91,15 +92,15 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
         })}
       </nav>
 
-      <div className="border-t border-[var(--border-hairline)] p-2">
+      <div className="border-t border-hairline p-2">
         <button
           type="button"
           aria-expanded={showLegacy}
           onClick={() => setLegacyToggled({ forPage: page, open: !showLegacy })}
-          className={`flex w-full items-center justify-between rounded px-2 py-1 text-[11.5px] ${
+          className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-compact ${
             page === 'legacy'
-              ? 'font-semibold text-[var(--accent)]'
-              : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)]'
+              ? 'font-semibold text-accent-fg'
+              : 'text-fg-muted hover:bg-hover hover:text-fg'
           }`}
         >
           <span className="flex items-center gap-2">
@@ -118,14 +119,14 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
               type="button"
               aria-current={page === 'legacy' ? 'page' : undefined}
               onClick={() => navigate('legacy')}
-              className={`flex w-full items-center justify-between rounded px-2 py-1.5 text-[11.5px] transition-colors ${
+              className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-compact transition-colors ${
                 page === 'legacy'
-                  ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                  ? 'bg-accent-soft font-semibold text-accent-fg'
+                  : 'text-fg-secondary hover:bg-hover hover:text-fg'
               }`}
             >
               <span className="truncate">旧版工具隔离区</span>
-              <span className="text-[10px] text-[var(--warn)]">#78</span>
+              <span className="text-micro text-warn-fg">#78</span>
             </button>
           </div>
         )}
@@ -134,21 +135,21 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-[var(--bg-canvas)]">
-      <aside className="hidden w-[184px] shrink-0 border-r border-[var(--border-hairline)] lg:block">
+    <div className="flex h-screen w-full overflow-hidden bg-canvas">
+      <aside className="hidden w-[184px] shrink-0 border-r border-hairline lg:block">
         {sidebarContent}
       </aside>
 
       {navDrawerOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
-          <div className="w-[210px] border-r border-[var(--border-hairline)] shadow-2xl">
+        <div className="fixed inset-0 z-nav flex lg:hidden">
+          <div className="relative w-[210px] border-r border-hairline bg-overlay shadow-overlay">
             {sidebarContent}
           </div>
           <button
             type="button"
             tabIndex={-1}
             aria-label="关闭菜单"
-            className="flex-1 bg-black/40"
+            className="flex-1 bg-scrim"
             onClick={() => setNavDrawerOpen(false)}
           />
         </div>
@@ -158,26 +159,27 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
         <ReconnectBanner />
         <QqLoginBar />
 
-        <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5">
+        <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-surface px-3.5">
           <div className="flex items-center gap-2">
-            <button
-              type="button"
+            <IconButton
+              size="sm"
+              variant="secondary"
+              label="打开菜单"
               onClick={() => setNavDrawerOpen(true)}
-              className="inline-flex h-7 w-7 items-center justify-center rounded border border-[var(--border-hairline)] lg:hidden"
-              aria-label="打开菜单"
+              className="lg:hidden"
             >
               <Menu className="h-4 w-4" />
-            </button>
+            </IconButton>
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              className="flex h-7 w-72 max-w-[46vw] items-center justify-between gap-2 rounded border border-[var(--border-strong)] bg-[var(--bg-subtle)]/70 px-2.5 text-xs text-[var(--text-muted)] hover:border-[var(--accent)]"
+              className="flex h-7 w-72 max-w-[46vw] items-center justify-between gap-2 rounded-md border border-strong bg-subtle/70 px-2.5 text-compact text-fg-muted shadow-control transition-colors hover:border-accent-fg hover:text-fg"
             >
               <span className="flex items-center gap-1.5 truncate">
                 <Search className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate">命令与实时检索 (Ctrl+K)…</span>
               </span>
-              <kbd className="rounded bg-[var(--bg-surface)] px-1 font-mono text-[10px]">Ctrl+K</kbd>
+              <kbd className="rounded-sm border border-hairline bg-surface px-1 font-mono text-micro">Ctrl+K</kbd>
             </button>
           </div>
 
@@ -190,7 +192,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
               <button
                 type="button"
                 onClick={() => navigate('overview')}
-                className="inline-flex h-7 items-center gap-1 rounded border border-amber-300 bg-[var(--warn-soft)] px-2 text-xs font-medium text-[var(--warn)]"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-warn-border bg-warn-soft px-2 text-compact font-medium text-warn-fg"
               >
                 <Bell className="h-3 w-3" />
                 <span>{pendingCount}</span>
@@ -200,7 +202,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
               <button
                 type="button"
                 onClick={() => navigate('system', 'updates')}
-                className="inline-flex h-7 items-center gap-1 rounded border border-blue-300 bg-[var(--accent-soft)] px-2 text-xs font-medium text-[var(--accent)]"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-accent-border bg-accent-soft px-2 text-compact font-medium text-accent-fg"
               >
                 <ArrowUpCircle className="h-3 w-3" />
                 <span className="hidden md:inline">有更新</span>
@@ -212,35 +214,35 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
                 setInspector(inspector ? null : { kind: 'conversation', id: firstConversationId })
               }
               title="打开/关闭右侧详情抽屉"
-              className={`inline-flex h-7 items-center gap-1 rounded border px-2 text-xs ${
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-compact transition-colors ${
                 inspector
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                  : 'border-[var(--border-strong)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                  ? 'border-accent-border bg-accent-soft text-accent-fg'
+                  : 'border-strong bg-surface text-fg-secondary shadow-control hover:bg-hover hover:text-fg'
               }`}
             >
               <PanelRightOpen className="h-3.5 w-3.5" />
               <span className="hidden md:inline">检视抽屉</span>
             </button>
-            <button
-              type="button"
+            <IconButton
+              size="sm"
+              variant="ghost"
+              label={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'}
               onClick={toggleTheme}
-              aria-label={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'}
-              className="inline-flex h-7 w-7 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
               {theme === 'light' ? (
                 <Moon className="h-3.5 w-3.5" />
               ) : (
                 <Sun className="h-3.5 w-3.5" />
               )}
-            </button>
-            <button
-              type="button"
+            </IconButton>
+            <IconButton
+              size="sm"
+              variant="ghost"
+              label="退出登录"
               onClick={() => void signOut()}
-              aria-label="退出登录"
-              className="inline-flex h-7 w-7 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
               <LogOut className="h-3.5 w-3.5" />
-            </button>
+            </IconButton>
           </div>
         </header>
 

@@ -19,11 +19,19 @@ import {
   restoreSimPrompt,
   saveSimPrompt,
 } from '../../api/her';
-import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  Select,
+  SettingField,
+  Textarea,
+} from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import {
-  INPUT_CLASS,
   unicodeScalarLength,
   useSettingsDrafts,
   utf8ByteLength,
@@ -385,7 +393,7 @@ export const SimPromptTab: React.FC = () => {
         <CardHeader
           title={
             <span className="flex items-center gap-2">
-              <FileText className="h-4 w-4 text-[var(--accent)]" />
+              <FileText className="h-4 w-4 text-accent-fg" aria-hidden={true} />
               <span>仿真预设提示词</span>
               {promptAligned && promptData?.status && (
                 <Badge tone={promptData.status.installed ? 'success' : 'warn'}>
@@ -397,40 +405,47 @@ export const SimPromptTab: React.FC = () => {
           subtitle="在此修改并回写仿真配置档案内的核心提示正文；落盘前将自动核验非空、大小上限与 YAML 结构。"
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={preset}
-                aria-label="选择仿真预设"
-                onChange={(e) => handleSwitchPreset(e.target.value as SimPromptPreset)}
-                className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
-              >
-                <option value="qq-chat-v2">二代仿真 (qq-chat-v2)</option>
-                <option value="qq-chat">一代仿真 (qq-chat)</option>
-              </select>
+              <div className="shrink-0">
+                <Select
+                  controlSize="sm"
+                  value={preset}
+                  aria-label="选择仿真预设"
+                  onChange={(e) => handleSwitchPreset(e.target.value as SimPromptPreset)}
+                >
+                  <option value="qq-chat-v2">二代仿真 (qq-chat-v2)</option>
+                  <option value="qq-chat">一代仿真 (qq-chat)</option>
+                </Select>
+              </div>
               <Button size="sm" variant="ghost" disabled={loading} onClick={handleRefreshPreset}>
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden={true} />
                 刷新
               </Button>
             </div>
           }
         />
 
-        <div className="space-y-3 p-4 text-xs">
+        <div className="space-y-3 p-4 text-compact">
           {error && (
-            <div className="flex items-center justify-between gap-2 rounded-md border border-rose-300 bg-[var(--danger-soft)] p-3 text-[var(--danger)]">
-              <span>{error}</span>
-              <Button size="sm" variant="secondary" onClick={() => void loadPreset(preset)}>
-                重试
-              </Button>
-            </div>
+            <Callout
+              tone="danger"
+              role="alert"
+              actions={
+                <Button size="sm" variant="secondary" onClick={() => void loadPreset(preset)}>
+                  重试
+                </Button>
+              }
+            >
+              {error}
+            </Callout>
           )}
 
           {loading && !promptAligned && (
-            <div className="text-[var(--text-muted)]">正在加载 {preset} 预设提示词…</div>
+            <div className="text-fg-muted">正在加载 {preset} 预设提示词…</div>
           )}
 
           {promptAligned && promptData && (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-micro text-fg-muted">
                 <span className="font-mono">{promptData.status.sourceFile}</span>
                 <span className="tabular-nums">
                   有效字符 {charCount} · {(byteCount / 1024).toFixed(1)} / 128 KB
@@ -438,18 +453,19 @@ export const SimPromptTab: React.FC = () => {
               </div>
 
               {promptData.warnings.length > 0 && (
-                <div className="rounded-md border border-amber-300 bg-[var(--warn-soft)] p-2.5 text-[11px] text-[var(--warn)] dark:border-amber-900">
+                <Callout tone="warn" compact>
                   {promptData.warnings.join('；')}
-                </div>
+                </Callout>
               )}
 
-              <textarea
+              <Textarea
                 rows={14}
+                mono
                 value={draftContent}
                 onChange={(e) => setDraftContent(e.target.value)}
                 disabled={busy || !promptAligned}
                 aria-label="仿真预设提示词正文"
-                className={`${INPUT_CLASS} font-mono leading-relaxed`}
+                className="leading-relaxed"
               />
             </>
           )}
@@ -460,35 +476,41 @@ export const SimPromptTab: React.FC = () => {
         <Card danger>
           <CardHeader
             title={
-              <span className="flex items-center gap-2 text-[var(--danger)]">
-                <AlertTriangle className="h-4 w-4" />
+              <span className="flex items-center gap-2 text-danger-fg">
+                <AlertTriangle className="h-4 w-4" aria-hidden={true} />
                 <span>危险操作：从备份还原仿真提示词（最多保留 10 份）</span>
               </span>
             }
             subtitle="还原会先备份当前磁盘文件并用所选备份覆盖预设正文，同时丢弃尚未保存的编辑草稿。"
           />
-          <div className="space-y-2 p-4 text-xs">
+          <div className="space-y-2 p-4 text-compact">
             {backupsError ? (
-              <div className="flex items-center justify-between gap-2 rounded border border-rose-300 bg-[var(--danger-soft)] p-2.5 text-[11px] text-[var(--danger)]">
-                <span>{backupsError}</span>
-                <Button size="sm" variant="secondary" onClick={() => void loadBackups(preset)}>
-                  重试
-                </Button>
-              </div>
+              <Callout
+                tone="danger"
+                role="alert"
+                compact
+                actions={
+                  <Button size="sm" variant="secondary" onClick={() => void loadBackups(preset)}>
+                    重试
+                  </Button>
+                }
+              >
+                {backupsError}
+              </Callout>
             ) : backups.length === 0 ? (
-              <div className="text-[11px] text-[var(--text-muted)]">暂无提示词备份</div>
+              <div className="text-micro text-fg-muted">暂无提示词备份</div>
             ) : (
               <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                 {backups.map((bak) => (
                   <div
                     key={bak.file}
-                    className="flex items-center justify-between gap-2 rounded border border-rose-200 bg-[var(--bg-surface)] px-2.5 py-1.5 dark:border-rose-900/60"
+                    className="flex items-center justify-between gap-2 rounded-md border border-danger-border bg-surface px-2.5 py-1.5"
                   >
                     <div className="min-w-0">
-                      <div className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                      <div className="truncate font-mono text-micro text-fg">
                         {bak.file}
                       </div>
-                      <div className="text-[10.5px] text-[var(--text-muted)]">
+                      <div className="text-micro tabular-nums text-fg-muted">
                         {formatDateTimeMs(bak.mtime)}
                       </div>
                     </div>
@@ -498,7 +520,7 @@ export const SimPromptTab: React.FC = () => {
                       disabled={busy || !promptAligned}
                       onClick={() => handleRestoreBackup(bak.file)}
                     >
-                      <RotateCcw className="h-3 w-3" />
+                      <RotateCcw className="h-3 w-3" aria-hidden={true} />
                       还原
                     </Button>
                   </div>
@@ -521,7 +543,7 @@ export const SimPromptTab: React.FC = () => {
             return (
               <div
                 key={setting.key}
-                className="rounded-md border border-[var(--border-hairline)] p-3"
+                className="rounded-md border border-hairline p-3"
               >
                 <SettingField
                   setting={setting}
@@ -539,51 +561,53 @@ export const SimPromptTab: React.FC = () => {
         <CardHeader
           title={
             <span className="flex items-center gap-2">
-              <Eye className="h-4 w-4 text-[var(--accent)]" />
+              <Eye className="h-4 w-4 text-accent-fg" aria-hidden={true} />
               <span>当前生效提示词与上下文预览 (/api/socialV2/prompt)</span>
             </span>
           }
           subtitle="查看指定会话当前生效的 Mode prompt、参与规则、记忆摘要、黑话与表情包策略。"
           actions={
             <div className="flex items-center gap-2">
-              <select
-                value={previewKey}
-                aria-label="选择提示词预览会话"
-                onChange={(e) => setManualPreviewKey(e.target.value)}
-                className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
-              >
-                {conversations.length === 0 && <option value="">暂无会话</option>}
-                {conversations.map((c) => (
-                  <option key={c.key} value={c.key}>
-                    {c.name ? `${c.name} (${c.key})` : c.key}
-                  </option>
-                ))}
-              </select>
+              <div className="shrink-0">
+                <Select
+                  controlSize="sm"
+                  value={previewKey}
+                  aria-label="选择提示词预览会话"
+                  onChange={(e) => setManualPreviewKey(e.target.value)}
+                >
+                  {conversations.length === 0 && <option value="">暂无会话</option>}
+                  {conversations.map((c) => (
+                    <option key={c.key} value={c.key}>
+                      {c.name ? `${c.name} (${c.key})` : c.key}
+                    </option>
+                  ))}
+                </Select>
+              </div>
               <Button
                 size="sm"
                 variant="secondary"
                 disabled={previewLoading || !previewKey}
                 onClick={() => void loadPreview(previewKey)}
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${previewLoading ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${previewLoading ? 'animate-spin' : ''}`} aria-hidden={true} />
                 加载预览
               </Button>
             </div>
           }
         />
-        <div className="space-y-2.5 p-4 text-xs">
+        <div className="space-y-2.5 p-4 text-compact">
           {previewError && (
-            <div className="rounded border border-rose-300 bg-[var(--danger-soft)] p-2.5 text-[var(--danger)]">
+            <Callout tone="danger" role="alert" compact>
               {previewError}
-            </div>
+            </Callout>
           )}
           {!previewData ? (
-            <div className="text-[var(--text-muted)]">
+            <div className="text-fg-muted">
               选择会话后点击「加载预览」以查看当前运行时拼接结果。
             </div>
           ) : (
             <div className="space-y-2">
-              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+              <div className="flex flex-wrap items-center gap-2 text-micro text-fg-secondary">
                 <Badge tone="accent">{previewData.key}</Badge>
                 <Badge tone="neutral">模式 {globalMode}</Badge>
                 <span>时间：{previewData.time}</span>
@@ -632,23 +656,23 @@ export const SimPromptTab: React.FC = () => {
                 return (
                   <div
                     key={sec.id}
-                    className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/30"
+                    className="rounded-md border border-hairline bg-subtle/30"
                   >
                     <button
                       type="button"
                       aria-expanded={isOpen}
                       onClick={() => toggleSection(sec.id)}
-                      className="flex w-full items-center justify-between px-3 py-2 text-left font-medium text-[var(--text-primary)]"
+                      className="flex w-full items-center justify-between px-3 py-2 text-left font-medium text-fg"
                     >
                       <span>{sec.title}</span>
                       {isOpen ? (
-                        <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        <ChevronDown className="h-3.5 w-3.5 text-fg-muted" aria-hidden={true} />
                       ) : (
-                        <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        <ChevronRight className="h-3.5 w-3.5 text-fg-muted" aria-hidden={true} />
                       )}
                     </button>
                     {isOpen && (
-                      <pre className="max-h-72 overflow-auto border-t border-[var(--border-hairline)] p-3 font-mono text-[11px] whitespace-pre-wrap text-[var(--text-secondary)]">
+                      <pre className="max-h-72 overflow-auto border-t border-hairline p-3 font-mono text-micro whitespace-pre-wrap text-fg-secondary">
                         {sec.body}
                       </pre>
                     )}

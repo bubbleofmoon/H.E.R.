@@ -243,4 +243,42 @@ describe('RulesPage', () => {
     expect(alert).toHaveTextContent(/settings store unavailable/);
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
+
+  it('renders load error via Callout role="alert" with retry action', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return new Response(
+            JSON.stringify({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/rules') {
+          return new Response(JSON.stringify({ ok: false, error: 'rules backend offline' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, settings: [], conversations: [], pending: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <RulesPage />
+          <ConfirmModal />
+        </ConsoleProvider>,
+      );
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/rules backend offline/);
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
+  });
 });

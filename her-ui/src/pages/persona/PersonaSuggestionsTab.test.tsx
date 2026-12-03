@@ -194,7 +194,10 @@ describe('PersonaSuggestionsTab', () => {
     });
 
     expect(await screen.findByText('聊到夜宵时更容易偏爱热汤面。')).toBeInTheDocument();
-    expect(screen.getByText(/weekly cap reached/)).toBeInTheDocument();
+    const pausedStatus = screen.getByRole('status');
+    expect(pausedStatus).toHaveTextContent(/weekly cap reached/);
+    expect(screen.getByLabelText('自改模式 (editMode)').className).not.toContain('focus:outline-none');
+    expect(screen.getByLabelText('每周自动次数上限').className).not.toContain('focus:outline-none');
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '恢复自动' }));
@@ -315,5 +318,42 @@ describe('PersonaSuggestionsTab', () => {
       fireEvent.click(screen.getByRole('button', { name: '保存' }));
     });
     expect(screen.queryByRole('button', { name: '放弃' })).not.toBeInTheDocument();
+  });
+
+  it('renders loadError via Callout role="alert" when fetch fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return new Response(
+            JSON.stringify({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/personas/suggestions') {
+          return new Response(JSON.stringify({ ok: false, error: 'suggestions service down' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, settings: [], conversations: [], pending: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <PersonaSuggestionsTab />
+          <ConfirmModal />
+        </ConsoleProvider>,
+      );
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/suggestions service down/);
   });
 });

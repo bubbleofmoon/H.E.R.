@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useId, useMemo, useState } from 'react';
 import { CalendarClock, History, Pause, Play, Search, Trash2 } from 'lucide-react';
 import {
   ConversationStateSummary,
@@ -14,7 +14,7 @@ import {
   runScheduleAction,
 } from '../../api/system';
 import { EmptyState, SkeletonRows } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
+import { Badge, Button, Card, CardHeader, Select, SettingField, TextInput } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import {
   RuntimeZoneInfo,
@@ -70,6 +70,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
   onRefreshUpcoming,
 }) => {
   const { openConfirm, pushToast } = useConsole();
+  const fieldIdPrefix = useId();
 
   const [kindFilter, setKindFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
@@ -283,13 +284,17 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
   return (
     <div className="space-y-4">
       {createOpen && (
-        <Card className="p-4 space-y-3 text-xs">
-          <div className="font-semibold text-[var(--text-primary)]">创建定时提醒</div>
+        <Card className="space-y-3 p-4 text-compact">
+          <div className="font-semibold text-fg">创建定时提醒</div>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <label className="space-y-1">
-              <span className="block text-[var(--text-secondary)]">目标会话</span>
-              <input
+            <div className="space-y-1">
+              <label htmlFor={`${fieldIdPrefix}-rem-conv`} className="block text-fg-secondary">
+                目标会话
+              </label>
+              <TextInput
+                id={`${fieldIdPrefix}-rem-conv`}
                 type="text"
+                mono
                 list="sched-conversations"
                 value={remConv}
                 onChange={(e) => {
@@ -297,31 +302,33 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                   setRemConv(e.target.value);
                 }}
                 placeholder="group:<群号> 或 private:<QQ号>"
-                className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs"
               />
               <datalist id="sched-conversations">
                 {conversations.map((c) => (
                   <option key={c.key} value={c.key} />
                 ))}
               </datalist>
-            </label>
-            <label className="space-y-1">
-              <span className="block text-[var(--text-secondary)]">
+            </div>
+            <div className="space-y-1">
+              <label htmlFor={`${fieldIdPrefix}-rem-at`} className="block text-fg-secondary">
                 首次执行（按运行区 {zoneLabel}）
-              </span>
-              <input
+              </label>
+              <TextInput
+                id={`${fieldIdPrefix}-rem-at`}
                 type="datetime-local"
                 value={remLocalAt}
                 onChange={(e) => {
                   createGenRef.current += 1;
                   setRemLocalAt(e.target.value);
                 }}
-                className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
               />
-            </label>
-            <label className="space-y-1">
-              <span className="block text-[var(--text-secondary)]">重复规则</span>
-              <select
+            </div>
+            <div className="space-y-1">
+              <label htmlFor={`${fieldIdPrefix}-rem-repeat`} className="block text-fg-secondary">
+                重复规则
+              </label>
+              <Select
+                id={`${fieldIdPrefix}-rem-repeat`}
                 value={remRepeatKind}
                 onChange={(e) => {
                   createGenRef.current += 1;
@@ -331,17 +338,19 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                       : 'once',
                   );
                 }}
-                className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
               >
                 <option value="once">仅一次</option>
                 <option value="every">每隔 N 分钟（≥15）</option>
                 <option value="daily">每日定时</option>
-              </select>
-            </label>
+              </Select>
+            </div>
             {remRepeatKind === 'every' && (
-              <label className="space-y-1">
-                <span className="block text-[var(--text-secondary)]">间隔分钟数</span>
-                <input
+              <div className="space-y-1">
+                <label htmlFor={`${fieldIdPrefix}-rem-every`} className="block text-fg-secondary">
+                  间隔分钟数
+                </label>
+                <TextInput
+                  id={`${fieldIdPrefix}-rem-every`}
                   type="number"
                   min={15}
                   value={remEveryMinutes}
@@ -349,15 +358,17 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                     createGenRef.current += 1;
                     setRemEveryMinutes(e.target.value);
                   }}
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
                 />
-              </label>
+              </div>
             )}
             {remRepeatKind === 'daily' && (
               <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-1">
-                  <span className="block text-[var(--text-secondary)]">小时 (0-23)</span>
-                  <input
+                <div className="space-y-1">
+                  <label htmlFor={`${fieldIdPrefix}-rem-hour`} className="block text-fg-secondary">
+                    小时 (0-23)
+                  </label>
+                  <TextInput
+                    id={`${fieldIdPrefix}-rem-hour`}
                     type="number"
                     min={0}
                     max={23}
@@ -366,12 +377,14 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                       createGenRef.current += 1;
                       setRemDailyHour(e.target.value);
                     }}
-                    className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs"
                   />
-                </label>
-                <label className="space-y-1">
-                  <span className="block text-[var(--text-secondary)]">分钟 (0-59)</span>
-                  <input
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor={`${fieldIdPrefix}-rem-min`} className="block text-fg-secondary">
+                    分钟 (0-59)
+                  </label>
+                  <TextInput
+                    id={`${fieldIdPrefix}-rem-min`}
                     type="number"
                     min={0}
                     max={59}
@@ -380,17 +393,17 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                       createGenRef.current += 1;
                       setRemDailyMinute(e.target.value);
                     }}
-                    className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs"
                   />
-                </label>
+                </div>
               </div>
             )}
           </div>
-          <label className="block space-y-1">
-            <span className="block text-[var(--text-secondary)]">
+          <div className="block space-y-1">
+            <label htmlFor={`${fieldIdPrefix}-rem-text`} className="block text-fg-secondary">
               提醒内容（{unicodeScalarLength(remText.trim())} / 500 Unicode 字符）
-            </span>
-            <input
+            </label>
+            <TextInput
+              id={`${fieldIdPrefix}-rem-text`}
               type="text"
               value={remText}
               onChange={(e) => {
@@ -398,9 +411,8 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                 setRemText(e.target.value);
               }}
               placeholder="输入到期时投递给 HER 的提醒事项…"
-              className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
             />
-          </label>
+          </div>
           <div className="flex justify-end gap-2">
             <Button size="sm" variant="ghost" onClick={() => setCreateOpen(false)}>
               取消
@@ -418,41 +430,41 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
       )}
 
       {editingEntry && (
-        <Card className="border-blue-300 bg-[var(--accent-soft)]/30 p-4 space-y-3 text-xs dark:border-blue-900">
-          <div className="font-semibold text-[var(--text-primary)]">
+        <Card className="space-y-3 border-accent-border bg-accent-soft/30 p-4 text-compact">
+          <div className="font-semibold text-fg">
             编辑日程：{editingEntry.id}
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             {editingEntry.kind === 'reminder' && (
-              <label className="space-y-1">
-                <span className="block text-[var(--text-secondary)]">
+              <div className="space-y-1">
+                <label htmlFor={`${fieldIdPrefix}-edit-text`} className="block text-fg-secondary">
                   提醒文本（{unicodeScalarLength(editText.trim())} / 500）
-                </span>
-                <input
+                </label>
+                <TextInput
+                  id={`${fieldIdPrefix}-edit-text`}
                   type="text"
                   value={editText}
                   onChange={(e) => {
                     editGenRef.current += 1;
                     setEditText(e.target.value);
                   }}
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
                 />
-              </label>
+              </div>
             )}
-            <label className="space-y-1">
-              <span className="block text-[var(--text-secondary)]">
+            <div className="space-y-1">
+              <label htmlFor={`${fieldIdPrefix}-edit-at`} className="block text-fg-secondary">
                 新触发时间（按运行区 {zoneLabel}）
-              </span>
-              <input
+              </label>
+              <TextInput
+                id={`${fieldIdPrefix}-edit-at`}
                 type="datetime-local"
                 value={editLocalAt}
                 onChange={(e) => {
                   editGenRef.current += 1;
                   setEditLocalAt(e.target.value);
                 }}
-                className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
               />
-            </label>
+            </div>
           </div>
           <div className="flex justify-end gap-2">
             <Button size="sm" variant="ghost" onClick={() => setEditingEntry(null)}>
@@ -466,8 +478,8 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
       )}
 
       <Card>
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-2.5">
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-1.5 text-compact">
             {[
               ['all', '全部'],
               ['job', '系统任务'],
@@ -481,40 +493,42 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                 key={id}
                 type="button"
                 onClick={() => setKindFilter(id)}
-                className={`rounded-md px-2.5 py-1 text-xs ${
+                className={`rounded-md px-2.5 py-1 text-compact ${
                   kindFilter === id
-                    ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                    ? 'bg-accent-soft font-medium text-accent-fg'
+                    : 'text-fg-secondary hover:bg-hover'
                 }`}
               >
                 {label}
               </button>
             ))}
           </div>
-          <label className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
-            <input
+          <div className="relative w-full sm:w-64">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-muted" />
+            <TextInput
+              controlSize="sm"
               type="search"
+              aria-label="搜索日程 ID、会话或动作"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="搜索日程 ID、会话或动作…"
-              className="h-7.5 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] pl-8 pr-2.5 text-xs"
+              className="pl-8"
             />
-          </label>
+          </div>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+          <table className="w-full border-collapse text-left text-compact">
+            <thead className="border-b border-hairline bg-subtle text-fg-muted">
               <tr>
                 <th className="px-4 py-2.5 font-medium">ID / 类别</th>
                 <th className="px-3 py-2.5 font-medium">创建方 / 会话</th>
                 <th className="px-3 py-2.5 font-medium">内容 / 动作</th>
                 <th className="px-3 py-2.5 font-medium">下次执行 ({zoneLabel}) / 重复</th>
                 <th className="px-3 py-2.5 font-medium">状态 / 上次结果</th>
-                <th className="px-4 py-2.5 font-medium text-right">操作</th>
+                <th className="px-4 py-2.5 text-right font-medium">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border-hairline)]">
+            <tbody className="divide-y divide-hairline">
               {loading && entries.length === 0 ? (
                 <SkeletonRows rows={4} cols={6} />
               ) : entries.length === 0 ? (
@@ -554,12 +568,12 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                 </tr>
               ) : (
                 filteredEntries.map((entry) => (
-                  <tr key={entry.id}>
+                  <tr key={entry.id} className="hover:bg-hover/60">
                     <td className="px-4 py-2.5">
-                      <div className="font-mono font-medium text-[var(--text-primary)]">
+                      <div className="font-mono font-medium text-fg">
                         {entry.id}
                       </div>
-                      <div className="text-[11px] text-[var(--text-muted)]">
+                      <div className="text-micro text-fg-muted">
                         {KIND_LABELS[entry.kind] || entry.kind}
                       </div>
                     </td>
@@ -567,24 +581,24 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                       <Badge tone={entry.creator === 'her' ? 'accent' : 'neutral'}>
                         {entry.creator === 'her' ? 'HER' : entry.creator}
                       </Badge>
-                      <div className="mt-1 font-mono text-[11px] text-[var(--text-secondary)]">
+                      <div className="mt-1 font-mono text-micro text-fg-secondary">
                         {entry.conversation || '全局'}
                       </div>
                       {(entry.targetName || entry.targetUserId) && (
-                        <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        <div className="mt-0.5 text-micro text-fg-muted">
                           @{entry.targetName || entry.targetUserId}
                           {entry.targetName && entry.targetUserId ? ` (${entry.targetUserId})` : ''}
                         </div>
                       )}
                     </td>
-                    <td className="max-w-xs px-3 py-2.5 text-[var(--text-primary)] break-all">
+                    <td className="max-w-xs break-all px-3 py-2.5 text-fg">
                       {entry.action}
                     </td>
-                    <td className="px-3 py-2.5 text-[11px]">
-                      <div className="tabular-nums text-[var(--text-primary)]">
+                    <td className="px-3 py-2.5 text-micro">
+                      <div className="tabular-nums text-fg">
                         {formatRuntimeTime(entry.nextRunAt, timeZone)}
                       </div>
-                      <div className="text-[var(--text-muted)]">{entry.repeat}</div>
+                      <div className="text-fg-muted">{entry.repeat}</div>
                     </td>
                     <td className="px-3 py-2.5">
                       <Badge
@@ -599,7 +613,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
                         {entry.status}
                       </Badge>
                       {entry.lastResult && (
-                        <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                        <div className="mt-1 text-micro text-fg-muted">
                           {entry.lastResult.summary}
                         </div>
                       )}
@@ -695,26 +709,26 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
           <CardHeader
             title={
               <span className="inline-flex items-center gap-1.5">
-                <History className="h-4 w-4 text-[var(--text-secondary)]" />
+                <History className="h-4 w-4 text-fg-secondary" />
                 近期提醒历史 ({zoneLabel})
               </span>
             }
             subtitle="已触发提醒与迟到情况摘要"
           />
-          <div className="max-h-72 overflow-y-auto divide-y divide-[var(--border-hairline)] text-xs">
+          <div className="max-h-72 divide-y divide-hairline overflow-y-auto text-compact">
             {history.length === 0 ? (
-              <div className="px-4 py-6 text-center text-[var(--text-muted)]">暂无提醒执行历史</div>
+              <div className="px-4 py-6 text-center text-fg-muted">暂无提醒执行历史</div>
             ) : (
               history.map((h, i) => (
-                <div key={`${h.id}-${h.at}-${i}`} className="px-4 py-2.5 space-y-1">
+                <div key={`${h.id}-${h.at}-${i}`} className="space-y-1 px-4 py-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[var(--text-primary)]">{h.conversation}</span>
-                    <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
+                    <span className="font-mono text-fg">{h.conversation}</span>
+                    <span className="tabular-nums text-micro text-fg-muted">
                       {formatRuntimeTime(h.at, timeZone)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[var(--text-secondary)] break-all">{h.summary}</span>
+                    <span className="break-all text-fg-secondary">{h.summary}</span>
                     {h.late && <Badge tone="warn">延迟触发</Badge>}
                   </div>
                 </div>
@@ -727,7 +741,7 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
           <CardHeader
             title={
               <span className="inline-flex items-center gap-1.5">
-                <CalendarClock className="h-4 w-4 text-[var(--accent)]" />
+                <CalendarClock className="h-4 w-4 text-accent-fg" />
                 日程与时区实时设置
               </span>
             }
@@ -735,12 +749,12 @@ export const UpcomingScheduleTab: React.FC<UpcomingScheduleTabProps> = ({
           />
           <div className="space-y-4 p-4">
             {scheduleSettings.length === 0 ? (
-              <div className="text-xs text-[var(--text-muted)]">未加载到 schedule 设置项</div>
+              <div className="text-compact text-fg-muted">未加载到 schedule 设置项</div>
             ) : (
               scheduleSettings.map((setting) => (
                 <div
                   key={setting.key}
-                  className="rounded border border-[var(--border-hairline)] p-3"
+                  className="rounded-md border border-hairline p-3"
                 >
                   <SettingField
                     setting={setting}

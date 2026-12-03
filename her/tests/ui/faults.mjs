@@ -478,6 +478,198 @@ export async function runFaultSuite({
           await dialog.waitFor({ state: 'hidden', timeout: 5000 });
         });
 
+      await runCheck(results, page, watcher, 'overlay-stacking-order',
+        'Overlays follow drawer < palette < modal < toast z-index ladder and hit-test above scrims', async () => {
+          const quietCard = page.locator('[data-setting-key="reply.wakeQuietMs"]').first();
+          await quietCard.getByRole('button', { name: '详情抽屉' }).click();
+          const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
+          await drawer.waitFor({ state: 'visible', timeout: 5000 });
+          const zDrawer = await drawer.evaluate(el => Number(getComputedStyle(el).zIndex));
+          assert.equal(zDrawer, 30, `Expected InspectorDrawer z-index 30, got ${zDrawer}`);
+
+          const drawerBox = await drawer.boundingBox();
+          assert(drawerBox, 'Missing boundingBox for InspectorDrawer');
+          const resetButtons = page.locator('main [data-setting-key]').getByRole('button', { name: '恢复默认' });
+          const resetCount = await resetButtons.count();
+          let pickedReset = null;
+          for (let i = 0; i < resetCount; i += 1) {
+            const candidate = resetButtons.nth(i);
+            const box = await candidate.boundingBox();
+            if (box && box.width > 0 && box.height > 0 && box.x + box.width < drawerBox.x - 4) {
+              pickedReset = candidate;
+              break;
+            }
+          }
+          assert(pickedReset, 'No visible 恢复默认 button found outside InspectorDrawer');
+          await pickedReset.scrollIntoViewIfNeeded();
+
+          await drawer.locator('input[type="number"]').first().fill('3009');
+          const drawerSaveBtn = drawer.getByRole('button', { name: '保存', exact: true });
+          await page.waitForFunction(btn => !btn.disabled, await drawerSaveBtn.elementHandle(), { timeout: 5000 });
+          await Promise.all([
+            page.waitForResponse(res => res.request().method() === 'POST'
+              && new URL(res.url()).pathname === '/api/settings/set' && res.status() === 200),
+            drawerSaveBtn.click(),
+          ]);
+          await drawer.getByText('与服务端同步').waitFor({ state: 'visible', timeout: 5000 });
+
+          const toastHost = page.locator('[aria-live="polite"]').first();
+          await toastHost.waitFor({ state: 'visible', timeout: 5000 });
+          const toastCard = toastHost.locator('[role="status"], [role="alert"]').first();
+          await toastCard.waitFor({ state: 'visible', timeout: 5000 });
+          const zToast = await toastHost.evaluate(el => Number(getComputedStyle(el).zIndex));
+          assert.equal(zToast, 70, `Expected ToastHost z-index 70, got ${zToast}`);
+
+          await pickedReset.click();
+
+          const modalDialog = page.locator('[role="dialog"]:not([aria-label="全局命令搜索"])').first();
+          await modalDialog.waitFor({ state: 'visible', timeout: 5000 });
+          const zModal = await modalDialog.evaluate(el => Number(getComputedStyle(el).zIndex));
+          assert.equal(zModal, 60, `Expected ConfirmModal z-index 60, got ${zModal}`);
+
+          await toastCard.waitFor({ state: 'visible', timeout: 5000 });
+          const toastBox = await toastCard.boundingBox();
+          assert(toastBox, 'Missing boundingBox for ToastCard');
+          const toastHit = await page.evaluate(({ x, y }) => {
+            const hit = document.elementFromPoint(x, y);
+            const hostEl = document.querySelector('[aria-live="polite"]');
+            const modalEl = document.querySelector('[role="dialog"]:not([aria-label="全局命令搜索"])');
+            const drawerEl = document.querySelector('aside[aria-label="右侧详情检视抽屉"]');
+            return {
+              inToast: Boolean(hit && hostEl && hostEl.contains(hit)),
+              inModal: Boolean(hit && modalEl && modalEl.contains(hit)),
+              inDrawer: Boolean(hit && drawerEl && drawerEl.contains(hit)),
+            };
+          }, { x: toastBox.x + toastBox.width / 2, y: toastBox.y + toastBox.height / 2 });
+          assert.equal(toastHit.inToast, true, 'elementFromPoint at ToastCard center did not hit ToastHost');
+          assert.equal(toastHit.inModal, false, 'elementFromPoint at ToastCard center hit ConfirmModal');
+          assert.equal(toastHit.inDrawer, false, 'elementFromPoint at ToastCard center hit InspectorDrawer');
+
+          await page.keyboard.press('Control+k');
+          const paletteDialog = page.getByRole('dialog', { name: '全局命令搜索' });
+          await paletteDialog.waitFor({ state: 'visible', timeout: 5000 });
+          const zPalette = await paletteDialog.evaluate(el => Number(getComputedStyle(el).zIndex));
+          assert.equal(zPalette, 50, `Expected CommandPalette z-index 50, got ${zPalette}`);
+          assert(
+            zToast > zModal && zModal > zPalette && zPalette > zDrawer,
+            `Expected zToast (${zToast}) > zModal (${zModal}) > zPalette (${zPalette}) > zDrawer (${zDrawer})`,
+          );
+
+          const modalPanel = modalDialog.locator('div.relative').first();
+          const modalPanelBox = await modalPanel.boundingBox();
+          assert(modalPanelBox, 'Missing boundingBox for ConfirmModal panel');
+          const modalHit = await page.evaluate(({ x, y }) => {
+            const hit = document.elementFromPoint(x, y);
+            const modalEl = document.querySelector('[role="dialog"]:not([aria-label="全局命令搜索"])');
+            const paletteEl = document.querySelector('[role="dialog"][aria-label="全局命令搜索"]');
+            const drawerEl = document.querySelector('aside[aria-label="右侧详情检视抽屉"]');
+            return {
+              inModal: Boolean(hit && modalEl && modalEl.contains(hit)),
+              inPalette: Boolean(hit && paletteEl && paletteEl.contains(hit)),
+              inDrawer: Boolean(hit && drawerEl && drawerEl.contains(hit)),
+            };
+          }, { x: modalPanelBox.x + modalPanelBox.width / 2, y: modalPanelBox.y + modalPanelBox.height / 2 });
+          assert.equal(modalHit.inModal, true, 'elementFromPoint at ConfirmModal center did not hit modal');
+          assert.equal(modalHit.inPalette, false, 'elementFromPoint at ConfirmModal center hit CommandPalette');
+          assert.equal(modalHit.inDrawer, false, 'elementFromPoint at ConfirmModal center hit drawer');
+
+          await modalDialog.getByRole('button', { name: '取消' }).click();
+          await modalDialog.waitFor({ state: 'hidden', timeout: 5000 });
+          await page.keyboard.press('Escape');
+          await paletteDialog.waitFor({ state: 'hidden', timeout: 5000 });
+          await drawer.getByRole('button', { name: '关闭抽屉' }).click();
+          await drawer.waitFor({ state: 'hidden', timeout: 5000 });
+          await fixture.api('/api/settings/reset', { setting: 'reply.wakeQuietMs' });
+        });
+
+      await runCheck(results, page, watcher, 'input-focus-visible',
+        'Keyboard Tab activates :focus-visible ring on input, select, textarea and distinguishes invalid focus color', async () => {
+          const readFocusState = () => page.evaluate(() => {
+            const el = document.activeElement;
+            if (!el) return null;
+            const style = getComputedStyle(el);
+            return {
+              tagName: el.tagName,
+              type: el.getAttribute('type'),
+              ariaInvalid: el.getAttribute('aria-invalid'),
+              focusVisible: el.matches(':focus-visible'),
+              outlineStyle: style.outlineStyle,
+              outlineWidth: parseFloat(style.outlineWidth || '0'),
+              outlineColor: style.outlineColor,
+              boxShadow: style.boxShadow,
+            };
+          });
+
+          const assertVisibleFocus = (state, label) => {
+            assert(state, `Missing activeElement for ${label}`);
+            assert.equal(state.focusVisible, true, `Expected :focus-visible on ${label}`);
+            const hasOutline = state.outlineStyle !== 'none' && state.outlineWidth >= 2;
+            const hasShadow = state.boxShadow && state.boxShadow !== 'none';
+            assert(
+              hasOutline || hasShadow,
+              `Expected visible focus indicator on ${label}, got outline=${state.outlineStyle} ${state.outlineWidth}px, boxShadow=${state.boxShadow}`,
+            );
+          };
+
+          // 1. Text input via Tab from preceding 恢复默认 button
+          const modelCard = page.locator('[data-setting-key="harness.model"]').first();
+          const modelResetBtn = modelCard.getByRole('button', { name: '恢复默认' });
+          await modelResetBtn.scrollIntoViewIfNeeded();
+          await modelResetBtn.focus();
+          await page.keyboard.press('Tab');
+          const textFocus = await readFocusState();
+          assert.equal(textFocus?.tagName, 'INPUT', 'Tab did not land on harness.model text input');
+          assertVisibleFocus(textFocus, 'text input');
+
+          // 2. Select control via Tab from preceding 恢复默认 button
+          const selectCard = page.locator('main [data-setting-key]').filter({ has: page.locator('select') }).first();
+          const selectResetBtn = selectCard.getByRole('button', { name: '恢复默认' });
+          await selectResetBtn.scrollIntoViewIfNeeded();
+          await selectResetBtn.focus();
+          await page.keyboard.press('Tab');
+          const selectFocus = await readFocusState();
+          assert.equal(selectFocus?.tagName, 'SELECT', 'Tab did not land on SettingField select');
+          assertVisibleFocus(selectFocus, 'select');
+
+          // 3. Textarea via Tab from preceding 恢复默认 button
+          const routesCard = page.locator('[data-setting-key="harness.routes"]').first();
+          const routesResetBtn = routesCard.getByRole('button', { name: '恢复默认' });
+          await routesResetBtn.scrollIntoViewIfNeeded();
+          await routesResetBtn.focus();
+          await page.keyboard.press('Tab');
+          const textareaFocus = await readFocusState();
+          assert.equal(textareaFocus?.tagName, 'TEXTAREA', 'Tab did not land on harness.routes textarea');
+          assertVisibleFocus(textareaFocus, 'textarea');
+
+          // 4. Number input valid vs invalid (aria-invalid="true") focus color comparison
+          const quietCard = page.locator('[data-setting-key="reply.wakeQuietMs"]').first();
+          const quietResetBtn = quietCard.getByRole('button', { name: '恢复默认' });
+          const quietInput = quietCard.locator('input[type="number"]').first();
+          await quietResetBtn.scrollIntoViewIfNeeded();
+          await quietResetBtn.focus();
+          await page.keyboard.press('Tab');
+          const validNumFocus = await readFocusState();
+          assert.equal(validNumFocus?.tagName, 'INPUT', 'Tab did not land on reply.wakeQuietMs number input');
+          assertVisibleFocus(validNumFocus, 'valid number input');
+
+          await quietInput.fill('0');
+          assert.equal(await quietInput.getAttribute('aria-invalid'), 'true');
+          await quietResetBtn.focus();
+          await page.keyboard.press('Tab');
+          const invalidNumFocus = await readFocusState();
+          assert.equal(invalidNumFocus?.tagName, 'INPUT', 'Tab did not land on invalid number input');
+          assert.equal(invalidNumFocus?.ariaInvalid, 'true');
+          assertVisibleFocus(invalidNumFocus, 'invalid number input');
+          assert.notEqual(
+            invalidNumFocus.outlineColor,
+            validNumFocus.outlineColor,
+            `Expected invalid outlineColor (${invalidNumFocus.outlineColor}) to differ from valid (${validNumFocus.outlineColor})`,
+          );
+
+          await page.getByRole('button', { name: '放弃', exact: true }).click();
+          await page.locator('div.fixed.bottom-0').filter({ hasText: '放弃' }).waitFor({ state: 'hidden', timeout: 5000 });
+        });
+
       await runCheck(results, page, watcher, 'mid-edit-401-expiry',
         'HTTP 401 during settings save redirects to /login?next=... with expiry notice and 0 pageerror', async () => {
           await openPage(page, canonical, '/settings', pages.settings);

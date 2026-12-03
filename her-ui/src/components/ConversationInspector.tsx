@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, Check, Edit3, Eye, History, RefreshCw, Trash2, X, Zap } from 'lucide-react';
 import {
   ConversationStateDetail,
@@ -36,7 +36,17 @@ import {
   updateLightMemory,
   wakeConversation,
 } from '../api/run';
-import { Badge, Button, Card, Tabs } from './Primitives';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  IconButton,
+  Select,
+  Tabs,
+  TextInput,
+  Textarea,
+} from './Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { useLatestCallback } from '../utils/herHelpers';
 
@@ -55,6 +65,9 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 }) => {
   const { setInspector, setInspectorDirty, openConfirm, pushToast, refreshLiveData } =
     useConsole();
+  const promptInputId = useId();
+  const personaSelectId = useId();
+  const routeSelectId = useId();
 
   const [tab, setTab] = useState<'interact' | 'recovery' | 'settings'>('interact');
   const [loading, setLoading] = useState(true);
@@ -741,7 +754,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="border-b border-[var(--border-hairline)] px-4 pt-2">
+      <div className="border-b border-hairline px-4 pt-2">
         <Tabs
           tabs={[
             { id: 'interact', label: '互动与状态' },
@@ -754,48 +767,48 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
         />
       </div>
 
-      <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
+      <div className="flex-1 space-y-4 overflow-y-auto p-4 text-compact">
         {loading && !stateDetail ? (
-          <div className="py-6 text-center text-[var(--text-muted)]">读取会话详情中…</div>
+          <div className="py-6 text-center text-fg-muted">读取会话详情中…</div>
         ) : null}
 
         {loadNotice && (
-          <div className="rounded border border-amber-300 bg-[var(--warn-soft)]/50 px-3 py-2 text-[11px] text-[var(--warn)] dark:border-amber-900">
+          <Callout tone="warn" role="status" compact>
             {loadNotice}
-          </div>
+          </Callout>
         )}
 
         {tab === 'interact' && (
           <>
             <Card className="p-3 space-y-2.5">
               <div className="flex items-center justify-between">
-                <div className="font-semibold text-[var(--text-primary)]">唤醒状态与控制</div>
+                <div className="font-semibold text-fg">唤醒状态与控制</div>
                 <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleWakeNow()}>
                   <Zap className="h-3.5 w-3.5" />
                   立即唤醒
                 </Button>
               </div>
-              <dl className="grid grid-cols-2 gap-2 text-[11px]">
+              <dl className="grid grid-cols-2 gap-2 text-micro">
                 <div>
-                  <dt className="text-[var(--text-muted)]">唤醒模式</dt>
-                  <dd className="font-medium text-[var(--text-primary)]">
+                  <dt className="text-fg-muted">唤醒模式</dt>
+                  <dd className="font-medium text-fg">
                     {stateDetail?.wakeConfig?.mode || '默认'}
                     {stateDetail?.wakeConfig?.infinite ? '（无限休眠）' : ''}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-[var(--text-muted)]">未读 / 最近 / 未回应唤醒</dt>
-                  <dd className="tabular-nums text-[var(--text-primary)]">
+                  <dt className="text-fg-muted">未读 / 最近 / 未回应唤醒</dt>
+                  <dd className="tabular-nums text-fg">
                     {stateDetail?.unreadCount ?? 0} / {stateDetail?.recentCount ?? 0} /{' '}
                     {stateDetail?.wakeConfig?.noActionCount ?? 0}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-[var(--text-muted)]">上次唤醒原因</dt>
+                  <dt className="text-fg-muted">上次唤醒原因</dt>
                   <dd className="truncate font-mono">{stateDetail?.lastWakeReason || '—'}</dd>
                 </div>
                 <div>
-                  <dt className="text-[var(--text-muted)]">下次预计唤醒</dt>
+                  <dt className="text-fg-muted">下次预计唤醒</dt>
                   <dd className="truncate font-mono">{stateDetail?.wakeConfig?.sleepUntil || '—'}</dd>
                 </div>
               </dl>
@@ -803,7 +816,9 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="font-semibold text-[var(--text-primary)]">首轮初始提示词</span>
+                <label htmlFor={promptInputId} className="font-semibold text-fg">
+                  首轮初始提示词
+                </label>
                 {initialPromptDraft && (
                   <Button
                     size="sm"
@@ -817,7 +832,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                   </Button>
                 )}
               </div>
-              <textarea
+              <Textarea
+                id={promptInputId}
                 rows={4}
                 value={initialPromptDraft}
                 onChange={(e) => {
@@ -825,13 +841,12 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                   setInitialPromptDraft(e.target.value);
                 }}
                 placeholder="为该会话下一次新建立时注入一次性引导说明…"
-                className="w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               />
             </div>
 
             <Card className="p-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-[var(--text-primary)]">
+                <span className="font-semibold text-fg">
                   轻记忆（话题 / 想法 / 成员印象）
                 </span>
                 <div className="flex items-center gap-1">
@@ -846,39 +861,44 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
               </div>
               <div className="space-y-1.5">
                 <div className="flex gap-1.5">
-                  <select
-                    aria-label="轻记忆分类"
-                    value={memCategory}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setMemCategory(
-                        val === 'pendingThought' || val === 'memberImpression' ? val : 'activeTopic',
-                      );
-                    }}
-                    className="h-8 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)] focus:outline-none"
-                  >
-                    <option value="activeTopic">活跃话题</option>
-                    <option value="pendingThought">待表达想法</option>
-                    <option value="memberImpression">成员印象</option>
-                  </select>
+                  <div className="w-28 shrink-0">
+                    <Select
+                      aria-label="轻记忆分类"
+                      value={memCategory}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setMemCategory(
+                          val === 'pendingThought' || val === 'memberImpression' ? val : 'activeTopic',
+                        );
+                      }}
+                    >
+                      <option value="activeTopic">活跃话题</option>
+                      <option value="pendingThought">待表达想法</option>
+                      <option value="memberImpression">成员印象</option>
+                    </Select>
+                  </div>
                   {memCategory === 'memberImpression' && (
-                    <input
-                      type="text"
-                      value={memTargetInput}
-                      onChange={(e) => setMemTargetInput(e.target.value)}
-                      placeholder="群友名…"
-                      className="h-8 w-24 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)] focus:outline-none"
-                    />
+                    <div className="w-24 shrink-0">
+                      <TextInput
+                        type="text"
+                        aria-label="群友名"
+                        value={memTargetInput}
+                        onChange={(e) => setMemTargetInput(e.target.value)}
+                        placeholder="群友名…"
+                      />
+                    </div>
                   )}
-                  <input
-                    type="text"
-                    value={memInput}
-                    onChange={(e) => setMemInput(e.target.value)}
-                    placeholder={
-                      memCategory === 'memberImpression' ? '输入印象特征…' : '追加轻记忆内容…'
-                    }
-                    className="h-8 min-w-0 flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none"
-                  />
+                  <div className="min-w-0 flex-1">
+                    <TextInput
+                      type="text"
+                      aria-label={memCategory === 'memberImpression' ? '印象特征' : '轻记忆内容'}
+                      value={memInput}
+                      onChange={(e) => setMemInput(e.target.value)}
+                      placeholder={
+                        memCategory === 'memberImpression' ? '输入印象特征…' : '追加轻记忆内容…'
+                      }
+                    />
+                  </div>
                   <Button
                     size="sm"
                     variant="secondary"
@@ -891,8 +911,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
               </div>
 
               {editingMemory && (
-                <div className="space-y-2 rounded border border-[var(--accent)]/40 bg-[var(--accent-soft)]/30 p-2.5">
-                  <div className="font-medium text-[var(--text-primary)]">
+                <div className="space-y-2 rounded-md border border-accent-border bg-accent-soft/45 p-2.5">
+                  <div className="font-medium text-fg">
                     编辑{' '}
                     {editingMemory.category === 'activeTopic'
                       ? '活跃话题'
@@ -901,18 +921,25 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                         : `成员印象 (${editingMemory.keyOrOldContent})`}
                   </div>
                   {editingMemory.category === 'memberImpression' && (
-                    <input
+                    <TextInput
+                      controlSize="sm"
                       type="text"
+                      aria-label="群友名称"
                       value={editingMemory.targetDraft}
                       onChange={(e) =>
                         setEditingMemory({ ...editingMemory, targetDraft: e.target.value })
                       }
                       placeholder="群友名称"
-                      className="h-7 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
                     />
                   )}
-                  <input
+                  <TextInput
+                    controlSize="sm"
                     type="text"
+                    aria-label={
+                      editingMemory.category === 'memberImpression'
+                        ? '特征标签'
+                        : '正文内容'
+                    }
                     value={editingMemory.contentDraft}
                     onChange={(e) =>
                       setEditingMemory({ ...editingMemory, contentDraft: e.target.value })
@@ -922,11 +949,14 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                         ? '特征标签（逗号/顿号分隔）'
                         : '正文内容'
                     }
-                    className="h-7 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
                   />
                   {editingMemory.category !== 'memberImpression' && (
-                    <input
+                    <TextInput
+                      controlSize="sm"
                       type="text"
+                      aria-label={
+                        editingMemory.category === 'activeTopic' ? '待跟进问题' : '触发动机'
+                      }
                       value={editingMemory.extraDraft}
                       onChange={(e) =>
                         setEditingMemory({ ...editingMemory, extraDraft: e.target.value })
@@ -934,7 +964,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                       placeholder={
                         editingMemory.category === 'activeTopic' ? '待跟进问题（可选）' : '触发动机（可选）'
                       }
-                      className="h-7 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
                     />
                   )}
                   <div className="flex justify-end gap-1.5">
@@ -959,7 +988,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                 {lightMemory?.raw.activeTopics.map((topic, i) => (
                   <div
                     key={`topic-${i}`}
-                    className="flex items-start justify-between gap-2 rounded bg-[var(--bg-subtle)]/60 px-2.5 py-1.5"
+                    className="flex items-start justify-between gap-2 rounded-md bg-subtle/60 px-2.5 py-1.5"
                   >
                     <div className="min-w-0">
                       <Badge tone="accent" className="mr-1.5">
@@ -967,15 +996,17 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                       </Badge>
                       <span className="break-all">{topic.text}</span>
                       {topic.pendingQuestion && (
-                        <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        <div className="mt-0.5 text-micro text-fg-muted">
                           待问：{topic.pendingQuestion}
                         </div>
                       )}
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
                         disabled={busy}
+                        label="编辑话题"
                         onClick={() =>
                           setEditingMemory({
                             category: 'activeTopic',
@@ -985,16 +1016,15 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                             extraDraft: topic.pendingQuestion || '',
                           })
                         }
-                        className="text-[var(--text-muted)] hover:text-[var(--accent)] disabled:opacity-45"
-                        aria-label="编辑话题"
+                        className="text-fg-muted hover:text-accent-fg"
                       >
                         <Edit3 className="h-3 w-3" />
-                      </button>
+                      </IconButton>
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => handleRemoveMemory('activeTopic', topic.text)}
-                        className="text-[var(--text-muted)] hover:text-[var(--danger)] disabled:opacity-45"
+                        className="rounded-sm px-1 text-micro text-fg-muted hover:text-danger-fg disabled:opacity-45"
                       >
                         移除
                       </button>
@@ -1004,7 +1034,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                 {lightMemory?.raw.pendingThoughts.map((thought, i) => (
                   <div
                     key={`thought-${i}`}
-                    className="flex items-start justify-between gap-2 rounded bg-[var(--bg-subtle)]/60 px-2.5 py-1.5"
+                    className="flex items-start justify-between gap-2 rounded-md bg-subtle/60 px-2.5 py-1.5"
                   >
                     <div className="min-w-0">
                       <Badge tone="neutral" className="mr-1.5">
@@ -1012,15 +1042,17 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                       </Badge>
                       <span className="break-all">{thought.text}</span>
                       {thought.motivation && (
-                        <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        <div className="mt-0.5 text-micro text-fg-muted">
                           动机：{thought.motivation}
                         </div>
                       )}
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
                         disabled={busy}
+                        label="编辑想法"
                         onClick={() =>
                           setEditingMemory({
                             category: 'pendingThought',
@@ -1030,16 +1062,15 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                             extraDraft: thought.motivation || '',
                           })
                         }
-                        className="text-[var(--text-muted)] hover:text-[var(--accent)] disabled:opacity-45"
-                        aria-label="编辑想法"
+                        className="text-fg-muted hover:text-accent-fg"
                       >
                         <Edit3 className="h-3 w-3" />
-                      </button>
+                      </IconButton>
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => handleRemoveMemory('pendingThought', thought.text)}
-                        className="text-[var(--text-muted)] hover:text-[var(--danger)] disabled:opacity-45"
+                        className="rounded-sm px-1 text-micro text-fg-muted hover:text-danger-fg disabled:opacity-45"
                       >
                         移除
                       </button>
@@ -1049,26 +1080,28 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                 {impressionEntries.map(([memberName, info]) => (
                   <div
                     key={`impression-${memberName}`}
-                    className="flex items-start justify-between gap-2 rounded bg-[var(--bg-subtle)]/60 px-2.5 py-1.5"
+                    className="flex items-start justify-between gap-2 rounded-md bg-subtle/60 px-2.5 py-1.5"
                   >
                     <div className="min-w-0">
                       <Badge tone="warn" className="mr-1.5">
                         印象
                       </Badge>
-                      <span className="font-medium text-[var(--text-primary)]">{memberName}</span>
-                      <span className="ml-1.5 text-[var(--text-secondary)]">
+                      <span className="font-medium text-fg">{memberName}</span>
+                      <span className="ml-1.5 text-fg-secondary">
                         {info.traits && info.traits.length > 0 ? info.traits.join('、') : '暂无标签'}
                       </span>
                       {typeof info.interactionCount === 'number' && (
-                        <span className="ml-1.5 text-[11px] text-[var(--text-muted)]">
+                        <span className="ml-1.5 text-micro text-fg-muted">
                           ({info.interactionCount} 次互动)
                         </span>
                       )}
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
                         disabled={busy}
+                        label="编辑印象"
                         onClick={() =>
                           setEditingMemory({
                             category: 'memberImpression',
@@ -1078,16 +1111,15 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                             extraDraft: '',
                           })
                         }
-                        className="text-[var(--text-muted)] hover:text-[var(--accent)] disabled:opacity-45"
-                        aria-label="编辑印象"
+                        className="text-fg-muted hover:text-accent-fg"
                       >
                         <Edit3 className="h-3 w-3" />
-                      </button>
+                      </IconButton>
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => handleRemoveMemory('memberImpression', memberName)}
-                        className="text-[var(--text-muted)] hover:text-[var(--danger)] disabled:opacity-45"
+                        className="rounded-sm px-1 text-micro text-fg-muted hover:text-danger-fg disabled:opacity-45"
                       >
                         移除
                       </button>
@@ -1095,7 +1127,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                   </div>
                 ))}
                 {totalMemoryCount === 0 && (
-                  <div className="text-[11px] text-[var(--text-muted)]">暂无轻记忆条目</div>
+                  <div className="text-micro text-fg-muted">暂无轻记忆条目</div>
                 )}
               </div>
             </Card>
@@ -1106,27 +1138,27 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
           <>
             <Card className="p-3 space-y-2">
               <div className="flex items-center justify-between">
-                <div className="font-semibold text-[var(--text-primary)]">底层会话映射</div>
+                <div className="font-semibold text-fg">底层会话映射</div>
                 <Button size="sm" variant="secondary" disabled={busy} onClick={handleResetSession}>
                   <RefreshCw className="h-3.5 w-3.5" />
                   重置会话映射
                 </Button>
               </div>
-              <div className="font-mono text-[11px] text-[var(--text-secondary)] break-all">
+              <div className="font-mono text-micro text-fg-secondary break-all">
                 {sessionId || '当前无历史会话映射（由 Harness 托管）'}
               </div>
             </Card>
 
             <Card className="p-3 space-y-2">
-              <div className="font-semibold text-[var(--text-primary)]">近期与暂停轮次</div>
+              <div className="font-semibold text-fg">近期与暂停轮次</div>
               {turns.length === 0 ? (
-                <div className="text-[11px] text-[var(--text-muted)]">暂无轮次记录</div>
+                <div className="text-micro text-fg-muted">暂无轮次记录</div>
               ) : (
                 <div className="space-y-2">
                   {turns.map((turn) => (
                     <div
                       key={turn.turnId}
-                      className="rounded border border-[var(--border-hairline)] p-2.5 space-y-1.5"
+                      className="rounded-md border border-hairline p-2.5 space-y-1.5"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono font-medium">
@@ -1137,12 +1169,12 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                         </Badge>
                       </div>
                       {turn.pauseDetail && (
-                        <div className="text-[11px] text-[var(--warn)] break-all">
+                        <div className="text-micro text-warn-fg break-all">
                           {turn.pauseDetail}
                         </div>
                       )}
                       {turn.sends && turn.sends.length > 0 && (
-                        <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                        <div className="text-micro text-fg-muted tabular-nums">
                           {turn.sends.map((s) => (
                             <span key={s.batchId} className="mr-2">
                               批次 {s.batchId.slice(0, 8)} 已发 {s.sent}/{s.total}
@@ -1184,7 +1216,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
             <Card className="p-3 space-y-2">
               <div className="flex items-center justify-between">
-                <span className="font-semibold text-[var(--text-primary)]">入站消息缺口</span>
+                <span className="font-semibold text-fg">入站消息缺口</span>
                 {gaps.some((g) => g.status !== 'recovered') && (
                   <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleRetryGaps()}>
                     立即重试恢复
@@ -1192,12 +1224,12 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                 )}
               </div>
               {gaps.length === 0 ? (
-                <div className="text-[11px] text-[var(--text-muted)]">暂无入站缺口记录</div>
+                <div className="text-micro text-fg-muted">暂无入站缺口记录</div>
               ) : (
                 gaps.map((gap) => (
                   <div
                     key={gap.id}
-                    className="flex items-center justify-between rounded bg-[var(--bg-subtle)]/60 px-2.5 py-1.5 text-[11px]"
+                    className="flex items-center justify-between rounded-md bg-subtle/60 px-2.5 py-1.5 text-micro"
                   >
                     <span className="truncate">{gap.reason || `#${gap.id}`}</span>
                     <Badge tone={gap.status === 'recovered' ? 'success' : 'warn'}>
@@ -1209,14 +1241,14 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
             </Card>
 
             <Card className="p-3 space-y-2">
-              <div className="font-semibold text-[var(--text-primary)]">近期发送发件箱</div>
+              <div className="font-semibold text-fg">近期发送发件箱</div>
               {outbox.length === 0 ? (
-                <div className="text-[11px] text-[var(--text-muted)]">暂无发送批次记录</div>
+                <div className="text-micro text-fg-muted">暂无发送批次记录</div>
               ) : (
                 outbox.slice(0, 5).map((batch) => (
                   <div
                     key={batch.batchId}
-                    className="flex items-center justify-between rounded bg-[var(--bg-subtle)]/60 px-2.5 py-1.5 text-[11px]"
+                    className="flex items-center justify-between rounded-md bg-subtle/60 px-2.5 py-1.5 text-micro"
                   >
                     <span className="font-mono">{batch.batchId.slice(0, 12)}</span>
                     <span className="tabular-nums">
@@ -1231,11 +1263,11 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
             </Card>
 
             <Card className="border-dashed p-3">
-              <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-                <Eye className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <div className="flex items-center gap-2 font-medium text-fg">
+                <Eye className="h-3.5 w-3.5 text-accent-fg" />
                 <span>会话检视 (#9 预留槽位)</span>
               </div>
-              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+              <p className="mt-1 text-micro text-fg-muted">
                 单回合上下文裁剪快照与工具思考链检视面板将在 #9 接入此位置。
               </p>
             </Card>
@@ -1245,15 +1277,17 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
         {tab === 'settings' && (
           <>
             <div className="space-y-3">
-              <label className="block space-y-1">
-                <span className="font-medium text-[var(--text-primary)]">单会话人设覆盖</span>
-                <select
+              <div className="space-y-1">
+                <label htmlFor={personaSelectId} className="block font-medium text-fg">
+                  单会话人设覆盖
+                </label>
+                <Select
+                  id={personaSelectId}
                   value={draftPersona}
                   onChange={(e) => {
                     editGenRef.current.persona += 1;
                     setDraftPersona(e.target.value);
                   }}
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                 >
                   <option value="">（跟随全局默认人设）</option>
                   {personas
@@ -1263,19 +1297,22 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                         {p.name} (v{p.activeVersion})
                       </option>
                     ))}
-                </select>
-              </label>
+                </Select>
+              </div>
 
-              <label className="block space-y-1">
-                <span className="font-medium text-[var(--text-primary)]">单会话模型路由</span>
-                <select
+              <div className="space-y-1">
+                <label htmlFor={routeSelectId} className="block font-medium text-fg">
+                  单会话模型路由
+                </label>
+                <Select
+                  id={routeSelectId}
+                  mono
                   value={draftRoute}
                   onChange={(e) => {
                     editGenRef.current.route += 1;
                     setDraftRoute(e.target.value);
                   }}
                   disabled={!admitted}
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
                 >
                   <option value="">（使用全局配置顺序）</option>
                   {routes.map((r) => (
@@ -1283,14 +1320,14 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                       {r.id} — {r.model} ({r.health.state})
                     </option>
                   ))}
-                </select>
-              </label>
+                </Select>
+              </div>
             </div>
 
             <Card className="p-3 space-y-2">
               <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                  <History className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                <span className="inline-flex items-center gap-1.5 font-medium text-fg">
+                  <History className="h-3.5 w-3.5 text-fg-secondary" />
                   本会话设置历史与撤销
                 </span>
                 <Button
@@ -1308,18 +1345,18 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
               {historyOpen && (
                 <div className="space-y-1.5">
                   {historyLoading ? (
-                    <div className="text-[11px] text-[var(--text-muted)]">读取变更历史中…</div>
+                    <div className="text-micro text-fg-muted">读取变更历史中…</div>
                   ) : historyEntries.length === 0 ? (
-                    <div className="text-[11px] text-[var(--text-muted)]">暂无单会话设置历史</div>
+                    <div className="text-micro text-fg-muted">暂无单会话设置历史</div>
                   ) : (
                     historyEntries.slice(0, 10).map((entry) => (
                       <div
                         key={String(entry.entry)}
-                        className="flex items-center justify-between gap-2 rounded bg-[var(--bg-subtle)]/60 px-2.5 py-1.5 text-[11px]"
+                        className="flex items-center justify-between gap-2 rounded-md bg-subtle/60 px-2.5 py-1.5 text-micro"
                       >
                         <div className="min-w-0">
-                          <div className="font-mono text-[var(--text-primary)]">{entry.setting}</div>
-                          <div className="truncate text-[var(--text-muted)]">
+                          <div className="font-mono text-fg">{entry.setting}</div>
+                          <div className="truncate text-fg-muted">
                             {JSON.stringify(entry.old)} → {JSON.stringify(entry.new)}
                           </div>
                         </div>
@@ -1339,11 +1376,11 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
             </Card>
 
             <Card danger className="p-3 space-y-2">
-              <div className="flex items-center gap-1.5 font-semibold text-[var(--danger)]">
+              <div className="flex items-center gap-1.5 font-semibold text-danger-fg">
                 <AlertTriangle className="h-3.5 w-3.5" />
                 <span>危险操作</span>
               </div>
-              <p className="text-[11px] text-[var(--text-secondary)]">
+              <p className="text-micro text-fg-secondary">
                 移出会话会将其从允许列表与实时服务列表移除并立即吊销凭据。
               </p>
               <Button size="sm" variant="danger" disabled={busy} onClick={handleRemoveFromScope}>
@@ -1354,10 +1391,10 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
         )}
       </div>
 
-      <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-4 py-2.5 text-xs">
+      <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline bg-subtle/60 px-4 py-2.5 text-compact">
         {hasAnyDirty ? (
           <>
-            <span className="text-[11px] font-medium text-[var(--accent)]">有未保存的更改</span>
+            <span className="text-micro font-medium text-accent-fg">有未保存的更改</span>
             <div className="flex items-center gap-2">
               <Button size="sm" variant="ghost" disabled={busy} onClick={handleDiscardAll}>
                 放弃

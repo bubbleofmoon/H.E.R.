@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 import { ArchiveRestore, HardDriveDownload } from 'lucide-react';
 import { ApiRequestError } from '../../api/client';
 import {
@@ -20,7 +20,7 @@ import {
   runTaskNow,
   saveBackupSettings,
 } from '../../api/system';
-import { Badge, Button, Card, CardHeader, Switch } from '../../components/Primitives';
+import { Badge, Button, Callout, Card, CardHeader, Switch, TextInput } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatBytes, formatErrorMessage, formatRuntimeTime } from '../../utils/systemFormat';
 
@@ -122,6 +122,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
   onRefreshAll,
 }) => {
   const { openConfirm, pushToast, refreshLiveData } = useConsole();
+  const fieldIdPrefix = useId();
 
   const settingsReady = backupSettings !== null;
   const effectiveDir = backupDirty.dir !== undefined ? backupDirty.dir : backupSettings?.dir || '';
@@ -398,42 +399,49 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
               </Button>
             }
           />
-          <div className="space-y-3 p-4 text-xs">
-            <label className="block space-y-1">
-              <span className="text-[var(--text-secondary)]">自定义归档目录（留空使用默认）</span>
-              <input
+          <div className="space-y-3 p-4 text-compact">
+            <div className="space-y-1">
+              <label htmlFor={`${fieldIdPrefix}-dir`} className="block text-fg-secondary">
+                自定义归档目录（留空使用默认）
+              </label>
+              <TextInput
+                id={`${fieldIdPrefix}-dir`}
                 type="text"
+                mono
                 disabled={!settingsReady}
                 value={effectiveDir}
                 onChange={(e) => updateBackupField('dir', { dir: e.target.value })}
                 placeholder={backupSettings?.resolvedDir || '读取默认运行时备份目录…'}
-                className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs disabled:opacity-50"
               />
-            </label>
+            </div>
             <div className="grid grid-cols-2 gap-2">
-              <label className="space-y-1">
-                <span className="text-[var(--text-secondary)]">保留天数</span>
-                <input
+              <div className="space-y-1">
+                <label htmlFor={`${fieldIdPrefix}-keep`} className="block text-fg-secondary">
+                  保留天数
+                </label>
+                <TextInput
+                  id={`${fieldIdPrefix}-keep`}
                   type="number"
                   min={1}
                   disabled={!settingsReady}
                   value={effectiveKeepDays}
                   onChange={(e) => updateBackupField('keepDays', { keepDays: e.target.value })}
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs disabled:opacity-50"
                 />
-              </label>
-              <label className="space-y-1">
-                <span className="text-[var(--text-secondary)]">每日时间 (HH:MM)</span>
-                <input
+              </div>
+              <div className="space-y-1">
+                <label htmlFor={`${fieldIdPrefix}-time`} className="block text-fg-secondary">
+                  每日时间 (HH:MM)
+                </label>
+                <TextInput
+                  id={`${fieldIdPrefix}-time`}
                   type="time"
                   disabled={!settingsReady}
                   value={effectiveTime}
                   onChange={(e) => updateBackupField('time', { time: e.target.value })}
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs disabled:opacity-50"
                 />
-              </label>
+              </div>
             </div>
-            <div className="flex items-center justify-between rounded border border-[var(--border-hairline)] px-3 py-2">
+            <div className="flex items-center justify-between rounded-md border border-hairline px-3 py-2">
               <label htmlFor="backup-include-state">包含运行状态文件（完整快照）</label>
               <Switch
                 id="backup-include-state"
@@ -444,7 +452,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
               />
             </div>
             {backupSettings?.resolvedDir && (
-              <div className="text-[11px] text-[var(--text-muted)] break-all">
+              <div className="break-all text-micro text-fg-muted">
                 实际目录：<code>{backupSettings.resolvedDir}</code>
               </div>
             )}
@@ -465,7 +473,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
             title="备份归档清单"
             subtitle="选择归档进行还原预览；勾选「仅还原记忆」可避免覆盖系统配置与凭据"
             actions={
-              <div className="inline-flex items-center gap-2 text-xs">
+              <div className="inline-flex items-center gap-2 text-compact">
                 <label htmlFor="backup-restore-memory-only">仅还原记忆</label>
                 <Switch
                   id="backup-restore-memory-only"
@@ -480,33 +488,35 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
             }
           />
           {backupsStale && (
-            <div className="border-b border-amber-300 bg-[var(--warn-soft)] px-4 py-2 text-[11px] text-[var(--warn)] dark:border-amber-900">
-              备份列表刷新失败（可能与当前备份目录不一致），已禁用预览操作，请先点击右上角「刷新」。
+            <div className="border-b border-hairline px-4 py-2.5">
+              <Callout tone="warn" role="status" compact>
+                备份列表刷新失败（可能与当前备份目录不一致），已禁用预览操作，请先点击右上角「刷新」。
+              </Callout>
             </div>
           )}
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+            <table className="w-full border-collapse text-left text-compact">
+              <thead className="border-b border-hairline bg-subtle text-fg-muted">
                 <tr>
                   <th className="px-4 py-2 font-medium">归档文件</th>
                   <th className="px-3 py-2 font-medium">时间</th>
                   <th className="px-3 py-2 font-medium">大小</th>
                   <th className="px-3 py-2 font-medium">校验状态</th>
-                  <th className="px-4 py-2 font-medium text-right">还原</th>
+                  <th className="px-4 py-2 text-right font-medium">还原</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
+              <tbody className="divide-y divide-hairline">
                 {backups.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-6 text-center text-[var(--text-muted)]">
+                    <td colSpan={5} className="px-4 py-6 text-center text-fg-muted">
                       暂无备份归档
                     </td>
                   </tr>
                 ) : (
                   backups.map((b) => (
-                    <tr key={b.name}>
+                    <tr key={b.name} className="hover:bg-hover/60">
                       <td className="px-4 py-2 font-mono">{b.name}</td>
-                      <td className="px-3 py-2 tabular-nums text-[11px]">
+                      <td className="px-3 py-2 text-micro tabular-nums">
                         {formatRuntimeTime(b.time)}
                       </td>
                       <td className="px-3 py-2 tabular-nums">{formatBytes(b.size)}</td>
@@ -533,7 +543,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
             </table>
           </div>
           {failedBackups.length > 0 && (
-            <div className="border-t border-[var(--border-hairline)] px-4 py-2.5 text-[11px] text-[var(--warn)]">
+            <div className="border-t border-hairline px-4 py-2.5 text-micro text-warn-fg">
               最近存在 {failedBackups.length} 次失败/取消的备份尝试（最近一次：{failedBackups[0].runId}
               ）。
             </div>
@@ -542,29 +552,30 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
       </div>
 
       {restoreTarget && (
-        <Card className="border-amber-300 bg-[var(--warn-soft)]/40 p-4 space-y-3 text-xs dark:border-amber-900">
+        <Card className="space-y-3 border-warn-border bg-warn-soft/40 p-4 text-compact">
           <div className="flex items-center justify-between gap-2">
-            <div className="font-semibold text-[var(--warn)]">
+            <div className="font-semibold text-warn-fg">
               还原预览：{restoreTarget.archiveName}（范围：{restoreTarget.preview.scope}）
             </div>
             <Button size="sm" variant="ghost" onClick={invalidatePreview}>
               关闭预览
             </Button>
           </div>
-          <div className="rounded border border-amber-300 bg-[var(--bg-surface)] p-3 space-y-1.5 dark:border-amber-900">
-            <div className="font-medium text-[var(--text-primary)]">安全与登录态影响提示（D2）</div>
-            <p className="text-[var(--text-secondary)]">
-              {restoreTarget.preview.scope === 'memory'
-                ? '当前为仅还原记忆模式：管理员密码、控制台令牌与配置文件均不会被替换。'
-                : '完整快照还原可能会覆盖或清除管理员密码与端点 API 密钥；还原启动后所有活动浏览器会话都会退出，重启完成需使用快照中的凭据或初始化流程重新登录。'}
-            </p>
-            {restoreTarget.preview.warnings.map((w, idx) => (
-              <div key={idx} className="text-[var(--danger)]">
-                • {w}
-              </div>
-            ))}
-          </div>
-          <div className="grid gap-2 sm:grid-cols-3 text-[11px]">
+          <Callout tone="warn" title="安全与登录态影响提示（D2）" compact>
+            <div className="space-y-1">
+              <p className="text-fg-secondary">
+                {restoreTarget.preview.scope === 'memory'
+                  ? '当前为仅还原记忆模式：管理员密码、控制台令牌与配置文件均不会被替换。'
+                  : '完整快照还原可能会覆盖或清除管理员密码与端点 API 密钥；还原启动后所有活动浏览器会话都会退出，重启完成需使用快照中的凭据或初始化流程重新登录。'}
+              </p>
+              {restoreTarget.preview.warnings.map((w, idx) => (
+                <div key={idx} className="text-danger-fg">
+                  • {w}
+                </div>
+              ))}
+            </div>
+          </Callout>
+          <div className="grid gap-2 text-micro sm:grid-cols-3">
             <div>
               <span className="font-medium">将包含：</span>
               {restoreTarget.preview.contents.join(', ') || '—'}

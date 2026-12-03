@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useId, useRef } from 'react';
 import { ArrowUpCircle, PackageCheck } from 'lucide-react';
 import { ApiRequestError } from '../../api/client';
 import {
@@ -13,7 +13,7 @@ import {
   hasActiveReleaseSaves,
   saveReleaseSettings,
 } from '../../api/system';
-import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
+import { Badge, Button, Callout, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatErrorMessage, formatRuntimeTime } from '../../utils/systemFormat';
 
@@ -64,10 +64,10 @@ const DependencyRow: React.FC<DependencyRowProps> = ({
         <Badge tone="neutral">当前 {view.current || '未知'}</Badge>
         {view.available && <Badge tone="accent">可升级 {view.available}</Badge>}
       </div>
-      <div className="text-[11px] text-[var(--text-muted)]">
+      <div className="text-micro text-fg-muted">
         最新：{view.latest || '—'} · 来源：{view.source || view.sourceUnavailable || '—'}
       </div>
-      {view.error && <div className="text-[11px] text-[var(--danger)]">{view.error}</div>}
+      {view.error && <div className="text-micro text-danger-fg">{view.error}</div>}
     </div>
     {view.available && (
       <Button
@@ -126,6 +126,7 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
   onRefreshAll,
 }) => {
   const { openConfirm, pushToast, refreshLiveData } = useConsole();
+  const fieldIdPrefix = useId();
   const releasesStaleRef = useRef(releasesStale);
   useEffect(() => {
     releasesStaleRef.current = releasesStale;
@@ -351,62 +352,68 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
         <CardHeader
           title={
             <span className="inline-flex items-center gap-1.5">
-              <ArrowUpCircle className="h-4 w-4 text-[var(--accent)]" />
+              <ArrowUpCircle className="h-4 w-4 text-accent-fg" />
               HER 版本与更新策略
             </span>
           }
           subtitle="检查发布版本、设置自动策略及批准应用更新"
         />
-        <div className="space-y-4 p-4 text-xs">
-          <dl className="grid grid-cols-2 gap-2 rounded bg-[var(--bg-subtle)]/60 p-3">
+        <div className="space-y-4 p-4 text-compact">
+          <dl className="grid grid-cols-2 gap-2 rounded-md bg-subtle/60 p-3">
             <div>
-              <dt className="text-[var(--text-muted)]">当前版本</dt>
+              <dt className="text-fg-muted">当前版本</dt>
               <dd className="font-mono font-medium">{releases?.current || '未知'}</dd>
             </div>
             <div>
-              <dt className="text-[var(--text-muted)]">可用新版本</dt>
-              <dd className="font-mono font-medium text-[var(--accent)]">
+              <dt className="text-fg-muted">可用新版本</dt>
+              <dd className="font-mono font-medium text-accent-fg">
                 {releases?.available?.tag || '暂无更新'}
               </dd>
             </div>
             <div>
-              <dt className="text-[var(--text-muted)]">上次检查</dt>
+              <dt className="text-fg-muted">上次检查</dt>
               <dd className="tabular-nums">{formatRuntimeTime(releases?.lastCheckedAt)}</dd>
             </div>
             <div>
-              <dt className="text-[var(--text-muted)]">已批准待切换</dt>
+              <dt className="text-fg-muted">已批准待切换</dt>
               <dd className="font-mono">{releases?.approval?.release?.tag || '无'}</dd>
             </div>
           </dl>
 
           {releases?.error && (
-            <div className="text-[var(--warn)]">更新检查告警：{releases.error}</div>
+            <div className="text-warn-fg">更新检查告警：{releases.error}</div>
           )}
           {releases?.updateError && (
-            <div className="text-[var(--danger)]">更新应用异常：{releases.updateError}</div>
+            <div className="text-danger-fg">更新应用异常：{releases.updateError}</div>
           )}
 
           {releases?.available && (
-            <div className="flex items-center justify-between rounded border border-blue-200 bg-[var(--accent-soft)] p-3 dark:border-blue-900">
-              <span>
-                检测到新版本 {releases.available.tag}
-                {releaseApprovalPending ? '（已有待切换更新）' : ''}
-              </span>
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={busy || releaseApprovalPending || serverPolicyOff}
-                onClick={() => handleApproveRelease(releases.available!.tag)}
-              >
-                {releaseApprovalPending ? '已批准等待切换' : '批准更新'}
-              </Button>
-            </div>
+            <Callout
+              tone="accent"
+              compact
+              actions={
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busy || releaseApprovalPending || serverPolicyOff}
+                  onClick={() => handleApproveRelease(releases.available!.tag)}
+                >
+                  {releaseApprovalPending ? '已批准等待切换' : '批准更新'}
+                </Button>
+              }
+            >
+              检测到新版本 {releases.available.tag}
+              {releaseApprovalPending ? '（已有待切换更新）' : ''}
+            </Callout>
           )}
 
-          <div className="space-y-2 border-t border-[var(--border-hairline)] pt-3">
-            <label className="block space-y-1">
-              <span className="text-[var(--text-secondary)]">更新策略</span>
-              <select
+          <div className="space-y-2 border-t border-hairline pt-3">
+            <div className="space-y-1">
+              <label htmlFor={`${fieldIdPrefix}-policy`} className="block text-fg-secondary">
+                更新策略
+              </label>
+              <Select
+                id={`${fieldIdPrefix}-policy`}
                 disabled={releases === null}
                 value={effectivePolicy}
                 onChange={(e) => {
@@ -415,23 +422,25 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
                     policy: v === 'off' || v === 'auto' ? v : 'notify',
                   });
                 }}
-                className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs disabled:opacity-50"
               >
                 <option value="off">关闭检查 (off)</option>
                 <option value="notify">仅通知 (notify)</option>
                 <option value="auto">自动下载并等待切换 (auto)</option>
-              </select>
-            </label>
-            <label className="block space-y-1">
-              <span className="text-[var(--text-secondary)]">更新源 Feed URL</span>
-              <input
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor={`${fieldIdPrefix}-feed`} className="block text-fg-secondary">
+                更新源 Feed URL
+              </label>
+              <TextInput
+                id={`${fieldIdPrefix}-feed`}
                 type="text"
+                mono
                 disabled={releases === null}
                 value={effectiveFeedUrl}
                 onChange={(e) => updateReleaseField('feedUrl', { feedUrl: e.target.value })}
-                className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs disabled:opacity-50"
               />
-            </label>
+            </div>
             <Button
               size="sm"
               variant="secondary"
@@ -448,7 +457,7 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
         <CardHeader
           title={
             <span className="inline-flex items-center gap-1.5">
-              <PackageCheck className="h-4 w-4 text-[var(--accent)]" />
+              <PackageCheck className="h-4 w-4 text-accent-fg" />
               外部依赖版本管理
             </span>
           }
@@ -464,27 +473,27 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
             </Button>
           }
         />
-        <div className="space-y-3 p-4 text-xs">
+        <div className="space-y-3 p-4 text-compact">
           {!releasesReady ? (
-            <div className="rounded bg-[var(--bg-subtle)] px-3 py-2 text-[var(--text-muted)]">
+            <Callout tone="neutral" compact icon={false}>
               最新更新策略状态尚未确认或正在读取中，远端依赖检查与升级操作已锁定。
-            </div>
+            </Callout>
           ) : serverPolicyOff ? (
-            <div className="rounded bg-[var(--bg-subtle)] px-3 py-2 text-[var(--text-muted)]">
+            <Callout tone="neutral" compact icon={false}>
               当前更新策略为 <code className="font-mono">off</code>，远端依赖检查与升级批准均已停用。
-            </div>
+            </Callout>
           ) : null}
           {deps?.updateError && (
-            <div className="text-[var(--danger)]">依赖升级异常：{deps.updateError}</div>
+            <div className="text-danger-fg">依赖升级异常：{deps.updateError}</div>
           )}
           {deps?.approval && (
-            <div className="rounded bg-[var(--accent-soft)] px-3 py-2 text-[var(--accent)]">
+            <Callout tone="accent" compact>
               待执行升级：{deps.approval.name} ({deps.approval.current} → {deps.approval.version})
-            </div>
+            </Callout>
           )}
-          <div className="divide-y divide-[var(--border-hairline)] rounded border border-[var(--border-hairline)]">
+          <div className="divide-y divide-hairline rounded-md border border-hairline">
             {!deps?.dependencies ? (
-              <div className="p-4 text-center text-[var(--text-muted)]">暂无依赖信息</div>
+              <div className="p-4 text-center text-fg-muted">暂无依赖信息</div>
             ) : (
               Object.entries(deps.dependencies).map(([name, view]) => (
                 <DependencyRow
@@ -499,7 +508,7 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
             )}
           </div>
           {deps?.result && (
-            <div className="rounded bg-[var(--bg-subtle)]/60 p-2.5 text-[11px] text-[var(--text-secondary)]">
+            <div className="rounded-md bg-subtle/60 p-2.5 text-micro text-fg-secondary">
               最近依赖变更：{deps.result.name} {deps.result.from} → {deps.result.to}（
               {deps.result.status}）{deps.result.reason ? `：${deps.result.reason}` : ''}
             </div>

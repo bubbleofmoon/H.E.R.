@@ -5,14 +5,22 @@ import { ToastItem, useConsole } from '../stores/consoleStore';
 import { isSettingDraftDirty } from '../utils/herHelpers';
 import { formatSettingDefaultPreview, validateSettingDraft } from '../utils/settingValidation';
 
+import {
+  Callout,
+  IconButton,
+  Select,
+  TextInput,
+  Textarea,
+} from './DesignPrimitives';
+
 export type BadgeTone = 'neutral' | 'accent' | 'success' | 'warn' | 'danger';
 
 const BADGE_CLASSES: Record<BadgeTone, string> = {
-  neutral: 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-hairline)]',
-  accent: 'bg-[var(--accent-soft)] text-[var(--accent)] border-blue-200 dark:border-blue-900',
-  success: 'bg-[var(--success-soft)] text-[var(--success)] border-emerald-200 dark:border-emerald-900',
-  warn: 'bg-[var(--warn-soft)] text-[var(--warn)] border-amber-200 dark:border-amber-900',
-  danger: 'bg-[var(--danger-soft)] text-[var(--danger)] border-rose-200 dark:border-rose-900',
+  neutral: 'bg-subtle text-fg-secondary border-hairline',
+  accent: 'bg-accent-soft text-accent-fg border-accent-border',
+  success: 'bg-success-soft text-success-fg border-success-border',
+  warn: 'bg-warn-soft text-warn-fg border-warn-border',
+  danger: 'bg-danger-soft text-danger-fg border-danger-border',
 };
 
 export const Badge: React.FC<{
@@ -21,7 +29,7 @@ export const Badge: React.FC<{
   className?: string;
 }> = ({ tone = 'neutral', children, className = '' }) => (
   <span
-    className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium leading-4 whitespace-nowrap ${BADGE_CLASSES[tone]} ${className}`}
+    className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-micro font-medium whitespace-nowrap ${BADGE_CLASSES[tone]} ${className}`}
   >
     {children}
   </span>
@@ -36,14 +44,14 @@ export const Button: React.FC<
 > = ({ variant = 'secondary', size = 'md', className = '', children, ref, ...rest }) => {
   const base =
     'inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors disabled:opacity-45 disabled:pointer-events-none whitespace-nowrap';
-  const sizing = size === 'sm' ? 'h-7 px-2.5 text-xs' : 'h-8 px-3 text-[13px]';
+  const sizing = size === 'sm' ? 'h-7 px-2.5 text-compact' : 'h-8 px-3 text-body';
   const variants = {
-    primary: 'accent-bg border border-transparent shadow-xs',
+    primary: 'bg-accent-solid text-fg-on-accent border border-transparent shadow-control hover:bg-accent-solid-hover',
     secondary:
-      'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)]',
+      'bg-surface text-fg border border-strong shadow-control hover:bg-hover',
     ghost:
-      'bg-transparent text-[var(--text-secondary)] border border-transparent hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-    danger: 'bg-[var(--danger-solid)] text-white border border-transparent hover:opacity-90',
+      'bg-transparent text-fg-secondary border border-transparent hover:bg-hover hover:text-fg',
+    danger: 'bg-danger-solid text-fg-on-danger border border-transparent hover:bg-danger-solid-hover',
   };
   return (
     <button
@@ -74,13 +82,13 @@ export const Switch: React.FC<{
     onClick={() => onChange(!checked)}
     className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
       checked
-        ? 'border-transparent bg-[var(--accent)]'
-        : 'border-[var(--border-strong)] bg-[var(--bg-subtle)]'
+        ? 'border-transparent bg-accent-solid'
+        : 'border-strong bg-subtle'
     } ${disabled ? 'opacity-50' : ''}`}
   >
     <span
-      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
-        checked ? 'translate-x-4' : 'translate-x-0.5'
+      className={`inline-block h-3.5 w-3.5 rounded-full shadow-control transition-transform ${
+        checked ? 'translate-x-4 bg-fg-on-accent' : 'translate-x-0.5 bg-fg-muted'
       }`}
     />
   </button>
@@ -94,8 +102,8 @@ export const Card: React.FC<{
   <section
     className={`rounded-lg border ${
       danger
-        ? 'border-rose-300 bg-[var(--danger-soft)]/35 dark:border-rose-900/70'
-        : 'border-[var(--border-hairline)] bg-[var(--bg-surface)]'
+        ? 'border-danger-border bg-danger-soft'
+        : 'border-hairline bg-surface'
     } ${className}`}
   >
     {children}
@@ -107,10 +115,10 @@ export const CardHeader: React.FC<{
   subtitle?: React.ReactNode;
   actions?: React.ReactNode;
 }> = ({ title, subtitle, actions }) => (
-  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-2.5">
+  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-4 py-2.5">
     <div className="min-w-0">
-      <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">{title}</h2>
-      {subtitle && <p className="mt-0.5 text-xs text-[var(--text-muted)]">{subtitle}</p>}
+      <h2 className="text-section font-semibold text-fg">{title}</h2>
+      {subtitle && <p className="mt-0.5 text-compact text-fg-muted">{subtitle}</p>}
     </div>
     {actions && <div className="flex items-center gap-2">{actions}</div>}
   </div>
@@ -125,12 +133,12 @@ export const PageHeader: React.FC<{
   <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
     <div className="min-w-0">
       <div className="flex items-center gap-2">
-        <h1 className="text-[19px] font-semibold tracking-tight text-[var(--text-primary)]">
+        <h1 className="text-title font-semibold tracking-tight text-fg">
           {title}
         </h1>
         {badge}
       </div>
-      {description && <p className="mt-0.5 text-[12.5px] text-[var(--text-muted)]">{description}</p>}
+      {description && <p className="mt-0.5 text-compact text-fg-muted">{description}</p>}
     </div>
     {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
   </div>
@@ -166,7 +174,7 @@ export const Tabs: React.FC<{
 
   return (
     <div
-      className={`mb-4 flex items-center gap-1 overflow-x-auto border-b border-[var(--border-hairline)] ${className}`}
+      className={`mb-4 flex items-center gap-1 overflow-x-auto border-b border-hairline ${className}`}
       role="tablist"
     >
       {tabs.map((tab, idx) => {
@@ -183,15 +191,15 @@ export const Tabs: React.FC<{
             aria-selected={isActive}
             onClick={() => onChange(tab.id)}
             onKeyDown={(e) => handleKeyDown(e, idx)}
-            className={`relative -mb-px flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-[13px] font-medium transition-colors ${
+            className={`relative -mb-px flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-body font-medium transition-colors ${
               isActive
-                ? 'border-[var(--accent)] text-[var(--accent)]'
-                : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                ? 'border-accent-fg text-accent-fg'
+                : 'border-transparent text-fg-secondary hover:text-fg'
             }`}
           >
             <span>{tab.label}</span>
             {tab.count !== undefined && (
-              <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+              <span className="rounded-sm bg-subtle px-1.5 text-micro text-fg-muted">
                 {tab.count}
               </span>
             )}
@@ -238,21 +246,19 @@ export const SettingField: React.FC<{
   const isDirty = isSettingDraftDirty(setting, draftValue);
   const validationError = isDirty ? validateSettingDraft(setting, draftValue) : null;
   const defaultPreview = formatSettingDefaultPreview(setting);
-  const borderClass = validationError
-    ? 'border-[var(--danger)] focus:border-[var(--danger)]'
-    : 'border-[var(--border-strong)] focus:border-[var(--accent)]';
+  const isInvalid = Boolean(validationError);
 
   if (readOnly) {
     return (
       <div className="space-y-1.5">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-[var(--text-primary)]">{setting.label}</span>
+          <span className="text-compact font-medium text-fg">{setting.label}</span>
           <Badge tone={setting.isSet ? 'success' : 'warn'}>
             {setting.isSet ? '已设置' : '未设置'}
           </Badge>
         </div>
-        <div className="font-mono text-[11px] text-[var(--text-muted)]">{setting.key}</div>
-        <p className="text-xs text-[var(--text-secondary)]">{setting.hint}</p>
+        <div className="font-mono text-micro text-fg-muted">{setting.key}</div>
+        <p className="text-compact text-fg-secondary">{setting.hint}</p>
       </div>
     );
   }
@@ -260,7 +266,7 @@ export const SettingField: React.FC<{
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <label htmlFor={inputId} className="text-xs font-medium text-[var(--text-primary)]">
+        <label htmlFor={inputId} className="text-compact font-medium text-fg">
           {setting.label}
         </label>
         {(defaultPreview !== null || onReset) && (
@@ -268,7 +274,7 @@ export const SettingField: React.FC<{
             {defaultPreview !== null && (
               <span
                 title={defaultPreview}
-                className="max-w-[180px] truncate font-mono text-[11px] text-[var(--text-muted)]"
+                className="max-w-[180px] truncate font-mono text-micro text-fg-muted"
               >
                 默认：{defaultPreview}
               </span>
@@ -278,7 +284,7 @@ export const SettingField: React.FC<{
                 type="button"
                 disabled={disabled}
                 onClick={onReset}
-                className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded-sm text-micro text-fg-muted hover:text-accent-fg disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RotateCcw className="h-3 w-3" />
                 恢复默认
@@ -287,7 +293,7 @@ export const SettingField: React.FC<{
           </div>
         )}
       </div>
-      <div className="font-mono text-[11px] text-[var(--text-muted)]">{setting.key}</div>
+      <div className="font-mono text-micro text-fg-muted">{setting.key}</div>
 
       {kind.type === 'switch' ? (
         <div className="flex items-center gap-2 pt-0.5">
@@ -297,16 +303,17 @@ export const SettingField: React.FC<{
             disabled={disabled}
             onChange={(next) => onDraftChange?.(next)}
           />
-          <span className="text-xs text-[var(--text-secondary)]">
+          <span className="text-compact text-fg-secondary">
             {effective === true ? '开启' : '关闭'}
           </span>
         </div>
       ) : kind.type === 'text' || kind.type === 'route list' ? (
-        <textarea
+        <Textarea
           id={inputId}
           rows={5}
+          mono
           disabled={disabled}
-          aria-invalid={validationError ? 'true' : undefined}
+          invalid={isInvalid}
           aria-describedby={validationError ? errorId : undefined}
           value={
             kind.type === 'route list'
@@ -331,15 +338,14 @@ export const SettingField: React.FC<{
                 ? '[{"id": "primary", "model": "..."}]'
                 : ''
           }
-          className={`w-full rounded border bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         />
       ) : kind.type === 'password' ? (
-        <input
+        <TextInput
           id={inputId}
           type="password"
           autoComplete="new-password"
           disabled={disabled}
-          aria-invalid={validationError ? 'true' : undefined}
+          invalid={isInvalid}
           aria-describedby={validationError ? errorId : undefined}
           value={typeof draftValue === 'string' ? draftValue : ''}
           onChange={(e) => onDraftChange?.(e.target.value)}
@@ -352,16 +358,16 @@ export const SettingField: React.FC<{
                   ? '端点已变更，请重新输入凭据…'
                   : '输入凭据…'
           }
-          className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         />
       ) : kind.type === 'model endpoint' ? (
         <div className="space-y-1">
-          <input
+          <TextInput
             id={inputId}
             type="text"
+            mono
             disabled={disabled}
             maxLength={kind.maxChars}
-            aria-invalid={validationError ? 'true' : undefined}
+            invalid={isInvalid}
             aria-describedby={validationError ? errorId : undefined}
             value={typeof effective === 'string' ? effective : ''}
             onChange={(e) => {
@@ -372,9 +378,8 @@ export const SettingField: React.FC<{
                 ? `跟随默认：${setting.fallback.value}`
                 : 'https://api.example.com/v1 或 http://127.0.0.1:8317'
             }
-            className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50 ${borderClass}`}
           />
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+          <div className="flex flex-wrap items-center gap-2 text-micro text-fg-muted">
             {setting.value === null && typeof setting.fallback?.value === 'string' && (
               <Badge tone="neutral">
                 当前生效：跟随默认 ({setting.fallback.source || 'dependencies.json'})
@@ -384,30 +389,28 @@ export const SettingField: React.FC<{
           </div>
         </div>
       ) : kind.type === 'integer' || kind.type === 'number' || kind.type === 'probability' ? (
-        <input
+        <TextInput
           id={inputId}
           type="number"
           disabled={disabled}
           min={kind.min}
           max={kind.max}
           step={kind.type === 'integer' ? 1 : 'any'}
-          aria-invalid={validationError ? 'true' : undefined}
+          invalid={isInvalid}
           aria-describedby={validationError ? errorId : undefined}
           value={effective === null || effective === undefined ? '' : String(effective)}
           onChange={(e) => {
             onDraftChange?.(e.target.value);
           }}
-          className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         />
       ) : kind.type === 'choice' && Array.isArray(kind.options) ? (
-        <select
+        <Select
           id={inputId}
           disabled={disabled}
-          aria-invalid={validationError ? 'true' : undefined}
+          invalid={isInvalid}
           aria-describedby={validationError ? errorId : undefined}
           value={typeof effective === 'string' ? effective : ''}
           onChange={(e) => onDraftChange?.(e.target.value)}
-          className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         >
           {typeof effective !== 'string' && <option value="">（请选择）</option>}
           {kind.options.map((opt) => (
@@ -415,24 +418,23 @@ export const SettingField: React.FC<{
               {opt}
             </option>
           ))}
-        </select>
+        </Select>
       ) : kind.type === 'daily time' ? (
-        <input
+        <TextInput
           id={inputId}
           type="time"
           disabled={disabled}
-          aria-invalid={validationError ? 'true' : undefined}
+          invalid={isInvalid}
           aria-describedby={validationError ? errorId : undefined}
           value={typeof effective === 'string' ? effective : ''}
           onChange={(e) => onDraftChange?.(e.target.value)}
-          className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         />
       ) : (
-        <input
+        <TextInput
           id={inputId}
           type="text"
           disabled={disabled}
-          aria-invalid={validationError ? 'true' : undefined}
+          invalid={isInvalid}
           aria-describedby={validationError ? errorId : undefined}
           value={
             (kind.type === 'id list' || kind.type === 'conversation list' || kind.type === 'route tokens') &&
@@ -450,16 +452,15 @@ export const SettingField: React.FC<{
             onDraftChange?.(e.target.value);
           }}
           placeholder={formatSettingDisplay(setting)}
-          className={`h-8 w-full rounded border bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:outline-none disabled:opacity-50 ${borderClass}`}
         />
       )}
 
       {validationError && (
-        <p id={errorId} role="alert" className="text-[11.5px] text-[var(--danger)]">
+        <p id={errorId} role="alert" className="text-compact text-danger-fg">
           {validationError}
         </p>
       )}
-      <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">{setting.hint}</p>
+      <p className="text-compact leading-relaxed text-fg-muted">{setting.hint}</p>
     </div>
   );
 };
@@ -480,9 +481,9 @@ export const StickySaveBar: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-x-0 bottom-0 z-30 border-t border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-4 py-2.5 shadow-lg backdrop-blur">
+    <div className="fixed inset-x-0 bottom-0 z-sticky border-t border-strong bg-overlay px-4 py-2.5 shadow-floating">
       <div className="mx-auto flex max-w-6xl items-center justify-between gap-3">
-        <div className="text-xs font-medium text-[var(--text-primary)]">
+        <div className="text-compact font-medium text-fg">
           {dirtyEntry.label || `有 ${dirtyEntry.count} 项未保存更改`}
         </div>
         <div className="flex items-center gap-2">
@@ -576,21 +577,21 @@ const ToastCard: React.FC<{
           startTimer();
         }
       }}
-      className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs text-[var(--text-primary)] shadow-xl ${
+      className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-compact text-fg shadow-floating ${
         isDanger
-          ? 'border-[var(--danger)]/50 bg-[var(--danger-soft)]'
-          : 'border-[var(--border-strong)] bg-[var(--bg-surface)]'
+          ? 'border-danger-border bg-danger-soft'
+          : 'border-strong bg-overlay'
       }`}
     >
       <div className="flex items-center gap-2">
         {toast.tone === 'success' ? (
-          <Check className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
+          <Check className="h-3.5 w-3.5 shrink-0 text-success-fg" />
         ) : toast.tone === 'danger' ? (
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--danger)]" />
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-danger-fg" />
         ) : toast.tone === 'warn' ? (
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--warn)]" />
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn-fg" />
         ) : (
-          <Info className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+          <Info className="h-3.5 w-3.5 shrink-0 text-accent-fg" />
         )}
         <span>{toast.message}</span>
       </div>
@@ -602,19 +603,20 @@ const ToastCard: React.FC<{
               toast.onUndo?.();
               onDismiss(toast.id);
             }}
-            className="font-semibold text-[var(--accent)] hover:underline"
+            className="font-semibold text-accent-fg hover:underline"
           >
             {toast.undoLabel || '撤销'}
           </button>
         )}
-        <button
-          type="button"
+        <IconButton
+          size="sm"
+          variant="ghost"
+          label="关闭通知"
           onClick={() => onDismiss(toast.id)}
-          aria-label="关闭通知"
-          className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+          className="text-fg-muted hover:text-fg"
         >
           <X className="h-3.5 w-3.5" />
-        </button>
+        </IconButton>
       </div>
     </div>
   );
@@ -628,7 +630,7 @@ export const ToastHost: React.FC = () => {
 
   return (
     <div
-      className={`fixed ${lifted ? 'bottom-16' : 'bottom-4'} right-4 z-50 flex max-w-sm flex-col gap-2`}
+      className={`fixed ${lifted ? 'bottom-16' : 'bottom-4'} right-4 z-toast flex max-w-sm flex-col gap-2`}
       aria-live="polite"
     >
       {toasts.map((toast) => (
@@ -716,7 +718,7 @@ export const ConfirmModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-modal flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
@@ -730,54 +732,52 @@ export const ConfirmModal: React.FC = () => {
         onClick={() => {
           if (!busy) closeConfirm();
         }}
-        className="fixed inset-0 bg-black/50"
+        className="absolute inset-0 bg-scrim"
       />
-      <div ref={panelRef} className="relative z-10 w-full max-w-md">
-        <Card className="p-5 shadow-2xl">
-          <div className="flex items-start gap-3">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--danger-soft)] text-[var(--danger)]">
-              <AlertTriangle className="h-4 w-4" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <h3 id={titleId} className="text-[15px] font-semibold text-[var(--text-primary)]">
-                {confirmRequest.title}
-              </h3>
-              <p
-                id={descId}
-                className="mt-1.5 whitespace-pre-line text-xs leading-relaxed text-[var(--text-secondary)]"
-              >
-                {confirmRequest.description}
-              </p>
-            </div>
+      <div
+        ref={panelRef}
+        className="relative w-full max-w-md rounded-xl border border-hairline bg-overlay p-5 shadow-overlay"
+      >
+        <div className="flex items-start gap-3">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-danger-soft text-danger-fg">
+            <AlertTriangle className="h-4 w-4" />
           </div>
-          {inlineError && (
-            <div
-              role="alert"
-              className="mt-3 rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
+          <div className="min-w-0 flex-1">
+            <h3 id={titleId} className="text-heading font-semibold text-fg">
+              {confirmRequest.title}
+            </h3>
+            <p
+              id={descId}
+              className="mt-1.5 whitespace-pre-line text-compact leading-relaxed text-fg-secondary"
             >
-              {inlineError}
-            </div>
-          )}
-          <div className="mt-5 flex justify-end gap-2">
-            <Button
-              ref={cancelBtnRef}
-              size="sm"
-              variant="secondary"
-              disabled={busy}
-              onClick={closeConfirm}
-            >
-              取消
-            </Button>
-            <Button
-              size="sm"
-              variant={confirmRequest.danger ? 'danger' : 'primary'}
-              disabled={busy}
-              onClick={() => void runConfirm()}
-            >
-              {busy ? '执行中…' : confirmRequest.confirmLabel || '确认执行'}
-            </Button>
+              {confirmRequest.description}
+            </p>
           </div>
-        </Card>
+        </div>
+        {inlineError && (
+          <Callout tone="danger" role="alert" compact className="mt-3">
+            {inlineError}
+          </Callout>
+        )}
+        <div className="mt-5 flex justify-end gap-2">
+          <Button
+            ref={cancelBtnRef}
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            onClick={closeConfirm}
+          >
+            取消
+          </Button>
+          <Button
+            size="sm"
+            variant={confirmRequest.danger ? 'danger' : 'primary'}
+            disabled={busy}
+            onClick={() => void runConfirm()}
+          >
+            {busy ? '执行中…' : confirmRequest.confirmLabel || '确认执行'}
+          </Button>
+        </div>
       </div>
     </div>
   );
@@ -802,7 +802,7 @@ export const ReconnectBanner: React.FC = () => {
   return (
     <div
       role="status"
-      className="flex items-center justify-between gap-3 border-b border-amber-300 bg-[var(--warn-soft)] px-4 py-1.5 text-xs text-[var(--warn)] dark:border-amber-900"
+      className="flex items-center justify-between gap-3 border-b border-warn-border bg-warn-soft px-4 py-1.5 text-compact text-warn-fg"
     >
       <div className="flex items-center gap-2 font-medium">
         <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -825,7 +825,7 @@ export const QqLoginBar: React.FC = () => {
   if (qqLoginState !== 'needs-login') return null;
 
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-amber-300 bg-[var(--warn-soft)] px-4 py-1.5 text-xs text-[var(--warn)] dark:border-amber-900">
+    <div className="flex items-center justify-between gap-3 border-b border-warn-border bg-warn-soft px-4 py-1.5 text-compact text-warn-fg">
       <div className="flex items-center gap-2 font-medium">
         <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
         <span>QQ 当前需要重新扫码登录（不影响控制台其他配置）</span>
@@ -836,3 +836,18 @@ export const QqLoginBar: React.FC = () => {
     </div>
   );
 };
+
+export {
+  Callout,
+  IconButton,
+  Select,
+  TextInput,
+  Textarea,
+  type CalloutProps,
+  type CalloutTone,
+  type ControlSize,
+  type IconButtonProps,
+  type SelectProps,
+  type TextInputProps,
+  type TextareaProps,
+} from './DesignPrimitives';

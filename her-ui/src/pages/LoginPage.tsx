@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Lock } from 'lucide-react';
 import { ApiRequestError, submitPasswordLogin } from '../api/client';
 import { sanitizeNextPath } from '../catalog/navigation';
-import { Button, Card } from '../components/Primitives';
+import { Button, Callout, Card, TextInput } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 
 export const LoginPage: React.FC = () => {
@@ -77,53 +77,52 @@ export const LoginPage: React.FC = () => {
   };
 
   return (
-    <div className="flex min-h-full items-center justify-center bg-[var(--bg-canvas)] px-4 pb-16">
-      <Card className="w-full max-w-sm p-6 shadow-md">
+    <div className="flex min-h-full items-center justify-center bg-canvas px-4 pb-16">
+      <Card className="w-full max-w-sm p-6 shadow-floating">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
-            <Lock className="h-4 w-4" />
+          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent-soft text-accent-fg">
+            <Lock className="h-4 w-4" aria-hidden={true} />
           </div>
           <div>
-            <h1 className="text-[17px] font-semibold text-[var(--text-primary)]">HER 控制台登录</h1>
-            <p className="text-xs text-[var(--text-muted)]">仅限管理员 · http://her.localhost</p>
+            <h1 className="text-heading font-semibold text-fg">HER 控制台登录</h1>
+            <p className="text-compact text-fg-muted">仅限管理员 · http://her.localhost</p>
           </div>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-3 text-xs">
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-3 text-compact">
           {expiredNotice && (
-            <div className="rounded-md border border-amber-300 bg-[var(--warn-soft)] p-2.5 text-[var(--warn)] dark:border-amber-900">
+            <Callout tone="warn" compact>
               {expiredNotice}
-            </div>
+            </Callout>
           )}
 
           {cooldownSeconds > 0 && (
-            <div className="rounded-md border border-amber-300 bg-[var(--warn-soft)] p-2.5 text-[var(--warn)] dark:border-amber-900">
+            <Callout tone="warn" compact>
               尝试次数过多，请在 {cooldownSeconds} 秒后重试（忘记密码可使用{' '}
-              <code>her-cli console reset-password</code> 重置）。
-            </div>
+              <code className="font-mono">her-cli console reset-password</code> 重置）。
+            </Callout>
           )}
 
           {errorMessage && (
-            <div className="rounded-md border border-rose-300 bg-[var(--danger-soft)] p-2.5 text-[var(--danger)] dark:border-rose-900">
+            <Callout tone="danger" role="alert" compact>
               {errorMessage}
-            </div>
+            </Callout>
           )}
 
           <div>
             <label
               htmlFor="login-password"
-              className="mb-1 block font-medium text-[var(--text-secondary)]"
+              className="mb-1 block font-medium text-fg-secondary"
             >
               管理员密码
             </label>
-            <input
+            <TextInput
               id="login-password"
               type="password"
               autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="输入管理员密码…"
-              className="h-9 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>
 
@@ -131,7 +130,7 @@ export const LoginPage: React.FC = () => {
             type="submit"
             variant="primary"
             disabled={submitting || cooldownSeconds > 0}
-            className="h-9 w-full"
+            className="w-full"
           >
             {submitting
               ? '正在验证…'
@@ -144,7 +143,7 @@ export const LoginPage: React.FC = () => {
             <button
               type="button"
               onClick={() => navigate('setup')}
-              className="block w-full text-center text-[11px] text-[var(--text-muted)] hover:text-[var(--accent)]"
+              className="block w-full text-center text-micro text-fg-muted hover:text-accent-fg"
             >
               尚未设置管理员密码？前往首次设置
             </button>

@@ -11,6 +11,7 @@ import { EmptyState, SkeletonLines } from '../components/ConsoleWidgets';
 import {
   Badge,
   Button,
+  Callout,
   Card,
   CardHeader,
   PageHeader,
@@ -54,9 +55,9 @@ const CATEGORY_META: Record<RuleCategory, CategoryMeta> = {
 };
 
 function CategoryIcon({ category }: { category: RuleCategory }) {
-  if (category === 'redLine') return <ShieldAlert className="h-4 w-4 text-[var(--danger)]" />;
-  if (category === 'triggered') return <Sparkles className="h-4 w-4 text-[var(--accent)]" />;
-  return <Sliders className="h-4 w-4 text-[var(--text-secondary)]" />;
+  if (category === 'redLine') return <ShieldAlert className="h-4 w-4 text-danger-fg" aria-hidden={true} />;
+  if (category === 'triggered') return <Sparkles className="h-4 w-4 text-accent-fg" aria-hidden={true} />;
+  return <Sliders className="h-4 w-4 text-fg-secondary" aria-hidden={true} />;
 }
 
 function formatAuditTime(ts?: number): string {
@@ -217,14 +218,17 @@ export const RulesPage: React.FC = () => {
       />
 
       {error && (
-        <Card danger className="p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--danger)]">
-            <span>{error}</span>
+        <Callout
+          tone="danger"
+          role="alert"
+          actions={
             <Button size="sm" variant="secondary" onClick={() => void loadRules()}>
               重试
             </Button>
-          </div>
-        </Card>
+          }
+        >
+          {error}
+        </Callout>
       )}
 
       {loading && rules.length === 0 ? (
@@ -254,7 +258,7 @@ export const RulesPage: React.FC = () => {
                 subtitle={meta.subtitle}
                 actions={<Badge tone={meta.badgeTone}>{meta.badgeLabel}</Badge>}
               />
-              <div className="divide-y divide-[var(--border-hairline)]">
+              <div className="divide-y divide-hairline">
                 {items.map((rule) => (
                   <div
                     key={rule.id}
@@ -262,10 +266,10 @@ export const RulesPage: React.FC = () => {
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                        <span className="text-body font-medium text-fg">
                           {rule.label}
                         </span>
-                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                        <span className="font-mono text-micro text-fg-muted">
                           {rule.id}
                         </span>
                         <Badge tone={rule.enabled ? 'success' : 'warn'}>
@@ -276,16 +280,16 @@ export const RulesPage: React.FC = () => {
                         )}
                         {rule.requiresConfirm && <Badge tone="danger">关闭需确认</Badge>}
                       </div>
-                      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                      <p className="text-compact leading-relaxed text-fg-secondary">
                         {rule.description}
                       </p>
                       {rule.dependencyNote && (
-                        <p className="text-xs leading-relaxed text-[var(--warn)]">
+                        <p className="text-compact leading-relaxed text-warn-fg">
                           {rule.dependencyNote}
                         </p>
                       )}
                       {rule.lastAudit && (
-                        <p className="text-[11px] text-[var(--text-muted)]">
+                        <p className="text-micro text-fg-muted">
                           最近审计：{formatAuditTime(rule.lastAudit.ts)} · 操作者{' '}
                           {rule.lastAudit.actor ?? 'administrator'} · 结果{' '}
                           {String(rule.lastAudit.newValue ?? rule.enabled)}
@@ -316,21 +320,21 @@ export const RulesPage: React.FC = () => {
             subtitle="由 settings.db 记录的最近规则集开关变更"
             actions={<Badge tone="neutral">{recentAudit.length} 条</Badge>}
           />
-          <div className="divide-y divide-[var(--border-hairline)]">
+          <div className="divide-y divide-hairline">
             {recentAudit.slice(0, 10).map((entry, idx) => (
               <div
                 key={entry.id ?? `${entry.setting ?? 'rule'}-${idx}`}
-                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-compact"
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-[11px] text-[var(--text-primary)]">
+                  <span className="font-mono text-micro text-fg">
                     {entry.setting ?? '—'}
                   </span>
                   <Badge tone={entry.newValue === true ? 'success' : 'warn'}>
                     {String(entry.oldValue ?? '—')} → {String(entry.newValue ?? '—')}
                   </Badge>
                 </div>
-                <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                <span className="font-mono text-micro tabular-nums text-fg-muted">
                   {formatAuditTime(entry.ts)}
                 </span>
               </div>
