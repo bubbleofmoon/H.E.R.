@@ -660,43 +660,33 @@ export const walks = {
       await usable(page.getByText('Fixture seeded quote').first());
     },
     'people-cards-approve': async ({ page }) => {
+      const submitApproval = async (person, approve, buttonLabel, expectedTexts) => {
+        await click(
+          page,
+          page.getByRole('button', { name: buttonLabel }),
+          'POST',
+          '/api/memory/person/approve',
+          200,
+          true,
+          req => {
+            const body = req.postDataJSON();
+            assert.equal(body.person, person);
+            assert.equal(body.scope, GROUP_KEY);
+            assert.equal(body.approve, approve);
+          },
+        );
+        await page.getByText('等待管理员确认').waitFor({ state: 'hidden', timeout: 8000 });
+        for (const text of expectedTexts) {
+          await usable(page.getByText(text).first());
+        }
+      };
+
       await usable(page.getByText('Fixture pending impression update').first());
-      await click(
-        page,
-        page.getByRole('button', { name: '通过待审版本' }),
-        'POST',
-        '/api/memory/person/approve',
-        200,
-        true,
-        req => {
-          const body = req.postDataJSON();
-          assert.equal(body.person, '5001');
-          assert.equal(body.scope, GROUP_KEY);
-          assert.equal(body.approve, true);
-        },
-      );
-      await page.getByText('等待管理员确认').waitFor({ state: 'hidden', timeout: 8000 });
-      await usable(page.getByText('当前生效印象 · v2').first());
-      await usable(page.getByText('Fixture pending impression update').first());
+      await submitApproval('5001', true, '通过待审版本', ['当前生效印象 · v2', 'Fixture pending impression update']);
 
       await click(page, page.getByRole('button', { name: /5002/ }).first(), 'GET', '/api/memory/person');
       await usable(page.getByText('Fixture rejected impression update').first());
-      await click(
-        page,
-        page.getByRole('button', { name: '拒绝待审版本' }),
-        'POST',
-        '/api/memory/person/approve',
-        200,
-        true,
-        req => {
-          const body = req.postDataJSON();
-          assert.equal(body.person, '5002');
-          assert.equal(body.scope, GROUP_KEY);
-          assert.equal(body.approve, false);
-        },
-      );
-      await page.getByText('等待管理员确认').waitFor({ state: 'hidden', timeout: 8000 });
-      await usable(page.getByText('Fixture seeded card two').first());
+      await submitApproval('5002', false, '拒绝待审版本', ['Fixture seeded card two']);
 
       await click(page, page.getByRole('button', { name: /5001/ }).first(), 'GET', '/api/memory/person');
       await usable(page.getByText('当前生效印象 · v2').first());

@@ -194,5 +194,50 @@ class PlaywrightWaitCheck(unittest.TestCase):
         self.assertIn('playwright-wait: her/tests/ui/bad.mjs:2:', bad.stdout)
 
 
+class AdrPrefixCheck(unittest.TestCase):
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp(prefix='check-repo-adr-'))
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        self.env.update(GIT_ENV)
+        subprocess.run(['git', 'init', '-q'], cwd=self.repo, env=self.env, check=True, capture_output=True)
+        (self.repo / 'scripts').mkdir()
+        shutil.copyfile(CHECK, self.repo / 'scripts' / 'check-repo.py')
+        self.adr_dir = self.repo / 'docs' / 'adr'
+        self.adr_dir.mkdir(parents=True)
+
+    def git(self, *args):
+        subprocess.run(['git', *args], cwd=self.repo, env=self.env, check=True, capture_output=True)
+
+    def run_check(self, *args):
+        return subprocess.run(
+            [sys.executable, '-I', str(self.repo / 'scripts' / 'check-repo.py'), *args],
+            cwd=self.repo, capture_output=True, text=True, env=self.env,
+        )
+
+    def test_unique_adr_prefixes_pass(self):
+        (self.adr_dir / '0001-first.md').write_text('# First\n', encoding='utf-8')
+        (self.adr_dir / '0012-second.md').write_text('# Second\n', encoding='utf-8')
+        (self.adr_dir / 'README.md').write_text('# Notes\n', encoding='utf-8')
+        res = self.run_check()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('ADR-prefix scan: 0 findings', res.stdout)
+
+    def test_duplicate_adr_prefix_fails_in_tree_and_staged_modes(self):
+        (self.adr_dir / '0012-console-ui.md').write_text('# Console UI\n', encoding='utf-8')
+        (self.adr_dir / '0012-playbook.md').write_text('# Playbook\n', encoding='utf-8')
+        tree_res = self.run_check()
+        self.assertEqual(tree_res.returncode, 1, tree_res.stdout + tree_res.stderr)
+        self.assertIn('adr-prefix: duplicate ADR number 0012:', tree_res.stdout)
+        self.assertIn('ADR-prefix scan: 1 findings', tree_res.stdout)
+
+        self.git('add', 'docs/adr/0012-console-ui.md')
+        self.git('commit', '-qm', 'base')
+        self.git('add', 'docs/adr/0012-playbook.md')
+        staged_res = self.run_check('--staged')
+        self.assertEqual(staged_res.returncode, 1, staged_res.stdout + staged_res.stderr)
+        self.assertIn('adr-prefix: duplicate ADR number 0012:', staged_res.stdout)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

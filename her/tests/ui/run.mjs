@@ -665,10 +665,11 @@ if (isWindows) {
   }
 }
 
+const functionCount = Object.keys(catalogue.functions).length;
 for (const [id, placement] of Object.entries(catalogue.functions)) {
   if (isWindows) {
     report.functions.push({
-      id, ...placement, status: 'skipped', detail: '153-function walk runs on Linux Chromium.', checks: [],
+      id, ...placement, status: 'skipped', detail: `${functionCount}-function walk runs on Linux Chromium.`, checks: [],
     });
     continue;
   }
