@@ -33,10 +33,12 @@ import { EmptyState, SkeletonLines } from '../components/ConsoleWidgets';
 import {
   Badge,
   Button,
+  Callout,
   Card,
   CardHeader,
   PageHeader,
   Switch,
+  TextInput,
 } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../utils/format';
@@ -865,9 +867,6 @@ export const SecurityPage: React.FC = () => {
     });
   };
 
-  const inputClass =
-    'w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50';
-
   return (
     <div className="space-y-5">
       <PageHeader
@@ -893,12 +892,12 @@ export const SecurityPage: React.FC = () => {
             }
           />
           <div className="space-y-4 p-4">
-            <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3">
+            <div className="flex items-center justify-between gap-3 rounded-md border border-hairline bg-subtle p-3">
               <div className="min-w-0">
-                <div className="text-xs font-medium text-[var(--text-primary)]">
+                <div className="text-compact font-medium text-fg">
                   本机回环仍需密码登录
                 </div>
-                <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                <div className="mt-0.5 font-mono text-micro text-fg-muted">
                   security.requirePasswordLocally
                 </div>
               </div>
@@ -911,7 +910,45 @@ export const SecurityPage: React.FC = () => {
             </div>
 
             {!authStatus?.passwordSet ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-[var(--warn-soft)] p-3 text-xs text-[var(--warn)] dark:border-amber-900">
+              <Callout
+                tone="warn"
+                actions={
+                  authStatus?.canonicalOrigin &&
+                  typeof window !== 'undefined' &&
+                  authStatus.canonicalOrigin !== window.location.origin ? (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={async () => {
+                          const setupUrl = `${authStatus.canonicalOrigin}/setup`;
+                          try {
+                            await navigator.clipboard.writeText(setupUrl);
+                            pushToast('已复制首次设置地址，请在浏览器中打开', 'success');
+                          } catch {
+                            pushToast(`请手动复制此地址到浏览器打开：${setupUrl}`, 'info');
+                          }
+                        }}
+                      >
+                        复制首次设置地址
+                      </Button>
+                      {!isDesktopOrigin() && (
+                        <a
+                          href={`${authStatus.canonicalOrigin}/setup`}
+                          rel="noreferrer"
+                          className="inline-flex h-7 items-center rounded-md border border-strong bg-surface px-2.5 text-compact font-medium text-fg hover:bg-hover"
+                        >
+                          前往首次设置 (/setup)
+                        </a>
+                      )}
+                    </>
+                  ) : (
+                    <Button size="sm" variant="secondary" onClick={() => navigate('setup')}>
+                      前往首次设置 (/setup)
+                    </Button>
+                  )
+                }
+              >
                 <div className="space-y-1">
                   <p>
                     当前尚未设定管理员密码；请前往规范浏览器地址的首次设置页完成设密
@@ -920,62 +957,27 @@ export const SecurityPage: React.FC = () => {
                   {authStatus?.canonicalOrigin &&
                     typeof window !== 'undefined' &&
                     authStatus.canonicalOrigin !== window.location.origin && (
-                      <code className="block break-all rounded bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)]">
+                      <code className="block break-all rounded-sm bg-surface px-2 py-1 font-mono text-micro text-fg">
                         {`${authStatus.canonicalOrigin}/setup`}
                       </code>
                     )}
                 </div>
-                {authStatus?.canonicalOrigin &&
-                typeof window !== 'undefined' &&
-                authStatus.canonicalOrigin !== window.location.origin ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={async () => {
-                        const setupUrl = `${authStatus.canonicalOrigin}/setup`;
-                        try {
-                          await navigator.clipboard.writeText(setupUrl);
-                          pushToast('已复制首次设置地址，请在浏览器中打开', 'success');
-                        } catch {
-                          pushToast(`请手动复制此地址到浏览器打开：${setupUrl}`, 'info');
-                        }
-                      }}
-                    >
-                      复制首次设置地址
-                    </Button>
-                    {!isDesktopOrigin() && (
-                      <a
-                        href={`${authStatus.canonicalOrigin}/setup`}
-                        rel="noreferrer"
-                        className="inline-flex h-7 items-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                      >
-                        前往首次设置 (/setup)
-                      </a>
-                    )}
-                  </div>
-                ) : (
-                  <Button size="sm" variant="secondary" onClick={() => navigate('setup')}>
-                    前往首次设置 (/setup)
-                  </Button>
-                )}
-              </div>
+              </Callout>
             ) : (
               <form onSubmit={(e) => void handleChangePassword(e)} className="space-y-2.5">
                 <div>
                   <label
                     htmlFor="sec-current-password"
-                    className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+                    className="mb-1 block text-micro font-medium text-fg-secondary"
                   >
                     当前密码
                   </label>
-                  <input
+                  <TextInput
                     id="sec-current-password"
                     type="password"
                     autoComplete="current-password"
                     value={currentPassword}
                     onChange={(e) => setCurrentPassword(e.target.value)}
-                    className={inputClass}
                     placeholder="输入当前管理员密码"
                   />
                 </div>
@@ -983,40 +985,38 @@ export const SecurityPage: React.FC = () => {
                   <div>
                     <label
                       htmlFor="sec-new-password"
-                      className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+                      className="mb-1 block text-micro font-medium text-fg-secondary"
                     >
                       新密码
                     </label>
-                    <input
+                    <TextInput
                       id="sec-new-password"
                       type="password"
                       autoComplete="new-password"
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
-                      className={inputClass}
                       placeholder="输入新密码"
                     />
                   </div>
                   <div>
                     <label
                       htmlFor="sec-confirm-password"
-                      className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
+                      className="mb-1 block text-micro font-medium text-fg-secondary"
                     >
                       确认新密码
                     </label>
-                    <input
+                    <TextInput
                       id="sec-confirm-password"
                       type="password"
                       autoComplete="new-password"
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
-                      className={inputClass}
                       placeholder="再次输入新密码"
                     />
                   </div>
                 </div>
                 <div className="flex items-center justify-between pt-1">
-                  <span className="text-[11px] text-[var(--text-muted)]">
+                  <span className="text-micro text-fg-muted">
                     认证方式：{authStatus?.authKind || 'unknown'}
                   </span>
                   <Button type="submit" size="sm" variant="primary" disabled={pwBusy}>
@@ -1052,7 +1052,7 @@ export const SecurityPage: React.FC = () => {
           <div className="space-y-3 p-4">
             {securityError && !securityState ? (
               <EmptyState
-                icon={<AlertTriangle className="h-6 w-6 text-[var(--danger)]" />}
+                icon={<AlertTriangle className="h-6 w-6 text-danger-fg" />}
                 title="安全状态读取失败"
                 description={securityError}
                 action={
@@ -1064,19 +1064,24 @@ export const SecurityPage: React.FC = () => {
             ) : (
               <>
                 {securityError && (
-                  <div className="flex items-center justify-between gap-2 rounded-md border border-amber-300 bg-[var(--warn-soft)] px-3 py-2 text-[11px] text-[var(--warn)] dark:border-amber-900">
-                    <span>最近刷新失败，当前显示缓存值：{securityError}</span>
-                    <Button size="sm" variant="ghost" onClick={() => void loadAll()}>
-                      重试
-                    </Button>
-                  </div>
+                  <Callout
+                    tone="warn"
+                    compact
+                    actions={
+                      <Button size="sm" variant="ghost" onClick={() => void loadAll()}>
+                        重试
+                      </Button>
+                    }
+                  >
+                    最近刷新失败，当前显示缓存值：{securityError}
+                  </Callout>
                 )}
-                <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-hairline)] p-3">
+                <div className="flex items-center justify-between gap-3 rounded-md border border-hairline p-3">
                   <div>
-                    <div className="text-xs font-medium text-[var(--text-primary)]">
+                    <div className="text-compact font-medium text-fg">
                       出站拦截后通知主人
                     </div>
-                    <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                    <div className="font-mono text-micro text-fg-muted">
                       interceptNotify（触发出站拦截后向主人发送提醒）
                     </div>
                   </div>
@@ -1088,12 +1093,12 @@ export const SecurityPage: React.FC = () => {
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border-hairline)] p-3">
+                <div className="flex items-center justify-between gap-3 rounded-md border border-hairline p-3">
                   <div>
-                    <div className="text-xs font-medium text-[var(--text-primary)]">
+                    <div className="text-compact font-medium text-fg">
                       出站敏感内容与越权防护
                     </div>
-                    <div className="font-mono text-[11px] text-[var(--text-muted)]">outboundGuard</div>
+                    <div className="font-mono text-micro text-fg-muted">outboundGuard</div>
                   </div>
                   <Switch
                     checked={securityState?.security.outboundGuard ?? true}
@@ -1103,26 +1108,26 @@ export const SecurityPage: React.FC = () => {
                   />
                 </div>
 
-                <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 text-xs">
+                <div className="rounded-md border border-hairline bg-subtle p-3 text-compact">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-[var(--text-primary)]">状态目录权限</span>
+                    <span className="font-medium text-fg">状态目录权限</span>
                     <Button size="sm" onClick={() => void handleReharden()} disabled={rehardenBusy}>
                       <Terminal className="h-3.5 w-3.5" />
                       {rehardenBusy ? '加固中…' : '重新加固目录'}
                     </Button>
                   </div>
                   {securityState?.stateDir.path && (
-                    <div className="mt-1.5 break-all font-mono text-[11px] text-[var(--text-muted)]">
+                    <div className="mt-1.5 break-all font-mono text-micro text-fg-muted">
                       {securityState.stateDir.path}
                     </div>
                   )}
                   {securityState?.stateDir.error && (
-                    <p className="mt-1 text-[11px] text-[var(--danger)]">
+                    <p className="mt-1 text-micro text-danger-fg">
                       {securityState.stateDir.error}
                     </p>
                   )}
                   {securityState?.stateDir.manualCommand && (
-                    <pre className="mt-2 overflow-x-auto rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                    <pre className="mt-2 overflow-x-auto rounded-sm border border-hairline bg-surface p-2 font-mono text-micro text-fg-secondary">
                       {securityState.stateDir.manualCommand}
                     </pre>
                   )}
@@ -1173,7 +1178,7 @@ export const SecurityPage: React.FC = () => {
         <div className="p-4">
           {sessionsError ? (
             <EmptyState
-              icon={<AlertTriangle className="h-6 w-6 text-[var(--danger)]" />}
+              icon={<AlertTriangle className="h-6 w-6 text-danger-fg" />}
               title="浏览器会话列表读取失败"
               description={sessionsError}
               action={
@@ -1191,21 +1196,21 @@ export const SecurityPage: React.FC = () => {
             />
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)]">
-                    <th className="py-2 pr-3 font-medium">会话 ID</th>
-                    <th className="py-2 pr-3 font-medium">来源 Origin</th>
-                    <th className="py-2 pr-3 font-medium">创建时间</th>
-                    <th className="py-2 pr-3 font-medium">最近活跃</th>
-                    <th className="py-2 pr-3 font-medium">过期时间</th>
-                    <th className="py-2 text-right font-medium">操作</th>
+              <table className="w-full border-collapse text-left text-compact">
+                <thead className="border-b border-hairline bg-subtle text-fg-muted">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">会话 ID</th>
+                    <th className="px-3 py-2 font-medium">来源 Origin</th>
+                    <th className="px-3 py-2 font-medium">创建时间</th>
+                    <th className="px-3 py-2 font-medium">最近活跃</th>
+                    <th className="px-3 py-2 font-medium">过期时间</th>
+                    <th className="px-3 py-2 text-right font-medium">操作</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[var(--border-hairline)]">
+                <tbody className="divide-y divide-hairline">
                   {sessions.map((sess) => (
-                    <tr key={sess.id}>
-                      <td className="py-2 pr-3 font-mono text-[11px]">
+                    <tr key={sess.id} className="hover:bg-hover/60">
+                      <td className="px-3 py-2 font-mono text-micro">
                         <span>{sess.id}</span>
                         {sess.current && (
                           <Badge tone="accent" className="ml-1.5">
@@ -1213,19 +1218,19 @@ export const SecurityPage: React.FC = () => {
                           </Badge>
                         )}
                       </td>
-                      <td className="py-2 pr-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                      <td className="px-3 py-2 font-mono text-micro text-fg-secondary">
                         {sess.origin}
                       </td>
-                      <td className="py-2 pr-3 text-[var(--text-secondary)]">
+                      <td className="px-3 py-2 tabular-nums text-fg-secondary">
                         {formatDateTimeMs(sess.createdMs)}
                       </td>
-                      <td className="py-2 pr-3 text-[var(--text-secondary)]">
+                      <td className="px-3 py-2 tabular-nums text-fg-secondary">
                         {formatDateTimeMs(sess.lastUsedMs)}
                       </td>
-                      <td className="py-2 pr-3 text-[var(--text-secondary)]">
+                      <td className="px-3 py-2 tabular-nums text-fg-secondary">
                         {formatDateTimeMs(sess.expiresMs)}
                       </td>
-                      <td className="py-2 text-right">
+                      <td className="px-3 py-2 text-right">
                         <Button
                           size="sm"
                           variant="ghost"
@@ -1238,7 +1243,7 @@ export const SecurityPage: React.FC = () => {
                             )
                           }
                         >
-                          <Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />
+                          <Trash2 className="h-3.5 w-3.5 text-danger-fg" />
                           吊销
                         </Button>
                       </td>

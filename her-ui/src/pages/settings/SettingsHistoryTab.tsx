@@ -6,10 +6,9 @@ import {
   undoGlobalSetting,
 } from '../../api/config';
 import { EmptyState, SkeletonLines } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
+import { Badge, Button, Callout, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
-import { INPUT_CLASS } from '../../utils/herHelpers';
 
 function formatHistoryValue(val: unknown): string {
   if (val === undefined) return '（未定义）';
@@ -203,7 +202,7 @@ export const SettingsHistoryTab: React.FC = () => {
         />
 
         <div className="grid gap-3 md:grid-cols-[1fr_1fr_auto]">
-          <input
+          <TextInput
             type="text"
             value={settingFilterInput}
             onChange={(e) => setSettingFilterInput(e.target.value)}
@@ -213,13 +212,11 @@ export const SettingsHistoryTab: React.FC = () => {
               }
             }}
             placeholder="输入完整 setting key 过滤（如 harness.model）"
-            className={INPUT_CLASS}
           />
-          <select
+          <Select
             aria-label="按会话过滤设置历史"
             value={conversationFilter}
             onChange={(e) => setConversationFilter(e.target.value)}
-            className={INPUT_CLASS}
           >
             <option value="">全部作用域（含全局与会话）</option>
             {conversations.map((c) => (
@@ -227,7 +224,7 @@ export const SettingsHistoryTab: React.FC = () => {
                 {c.name ? `${c.name} (${c.key})` : c.key}
               </option>
             ))}
-          </select>
+          </Select>
           {(settingFilterInput || conversationFilter) && (
             <Button
               size="sm"
@@ -252,9 +249,9 @@ export const SettingsHistoryTab: React.FC = () => {
         />
 
         {historyError && (
-          <div className="mb-3 rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
+          <Callout tone="danger" role="alert" compact className="mb-3">
             {historyError}
-          </div>
+          </Callout>
         )}
 
         {loading && entries.length === 0 ? (
@@ -293,17 +290,17 @@ export const SettingsHistoryTab: React.FC = () => {
             }
           />
         ) : (
-          <div className="divide-y divide-[var(--border-hairline)]">
+          <div className="divide-y divide-hairline">
             {entries.map((entry) => {
               const undoPolicy = canUndoEntry(entry);
               const isConversationScope = entry.scope !== 'global' && entry.scope.length > 0;
               const isGlobalSetting = settingMap.has(entry.setting);
               const undoBusy = loading || loadingMore || isFilterPending || undoingEntry !== null;
               return (
-                <div key={entry.entry} className="space-y-2 py-3 text-xs">
+                <div key={entry.entry} className="space-y-2 py-3 text-compact">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-semibold text-[var(--text-muted)]">
+                      <span className="font-mono font-semibold text-fg-muted">
                         #{entry.entry}
                       </span>
                       <button
@@ -317,7 +314,7 @@ export const SettingsHistoryTab: React.FC = () => {
                             jumpToSetting(entry.setting, false);
                           }
                         }}
-                        className="font-mono font-semibold text-[var(--accent)] hover:underline"
+                        className="font-mono font-semibold text-accent-fg hover:underline"
                       >
                         {entry.setting}
                       </button>
@@ -326,20 +323,20 @@ export const SettingsHistoryTab: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setInspector({ kind: 'conversation', id: entry.scope })}
-                          className="font-mono text-[11px] text-[var(--accent)] hover:underline"
+                          className="font-mono text-micro text-accent-fg hover:underline"
                         >
                           会话: {entry.scope}
                         </button>
                       ) : (
                         <Badge tone="accent">global</Badge>
                       )}
-                      <span className="text-[11px] text-[var(--text-muted)]">
+                      <span className="text-micro text-fg-muted">
                         操作者: {entry.actor || '—'}
                       </span>
                     </div>
 
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                      <span className="font-mono text-micro tabular-nums text-fg-muted">
                         {formatDateTimeMs(entry.atMs)}
                       </span>
                       <Button
@@ -356,15 +353,15 @@ export const SettingsHistoryTab: React.FC = () => {
                   </div>
 
                   <div className="grid gap-2 md:grid-cols-2">
-                    <div className="rounded bg-[var(--bg-subtle)]/50 px-2.5 py-1.5">
-                      <div className="text-[10.5px] text-[var(--text-muted)]">变更前 (old)</div>
-                      <pre className="mt-0.5 overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-[var(--text-secondary)]">
+                    <div className="rounded-md bg-subtle/50 px-2.5 py-1.5">
+                      <div className="text-micro text-fg-muted">变更前 (old)</div>
+                      <pre className="mt-0.5 overflow-x-auto whitespace-pre-wrap break-all font-mono text-micro text-fg-secondary">
                         {formatHistoryValue(entry.old)}
                       </pre>
                     </div>
-                    <div className="rounded bg-[var(--bg-subtle)]/50 px-2.5 py-1.5">
-                      <div className="text-[10.5px] text-[var(--text-muted)]">变更后 (new)</div>
-                      <pre className="mt-0.5 overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-[var(--text-primary)]">
+                    <div className="rounded-md bg-subtle/50 px-2.5 py-1.5">
+                      <div className="text-micro text-fg-muted">变更后 (new)</div>
+                      <pre className="mt-0.5 overflow-x-auto whitespace-pre-wrap break-all font-mono text-micro text-fg">
                         {formatHistoryValue(entry.new)}
                       </pre>
                     </div>

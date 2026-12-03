@@ -11,10 +11,9 @@ import {
   ToolLogEntry,
 } from '../../api/config';
 import { EmptyState, SearchInput, SegmentedControl, SkeletonLines } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
+import { Badge, Button, Callout, Card, CardHeader, Select, TextInput } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatDateTimeValue, formatErrorMessage } from '../../utils/format';
-import { INPUT_CLASS } from '../../utils/herHelpers';
 
 export const DiagnosticsTab: React.FC = () => {
   const { conversations, setInspector, openConfirm, pushToast } = useConsole();
@@ -281,9 +280,9 @@ export const DiagnosticsTab: React.FC = () => {
             }
           />
         ) : (
-          <div className="divide-y divide-[var(--border-hairline)]">
+          <div className="divide-y divide-hairline">
             {filteredFeedback.map((entry) => (
-              <div key={entry.id} className="flex flex-col gap-1 py-2.5 text-xs">
+              <div key={entry.id} className="flex flex-col gap-1 py-2.5 text-compact">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge tone={levelTone(entry.level)}>{entry.level}</Badge>
@@ -291,17 +290,17 @@ export const DiagnosticsTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setInspector({ kind: 'conversation', id: entry.key! })}
-                        className="font-mono text-[11px] text-[var(--accent)] hover:underline"
+                        className="font-mono text-micro text-accent-fg hover:underline"
                       >
                         {entry.key}
                       </button>
                     )}
                   </div>
-                  <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                  <span className="font-mono text-micro tabular-nums text-fg-muted">
                     {formatDateTimeValue(entry.time)}
                   </span>
                 </div>
-                <div className="text-[var(--text-primary)]">{entry.message}</div>
+                <div className="text-fg">{entry.message}</div>
               </div>
             ))}
           </div>
@@ -368,7 +367,7 @@ export const DiagnosticsTab: React.FC = () => {
             }
           />
         ) : (
-          <div className="divide-y divide-[var(--border-hairline)]">
+          <div className="divide-y divide-hairline">
             {filteredToolLog.map((entry, idx) => {
               const name = String(entry.tool || entry.name || `entry-${idx + 1}`);
               const convKey = entry.key || entry.conversation;
@@ -380,10 +379,10 @@ export const DiagnosticsTab: React.FC = () => {
                     ? 'success'
                     : 'neutral';
               return (
-                <div key={`${name}-${ts ?? idx}`} className="py-2.5 text-xs">
+                <div key={`${name}-${ts ?? idx}`} className="py-2.5 text-compact">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-semibold text-[var(--text-primary)]">
+                      <span className="font-mono font-semibold text-fg">
                         {name}
                       </span>
                       <Badge tone={statusTone}>
@@ -393,24 +392,24 @@ export const DiagnosticsTab: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setInspector({ kind: 'conversation', id: convKey })}
-                          className="font-mono text-[11px] text-[var(--accent)] hover:underline"
+                          className="font-mono text-micro text-accent-fg hover:underline"
                         >
                           {convKey}
                         </button>
                       )}
                     </div>
-                    <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                    <span className="font-mono text-micro tabular-nums text-fg-muted">
                       {formatDateTimeMs(ts)}
                     </span>
                   </div>
                   {entry.summary && (
-                    <div className="mt-1 text-[var(--text-secondary)]">{entry.summary}</div>
+                    <div className="mt-1 text-fg-secondary">{entry.summary}</div>
                   )}
                   <details className="mt-1.5">
-                    <summary className="cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+                    <summary className="cursor-pointer text-micro text-fg-muted hover:text-fg">
                       查看原始详情 JSON
                     </summary>
-                    <pre className="mt-1 overflow-x-auto rounded bg-[var(--bg-subtle)] p-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                    <pre className="mt-1 overflow-x-auto rounded-md bg-subtle p-2 font-mono text-micro text-fg-secondary">
                       {JSON.stringify(entry, null, 2)}
                     </pre>
                   </details>
@@ -440,7 +439,7 @@ export const DiagnosticsTab: React.FC = () => {
 
         <div className="mb-3 grid gap-2 sm:grid-cols-[1fr_240px]">
           {conversations.length > 0 ? (
-            <select
+            <Select
               aria-label="选择会话查看发送队列"
               value={selectedOutboxKey}
               onChange={(e) => {
@@ -448,7 +447,6 @@ export const DiagnosticsTab: React.FC = () => {
                 setSelectedOutboxKey(next);
                 void loadOutbox(next);
               }}
-              className={INPUT_CLASS}
             >
               <option value="">（请选择会话）</option>
               {conversations.map((c) => (
@@ -456,9 +454,9 @@ export const DiagnosticsTab: React.FC = () => {
                   {c.name ? `${c.name} (${c.key})` : c.key}
                 </option>
               ))}
-            </select>
+            </Select>
           ) : (
-            <input
+            <TextInput
               type="text"
               value={selectedOutboxKey}
               onChange={(e) => {
@@ -469,10 +467,9 @@ export const DiagnosticsTab: React.FC = () => {
                 setOutboxError(null);
               }}
               placeholder="填入打算查询的对话标识，例如以 group: 开头的群聊或 private: 开头的单聊"
-              className={INPUT_CLASS}
             />
           )}
-          <input
+          <TextInput
             type="text"
             value={selectedOutboxKey}
             onChange={(e) => {
@@ -488,14 +485,13 @@ export const DiagnosticsTab: React.FC = () => {
               }
             }}
             placeholder="或手动输入会话键后回车查询"
-            className={INPUT_CLASS}
           />
         </div>
 
         {outboxError && (
-          <div className="mb-3 rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--text-primary)]">
+          <Callout tone="danger" role="alert" compact className="mb-3">
             {outboxError}
-          </div>
+          </Callout>
         )}
 
         {!selectedOutboxKey.trim() ? (
@@ -525,11 +521,11 @@ export const DiagnosticsTab: React.FC = () => {
               return (
                 <div
                   key={batch.batchId}
-                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/35 p-3 text-xs"
+                  className="rounded-md border border-hairline bg-subtle/35 p-3 text-compact"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-semibold text-[var(--text-primary)]">
+                      <span className="font-mono font-semibold text-fg">
                         {batch.batchId}
                       </span>
                       <Badge tone={batchTone}>
@@ -542,7 +538,7 @@ export const DiagnosticsTab: React.FC = () => {
                         <Badge tone="warn">待确认 {batch.unknown.length}</Badge>
                       )}
                     </div>
-                    <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                    <span className="font-mono text-micro tabular-nums text-fg-muted">
                       {formatDateTimeMs(batch.createdAt)}
                     </span>
                   </div>
@@ -550,16 +546,16 @@ export const DiagnosticsTab: React.FC = () => {
                     {batch.items.map((item) => (
                       <div
                         key={`${batch.batchId}-${item.idx}`}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--bg-surface)] px-2 py-1"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-sm bg-surface px-2 py-1"
                       >
-                        <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">
+                        <span className="min-w-0 flex-1 truncate text-fg">
                           #{item.idx + 1} · {item.text}
                         </span>
                         <div className="flex items-center gap-1.5">
                           <Badge tone={outboxItemTone(item.state)}>{item.state}</Badge>
                           {item.verified && <Badge tone="success">已核验</Badge>}
                           {item.messageId != null && (
-                            <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                            <span className="font-mono text-micro tabular-nums text-fg-muted">
                               msg:{item.messageId}
                             </span>
                           )}

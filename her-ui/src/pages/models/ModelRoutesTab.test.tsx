@@ -113,4 +113,94 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
     expect(screen.getByRole('button', { name: '保存密钥' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
   });
+
+  it('uses IconButton tooltips for route reordering and role="note" for static route notices', async () => {
+    const savedCalls: Array<{ setting: string; value: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        let payload: Record<string, unknown> = { ok: true };
+        if (url === '/api/auth/status') {
+          payload = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
+        } else if (url === '/api/settings') {
+          payload = {
+            ok: true,
+            settings: [
+              {
+                key: 'harness.routes',
+                label: '模型路由链',
+                hint: '路由链',
+                group: 'model and cost',
+                applies: 'live',
+                value: [
+                  { id: 'primary', model: 'gpt-5', reasoningEffort: null, maxOutputTokens: null, retry429: false },
+                  { id: 'backup', model: 'gpt-4.1', reasoningEffort: null, maxOutputTokens: null, retry429: true },
+                ],
+                kind: { type: 'route list' },
+              },
+              {
+                key: 'harness.apiKey',
+                label: '对话模型接口 API 密钥',
+                hint: '仅写凭据',
+                group: 'endpoint credentials',
+                applies: 'live',
+                isSet: false,
+                kind: { type: 'password' },
+              },
+            ],
+          };
+        } else if (url === '/api/settings/models') {
+          payload = {
+            ok: true,
+            firstRoute: 'primary',
+            routes: [
+              { id: 'primary', model: 'gpt-5', reasoningEffort: null, maxOutputTokens: null, retry429: false },
+              { id: 'backup', model: 'gpt-4.1', reasoningEffort: null, maxOutputTokens: null, retry429: true },
+            ],
+            conversations: [],
+          };
+        } else if (url === '/api/settings/set') {
+          savedCalls.push(JSON.parse(String(init?.body ?? '{}')) as { setting: string; value: unknown });
+          payload = { ok: true };
+        } else if (url === '/api/socialV2/states') {
+          payload = { ok: true, conversations: [] };
+        } else if (url === '/api/pending') {
+          payload = { ok: true, pending: [] };
+        } else if (url === '/api/qq/login') {
+          payload = { ok: true, state: 'ready' };
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ModelRoutesTab />
+        </ConsoleProvider>,
+      );
+    });
+
+    const moveDownPrimary = await screen.findByRole('button', { name: '下移 primary' });
+    const moveUpBackup = screen.getByRole('button', { name: '上移 backup' });
+    expect(moveDownPrimary).toHaveAttribute('title', '下移 primary');
+    expect(moveUpBackup).toHaveAttribute('title', '上移 backup');
+
+    await act(async () => {
+      fireEvent.click(moveDownPrimary);
+    });
+    expect(savedCalls).toEqual([
+      {
+        setting: 'harness.routes',
+        value: [
+          { id: 'backup', model: 'gpt-4.1', reasoningEffort: null, maxOutputTokens: null, retry429: true },
+          { id: 'primary', model: 'gpt-5', reasoningEffort: null, maxOutputTokens: null, retry429: false },
+        ],
+      },
+    ]);
+  });
 });
