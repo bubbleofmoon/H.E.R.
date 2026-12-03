@@ -41,30 +41,6 @@
   --ds-shadow-control: 0 1px 2px rgba(15, 23, 42, 0.06);
   --ds-shadow-floating: 0 4px 12px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
   --ds-shadow-overlay: 0 12px 32px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
-
-  /* Legacy aliases retained during expand-contract migration */
-  --bg-canvas: var(--ds-canvas);
-  --bg-surface: var(--ds-surface);
-  --bg-subtle: var(--ds-subtle);
-  --bg-hover: var(--ds-hover);
-  --border-hairline: var(--ds-border-hairline);
-  --border-strong: var(--ds-border-strong);
-  --text-primary: var(--ds-fg);
-  --text-secondary: var(--ds-fg-secondary);
-  --text-muted: var(--ds-fg-muted);
-  --accent: var(--ds-accent-fg);
-  --accent-hover: var(--ds-accent-hover);
-  --accent-soft: var(--ds-accent-soft);
-  --accent-solid: var(--ds-accent-solid);
-  --accent-solid-hover: var(--ds-accent-solid-hover);
-  --accent-text: var(--ds-fg-on-accent);
-  --success: var(--ds-success-fg);
-  --success-soft: var(--ds-success-soft);
-  --warn: var(--ds-warn-fg);
-  --warn-soft: var(--ds-warn-soft);
-  --danger: var(--ds-danger-fg);
-  --danger-soft: var(--ds-danger-soft);
-  --danger-solid: var(--ds-danger-solid);
 }
 
 .dark {
@@ -103,30 +79,6 @@
   --ds-shadow-control: 0 1px 2px rgba(0, 0, 0, 0.28);
   --ds-shadow-floating: 0 6px 16px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.24);
   --ds-shadow-overlay: 0 16px 40px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.32);
-
-  /* Legacy aliases retained during expand-contract migration */
-  --bg-canvas: var(--ds-canvas);
-  --bg-surface: var(--ds-surface);
-  --bg-subtle: var(--ds-subtle);
-  --bg-hover: var(--ds-hover);
-  --border-hairline: var(--ds-border-hairline);
-  --border-strong: var(--ds-border-strong);
-  --text-primary: var(--ds-fg);
-  --text-secondary: var(--ds-fg-secondary);
-  --text-muted: var(--ds-fg-muted);
-  --accent: var(--ds-accent-fg);
-  --accent-hover: var(--ds-accent-hover);
-  --accent-soft: var(--ds-accent-soft);
-  --accent-solid: var(--ds-accent-solid);
-  --accent-solid-hover: var(--ds-accent-solid-hover);
-  --accent-text: var(--ds-fg-on-accent);
-  --success: var(--ds-success-fg);
-  --success-soft: var(--ds-success-soft);
-  --warn: var(--ds-warn-fg);
-  --warn-soft: var(--ds-warn-soft);
-  --danger: var(--ds-danger-fg);
-  --danger-soft: var(--ds-danger-soft);
-  --danger-solid: var(--ds-danger-solid);
 }
 
 @theme inline {
@@ -318,7 +270,7 @@ textarea:focus-visible {
   [role="note"],
   [role="status"],
   [role="switch"],
-  .surface-card,
+  section,
   .border-hairline,
   .border-strong {
     border-color: ButtonText;
@@ -333,54 +285,5 @@ textarea:focus-visible {
   [aria-invalid="true"] {
     border-color: Mark !important;
     outline-color: Mark !important;
-  }
-}
-
-@layer components {
-  .surface-canvas {
-    background-color: var(--bg-canvas);
-  }
-
-  .surface-card {
-    background-color: var(--bg-surface);
-    border-color: var(--border-hairline);
-  }
-
-  .surface-subtle {
-    background-color: var(--bg-subtle);
-  }
-
-  .border-hairline {
-    border-color: var(--border-hairline);
-  }
-
-  .border-strong {
-    border-color: var(--border-strong);
-  }
-
-  .text-primary {
-    color: var(--text-primary);
-  }
-
-  .text-secondary {
-    color: var(--text-secondary);
-  }
-
-  .text-muted {
-    color: var(--text-muted);
-  }
-
-  .accent-bg {
-    background-color: var(--accent-solid);
-    color: var(--accent-text);
-  }
-
-  .accent-bg:hover {
-    background-color: var(--accent-solid-hover);
-  }
-
-  .accent-soft-bg {
-    background-color: var(--accent-soft);
-    color: var(--accent);
   }
 }

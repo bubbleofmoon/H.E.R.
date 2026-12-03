@@ -12,9 +12,6 @@ import {
 
 export { unicodeScalarLength, utf8ByteLength };
 
-export const INPUT_CLASS =
-  'w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50';
-
 const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
   'harness.apiBaseUrl': {
     label: '模型接口地址（harness.apiBaseUrl）',

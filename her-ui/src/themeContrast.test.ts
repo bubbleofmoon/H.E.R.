@@ -70,31 +70,6 @@ function contrastRatio(fgHex: string, bgHex: string): number {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-const LEGACY_CONTRAST_PAIRS: ReadonlyArray<readonly [string, string]> = [
-  ['--text-primary', '--bg-canvas'],
-  ['--text-primary', '--bg-surface'],
-  ['--text-primary', '--bg-subtle'],
-  ['--text-primary', '--bg-hover'],
-  ['--text-secondary', '--bg-canvas'],
-  ['--text-secondary', '--bg-surface'],
-  ['--text-secondary', '--bg-subtle'],
-  ['--text-muted', '--bg-canvas'],
-  ['--text-muted', '--bg-surface'],
-  ['--text-muted', '--bg-subtle'],
-  ['--accent', '--bg-surface'],
-  ['--accent', '--bg-subtle'],
-  ['--accent', '--accent-soft'],
-  ['--accent-text', '--accent-solid'],
-  ['--accent-text', '--accent-solid-hover'],
-  ['--accent-text', '--danger-solid'],
-  ['--success', '--bg-surface'],
-  ['--success', '--success-soft'],
-  ['--warn', '--bg-surface'],
-  ['--warn', '--warn-soft'],
-  ['--danger', '--bg-surface'],
-  ['--danger', '--danger-soft'],
-];
-
 const DS_CONTRAST_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['--ds-fg', '--ds-canvas'],
   ['--ds-fg', '--ds-surface'],
@@ -136,26 +111,6 @@ const DS_CONTRAST_PAIRS: ReadonlyArray<readonly [string, string]> = [
 ];
 
 describe('theme WCAG 2.1 AA token contrast', () => {
-  it('light and dark themes maintain >= 4.5:1 contrast across legacy pairs', async () => {
-    const indexCss = await loadIndexCss();
-    const themes: ReadonlyArray<readonly [string, ThemeTokens]> = [
-      ['light', parseThemeBlock(indexCss, /:root\s*\{([^}]*)\}/)],
-      ['dark', parseThemeBlock(indexCss, /\.dark\s*\{([^}]*)\}/)],
-    ];
-
-    for (const [themeName, tokens] of themes) {
-      for (const [fg, bg] of LEGACY_CONTRAST_PAIRS) {
-        expect(tokens[fg], `${themeName} missing token ${fg}`).toBeDefined();
-        expect(tokens[bg], `${themeName} missing token ${bg}`).toBeDefined();
-        const ratio = contrastRatio(tokens[fg], tokens[bg]);
-        expect(
-          ratio,
-          `${themeName} contrast for ${fg} (${tokens[fg]}) on ${bg} (${tokens[bg]})`,
-        ).toBeGreaterThanOrEqual(4.5);
-      }
-    }
-  });
-
   it('light and dark themes define --ds-* tokens with >= 4.5:1 contrast across all pairs', async () => {
     const indexCss = await loadIndexCss();
     const themes: ReadonlyArray<readonly [string, ThemeTokens]> = [
