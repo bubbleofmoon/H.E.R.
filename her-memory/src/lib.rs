@@ -15,10 +15,10 @@ pub use migrate::{
 };
 use parity_clock::now_ms;
 pub use store::{
-    Admin, CardEvidenceInput, CardVersionWithEvidence, DatedEvent, DigestCardWrite, DigestCursor,
-    EventSourceLink, ForgetError, ImpressionCard, ImpressionCardEvidence, ImpressionCardVersion,
-    MemoryStore, NewDatedEvent, NewMemory, PersonCardDetail, PersonCardSummary, Reader,
-    VerifiedMessage, VisibleCard,
+    ActiveMemoryRecord, Admin, CardEvidenceInput, CardVersionWithEvidence, DatedEvent,
+    DigestCardWrite, DigestCursor, DigestMemorySupersession, EventSourceLink, ForgetError,
+    ImpressionCard, ImpressionCardEvidence, ImpressionCardVersion, MemoryStore, NewDatedEvent,
+    NewMemory, PersonCardDetail, PersonCardSummary, Reader, VerifiedMessage, VisibleCard,
 };
 
 /// Current memory schema version (`PRAGMA user_version`). Version 1 is the frozen

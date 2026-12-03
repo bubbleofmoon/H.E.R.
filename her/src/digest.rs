@@ -3,6 +3,7 @@
 //! backlog check and reserved2 idle rotation all call it.
 mod conversation;
 mod evidence;
+mod hygiene;
 #[cfg(test)]
 mod tests;
 

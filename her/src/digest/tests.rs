@@ -106,7 +106,7 @@ fn reserved2_digest_writes_inferences_with_bridge_provenance_from_a_fake_model()
         {"seq":2,"sender":"管理员","userId":"9001","isOwner":true,"text":"/reset","isSelf":false},
         {"seq":3,"sender":"乙","userId":"5002","text":"我下周搬家","isSelf":false}
     ]));
-    let model = Fake::new(vec![Ok(r#"[{"subject":"爬山","content":"甲周六去爬山","source":"model-claimed","kind":"fact"},{"subject":"x","content":"  "}]"#)]);
+    let model = Fake::new(vec![Ok(r#"[{"subject":"爬山","content":"甲周六去爬山","seq":1,"quote":"周六去爬山","source":"model-claimed","kind":"fact"},{"subject":"x","content":"  ","seq":1,"quote":"周六去爬山"}]"#)]);
     assert_eq!(run(&context, &model, "group:42", &ANY), Ok(Outcome::Written { through: 3, memories: 1 }));
     assert_eq!(rows(&root), vec![("group:42".to_string(), "inference".to_string(), "digest:group:42:msg:1-3".to_string(), "甲周六去爬山".to_string())]);
     let inputs = model.inputs();
@@ -129,7 +129,7 @@ fn commands_and_her_own_notices_never_reach_the_digest_input() {
     echo["post_type"] = json!("message_sent");
     journal_message(&context, "private:9001", 4, echo);
     journal_message(&context, "private:9001", 5, private_text(9001, "明天提醒我交房租"));
-    let model = Fake::new(vec![Ok(r#"[{"subject":"房租","content":"主人明天要交房租"}]"#)]);
+    let model = Fake::new(vec![Ok(r#"[{"subject":"房租","content":"主人明天要交房租","seq":5,"quote":"明天提醒我交房租"}]"#)]);
     assert_eq!(run(&context, &model, "private:9001", &ANY), Ok(Outcome::Written { through: 5, memories: 1 }));
     assert_eq!(rows(&root)[0].2, "digest:private:9001:inbound:1-5");
     let inputs = model.inputs();
@@ -220,7 +220,7 @@ fn harness_conversation_is_digested_with_her_replies_from_conversation_storage()
     conn.execute("INSERT INTO events(session_id,turn_id,kind,payload,created_ms) VALUES('s1','t1','assistant',?1,?2)",
         rusqlite::params![json!({"text":"好啊周六下午"}).to_string(), now + 1000]).unwrap();
     drop(conn);
-    let model = Fake::new(vec![Ok(r#"[{"subject":"打球","content":"乙约周六下午打球"}]"#)]);
+    let model = Fake::new(vec![Ok(r#"[{"subject":"打球","content":"乙约周六下午打球","seq":1,"quote":"周末一起打球吗"}]"#)]);
     assert_eq!(run(&context, &model, "group:77", &ANY), Ok(Outcome::Written { through: 1, memories: 1 }));
     let inputs = model.inputs();
     assert!(inputs[0].contains("#1 乙：周末一起打球吗"), "{}", inputs[0]);
@@ -287,7 +287,7 @@ fn a_restarted_sequence_is_read_from_the_start() {
         {"seq":1,"sender":"甲","userId":"5001","text":"第一句","isSelf":false},
         {"seq":2,"sender":"甲","userId":"5001","text":"第二句","isSelf":false}
     ]));
-    let model = Fake::new(vec![Ok(r#"[{"subject":"甲","content":"甲说了两句"}]"#)]);
+    let model = Fake::new(vec![Ok(r#"[{"subject":"甲","content":"甲说了两句","seq":1,"quote":"第一句"}]"#)]);
     assert_eq!(run(&context, &model, "group:42", &ANY), Ok(Outcome::Written { through: 2, memories: 1 }));
     assert!(rows(&root)[0].2.ends_with(":msg:1-2"), "{:?}", rows(&root));
 }
@@ -414,7 +414,7 @@ fn a_batch_of_only_commands_moves_the_cursor_without_the_model_and_reaches_later
     journal.mark_handled(&keys, now).unwrap();
     drop(journal);
     journal_message(&context, "private:9001", 2002, private_text(9001, "明天提醒我交房租"));
-    let model = Fake::new(vec![Ok(r#"[{"subject":"房租","content":"主人明天要交房租"}]"#)]);
+    let model = Fake::new(vec![Ok(r#"[{"subject":"房租","content":"主人明天要交房租","seq":2002,"quote":"明天提醒我交房租"}]"#)]);
     assert_eq!(run(&context, &model, "private:9001", &ANY), Ok(Outcome::Written { through: 2002, memories: 1 }));
     let inputs = model.inputs();
     assert_eq!(inputs.len(), 1, "command-only batches reached the model");
@@ -677,8 +677,8 @@ fn digest_run_shares_one_memory_store_across_multiple_conversations() {
     )
     .unwrap();
     let model = Fake::new(vec![
-        Ok(r#"[{"subject":"甲","content":"甲周六要去爬山"}]"#),
-        Ok(r#"[{"subject":"乙","content":"乙周日要去看电影"}]"#),
+        Ok(r#"[{"subject":"甲","content":"甲周六要去爬山","seq":1,"quote":"周六去爬山"}]"#),
+        Ok(r#"[{"subject":"乙","content":"乙周日要去看电影","seq":1,"quote":"周日去看电影"}]"#),
     ]);
     crate::harness::one_shot::install_test_model(
         &context,
@@ -763,7 +763,7 @@ fn claim_digest_task(context: &RuntimeContext) -> crate::task_runs::RunHandle {
 fn seam2_digest_with_fake_relay_writes_inference_cards_with_verbatim_evidence_and_overflow_notes() {
     let long_detail = format!("最近在学摄影准备买新镜头并且整理了{}", "很多笔记".repeat(12));
     let card_reply = json!({
-        "memories": [{"subject": "茶饮", "content": "甲每天早上喝乌龙茶"}],
+        "memories": [{"subject": "茶饮", "content": "甲每天早上喝乌龙茶", "seq": 1, "quote": "每天早上都要泡乌龙茶"}],
         "cards": [{
             "personId": "5001",
             "summary": format!("每天早上喝乌龙茶\n周末常去西山爬山看风景\n{long_detail}"),
@@ -852,8 +852,8 @@ fn seam2_digest_daily_token_cap_stops_mid_batch_and_resumes_next_day() {
     let _clock = ClockCleanup;
     crate::console::test_clock::install(day1_ms, |_| {});
 
-    let reply_a = json!({"memories": [{"subject": "甲", "content": "甲第一天记录"}], "cards": []}).to_string();
-    let reply_b = json!({"memories": [{"subject": "乙", "content": "乙第二天记录"}], "cards": []}).to_string();
+    let reply_a = json!({"memories": [{"subject": "甲", "content": "甲第一天记录", "seq": 1, "quote": "第一天话题"}], "cards": []}).to_string();
+    let reply_b = json!({"memories": [{"subject": "乙", "content": "乙第二天记录", "seq": 1, "quote": "第二天话题"}], "cards": []}).to_string();
     let (url, seen) = relay(vec![
         (200, completion_with_usage(&reply_a, 70, 40), 0), // 110 tokens >= cap 100
         (200, completion_with_usage(&reply_b, 50, 30), 0),
@@ -1168,5 +1168,505 @@ fn group_digest_excludes_group_card_with_private_evidence_from_prompt() {
     assert!(
         !prompt_seen.contains("群里经常加班"),
         "group digest must exclude the entire hidden mixed-evidence card:\n{prompt_seen}"
+    );
+}
+
+#[test]
+fn hygiene_criterion1_filters_ungrounded_memories_and_events_without_unquoted_fallback() {
+    let (root, context) = fixture(None, CFG(), "http://127.0.0.1:1");
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+    store
+        .correct_card_line("5001", "group:42", None, "对海鲜过敏", Some("owner:console"))
+        .unwrap();
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq": 1, "sender": "甲", "userId": "5001", "text": "我每天早上喝手冲咖啡", "isSelf": false, "time": 1_760_000_000_000_i64},
+            {"seq": 2, "sender": "乙", "userId": "5002", "text": "下周六一起去西山看红叶", "isSelf": false, "time": 1_760_000_005_000_i64}
+        ]),
+    );
+    let reply = json!({
+        "memories": [
+            {"subject": "编造1", "content": "甲喜欢滑雪"},
+            {"subject": "编造2", "content": "甲去过南极", "seq": 1, "quote": "我去过南极"},
+            {"subject": "咖啡", "content": "甲每天早上喝手冲咖啡", "seq": 1, "quote": "每天早上喝手冲咖啡"}
+        ],
+        "cards": [{
+            "personId": "5001",
+            "summary": "编造的新印象",
+            "evidence": [{"seq": 1, "quote": "根本没说过这句话"}]
+        }],
+        "events": [
+            {"occurredAt": "2025-11-01", "participants": ["5001"], "summary": "编造事件", "sourceSeqs": [99], "quote": "不存在的话"},
+            {"occurredAt": "2025-11-02", "participants": ["5002"], "summary": "无引用事件", "sourceSeqs": [2]},
+            {"occurredAt": "2025-11-08", "participants": ["5002"], "summary": "乙约下周六去西山看红叶", "sourceSeqs": [2], "quote": "下周六一起去西山看红叶"}
+        ]
+    })
+    .to_string();
+    let model = Fake::new(vec![Ok(&reply)]);
+    let outcome = Digest::new(&context, &cfg, &*model, &store)
+        .run_conversation("group:42", &ANY, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(outcome, Outcome::Written { through: 2, memories: 1 });
+
+    let written = rows(&root);
+    assert_eq!(written.len(), 1, "ungrounded general memories must be filtered out: {written:?}");
+    assert_eq!(written[0].3, "甲每天早上喝手冲咖啡");
+
+    let card = store
+        .admin()
+        .person_card_detail("5001", "group:42")
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+    assert!(
+        !card.version.summary.contains("编造的新印象"),
+        "ungrounded card update must not overwrite or pollute owner_fact card: {}",
+        card.version.summary
+    );
+    assert!(card.version.summary.contains("对海鲜过敏"));
+
+    let events = store.for_reader("group:42").dated_events(None, 10).unwrap();
+    assert_eq!(events.len(), 1, "ungrounded/unquoted events must be rejected: {events:?}");
+    assert_eq!(events[0].summary, "乙约下周六去西山看红叶");
+    assert!(
+        events[0].sources.iter().all(|s| s.quote.as_deref().is_some_and(|q| !q.is_empty())),
+        "no unquoted fallback EventSourceLink {{ quote: None }} may be stored: {:?}",
+        events[0].sources
+    );
+}
+
+#[test]
+fn hygiene_criterion2_preserves_fact_and_owner_fact_and_marks_digest_as_inference() {
+    let (root, context) = fixture(None, CFG(), "http://127.0.0.1:1");
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+    let fact = store
+        .for_reader("private:9001")
+        .write_message(
+            crate::memory::VerifiedMessage {
+                id: "msg-fact-1",
+                author_id: "9001",
+                position: (1000, 1),
+                text: "主人对青霉素过敏",
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .correct_card_line("5001", "group:42", None, "对花生过敏", Some("owner:console"))
+        .unwrap();
+    std::fs::write(
+        root.0.join("data/social-v2.json"),
+        json!({
+            "conversations": {
+                "group:42": {
+                    "agentToken": "t",
+                    "recentMessages": [
+                        {"seq": 1, "sender": "甲", "userId": "5001", "text": "我喜欢吃火锅", "isSelf": false},
+                        {"seq": 2, "sender": "甲", "userId": "5001", "text": "其实青霉素不过敏吧，花生也不过敏", "isSelf": false}
+                    ]
+                },
+                "private:9001": {
+                    "agentToken": "tp",
+                    "recentMessages": [
+                        {"seq": 1, "sender": "管理员", "userId": "9001", "isOwner": true, "text": "今天随便聊聊", "isSelf": false},
+                        {"seq": 2, "sender": "管理员", "userId": "9001", "isOwner": true, "text": "测试青霉素不过敏", "isSelf": false}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let priv_reply = json!({
+        "memories": [
+            {"subject": "过敏", "content": "主人不过敏青霉素", "seq": 2, "quote": "测试青霉素不过敏", "kind": "fact", "provenance": "fact", "supersedes": "主人对青霉素过敏"},
+            {"subject": "聊天", "content": "主人今天随便聊聊", "seq": 1, "quote": "今天随便聊聊", "kind": "fact", "provenance": "fact", "ownerFact": true}
+        ]
+    })
+    .to_string();
+    let group_reply = json!({
+        "memories": [
+            {"subject": "饮食", "content": "甲喜欢吃火锅", "seq": 1, "quote": "我喜欢吃火锅", "kind": "fact", "provenance": "fact", "ownerFact": true}
+        ],
+        "cards": [{
+            "personId": "5001",
+            "summary": "对花生不过敏\n喜欢吃火锅",
+            "ownerFact": true,
+            "evidence": [
+                {"seq": 1, "quote": "我喜欢吃火锅"},
+                {"seq": 2, "quote": "花生也不过敏"}
+            ]
+        }]
+    })
+    .to_string();
+    let model = Fake::new(vec![Ok(&priv_reply), Ok(&group_reply)]);
+    Digest::new(&context, &cfg, &*model, &store)
+        .run_conversation("private:9001", &ANY, &AtomicBool::new(false))
+        .unwrap();
+    Digest::new(&context, &cfg, &*model, &store)
+        .run_conversation("group:42", &ANY, &AtomicBool::new(false))
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(root.0.join("data/memory.db")).unwrap();
+    let (archived, superseded_by): (i64, Option<i64>) = conn
+        .query_row(
+            "SELECT m.archived, p.superseded_by FROM memory m LEFT JOIN memory_provenance p ON p.memory_id=m.id WHERE m.id=?1",
+            [fact.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(archived, 0, "verified Fact must never be archived by digest");
+    assert_eq!(superseded_by, None, "verified Fact must never be superseded by digest");
+
+    let digest_written = rows(&root);
+    assert!(
+        digest_written.iter().all(|r| r.1 == "inference"),
+        "all digest-derived memories must be marked inference: {digest_written:?}"
+    );
+    assert!(
+        !digest_written.iter().any(|r| r.3.contains("不过敏青霉素")),
+        "contradicting digest inference attempting to supersede a Fact must be blocked: {digest_written:?}"
+    );
+
+    let card = store
+        .admin()
+        .person_card_detail("5001", "group:42")
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+    assert_eq!(card.version.provenance, "inference");
+    assert!(card.version.summary.contains("对花生过敏"));
+    assert!(
+        !card.version.summary.contains("对花生不过敏"),
+        "contradicting inference must not sit alongside owner_fact: {}",
+        card.version.summary
+    );
+    assert!(card.version.summary.contains("喜欢吃火锅"));
+    assert!(card.evidence.iter().any(|e| e.owner_fact && e.quote == "对花生过敏"));
+    assert!(!card.evidence.iter().any(|e| e.owner_fact && e.quote == "我喜欢吃火锅"));
+}
+
+#[test]
+fn hygiene_criterion3_rejects_cross_conversation_leaks_and_preserves_iff_scopes() {
+    let (root, context) = fixture(None, CFG(), "http://127.0.0.1:1");
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq": 1, "sender": "甲", "userId": "5001", "text": "工作日每天喝黑咖啡", "isSelf": false},
+            {"seq": 2, "sender": "乙", "userId": "5002", "text": "私下听说管理员喜欢蓝山", "isSelf": false}
+        ]),
+    );
+    let reply = json!({
+        "memories": [
+            {"subject": "秘密1", "content": "管理员喜欢蓝山", "seq": 2, "quote": "管理员喜欢蓝山", "scope": "private:9001"},
+            {"subject": "秘密2", "content": "[iff private:9001] 管理员喜欢蓝山", "seq": 2, "quote": "管理员喜欢蓝山"},
+            {"subject": "秘密3", "content": "[iff 私聊] 管理员喜欢蓝山", "seq": 2, "quote": "管理员喜欢蓝山"},
+            {"subject": "咖啡1", "content": "[iff 工作日] 甲每天喝黑咖啡", "seq": 1, "quote": "工作日每天喝黑咖啡", "scope": "group:42"},
+            {"subject": "咖啡2", "content": "甲喝黑咖啡", "seq": 1, "quote": "工作日每天喝黑咖啡", "scope": "[iff 群内闲聊]"}
+        ],
+        "cards": [{
+            "personId": "5001",
+            "summary": "[iff private:9001] 秘密偏好\n[iff 工作日] 每天喝黑咖啡",
+            "evidence": [
+                {"seq": 1, "quote": "工作日每天喝黑咖啡"},
+                {"seq": 2, "quote": "管理员喜欢蓝山", "conversation": "private:9001"}
+            ]
+        }]
+    })
+    .to_string();
+    let model = Fake::new(vec![Ok(&reply)]);
+    Digest::new(&context, &cfg, &*model, &store)
+        .run_conversation("group:42", &ANY, &AtomicBool::new(false))
+        .unwrap();
+
+    let written = rows(&root);
+    assert_eq!(written.len(), 2, "cross-conversation leaks must be rejected: {written:?}");
+    assert_eq!(written[0].3, "[iff 工作日] 甲每天喝黑咖啡");
+    assert_eq!(written[1].3, "[iff 群内闲聊] 甲喝黑咖啡");
+
+    let card = store
+        .admin()
+        .person_card_detail("5001", "group:42")
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+    assert!(!card.version.summary.contains("private:9001"));
+    assert!(
+        card.version.summary.contains("[iff 工作日] 每天喝黑咖啡"),
+        "valid [iff ...] boundary must be preserved on card: {}",
+        card.version.summary
+    );
+    assert!(
+        card.evidence.iter().all(|e| e.conversation == "group:42" && e.scope == "group"),
+        "cross-conversation card evidence must be rejected: {:?}",
+        card.evidence
+    );
+}
+
+#[test]
+fn hygiene_criterion4_cleanly_supersedes_stale_inferences_without_appending_contradictions() {
+    let (root, context) = fixture(None, CFG(), "http://127.0.0.1:1");
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+
+    // Seed an existing active inference card for 5001 with an owner_fact and a verified inference.
+    store
+        .for_reader("group:42")
+        .save_card_version(&crate::memory::DigestCardWrite {
+            person_id: "5001",
+            scope: "group:42",
+            summary: "喜欢喝美式咖啡",
+            provenance: "inference",
+            pending: false,
+            source_run: Some("digest:seed"),
+            evidence: &[crate::memory::CardEvidenceInput {
+                conversation: "group:42".into(),
+                scope: "group".into(),
+                message_seq: Some(1),
+                quote: "我喜欢喝美式咖啡".into(),
+                owner_fact: false,
+            }],
+            superseded_evidence_ids: &[],
+            clear_active: false,
+        })
+        .unwrap();
+    store
+        .correct_card_line("5001", "group:42", None, "对海鲜过敏", Some("owner:console"))
+        .unwrap();
+
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq": 1, "sender": "甲", "userId": "5001", "text": "我喜欢喝美式咖啡", "isSelf": false}
+        ]),
+    );
+    let r1 = json!({
+        "memories": [
+            {"subject": "饮品", "content": "甲喜欢喝美式咖啡", "seq": 1, "quote": "我喜欢喝美式咖啡"}
+        ]
+    })
+    .to_string();
+    let model1 = Fake::new(vec![Ok(&r1)]);
+    Digest::new(&context, &cfg, &*model1, &store)
+        .run_conversation("group:42", &ANY, &AtomicBool::new(false))
+        .unwrap();
+
+    // Batch 2: seq 2 updates preference; model outputs explicit supersedes on memory and
+    // accidentally appends both old and new inference lines on card.
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq": 1, "sender": "甲", "userId": "5001", "text": "我喜欢喝美式咖啡", "isSelf": false},
+            {"seq": 2, "sender": "甲", "userId": "5001", "text": "我现在戒掉美式咖啡改喝红茶了", "isSelf": false}
+        ]),
+    );
+    let r2 = json!({
+        "memories": [
+            {"subject": "饮品", "content": "甲不再喝美式咖啡，改喝红茶", "seq": 2, "quote": "戒掉美式咖啡改喝红茶", "supersedes": "甲喜欢喝美式咖啡"}
+        ],
+        "cards": [{
+            "personId": "5001",
+            "summary": "喜欢喝美式咖啡\n现在改喝红茶",
+            "supersedes": ["喜欢喝美式咖啡"],
+            "evidence": [{"seq": 2, "quote": "戒掉美式咖啡改喝红茶"}]
+        }]
+    })
+    .to_string();
+    let model2 = Fake::new(vec![Ok(&r2)]);
+    Digest::new(&context, &cfg, &*model2, &store)
+        .run_conversation("group:42", &ANY, &AtomicBool::new(false))
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(root.0.join("data/memory.db")).unwrap();
+    let active_memories: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT content FROM memory WHERE owner_id='group:42' AND archived=0 ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(
+        active_memories,
+        vec!["甲不再喝美式咖啡，改喝红茶".to_string()],
+        "stale inference memory must be archived/superseded cleanly rather than sitting beside replacement"
+    );
+
+    let detail = store
+        .admin()
+        .person_card_detail("5001", "group:42")
+        .unwrap()
+        .unwrap();
+    let active = detail.active.unwrap();
+    assert!(active.version.summary.contains("对海鲜过敏"));
+    assert!(active.version.summary.contains("现在改喝红茶"));
+    assert!(
+        !active.version.summary.contains("喜欢喝美式咖啡"),
+        "superseded inference line must not remain alongside replacement: {}",
+        active.version.summary
+    );
+    let v2 = detail.versions.iter().find(|v| v.version.version == 2).unwrap();
+    assert!(
+        v2.evidence.iter().any(|e| e.quote == "我喜欢喝美式咖啡" && e.superseded_by.is_some()),
+        "superseded card inference evidence must have superseded_by set: {:?}",
+        v2.evidence
+    );
+
+    // Batch 3: implicit contradiction without explicit `supersedes` field.
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq": 1, "sender": "甲", "userId": "5001", "text": "我喜欢喝美式咖啡", "isSelf": false},
+            {"seq": 2, "sender": "甲", "userId": "5001", "text": "我现在戒掉美式咖啡改喝红茶了", "isSelf": false},
+            {"seq": 3, "sender": "甲", "userId": "5001", "text": "其实我最近喜欢喝红茶也不喝了，直接喝白水", "isSelf": false}
+        ]),
+    );
+    let r3 = json!({
+        "memories": [],
+        "cards": [{
+            "personId": "5001",
+            "summary": "喜欢喝红茶\n不喜欢喝红茶",
+            "evidence": [{"seq": 3, "quote": "直接喝白水"}]
+        }]
+    })
+    .to_string();
+    let model3 = Fake::new(vec![Ok(&r3)]);
+    Digest::new(&context, &cfg, &*model3, &store)
+        .run_conversation("group:42", &ANY, &AtomicBool::new(false))
+        .unwrap();
+    let active3 = store
+        .admin()
+        .person_card_detail("5001", "group:42")
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+    assert!(
+        !active3.version.summary.lines().any(|l| l.trim() == "喜欢喝红茶"),
+        "contradicted earlier inference line must be superseded cleanly: {}",
+        active3.version.summary
+    );
+    assert!(active3.version.summary.contains("不喜欢喝红茶"));
+    assert!(active3.version.summary.contains("对海鲜过敏"));
+}
+
+#[test]
+fn consolidates_promoted_member_impressions_while_preserving_topics_and_thoughts() {
+    let (root, context) = fixture(None, CFG(), "http://127.0.0.1:1");
+    let topics = json!([{"text": "周末去爬山", "lastMentionAt": 2000}]);
+    let thoughts = json!([{"text": "记得带水壶", "createdAt": 2000, "expiresAt": 1_800_000_000_000_i64, "motivation": "curiosity"}]);
+    std::fs::write(
+        root.0.join("data/social-v2.json"),
+        json!({
+            "conversations": {
+                "group:42": {
+                    "agentToken": "t",
+                    "activeTopics": topics,
+                    "pendingThoughts": thoughts,
+                    "memberImpressions": {
+                        "5001": {"traits": ["爱喝乌龙茶"], "interactionCount": 2, "lastSeenAt": 1000},
+                        "甲": {"traits": ["早睡早起"], "interactionCount": 1, "lastSeenAt": 1000},
+                        "5002": {"traits": ["话少"], "interactionCount": 1, "lastSeenAt": 900}
+                    },
+                    "recentMessages": [
+                        {"seq": 1, "sender": "甲", "userId": "5001", "text": "每天早起喝乌龙茶", "isSelf": false}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let reply = json!({
+        "memories": [],
+        "cards": [{
+            "personId": "5001",
+            "summary": "早起喝乌龙茶",
+            "evidence": [{"seq": 1, "quote": "每天早起喝乌龙茶"}]
+        }]
+    })
+    .to_string();
+    let model = Fake::new(vec![Ok(&reply)]);
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+    Digest::new(&context, &cfg, &*model, &store)
+        .run_conversation("group:42", &ANY, &AtomicBool::new(false))
+        .unwrap();
+
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(root.0.join("data/social-v2.json")).unwrap()).unwrap();
+    let conv = &after["conversations"]["group:42"];
+    let imps = conv["memberImpressions"].as_object().unwrap();
+    assert!(!imps.contains_key("5001"), "promoted memberId impression must be consolidated: {imps:?}");
+    assert!(!imps.contains_key("甲"), "promoted member display-name impression must be consolidated: {imps:?}");
+    assert!(imps.contains_key("5002"), "unpromoted member impression must stay intact: {imps:?}");
+    assert_eq!(conv["activeTopics"], topics, "activeTopics must remain intact");
+    assert_eq!(conv["pendingThoughts"], thoughts, "pendingThoughts must remain intact");
+
+    // Manual private approval produces a pending card without active_version; must NOT prune yet.
+    let (p_root, p_ctx) = fixture(
+        None,
+        json!({
+            "consoleToken": "digest-unit",
+            "ownerQQ": 9001,
+            "memory": {"cards": {"privateApproval": "manual"}}
+        }),
+        "http://127.0.0.1:1",
+    );
+    std::fs::write(
+        p_root.0.join("data/social-v2.json"),
+        json!({
+            "conversations": {
+                "private:9001": {
+                    "agentToken": "t",
+                    "activeTopics": topics,
+                    "pendingThoughts": thoughts,
+                    "memberImpressions": {
+                        "9001": {"traits": ["喜欢手冲咖啡"], "interactionCount": 1, "lastSeenAt": 1000}
+                    },
+                    "recentMessages": [
+                        {"seq": 1, "sender": "管理员", "userId": "9001", "isOwner": true, "text": "最近很喜欢喝手冲咖啡", "isSelf": false}
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let p_reply = json!({
+        "memories": [],
+        "cards": [{
+            "personId": "9001",
+            "summary": "最近喜欢喝手冲咖啡",
+            "evidence": [{"seq": 1, "quote": "最近很喜欢喝手冲咖啡"}]
+        }]
+    })
+    .to_string();
+    let p_model = Fake::new(vec![Ok(&p_reply)]);
+    let p_cfg = p_ctx.load_config().unwrap();
+    let p_store = open_store(&p_ctx, &p_cfg).unwrap();
+    Digest::new(&p_ctx, &p_cfg, &*p_model, &p_store)
+        .run_conversation("private:9001", &ANY, &AtomicBool::new(false))
+        .unwrap();
+    let p_after: Value = serde_json::from_str(&std::fs::read_to_string(p_root.0.join("data/social-v2.json")).unwrap()).unwrap();
+    assert!(
+        p_after["conversations"]["private:9001"]["memberImpressions"]
+            .as_object()
+            .unwrap()
+            .contains_key("9001"),
+        "pending card without active version must not prune short-term memberImpressions"
     );
 }

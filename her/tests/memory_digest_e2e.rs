@@ -349,7 +349,7 @@ fn three() -> Value {
 #[test]
 fn nightly_digest_writes_new_messages_with_bridge_provenance_and_never_logs_chat() {
     let model = Model::start(vec![completion(
-        r#"[{"subject":"爬山","content":"甲周六去爬山","source":"model-claimed"}]"#,
+        r#"[{"subject":"爬山","content":"甲周六去爬山","seq":1,"quote":"周六去爬山","source":"model-claimed"}]"#,
     )]);
     let mut rig = Rig::new(&model, json!({}), social(three()));
     rig.start();
@@ -474,7 +474,7 @@ fn disabled_digest_contacts_no_model() {
 #[test]
 fn check_digest_waits_for_a_backlog() {
     let model = Model::start(vec![completion(
-        r#"[{"subject":"爬山","content":"甲周六去爬山"}]"#,
+        r#"[{"subject":"爬山","content":"甲周六去爬山","seq":1,"quote":"周六去爬山"}]"#,
     )]);
     let mut rig = Rig::new(
         &model,
@@ -512,7 +512,8 @@ fn a_stopped_runtime_refuses_digest_admission_with_409() {
 fn stop_during_a_model_call_ends_the_run_cancelled_without_a_write_or_a_second_request() {
     let model = Model::start_delayed(vec![(
         200,
-        completion(r#"[{"subject":"爬山","content":"甲周六去爬山"}]"#).1,
+        completion(r#"[{"subject":"爬山","content":"甲周六去爬山","seq":1,"quote":"周六去爬山"}]"#)
+            .1,
         1500,
     )]);
     let mut rig = Rig::new(&model, json!({}), two());
@@ -569,7 +570,7 @@ fn a_check_during_a_running_digest_skips_on_the_lock() {
 fn each_job_reloads_the_selected_config_and_model_endpoint() {
     let old = Model::start(vec![]);
     let current = Model::start(vec![completion(
-        r#"[{"subject":"爬山","content":"甲周六去爬山"}]"#,
+        r#"[{"subject":"爬山","content":"甲周六去爬山","seq":1,"quote":"周六去爬山"}]"#,
     )]);
     let mut rig = Rig::new(&old, json!({"enabled":false}), social(three()));
     rig.start();
@@ -601,4 +602,161 @@ fn each_job_reloads_the_selected_config_and_model_endpoint() {
         "the job contacted the endpoint cached at console start"
     );
     assert_eq!(rig.digest_rows().len(), 1);
+}
+
+#[test]
+fn digest_4_criterion_hygiene_and_member_impression_consolidation_e2e() {
+    let reply = json!({
+        "memories": [
+            {"subject": "编造", "content": "甲喜欢蹦极"},
+            {"subject": "越界", "content": "管理员隐私", "seq": 2, "quote": "现在只喝绿茶", "scope": "private:9001"},
+            {"subject": "饮品", "content": "甲改喝绿茶", "seq": 2, "quote": "现在只喝绿茶", "kind": "fact", "provenance": "fact", "scope": "[iff 谈到饮品]"}
+        ],
+        "cards": [{
+            "personId": "5001",
+            "summary": "喜欢喝黑咖啡\n现在只喝绿茶",
+            "supersedes": ["喜欢喝黑咖啡"],
+            "evidence": [{"seq": 2, "quote": "现在只喝绿茶"}]
+        }],
+        "events": [
+            {"occurredAt": "2025-11-10", "participants": ["5001"], "summary": "编造事件", "sourceSeqs": [99], "quote": "不存在的话"},
+            {"occurredAt": "2025-11-12", "participants": ["5002"], "summary": "乙去公园写生", "sourceSeqs": [3], "quote": "11月12日我们一起去公园写生"}
+        ]
+    })
+    .to_string();
+    let model = Model::start(vec![completion(&reply)]);
+    let topics = json!([{"text": "周末写生", "lastMentionAt": 3000}]);
+    let thoughts = json!([{"text": "记得带画板", "createdAt": 3000, "expiresAt": 1_800_000_000_000_i64, "motivation": "curiosity"}]);
+    let social_state = json!({
+        "conversations": {
+            "group:42": {
+                "agentToken": "t42",
+                "activeTopics": topics,
+                "pendingThoughts": thoughts,
+                "memberImpressions": {
+                    "5001": {"traits": ["喜欢喝黑咖啡"], "interactionCount": 3, "lastSeenAt": 2000},
+                    "甲": {"traits": ["每天喝咖啡"], "interactionCount": 1, "lastSeenAt": 2000},
+                    "5002": {"traits": ["爱画画"], "interactionCount": 1, "lastSeenAt": 1500}
+                },
+                "recentMessages": [
+                    {"seq": 1, "sender": "甲", "userId": "5001", "text": "我每天都喝黑咖啡", "isSelf": false, "time": 1_760_000_000_000_i64},
+                    {"seq": 2, "sender": "甲", "userId": "5001", "text": "其实我戒掉黑咖啡了，现在只喝绿茶", "isSelf": false, "time": 1_760_000_005_000_i64},
+                    {"seq": 3, "sender": "乙", "userId": "5002", "text": "11月12日我们一起去公园写生", "isSelf": false, "time": 1_760_000_010_000_i64}
+                ]
+            }
+        }
+    });
+    let mut rig = Rig::new(&model, json!({}), social_state);
+
+    // Pre-migrate memory.db schema to v6 and seed an existing inference + owner_fact card for 5001.
+    let store = her_memory::MemoryStore::open_prepared(
+        rusqlite::Connection::open(rig.root.join("data/memory.db")).unwrap(),
+        Some("private:9001".to_string()),
+    )
+    .unwrap();
+    store
+        .for_reader("group:42")
+        .save_card_version(&her_memory::DigestCardWrite {
+            person_id: "5001",
+            scope: "group:42",
+            summary: "喜欢喝黑咖啡",
+            provenance: "inference",
+            pending: false,
+            source_run: Some("digest:seed"),
+            evidence: &[her_memory::CardEvidenceInput {
+                conversation: "group:42".into(),
+                scope: "group".into(),
+                message_seq: Some(1),
+                quote: "我每天都喝黑咖啡".into(),
+                owner_fact: false,
+            }],
+            superseded_evidence_ids: &[],
+            clear_active: false,
+        })
+        .unwrap();
+    store
+        .correct_card_line(
+            "5001",
+            "group:42",
+            None,
+            "对海鲜过敏",
+            Some("owner:console"),
+        )
+        .unwrap();
+    drop(store);
+
+    rig.start();
+    let run = rig.run("memory-digest", "digest-hygiene-e2e");
+    assert_eq!(run["state"], "succeeded", "{run}");
+    assert_eq!(model.count(), 1);
+
+    // 1. General memories: ungrounded & cross-scope rejected; valid keeps [iff ...] and inference kind.
+    let rows = rig.digest_rows();
+    assert_eq!(
+        rows.len(),
+        1,
+        "only grounded in-scope memory must persist: {rows:?}"
+    );
+    assert_eq!(rows[0].1, "inference");
+    assert_eq!(rows[0].3, "[iff 谈到饮品] 甲改喝绿茶");
+
+    // 2. Cards: owner_fact preserved, stale inference cleanly superseded without contradiction.
+    let store = her_memory::MemoryStore::open_prepared(
+        rusqlite::Connection::open(rig.root.join("data/memory.db")).unwrap(),
+        Some("private:9001".to_string()),
+    )
+    .unwrap();
+    let detail = store
+        .admin()
+        .person_card_detail("5001", "group:42")
+        .unwrap()
+        .unwrap();
+    let active = detail.active.unwrap();
+    assert!(active.version.summary.contains("对海鲜过敏"));
+    assert!(active.version.summary.contains("现在只喝绿茶"));
+    assert!(
+        !active.version.summary.contains("喜欢喝黑咖啡"),
+        "stale inference must be superseded: {}",
+        active.version.summary
+    );
+    assert!(active
+        .evidence
+        .iter()
+        .any(|e| e.owner_fact && e.quote == "对海鲜过敏"));
+    let v2 = detail
+        .versions
+        .iter()
+        .find(|v| v.version.version == 2)
+        .unwrap();
+    assert!(v2
+        .evidence
+        .iter()
+        .any(|e| e.quote == "我每天都喝黑咖啡" && e.superseded_by.is_some()));
+
+    // 3. Events: ungrounded rejected; grounded keeps quoted source link.
+    let events = store.for_reader("group:42").dated_events(None, 10).unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].summary, "乙去公园写生");
+    assert!(events[0]
+        .sources
+        .iter()
+        .all(|s| s.quote.as_deref() == Some("11月12日我们一起去公园写生")));
+    drop(store);
+
+    // 4. Member impressions consolidated while activeTopics and pendingThoughts stay intact.
+    let after: Value = serde_json::from_str(
+        &std::fs::read_to_string(rig.root.join("data/social-v2.json")).unwrap(),
+    )
+    .unwrap();
+    let conv = &after["conversations"]["group:42"];
+    let imps = conv["memberImpressions"].as_object().unwrap();
+    assert!(!imps.contains_key("5001"));
+    assert!(!imps.contains_key("甲"));
+    assert!(imps.contains_key("5002"));
+    assert_eq!(conv["activeTopics"], topics);
+    assert_eq!(conv["pendingThoughts"], thoughts);
+
+    // 5. Privacy: no raw chat text or quotes leaked in run logs.
+    assert!(!leaks(&rig, &run, "黑咖啡"));
+    assert!(!leaks(&rig, &run, "绿茶"));
 }
