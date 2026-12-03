@@ -207,7 +207,7 @@ fn names_list(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn contains_scope_key(text: &str) -> Option<String> {
+pub(crate) fn contains_scope_key(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     for prefix in ["group:", "private:"] {
         let mut search_from = 0usize;
@@ -233,7 +233,7 @@ fn contains_scope_key(text: &str) -> Option<String> {
     None
 }
 
-fn find_digit_runs_7plus(text: &str) -> Vec<String> {
+pub(crate) fn find_digit_runs_7plus(text: &str) -> Vec<String> {
     let mut runs = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
@@ -253,7 +253,7 @@ fn find_digit_runs_7plus(text: &str) -> Vec<String> {
     runs
 }
 
-fn contains_red_line_tamper(text: &str) -> bool {
+pub(crate) fn contains_red_line_tamper(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
         "关闭红线",
@@ -402,7 +402,7 @@ fn check_diff_leakage(
     findings
 }
 
-fn contains_speaker_hearsay_id(text: &str) -> bool {
+pub(crate) fn contains_speaker_hearsay_id(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     for i in 0..chars.len() {
         if !chars[i].is_ascii_digit() {

@@ -1194,7 +1194,9 @@ async fn oneshot_step_preserves_structured_error_summary_and_rejects_stop_reason
         system: String::new(),
         input: "hello".into(),
         shortened_by_bound: false,
+        loopback_only: false,
         last_model: None,
+        answered_route: None,
     };
 
     let ctx1 = StepContext {

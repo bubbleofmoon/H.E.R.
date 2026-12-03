@@ -1670,3 +1670,68 @@ fn consolidates_promoted_member_impressions_while_preserving_topics_and_thoughts
         "pending card without active version must not prune short-term memberImpressions"
     );
 }
+
+#[test]
+fn digest_uses_approved_playbook_prompt_override_and_reverts_on_rollback() {
+    struct CapturePrompt {
+        seen_system: Mutex<Vec<String>>,
+    }
+    impl OneShot for CapturePrompt {
+        fn complete(&self, system: &str, _input: &str) -> Result<String, ModelError> {
+            self.seen_system.lock().unwrap().push(system.to_string());
+            Ok("[]".to_string())
+        }
+    }
+
+    let (root, ctx) = fixture(
+        None,
+        json!({
+            "consoleToken": "digest-playbook",
+            "ownerQQ": 9001,
+            "harness": {"routes": [{"id": "local-planner", "model": "local-qwen"}]}
+        }),
+        "http://127.0.0.1:11434",
+    );
+    let custom_prompt = "你在整理这个会话的记忆，优先记录约定日期，所有结论必须附原话引用。";
+    let proposed = crate::playbook::propose(
+        &ctx,
+        &json!({
+            "target": "digest.prompt",
+            "proposedText": custom_prompt,
+            "evaluateWithModel": false,
+            "inputOrigin": "real_eval_set"
+        }),
+    )
+    .unwrap();
+    let prop_id = proposed["proposal"]["id"].as_str().unwrap().to_string();
+
+    // Pending proposal must NOT override Digest's system prompt yet.
+    assert_eq!(crate::playbook::active_digest_prompt(&ctx), PROMPT);
+
+    let caller = crate::console_front::AdminCaller::new(&ctx);
+    crate::playbook::approve(caller, &json!({"id": prop_id})).unwrap();
+
+    social(
+        &root,
+        "group:5101",
+        json!([
+            {"seq": 1, "sender": "alice", "userId": "5001", "text": "周六一起去喝咖啡", "isSelf": false}
+        ]),
+    );
+    let model = CapturePrompt {
+        seen_system: Mutex::new(Vec::new()),
+    };
+    let cfg = ctx.load_config().unwrap();
+    let store = open_store(&ctx, &cfg).unwrap();
+    Digest::new(&ctx, &cfg, &model, &store)
+        .run_conversation("group:5101", &ANY, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(
+        model.seen_system.lock().unwrap().as_slice(),
+        &[custom_prompt.to_string()]
+    );
+
+    crate::playbook::rollback(caller, &json!({"id": prop_id})).unwrap();
+    assert_eq!(crate::playbook::active_digest_prompt(&ctx), PROMPT);
+    let _ = root;
+}
