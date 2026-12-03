@@ -23,6 +23,8 @@ mod walk_tests;
 pub(crate) const DIGEST_MAX_TOKENS: u32 = 2048;
 /// The output cap of one persona suggestion checker request.
 pub(crate) const PERSONA_CHECKER_MAX_TOKENS: u32 = 1024;
+/// The output cap of one offline playbook evaluation/proposal request.
+pub(crate) const PLAYBOOK_OFFLINE_MAX_TOKENS: u32 = 1536;
 
 /// A fixed failure class (`quota`, `timeout`, `backend`, `network`, `refusal`, `empty-response`,
 /// `unconfigured`, ...); never provider text.
@@ -42,6 +44,7 @@ pub(crate) enum Job {
     Digest,
     SlangLearner,
     PersonaChecker,
+    PlaybookOffline,
 }
 
 impl Job {
@@ -51,6 +54,7 @@ impl Job {
             Job::Digest => usage::DIGEST,
             Job::SlangLearner => usage::SLANG,
             Job::PersonaChecker => usage::PERSONA_CHECKER,
+            Job::PlaybookOffline => usage::PLAYBOOK_OFFLINE,
         }
     }
 }
@@ -179,7 +183,7 @@ impl WalkPolicy {
         Self {
             allow_retries: true,
             retry_empty: matches!(job, Job::Digest),
-            use_failover_memory: !matches!(job, Job::PersonaChecker),
+            use_failover_memory: !matches!(job, Job::PersonaChecker | Job::PlaybookOffline),
             record_events: true,
         }
     }
@@ -302,7 +306,7 @@ pub(crate) async fn digest_summarise_async(
     if within.is_zero() {
         return Err(ModelError("timeout"));
     }
-    run_walk_async(
+        run_walk_async(
         WalkRequest {
             context: context.clone(),
             route,
@@ -315,6 +319,7 @@ pub(crate) async fn digest_summarise_async(
             system: system.to_string(),
             input: input.to_string(),
             within,
+            loopback_only: false,
             policy: WalkPolicy::for_job(Job::Digest),
         },
         cancel,
@@ -419,6 +424,17 @@ pub(crate) fn persona_checker_walk_of(cfg: &Value) -> Option<(Walk, bool)> {
     Some((Walk { routes, chain: true }, has_local))
 }
 
+/// Returns true when a PersonaChecker model route (or test stub) is configured.
+pub(crate) fn has_persona_checker_configured(context: &RuntimeContext, cfg: &Value) -> bool {
+    #[cfg(test)]
+    if context.test_one_shot(Job::PersonaChecker).is_some() {
+        return true;
+    }
+    #[cfg(not(test))]
+    let _ = context;
+    persona_checker_walk_of(cfg).is_some()
+}
+
 /// Runs an independent persona suggestion checker completion via `one_shot`, preferring a
 /// configured local planner route when available and falling back to configured cloud routes.
 /// Returns `(response_text, chosen_model_id, used_local_planner)`.
@@ -466,6 +482,112 @@ pub(crate) fn persona_checker_complete(
     })?;
     let text = walker.run_within_failure(system, input, timeout, Cancellation::none())?;
     Ok((text, first_model, is_local))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlaybookOfflineOutput {
+    pub text: String,
+    pub model_route: String,
+    pub model_id: String,
+    pub used_local_planner: bool,
+}
+
+/// Runs an offline Tier 2 Playbook proposal/evaluation completion via `one_shot`.
+///
+/// Whenever `input_origin` is `InputOrigin::RealEvalSet`, this unconditionally validates the
+/// configured endpoint with `local_egress::ensure_loopback_only_endpoint` BEFORE any model or
+/// test-hook dispatch and routes HTTP traffic exclusively through `local_egress::loopback_genai_client()`.
+pub(crate) fn playbook_offline_complete(
+    context: &RuntimeContext,
+    cfg: &Value,
+    input_origin: crate::playbook::InputOrigin,
+    system: &str,
+    input: &str,
+    timeout: Duration,
+) -> Result<PlaybookOfflineOutput, JobFailure> {
+    let walk_info = persona_checker_walk_of(cfg);
+    #[cfg_attr(not(test), allow(unused_variables))]
+    let (first_route, first_model, has_local) = walk_info
+        .as_ref()
+        .and_then(|(w, local)| {
+            w.routes
+                .first()
+                .map(|r| (r.id.clone(), r.model.clone(), *local))
+        })
+        .unwrap_or_else(|| ("unspecified".to_string(), "unspecified".to_string(), false));
+
+    let require_loopback = input_origin == crate::playbook::InputOrigin::RealEvalSet;
+    if require_loopback {
+        if let Ok(snapshot) = crate::settings::resolve_model_endpoint_and_key(context) {
+            if let Some(origin) = snapshot.effective_endpoint.as_deref() {
+                if crate::local_egress::ensure_loopback_only_endpoint(origin).is_err() {
+                    return Err(JobFailure {
+                        failure: Failure::new("egress-blocked", "CLOUD_EGRESS_BLOCKED"),
+                        model: first_model,
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    if let Some(model) = context.test_one_shot(Job::PlaybookOffline) {
+        return NormalizedTestModel(model)
+            .complete_failure(system, input)
+            .map(|text| PlaybookOfflineOutput {
+                text,
+                model_route: first_route,
+                model_id: first_model.clone(),
+                used_local_planner: has_local,
+            })
+            .map_err(|failure| JobFailure {
+                failure,
+                model: first_model,
+            });
+    }
+
+    let (walk, is_local) = walk_info.ok_or_else(|| JobFailure {
+        failure: Failure::new("unconfigured", "unconfigured"),
+        model: "unspecified".to_string(),
+    })?;
+    let route = ModelRoute::for_specs(context, walk.routes.clone(), walk.routes).map_err(|_| {
+        JobFailure {
+            failure: Failure::new("unconfigured", "unconfigured"),
+            model: first_model.clone(),
+        }
+    })?;
+    let request = WalkRequest {
+        context: context.clone(),
+        route,
+        chain: walk.chain,
+        key: usage::PLAYBOOK_OFFLINE_KEY.to_string(),
+        usage_job: usage::PLAYBOOK_OFFLINE,
+        timeout,
+        max_tokens: PLAYBOOK_OFFLINE_MAX_TOKENS,
+        unit: Duration::from_secs(1),
+        system: system.to_string(),
+        input: input.to_string(),
+        within: timeout,
+        loopback_only: require_loopback,
+        policy: WalkPolicy::for_job(Job::PlaybookOffline),
+    };
+    let mut cancel = Cancellation::none();
+    let (text, _spent, answered) = routes::block_on_shared(async move {
+        run_walk_with_route_async(request, &mut cancel).await
+    })
+    .unwrap_or_else(|_| {
+        Err(JobFailure {
+            failure: Failure::new("network", "MODEL_CONNECTION_ERROR"),
+            model: first_model.clone(),
+        })
+    })?;
+    let (model_route, model_id) = answered.unwrap_or((first_route, first_model));
+    Ok(PlaybookOfflineOutput {
+        text,
+        model_route,
+        model_id,
+        used_local_planner: is_local,
+    })
 }
 
 /// The model `job` asks on `context` through a route walk (`RouteWalk`) over `walk` (`None`: not
@@ -538,15 +660,16 @@ struct WalkRequest {
     system: String,
     input: String,
     within: Duration,
+    loopback_only: bool,
     policy: WalkPolicy,
 }
 
 /// Async one-shot route walk over `request.route` via `routes::ChainExecutor` and `OneShotStep`,
-/// returning `(answer, spent_tokens)` on success or classified failure and the failing route model.
-async fn run_walk_failure_with_usage_async(
+/// returning `(answer, spent_tokens, Option<(route_id, model_id)>)` on success or classified failure.
+async fn run_walk_with_route_async(
     mut request: WalkRequest,
     cancel: &mut Cancellation,
-) -> Result<(String, u64), JobFailure> {
+) -> Result<(String, u64, Option<(String, String)>), JobFailure> {
     let fallback_model = |route: &ModelRoute| {
         route
             .routes
@@ -597,16 +720,35 @@ async fn run_walk_failure_with_usage_async(
         system: request.system,
         input: request.input,
         shortened_by_bound: request.within < request.timeout,
+        loopback_only: request.loopback_only,
         last_model: None,
+        answered_route: None,
     };
     executor
         .next_answer(&mut adapter, cancel)
         .await
-        .map(|success| (success.value, u64::from(success.spent_tokens)))
+        .map(|success| {
+            (
+                success.value,
+                u64::from(success.spent_tokens),
+                adapter.answered_route,
+            )
+        })
         .map_err(|error| JobFailure {
             failure: chain_failure(error),
             model: adapter.last_model.unwrap_or(default_model),
         })
+}
+
+/// Async one-shot route walk over `request.route` via `routes::ChainExecutor` and `OneShotStep`,
+/// returning `(answer, spent_tokens)` on success or classified failure and the failing route model.
+async fn run_walk_failure_with_usage_async(
+    request: WalkRequest,
+    cancel: &mut Cancellation,
+) -> Result<(String, u64), JobFailure> {
+    run_walk_with_route_async(request, cancel)
+        .await
+        .map(|(value, spent, _)| (value, spent))
 }
 
 /// Async one-shot route walk over `request.route` via `routes::ChainExecutor` and `OneShotStep`.
@@ -720,6 +862,7 @@ impl RouteWalk {
             system: system.to_string(),
             input: input.to_string(),
             within,
+            loopback_only: false,
             policy: self.policy,
         };
         routes::block_on_shared(async move {

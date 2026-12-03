@@ -4,14 +4,14 @@ use super::*;
 const MAX_REVISIONS: u64 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct QuietWindow {
+pub(crate) struct QuietWindow {
     pub median: i64,
     pub min: i64,
     pub max: i64,
 }
 
 impl QuietWindow {
-    pub(super) fn configured(cfg: &Value, urgent: bool) -> Self {
+    pub(crate) fn configured(cfg: &Value, urgent: bool) -> Self {
         let [min, median, max] = &crate::settings::reply::WINDOWS[if urgent { 1 } else { 0 }];
         let window = Self { min: min.integer(cfg), median: median.integer(cfg), max: max.integer(cfg) };
         if (window.min..=window.max).contains(&window.median) {
@@ -35,9 +35,9 @@ pub(super) fn urgent(cfg: &Value, key: &str, conv: &Value) -> bool {
 }
 
 /// xorshift64*, seeded with OS entropy in production and explicitly in seam tests.
-pub(super) struct TimingRandom(u64);
+pub(crate) struct TimingRandom(u64);
 impl TimingRandom {
-    pub(super) fn seeded(seed: u64) -> Self {
+    pub(crate) fn seeded(seed: u64) -> Self {
         Self(seed.max(1))
     }
     fn uniform(&mut self) -> f64 {
@@ -49,16 +49,28 @@ impl TimingRandom {
         // Open interval, so Box-Muller never takes ln(0).
         ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     }
-    pub(super) fn quiet(&mut self, window: QuietWindow) -> i64 {
+    pub(crate) fn quiet(&mut self, window: QuietWindow) -> i64 {
         let normal =
             (-2.0 * self.uniform().ln()).sqrt() * (std::f64::consts::TAU * self.uniform()).cos();
         (window.median as f64 * (0.5 * normal).exp())
             .round()
             .clamp(window.min as f64, window.max as f64) as i64
     }
-    fn typing(&mut self, budget: i64) -> i64 {
+    pub(crate) fn typing(&mut self, budget: i64) -> i64 {
         (budget as f64 * (0.75 + self.uniform() * 0.5)).round() as i64
     }
+}
+
+/// Deterministic pure reply-timing sample `(quiet_ms, typing_ms)` for offline `Dream-RSI` sweeps.
+pub(crate) fn sample_quiet_window_ms(
+    seed: u64,
+    window: QuietWindow,
+    typing_budget_ms: i64,
+) -> (i64, i64) {
+    let mut rng = TimingRandom::seeded(seed);
+    let quiet_ms = rng.quiet(window);
+    let typing_ms = rng.typing(typing_budget_ms);
+    (quiet_ms, typing_ms)
 }
 
 #[cfg(test)]
