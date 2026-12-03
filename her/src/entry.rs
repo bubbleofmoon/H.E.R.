@@ -114,8 +114,10 @@ mod console_schedule;
 mod console_persona;
 mod console_evolution;
 mod console_playbook;
+mod console_eval;
 mod console_rules;
 mod console_settings;
+mod eval;
 pub(crate) use console::front as console_front;
 mod settings;
 mod supervisor;
@@ -213,6 +215,9 @@ async fn run_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> 
     }
     if args.get(1).map(String::as_str) == Some("report") {
         std::process::exit(report::run_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("eval") {
+        std::process::exit(eval::run_cli(&args[2..]));
     }
     // #183: one-shot capture and denylist sweep of the next upstream model request (selected root).
     if args.get(1).map(String::as_str) == Some("upstream-capture") {

@@ -95,6 +95,69 @@ pub fn open_read_only_for_runtime(context: &RuntimeContext) -> Result<Connection
     .map_err(|_| "cannot open memory backup source".to_string())
 }
 
+/// Open an existing `data/memory.db` at `root` strictly read-only without mutating the root
+/// or creating WAL/SHM sidecars when none are active. Returns `Ok(None)` when absent.
+pub(crate) fn open_read_only_at_root(root: &std::path::Path) -> Result<Option<Connection>, String> {
+    for sidecar in ["memory.db-wal", "memory.db-shm", "memory.db-journal"] {
+        crate::runtime::resolve_contained_path(
+            root,
+            "data",
+            sidecar,
+            PathIntent::ReadOptionalFile,
+        )
+        .map_err(|_| "selected memory database is unavailable".to_string())?;
+    }
+    let path = crate::runtime::resolve_contained_path(
+        root,
+        "data",
+        "memory.db",
+        PathIntent::ReadOptionalFile,
+    )
+    .map_err(|_| "selected memory database is unavailable".to_string())?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && !crate::guarded_file::is_link(&meta) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err("selected memory database is unavailable".to_string()),
+    }
+    let wal_path = path.with_file_name("memory.db-wal");
+    let shm_path = path.with_file_name("memory.db-shm");
+    let wal_active = matches!(std::fs::symlink_metadata(&wal_path), Ok(m) if m.len() > 0)
+        || std::fs::symlink_metadata(&shm_path).is_ok();
+    let conn = if !wal_active {
+        if let Some(raw) = path.to_str() {
+            let escaped = raw
+                .replace('%', "%25")
+                .replace('#', "%23")
+                .replace('?', "%3F")
+                .replace('\\', "/");
+            let uri = if escaped.starts_with('/') {
+                format!("file://{escaped}?mode=ro&immutable=1")
+            } else {
+                format!("file:///{escaped}?mode=ro&immutable=1")
+            };
+            Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )
+        } else {
+            Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        }
+    } else {
+        Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+    }
+    .map_err(|_| "cannot open memory database read-only".to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    Ok(Some(conn))
+}
+
 /// Open the selected runtime's memory database without imposing caller-specific PRAGMA policy.
 #[cfg(test)]
 pub fn open_for_runtime(context: &RuntimeContext) -> Result<Connection, String> {

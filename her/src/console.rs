@@ -26,6 +26,8 @@ mod reply_timing;
 #[path = "console_send_guard.rs"]
 mod repeat_guard;
 pub(crate) use agent::build_wake_snapshot_conv;
+pub(crate) use agent::first_typing_delay;
+pub(crate) use reply_timing::{sample_quiet_window_ms, QuietWindow, TimingRandom};
 #[path = "console_feedback.rs"]
 mod feedback_routes;
 #[path = "console_voice.rs"]
@@ -8143,6 +8145,11 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
     if crate::console_playbook::is_route(&req.path) {
         let Some(admin_caller) = caller.admin() else { return admin_required(); };
         let (status, content_type, body) = crate::console_playbook::route(admin_caller, &req.method, &req.path, &req.query, &req.body);
+        return (status, content_type.to_string(), body);
+    }
+    if crate::console_eval::is_route(&req.path) {
+        let Some(admin_caller) = caller.admin() else { return admin_required(); };
+        let (status, content_type, body) = crate::console_eval::route(admin_caller, &req.method, &req.path, &req.query, &req.body);
         return (status, content_type.to_string(), body);
     }
     let role_management_body = match role_management_dispatch_body(req) {
