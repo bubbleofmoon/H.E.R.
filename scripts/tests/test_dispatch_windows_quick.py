@@ -97,18 +97,42 @@ class DispatchWindowsQuickTests(unittest.TestCase):
             rc = mod.dispatch_and_wait(
                 specs,
                 ref="her/demo",
+                repo="example/repo",
                 wait_label="demo-win",
                 runner=runner,
                 sleep=lambda _: None,
             )
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 4)
+        self.assertIn("-R", calls[0])
+        self.assertIn("example/repo", calls[0])
         wait_cmd = calls[-1]
-        self.assertIn("scripts", wait_cmd[2])
-        self.assertTrue(wait_cmd[2].endswith("ci-wait.py"))
+        wait_script = Path(wait_cmd[2])
+        self.assertEqual(wait_script.resolve(), (ROOT / "scripts" / "ci-wait.py").resolve())
+        self.assertTrue(wait_script.is_file(), f"missing {wait_script}")
+        self.assertIn("--repo", wait_cmd)
+        self.assertEqual(wait_cmd[wait_cmd.index("--repo") + 1], "example/repo")
         self.assertIn("--run", wait_cmd)
         for rid in ("12341", "12342", "12343"):
             self.assertIn(rid, wait_cmd)
+
+    def test_cli_rejects_nonfinite_batch_minutes_and_bad_timeout(self):
+        for flag, value in (
+            ("--batch-minutes", "nan"),
+            ("--batch-minutes", "inf"),
+            ("--timeout", "-1"),
+            ("--timeout", "90000"),
+        ):
+            with self.subTest(flag=flag, value=value):
+                done = subprocess.run(
+                    [sys.executable, "-I", str(SCRIPT), "--ref", "her/demo", flag, value, "her/src/wake.rs"],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                self.assertEqual(done.returncode, 2, done.stderr)
 
     def test_failed_dispatch_or_missing_url_stops_before_wait_and_propagates_wait_code(self):
         mod = load_module()

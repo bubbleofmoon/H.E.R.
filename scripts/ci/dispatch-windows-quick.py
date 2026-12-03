@@ -10,6 +10,7 @@ import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import importlib.util
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -18,8 +19,21 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 AFFECTED_SCRIPT = ROOT / "scripts" / "ci" / "affected-targets.py"
-CI_WAIT_SCRIPT = ROOT / "scripts" / "ci" / "ci-wait.py"
-DEFAULT_REPO = "bubbleofmoon/H.E.R."
+CI_SUITE_SCRIPT = ROOT / "scripts" / "ci" / "ci_suite.py"
+CI_WAIT_SCRIPT = ROOT / "scripts" / "ci-wait.py"
+
+
+def _load_ci_suite():
+    spec = importlib.util.spec_from_file_location("ci_suite", CI_SUITE_SCRIPT)
+    assert spec is not None and spec.loader is not None, f"missing {CI_SUITE_SCRIPT}"
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+DEFAULT_REPO = _load_ci_suite().DEFAULT_REPO
+MAX_TIMEOUT = 86400
 RUN_URL_RE = re.compile(r"/actions/runs/([0-9]+)")
 VALID_LABEL_RE = re.compile(r"[A-Za-z0-9._:/-]{1,64}")
 
@@ -51,16 +65,13 @@ def build_dispatches(
 ) -> list[DispatchSpec]:
     """Compute bounded quick.yml dispatch specs for changed paths."""
     mod = _load_affected_targets()
-    resolved_paths = list(paths) if paths else mod._changed_files_from_git(root, base)
+    resolved_paths = list(paths) if paths else mod.changed_files_from_git(root, base)
     targets = mod.affected_targets(resolved_paths, root=root, windows_only=True)
     batches = mod.pack_batches(targets, max_minutes=batch_minutes, max_targets=max_targets)
 
     specs: list[DispatchSpec] = []
     for idx, batch in enumerate(batches, 1):
-        label = f"win-{idx}"
-        if not VALID_LABEL_RE.fullmatch(label):
-            raise ValueError(f"invalid ci-wait label: {label!r}")
-        specs.append(DispatchSpec(os_name="windows", target=",".join(batch), label=label))
+        specs.append(DispatchSpec(os_name="windows", target=",".join(batch), label=f"win-{idx}"))
 
     if include_console_ui:
         specs.append(DispatchSpec(os_name="linux", target="console_ui", label="ui-linux"))
@@ -152,6 +163,8 @@ def dispatch_and_wait(
         sys.executable,
         "-I",
         str(CI_WAIT_SCRIPT),
+        "--repo",
+        repo,
         "--workflow",
         "quick.yml",
         "--label",
@@ -184,10 +197,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-wait", action="store_true", help="Dispatch workflows and exit without waiting")
     args = parser.parse_args(argv)
 
-    if args.batch_minutes <= 0:
-        parser.error("--batch-minutes must be positive")
+    if not math.isfinite(args.batch_minutes) or args.batch_minutes <= 0:
+        parser.error("--batch-minutes must be a finite positive number")
     if args.max_targets < 1:
         parser.error("--max-targets must be >= 1")
+    if not (0 <= args.timeout <= MAX_TIMEOUT):
+        parser.error("--timeout must be 0 to 86400 seconds")
     if not VALID_LABEL_RE.fullmatch(args.label):
         parser.error("--label must match [A-Za-z0-9._:/-]{1,64}")
 

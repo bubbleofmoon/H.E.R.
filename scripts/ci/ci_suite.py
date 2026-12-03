@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 
 RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504, 618})
+DEFAULT_REPO = 'bubbleofmoon/H.E.R.'
 DEFAULT_FETCH_TIMEOUT = 60.0
 DEFAULT_FETCH_ATTEMPTS = 3
 

@@ -10,12 +10,26 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+import importlib.util
 from pathlib import Path
 import re
 import subprocess
 import sys
 
-DEFAULT_REPO = "bubbleofmoon/H.E.R."
+ROOT = Path(__file__).resolve().parents[2]
+CI_SUITE_SCRIPT = ROOT / "scripts" / "ci" / "ci_suite.py"
+
+
+def _load_ci_suite():
+    spec = importlib.util.spec_from_file_location("ci_suite", CI_SUITE_SCRIPT)
+    assert spec is not None and spec.loader is not None, f"missing {CI_SUITE_SCRIPT}"
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+DEFAULT_REPO = _load_ci_suite().DEFAULT_REPO
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 STAMP_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z ?")
 NOISE_PREFIXES = (
@@ -73,8 +87,8 @@ def _is_noise(msg: str) -> bool:
     stripped = msg.strip()
     if stripped.startswith(NOISE_PREFIXES):
         return True
-    # Filter raw YAML/shell script echoed lines (`  echo "FAIL: ..."`).
-    if stripped.startswith(('echo "FAIL:', "echo 'FAIL:", 'if ', 'fi')):
+    # Filter raw YAML/shell script echoed lines (`  echo "FAIL: ..."`, `if [...]`, `fi`).
+    if stripped.startswith(('echo "FAIL:', "echo 'FAIL:", "if [", "if [[")) or stripped == "fi":
         return True
     return False
 
@@ -90,7 +104,7 @@ def summarize_log(log_text: str, *, max_lines: int = 200) -> str:
     in_unlisted: dict[str, bool] = defaultdict(bool)
 
     def push(job: str, line: str) -> None:
-        if line not in seen_per_job[job] or line.startswith(("  left:", "  right:", "  ")):
+        if line not in seen_per_job[job] or line.startswith("  "):
             by_job[job].append(line)
             seen_per_job[job].add(line)
 
