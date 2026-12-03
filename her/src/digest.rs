@@ -9,9 +9,8 @@ mod tests;
 
 pub(crate) use conversation::{Digest, DigestError, Limits, Outcome};
 use conversation::Hold;
-/// The digest's model prompt, for the model-visible text guard
-/// (`console::tests::model_text_guard_tests`).
-#[cfg(test)]
+/// The digest's default model prompt, used as fallback by `playbook::active_digest_prompt` and
+/// checked by `console::tests::model_text_guard_tests`.
 pub(crate) use conversation::PROMPT as DIGEST_PROMPT;
 
 use crate::{runtime::{RuntimeArea, RuntimeContext}, task_runs::{Finish, LogStream, RunHandle}, tasks::{TaskDef, TaskId}};

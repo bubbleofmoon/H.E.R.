@@ -153,7 +153,8 @@ impl<'a> Digest<'a> {
         let verified_cards = self.verify_existing_cards(key)?;
         let input = self.append_card_context(&batch.input, key, &verified_cards, max_chars);
         if hold.held() { return Err(DigestError::Cancelled); }
-        let answer = self.model.complete_with_usage(PROMPT, &input).map_err(|error| DigestError::Model(error.0));
+        let system_prompt = crate::playbook::active_digest_prompt(self.context);
+        let answer = self.model.complete_with_usage(&system_prompt, &input).map_err(|error| DigestError::Model(error.0));
         let parsed = match answer {
             Ok((text, spent_tokens)) => {
                 if spent_tokens > 0 {
