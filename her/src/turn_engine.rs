@@ -803,7 +803,6 @@ impl TurnEngine {
                     inbound,
                     prompt_refs,
                     &media,
-                    "",
                     before_turn,
                 )
                 .await
@@ -1124,7 +1123,6 @@ impl TurnEngine {
         outcome
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_chat(
         &self,
         active: &mut ActiveTurn,
@@ -1132,7 +1130,6 @@ impl TurnEngine {
         inbound: Vec<String>,
         prompt_refs: Vec<Value>,
         media: &[Value],
-        raw_prompt: &str,
         before_turn: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
     ) -> TurnOutcome {
         let mode = active.mode;
@@ -1213,7 +1210,7 @@ impl TurnEngine {
             chat_prompt.prepend_prefix(&prefix);
             chat_prompt.render(&Value::Null)
         } else {
-            crate::prompt::wrap_for_delivery_with_runtime(&self.context, raw_prompt, cfg, at)
+            crate::prompt::wrap_for_delivery_with_runtime(&self.context, "", cfg, at)
         };
         let timeout = Duration::from_secs(crate::pipeline::turn_timeout_secs(cfg));
         self.execute_admitted(

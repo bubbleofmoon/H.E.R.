@@ -964,6 +964,7 @@ fn retired_role_and_preset_routes_return_404_while_role_mode_remains_live() {
 
     for (method, path, body) in [
         ("GET", "/api/roles", None),
+        ("GET", "/api/roles/unknown", None),
         ("GET", "/api/roles/content?name=Legacy", None),
         (
             "POST",

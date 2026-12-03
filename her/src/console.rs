@@ -7884,31 +7884,23 @@ fn json_tx_result(
     }
 }
 
+fn is_retired_console_route(path: &str) -> bool {
+    matches!(path, "/api/role" | "/api/personas/import-roles")
+        || ["/api/tasks", "/api/social", "/api/roles", "/api/preset/sim-prompt"]
+            .into_iter()
+            .any(|prefix| {
+                path == prefix
+                    || path
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+}
+
 fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16, String, String) {
     let context = &caller.context;
     let cfg = &caller.config;
     if !front::supports_request(context, &req.method, &req.path) {
-        if req.path == "/api/tasks"
-            || req.path.starts_with("/api/tasks/")
-            || matches!(
-                req.path.as_str(),
-                "/api/social"
-                    | "/api/social/flush"
-                    | "/api/social/state"
-                    | "/api/roles"
-                    | "/api/roles/content"
-                    | "/api/roles/create"
-                    | "/api/roles/update"
-                    | "/api/roles/rename"
-                    | "/api/roles/delete"
-                    | "/api/roles/limit"
-                    | "/api/role"
-                    | "/api/personas/import-roles"
-                    | "/api/preset/sim-prompt"
-                    | "/api/preset/sim-prompt/backups"
-                    | "/api/preset/sim-prompt/restore"
-            )
-        {
+        if is_retired_console_route(&req.path) {
             return (
                 404,
                 "application/json; charset=utf-8".to_string(),
@@ -13283,8 +13275,8 @@ pub(super) mod tests {
         let token_b = "fixture-token-bbbbbbbbbbbbbbbb";
         let (root_a, context_a) = fixture_runtime("票据 03 服务 A", token_a);
         let (root_b, context_b) = fixture_runtime("票据 03 服务 B", token_b);
-        let (port_a, server_a) = start_http_fixture(context_a, 8);
-        let (port_b, server_b) = start_http_fixture(context_b, 8);
+        let (port_a, server_a) = start_http_fixture(context_a, 10);
+        let (port_b, server_b) = start_http_fixture(context_b, 10);
 
         let post_a = json!({ "send": { "maxSendPerMinute": 7 } }).to_string();
         let post_b = json!({ "send": { "maxSendPerMinute": 11 } }).to_string();
@@ -13311,10 +13303,12 @@ pub(super) mod tests {
             assert_eq!(mode_response["roleMode"], mode);
 
             assert_eq!(http_json(port, "GET", "/api/roles", token, None).0, 404);
+            assert_eq!(http_json(port, "GET", "/api/roles/unknown", token, None).0, 404);
             assert_eq!(http_json(port, "POST", "/api/roles/create", token, Some("{}")).0, 404);
             assert_eq!(http_json(port, "POST", "/api/roles/limit", token, Some("{}")).0, 404);
             assert_eq!(http_json(port, "POST", "/api/role", token, Some("{}")).0, 404);
             assert_eq!(http_json(port, "GET", "/api/preset/sim-prompt", token, None).0, 404);
+            assert_eq!(http_json(port, "GET", "/api/preset/sim-prompt/unknown", token, None).0, 404);
         }
         assert_eq!(
             serde_json::from_slice::<Value>(&std::fs::read(root_a.0.join("data/current-role.json")).unwrap()).unwrap()["mode"],
@@ -22235,6 +22229,8 @@ pub(super) mod tests {
 
         for (method, path, payload) in [
             ("GET", "/api/social", None),
+            ("GET", "/api/social/unknown", None),
+            ("GET", "/api/roles/unknown", None),
             ("POST", "/api/social", Some(json!({"triggerProbability": 0.25}))),
             ("POST", "/api/social/state", Some(json!({"key": "group:42", "phase": "idle"}))),
             ("POST", "/api/social/flush", Some(json!({"key": "group:42"}))),

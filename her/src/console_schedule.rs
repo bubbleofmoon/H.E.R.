@@ -289,7 +289,7 @@ fn system_action(
         return Err((400, "系统任务操作需要 confirm: true".to_string()));
     }
     if action == "run" {
-        // The task trigger's admission rechecks the credential under the same gate, so this one is released first.
+        // Verify the config gate before dispatching; drop it so task dispatch does not hold social-v2.lock.
         drop(caller.gate()?);
         let api = resolve_api(context, cfg, api_override)?;
         return trigger(&api, id.as_str(), &req.body);

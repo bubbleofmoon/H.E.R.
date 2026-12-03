@@ -1,10 +1,10 @@
 use super::*;
 
 const SEARCH: &str = "webSearch.apiKey";
-const CLI: &str = "harness.apiKey";
+const HARNESS: &str = "harness.apiKey";
 const RELAY: &str = "http://127.0.0.1:49102";
 const KEY: &str = "fixture-search-credential";
-const CLI_KEY: &str = "fixture-cli-credential";
+const HARNESS_KEY: &str = "fixture-endpoint-credential";
 
 fn put(context: &RuntimeContext, key: &str, value: &str) -> (u16, Value) {
     post(context, "/api/settings/set", json!({"setting": key, "value": value}))
@@ -97,7 +97,7 @@ fn ticket219_core_set_reset_and_validation_disclose_no_value() {
 fn ticket219_core_overlay_and_mirror_exclude_credentials() {
     let (root, context) = settings_fixture("credential projection");
     write_config(&root, |config| config["webSearch"]["apiKey"] = json!("legacy-search-fixture"));
-    assert_eq!(put(&context, CLI, CLI_KEY).0, 200);
+    assert_eq!(put(&context, HARNESS, HARNESS_KEY).0, 200);
     assert_eq!(put(&context, SEARCH, KEY).0, 200);
     assert_eq!(set_quiet(&context, json!(4510)).0, 200);
     let effective = context.load_config_document().unwrap();
@@ -144,7 +144,7 @@ fn ticket219_core_history_redacts_imported_rows_on_every_page() {
     let (root, context) = settings_fixture("credential history cursor");
     assert_eq!(set_quiet(&context, json!(4700)).0, 200);
     let old = Some(json!(KEY).to_string());
-    let new = Some(json!(CLI_KEY).to_string());
+    let new = Some(json!(HARNESS_KEY).to_string());
     let rows: Vec<_> = (0..101)
         .map(|i| AuditRow::test(SEARCH, old.clone(), new.clone(), &format!("fixture-history-{i}")))
         .collect();
@@ -158,12 +158,12 @@ fn ticket219_core_history_redacts_imported_rows_on_every_page() {
 #[test]
 fn ticket219_core_undo_refuses_a_credential_change() {
     let (_root, context) = settings_fixture("credential undo");
-    assert_eq!(put(&context, CLI, CLI_KEY).0, 200);
+    assert_eq!(put(&context, HARNESS, HARNESS_KEY).0, 200);
     let entry = history_page(&context, "?setting=harness.apiKey").0[0]["entry"].clone();
     let (status, reply) = post(&context, "/api/settings/undo", json!({"entry": entry}));
     assert_eq!(status, 409);
     assert_eq!(reply["error"], "this entry cannot be undone");
-    assert_eq!(crate::settings::secret_value(&context, &crate::settings::HARNESS_API_KEY, RELAY).unwrap().as_deref(), Some(CLI_KEY));
+    assert_eq!(crate::settings::secret_value(&context, &crate::settings::HARNESS_API_KEY, RELAY).unwrap().as_deref(), Some(HARNESS_KEY));
 }
 
 #[test]
@@ -171,8 +171,8 @@ fn ticket219_core_prompt_text_refuses_both_credentials() {
     let (root, context) = settings_fixture("prompt credential refusal");
     let model_key = "fixture-model-credential";
     std::fs::write(root.0.join("config/harness-api-key"), model_key).unwrap();
-    assert_eq!(put(&context, CLI, CLI_KEY).0, 200);
-    for key in [model_key, CLI_KEY] {
+    assert_eq!(put(&context, HARNESS, HARNESS_KEY).0, 200);
+    for key in [model_key, HARNESS_KEY] {
         let (status, reply) = put(&context, "prompt.notAClerk", &format!("prefix {key} suffix"));
         assert_eq!(status, 400, "prompt text accepted a credential");
         assert_eq!(reply["error"], "setting text contains a credential");
@@ -183,7 +183,7 @@ fn ticket219_core_prompt_text_refuses_both_credentials() {
 #[test]
 fn ticket219_core_model_view_preserves_credential_boundaries() {
     let (_root, context) = settings_fixture("prompt credential delivery");
-    assert_eq!(put(&context, CLI, CLI_KEY).0, 200);
+    assert_eq!(put(&context, HARNESS, HARNESS_KEY).0, 200);
     let mut cfg = context.load_config().unwrap();
     cfg["socialV2"]["context"]["stripFromModelText"] = json!(["REMOVE"]);
     let setting = crate::settings::find("prompt.notAClerk").unwrap();
@@ -194,14 +194,14 @@ fn ticket219_core_model_view_preserves_credential_boundaries() {
     *member = json!("fixture-cli-REMOVEcredential");
     let visible = crate::prompt_text::model_text(&context, &cfg, setting.key);
     assert_eq!(visible, "fixture-cli-REMOVEcredential");
-    assert!(!visible.contains(CLI_KEY), "delivery exposed a credential in prompt text");
+    assert!(!visible.contains(HARNESS_KEY), "delivery exposed a credential in prompt text");
 }
 
 #[test]
 fn ticket219_core_route_list_keeps_endpoint_keys_out_of_settings_history() {
     let (root, context) = settings_fixture("route list endpoint credential");
-    assert_eq!(put(&context, CLI, CLI_KEY).0, 200);
-    let routes = json!([{"id": "first", "model": format!("model-{CLI_KEY}")}]);
+    assert_eq!(put(&context, HARNESS, HARNESS_KEY).0, 200);
+    let routes = json!([{"id": "first", "model": format!("model-{HARNESS_KEY}")}]);
     write_config(&root, |config| config["harness"]["routes"] = routes.clone());
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
     let view = setting_view(&context, "harness.routes");
@@ -209,9 +209,9 @@ fn ticket219_core_route_list_keeps_endpoint_keys_out_of_settings_history() {
     assert_eq!(view["redacted"], true);
     let (status, reply) = post(&context, "/api/settings/set", json!({"setting": "harness.routes", "value": routes}));
     assert_eq!(status, 400);
-    assert!(!reply.to_string().contains(CLI_KEY));
+    assert!(!reply.to_string().contains(HARNESS_KEY));
     assert!(history_page(&context, "?setting=harness.routes").0.is_empty());
-    assert!(!json!(audit_rows(&root)).to_string().contains(CLI_KEY));
+    assert!(!json!(audit_rows(&root)).to_string().contains(HARNESS_KEY));
 }
 
 #[test]
@@ -264,11 +264,11 @@ fn ticket219_core_search_sends_the_credential_only_to_its_endpoint() {
 #[test]
 fn ticket219_core_interrupted_credential_write_keeps_previous_value() {
     let (root, context) = settings_fixture("interrupted credential write");
-    assert_eq!(put(&context, CLI, CLI_KEY).0, 200);
+    assert_eq!(put(&context, HARNESS, HARNESS_KEY).0, 200);
     crate::settings::FAIL_BEFORE_AUDIT.with(|fail| fail.set(true));
-    assert_eq!(put(&context, CLI, "fixture-pending-rotation").0, 503, "interrupted write was accepted");
+    assert_eq!(put(&context, HARNESS, "fixture-pending-rotation").0, 503, "interrupted write was accepted");
     let reopened = RuntimeContext::from_root(&root.0).unwrap();
-    assert_eq!(crate::settings::secret_value(&reopened, &crate::settings::HARNESS_API_KEY, RELAY).unwrap().as_deref(), Some(CLI_KEY));
+    assert_eq!(crate::settings::secret_value(&reopened, &crate::settings::HARNESS_API_KEY, RELAY).unwrap().as_deref(), Some(HARNESS_KEY));
     assert_eq!(audit_rows(&root).len(), 1);
 }
 
@@ -398,25 +398,25 @@ fn ticket443_harness_api_key_binding_fallback_expected_endpoint_and_redaction() 
         "/harness/apiKey in config.json must never authenticate"
     );
 
-    // cliModel.apiKey also enforces expectedEndpoint 409 conflict guard and binding-aware view.
-    let (cli_stale, _) = post(&context, "/api/settings/set", json!({
-        "setting": CLI, "value": CLI_KEY, "expectedEndpoint": ep_b
+    // harness.apiKey also enforces expectedEndpoint 409 conflict guard and binding-aware view.
+    let (harness_stale, _) = post(&context, "/api/settings/set", json!({
+        "setting": HARNESS, "value": HARNESS_KEY, "expectedEndpoint": ep_b
     }));
-    assert_eq!(cli_stale, 409);
-    let (cli_ok, cli_reply) = post(&context, "/api/settings/set", json!({
-        "setting": CLI, "value": CLI_KEY, "expectedEndpoint": format!("{ep_c}/")
+    assert_eq!(harness_stale, 409);
+    let (harness_ok, harness_reply) = post(&context, "/api/settings/set", json!({
+        "setting": HARNESS, "value": HARNESS_KEY, "expectedEndpoint": format!("{ep_c}/")
     }));
-    assert_eq!((cli_ok, &cli_reply["isSet"]), (200, &json!(true)));
-    assert_eq!(setting_view(&context, CLI)["isSet"], true);
+    assert_eq!((harness_ok, &harness_reply["isSet"]), (200, &json!(true)));
+    assert_eq!(setting_view(&context, HARNESS)["isSet"], true);
     assert_eq!(put(&context, BASE_URL_SETTING, ep_b).0, 200);
-    let cli_moved = setting_view(&context, CLI);
-    assert_eq!(cli_moved["isSet"], false);
-    assert_eq!(cli_moved["boundElsewhere"], true);
+    let harness_moved = setting_view(&context, HARNESS);
+    assert_eq!(harness_moved["isSet"], false);
+    assert_eq!(harness_moved["boundElsewhere"], true);
 
     // Seed never imports a config.json /harness/apiBaseUrl containing a credential.
     let (seed_root, seed_ctx) = settings_fixture("ticket443 seed url credential");
     let secret_in_url = "fixture-secret-seed-url";
-    assert_eq!(put(&seed_ctx, CLI, secret_in_url).0, 200);
+    assert_eq!(put(&seed_ctx, HARNESS, secret_in_url).0, 200);
     write_config(&seed_root, |cfg| {
         cfg["harness"] = json!({"apiBaseUrl": format!("https://api.example.com/{secret_in_url}")});
     });
@@ -445,23 +445,23 @@ fn ticket443_harness_api_key_binding_fallback_expected_endpoint_and_redaction() 
 }
 
 #[test]
-fn ticket443_r2_credential_url_hidden_cli_source_and_blank_expected_endpoint() {
+fn ticket443_r2_credential_url_hidden_harness_source_and_blank_expected_endpoint() {
     const HARNESS_KEY_SETTING: &str = "harness.apiKey";
     let (root, context) = settings_fixture("ticket443 r2 regressions");
     let default_ep = context.dependency_url("model").unwrap().trim_end_matches('/').to_string();
 
-    // 1. cliModel.apiKey view exposes source: null when unset, "settings" when bound, null when bound elsewhere.
-    let cli_unset = setting_view(&context, CLI);
-    assert_eq!(cli_unset.get("source"), Some(&Value::Null), "unset cliModel.apiKey must include source=null: {cli_unset}");
-    assert_eq!(put(&context, CLI, CLI_KEY).0, 200);
-    let cli_set = setting_view(&context, CLI);
-    assert_eq!(cli_set["isSet"], true);
-    assert_eq!(cli_set.get("source"), Some(&json!("settings")), "bound cliModel.apiKey must report source=settings: {cli_set}");
+    // 1. harness.apiKey view exposes source: null when unset, "settings" when bound, null when bound elsewhere.
+    let harness_unset = setting_view(&context, HARNESS);
+    assert_eq!(harness_unset.get("source"), Some(&Value::Null), "unset harness.apiKey must include source=null: {harness_unset}");
+    assert_eq!(put(&context, HARNESS, HARNESS_KEY).0, 200);
+    let harness_set = setting_view(&context, HARNESS);
+    assert_eq!(harness_set["isSet"], true);
+    assert_eq!(harness_set.get("source"), Some(&json!("settings")), "bound harness.apiKey must report source=settings: {harness_set}");
     assert_eq!(put(&context, "harness.apiBaseUrl", "https://r2-other.example.test/v1").0, 200);
-    let cli_moved = setting_view(&context, CLI);
-    assert_eq!(cli_moved["isSet"], false);
-    assert_eq!(cli_moved["boundElsewhere"], true);
-    assert_eq!(cli_moved.get("source"), Some(&Value::Null), "moved cliModel.apiKey must report source=null: {cli_moved}");
+    let harness_moved = setting_view(&context, HARNESS);
+    assert_eq!(harness_moved["isSet"], false);
+    assert_eq!(harness_moved["boundElsewhere"], true);
+    assert_eq!(harness_moved.get("source"), Some(&Value::Null), "moved harness.apiKey must report source=null: {harness_moved}");
 
     // 2. Blank string expectedEndpoint reaches transactional store check and returns 409 (not 400).
     for (setting, exp) in [(HARNESS_KEY_SETTING, ""), (HARNESS_KEY_SETTING, "   ")] {
@@ -483,7 +483,7 @@ fn ticket443_r2_credential_url_hidden_cli_source_and_blank_expected_endpoint() {
     let (leak_root, leak_ctx) = settings_fixture("ticket443 r2 config credential url");
     let leak_default = leak_ctx.dependency_url("model").unwrap().trim_end_matches('/').to_string();
     let stored_val = "fixture-r2-alpha-val";
-    assert_eq!(put(&leak_ctx, CLI, stored_val).0, 200);
+    assert_eq!(put(&leak_ctx, HARNESS, stored_val).0, 200);
     let disk_val = "fixture-r2-beta-val";
     std::fs::write(leak_root.0.join("config/harness-api-key"), disk_val).unwrap();
 
@@ -524,7 +524,7 @@ fn ticket443_r3_stored_url_and_routes_credential_suppression() {
     let post_tok = "fixture-r3-post-tok";
     let leaked_url = format!("https://api.example.com/{post_tok}");
     assert_eq!(put(&context, "harness.apiBaseUrl", &leaked_url).0, 200);
-    assert_eq!(put(&context, CLI, post_tok).0, 200);
+    assert_eq!(put(&context, HARNESS, post_tok).0, 200);
 
     let snap = crate::settings::resolve_model_endpoint_and_key(&context).unwrap();
     assert_eq!(
@@ -600,7 +600,7 @@ fn ticket443_r4_raw_trailing_slash_secret_and_single_tx_view_consistency() {
     // 1. Raw URL ending with '/' matching a secret ending with '/' is blocked on set, seed, and stored-row read.
     let (_root, context) = settings_fixture("ticket443 r4 raw trailing slash set");
     let slash_tok = "fixture-r4-slash/";
-    assert_eq!(put(&context, CLI, slash_tok).0, 200);
+    assert_eq!(put(&context, HARNESS, slash_tok).0, 200);
     let (st, reply) = put(&context, "harness.apiBaseUrl", &format!("https://api.example.com/{slash_tok}"));
     assert_eq!(st, 400, "raw URL ending in slash matching secret must fail: {reply}");
     assert_eq!(reply["error"], "setting text contains a credential");
@@ -625,7 +625,7 @@ fn ticket443_r4_raw_trailing_slash_secret_and_single_tx_view_consistency() {
         "harness.apiBaseUrl",
         &json!(format!("https://api.example.com/{slash_tok}")).to_string(),
     );
-    assert_eq!(put(&stored_ctx, CLI, slash_tok).0, 200);
+    assert_eq!(put(&stored_ctx, HARNESS, slash_tok).0, 200);
     assert_eq!(
         crate::settings::resolve_model_endpoint_and_key(&stored_ctx).unwrap().effective_endpoint.as_deref(),
         Some(stored_default.as_str()),
@@ -661,12 +661,12 @@ fn ticket443_r5_scrub_tombstones_leaked_url_after_secret_reset_or_rotation() {
     let leaked_tok = "fixture-r5-tombstone-tok";
     let leaked_url = format!("https://api.example.com/{leaked_tok}");
     assert_eq!(put(&context, "harness.apiBaseUrl", &leaked_url).0, 200);
-    assert_eq!(put(&context, CLI, leaked_tok).0, 200);
+    assert_eq!(put(&context, HARNESS, leaked_tok).0, 200);
 
     // Rotate and then reset the secret: the leaked URL must remain tombstoned everywhere.
-    let (rot_st, rot_reply) = put(&context, CLI, "fixture-r5-rotated-tok");
+    let (rot_st, rot_reply) = put(&context, HARNESS, "fixture-r5-rotated-tok");
     assert_eq!(rot_st, 200, "rotate failed: {rot_reply}");
-    let (rst_st, rst_reply) = post(&context, "/api/settings/reset", json!({"setting": CLI}));
+    let (rst_st, rst_reply) = post(&context, "/api/settings/reset", json!({"setting": HARNESS}));
     assert_eq!(rst_st, 200, "reset failed: {rst_reply}");
 
     let snap = crate::settings::resolve_model_endpoint_and_key(&context).unwrap();
@@ -699,7 +699,7 @@ fn ticket443_r6_malformed_config_scrub_never_writes_hidden_and_consecutive_url_u
     write_config(&root, |cfg| {
         cfg["harness"] = json!({"apiBaseUrl": format!("not-a-valid-url-{tok}")});
     });
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
     let after_secret = stored_config(&root);
     assert!(
         after_secret.pointer("/harness/apiBaseUrl").is_none(),
@@ -727,7 +727,7 @@ fn ticket443_r6_malformed_config_scrub_never_writes_hidden_and_consecutive_url_u
     let seq_tok = "fixture-r6-seq-tok";
     assert_eq!(put(&seq_ctx, "harness.apiBaseUrl", &format!("https://a.example.test/{seq_tok}")).0, 200);
     assert_eq!(put(&seq_ctx, "harness.apiBaseUrl", &format!("https://b.example.test/{seq_tok}")).0, 200);
-    assert_eq!(put(&seq_ctx, CLI, seq_tok).0, 200);
+    assert_eq!(put(&seq_ctx, HARNESS, seq_tok).0, 200);
     let (seq_entries, _) = history_page(&seq_ctx, "?setting=harness.apiBaseUrl");
     assert_eq!(seq_entries.len(), 2);
     let (undo_st, undo_reply) = post(&seq_ctx, "/api/settings/undo", json!({"entry": seq_entries[0]["entry"]}));
@@ -782,7 +782,7 @@ fn ticket443_r7_undo_older_tombstoned_url_returns_400() {
     let tok = "fixture-r7-older-undo-tok";
     assert_eq!(put(&context, "harness.apiBaseUrl", &format!("https://a.example.test/{tok}")).0, 200);
     assert_eq!(put(&context, "harness.apiBaseUrl", "https://clean-r7.example.test/v1").0, 200);
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
     let (entries, _) = history_page(&context, "?setting=harness.apiBaseUrl");
     assert_eq!(entries.len(), 2);
     // Older entry (`entries[1]`) has later > 0, yet contains a credential -> must return 400, not 409.
@@ -801,8 +801,8 @@ fn ticket443_r8_seed_trailing_slash_secret_scrubs_row_and_migration() {
     // Trigger seed() before the trailing-slash secret is stored: canonicalized URL omits trailing '/'.
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
     // Saving the trailing-slash secret must still match and tombstone the canonicalized row & migration entry.
-    assert_eq!(put(&context, CLI, slash_tok).0, 200);
-    assert_eq!(post(&context, "/api/settings/reset", json!({"setting": CLI})).0, 200);
+    assert_eq!(put(&context, HARNESS, slash_tok).0, 200);
+    assert_eq!(post(&context, "/api/settings/reset", json!({"setting": HARNESS})).0, 200);
 
     let snap = crate::settings::resolve_model_endpoint_and_key(&context).unwrap();
     assert_eq!(
@@ -824,7 +824,7 @@ fn ticket443_r8_seed_trailing_slash_secret_scrubs_row_and_migration() {
 fn ticket443_r8_mirror_into_fails_closed_on_malformed_stored_endpoint() {
     let (root, context) = settings_fixture("ticket443 r8 mirror_into fail closed");
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
-    assert_eq!(put(&context, CLI, "fixture-r8-db-secret").0, 200);
+    assert_eq!(put(&context, HARNESS, "fixture-r8-db-secret").0, 200);
     // Corrupt stored harness.apiBaseUrl row to non-string JSON so EndpointWriteGuard errors.
     StoreProbe::at(&root.0).insert_value("harness.apiBaseUrl", "12345");
     let mut doc = stored_config(&root);
@@ -847,7 +847,7 @@ fn ticket443_r8_undo_scrubbed_migration_entry_returns_400() {
         cfg["harness"] = json!({"apiBaseUrl": format!("https://api.example.com/{tok}")});
     });
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
     let (entries, _) = history_page(&context, "?setting=harness.apiBaseUrl");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["source"], json!("migration"));
@@ -868,9 +868,9 @@ fn ticket443_r9_scrub_overwrites_audit_plaintext_and_blocks_repost_after_rotatio
         post(&context, "/api/settings/set", json!({"setting": "harness.apiBaseUrl", "value": leaked_url})).0,
         200
     );
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
     // Rotate key so `tok` is no longer in active secrets.
-    assert_eq!(put(&context, CLI, "fixture-r9-rotated-key").0, 200);
+    assert_eq!(put(&context, HARNESS, "fixture-r9-rotated-key").0, 200);
     assert_eq!(post(&context, "/api/settings/reset", json!({"setting": "harness.apiBaseUrl"})).0, 200);
 
     // Inspect settings.db directly: neither settings nor settings_audit may retain `tok` in plaintext,
@@ -913,7 +913,7 @@ fn ticket443_r9_scrub_overwrites_audit_plaintext_and_blocks_repost_after_rotatio
 fn ticket443_r9_trailing_slash_secret_matches_embedded_path_segment() {
     let (root, context) = settings_fixture("ticket443 r9 trailing slash embedded");
     let slash_tok = "fixture-r9-mid//";
-    assert_eq!(put(&context, CLI, slash_tok).0, 200);
+    assert_eq!(put(&context, HARNESS, slash_tok).0, 200);
     let url_with_suffix = "https://api.example.com/fixture-r9-mid/v1";
     let (st, reply) = post(
         &context,
@@ -940,7 +940,7 @@ fn ticket443_r9_trailing_slash_secret_matches_embedded_path_segment() {
 fn ticket443_r9_non_string_malformed_config_endpoint_scrubbed_by_write_back_and_mirror_into() {
     let (root, context) = settings_fixture("ticket443 r9 non-string config endpoint");
     let tok = "fixture-r9-arr-tok";
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
     write_config(&root, |cfg| {
         cfg["harness"] = json!({"apiBaseUrl": [tok]});
     });
@@ -984,7 +984,7 @@ fn ticket443_r10_raw_sqlite_bytes_scrubbed_after_secret_save() {
         .0,
         200
     );
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
     let raw_db = std::fs::read(root.0.join("data/settings.db")).unwrap();
     assert!(
         !raw_db
@@ -1002,9 +1002,9 @@ fn ticket443_r10_legacy_trailing_slash_scrub_records_canonical_hash() {
     let canonical = format!("https://api.example.com/{tok}");
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
     StoreProbe::at(&root.0).insert_value("harness.apiBaseUrl", &json!(raw_with_slash).to_string());
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
     // Rotate key so `tok` is no longer in active secrets.
-    assert_eq!(put(&context, CLI, "fixture-r10-rotated-key").0, 200);
+    assert_eq!(put(&context, HARNESS, "fixture-r10-rotated-key").0, 200);
     assert_eq!(post(&context, "/api/settings/reset", json!({"setting": "harness.apiBaseUrl"})).0, 200);
 
     let (st, reply) = post(
@@ -1023,7 +1023,7 @@ fn ticket443_r10_legacy_trailing_slash_scrub_records_canonical_hash() {
 fn ticket443_r10_json_escape_bypass_and_undo_scrubs_config_when_write_back_blocked() {
     let (root, context) = settings_fixture("ticket443 r10 json escape and undo");
     let esc_tok = "fixture-r10-esc\"tok";
-    assert_eq!(put(&context, CLI, esc_tok).0, 200);
+    assert_eq!(put(&context, HARNESS, esc_tok).0, 200);
     // (a) JSON escape inside non-string object/array must still be scrubbed.
     let mut doc = stored_config(&root);
     doc["harness"] = json!({"apiBaseUrl": {"nested": [esc_tok]}});
@@ -1166,7 +1166,7 @@ fn ticket443_r11_malformed_json_audit_scrubbed_in_history_undo_and_db() {
         new: Some(malformed.clone()),
         request: "r11-malformed".to_string(),
     }]);
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
 
     let (entries, _) = history_page(&context, "?setting=harness.apiBaseUrl");
     assert_eq!(entries.len(), 1);
@@ -1227,7 +1227,7 @@ fn ticket443_r12_rotating_or_resetting_secret_scrubs_outgoing_leaked_endpoint() 
     let new_tok = "sk-new-r12-tok";
     let leaked_old_url = format!("https://rotate-r12.example.test/{old_tok}/v1");
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
-    assert_eq!(put(&context, CLI, old_tok).0, 200);
+    assert_eq!(put(&context, HARNESS, old_tok).0, 200);
     write_config(&root, |cfg| {
         cfg["harness"]["apiBaseUrl"] = json!(leaked_old_url);
     });
@@ -1242,7 +1242,7 @@ fn ticket443_r12_rotating_or_resetting_secret_scrubs_outgoing_leaked_endpoint() 
         request: "r12-rotate-audit".to_string(),
     }]);
 
-    assert_eq!(put(&context, CLI, new_tok).0, 200);
+    assert_eq!(put(&context, HARNESS, new_tok).0, 200);
     let (entries, _) = history_page(&context, "?setting=harness.apiBaseUrl");
     assert!(
         !entries.iter().any(|e| e.to_string().contains(old_tok)),
@@ -1258,7 +1258,7 @@ fn ticket443_r12_rotating_or_resetting_secret_scrubs_outgoing_leaked_endpoint() 
     let reset_tok = "sk-reset-r12-tok";
     let leaked_reset_url = format!("https://reset-r12.example.test/{reset_tok}/v1");
     assert_eq!(set_quiet(&context2, json!(4500)).0, 200);
-    assert_eq!(put(&context2, CLI, reset_tok).0, 200);
+    assert_eq!(put(&context2, HARNESS, reset_tok).0, 200);
     write_config(&root2, |cfg| {
         cfg["harness"]["apiBaseUrl"] = json!(leaked_reset_url);
     });
@@ -1273,7 +1273,7 @@ fn ticket443_r12_rotating_or_resetting_secret_scrubs_outgoing_leaked_endpoint() 
         request: "r12-reset-audit".to_string(),
     }]);
 
-    let (st, reply) = post(&context2, "/api/settings/reset", json!({"setting": CLI}));
+    let (st, reply) = post(&context2, "/api/settings/reset", json!({"setting": HARNESS}));
     assert_eq!(st, 200, "{reply}");
     let (entries2, _) = history_page(&context2, "?setting=harness.apiBaseUrl");
     assert!(
@@ -1308,7 +1308,7 @@ fn ticket443_r12_pinned_ro_503_mirrors_config_and_retry_completes_physical_clean
     let _: i64 = ro_tx.query_row("SELECT count(*) FROM settings", [], |r| r.get(0)).unwrap();
 
     // While RO transaction pins WAL, put must return 503 AFTER mirroring scrubbed config.json.
-    let (st1, _) = put(&context, CLI, tok);
+    let (st1, _) = put(&context, HARNESS, tok);
     assert_eq!(st1, 503, "pinned RO snapshot must cause 503 when physical cleanup cannot truncate WAL");
     assert!(
         stored_config(&root).pointer("/harness/apiBaseUrl").is_none(),
@@ -1318,7 +1318,7 @@ fn ticket443_r12_pinned_ro_503_mirrors_config_and_retry_completes_physical_clean
     // Release RO snapshot and retry exact same save: durable pending marker completes VACUUM + TRUNCATE.
     drop(ro_tx);
     drop(ro);
-    let (st2, _) = put(&context, CLI, tok);
+    let (st2, _) = put(&context, HARNESS, tok);
     assert_eq!(st2, 200);
 
     let wal_path = root.0.join("data/settings.db-wal");
@@ -1344,7 +1344,7 @@ fn ticket443_r12_remove_from_config_always_scrubs_leaked_endpoint() {
         post(&context, "/api/settings/set", json!({"setting": "harness.apiBaseUrl", "value": "https://clean-r12-rm.example.test/v1"})).0,
         200
     );
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
     let (entries, _) = history_page(&context, "?setting=reply.wakeQuietMs");
     let entry = entries[0]["entry"].as_i64().unwrap();
@@ -1377,7 +1377,7 @@ fn ticket443_r13_console_changes_and_apply_changes_refuse_leaked_endpoints() {
         post(&context, "/api/settings/set", json!({"setting": "harness.apiBaseUrl", "value": clean_ep})).0,
         200
     );
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
 
     // (a) console_changes must refuse an unchanged malformed non-string /harness/apiBaseUrl containing a secret.
     let malformed = json!({"harness": {"apiBaseUrl": [format!("https://mal-r13.example.test/{tok}/v1")]}});
@@ -1410,7 +1410,7 @@ fn ticket443_r13_second_wal_truncate_failure_preserves_pending_cleanup() {
     );
 
     crate::settings::FAIL_SECOND_WAL_TRUNCATE.with(|fail| fail.set(true));
-    let (st1, _) = put(&context, CLI, tok);
+    let (st1, _) = put(&context, HARNESS, tok);
     crate::settings::FAIL_SECOND_WAL_TRUNCATE.with(|fail| fail.set(false));
     assert_eq!(st1, 503, "second checkpoint_wal_truncate failure must return 503");
 
@@ -1429,7 +1429,7 @@ fn ticket443_r13_second_wal_truncate_failure_preserves_pending_cleanup() {
         "__scrubbed.pendingCleanup must still exist in settings when second WAL truncate fails"
     );
 
-    let (st2, _) = put(&context, CLI, tok);
+    let (st2, _) = put(&context, HARNESS, tok);
     assert_eq!(st2, 200);
     let db2 = rusqlite::Connection::open(root.0.join("data/settings.db")).unwrap();
     let pending_after: Option<String> = db2
@@ -1503,7 +1503,7 @@ fn ticket443_r14_apply_changes_rejects_credential_bearing_non_string_endpoint() 
         post(&context, "/api/settings/set", json!({"setting": "harness.apiBaseUrl", "value": clean_ep})).0,
         200
     );
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
 
     for bad in [
         json!([format!("https://host/{tok}")]),
@@ -1529,7 +1529,7 @@ fn ticket443_r14_malformed_credential_stored_url_suppressed_live() {
     let (root, context) = settings_fixture("ticket443 r14 malformed stored url live");
     let tok = "sk-r14-live-mal-tok";
     let default_ep = context.dependency_url("model").unwrap().trim_end_matches('/').to_string();
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
 
     for raw_val in [
         json!([format!("https://x/{tok}")]).to_string(),
@@ -1625,13 +1625,13 @@ fn ticket443_r15_serialized_json_string_credential_is_scrubbed_on_rotation_and_r
 
     // (a) Secret rotation (store()) tombstones row, records hash, and purges raw bytes.
     let (root, context) = settings_fixture("ticket443 r15 escaped json string rotation");
-    assert_eq!(put(&context, CLI, tok).0, 200);
+    assert_eq!(put(&context, HARNESS, tok).0, 200);
     StoreProbe::at(&root.0).edit(&format!(
         "INSERT INTO settings(key, value, revision, updated_ms, updated_by) VALUES('harness.apiBaseUrl', '{}', 1, 1, 'fixture')
          ON CONFLICT(key) DO UPDATE SET value=excluded.value, revision=revision+1;",
         serialized_row.replace('\'', "''")
     ));
-    assert_eq!(put(&context, CLI, "sk-r15-rotated-clean").0, 200);
+    assert_eq!(put(&context, HARNESS, "sk-r15-rotated-clean").0, 200);
     assert_eq!(StoreProbe::at(&root.0).value("harness.apiBaseUrl").as_deref(), Some("\"(hidden)\""));
     assert!(StoreProbe::at(&root.0).value("__scrubbed.harness.apiBaseUrl").is_some());
     let db_bytes = std::fs::read(root.0.join("data/settings.db")).unwrap();
@@ -1667,7 +1667,7 @@ fn ticket443_r15_numeric_credential_in_malformed_config_scrubbed_and_rejected() 
 
     // (a) console_changes rejects unchanged malformed arrays/objects holding numeric credential.
     let (_root, context) = settings_fixture("ticket443 r15 numeric console_changes");
-    assert_eq!(put(&context, CLI, &tok).0, 200);
+    assert_eq!(put(&context, HARNESS, &tok).0, 200);
     for malformed in [
         json!({"harness": {"apiBaseUrl": [tok_num]}}),
         json!({"harness": {"apiBaseUrl": {"k": tok_num}}}),
@@ -1684,7 +1684,7 @@ fn ticket443_r15_numeric_credential_in_malformed_config_scrubbed_and_rejected() 
     write_config(&root2, |cfg| {
         cfg["harness"]["apiBaseUrl"] = json!([tok_num]);
     });
-    assert_eq!(put(&context2, CLI, &tok).0, 200);
+    assert_eq!(put(&context2, HARNESS, &tok).0, 200);
     assert!(
         stored_config(&root2).pointer("/harness/apiBaseUrl").is_none(),
         "saving numeric secret must scrub malformed numeric /harness/apiBaseUrl from config.json"

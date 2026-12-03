@@ -193,7 +193,6 @@ export const SimPromptTab: React.FC = () => {
                 <Badge tone="accent">{previewData.key}</Badge>
                 <Badge tone="neutral">模式 {globalMode}</Badge>
                 <span>时间：{previewData.time}</span>
-                <span>角色：{previewData.role?.name || '（默认）'}</span>
                 <span>未读 {previewData.unreadCount} · 近期 {previewData.recentCount}</span>
                 <span>已启用工具 {previewData.enabledTools.length} 个</span>
               </div>
