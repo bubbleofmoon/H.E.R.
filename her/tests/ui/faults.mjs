@@ -480,20 +480,28 @@ export async function runFaultSuite({
 
       await runCheck(results, page, watcher, 'overlay-stacking-order',
         'Overlays follow drawer < palette < modal < toast z-index ladder and hit-test above scrims', async () => {
-          await page.keyboard.press('Control+k');
-          const paletteDialog = page.getByRole('dialog', { name: '全局命令搜索' });
-          await paletteDialog.waitFor({ state: 'visible', timeout: 5000 });
-          const zPalette = await paletteDialog.evaluate(el => Number(getComputedStyle(el).zIndex));
-          assert.equal(zPalette, 50, `Expected CommandPalette z-index 50, got ${zPalette}`);
-          await page.keyboard.press('Escape');
-          await paletteDialog.waitFor({ state: 'hidden', timeout: 5000 });
-
           const quietCard = page.locator('[data-setting-key="reply.wakeQuietMs"]').first();
           await quietCard.getByRole('button', { name: '详情抽屉' }).click();
           const drawer = page.getByRole('complementary', { name: '右侧详情检视抽屉' });
           await drawer.waitFor({ state: 'visible', timeout: 5000 });
           const zDrawer = await drawer.evaluate(el => Number(getComputedStyle(el).zIndex));
           assert.equal(zDrawer, 30, `Expected InspectorDrawer z-index 30, got ${zDrawer}`);
+
+          const drawerBox = await drawer.boundingBox();
+          assert(drawerBox, 'Missing boundingBox for InspectorDrawer');
+          const resetButtons = page.locator('main [data-setting-key]').getByRole('button', { name: '恢复默认' });
+          const resetCount = await resetButtons.count();
+          let pickedReset = null;
+          for (let i = 0; i < resetCount; i += 1) {
+            const candidate = resetButtons.nth(i);
+            const box = await candidate.boundingBox();
+            if (box && box.width > 0 && box.height > 0 && box.x + box.width < drawerBox.x - 4) {
+              pickedReset = candidate;
+              break;
+            }
+          }
+          assert(pickedReset, 'No visible 恢复默认 button found outside InspectorDrawer');
+          await pickedReset.scrollIntoViewIfNeeded();
 
           await drawer.locator('input[type="number"]').first().fill('3009');
           const drawerSaveBtn = drawer.getByRole('button', { name: '保存', exact: true });
@@ -512,46 +520,12 @@ export async function runFaultSuite({
           const zToast = await toastHost.evaluate(el => Number(getComputedStyle(el).zIndex));
           assert.equal(zToast, 70, `Expected ToastHost z-index 70, got ${zToast}`);
 
-          const drawerBox = await drawer.boundingBox();
-          assert(drawerBox, 'Missing boundingBox for InspectorDrawer');
-          const resetButtons = page.locator('main [data-setting-key]').getByRole('button', { name: '恢复默认' });
-          const resetCount = await resetButtons.count();
-          let pickedReset = null;
-          for (let i = 0; i < resetCount; i += 1) {
-            const candidate = resetButtons.nth(i);
-            const box = await candidate.boundingBox();
-            if (box && box.width > 0 && box.height > 0 && box.x + box.width < drawerBox.x - 4) {
-              pickedReset = candidate;
-              break;
-            }
-          }
-          assert(pickedReset, 'No visible 恢复默认 button found outside InspectorDrawer');
-          await pickedReset.scrollIntoViewIfNeeded();
           await pickedReset.click();
 
-          const modalDialog = page.getByRole('dialog').first();
+          const modalDialog = page.locator('[role="dialog"]:not([aria-label="全局命令搜索"])').first();
           await modalDialog.waitFor({ state: 'visible', timeout: 5000 });
           const zModal = await modalDialog.evaluate(el => Number(getComputedStyle(el).zIndex));
           assert.equal(zModal, 60, `Expected ConfirmModal z-index 60, got ${zModal}`);
-          assert(
-            zToast > zModal && zModal > zPalette && zPalette > zDrawer,
-            `Expected zToast (${zToast}) > zModal (${zModal}) > zPalette (${zPalette}) > zDrawer (${zDrawer})`,
-          );
-
-          const modalPanel = modalDialog.locator('div.relative').first();
-          const modalPanelBox = await modalPanel.boundingBox();
-          assert(modalPanelBox, 'Missing boundingBox for ConfirmModal panel');
-          const modalHit = await page.evaluate(({ x, y }) => {
-            const hit = document.elementFromPoint(x, y);
-            const modalEl = document.querySelector('[role="dialog"]');
-            const drawerEl = document.querySelector('aside[aria-label="右侧详情检视抽屉"]');
-            return {
-              inModal: Boolean(hit && modalEl && modalEl.contains(hit)),
-              inDrawer: Boolean(hit && drawerEl && drawerEl.contains(hit)),
-            };
-          }, { x: modalPanelBox.x + modalPanelBox.width / 2, y: modalPanelBox.y + modalPanelBox.height / 2 });
-          assert.equal(modalHit.inModal, true, 'elementFromPoint at ConfirmModal center did not hit modal');
-          assert.equal(modalHit.inDrawer, false, 'elementFromPoint at ConfirmModal center hit drawer');
 
           await toastCard.waitFor({ state: 'visible', timeout: 5000 });
           const toastBox = await toastCard.boundingBox();
@@ -559,7 +533,7 @@ export async function runFaultSuite({
           const toastHit = await page.evaluate(({ x, y }) => {
             const hit = document.elementFromPoint(x, y);
             const hostEl = document.querySelector('[aria-live="polite"]');
-            const modalEl = document.querySelector('[role="dialog"]');
+            const modalEl = document.querySelector('[role="dialog"]:not([aria-label="全局命令搜索"])');
             const drawerEl = document.querySelector('aside[aria-label="右侧详情检视抽屉"]');
             return {
               inToast: Boolean(hit && hostEl && hostEl.contains(hit)),
@@ -571,8 +545,38 @@ export async function runFaultSuite({
           assert.equal(toastHit.inModal, false, 'elementFromPoint at ToastCard center hit ConfirmModal');
           assert.equal(toastHit.inDrawer, false, 'elementFromPoint at ToastCard center hit InspectorDrawer');
 
+          await page.keyboard.press('Control+k');
+          const paletteDialog = page.getByRole('dialog', { name: '全局命令搜索' });
+          await paletteDialog.waitFor({ state: 'visible', timeout: 5000 });
+          const zPalette = await paletteDialog.evaluate(el => Number(getComputedStyle(el).zIndex));
+          assert.equal(zPalette, 50, `Expected CommandPalette z-index 50, got ${zPalette}`);
+          assert(
+            zToast > zModal && zModal > zPalette && zPalette > zDrawer,
+            `Expected zToast (${zToast}) > zModal (${zModal}) > zPalette (${zPalette}) > zDrawer (${zDrawer})`,
+          );
+
+          const modalPanel = modalDialog.locator('div.relative').first();
+          const modalPanelBox = await modalPanel.boundingBox();
+          assert(modalPanelBox, 'Missing boundingBox for ConfirmModal panel');
+          const modalHit = await page.evaluate(({ x, y }) => {
+            const hit = document.elementFromPoint(x, y);
+            const modalEl = document.querySelector('[role="dialog"]:not([aria-label="全局命令搜索"])');
+            const paletteEl = document.querySelector('[role="dialog"][aria-label="全局命令搜索"]');
+            const drawerEl = document.querySelector('aside[aria-label="右侧详情检视抽屉"]');
+            return {
+              inModal: Boolean(hit && modalEl && modalEl.contains(hit)),
+              inPalette: Boolean(hit && paletteEl && paletteEl.contains(hit)),
+              inDrawer: Boolean(hit && drawerEl && drawerEl.contains(hit)),
+            };
+          }, { x: modalPanelBox.x + modalPanelBox.width / 2, y: modalPanelBox.y + modalPanelBox.height / 2 });
+          assert.equal(modalHit.inModal, true, 'elementFromPoint at ConfirmModal center did not hit modal');
+          assert.equal(modalHit.inPalette, false, 'elementFromPoint at ConfirmModal center hit CommandPalette');
+          assert.equal(modalHit.inDrawer, false, 'elementFromPoint at ConfirmModal center hit drawer');
+
           await modalDialog.getByRole('button', { name: '取消' }).click();
           await modalDialog.waitFor({ state: 'hidden', timeout: 5000 });
+          await page.keyboard.press('Escape');
+          await paletteDialog.waitFor({ state: 'hidden', timeout: 5000 });
           await drawer.getByRole('button', { name: '关闭抽屉' }).click();
           await drawer.waitFor({ state: 'hidden', timeout: 5000 });
           await fixture.api('/api/settings/reset', { setting: 'reply.wakeQuietMs' });

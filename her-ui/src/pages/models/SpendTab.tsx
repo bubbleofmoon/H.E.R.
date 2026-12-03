@@ -24,6 +24,7 @@ import {
   formatErrorMessage,
   formatTokenUnit,
 } from '../../utils/format';
+import { handleInteractiveRowKeyDown } from '../../utils/herHelpers';
 import { SpendChart } from './SpendChart';
 
 type WindowOption = '24h' | '3d' | '7d' | '30d';
@@ -470,19 +471,9 @@ export const SpendTab: React.FC = () => {
                       key={conv.key}
                       tabIndex={0}
                       onClick={() => void loadConvTurns(conv.key)}
-                      onKeyDown={(e) => {
-                        if (
-                          e.target instanceof HTMLElement &&
-                          e.target !== e.currentTarget &&
-                          e.target.closest('button,a,input,select,textarea')
-                        ) {
-                          return;
-                        }
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          void loadConvTurns(conv.key);
-                        }
-                      }}
+                      onKeyDown={(e) =>
+                        handleInteractiveRowKeyDown(e, () => void loadConvTurns(conv.key))
+                      }
                       className={`cursor-pointer transition-colors hover:bg-hover/60 ${
                         active ? 'bg-accent-soft' : ''
                       }`}

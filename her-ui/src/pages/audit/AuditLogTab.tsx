@@ -6,6 +6,7 @@ import { EmptyState, SearchInput, SegmentedControl, SkeletonLines } from '../../
 import { Badge, Button, Card } from '../../components/Primitives';
 import { InspectorTarget } from '../../catalog/navigation';
 import { formatDateTimeMs } from '../../utils/format';
+import { handleInteractiveRowKeyDown } from '../../utils/herHelpers';
 
 type AuditFilterKind = 'all' | 'undoable' | 'restore' | 'error';
 
@@ -158,19 +159,8 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                 {filteredAudits.map((entry) => {
                   const entryId = auditEntryKey(entry);
                   const selected = inspector?.kind === 'audit' && inspector.id === entryId;
-                  const handleRowKeyDown = (e: React.KeyboardEvent<HTMLTableRowElement>) => {
-                    if (
-                      e.target instanceof HTMLElement &&
-                      e.target !== e.currentTarget &&
-                      e.target.closest('button,a,input,select,textarea')
-                    ) {
-                      return;
-                    }
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onInspect(entryId);
-                    }
-                  };
+                  const handleRowKeyDown = (e: React.KeyboardEvent<HTMLTableRowElement>) =>
+                    handleInteractiveRowKeyDown(e, () => onInspect(entryId));
                   if (isRestoreAuditEntry(entry)) {
                     const restoreOk = entry.result === 'succeeded' || entry.result === 'ok';
                     const restoreStarted = entry.result === 'started';

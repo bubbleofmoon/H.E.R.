@@ -272,7 +272,11 @@ textarea:focus-visible {
   [role="switch"],
   section,
   .border-hairline,
-  .border-strong {
+  .border-strong,
+  .border-accent-border,
+  .border-success-border,
+  .border-warn-border,
+  .border-danger-border {
     border-color: ButtonText;
   }
 

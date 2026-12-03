@@ -489,7 +489,7 @@ export const BackupsTab: React.FC<BackupsTabProps> = ({
           />
           {backupsStale && (
             <div className="border-b border-hairline px-4 py-2.5">
-              <Callout tone="warn" compact>
+              <Callout tone="warn" role="status" compact>
                 备份列表刷新失败（可能与当前备份目录不一致），已禁用预览操作，请先点击右上角「刷新」。
               </Callout>
             </div>

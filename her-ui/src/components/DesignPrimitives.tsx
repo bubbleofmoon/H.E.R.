@@ -9,16 +9,25 @@ const CONTROL_HEIGHTS: Record<ControlSize, string> = {
   md: 'h-8',
 };
 
+const CONTROL_TEXT_SIZES: Record<ControlSize, string> = {
+  sm: 'text-compact',
+  md: 'text-body',
+};
+
 function resolveInvalid(invalid?: boolean, ariaInvalid?: React.AriaAttributes['aria-invalid']): boolean {
   return Boolean(invalid) || ariaInvalid === true || ariaInvalid === 'true';
 }
 
-function fieldSurfaceClasses(isInvalid: boolean, mono: boolean): string {
+function fieldSurfaceClasses(
+  isInvalid: boolean,
+  mono: boolean,
+  textSizeClass = 'text-compact',
+): string {
   const borderAndFocus = isInvalid
     ? 'border-danger-fg focus-visible:border-danger-fg focus-visible:ring-2 focus-visible:ring-danger-fg/25'
     : 'border-strong focus-visible:border-accent-fg focus-visible:ring-2 focus-visible:ring-accent-fg/25';
   const fontClass = mono ? 'font-mono ' : '';
-  return `w-full rounded-md border bg-surface text-compact text-fg placeholder:text-fg-muted shadow-control transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${fontClass}${borderAndFocus}`;
+  return `w-full rounded-md border bg-surface ${textSizeClass} text-fg placeholder:text-fg-muted shadow-control transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${fontClass}${borderAndFocus}`;
 }
 
 const CALLOUT_TONES: Record<
@@ -179,7 +188,7 @@ export const TextInput: React.FC<TextInputProps> = ({
     <input
       ref={ref}
       aria-invalid={isInvalid ? 'true' : undefined}
-      className={`${CONTROL_HEIGHTS[controlSize]} px-2.5 ${fieldSurfaceClasses(isInvalid, mono)} ${className}`}
+      className={`${CONTROL_HEIGHTS[controlSize]} px-2.5 ${fieldSurfaceClasses(isInvalid, mono, CONTROL_TEXT_SIZES[controlSize])} ${className}`}
       {...rest}
     />
   );
@@ -216,7 +225,7 @@ export const Select: React.FC<SelectProps> = ({
       aria-labelledby={ariaLabelledBy}
       title={title}
       aria-invalid={isInvalid ? 'true' : undefined}
-      className={`${CONTROL_HEIGHTS[controlSize]} px-2.5 ${fieldSurfaceClasses(isInvalid, mono)} ${className}`}
+      className={`${CONTROL_HEIGHTS[controlSize]} px-2.5 ${fieldSurfaceClasses(isInvalid, mono, CONTROL_TEXT_SIZES[controlSize])} ${className}`}
       {...rest}
     >
       {children}

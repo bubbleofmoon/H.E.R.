@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isSettingWriteLocked, resetSettingValue, saveSettingValue, SettingItemView } from '../api/client';
 import { useConsole } from '../stores/consoleStore';
 import { formatErrorMessage } from './format';
@@ -766,4 +766,22 @@ export function useGuardedTab<T extends string>(
   );
 
   return [currentTab, handleTabChange];
+}
+
+/** Keyboard Enter/Space activation handler for clickable table rows, skipping nested interactive elements. */
+export function handleInteractiveRowKeyDown(
+  event: ReactKeyboardEvent<HTMLTableRowElement>,
+  onActivate: () => void,
+) {
+  if (
+    event.target instanceof HTMLElement &&
+    event.target !== event.currentTarget &&
+    event.target.closest('button,a,input,select,textarea,[role="button"],[role="link"]')
+  ) {
+    return;
+  }
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    onActivate();
+  }
 }

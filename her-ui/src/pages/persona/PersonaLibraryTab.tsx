@@ -42,7 +42,7 @@ import {
 } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
-import { isSingleLineWithin, utf16Length } from '../../utils/herHelpers';
+import { handleInteractiveRowKeyDown, isSingleLineWithin, utf16Length } from '../../utils/herHelpers';
 
 export const PersonaLibraryTab: React.FC = () => {
   const { conversations, setActiveTab, setInspector, openConfirm, pushToast } = useConsole();
@@ -716,12 +716,11 @@ export const PersonaLibraryTab: React.FC = () => {
                           key={p.id}
                           tabIndex={0}
                           onClick={() => setInspector({ kind: 'persona', id: p.id })}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setInspector({ kind: 'persona', id: p.id });
-                            }
-                          }}
+                          onKeyDown={(e) =>
+                            handleInteractiveRowKeyDown(e, () =>
+                              setInspector({ kind: 'persona', id: p.id }),
+                            )
+                          }
                           className="cursor-pointer hover:bg-hover/60 focus-visible:bg-hover/60"
                         >
                         <td className="px-3 py-2 font-medium text-fg">{p.name}</td>

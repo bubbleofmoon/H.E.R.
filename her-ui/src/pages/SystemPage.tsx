@@ -319,7 +319,7 @@ export const SystemPage: React.FC = () => {
       />
 
       {loadNotice && (
-        <Callout tone="warn" compact>
+        <Callout tone="warn" role="status" compact>
           {loadNotice}
         </Callout>
       )}

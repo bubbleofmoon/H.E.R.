@@ -87,8 +87,8 @@ export const Switch: React.FC<{
     } ${disabled ? 'opacity-50' : ''}`}
   >
     <span
-      className={`inline-block h-3.5 w-3.5 rounded-full bg-fg-on-accent shadow-control transition-transform ${
-        checked ? 'translate-x-4' : 'translate-x-0.5'
+      className={`inline-block h-3.5 w-3.5 rounded-full shadow-control transition-transform ${
+        checked ? 'translate-x-4 bg-fg-on-accent' : 'translate-x-0.5 bg-fg-muted'
       }`}
     />
   </button>
@@ -577,7 +577,7 @@ const ToastCard: React.FC<{
           startTimer();
         }
       }}
-      className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-compact text-fg shadow-overlay ${
+      className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-compact text-fg shadow-floating ${
         isDanger
           ? 'border-danger-border bg-danger-soft'
           : 'border-strong bg-overlay'

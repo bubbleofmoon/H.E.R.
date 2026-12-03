@@ -29,6 +29,7 @@ import {
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import {
+  handleInteractiveRowKeyDown,
   unicodeScalarLength,
   useSettingsDrafts,
   utf16Length,
@@ -833,12 +834,9 @@ export const MediaVoiceTab: React.FC = () => {
                           key={v.name}
                           tabIndex={0}
                           onClick={() => setVoiceFile(v.name)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setVoiceFile(v.name);
-                            }
-                          }}
+                          onKeyDown={(e) =>
+                            handleInteractiveRowKeyDown(e, () => setVoiceFile(v.name))
+                          }
                           className="cursor-pointer hover:bg-hover/60 focus-visible:bg-hover/60"
                         >
                           <td className="px-3 py-1.5 font-mono">{v.name}</td>

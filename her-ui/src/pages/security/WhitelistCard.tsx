@@ -121,6 +121,7 @@ export const WhitelistCard: React.FC<WhitelistCardProps> = ({
             {error && (
               <Callout
                 tone="warn"
+                role="status"
                 compact
                 actions={
                   <Button size="sm" variant="ghost" onClick={onRetry}>

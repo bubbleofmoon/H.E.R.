@@ -60,9 +60,14 @@ describe('checkSourceContent', () => {
     const bad = [
       '<div className="bg-black/50 text-white" />',
       '<div className="bg-white/80 bg-white border-white/10 border-black" />',
+      '<div className="bg-black/[0.5] bg-white/[0.5]" />',
     ].join('\n');
     const violations = checkSourceContent(bad, 'src/components/Backdrop.tsx');
-    expect(violations.filter((v) => v.rule === 'hardcoded-bw')).toHaveLength(6);
+    const bw = violations.filter((v) => v.rule === 'hardcoded-bw');
+    expect(bw).toHaveLength(8);
+    expect(bw.map((v) => v.match)).toEqual(
+      expect.arrayContaining(['bg-black/[0.5]', 'bg-white/[0.5]']),
+    );
   });
 
   it('flags arbitrary pixel font sizes (arbitrary-font-size)', () => {
@@ -72,9 +77,11 @@ describe('checkSourceContent', () => {
   });
 
   it('flags raw numeric z-index utilities (raw-z-index)', () => {
-    const bad = '<div className="z-10 hover:-z-10 z-[999]" />';
+    const bad = '<div className="z-10 hover:-z-10 z-[999] -z-[10]" />';
     const violations = checkSourceContent(bad, 'src/components/Modal.tsx');
-    expect(violations.filter((v) => v.rule === 'raw-z-index')).toHaveLength(3);
+    const zHits = violations.filter((v) => v.rule === 'raw-z-index');
+    expect(zHits).toHaveLength(4);
+    expect(zHits.map((v) => v.match)).toContain('-z-[10]');
   });
 
   it('flags legacy bracketed CSS variable utilities (legacy-var-utility)', () => {
@@ -170,6 +177,20 @@ describe('checkCssContent', () => {
     const violations = checkCssContent(badCss, 'src/index.css');
     const retired = violations.filter((v) => v.rule === 'retired-css-helper');
     expect(retired).toHaveLength(11);
+  });
+
+  it('flags trailing retired border helpers after a single-line @media (forced-colors: active) block', () => {
+    const badCss =
+      '@media (forced-colors: active) { .border-hairline { border-color: ButtonText; } } .border-hairline { color: red; }';
+    const violations = checkCssContent(badCss, 'src/index.css');
+    expect(violations).toEqual([
+      expect.objectContaining({
+        file: 'src/index.css',
+        line: 1,
+        rule: 'retired-css-helper',
+        match: '.border-hairline',
+      }),
+    ]);
   });
 
   it('flags all 22 deprecated legacy CSS variable definitions (legacy-css-var)', () => {

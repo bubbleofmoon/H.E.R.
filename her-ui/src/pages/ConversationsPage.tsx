@@ -18,6 +18,7 @@ import {
 import { EmptyState, SkeletonRows } from '../components/ConsoleWidgets';
 import { Badge, Button, Callout, Card, PageHeader, Select, TextInput } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
+import { handleInteractiveRowKeyDown } from '../utils/herHelpers';
 import { validateAddConversationId } from '../utils/settingValidation';
 
 interface MergedConversationRow {
@@ -589,12 +590,11 @@ export const ConversationsPage: React.FC = () => {
                     key={row.key}
                     tabIndex={0}
                     onClick={() => setInspector({ kind: 'conversation', id: row.key })}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        setInspector({ kind: 'conversation', id: row.key });
-                      }
-                    }}
+                    onKeyDown={(e) =>
+                      handleInteractiveRowKeyDown(e, () =>
+                        setInspector({ kind: 'conversation', id: row.key }),
+                      )
+                    }
                     className="cursor-pointer transition-colors hover:bg-hover/60 focus-visible:bg-hover/60"
                   >
                     <td className="px-4 py-2.5">

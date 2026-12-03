@@ -11,7 +11,8 @@ const SOURCE_RULES = [
   },
   {
     rule: 'hardcoded-bw',
-    pattern: /(?<![a-z0-9-])(?:bg|border|text)-(?:black|white)(?:\/\d+)?(?![a-z0-9-])/,
+    pattern:
+      /(?<![a-z0-9-])(?:bg|border|text)-(?:black|white)(?:\/(?:\d+|\[[^\]]+\]))?(?![a-z0-9-])/,
     message: (match) =>
       `Hardcoded black/white utility "${match}" is forbidden; use bg-scrim, bg-surface, or text-fg-* tokens.`,
   },
@@ -23,7 +24,7 @@ const SOURCE_RULES = [
   },
   {
     rule: 'raw-z-index',
-    pattern: /(?<![a-z0-9])(?:-?z-\d+|z-\[\d+\])(?![a-z0-9-])/,
+    pattern: /(?<![a-z0-9])(?:-?z-\d+|-?z-\[\d+\])(?![a-z0-9-])/,
     message: (match) =>
       `Raw numeric z-index utility "${match}" is forbidden; use z-sticky/drawer/nav/palette/modal/toast.`,
   },
@@ -157,11 +158,36 @@ export function checkCssContent(content, filePath) {
     const lineText = lines[i];
     const line = i + 1;
 
-    if (/@media\s*\(\s*forced-colors\s*:\s*active\s*\)/.test(lineText)) {
-      pendingForcedColors = true;
+    const forcedColorsHeaderCols = new Set();
+    for (const hit of lineText.matchAll(/@media\s*\(\s*forced-colors\s*:\s*active\s*\)/g)) {
+      if (typeof hit.index === 'number') {
+        forcedColorsHeaderCols.add(hit.index);
+      }
     }
 
-    const activeForcedColors = forcedColorsDepth !== null || pendingForcedColors;
+    const inForcedColorsAtCol = new Array(lineText.length).fill(false);
+    for (let col = 0; col < lineText.length; col += 1) {
+      if (forcedColorsHeaderCols.has(col)) {
+        pendingForcedColors = true;
+      }
+      const ch = lineText[col];
+      if (ch === '{') {
+        braceDepth += 1;
+        if (pendingForcedColors) {
+          forcedColorsDepth = braceDepth;
+          pendingForcedColors = false;
+        }
+        inForcedColorsAtCol[col] = forcedColorsDepth !== null;
+      } else if (ch === '}') {
+        inForcedColorsAtCol[col] = forcedColorsDepth !== null;
+        if (forcedColorsDepth !== null && braceDepth === forcedColorsDepth) {
+          forcedColorsDepth = null;
+        }
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else {
+        inForcedColorsAtCol[col] = forcedColorsDepth !== null;
+      }
+    }
 
     const varRegex = new RegExp(LEGACY_CSS_VAR_REGEX.source, 'g');
     for (const hit of lineText.matchAll(varRegex)) {
@@ -187,36 +213,21 @@ export function checkCssContent(content, filePath) {
       });
     }
 
-    if (!activeForcedColors) {
-      const borderRetiredRegex = new RegExp(
-        RETIRED_CSS_OUTSIDE_FORCED_COLORS_REGEX.source,
-        'g',
-      );
-      for (const hit of lineText.matchAll(borderRetiredRegex)) {
-        const match = hit[0];
-        violations.push({
-          file: normalizedPath,
-          line,
-          rule: 'retired-css-helper',
-          match,
-          message: `Retired CSS helper selector "${match}" is forbidden outside @media (forced-colors: active).`,
-        });
-      }
-    }
-
-    for (const ch of lineText) {
-      if (ch === '{') {
-        braceDepth += 1;
-        if (pendingForcedColors) {
-          forcedColorsDepth = braceDepth;
-          pendingForcedColors = false;
-        }
-      } else if (ch === '}') {
-        if (forcedColorsDepth !== null && braceDepth === forcedColorsDepth) {
-          forcedColorsDepth = null;
-        }
-        braceDepth = Math.max(0, braceDepth - 1);
-      }
+    const borderRetiredRegex = new RegExp(
+      RETIRED_CSS_OUTSIDE_FORCED_COLORS_REGEX.source,
+      'g',
+    );
+    for (const hit of lineText.matchAll(borderRetiredRegex)) {
+      const hitIndex = hit.index ?? 0;
+      if (inForcedColorsAtCol[hitIndex]) continue;
+      const match = hit[0];
+      violations.push({
+        file: normalizedPath,
+        line,
+        rule: 'retired-css-helper',
+        match,
+        message: `Retired CSS helper selector "${match}" is forbidden outside @media (forced-colors: active).`,
+      });
     }
   }
 

@@ -140,6 +140,8 @@ describe('TextInput', () => {
     render(<Harness />);
     const input = screen.getByLabelText('模型端点');
     expect(ref.current).toBe(input);
+    expect(input).toHaveClass('h-7', 'text-compact');
+    expect(input.className).not.toContain('text-body');
     expect(input.className).not.toContain('focus:outline-none');
     expect(input).not.toHaveAttribute('style');
 
@@ -165,6 +167,8 @@ describe('TextInput', () => {
     );
 
     const input = screen.getByLabelText('端口');
+    expect(input).toHaveClass('h-8', 'text-body');
+    expect(input.className).not.toContain('text-compact');
     expect(input).toBeDisabled();
     expect(input).toHaveAttribute('aria-invalid', 'true');
     expect(input).toHaveAccessibleDescription('端口必须在有效范围内');
@@ -195,6 +199,8 @@ describe('Select', () => {
 
     const select = screen.getByLabelText('参与模式');
     expect(ref.current).toBe(select);
+    expect(select).toHaveClass('h-7', 'text-compact');
+    expect(select.className).not.toContain('text-body');
     expect(select.className).not.toContain('focus:outline-none');
     expect(select).not.toHaveAttribute('style');
 
@@ -210,6 +216,8 @@ describe('Select', () => {
     );
 
     const selectByAria = screen.getByLabelText('日志级别');
+    expect(selectByAria).toHaveClass('h-8', 'text-body');
+    expect(selectByAria.className).not.toContain('text-compact');
     expect(selectByAria).toBeDisabled();
     expect(selectByAria).toHaveAttribute('aria-invalid', 'true');
   });
