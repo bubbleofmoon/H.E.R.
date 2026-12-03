@@ -114,7 +114,7 @@ impl Engine {
 
 /// Refusal of a participation mode the harness does not run yet.
 pub(crate) const UNSUPPORTED_MODE: &str =
-    "harness supports chat, owner-private closed-agent, reserved and reserved2 modes only";
+    "harness supports chat, owner-private closed-agent and reserved2 modes only";
 
 pub(crate) const ADMISSION_CHANGED: &str = "turn engine changed before admission";
 
@@ -477,13 +477,6 @@ pub(crate) enum TurnPayload {
         ack: Option<String>,
         before_turn: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
     },
-    Reserved {
-        prompt: String,
-        media: Vec<Value>,
-        silent: bool,
-        authority: crate::reserved::Authority,
-        retries_remaining: bool,
-    },
     Reserved2 {
         harness_prompt: String,
         cli_prompt: String,
@@ -506,10 +499,6 @@ pub(crate) struct TurnRequest {
     pub payload: TurnPayload,
     #[cfg(test)]
     pub cli_provider: Option<CliTestProvider>,
-}
-
-pub(crate) struct ReservedEpochCancel {
-    pub(crate) open_harness: bool,
 }
 
 #[derive(Clone)]
@@ -656,28 +645,6 @@ impl TurnEngine {
 
     pub(crate) async fn run(&self, request: TurnRequest) -> TurnOutcome {
         self.run_inner(request).await
-    }
-
-    pub(crate) fn cancel_reserved_epoch(
-        context: &RuntimeContext,
-        key: &str,
-        token: &str,
-    ) -> Result<ReservedEpochCancel, String> {
-        let epoch = crate::send_outbox::token_epoch(token);
-        let turns = crate::turn_ledger::read_turns(context)?;
-        let mut open_harness = false;
-        for turn in turns
-            .into_iter()
-            .filter(|t| t.key == key && t.state.is_open() && t.epochs.iter().any(|e| e == &epoch))
-        {
-            if turn.backend == "harness" {
-                open_harness = true;
-            } else {
-                crate::turn_ledger::Recorder::attach(context, &turn.id, key)
-                    .end("cancelled", "mode-changed")?;
-            }
-        }
-        Ok(ReservedEpochCancel { open_harness })
     }
 
     pub(crate) fn cancel_reserved2_cap(
@@ -849,7 +816,7 @@ impl TurnEngine {
                 active.mode = mode;
                 active.ack = ack;
                 active.chat_prompt = Some(prompt);
-                self.run_chat_or_reserved(
+                self.run_chat(
                     &mut active,
                     &cfg,
                     inbound,
@@ -857,37 +824,6 @@ impl TurnEngine {
                     &media,
                     "",
                     before_turn,
-                )
-                .await
-            }
-            TurnPayload::Reserved {
-                prompt,
-                media,
-                silent,
-                authority,
-                retries_remaining,
-            } => {
-                if let Err(error) = authority.check(&self.context, &active.key) {
-                    return TurnOutcome::cancelled("none", None, None, error);
-                }
-                active.mode = Mode::Reserved;
-                active.silent = silent;
-                active.retries_remaining = Some(retries_remaining);
-                active.ack = if authority.social() || silent {
-                    None
-                } else {
-                    crate::chat::ack_message(&cfg)
-                };
-                active.reserved_authority = Some(authority.clone());
-                let dispatch_token = authority.token.clone();
-                self.run_reserved_inner(
-                    &mut active,
-                    &cfg,
-                    inbound,
-                    prompt_refs,
-                    &media,
-                    &prompt,
-                    dispatch_token,
                 )
                 .await
             }
@@ -1307,7 +1243,7 @@ impl TurnEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_chat_or_reserved(
+    async fn run_chat(
         &self,
         active: &mut ActiveTurn,
         cfg: &Value,
@@ -1409,120 +1345,6 @@ impl TurnEngine {
             None,
         )
         .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn run_reserved_inner(
-        &self,
-        active: &mut ActiveTurn,
-        cfg: &Value,
-        inbound: Vec<String>,
-        prompt_refs: Vec<Value>,
-        media: &[Value],
-        prompt: &str,
-        dispatch_token: String,
-    ) -> TurnOutcome {
-        let (adapter, _gates, _) = match self
-            .admit_turn_adapter(&active.key, Mode::Reserved, &active.control)
-            .await
-        {
-            Ok(ok) => ok,
-            Err(error) => {
-                return TurnOutcome::bridge_failure("harness", None, None, true, error);
-            }
-        };
-        let adapter_id = adapter.id();
-        if let Some(auth) = active.reserved_authority.as_ref() {
-            if let Err(error) = auth.check(&self.context, &active.key) {
-                return TurnOutcome::cancelled(adapter_id, None, None, error);
-            }
-        }
-        let context = self.context.clone();
-        let media_cfg = cfg.clone();
-        let media_vec = media.to_vec();
-        let media_parts = match tokio::task::spawn_blocking(move || {
-            crate::media::model_parts(&context, &media_cfg, &media_vec)
-        })
-        .await
-        {
-            Ok(parts) => parts,
-            Err(_) => {
-                return TurnOutcome::bridge_failure(
-                    adapter_id,
-                    None,
-                    None,
-                    true,
-                    "图片获取失败".into(),
-                );
-            }
-        };
-        active.media_parts = media_parts;
-        if let Some(auth) = active.reserved_authority.as_ref() {
-            if let Err(error) = auth.check(&self.context, &active.key) {
-                return TurnOutcome::cancelled(adapter_id, None, None, error);
-            }
-        }
-        let token = match self.begin_ledger_turn(
-            active,
-            adapter_id,
-            false,
-            inbound,
-            Some(dispatch_token),
-        ) {
-            Ok(t) => t,
-            Err(LedgerAdmissionError::Held { blocking_turn, .. }) => {
-                return TurnOutcome {
-                    disposition: TurnDisposition::Held { blocking_turn },
-                    adapter: adapter_id,
-                    turn_id: None,
-                    admitted_token: None,
-                    end_kind: None,
-                };
-            }
-            Err(LedgerAdmissionError::Cancelled(reason)) => {
-                return TurnOutcome::cancelled(adapter_id, None, None, reason);
-            }
-            Err(LedgerAdmissionError::Failed(message)) => {
-                return TurnOutcome::bridge_failure(adapter_id, None, None, true, message);
-            }
-        };
-        active.control.set_admitted_token(token);
-        if !prompt_refs.is_empty() {
-            active.carried_messages = prompt_refs;
-        }
-        let delivered = crate::prompt::wrap_for_delivery_with_runtime(
-            &self.context,
-            prompt,
-            cfg,
-            crate::parity_clock::now_ms(),
-        );
-        let timeout = Duration::from_secs(crate::pipeline::turn_timeout_secs(cfg));
-        let outcome = self
-            .execute_admitted(
-                active,
-                &adapter,
-                &delivered,
-                "",
-                timeout,
-                cfg,
-                #[cfg(test)]
-                None,
-            )
-            .await;
-        if !outcome.is_completed() && active.unsubmitted {
-            if let Some(turn) = &active.recorder {
-                if let Err(err) = turn.verified("unsubmitted", "reserved retry is safe") {
-                    return TurnOutcome::bridge_failure(
-                        adapter_id,
-                        active.turn_id(),
-                        Some(active.turn_token.clone()),
-                        active.unsubmitted,
-                        err,
-                    );
-                }
-            }
-        }
-        outcome
     }
 
     fn begin_ledger_turn(
@@ -1747,19 +1569,7 @@ impl TurnEngine {
             .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
         let mode = crate::social_state::mode_checked(&self.context)
             .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
-        if let Some(authority) = probe.reserved_authority.as_ref() {
-            if mode != Mode::Reserved {
-                return Err(AuthorityCheckError::Revoked("模式已变化".to_string()));
-            }
-            authority
-                .check_generation(&self.context, &probe.key)
-                .map_err(AuthorityCheckError::Revoked)?;
-            let role = crate::social_state::role_state(&self.context)
-                .map_err(|e| AuthorityCheckError::Unavailable(e.to_string()))?;
-            if role["mode"] == "silent" && !crate::chat::is_owner_key(&cfg, &probe.key) {
-                return Err(AuthorityCheckError::Revoked("静默模式已启用".into()));
-            }
-        } else if mode != probe.mode {
+        if mode != probe.mode {
             return Err(AuthorityCheckError::Revoked("模式已变化".to_string()));
         }
         if !crate::chat::allowed_in_mode(&cfg, mode, &probe.key) {
@@ -2009,11 +1819,11 @@ impl TurnEngine {
         {
             return false;
         }
-        if active.unsubmitted {
-            match active.mode {
-                Mode::Reserved2 | Mode::Reserved if active.retries_remaining == Some(true) => return false,
-                _ => {}
-            }
+        if active.unsubmitted
+            && active.mode == Mode::Reserved2
+            && active.retries_remaining == Some(true)
+        {
+            return false;
         }
         let engine = self.clone();
         let probe = active.probe();
@@ -2130,16 +1940,6 @@ impl TurnEngine {
         })
     }
 
-    #[cfg(test)]
-    fn send_chat_text_inline(
-        &self,
-        active: &ActiveTurn,
-        purpose: &str,
-        text: &str,
-    ) -> crate::chat::SendReport {
-        self.send_chat_text_probe(&active.probe(), purpose, text)
-    }
-
     fn send_chat_text_probe(
         &self,
         probe: &TurnProbe,
@@ -2147,80 +1947,8 @@ impl TurnEngine {
         text: &str,
     ) -> crate::chat::SendReport {
         let key = &probe.key;
-        let reserved = probe
-            .reserved_authority
-            .as_ref()
-            .is_some_and(|a| a.social());
-        let report = if reserved && purpose == "reply" {
-            let cfg = match self.context.load_config() {
-                Ok(c) => crate::reserved::config(&c),
-                Err(e) => {
-                    return crate::chat::SendReport {
-                        error: Some(e.into()),
-                        ..Default::default()
-                    }
-                }
-            };
-            let parts = crate::reserved::reply_parts(text, &cfg);
-            let mut total = crate::chat::SendReport::default();
-            for (i, part) in parts.iter().enumerate() {
-                if i > 0 {
-                    match crate::reserved::reply_delay(&self.context, &cfg) {
-                        Ok(delay) => std::thread::sleep(Duration::from_millis(delay)),
-                        Err(e) => {
-                            total.error = Some(e);
-                            break;
-                        }
-                    }
-                }
-                let report = crate::chat::send_recorded(
-                    &self.context,
-                    &self.ob,
-                    key,
-                    &probe.turn_epoch,
-                    purpose,
-                    part,
-                    0,
-                    &|| {
-                        self.check_authority_probe(probe)
-                            .map(|_| ())
-                            .map_err(AuthorityCheckError::into_message)
-                    },
-                );
-                total.parts += report.parts;
-                total.confirmed += report.confirmed;
-                total.delivery_unknown |= report.delivery_unknown;
-                total.unknown |= report.unknown;
-                let stop_on_error = report.unknown
-                    || report.error.as_deref().is_some_and(|e| {
-                        e.starts_with("发送已取消：") || e.starts_with("发送意图未能持久记录")
-                    });
-                if let Some(e) = report.error {
-                    total.error = Some(e);
-                }
-                if stop_on_error {
-                    break;
-                }
-            }
-            if total.error.is_none() && total.confirmed > 0 {
-                let _ = crate::reserved::record_reply(
-                    &self.context,
-                    key,
-                    crate::parity_clock::now_ms(),
-                );
-            }
-            total
-        } else {
-            let cfg = match self.context.load_config() {
-                Ok(cfg) => cfg,
-                Err(error) => {
-                    return crate::chat::SendReport {
-                        error: Some(error.into()),
-                        ..Default::default()
-                    }
-                }
-            };
-            crate::chat::send_recorded(
+        let report = match self.context.load_config() {
+            Ok(cfg) => crate::chat::send_recorded(
                 &self.context,
                 &self.ob,
                 key,
@@ -2233,7 +1961,11 @@ impl TurnEngine {
                         .map(|_| ())
                         .map_err(AuthorityCheckError::into_message)
                 },
-            )
+            ),
+            Err(error) => crate::chat::SendReport {
+                error: Some(error.into()),
+                ..Default::default()
+            },
         };
         if let Some(error) = &report.error {
             println!("[chat] {key} 发送未完成：{error}");
@@ -2276,46 +2008,15 @@ impl TurnEngine {
             &crate::activity::known_session_tokens(&self.context),
         );
         let plain = safe.as_str();
-        let social = active
-            .reserved_authority
-            .as_ref()
-            .is_some_and(|a| a.social());
-        let parts = if social {
-            self.context
-                .load_config()
-                .ok()
-                .map(|c| crate::reserved::reply_parts(plain, &crate::reserved::config(&c)))
-        } else {
-            None
-        };
-        let line = match parts.as_ref().filter(|p| !p.is_empty()) {
-            Some(parts) => {
-                let first = &parts[0];
-                format!(
-                    "{key} agent 回复：{}{}{}",
-                    crate::activity::slice(first, 80),
-                    if parts.len() > 1 {
-                        format!("（分{}条）", parts.len())
-                    } else {
-                        String::new()
-                    },
-                    if first.encode_utf16().count() > 80 {
-                        "…"
-                    } else {
-                        ""
-                    }
-                )
+        let line = format!(
+            "{key} agent 回复：{}{}",
+            crate::activity::slice(plain, 80),
+            if plain.encode_utf16().count() > 80 {
+                "…"
+            } else {
+                ""
             }
-            None => format!(
-                "{key} agent 回复：{}{}",
-                crate::activity::slice(plain, 80),
-                if plain.encode_utf16().count() > 80 {
-                    "…"
-                } else {
-                    ""
-                }
-            ),
-        };
+        );
         crate::activity::append(&self.context, &line);
     }
 
@@ -2342,7 +2043,7 @@ impl TurnEngine {
         );
     }
 
-    async fn deliver_chat_or_reserved_reply(
+    async fn deliver_chat_reply(
         &self,
         active: &mut ActiveTurn,
         cfg: &Value,
@@ -2435,7 +2136,7 @@ impl TurnEngine {
         send_tool_ok: bool,
     ) -> Option<TurnOutcome> {
         match self
-            .deliver_chat_or_reserved_reply(active, cfg, end_kind, text, send_tool_ok)
+            .deliver_chat_reply(active, cfg, end_kind, text, send_tool_ok)
             .await
         {
             DeliveryOutcome::Ok => None,
@@ -3660,7 +3361,7 @@ impl TurnEngine {
                 media: active.media_parts.clone(),
                 profile: match active.mode {
                     Mode::ClosedAgent | Mode::Reserved2 => active.mode.as_str().to_string(),
-                    Mode::Chat | Mode::Reserved => active.preset_chat.clone(),
+                    Mode::Chat => active.preset_chat.clone(),
                 },
                 route,
                 limits: crate::harness::Limits::from_config(cfg),
@@ -4026,7 +3727,7 @@ impl TurnEngine {
             let trimmed = text.trim();
             let n = trimmed.chars().count();
             let preview = crate::pipeline::internal_output_preview(&self.context, trimmed);
-            if crate::social_state::mode(&self.context) == Mode::Reserved2 {
+            if crate::social_state::mode_checked(&self.context) == Ok(Mode::Reserved2) {
                 self.log_internal_output(&key, trimmed);
             }
             let before_reply = last_ai_reply_at(&self.context, &key);
@@ -4476,7 +4177,7 @@ impl TurnEngine {
                 self.record_facts(&active.key, Some(&recorder.id), &facts);
                 if active.mode == Mode::Reserved2 {
                     let trimmed = text.trim();
-                    if crate::social_state::mode(&self.context) == Mode::Reserved2 {
+                    if crate::social_state::mode_checked(&self.context) == Ok(Mode::Reserved2) {
                         self.log_internal_output(&active.key, trimmed);
                     }
                     let observation_sleep = self.finish_turn(active, "completed", "ok");
@@ -4561,7 +4262,6 @@ struct TurnProbe {
     turn_token: String,
     turn_epoch: String,
     turn_epochs: Vec<String>,
-    reserved_authority: Option<crate::reserved::Authority>,
     reserved2_budget: Option<Reserved2Budget>,
     recorder: Option<crate::turn_ledger::Recorder>,
 }
@@ -4579,7 +4279,6 @@ struct ActiveTurn {
     turn_epoch: String,
     turn_epochs: Vec<String>,
     unsubmitted: bool,
-    reserved_authority: Option<crate::reserved::Authority>,
     reserved2_budget: Option<Reserved2Budget>,
     dispatch_wake: Option<(i64, Value)>,
     claimed_wake: Option<(i64, Value)>,
@@ -4605,7 +4304,6 @@ impl ActiveTurn {
     ) -> Self {
         let mode = match payload {
             TurnPayload::Chat { mode, .. } => *mode,
-            TurnPayload::Reserved { .. } => Mode::Reserved,
             TurnPayload::Reserved2 { .. } => Mode::Reserved2,
         };
         Self {
@@ -4621,7 +4319,6 @@ impl ActiveTurn {
             turn_epoch: String::new(),
             turn_epochs: Vec::new(),
             unsubmitted: true,
-            reserved_authority: None,
             reserved2_budget: None,
             dispatch_wake: None,
             claimed_wake: None,
@@ -4659,7 +4356,6 @@ impl ActiveTurn {
             turn_token: self.turn_token.clone(),
             turn_epoch: self.turn_epoch.clone(),
             turn_epochs: self.turn_epochs.clone(),
-            reserved_authority: self.reserved_authority.clone(),
             reserved2_budget: self.reserved2_budget,
             recorder: self.recorder.clone(),
         }
@@ -4974,18 +4670,18 @@ mod tests {
         assert!(Engine::parse(&json!("other")).is_err(), "unknown selections fail closed");
         let harness = Adapter::for_engine(Engine::Harness);
         assert_eq!(harness.id(), "harness");
-        for mode in [Mode::Chat, Mode::ClosedAgent, Mode::Reserved, Mode::Reserved2] {
+        for mode in [Mode::Chat, Mode::ClosedAgent, Mode::Reserved2] {
             assert!(harness.supports(mode), "the harness runs {mode}");
         }
         let cli = Adapter::PinnedCli {
             backend_id: "fake".into(),
         };
         assert!(cli.supports(Mode::Reserved2));
-        assert!(!cli.supports(Mode::Chat) && !cli.supports(Mode::Reserved) && !cli.supports(Mode::ClosedAgent));
+        assert!(!cli.supports(Mode::Chat) && !cli.supports(Mode::ClosedAgent));
         let scripted = Adapter::Scripted(Script::answering("ok"));
         assert_eq!(scripted.id(), "scripted");
         assert!(
-            [Mode::Chat, Mode::ClosedAgent, Mode::Reserved, Mode::Reserved2]
+            [Mode::Chat, Mode::ClosedAgent, Mode::Reserved2]
                 .into_iter()
                 .all(|mode| scripted.supports(mode)),
             "the scripted adapter runs every mode"
@@ -6701,36 +6397,6 @@ mod tests {
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             srv.join().unwrap();
             assert!(matches!(outcome.disposition, TurnDisposition::Failed { .. }), "reply error must fail turn: {outcome:?}");
-        }
-
-        // 4) send_chat_text_inline multi-part reserved burst stops on first unknown part
-        {
-            let (port, bodies, stop, srv) = spawn_onebot(OneBotMode::DropFirst);
-            let fix = EngineFixture::new("burst-stop-unknown", "reserved", json!({
-                "consoleToken": "synthetic-console-token-474", "ownerQQ": 8808, "allow": {"groups": [42]},
-                "social": {"burstEnabled": true, "burstIntervalMinMs": 1, "burstIntervalMaxMs": 1, "longGapProbability": 0.0}
-            }));
-            std::fs::write(fix.root.join("dependencies.json"), json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string()).unwrap();
-            let ctx = RuntimeContext::from_root(&fix.root).unwrap();
-            let authority = crate::reserved::authority_for_test(&ctx, "group:42").unwrap();
-            let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true).unwrap();
-            let payload = TurnPayload::Reserved {
-                prompt: "hi".into(),
-                media: vec![],
-                silent: false,
-                authority: authority.clone(),
-                retries_remaining: false,
-            };
-            let mut active = ActiveTurn::new("group:42", "reserved", &ctx.load_config().unwrap(), &payload, TurnControl::default_harness());
-            active.turn_token = authority.token.clone();
-            active.turn_epoch = crate::send_outbox::token_epoch(&authority.token);
-            active.reserved_authority = Some(authority);
-            let report = engine.send_chat_text_inline(&active, "reply", "first_part second_part");
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            srv.join().unwrap();
-            assert!(report.unknown, "first part drop must be unknown: {report:?}");
-            let sent_bodies: Vec<_> = bodies.lock().unwrap().iter().filter(|r| r.contains("send_group_msg")).cloned().collect();
-            assert_eq!(sent_bodies.len(), 1, "remaining burst parts must not be sent after unknown: {sent_bodies:?}");
         }
     }
 

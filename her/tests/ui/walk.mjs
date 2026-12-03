@@ -21,7 +21,6 @@ export const pages = {
   schedule: { route: '/schedule', aliases: ['/tasks'], marker: 'h1', heading: '日程与任务', ready: ['/api/schedule'] },
   system: { route: '/system', marker: 'h1', heading: '运维与备份', ready: ['/api/tasks', '/api/health'] },
   audit: { route: '/audit', marker: 'h1', heading: '审计与恢复', ready: ['/api/audit/recent'] },
-  legacy: { route: '/legacy', marker: 'h1', heading: '旧版工具隔离区', ready: ['/api/social'] },
   auth: { route: '/login', marker: 'h1', heading: 'HER 控制台登录', ready: ['/api/auth/status'] },
   security: { route: '/security', marker: 'h1', heading: '权限与安全', ready: ['/api/whitelist', '/api/security'] },
 };
@@ -1010,41 +1009,6 @@ export const walks = {
       assert.equal(rec.ok, true);
       await usable(page.getByText(/依赖与恢复运行记录/).first());
       await usable(page.getByText('Fixture recovery entry').first());
-    },
-  },
-
-  legacy: {
-    'v1-timeout': async ({ page }) => {
-      await page.getByRole('switch', { name: '启用活跃持续上限' }).click();
-      await click(page, page.getByRole('button', { name: '保存参数' }), 'POST', '/api/social');
-    },
-    'v1-burst': async ({ page }) => {
-      await page.getByRole('switch', { name: '启用分条发送' }).click();
-      await click(page, page.getByRole('button', { name: '保存参数' }), 'POST', '/api/social');
-    },
-    'v1-topic': async ({ page }) => {
-      await page.getByRole('switch', { name: '启用主动开话题' }).click();
-      await click(page, page.getByRole('button', { name: '保存参数' }), 'POST', '/api/social');
-    },
-    'v1-flush': ({ page }) =>
-      click(page, page.getByRole('button', { name: '刷新全部待处理队列' }), 'POST', '/api/social/flush'),
-    'v1-phase': async ({ page }) => {
-      const row = page.locator('table tbody tr').filter({ hasText: GROUP_KEY }).first();
-      await usable(row);
-      const toIdle = await click(page, row.getByRole('button', { name: '切换为空闲' }),
-        'POST', '/api/social/state', 200, true, req => {
-          const body = req.postDataJSON();
-          assert.equal(body.key, GROUP_KEY);
-          assert.equal(body.phase, 'idle');
-        });
-      assert.equal(toIdle.phase, 'idle');
-      const toActive = await click(page, row.getByRole('button', { name: '切换为活跃' }),
-        'POST', '/api/social/state', 200, true, req => {
-          const body = req.postDataJSON();
-          assert.equal(body.key, GROUP_KEY);
-          assert.equal(body.phase, 'active');
-        });
-      assert.equal(toActive.phase, 'active');
     },
   },
 

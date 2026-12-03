@@ -958,7 +958,9 @@ impl Hub {
         // An unreadable ledger cannot prove that an attached turn ended.
         let Ok(turns) = crate::turn_ledger::read_turns(&self.context) else { return Ok(()) };
         let mut running = HashMap::new();
-        if social_state::mode(&self.context) == crate::config::Mode::Reserved2 && !doc.paused() {
+        if social_state::mode_checked(&self.context) == Ok(crate::config::Mode::Reserved2)
+            && !doc.paused()
+        {
             for turn in turns.iter().filter(|t| t.reattaching && t.state.is_open()) {
                 let conv = doc.conversation(&turn.key);
                 let token = conv.as_ref().and_then(|c| c.token()).unwrap_or("");
@@ -1030,7 +1032,8 @@ impl Hub {
         self.drain_rollback_pending();
         self.drain_rearm_pending(&cfg);
         let mut state = self.state()?;
-        let suspended = social_state::mode(&self.context) != crate::config::Mode::Reserved2
+        let suspended = social_state::mode_checked(&self.context)
+            != Ok(crate::config::Mode::Reserved2)
             || state["paused"] == true
             || !crate::config::social_v2_enabled(&cfg);
         #[cfg(test)]
@@ -1065,7 +1068,7 @@ impl Hub {
                 &json!({"ts":now,"key":key,"reason":"settings-invalidated","predicate":predicate}),
             )?;
         }
-        if social_state::mode(&self.context) == crate::config::Mode::Reserved2
+        if social_state::mode_checked(&self.context) == Ok(crate::config::Mode::Reserved2)
             && state["paused"] != true
             && crate::config::social_v2_enabled(&cfg)
         {

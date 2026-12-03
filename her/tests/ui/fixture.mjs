@@ -232,12 +232,6 @@ export async function withFixture(cli, action) {
       }),
       [GROUP2_KEY]: convRecord(GROUP2_KEY),
     } });
-    await write('data/social-v1.json', { conversations: {
-      [GROUP_KEY]: {
-        phase: 'active',
-        recent: [{ sender: '小明', text: 'fixture v1', plain: 'fixture v1', messageId: '7010', time: 1 }],
-      },
-    } });
     await write('data/stickers.json', [{
       id: 'fixture-sticker', resId: 'fixture-sticker', url: 'https://fixture.invalid/sticker.png',
       desc: '测试贴纸', localNote: '测试备注', tags: ['可爱'], usage: '测试', source: 'qq', useCount: 1,

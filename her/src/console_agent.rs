@@ -1157,7 +1157,7 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
         .map(|n| n as i64);
     let key = format!("{}:{}", if is_private { "private" } else { "group" }, target_id);
     let mode = current_mode_for(context)?;
-    if matches!(mode, crate::config::Mode::Chat | crate::config::Mode::Reserved) {
+    if mode == crate::config::Mode::Chat {
         return Err((403, "该发件接口只在受控直连或二代仿真模式下开放使用".to_string()));
     }
     let doc = ConversationState::for_runtime(context).read_document()?;

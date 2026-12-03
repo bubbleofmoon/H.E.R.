@@ -1,5 +1,5 @@
-//! Storage and transaction boundary for persisted conversation state (`social-v2.json` and
-//! `social-v1.json`) behind the social gate (`locks/social-v2.lock`).
+//! Storage and transaction boundary for persisted conversation state (`social-v2.json`) behind
+//! the social gate (`locks/social-v2.lock`).
 
 use crate::console_auth::{credential_digest, credential_eq, decode_digest, digests_equal};
 use crate::runtime::{runtime_io_error, PathIntent, RuntimeArea, RuntimeContext};
@@ -7,13 +7,11 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(crate) const FILE: &str = "social-v2.json";
-pub(crate) const RESERVED_FILE: &str = "social-v1.json";
 
 const CONVERSATIONS: &str = "conversations";
 const AGENT_TOKEN: &str = "agentToken";
@@ -70,7 +68,7 @@ pub(crate) const SOCIAL_STATE_GATE: &str = "locks/social-v2.lock";
 /// 3. `SOCIAL_STATE_GATE` (`locks/social-v2.lock`)
 /// 4. Selected store/coordination locks and in-process leaf mutexes: `locks/authority.lock`,
 ///    `locks/settings-store.lock`, `locks/sessions.lock`, `locks/personas.lock -> locks/persona-suggestions.lock`,
-///    `locks/social-v1.lock`, `locks/schedule.lock`, `wait_leases()` (inspected only as a non-I/O
+///    `locks/schedule.lock`, `wait_leases()` (inspected only as a non-I/O
 ///    leaf check via `WaitLease::still_current()` inside `WaitLease::publish`; `WaitLease::drop`
 ///    drops both `live` and the social gate before taking `wait_leases()`), and in-process agent
 ///    receipt/grant mutexes (`receipt_store`, `snapshot_grants`, `urgent_delivery_store`).
@@ -1700,117 +1698,6 @@ pub(crate) fn read_active_tokens(context: &RuntimeContext) -> Result<Vec<String>
         .active_tokens())
 }
 
-// ---------------------------------------------------------------------------
-// First-generation simulation (`social-v1.json`) state & generation
-// ---------------------------------------------------------------------------
-
-/// First-generation simulation persists its own generation alongside the participation record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct ReservedGeneration(String);
-
-impl ReservedGeneration {
-    pub(crate) fn new() -> Self {
-        Self(crate::turn_ledger::mint_id("v1-"))
-    }
-
-    pub(crate) fn retire(&mut self) {
-        self.0 = crate::turn_ledger::mint_id("exit-");
-    }
-}
-
-impl Default for ReservedGeneration {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct ReservedMessage {
-    pub sender: String,
-    pub text: String,
-    pub plain: String,
-    pub quote_target_is_self: bool,
-    pub is_owner: bool,
-    pub media: Vec<Value>,
-    pub message_id: String,
-    pub event_key: String,
-    pub time: i64,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct ReservedConversation {
-    pub phase: String,
-    pub last_check_at: i64,
-    pub next_check_at: i64,
-    pub last_active_message_at: i64,
-    pub active_entered_at: i64,
-    pub active_deadline_at: i64,
-    pub active_exit_at: i64,
-    pub last_ai_reply_at: i64,
-    pub probe_deadline: i64,
-    pub proactive_next_check_at: i64,
-    pub generation: ReservedGeneration,
-    pub recent: Vec<ReservedMessage>,
-    pub summary: Vec<ReservedMessage>,
-    pub silent: Vec<ReservedMessage>,
-}
-
-impl Default for ReservedConversation {
-    fn default() -> Self {
-        Self {
-            phase: "idle".into(),
-            last_check_at: 0,
-            next_check_at: 0,
-            last_active_message_at: 0,
-            active_entered_at: 0,
-            active_deadline_at: 0,
-            active_exit_at: 0,
-            last_ai_reply_at: 0,
-            probe_deadline: 0,
-            proactive_next_check_at: 0,
-            generation: ReservedGeneration::new(),
-            recent: vec![],
-            summary: vec![],
-            silent: vec![],
-        }
-    }
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct ReservedState {
-    pub owner: String,
-    pub seed: u32,
-    pub console_config_stamp: String,
-    pub console_social_config: Option<Value>,
-    pub conversations: BTreeMap<String, ReservedConversation>,
-    pub flush: BTreeMap<String, ReservedFlush>,
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct ReservedFlush {
-    pub key: String,
-    pub status: String,
-    pub remaining: usize,
-}
-
-pub(crate) fn reserved_document_exists(context: &RuntimeContext) -> Result<bool, String> {
-    Ok(context
-        .read_optional_text(RuntimeArea::Data, RESERVED_FILE)?
-        .is_some())
-}
-
-pub(crate) fn read_reserved_document(context: &RuntimeContext) -> Result<ReservedState, String> {
-    match context.read_optional_text(RuntimeArea::Data, RESERVED_FILE)? {
-        Some(text) => serde_json::from_str(&text).map_err(|_| "reserved state is invalid".into()),
-        None => Ok(ReservedState::default()),
-    }
-}
-
 /// Acquire a bounded runtime data lock with retries until `SOCIAL_STATE_GATE_WAIT`.
 fn acquire_file_lock<F>(
     context: &RuntimeContext,
@@ -1837,27 +1724,6 @@ where
             Err(error) => return Err((503, format!("{error_prefix}: {error}"))),
         }
     }
-}
-
-/// The reserved gate follows the v2 social gate when a reset holds both.
-pub(crate) fn update_reserved_document<T>(
-    context: &RuntimeContext,
-    update: impl FnOnce(&mut ReservedState) -> Result<T, String>,
-) -> Result<T, String> {
-    let _gate = acquire_file_lock(
-        context,
-        "locks/social-v1.lock",
-        Duration::from_millis(10),
-        || {},
-        "reserved state gate: runtime file is already locked",
-        "reserved state gate",
-    )
-    .map_err(|(_, msg)| msg)?;
-    let mut state = read_reserved_document(context)?;
-    let result = update(&mut state)?;
-    let bytes = serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?;
-    context.write_atomic(RuntimeArea::Data, RESERVED_FILE, &bytes)?;
-    Ok(result)
 }
 
 // ---------------------------------------------------------------------------

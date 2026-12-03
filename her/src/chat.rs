@@ -513,6 +513,7 @@ pub enum Decision {
 }
 
 /// Everything `handleIncoming` decides before a message reaches the model.
+#[cfg(test)]
 pub fn decide(f: &Facts, role_exists: &dyn Fn(&str) -> bool) -> Decision {
     decide_with_group_admin(f, false, role_exists)
 }
@@ -634,6 +635,7 @@ impl From<&str> for Prompt {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_prompt(role_hint: &str, is_owner: bool, group_sender: Option<&str>, text: &str, media_hint: &str) -> Prompt {
     build_prompt_with_spans(role_hint, Vec::new(), is_owner, group_sender, text, media_hint)
 }
@@ -1134,9 +1136,12 @@ impl Hub {
         let context = self.context.clone();
         let guard_cfg = cfg.clone();
         let guard_key = key.to_string();
-        let mode = crate::social_state::mode(&self.context);
+        let Ok(mode) = crate::social_state::mode_checked(&self.context) else {
+            println!("[chat] {key} 读取运行模式失败，拒绝发送命令回复");
+            return;
+        };
         let guard = move || -> Result<(), String> {
-            if crate::social_state::mode(&context) != mode
+            if crate::social_state::mode_checked(&context).ok() != Some(mode)
                 || !matches!(mode, crate::config::Mode::Chat | crate::config::Mode::ClosedAgent)
             {
                 return Err("模式已变化".to_string());
@@ -1201,7 +1206,7 @@ impl Hub {
         }
         if is_owner
             && !plain.is_empty()
-            && crate::social_state::mode(&self.context) == crate::config::Mode::ClosedAgent
+            && crate::social_state::mode_checked(&self.context) == Ok(crate::config::Mode::ClosedAgent)
         {
             if let Some(interactions) = &self.interactions {
                 let reset = matches!(plain.to_ascii_lowercase().as_str(), "/reset" | "/new");
@@ -1346,7 +1351,9 @@ impl Hub {
                     &text,
                     &media_hint(&message_ref, media_count(&inb.message)),
                 );
-                self.dispatch(cfg, &key, Job { prompt, media: crate::forward_fmt::collect_segment_meta(inb.message.as_array().map(Vec::as_slice).unwrap_or(&[])).0, ack: ack_message(cfg), inbound: vec![inbound_key.to_string()], mode: crate::social_state::mode(&self.context), owner: is_owner, resets: None, mode_stamp: None, admission_retries: 0 });
+                let mode = crate::social_state::mode_checked(&self.context)
+                    .map_err(|error| error.into_http().1)?;
+                self.dispatch(cfg, &key, Job { prompt, media: crate::forward_fmt::collect_segment_meta(inb.message.as_array().map(Vec::as_slice).unwrap_or(&[])).0, ack: ack_message(cfg), inbound: vec![inbound_key.to_string()], mode, owner: is_owner, resets: None, mode_stamp: None, admission_retries: 0 });
                 Ok(Outcome::Dispatched { plain, sender })
             }
         }
@@ -1355,7 +1362,7 @@ impl Hub {
     fn dispatch(&mut self, cfg: &Value, key: &str, mut job: Job) {
         let _ = cfg;
         job.resets = crate::turn_ledger::reset_count(&self.context, key).ok();
-        job.mode_stamp = crate::reserved::mode_stamp(&self.context).ok();
+        job.mode_stamp = crate::social_state::mode_stamp(&self.context).ok();
         let sender = self
             .workers
             .entry(key.to_string())
@@ -1374,7 +1381,9 @@ impl Hub {
 
 /// Why a queued job must not run any more (its epoch ended), or `None` when it is still current.
 fn stale_job(context: &RuntimeContext, cfg: &Value, key: &str, job: &Job) -> Option<&'static str> {
-    if crate::social_state::mode(context) != job.mode || !allowed_in_mode(cfg, job.mode, key) {
+    if crate::social_state::mode_checked(context).ok() != Some(job.mode)
+        || !allowed_in_mode(cfg, job.mode, key)
+    {
         return Some("");
     }
     // Fail closed: a job whose epoch cannot be proven current (not read at dispatch, or not
@@ -1390,7 +1399,7 @@ fn stale_job(context: &RuntimeContext, cfg: &Value, key: &str, job: &Job) -> Opt
     let Some(seen) = &job.mode_stamp else {
         return Some("排队时未能读取模式记录，丢弃排队的指令");
     };
-    match crate::reserved::mode_stamp(context) {
+    match crate::social_state::mode_stamp(context) {
         Ok(now) if &now == seen => None,
         Ok(_) => Some("模式已切换，丢弃排队的指令"),
         Err(_) => Some("读取模式记录失败，丢弃排队的指令"),
@@ -1641,7 +1650,7 @@ mod tests {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), mode: crate::config::Mode::Chat, owner: false, resets, mode_stamp,
             admission_retries: 0,
         };
-        let stamp = crate::reserved::mode_stamp(&context).ok();
+        let stamp = crate::social_state::mode_stamp(&context).ok();
         assert_eq!(stale_job(&context, &cfg, key, &job(Some(0), stamp.clone())), None, "a current job runs");
         let unproven = [
             ("no reset count at dispatch", stale_job(&context, &cfg, key, &job(None, stamp.clone()))),
@@ -1677,7 +1686,7 @@ mod tests {
         let job = Job {
             prompt: Prompt::default(), media: Vec::new(), ack: None, inbound: Vec::new(), mode: crate::config::Mode::Chat, owner: false,
             resets: crate::turn_ledger::reset_count(&context, key).ok(),
-            mode_stamp: crate::reserved::mode_stamp(&context).ok(),
+            mode_stamp: crate::social_state::mode_stamp(&context).ok(),
             admission_retries: 0,
         };
         let (status, reply) = crate::console::admin_request(&context, "POST", "/api/whitelist", Some(&serde_json::json!({"allow": {"groups": [42]}, "confirm": true})));

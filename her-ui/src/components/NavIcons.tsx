@@ -1,7 +1,6 @@
 import React from 'react';
 import {
   Activity,
-  Archive,
   BookOpen,
   Bot,
   CalendarClock,
@@ -45,7 +44,5 @@ export const NavIcon: React.FC<{ id: NavItem['id']; className?: string }> = ({
       return <Shield className={className} />;
     case 'audit':
       return <FileSearch className={className} />;
-    case 'legacy':
-      return <Archive className={className} />;
   }
 };

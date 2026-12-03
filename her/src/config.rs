@@ -172,7 +172,7 @@ impl SocialV2ContextSettings {
             context
                 .and_then(|c| c.get(key))
                 .filter(|v| !v.is_null())
-                .map(crate::social_state::social_v1_number)
+                .map(crate::social_state::js_number_coercion)
                 .filter(|n| n.is_finite())
                 .unwrap_or(fallback)
                 .round()

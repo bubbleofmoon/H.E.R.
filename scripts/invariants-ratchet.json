@@ -204,11 +204,6 @@
     "expect": 0,
     "undocumented_unsafe": 0
   },
-  "her/src/reserved.rs": {
-    "unwrap": 6,
-    "expect": 0,
-    "undocumented_unsafe": 0
-  },
   "her/src/reserved2.rs": {
     "unwrap": 5,
     "expect": 1,

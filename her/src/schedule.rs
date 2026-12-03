@@ -1460,7 +1460,7 @@ pub(crate) fn format_pending_approval_summary(
 }
 
 pub(crate) fn reminders_paused_by_mode(context: &RuntimeContext) -> bool {
-    !crate::social_state::mode(context).supports_reminders()
+    !crate::social_state::mode_checked(context).is_ok_and(|mode| mode.supports_reminders())
         || crate::conversation_state::ConversationState::for_runtime(context)
             .read_optional_document()
             .map(|doc| doc.paused())
@@ -1504,9 +1504,9 @@ pub(crate) fn resolve_owner_approval_command(
     };
     let id = words.next();
     let extra = words.next();
-    let mode = crate::social_state::mode(context);
+    let mode = crate::social_state::mode_checked(context).ok();
     let Some(id) = id.filter(|_| extra.is_none()) else {
-        if mode == crate::config::Mode::ClosedAgent {
+        if mode == Some(crate::config::Mode::ClosedAgent) {
             return OwnerApprovalOutcome::DeferToClosedAgent;
         }
         return match ScheduleStore::new(context).pending_approvals() {
@@ -1558,7 +1558,7 @@ pub(crate) fn resolve_owner_approval_command(
             }
         }
         Ok(None) => {
-            if crate::social_state::mode(context) == crate::config::Mode::ClosedAgent {
+            if crate::social_state::mode_checked(context) == Ok(crate::config::Mode::ClosedAgent) {
                 OwnerApprovalOutcome::DeferToClosedAgent
             } else {
                 OwnerApprovalOutcome::Reply("没有待处理的请求。".to_string())

@@ -142,34 +142,6 @@ async fn seam_closed_agent_turn_runs_on_the_scripted_adapter() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn seam_reserved_turn_runs_on_the_scripted_adapter() {
-    let runtime = SeamRuntime::new("seam-reserved", "reserved", true, SeamRuntime::scripted_config());
-    let script = crate::turn_engine::Script::answering("[SILENT]");
-    let engine = runtime.scripted(&script);
-    let authority = crate::reserved::authority_for_test(&runtime.context, "group:42").unwrap();
-    let outcome = engine
-        .run(crate::turn_engine::TurnRequest {
-            key: "group:42".into(),
-            reason: "reserved".into(),
-            inbound: vec![],
-            prompt_refs: vec![],
-            cfg: runtime.cfg(),
-            control: crate::turn_engine::TurnControl::default_harness(),
-            payload: crate::turn_engine::TurnPayload::Reserved {
-                prompt: "hello seam reserved".into(),
-                media: vec![],
-                silent: false,
-                authority,
-                retries_remaining: true,
-            },
-            cli_provider: None,
-        })
-        .await;
-    assert!(outcome.is_completed(), "the reserved turn must run on the scripted adapter: {outcome:?}");
-    runtime.assert_scripted_turn(&script, "group:42", "hello seam reserved", "scripted");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seam_reserved2_turn_runs_on_the_scripted_adapter() {
     let runtime = SeamRuntime::new("seam-reserved2", "reserved2", true, SeamRuntime::scripted_config());
     let script = crate::turn_engine::Script::answering("[SILENT]");

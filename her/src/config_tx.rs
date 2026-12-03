@@ -2110,7 +2110,7 @@ mod tests {
             "id": "tx-1",
             "ts": 1000,
             "method": "POST",
-            "path": "/api/social",
+            "path": "/api/socialV2/config",
             "status": 200,
             "files": [{
                 "file": "config/config.json",

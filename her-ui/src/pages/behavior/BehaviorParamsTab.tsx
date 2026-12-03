@@ -34,7 +34,6 @@ import {
 const MODE_OPTIONS: { value: string; label: string }[] = [
   { value: 'reserved2', label: '二代仿真 (reserved2 / simulation)' },
   { value: 'chat', label: '普通聊天 (chat)' },
-  { value: 'reserved', label: '一代仿真 (reserved)' },
   { value: 'closed-agent', label: '管理员代理 (closed-agent)' },
 ];
 

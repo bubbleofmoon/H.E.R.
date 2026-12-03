@@ -1,10 +1,7 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
-  Archive,
   ArrowUpCircle,
   Bell,
-  ChevronDown,
-  ChevronRight,
   LogOut,
   Menu,
   Moon,
@@ -13,7 +10,7 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import { NAV_GROUPS, NAV_ITEMS, PageId } from '../catalog/navigation';
+import { NAV_GROUPS, NAV_ITEMS } from '../catalog/navigation';
 import { useConsole } from '../stores/consoleStore';
 import { NavIcon } from '../components/NavIcons';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -39,8 +36,6 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
     signOut,
   } = useConsole();
 
-  const [legacyToggled, setLegacyToggled] = useState<{ forPage: PageId; open: boolean } | null>(null);
-  const showLegacy = legacyToggled?.forPage === page ? legacyToggled.open : page === 'legacy';
   const firstConversationId = conversations[0]?.key ?? 'private:owner';
 
   const sidebarContent = (
@@ -91,46 +86,6 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
           );
         })}
       </nav>
-
-      <div className="border-t border-hairline p-2">
-        <button
-          type="button"
-          aria-expanded={showLegacy}
-          onClick={() => setLegacyToggled({ forPage: page, open: !showLegacy })}
-          className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-compact ${
-            page === 'legacy'
-              ? 'font-semibold text-accent-fg'
-              : 'text-fg-muted hover:bg-hover hover:text-fg'
-          }`}
-        >
-          <span className="flex items-center gap-2">
-            <Archive className="h-3.5 w-3.5 shrink-0" />
-            <span>旧版</span>
-          </span>
-          {showLegacy ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-          )}
-        </button>
-        {showLegacy && (
-          <div className="mt-1 pl-2">
-            <button
-              type="button"
-              aria-current={page === 'legacy' ? 'page' : undefined}
-              onClick={() => navigate('legacy')}
-              className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-compact transition-colors ${
-                page === 'legacy'
-                  ? 'bg-accent-soft font-semibold text-accent-fg'
-                  : 'text-fg-secondary hover:bg-hover hover:text-fg'
-              }`}
-            >
-              <span className="truncate">旧版工具隔离区</span>
-              <span className="text-micro text-warn-fg">#78</span>
-            </button>
-          </div>
-        )}
-      </div>
     </div>
   );
 

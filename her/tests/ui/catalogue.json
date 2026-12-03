@@ -12,7 +12,6 @@
     "system": 16,
     "security": 11,
     "audit": 8,
-    "legacy": 5,
     "auth": 2
   },
   "functions": {
@@ -1273,46 +1272,6 @@
       "section": "bridge",
       "sources": [
         "system.workspace-reset"
-      ]
-    },
-    "v1-timeout": {
-      "label": "群聊活跃期满自动退场",
-      "area": "legacy",
-      "section": "social-v1",
-      "sources": [
-        "legacy.v1-timeout"
-      ]
-    },
-    "v1-burst": {
-      "label": "分条发送",
-      "area": "legacy",
-      "section": "social-v1",
-      "sources": [
-        "legacy.v1-burst"
-      ]
-    },
-    "v1-topic": {
-      "label": "主动开话题",
-      "area": "legacy",
-      "section": "social-v1",
-      "sources": [
-        "legacy.v1-topic"
-      ]
-    },
-    "v1-flush": {
-      "label": "立即处理待发消息",
-      "area": "legacy",
-      "section": "social-v1",
-      "sources": [
-        "legacy.v1-flush"
-      ]
-    },
-    "v1-phase": {
-      "label": "切换一代仿真阶段",
-      "area": "legacy",
-      "section": "social-v1",
-      "sources": [
-        "legacy.v1-phase"
       ]
     },
     "login-password": {

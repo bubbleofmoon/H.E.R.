@@ -44,7 +44,6 @@ const SCOPE_EVENT = 'her-scope-updated';
 const PARTICIPATE_MODE_SHORT: Record<string, string> = {
   reserved2: '二代仿真',
   chat: '普通聊天',
-  reserved: '一代仿真',
   'closed-agent': '管理员代理',
 };
 

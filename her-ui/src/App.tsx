@@ -5,7 +5,6 @@ import { WorkbenchLayout } from './layouts/WorkbenchLayout';
 import { AuditPage } from './pages/AuditPage';
 import { BehaviorPage } from './pages/BehaviorPage';
 import { ConversationsPage } from './pages/ConversationsPage';
-import { LegacyPage } from './pages/LegacyPage';
 import { LoginPage } from './pages/LoginPage';
 import { MemoryPage } from './pages/MemoryPage';
 import { ModelsPage } from './pages/ModelsPage';
@@ -67,8 +66,6 @@ const ConsoleRouter: React.FC = () => {
           <SettingsPage />
         ) : page === 'audit' ? (
           <AuditPage />
-        ) : page === 'legacy' ? (
-          <LegacyPage />
         ) : (
           <OverviewPage />
         )}

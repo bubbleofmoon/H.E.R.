@@ -551,26 +551,6 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
     ),
     // Remaining SessionKey routes.
     (
-        "GET",
-        "/api/social",
-        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
-    ),
-    (
-        "POST",
-        "/api/social",
-        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
-    ),
-    (
-        "POST",
-        "/api/social/state",
-        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
-    ),
-    (
-        "POST",
-        "/api/social/flush",
-        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
-    ),
-    (
         "POST",
         "/api/socialV2/send-voice",
         RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
@@ -2129,7 +2109,7 @@ pub(crate) fn enforce_key_preflight(
     if has_credential {
         if let Some(key) = request_session_key(req) {
             let closed_owner_reset = preflight == KeyPreflight::SessionKeyOrClosedOwnerReset
-                && crate::social_state::mode(context) == crate::config::Mode::ClosedAgent
+                && crate::social_state::mode_checked(context) == Ok(crate::config::Mode::ClosedAgent)
                 && crate::chat::is_owner_key(cfg, &key);
             if !crate::social_state::key_in_allowlist(cfg, &key) && !closed_owner_reset {
                 return Some((
@@ -2629,7 +2609,7 @@ mod tests {
             );
         }
         assert!(!is_bounded_json_request("GET", "/api/settings"));
-        assert!(!is_bounded_json_request("POST", "/api/social"));
+        assert!(!is_bounded_json_request("POST", "/api/socialV2/config"));
     }
 
     #[test]

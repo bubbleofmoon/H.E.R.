@@ -711,9 +711,9 @@ pub(crate) fn failure_line(context: &RuntimeContext, key: &str) -> Option<String
     literal_failure_line(&version["failureLine"]).ok().flatten().map(str::to_owned)
 }
 
-/// Companion modes (chat, reserved, reserved2) use personas; closed-agent keeps role cards.
+/// Companion modes (`chat`, `reserved2`) use personas; `closed-agent` keeps role cards.
 pub(crate) fn applies(context: &RuntimeContext) -> bool {
-    crate::social_state::mode(context).is_companion()
+    crate::social_state::mode_checked(context).is_ok_and(|mode| mode.is_companion())
 }
 
 /// Active approved persona details for `key`.

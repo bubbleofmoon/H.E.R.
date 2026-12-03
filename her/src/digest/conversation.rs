@@ -91,7 +91,7 @@ impl<'a> Digest<'a> {
     /// Conversations in digest order: never digested first, then the longest since its last digest; ties by key.
     pub(crate) fn conversations(&self) -> Result<Vec<String>, DigestError> {
         let keys = evidence::conversations(self.context).map_err(|_| DigestError::Evidence)?;
-        let space = evidence::space(self.context);
+        let space = evidence::space(self.context).map_err(|_| DigestError::Evidence)?;
         let mut ordered = Vec::with_capacity(keys.len());
         for key in keys {
             let cursor = self
@@ -111,7 +111,7 @@ impl<'a> Digest<'a> {
     pub(crate) fn run_conversation(&self, key: &str, limits: &Limits, hold: &dyn Hold) -> Result<Outcome, DigestError> {
         if hold.held() { return Err(DigestError::Cancelled); }
         let reader = self.store.for_reader(key);
-        let space = evidence::space(self.context);
+        let space = evidence::space(self.context).map_err(|_| DigestError::Evidence)?;
         let mut cursor: DigestCursor = reader.digest_cursor(space).map_err(|_| DigestError::Storage)?.unwrap_or_default();
         let now = crate::social_state::now_ms();
         let last = cursor.digested_at.max(cursor.failed_at);

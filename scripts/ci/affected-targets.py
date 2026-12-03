@@ -43,7 +43,6 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/prompt_text.rs", ("unit", "chat_mode_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/model_view.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/model_text_policy.rs", ("unit", "chat_mode_e2e", "persona_prompt_e2e", "harness_e2e")),
-    ("her/src/reserved.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/reserved2.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/turn_engine.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/turn_recovery.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),

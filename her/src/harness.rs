@@ -1984,7 +1984,7 @@ fn mask_json_strings(value: Value, tokens: &[String]) -> Value {
 }
 
 /// Apply final-copy session-token masking and `model_view` filtering AFTER `budget::fit`
-/// (`preview_tool_results` / `off_menu_as_text`), preserving `reserved` `role_prefix`.
+/// (`preview_tool_results` / `off_menu_as_text`).
 fn finalize_model_messages(
     context: &RuntimeContext,
     messages: Vec<ChatMessage>,

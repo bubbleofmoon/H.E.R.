@@ -43,8 +43,8 @@ use crate::social_state::{
     self, approved_group_allowed, canonical_key as canonical_v2_key,
     is_js_trim_char as social_policy_js_trim_char, js_string as social_policy_js_string, now_ms,
     projection_session_allowed as social_v2_projection_session_allowed,
-    session_allowed as social_v2_session_allowed, social_v1_number, social_v1_spread,
-    turn_send_cap, wait_console_generation, wait_live_path, wait_policy, SocialError, END_TURN,
+    session_allowed as social_v2_session_allowed, turn_send_cap, wait_console_generation,
+    wait_live_path, wait_policy, SocialError, END_TURN,
 };
 
 fn config_gate(
@@ -4178,155 +4178,6 @@ pub(crate) fn warn_configured_voice_duration(cfg: &Value) {
     }
 }
 
-fn social_v1_json_number(number: f64) -> Value {
-    if !number.is_finite() {
-        return Value::Null;
-    }
-    if number == 0.0 {
-        return json!(0);
-    }
-    if number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0 {
-        return json!(number as i64);
-    }
-    serde_json::Number::from_f64(number)
-        .map(Value::Number)
-        .unwrap_or(Value::Null)
-}
-
-fn social_v1_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64().map(|n| n != 0.0).unwrap_or(false),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
-    }
-}
-
-fn normalize_social_v1_config(body_v: &Value, prior_social: Option<&Value>) -> Value {
-    let mut merged = social_v1_spread(prior_social);
-    for (key, value) in social_v1_spread(Some(body_v)) {
-        merged.insert(key, value);
-    }
-    // Strip deprecated sentence-splitting config keys on save.
-    for k in ["burstProbability", "burstMaxMessages", "followUpEnabled", "followUpProbability", "followUpDelayMinMs", "followUpDelayMaxMs", "followUpCooldownMs"] {
-        merged.remove(k);
-    }
-    // 数值：只接受有限且 >= 0 的
-    for k in ["triggerProbability", "activeCheckMinMs", "activeCheckMaxMs", "activeReplyDelayMinMs", "activeReplyDelayMaxMs", "activeDurationMinMs", "activeDurationMaxMs", "idleWindowMs", "idleRetryProbability", "idleRetryWaitMs", "proactiveIdleThresholdMs", "proactiveCheckMinMs", "proactiveCheckMaxMs", "proactiveProbability", "maxReplyChars", "contextWindow", "burstIntervalMinMs", "burstIntervalMaxMs", "longGapMinMs", "longGapMaxMs"] {
-        if let Some(v) = merged.get(k).cloned() {
-            let number = social_v1_number(&v);
-            if number.is_finite() && number >= 0.0 {
-                merged.insert(k.to_string(), social_v1_json_number(number));
-            }
-        }
-    }
-    for k in ["burstIntervalMinMs", "burstIntervalMaxMs", "longGapMinMs", "longGapMaxMs"] {
-        if let Some(v) = merged.get(k) {
-            let number = social_v1_number(v);
-            let normalized = if number.is_nan() || number == 0.0 {
-                0.0
-            } else {
-                number.max(0.0)
-            };
-            merged.insert(k.to_string(), social_v1_json_number(normalized));
-        }
-    }
-    for k in ["triggerProbability", "idleRetryProbability", "proactiveProbability", "skipProbability", "surrenderProbability", "longGapProbability"] {
-        if let Some(v) = merged.get(k) {
-            let number = social_v1_number(v);
-            let normalized = if number.is_nan() {
-                f64::NAN
-            } else {
-                number.clamp(0.0, 1.0)
-            };
-            merged.insert(k.to_string(), social_v1_json_number(normalized));
-        }
-    }
-    if let Some(v) = merged.get("contextWindow") {
-        let number = social_v1_number(v);
-        let rounded = if number.is_finite() { (number + 0.5).floor() } else { number };
-        merged.insert(
-            "contextWindow".into(),
-            social_v1_json_number(rounded.clamp(1.0, 100.0)),
-        );
-    }
-    for k in ["activeDurationEnabled", "proactiveEnabled", "burstEnabled"] {
-        if let Some(v) = merged.get(k).cloned() {
-            merged.insert(k.to_string(), json!(social_v1_truthy(&v)));
-        }
-    }
-    // 范围字段保证 min <= max：反了就交换（不是丢弃）
-    for (min_k, max_k) in [
-        ("activeCheckMinMs", "activeCheckMaxMs"),
-        ("activeReplyDelayMinMs", "activeReplyDelayMaxMs"),
-        ("activeDurationMinMs", "activeDurationMaxMs"),
-        ("proactiveCheckMinMs", "proactiveCheckMaxMs"),
-        ("burstIntervalMinMs", "burstIntervalMaxMs"),
-        ("longGapMinMs", "longGapMaxMs"),
-    ] {
-        let lo = merged.get(min_k).map(social_v1_number);
-        let hi = merged.get(max_k).map(social_v1_number);
-        if let (Some(a), Some(b)) = (lo, hi) {
-            if a > b {
-                let min_value = merged.get(min_k).cloned().unwrap_or(Value::Null);
-                let max_value = merged.get(max_k).cloned().unwrap_or(Value::Null);
-                merged.insert(min_k.into(), max_value);
-                merged.insert(max_k.into(), min_value);
-            }
-        }
-    }
-    if let Some(arr) = body_v.get("mustReplyKeywords").and_then(Value::as_array) {
-        let list: Vec<Value> = arr
-            .iter()
-            .map(|value| json!(social_policy_js_string(value)))
-            .collect();
-        merged.insert("mustReplyKeywords".into(), json!(list));
-    }
-    Value::Object(merged)
-}
-
-/// `POST /api/social`：保存**一代**社交配置（`config.social`）。
-///
-/// 与二代配置的差别：这里没有子对象，只有一堆标量 + 一组 min/max 配对。
-/// 归一化做四件事：删掉已废弃字段、数值非负、概率 clamp 到 [0,1]、min/max 保证 min<=max
-/// （顺序反了会被**交换**，不是丢弃 —— 丢弃会让用户填的两个值都没了）。
-fn handle_social_v1_config_tx(
-    context: &RuntimeContext,
-    body: &str,
-) -> Result<crate::config_tx::CommitOutcome<Value>, crate::config_tx::CommitError> {
-    let body_v: Value = parse_object_body(body)?;
-    let outcome = crate::config_tx::commit_config_edit(
-        context,
-        crate::config_tx::ConfigBase::Canonical,
-        |file| {
-            let effective = context
-                .load_config()
-                .map_err(|_| (503, "runtime config is unavailable".to_string()))?;
-            let prior = crate::reserved::console_config(context, &effective).map_err(|e| (503, e))?;
-            let config = normalize_social_v1_config(&body_v, file.get("social"));
-            file["social"] = config.clone();
-            Ok((prior, config))
-        },
-    )?;
-    let (prior, config) = outcome.value;
-    crate::safe_println!("[console] 社交配置已更新");
-    let response = crate::reserved::posted_console_config(context, prior, &config).map_err(|e| {
-        crate::config_tx::CommitError::with_diff(503, e, outcome.config_diff.clone())
-    })?;
-    Ok(crate::config_tx::CommitOutcome {
-        value: json!({ "ok": true, "config": response }),
-        config_diff: outcome.config_diff,
-    })
-}
-
-#[cfg(test)]
-fn handle_social_v1_config(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    handle_social_v1_config_tx(context, body)
-        .map(|outcome| outcome.value)
-        .map_err(crate::config_tx::CommitError::into_http)
-}
-
 /// 预设备份目录（`preset-backups`），只留最近 10 份。
 const PRESET_BACKUP_DIR: &str = "preset-backups";
 const PRESET_BACKUP_KEEP: usize = 10;
@@ -5260,10 +5111,10 @@ fn handle_images_message(
     if mode == crate::config::Mode::Reserved2 && token.is_empty() {
         return Err((403, "处于二代仿真态调用该动作时，必须附带对应会话口令".to_string()));
     }
-    if matches!(mode, crate::config::Mode::Chat | crate::config::Mode::Reserved) {
+    if mode == crate::config::Mode::Chat {
         return Err((
             403,
-            "一代模式消息已默认内联图片，按需取图接口仅对 reserved2 模式开放".to_string(),
+            "普通聊天模式消息已默认内联图片，按需取图接口仅对 reserved2 模式开放".to_string(),
         ));
     }
     if !token.is_empty() && !agent_token_ok_for(context, &key, &token)? {
@@ -5714,7 +5565,7 @@ fn handle_activity_post(context: &RuntimeContext, body: &str) -> Result<Value, (
         schedule
             .pause_active_by_mode()
             .map_err(|e| (e.status(), e.message()))?;
-    } else if crate::social_state::mode(context).supports_reminders() {
+    } else if crate::social_state::mode_checked(context).is_ok_and(|mode| mode.supports_reminders()) {
         schedule
             .resume_mode_paused()
             .map_err(|e| (e.status(), e.message()))?;
@@ -5813,10 +5664,9 @@ fn handle_mode_post_for(context: &RuntimeContext, body: &str) -> Result<Value, (
 
 /// `GET /api/status` of a selected runtime reports what is stored there: the mode, the closed-agent
 /// preset, the active role and its role mode.
-fn overlay_runtime_status(context: &RuntimeContext, payload: &mut Value) {
-    if let Ok(mode) = current_mode_for(context) {
-        payload["mode"] = json!(mode);
-    }
+fn overlay_runtime_status(context: &RuntimeContext, payload: &mut Value) -> Result<(), (u16, String)> {
+    let mode = current_mode_for(context)?;
+    payload["mode"] = json!(mode);
     if let Ok(Some(text)) = context.read_optional_text(RuntimeArea::Data, "mode.json") {
         if let Some(preset) = serde_json::from_str::<Value>(&text)
             .ok()
@@ -5829,6 +5679,7 @@ fn overlay_runtime_status(context: &RuntimeContext, payload: &mut Value) {
         payload["role"] = state.get("role").cloned().unwrap_or(Value::Null);
         payload["roleMode"] = json!(state.get("mode").and_then(|m| m.as_str()).unwrap_or("active"));
     }
+    Ok(())
 }
 
 /// `POST /api/console/token`：改控制台访问令牌（留空则随机生成）。
@@ -7066,7 +6917,7 @@ fn finish_send_batch(
     full_success: bool,
     targeting: Option<&Value>,
 ) -> Result<(), (u16, String)> {
-    let timed_reply = current_mode_for(context).unwrap_or_default() == crate::config::Mode::Reserved2;
+    let timed_reply = current_mode_for(context).is_ok_and(|mode| mode == crate::config::Mode::Reserved2);
     let sent_at = if timed_reply { now_ms() } else { now };
     let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
     let console_token = context.effective_console_token(cfg);
@@ -8680,6 +8531,16 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
     let context = &caller.context;
     let cfg = &caller.config;
     if !front::supports_request(context, &req.method, &req.path) {
+        if matches!(
+            req.path.as_str(),
+            "/api/social" | "/api/social/flush" | "/api/social/state"
+        ) {
+            return (
+                404,
+                "application/json; charset=utf-8".to_string(),
+                json!({ "ok": false, "error": "not found" }).to_string(),
+            );
+        }
         return (
             503,
             "application/json; charset=utf-8".to_string(),
@@ -8713,10 +8574,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
     }
     if req.method == "GET" && matches!(req.path.as_str(), "/favicon.ico" | "/apple-touch-icon.png") {
         return (204, String::new(), String::new());
-    }
-    if let Err(error) = crate::reserved::refresh_console_config(context, cfg) {
-        return (503, "application/json; charset=utf-8".to_string(),
-            json!({"ok":false,"error":error}).to_string());
     }
     let memory_route =
         req.path.starts_with("/api/memory/") && !front::is_admin_only_memory_card_route(&req.path);
@@ -8970,7 +8827,13 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             let payload = match context.read_social_state() {
                 Ok(state) => {
                     let mut payload = handle_status_with_state(cfg, state);
-                    overlay_runtime_status(context, &mut payload);
+                    if let Err((code, message)) = overlay_runtime_status(context, &mut payload) {
+                        return (
+                            code,
+                            "application/json; charset=utf-8".to_string(),
+                            json!({ "ok": false, "error": message }).to_string(),
+                        );
+                    }
                     payload
                 }
                 Err(_) => {
@@ -9231,10 +9094,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                 handle_prompt_for(context, cfg, &key, agent_token.is_some()).to_string(),
             )
         }
-        ("GET", "/api/social") => match crate::reserved::view(context, cfg) {
-            Ok(v) => (200, "application/json; charset=utf-8".into(), v.to_string()),
-            Err(msg) => (503, "application/json; charset=utf-8".into(), json!({"ok":false,"error":msg}).to_string()),
-        },
         ("GET", "/api/socialV2/activity") => match handle_activity(context) {
             Ok(value) => (200, "application/json; charset=utf-8".to_string(), value.to_string()),
             Err((code, message)) => (
@@ -9714,18 +9573,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                 json!({ "ok": false, "error": msg }).to_string(),
             ),
         },
-        ("POST", "/api/social/state") => match crate::reserved::admin_state(context,&req.body) {
-            Ok(v)=>(200,"application/json; charset=utf-8".into(),v.to_string()),
-            Err((code,msg))=>(code,"application/json; charset=utf-8".into(),json!({"ok":false,"error":msg}).to_string()),
-        },
-        ("POST", "/api/social/flush") => match crate::reserved::admin_flush(context,&req.body) {
-            Ok(v)=>(200,"application/json; charset=utf-8".into(),v.to_string()),
-            Err((code,msg))=>(code,"application/json; charset=utf-8".into(),json!({"ok":false,"error":msg}).to_string()),
-        },
-        ("POST", "/api/social") => {
-            let res = handle_social_v1_config_tx(context, &req.body);
-            json_tx_result(caller, res)
-        }
         ("GET", "/api/security") => (
             200,
             "application/json; charset=utf-8".to_string(),
@@ -14115,7 +13962,7 @@ pub(super) mod tests {
             Err((413, BODY_TOO_LARGE_ERROR.to_string()))
         );
 
-        let mut unrelated = req("POST", "/api/social", None);
+        let mut unrelated = req("POST", "/api/socialV2/config", None);
         unrelated.body = "x".repeat(ROLE_POST_MAX_BODY_BYTES + 1);
         assert_eq!(role_management_dispatch_body(&unrelated), Ok(None));
     }
@@ -14134,7 +13981,7 @@ pub(super) mod tests {
             ("GET", "/api/socialV2/send-message"),
             ("POST", "/api/socialV2/send-message-extra"),
             ("POST", "/api/socialV2/send-poke"),
-            ("POST", "/api/social"),
+            ("POST", "/api/socialV2/config"),
         ] {
             let mut unrelated = req(method, path, None);
             unrelated.body_too_large = true;
@@ -14267,19 +14114,19 @@ pub(super) mod tests {
         let (port_a, server_a) = start_http_fixture(context_a, 15);
         let (port_b, server_b) = start_http_fixture(context_b, 15);
 
-        let post_a = json!({ "triggerProbability": 0.25 }).to_string();
-        let post_b = json!({ "triggerProbability": 0.75 }).to_string();
-        assert_eq!(http_json(port_a, "POST", "/api/social", token_a, Some(&post_a)).0, 200);
-        assert_eq!(http_json(port_b, "POST", "/api/social", token_b, Some(&post_b)).0, 200);
+        let post_a = json!({ "send": { "maxSendPerMinute": 7 } }).to_string();
+        let post_b = json!({ "send": { "maxSendPerMinute": 11 } }).to_string();
+        assert_eq!(http_json(port_a, "POST", "/api/socialV2/config", token_a, Some(&post_a)).0, 200);
+        assert_eq!(http_json(port_b, "POST", "/api/socialV2/config", token_b, Some(&post_b)).0, 200);
 
-        let social_a = http_json(port_a, "GET", "/api/social", token_a, None).1;
-        let social_b = http_json(port_b, "GET", "/api/social", token_b, None).1;
-        assert_eq!(social_a["config"]["triggerProbability"].as_f64(), Some(0.25));
-        assert_eq!(social_b["config"]["triggerProbability"].as_f64(), Some(0.75));
+        let social_a = http_json(port_a, "GET", "/api/socialV2/config", token_a, None).1;
+        let social_b = http_json(port_b, "GET", "/api/socialV2/config", token_b, None).1;
+        assert_eq!(social_a["config"]["send"]["maxSendPerMinute"], json!(7));
+        assert_eq!(social_b["config"]["send"]["maxSendPerMinute"], json!(11));
         let stored_a: Value = serde_json::from_slice(&std::fs::read(root_a.0.join("config/config.json")).unwrap()).unwrap();
         let stored_b: Value = serde_json::from_slice(&std::fs::read(root_b.0.join("config/config.json")).unwrap()).unwrap();
-        assert_eq!(stored_a["social"]["triggerProbability"].as_f64(), Some(0.25));
-        assert_eq!(stored_b["social"]["triggerProbability"].as_f64(), Some(0.75));
+        assert_eq!(stored_a["socialV2"]["send"]["maxSendPerMinute"], json!(7));
+        assert_eq!(stored_b["socialV2"]["send"]["maxSendPerMinute"], json!(11));
 
         let create_a = json!({ "name": "Shared", "content": "Fixture A only" }).to_string();
         let create_b = json!({ "name": "Shared", "content": "Fixture B only" }).to_string();
@@ -14762,19 +14609,19 @@ pub(super) mod tests {
         let (port_a, server_a) = start_http_fixture(context_a, 3);
         let (port_b, server_b) = start_http_fixture(context_b, 3);
 
-        let update_a = json!({ "triggerProbability": 0.25 }).to_string();
-        let update_b = json!({ "triggerProbability": 0.75 }).to_string();
+        let update_a = json!({ "send": { "maxSendPerMinute": 7 } }).to_string();
+        let update_b = json!({ "send": { "maxSendPerMinute": 11 } }).to_string();
         let (write_a_status, write_a) = http_json(
             port_a,
             "POST",
-            "/api/social",
+            "/api/socialV2/config",
             token_a,
             Some(&update_a),
         );
         let (write_b_status, write_b) = http_json(
             port_b,
             "POST",
-            "/api/social",
+            "/api/socialV2/config",
             token_b,
             Some(&update_b),
         );
@@ -18697,9 +18544,9 @@ pub(super) mod tests {
         let token = "fixture-token-cccccccccccccccc";
         let (config_root, config_context) = fixture_runtime("票据 03 缺配置", token);
         let (config_port, config_server) = start_http_fixture(config_context, 2);
-        assert_eq!(http_json(config_port, "GET", "/api/social", token, None).0, 200);
+        assert_eq!(http_json(config_port, "GET", "/api/socialV2/config", token, None).0, 200);
         std::fs::remove_file(config_root.0.join("config/config.json")).unwrap();
-        let (status, body) = http_json(config_port, "GET", "/api/social", token, None);
+        let (status, body) = http_json(config_port, "GET", "/api/socialV2/config", token, None);
         assert_eq!(status, 503, "missing selected config must not fall back: {body}");
         config_server.join().unwrap();
 
@@ -19080,174 +18927,6 @@ pub(super) mod tests {
         let cleared = handle_slang_clear(&context, &json!({}).to_string()).unwrap();
         assert_eq!(cleared["removedCount"], json!(1));
         assert!(crate::slang::read_entries_locked(&context).unwrap().is_empty());
-    }
-
-    #[test]
-    fn social_v1_post_returns_full_effective_config_with_normalized_partial_storage() {
-        let (root, context) = fixture_runtime("reserved-social-response15", "synthetic-token15");
-        let mut stored = context.load_config().unwrap();
-        stored["social"] = json!({"burstIntervalMinMs":0,"burstIntervalMaxMs":0,
-            "longGapMinMs":0,"longGapMaxMs":0,"customMarker":"retained"});
-        std::fs::write(root.0.join("config/config.json"), stored.to_string()).unwrap();
-        let response = handle_social_v1_config(&context, r#"{"longGapProbability":1}"#).unwrap();
-        let mut expected = crate::reserved::config(&stored);
-        expected["longGapProbability"] = json!(1);
-        assert_eq!(response, json!({"ok":true,"config":expected}),
-            "frozen JS returns defaults plus normalized stored fields");
-        let saved = context.load_config().unwrap();
-        assert!(saved["social"].get("enabled").is_none(), "JS persists only merged partial fields");
-        assert_eq!(saved["social"]["longGapMinMs"], 0);
-        assert_eq!(saved["social"]["longGapMaxMs"], 0);
-        assert_eq!(crate::reserved::view(&context, &saved).unwrap()["config"], saved["social"],
-            "the next HTTP read reloads the persisted partial social object (bridge.js:1472)");
-
-        let response = handle_social_v1_config(&context,
-            r#"{"longGapMinMs":"9","longGapMaxMs":-2,"longGapProbability":8,"burstIntervalMinMs":-1,"burstIntervalMaxMs":0}"#).unwrap();
-        assert_eq!(response["config"]["longGapMinMs"], 0, "negative max clamps then swaps with min");
-        assert_eq!(response["config"]["longGapMaxMs"], 9);
-        assert_eq!(response["config"]["longGapProbability"], 1);
-        assert_eq!(response["config"]["burstIntervalMinMs"], 0);
-        assert_eq!(response["config"]["burstIntervalMaxMs"], 0);
-        let saved = context.load_config().unwrap();
-        assert_eq!(response["config"], saved["social"], "later POSTs start from the reloaded partial config");
-        assert_eq!(response["config"], crate::reserved::view(&context, &saved).unwrap()["config"]);
-        let response = handle_social_v1_config(&context, r#"{"longGapProbability":-1}"#).unwrap();
-        assert_eq!(response["config"]["longGapProbability"], 0);
-    }
-
-    #[test]
-    fn social_v1_normalization_matches_frozen_js_coercions() {
-        let prior = json!({
-            "keep": "prior-value",
-            "burstProbability": 0.8,
-            "followUpEnabled": true,
-            "activeCheckMinMs": 900,
-            "activeCheckMaxMs": 100
-        });
-        let body = json!({
-            "triggerProbability": "2.5",
-            "idleRetryWaitMs": null,
-            "activeCheckMinMs": "9",
-            "activeCheckMaxMs": 2,
-            "activeDurationMinMs": "-3",
-            "activeDurationMaxMs": "-10",
-            "burstIntervalMinMs": "invalid",
-            "burstIntervalMaxMs": "-1",
-            "contextWindow": 2.5,
-            "skipProbability": "invalid",
-            "activeDurationEnabled": {},
-            "proactiveEnabled": [],
-            "burstEnabled": 0,
-            "mustReplyKeywords": [null, 2, false, [], {}]
-        });
-        let normalized = normalize_social_v1_config(&body, Some(&prior));
-
-        assert_eq!(normalized["keep"], "prior-value");
-        assert!(normalized.get("burstProbability").is_none());
-        assert!(normalized.get("followUpEnabled").is_none());
-        assert_eq!(normalized["triggerProbability"], 1.0);
-        assert_eq!(normalized["idleRetryWaitMs"], 0);
-        assert_eq!(normalized["activeCheckMinMs"], 2);
-        assert_eq!(normalized["activeCheckMaxMs"], 9);
-        assert_eq!(normalized["activeDurationMinMs"], "-10");
-        assert_eq!(normalized["activeDurationMaxMs"], "-3");
-        assert_eq!(normalized["burstIntervalMinMs"], 0);
-        assert_eq!(normalized["burstIntervalMaxMs"], 0);
-        assert_eq!(normalized["contextWindow"], 3);
-        assert!(normalized["skipProbability"].is_null());
-        assert_eq!(normalized["activeDurationEnabled"], true);
-        assert_eq!(normalized["proactiveEnabled"], true);
-        assert_eq!(normalized["burstEnabled"], false);
-        assert_eq!(
-            normalized["mustReplyKeywords"],
-            json!(["null", "2", "false", "", "[object Object]"])
-        );
-    }
-
-    #[test]
-    fn isolated_social_config_handlers_use_only_selected_config() {
-        let token_a = "fixture-batch13-token-a-abcdefghij";
-        let token_b = "fixture-batch13-token-b-abcdefghij";
-        let (root_a, context_a) = fixture_runtime("票据 03 batch13 A", token_a);
-        let (root_b, context_b) = fixture_runtime("票据 03 batch13 B", token_b);
-        let config_b_before = std::fs::read(root_b.0.join("config/config.json")).unwrap();
-
-        let social = handle_social_v1_config(
-            &context_a,
-            &json!({
-                "customMarker": "selected-a",
-                "triggerProbability": "1.5",
-                "contextWindow": 4.5,
-                "mustReplyKeywords": [null, "hello"]
-            })
-            .to_string(),
-        )
-        .expect("selected social config should be written");
-        assert_eq!(social["config"]["customMarker"], "selected-a");
-        assert_eq!(social["config"]["triggerProbability"], 1.0);
-        assert_eq!(social["config"]["contextWindow"], 5);
-        assert_eq!(
-            social["config"]["mustReplyKeywords"],
-            json!(["null", "hello"])
-        );
-
-        assert_eq!(
-            std::fs::read(root_b.0.join("config/config.json")).unwrap(),
-            config_b_before,
-            "root B config must remain byte-identical"
-        );
-
-        let broken = b"{broken selected config";
-        std::fs::write(root_a.0.join("config/config.json"), broken).unwrap();
-        let social_error = handle_social_v1_config(&context_a, r#"{"triggerProbability":0.2}"#)
-            .expect_err("malformed selected config must reject writes");
-        assert_eq!(social_error.0, 503);
-        assert_eq!(
-            std::fs::read(root_a.0.join("config/config.json")).unwrap(),
-            broken,
-            "failed selected config writes must preserve the malformed bytes"
-        );
-        assert_eq!(
-            std::fs::read(root_b.0.join("config/config.json")).unwrap(),
-            config_b_before,
-            "no handler may fall back to or mutate the other runtime"
-        );
-
-        drop((root_a, root_b, context_b));
-    }
-
-    #[test]
-    fn isolated_social_mutations_reject_invalid_bodies_before_config_io() {
-        let token_a = "fixture-batch13-body-a-abcdefghij";
-        let token_b = "fixture-batch13-body-b-abcdefghij";
-        let (root_a, context_a) = fixture_runtime("票据 03 body A", token_a);
-        let (root_b, context_b) = fixture_runtime("票据 03 body B", token_b);
-        let config_a = root_a.0.join("config/config.json");
-        let config_b = root_b.0.join("config/config.json");
-        let malformed_config = b"{ malformed selected config";
-        let config_b_before = std::fs::read(&config_b).unwrap();
-
-        assert_eq!(parse_object_body(" \r\n\t").unwrap(), json!({}));
-
-        // A damaged config proves request-body validation happens first. Every
-        // rejected request must leave both selected roots byte-identical.
-        std::fs::write(&config_a, malformed_config).unwrap();
-        for (body, expected_message) in [
-            ("{", "请求正文未能解析为合法 JSON"),
-            ("\u{0085}", "请求正文未能解析为合法 JSON"),
-            ("null", "请求正文需为 JSON 对象"),
-            ("[]", "请求正文需为 JSON 对象"),
-            ("7", "请求正文需为 JSON 对象"),
-            ("\"scalar\"", "请求正文需为 JSON 对象"),
-        ] {
-            let social_error = handle_social_v1_config(&context_a, body).unwrap_err();
-            assert_eq!(social_error.0, 400);
-            assert_eq!(social_error.1, expected_message);
-            assert_eq!(std::fs::read(&config_a).unwrap(), malformed_config);
-            assert_eq!(std::fs::read(&config_b).unwrap(), config_b_before);
-        }
-
-        drop((root_a, root_b, context_a, context_b));
     }
 
     #[test]
@@ -22312,7 +21991,6 @@ pub(super) mod tests {
         );
         let valid_documents: &[(&[u8], crate::config::Mode)] = &[
             (br#"{"mode":"reserved2"}"#, crate::config::Mode::Reserved2),
-            (br#"{"mode":"reserved"}"#, crate::config::Mode::Reserved),
             (br#"{"mode":"chat"}"#, crate::config::Mode::Chat),
             (br#"{"mode":"closed-agent"}"#, crate::config::Mode::ClosedAgent),
         ];
@@ -23492,6 +23170,55 @@ pub(super) mod tests {
             let err = handle_social_config_post(&context, &invalid.to_string()).unwrap_err();
             assert_eq!(err.0, 400, "{invalid}: {err:?}");
         }
+    }
+
+    #[test]
+    fn t526_retired_social_v1_routes_return_404_and_stale_files_are_ignored() {
+        let (root, context) = fixture_runtime("t526-retired-social-v1", "fixture-t526-token-12345");
+        let mut cfg = context.load_config().unwrap();
+        cfg["social"] = json!({"triggerProbability": 0.5, "enabled": true});
+        std::fs::write(root.0.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(
+            root.0.join("data/social-v1.json"),
+            r#"{"conversations":{"group:42":{"phase":"active"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+
+        let (status, body) = admin_request(&context, "GET", "/api/status", None);
+        assert_eq!(status, 200, "dormant config.social and stale social-v1.json must not fail status: {body}");
+        assert_eq!(body["mode"], json!("reserved2"));
+
+        for (method, path, payload) in [
+            ("GET", "/api/social", None),
+            ("POST", "/api/social", Some(json!({"triggerProbability": 0.25}))),
+            ("POST", "/api/social/state", Some(json!({"key": "group:42", "phase": "idle"}))),
+            ("POST", "/api/social/flush", Some(json!({"key": "group:42"}))),
+        ] {
+            let (st, resp) = admin_request(&context, method, path, payload.as_ref());
+            assert_eq!(st, 404, "{method} {path} must be retired (404), got {st}: {resp}");
+        }
+
+        let (st, resp) = admin_request(&context, "POST", "/api/mode", Some(&json!({"mode": "reserved"})));
+        assert_eq!(st, 400, "POST /api/mode reserved must fail closed: {resp}");
+        let err = resp["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("reserved") && err.contains("reserved2"),
+            "POST /api/mode must return migration diagnostic: {resp}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&std::fs::read_to_string(root.0.join("data/mode.json")).unwrap()).unwrap()["mode"],
+            json!("reserved2")
+        );
+
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved"}"#).unwrap();
+        let (st, resp) = admin_request(&context, "GET", "/api/status", None);
+        assert_eq!(st, 500, "GET /api/status with retired mode.json must fail closed: {resp}");
+        let err = resp["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("reserved") && err.contains("reserved2"),
+            "GET /api/status must return migration diagnostic: {resp}"
+        );
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

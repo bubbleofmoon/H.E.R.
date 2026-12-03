@@ -105,7 +105,7 @@ impl Snapshot {
 }
 
 fn owner_current(context: &RuntimeContext, key: &str, epoch: &str) -> bool {
-    crate::social_state::mode(context) == crate::config::Mode::ClosedAgent
+    crate::social_state::mode_checked(context) == Ok(crate::config::Mode::ClosedAgent)
         && context.load_config().is_ok_and(|cfg| crate::chat::is_owner_key(&cfg, key))
         && crate::social_state::token(context, key).is_ok_and(|token| {
             token.is_some_and(|token| crate::social_state::generation(&token) == epoch)

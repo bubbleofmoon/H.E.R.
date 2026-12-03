@@ -50,7 +50,6 @@ pub(crate) use live_bridge::{
 };
 #[cfg(test)]
 pub(crate) use live_bridge::reserved2;
-mod reserved;
 mod sticker;
 mod console;
 mod console_auth;

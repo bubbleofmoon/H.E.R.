@@ -285,8 +285,8 @@ impl WakeStateStore for RuntimeWakeStore<'_> {
                     .map_err(|e| (503, e.to_string()))?;
                 let env = ClaimEnvironment {
                     admitted: social_state::inbound_admitted(&cfg, key),
-                    reserved2_mode: social_state::mode(self.context)
-                        == crate::config::Mode::Reserved2,
+                    reserved2_mode: social_state::mode_checked(self.context)
+                        == Ok(crate::config::Mode::Reserved2),
                     paused: doc.paused(),
                     social_v2_enabled: crate::config::social_v2_enabled(&cfg),
                 };

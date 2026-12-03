@@ -9,7 +9,7 @@ use crate::{
     activity, chat, closed_agent, dependency, dependency_watch,
     gateway_health, group_mute, harness, history_log, inbound, ledger, lifecycle, local_time,
     onebot, parity_clock, persona_command, pricing, recovery_log,
-    release, reserved, run_record, runtime, session, session_map, slang_learn, snowluma_heal,
+    release, run_record, runtime, session, session_map, slang_learn, snowluma_heal,
     social_state, turn_engine, turn_recovery, wake, watchdog,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -337,6 +337,10 @@ fn reserved2_serves(live_groups: &[String], key: &str) -> bool {
     !key.is_empty() && live_groups.iter().any(|g| g == key)
 }
 
+fn is_reserved2_mode(context: &runtime::RuntimeContext) -> bool {
+    social_state::mode_checked(context) == Ok(crate::config::Mode::Reserved2)
+}
+
 /// #192 (F3): events refused while the configuration cannot be read (outside reserved2, which holds them) go to the
 /// run record at most once a minute, also across a recovery, with the number refused since the previous record.
 #[derive(Default)]
@@ -398,7 +402,7 @@ pub(crate) fn sync_wake_configs(
     // The live reserved2 hub owns general driver creation and turn lifecycle.
     if crate::config::social_v2_enabled(cfg)
         && state.get("paused").and_then(Value::as_bool) != Some(true)
-        && social_state::mode(context) == crate::config::Mode::Reserved2
+        && is_reserved2_mode(context)
     {
         if let Some(conversations) = state.get("conversations").and_then(Value::as_object) {
             for (key, conversation) in conversations {
@@ -759,6 +763,8 @@ fn prepare_live_startup(
     cfg_raw: &Value,
     args: &[String],
 ) -> Result<LiveStartup, Box<dyn std::error::Error>> {
+    social_state::mode_checked(context)
+        .map_err(|error| -> Box<dyn std::error::Error> { error.into_http().1.into() })?;
     let live_groups = args
         .iter()
         .position(|arg| arg == "--live-groups")
@@ -925,7 +931,7 @@ impl SimulationBridge {
         self_nick: &str,
         self_cards: &HashMap<i64, String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if social_state::mode(context) == crate::config::Mode::Reserved2 {
+        if is_reserved2_mode(context) {
             let handled = match event_cfg {
                 Some(cfg) => {
                     self.hub
@@ -1073,12 +1079,6 @@ pub(crate) async fn run(
         journal.clone(),
         initial_startup.0.clone(),
     );
-    let mut reserved_hub = reserved::Hub::new(
-        runtime_context,
-        journal.clone(),
-        initial_startup.0.clone(),
-        false,
-    )?;
     let mut interaction_hub = None;
     // DSH probe, health snapshot for the console and the SnowLuma status poll: once per process, not per connection.
     tokio::spawn(dependency_watch::run(runtime_context.clone()));
@@ -1427,9 +1427,6 @@ pub(crate) async fn run(
                                 .collect();
                             group_mute::spawn_refresh(runtime_context.clone(), http_base.clone(), http_token.clone(), self_id, groups);
                         }
-                        if let Err(error) = reserved_hub.tick(&self_nick).await {
-                            println!("[reserved] scheduler error: {error}");
-                        }
                         simulation.tick(&self_nick, self_id).await?;
                         continue;
                     }
@@ -1702,7 +1699,7 @@ pub(crate) async fn run(
             // #192 (F3): read config once here; while unreadable, reserved2 holds served events in order.
             let event_cfg = {
                 let read = runtime_context.load_config();
-                let reserved2_now = social_state::mode(runtime_context) == crate::config::Mode::Reserved2;
+                let reserved2_now = is_reserved2_mode(runtime_context);
                 let key = held_conversation(&ev).unwrap_or_default();
                 let served = reserved2_serves(&live_groups, &key);
                 let refusable =
@@ -1881,7 +1878,14 @@ pub(crate) async fn run(
             }
 
             if let Some(hub) = chat_hub.as_mut() {
-                if social_state::mode(runtime_context) != crate::config::Mode::Reserved2 {
+                let current_mode = match social_state::mode_checked(runtime_context) {
+                    Ok(mode) => mode,
+                    Err(error) => {
+                        println!("[her] ❌ 模式无效，拒绝处理入站消息：{}", error.message());
+                        continue;
+                    }
+                };
+                if current_mode != crate::config::Mode::Reserved2 {
                     if !is_message {
                         continue;
                     }
@@ -1907,7 +1911,6 @@ pub(crate) async fn run(
                             continue;
                         }
                     };
-                    let current_mode = social_state::mode(runtime_context);
                     if !chat::allowed_in_mode(&chat_cfg, current_mode, &key) {
                         continue;
                     }
@@ -1955,12 +1958,6 @@ pub(crate) async fn run(
                         message_id: event_message_id(&ev),
                         message: ev.message.clone(),
                     };
-                    if current_mode == crate::config::Mode::Reserved {
-                        if let Err(error) = reserved_hub.handle(&inb, &inbound_key, &self_nick).await {
-                            println!("[reserved] ingress error: {error}");
-                        }
-                        continue;
-                    }
                     match hub.handle(&chat_cfg, &inb, &inbound_key).await {
                         Ok(chat::Outcome::Dispatched { plain, sender }) => {
                             if kind == "group" && slang_learn::enabled(&chat_cfg) {

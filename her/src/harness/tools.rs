@@ -1020,9 +1020,6 @@ mod tests {
             (Mode::ClosedAgent, "private:7707", None),
             (Mode::Reserved2, GROUP_KEY, Some(Profile::Reserved2)),
             (Mode::Reserved2, OWNER_KEY, Some(Profile::Reserved2Owner)),
-            (Mode::Reserved, GROUP_KEY, Some(Profile::Chat)),
-            (Mode::Reserved, "private:7707", Some(Profile::Chat)),
-            (Mode::Reserved, OWNER_KEY, Some(Profile::OwnerPrivate)),
         ] {
             assert_eq!(
                 Profile::of_conversation(&cfg, mode, conversation),
@@ -1058,8 +1055,6 @@ mod tests {
         );
         fixture.set_mode("reserved2");
         assert!(fixture.capture(Mode::Reserved2, GROUP_KEY).is_ok());
-        fixture.set_mode("reserved");
-        assert!(fixture.capture(Mode::Reserved, GROUP_KEY).is_ok());
         std::fs::write(fixture.root.join("data/mode.json"), "not json").unwrap();
         assert_eq!(
             refused(Mode::Chat, GROUP_KEY),
