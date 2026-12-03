@@ -1516,6 +1516,7 @@ pub(crate) fn patch_reserved2_incoming_transcript(
     seq: i64,
     inbound_key: &str,
     expected_token: Option<&str>,
+    untruncated_plain: Option<&str>,
     transcript_label: &str,
     set_for_you_name: bool,
 ) -> Result<bool, SocialError> {
@@ -1544,7 +1545,8 @@ pub(crate) fn patch_reserved2_incoming_transcript(
                         .get("fullText")
                         .and_then(Value::as_str)
                         .or_else(|| m.get("text").and_then(Value::as_str));
-                    let base_plain = m.get("plain").and_then(Value::as_str);
+                    let base_plain = untruncated_plain
+                        .or_else(|| m.get("plain").and_then(Value::as_str));
                     if has_voice(base_text, base_plain) {
                         let patched_text = crate::voice_stt::apply(base_text.unwrap_or(""), transcript_label);
                         let patched_plain = crate::voice_stt::apply(base_plain.unwrap_or(""), transcript_label);
@@ -1587,7 +1589,8 @@ pub(crate) fn patch_reserved2_incoming_transcript(
                 let u_ref = &conv.unread()[idx];
                 if u_ref.field("voiceTranscribed").and_then(Value::as_bool) != Some(true) {
                     let u_text = u_ref.text();
-                    let u_plain = u_ref.field("plain").and_then(Value::as_str);
+                    let u_plain = untruncated_plain
+                        .or_else(|| u_ref.field("plain").and_then(Value::as_str));
                     let fallback = if computed.is_none() && has_voice(u_text, u_plain) {
                         let patched_text = crate::voice_stt::apply(u_text.unwrap_or(""), transcript_label);
                         let patched_plain = crate::voice_stt::apply(u_plain.unwrap_or(""), transcript_label);
@@ -4132,6 +4135,7 @@ mod tests {
             seq,
             inbound_key,
             Some("wrong-token"),
+            None,
             "[语音转文字] 不会写入",
             true,
         )
@@ -4149,6 +4153,7 @@ mod tests {
             seq,
             inbound_key,
             Some(&token),
+            None,
             &heard,
             true,
         )
@@ -4187,6 +4192,7 @@ mod tests {
             seq,
             inbound_key,
             Some(&token),
+            None,
             "[语音转文字] 重复",
             false,
         )

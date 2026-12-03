@@ -559,6 +559,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     setDraftPersona(savedPersona);
     setDraftRoute(savedRoute);
     setDraftVoiceTranscription(savedVoiceTranscription);
+    setDraftVoiceTts(savedVoiceTts);
   };
 
   const handleWakeNow = async () => {

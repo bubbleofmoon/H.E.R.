@@ -189,8 +189,9 @@ pub fn decode_silk_to_16k_f32(bytes: &[u8], max_seconds: u64) -> Result<Vec<f32>
             continue;
         }
 
+        const MAX_PACKET_BYTES: usize = 1020; // 1024 - 4; SKP_Silk_range_coder.c indexes &psRC->buffer[4]
         let mut pkt_buf = [0u8; 1024];
-        if packet.len() > pkt_buf.len() {
+        if packet.len() > MAX_PACKET_BYTES {
             return Err(SilkError::DecodeFailed(-11));
         }
         pkt_buf[..packet.len()].copy_from_slice(packet);
@@ -198,9 +199,10 @@ pub fn decode_silk_to_16k_f32(bytes: &[u8], max_seconds: u64) -> Result<Vec<f32>
         let mut frames = 0;
         loop {
             let mut n_samples_out: i16 = frame_buf.len() as i16;
-            // SAFETY: `dec_ptr` is initialized, `pkt_buf` is >= 4 bytes (zero-padded for short packets
-            // because `SKP_Silk_range_dec_init` reads `buffer[0..4]`) and holds `pkt_len <= 1024`,
-            // and `frame_buf` holds `FRAME_BUFFER_SAMPLES` `i16` values.
+            // SAFETY: `dec_ptr` is initialized, `pkt_buf` has 1024 bytes zero-padded at the tail for
+            // short packets (`SKP_Silk_range_dec_init` reads `buffer[0..4]` and `SKP_Silk_range_coder.c`
+            // indexes `&psRC->buffer[4]`), `4 + packet.len() <= 1024` (`pkt_len <= 1020`), and
+            // `frame_buf` holds `FRAME_BUFFER_SAMPLES` `i16` values.
             let rc = unsafe {
                 SKP_Silk_SDK_Decode(
                     dec_ptr,
@@ -423,6 +425,17 @@ mod tests {
         assert_eq!(
             decode_silk_to_16k_f32(b"#!SILK_V3\x00\x00", 61),
             Err(SilkError::InvalidMaxSeconds)
+        );
+    }
+
+    #[test]
+    fn rejects_packet_exceeding_max_packet_bytes() {
+        let mut pkt = b"#!SILK_V3".to_vec();
+        pkt.extend_from_slice(&1021i16.to_le_bytes());
+        pkt.extend(std::iter::repeat_n(0xAAu8, 1021));
+        assert_eq!(
+            decode_silk_to_16k_f32(&pkt, 60),
+            Err(SilkError::DecodeFailed(-11))
         );
     }
 }

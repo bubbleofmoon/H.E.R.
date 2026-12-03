@@ -326,8 +326,18 @@ describe('validateSettingDraft', () => {
         ' http://127.0.0.1:9000',
         '   ',
       ]) {
-        expect(validateSettingDraft(loopbackItem, bad)).not.toBeNull();
+        const err = validateSettingDraft(loopbackItem, bad);
+        expect(err).not.toBeNull();
+        expect(err).not.toContain('转写');
       }
+      const ttsItem = makeSetting({
+        key: 'socialV2.voice.tts.endpoint',
+        kind: { type: 'loopback origin', maxChars: 2048 },
+        default: null,
+      });
+      const ttsErr = validateSettingDraft(ttsItem, 'http://192.168.1.5:9880');
+      expect(ttsErr).toContain('本地服务地址');
+      expect(ttsErr).not.toContain('转写');
     });
   });
 });

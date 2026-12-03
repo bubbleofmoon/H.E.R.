@@ -114,17 +114,7 @@ impl HttpResponse {
     }
 }
 
-fn send_raw_http(addr: std::net::SocketAddr, raw_request: &[u8]) -> HttpResponse {
-    let mut stream = TcpStream::connect(addr).expect("connect loopback server");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(raw_request).expect("write request");
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).expect("read response");
+fn parse_http_response(raw: &[u8]) -> HttpResponse {
     let head_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -150,6 +140,20 @@ fn send_raw_http(addr: std::net::SocketAddr, raw_request: &[u8]) -> HttpResponse
         headers,
         body,
     }
+}
+
+fn send_raw_http(addr: std::net::SocketAddr, raw_request: &[u8]) -> HttpResponse {
+    let mut stream = TcpStream::connect(addr).expect("connect loopback server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set write timeout");
+    stream.write_all(raw_request).expect("write request");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    parse_http_response(&raw)
 }
 
 fn start_test_server(
@@ -336,6 +340,7 @@ fn transcribe_endpoint_handles_valid_silk_caps_and_refuses_bad_requests_without_
     let config = ServerConfig {
         max_seconds: 60,
         max_bytes: 65_536,
+        ..ServerConfig::default()
     };
     let (handle, logs) = start_test_server(config, engine.clone());
 
@@ -432,6 +437,86 @@ fn transcribe_endpoint_handles_valid_silk_caps_and_refuses_bad_requests_without_
         !joined_logs.contains("not-silk"),
         "request body leaked to logs"
     );
+}
+
+#[test]
+fn slow_dribbling_client_times_out_with_408_and_frees_worker() {
+    use std::net::Shutdown;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let engine = Arc::new(FakeEngine::new("ok"));
+    let config = ServerConfig {
+        request_timeout: Duration::from_millis(200),
+        ..ServerConfig::default()
+    };
+    let (handle, _) = start_test_server(config, engine);
+
+    let run_dribble = |initial: &[u8], dribble_byte: u8| {
+        let mut reader = TcpStream::connect(handle.addr()).expect("connect loopback server");
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
+        let mut writer = reader.try_clone().expect("clone stream");
+        writer
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .expect("set write timeout");
+        writer.write_all(initial).expect("write initial bytes");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = stop.clone();
+        let writer_thread = std::thread::spawn(move || {
+            for _ in 0..20 {
+                if stop_writer.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                if stop_writer.load(Ordering::Acquire) {
+                    break;
+                }
+                if writer.write_all(&[dribble_byte]).is_err() {
+                    break;
+                }
+            }
+            let _ = writer.shutdown(Shutdown::Write);
+        });
+
+        let started = Instant::now();
+        let mut raw = Vec::new();
+        let read_res = reader.read_to_end(&mut raw);
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Release);
+        let _ = writer_thread.join();
+
+        read_res.expect("read timeout response");
+        let resp = parse_http_response(&raw);
+        assert_eq!(
+            resp.status, 408,
+            "expected 408, got {} ({elapsed:?})",
+            resp.status
+        );
+        assert_eq!(resp.json()["error"], "request_timeout");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt 408 near 200ms, took {elapsed:?}"
+        );
+    };
+
+    // 1. Dribbling request headers
+    run_dribble(b"POST /v1/transcribe ", b'x');
+    // 2. Dribbling request body after headers complete
+    run_dribble(
+        b"POST /v1/transcribe HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 64\r\nConnection: close\r\n\r\n",
+        0xAA,
+    );
+
+    // Worker slot freed and server still serves healthy requests.
+    let health = send_raw_http(
+        handle.addr(),
+        b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(health.status, 200);
+    handle.shutdown();
 }
 
 #[test]

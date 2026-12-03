@@ -195,6 +195,99 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
     });
   });
 
+  it('discards unsaved voiceTts changes back to saved value and clears dirty state', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return jsonResponse({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+        }
+        if (url === '/api/settings') {
+          return jsonResponse({
+            ok: true,
+            settings: [
+              {
+                key: 'voiceTranscription.enabled',
+                label: 'Voice transcription',
+                hint: 'Global default',
+                group: 'voice',
+                applies: 'live',
+                value: false,
+                default: false,
+                kind: { type: 'switch' },
+              },
+              {
+                key: 'socialV2.voice.tts.enabled',
+                label: 'Voice synthesis (TTS)',
+                hint: 'Global default',
+                group: 'voice',
+                applies: 'live',
+                value: false,
+                default: false,
+                kind: { type: 'switch' },
+              },
+            ],
+          });
+        }
+        if (url === '/api/settings/conversations') {
+          return jsonResponse({
+            ok: true,
+            note: 'note',
+            settings: [],
+            conversations: [
+              {
+                conversation: 'group:10001',
+                admitted: true,
+                settings: {
+                  'conversation.route': { stored: null, value: null },
+                  'conversation.voiceTranscription': { stored: null, value: false },
+                  'conversation.voiceTts': { stored: false, value: false },
+                },
+              },
+            ],
+          });
+        }
+        if (url.startsWith('/api/socialV2/state?')) {
+          return jsonResponse({ ok: true, key: 'group:10001', unreadCount: 0, recentCount: 0 });
+        }
+        if (url.startsWith('/api/socialV2/initial-prompt')) {
+          return jsonResponse({ ok: true, exists: false, text: '', maxChars: 2000, writable: true });
+        }
+        if (url.startsWith('/api/socialV2/memory?')) {
+          return jsonResponse({ ok: true, raw: { activeTopics: [], pendingThoughts: [], memberImpressions: {} } });
+        }
+        if (url === '/api/settings/models') {
+          return jsonResponse({ ok: true, routes: [], conversations: [] });
+        }
+        if (url === '/api/personas') {
+          return jsonResponse({ ok: true, personas: [], overrides: {} });
+        }
+        return jsonResponse({ ok: true, sessions: [], turns: [], paused: [], gaps: [], batches: [], conversations: [], pending: [] });
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(
+      <ConsoleProvider>
+        <ConversationInspector conversationKey="group:10001" />
+      </ConsoleProvider>,
+    );
+
+    await user.click(await screen.findByRole('tab', { name: '单会话设置' }));
+
+    const ttsSelect = (await screen.findByLabelText('单会话语音合成')) as HTMLSelectElement;
+    expect(ttsSelect.value).toBe('false');
+
+    await user.selectOptions(ttsSelect, 'true');
+    expect(ttsSelect.value).toBe('true');
+    expect(screen.getByText('有未保存的更改')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '放弃' }));
+    expect(ttsSelect.value).toBe('false');
+    expect(screen.queryByText('有未保存的更改')).toBeNull();
+  });
+
   it('disables voice transcription selector when conversation is not admitted and shows global enabled state', async () => {
     vi.stubGlobal(
       'fetch',

@@ -332,23 +332,23 @@ function validateLoopbackOrigin(item: SettingItemView, draftValue: unknown): str
     return null;
   }
   if (typeof draftValue !== 'string') {
-    return '本地转写服务地址必须是 URL 字符串';
+    return '本地服务地址必须是 URL 字符串';
   }
   if (draftValue.trim() !== draftValue) {
-    return '本地转写服务地址首尾不能包含空白字符';
+    return '本地服务地址首尾不能包含空白字符';
   }
   if (hasControlChar(draftValue, false) || /\s/.test(draftValue) || draftValue.includes('\\')) {
-    return '本地转写服务地址不能包含空白、控制字符或反斜杠';
+    return '本地服务地址不能包含空白、控制字符或反斜杠';
   }
   if (typeof item.kind.maxChars === 'number' && unicodeScalarLength(draftValue) > item.kind.maxChars) {
-    return `本地转写服务地址长度不能超过 ${item.kind.maxChars} 个字符`;
+    return `本地服务地址长度不能超过 ${item.kind.maxChars} 个字符`;
   }
   if (!draftValue.startsWith('http://')) {
-    return '本地转写服务地址必须以 http:// 开头（仅支持本机回环 IP 与端口）';
+    return '本地服务地址必须以 http:// 开头（仅支持本机回环 IP 与端口）';
   }
   const authority = draftValue.slice(7);
   if (!authority || /[/?#@]/.test(authority)) {
-    return '本地转写服务地址不能包含路径、查询参数、片段或用户信息';
+    return '本地服务地址不能包含路径、查询参数、片段或用户信息';
   }
   let parsed: URL;
   try {
@@ -364,21 +364,21 @@ function validateLoopbackOrigin(item: SettingItemView, draftValue: unknown): str
     }
     portPart = authority.slice(closeIdx + 2);
     if (parsed.hostname !== '[::1]') {
-      return '本地转写服务地址仅支持本机回环 IP（127.x.x.x 或 [::1]）';
+      return '本地服务地址仅支持本机回环 IP（127.x.x.x 或 [::1]）';
     }
   } else {
     const colonIdx = authority.lastIndexOf(':');
     if (colonIdx === -1) {
-      return '本地转写服务地址必须显式指定非零端口（如 http://127.0.0.1:9000）';
+      return '本地服务地址必须显式指定非零端口（如 http://127.0.0.1:9000）';
     }
     const hostPart = authority.slice(0, colonIdx);
     portPart = authority.slice(colonIdx + 1);
     if (!isLoopbackIpv4Host(hostPart)) {
-      return '本地转写服务地址仅支持本机回环 IP（127.x.x.x 或 [::1]）';
+      return '本地服务地址仅支持本机回环 IP（127.x.x.x 或 [::1]）';
     }
   }
   if (!/^[1-9][0-9]*$/.test(portPart) || Number(portPart) > 65535) {
-    return '本地转写服务地址端口必须是 1 到 65535 之间的整数';
+    return '本地服务地址端口必须是 1 到 65535 之间的整数';
   }
   return null;
 }

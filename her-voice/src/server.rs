@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_THREADS: usize = 4;
 pub const MIN_THREADS: usize = 1;
@@ -190,6 +190,7 @@ impl CliConfig {
 pub struct ServerConfig {
     pub max_seconds: u64,
     pub max_bytes: usize,
+    pub request_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -197,6 +198,7 @@ impl Default for ServerConfig {
         Self {
             max_seconds: DEFAULT_MAX_SECONDS,
             max_bytes: DEFAULT_MAX_BYTES,
+            request_timeout: SOCKET_TIMEOUT,
         }
     }
 }
@@ -213,6 +215,12 @@ impl ServerConfig {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "max_bytes out of range",
+            ));
+        }
+        if self.request_timeout.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "request_timeout must be non-zero",
             ));
         }
         Ok(())
@@ -401,7 +409,21 @@ fn write_json_response(
 
 type HeadResult = Result<(Vec<u8>, usize), (u16, &'static str, &'static [u8])>;
 
-fn read_request_head(stream: &mut TcpStream) -> HeadResult {
+fn set_remaining_read_timeout(
+    stream: &TcpStream,
+    deadline: Instant,
+) -> Result<(), (u16, &'static str, &'static [u8])> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err((408, "Request Timeout", br#"{"error":"request_timeout"}"#));
+    }
+    // Clamp to at least 1 ms so Winsock SO_RCVTIMEO never treats 0 ms as an infinite timeout.
+    let remaining = deadline.duration_since(now).max(Duration::from_millis(1));
+    let _ = stream.set_read_timeout(Some(remaining));
+    Ok(())
+}
+
+fn read_request_head(stream: &mut TcpStream, deadline: Instant) -> HeadResult {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
@@ -415,6 +437,7 @@ fn read_request_head(stream: &mut TcpStream) -> HeadResult {
                 br#"{"error":"headers_too_large"}"#,
             ));
         }
+        set_remaining_read_timeout(stream, deadline)?;
         match stream.read(&mut chunk) {
             Ok(0) => return Err((400, "Bad Request", br#"{"error":"incomplete_request"}"#)),
             Ok(n) => {
@@ -432,9 +455,43 @@ fn read_request_head(stream: &mut TcpStream) -> HeadResult {
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err((408, "Request Timeout", br#"{"error":"request_timeout"}"#));
+            }
             Err(_) => return Err((400, "Bad Request", br#"{"error":"read_failed"}"#)),
         }
     }
+}
+
+fn read_request_body(
+    stream: &mut TcpStream,
+    dst: &mut [u8],
+    deadline: Instant,
+) -> Result<(), (u16, &'static str, &'static [u8])> {
+    let mut offset = 0usize;
+    while offset < dst.len() {
+        set_remaining_read_timeout(stream, deadline)?;
+        match stream.read(&mut dst[offset..]) {
+            Ok(0) => return Err((400, "Bad Request", br#"{"error":"incomplete_body"}"#)),
+            Ok(n) => offset += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err((408, "Request Timeout", br#"{"error":"request_timeout"}"#));
+            }
+            Err(_) => return Err((400, "Bad Request", br#"{"error":"incomplete_body"}"#)),
+        }
+    }
+    Ok(())
 }
 
 fn handle_connection(
@@ -443,10 +500,10 @@ fn handle_connection(
     engine: &dyn SttEngine,
     log_sink: &Option<LogSink>,
 ) {
-    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+    let deadline = Instant::now() + config.request_timeout;
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
 
-    let (buf, head_end) = match read_request_head(&mut stream) {
+    let (buf, head_end) = match read_request_head(&mut stream, deadline) {
         Ok(parts) => parts,
         Err((code, reason, body)) => {
             let _ = write_json_response(&mut stream, code, reason, body);
@@ -601,20 +658,17 @@ fn handle_connection(
                 body.extend_from_slice(&initial[..len]);
             } else {
                 body.extend_from_slice(initial);
-                let remaining = len - body.len();
                 let start = body.len();
                 body.resize(len, 0);
-                if stream
-                    .read_exact(&mut body[start..start + remaining])
-                    .is_err()
+                if let Err((code, reason, err_body)) =
+                    read_request_body(&mut stream, &mut body[start..], deadline)
                 {
-                    emit_log(log_sink, "[her-voice] transcribe_error=incomplete_body");
-                    let _ = write_json_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        br#"{"error":"incomplete_body"}"#,
-                    );
+                    if code == 400 {
+                        emit_log(log_sink, "[her-voice] transcribe_error=incomplete_body");
+                    } else if code == 408 {
+                        emit_log(log_sink, "[her-voice] transcribe_error=request_timeout");
+                    }
+                    let _ = write_json_response(&mut stream, code, reason, err_body);
                     return;
                 }
             }

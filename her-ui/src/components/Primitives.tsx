@@ -402,7 +402,7 @@ export const SettingField: React.FC<{
             onChange={(e) => {
               onDraftChange?.(e.target.value);
             }}
-            placeholder="http://127.0.0.1:9000（留空则回退至 dependencies.json）"
+            placeholder="http://127.0.0.1:9000"
           />
           {typeof kind.maxChars === 'number' && (
             <div className="text-micro text-fg-muted">最多 {kind.maxChars} 字符</div>

@@ -1,4 +1,4 @@
-//! The loopback HTTP origin kind (`voiceTranscription.helper`): unset (`null`/`""`) or `http://<loopback IP literal>:<port>`.
+//! The loopback HTTP origin kind (such as `voiceTranscription.helper` and `socialV2.voice.tts.endpoint`): unset (`null`/`""`) or `http://<loopback IP literal>:<port>`.
 
 use super::SettingKind;
 use serde_json::{json, Value};

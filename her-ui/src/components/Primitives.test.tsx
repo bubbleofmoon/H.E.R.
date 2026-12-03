@@ -645,19 +645,22 @@ describe('SettingField label association, inline validation, and default preview
     expect(epInput).toHaveAttribute('aria-invalid', 'true');
     expect(screen.getByRole('alert')).toBeInTheDocument();
 
-    // Loopback origin check
+    // Loopback origin check (shared across STT and TTS endpoints)
     const loopbackSetting = makeSettingItem({
-      key: 'voiceTranscription.helper',
-      label: '本地语音转写服务地址',
+      key: 'socialV2.voice.tts.endpoint',
+      label: '本地语音合成服务地址',
       kind: { type: 'loopback origin', maxChars: 2048 },
       value: null,
       default: null,
     });
     rerender(<StatefulSettingField setting={loopbackSetting} />);
-    const loopbackInput = screen.getByLabelText('本地语音转写服务地址');
+    const loopbackInput = screen.getByLabelText('本地语音合成服务地址') as HTMLInputElement;
+    expect(loopbackInput.placeholder).toBe('http://127.0.0.1:9000');
     fireEvent.change(loopbackInput, { target: { value: 'http://localhost:9000' } });
     expect(loopbackInput).toHaveAttribute('aria-invalid', 'true');
-    expect(screen.getByRole('alert')).toBeInTheDocument();
+    const loopbackAlert = screen.getByRole('alert');
+    expect(loopbackAlert.textContent).toContain('本地服务地址');
+    expect(loopbackAlert.textContent).not.toContain('转写');
     fireEvent.change(loopbackInput, { target: { value: 'http://127.0.0.1:9000' } });
     expect(loopbackInput).not.toHaveAttribute('aria-invalid');
     expect(screen.queryByRole('alert')).toBeNull();

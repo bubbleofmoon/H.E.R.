@@ -162,6 +162,8 @@ pub struct Hub {
     collector_finished_hook: Option<tokio::sync::oneshot::Receiver<()>>,
     #[cfg(test)]
     cap_clock: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
+    #[cfg(test)]
+    stt_settle_before_patch_hook: Option<Box<dyn FnOnce() + Send>>,
     context: RuntimeContext,
     journal: inbound::SharedJournal,
     drivers: HashMap<String, session::Driver>,
@@ -241,6 +243,8 @@ impl Hub {
             collector_finished_hook: None,
             #[cfg(test)]
             cap_clock: None,
+            #[cfg(test)]
+            stt_settle_before_patch_hook: None,
             context: context.clone(),
             journal,
             drivers: HashMap::new(),
@@ -1253,46 +1257,69 @@ impl Hub {
             return Ok(());
         }
         let mut patched_body = None;
+        let mut patched_plain_buf = None;
         if let Some(ref label) = label {
-            let patched_plain = crate::voice_stt::apply(&item.plain, label);
-            let body = patched_plain.clone();
-            let names_self_now =
-                crate::names_self(&item.ev, &body.to_lowercase(), &item.nick, &item.cards);
-            social_state::patch_reserved2_incoming_transcript(
+            let candidate_plain = crate::voice_stt::apply(&item.plain, label);
+            let names_self_now = crate::names_self(
+                &item.ev,
+                &candidate_plain.to_lowercase(),
+                &item.nick,
+                &item.cards,
+            );
+            #[cfg(test)]
+            if let Some(hook) = self.stt_settle_before_patch_hook.take() {
+                hook();
+            }
+            let patched = social_state::patch_reserved2_incoming_transcript(
                 &self.context,
                 cfg,
                 &item.key,
                 item.seq,
                 &item.inbound_key,
                 Some(expected_token),
+                Some(&item.plain),
                 label,
                 names_self_now,
             )?;
             state = self.state()?;
-            if item.ev.post_type == "message"
-                && item.ev.message_type == "group"
-                && cfg.pointer("/slang/enabled") != Some(&json!(false))
-            {
-                crate::feed_slang(&self.slang, true, cfg, &item.key, &item.sender, &body);
+            if patched {
+                patched_body = Some(candidate_plain.clone());
+                patched_plain_buf = Some(candidate_plain);
+            } else {
+                let current_token = crate::conversation_state::Conversation::from_value(
+                    &state["conversations"][&item.key],
+                )
+                .and_then(|c| c.token().map(str::to_string))
+                .unwrap_or_default();
+                if current_token != expected_token {
+                    self.journal.mark_handled(vec![item.inbound_key], now).await?;
+                    return Ok(());
+                }
             }
-            self.maybe_record_crisis(
-                cfg,
-                &item.key,
-                item.seq,
-                &item.ev,
-                &item.sender,
-                &item.owner_label,
-                &patched_plain,
-                item.replayed,
-            );
-            patched_body = Some(body);
         }
+        let effective_body = patched_body.as_deref().unwrap_or(&item.body);
+        let effective_plain = patched_plain_buf.as_deref().unwrap_or(&item.plain);
+        if item.ev.post_type == "message"
+            && item.ev.message_type == "group"
+            && cfg.pointer("/slang/enabled") != Some(&json!(false))
+        {
+            crate::feed_slang(&self.slang, true, cfg, &item.key, &item.sender, effective_body);
+        }
+        self.maybe_record_crisis(
+            cfg,
+            &item.key,
+            item.seq,
+            &item.ev,
+            &item.sender,
+            &item.owner_label,
+            effective_plain,
+            item.replayed,
+        );
         if crate::group_mute::active(&self.context, &item.key).is_some() {
             self.journal.mark_handled(vec![item.inbound_key], now).await?;
             return Ok(());
         }
         let conv = &state["conversations"][&item.key];
-        let effective_body = patched_body.as_deref().unwrap_or(&item.body);
         self.evaluate_inbound_wake(
             cfg,
             &item.key,
@@ -7188,6 +7215,254 @@ mod tests {
             crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[tokio::test]
+    async fn off_hub_voice_rotated_token_during_settle_skips_stale_transcript_and_wake() {
+        let (root, mut hub) = queued_hub("voice-off-hub-rotate-settle").await;
+        let (origin, _, entered_rx, release_tx) = barrier_stt_engine(
+            crate::voice_stt::tests::ok_reply(r#"{"text":"今天吃什么"}"#),
+        );
+        let mut cfg = hub.context.load_config().unwrap();
+        cfg["voiceTranscription"] = json!({
+            "conversations": ["group:420042"],
+            "helper": origin,
+            "timeoutMs": 5000
+        });
+        hub.context
+            .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+            .unwrap();
+        conversation_state::update_raw(&hub.context, |state| {
+            state["conversations"]["group:420042"]["wakeConfig"]["confirmedAt"] = json!(2);
+            state["conversations"]["group:420042"]["wakeConfig"]["batchWindowMs"] = json!(0);
+            state["conversations"]["group:420042"]["wakeConfig"]["triggers"] =
+                json!({"keywords": ["吃什么"]});
+            Ok(())
+        })
+        .unwrap();
+        hub.ready.clear();
+        hub.tick("bot", 9001).await.unwrap();
+
+        let url = "https://voice.fixture.test/off-hub-rotate-settle";
+        crate::voice_stt::DOWNLOAD_FIXTURES
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), crate::voice_stt::tests::silk(20));
+        let frame = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 1001,
+            "message_id": 29521,
+            "message": [{"type": "record", "data": {"file": "rot.amr", "url": url}}]
+        });
+        let ev: crate::Event = serde_json::from_value(frame.clone()).unwrap();
+        hub.handle(&ev, &frame.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        let _ = entered_rx.await;
+        assert!(hub.has_stt_holds());
+
+        let rotate_ctx = hub.context.clone();
+        hub.stt_settle_before_patch_hook = Some(Box::new(move || {
+            social_state::ensure_or_rotate(&rotate_ctx, "group:420042", true).unwrap();
+        }));
+        let _ = release_tx.send(());
+        while hub.has_stt_holds() {
+            hub.stt_notified().await;
+            hub.tick("bot", 9001).await.unwrap();
+        }
+
+        assert_eq!(
+            hub.drivers["group:420042"].sched.pending_wake_reason, None,
+            "rotated token during STT settle must not schedule wake on stale transcript"
+        );
+        assert!(
+            !hub.active.contains_key("group:420042"),
+            "rotated token during STT settle must not start turn"
+        );
+        let stored = hub.state().unwrap()["conversations"]["group:420042"]["recentMessages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(stored["text"], "[语音]");
+        let stage = hub
+            .journal
+            .run(|j| j.stage_of("group:420042|message:29521"))
+            .await
+            .unwrap();
+        assert_eq!(stage.as_deref(), Some("handled"));
+
+        drop(hub);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn off_hub_voice_mixed_text_and_record_failure_still_triggers_slang_and_crisis() {
+        let (root, mut hub) = queued_hub("voice-off-hub-mixed-fail").await;
+        let engine = crate::voice_stt::tests::fake_engine(Some(
+            b"HTTP/1.1 500 Internal\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec(),
+        ));
+        let mut cfg = hub.context.load_config().unwrap();
+        cfg["ownerQQ"] = json!("99999");
+        cfg["rules"] = json!({"triggered": {"crisis": true, "crisisAlert": true}});
+        cfg["slang"] = json!({"enabled": true});
+        cfg["voiceTranscription"] = json!({
+            "conversations": ["group:420042"],
+            "helper": engine.origin,
+            "timeoutMs": 5000
+        });
+        hub.context
+            .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+            .unwrap();
+        conversation_state::update_raw(&hub.context, |state| {
+            state["conversations"]["group:420042"]["wakeConfig"]["confirmedAt"] = json!(2);
+            state["conversations"]["group:420042"]["wakeConfig"]["batchWindowMs"] = json!(0);
+            state["conversations"]["group:420042"]["wakeConfig"]["triggers"] =
+                json!({"anyMessage": true});
+            Ok(())
+        })
+        .unwrap();
+        hub.ready.clear();
+        hub.tick("bot", 9001).await.unwrap();
+
+        let url = "https://voice.fixture.test/off-hub-mixed-fail";
+        crate::voice_stt::DOWNLOAD_FIXTURES
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), crate::voice_stt::tests::silk(20));
+        let frame = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 1001,
+            "message_id": 29522,
+            "message": [
+                {"type": "text", "data": {"text": "我真的不想活了 "}},
+                {"type": "record", "data": {"file": "mix.amr", "url": url}}
+            ]
+        });
+        let ev: crate::Event = serde_json::from_value(frame.clone()).unwrap();
+        hub.handle(&ev, &frame.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert!(hub.has_stt_holds());
+        while hub.has_stt_holds() {
+            hub.stt_notified().await;
+            hub.tick("bot", 9001).await.unwrap();
+        }
+
+        let slang_windows = std::fs::read_to_string(root.join("data/slang-windows.json"))
+            .expect("slang-windows.json must be populated on mixed STT failure");
+        assert!(
+            slang_windows.contains("我真的不想活了"),
+            "mixed message text must still feed slang window on STT failure: {slang_windows}"
+        );
+
+        let mut recorded_crisis = false;
+        for _ in 0..200 {
+            if let Ok(records) = std::fs::read_to_string(root.join("data/run-record.jsonl")) {
+                if records.contains("owner-alert-crisis-group-420042") {
+                    recorded_crisis = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            recorded_crisis,
+            "mixed message crisis signal must still alert on STT failure"
+        );
+
+        for active in hub.active.values() {
+            active.task.abort();
+        }
+        drop(hub);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn off_hub_voice_mixed_long_text_and_record_patches_truncated_plain() {
+        let (root, mut hub) = queued_hub("voice-off-hub-mixed-long").await;
+        let engine = crate::voice_stt::tests::fake_engine(Some(
+            crate::voice_stt::tests::ok_reply(r#"{"text":"你好世界"}"#),
+        ));
+        let mut cfg = hub.context.load_config().unwrap();
+        cfg["voiceTranscription"] = json!({
+            "conversations": ["group:420042"],
+            "helper": engine.origin,
+            "timeoutMs": 5000
+        });
+        hub.context
+            .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+            .unwrap();
+        hub.ready.clear();
+        hub.tick("bot", 9001).await.unwrap();
+
+        let url = "https://voice.fixture.test/off-hub-mixed-long";
+        crate::voice_stt::DOWNLOAD_FIXTURES
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), crate::voice_stt::tests::silk(20));
+        let long_prefix = format!("{} ", "甲".repeat(210));
+        let frame = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 1001,
+            "message_id": 29523,
+            "message": [
+                {"type": "text", "data": {"text": long_prefix}},
+                {"type": "record", "data": {"file": "long.amr", "url": url}}
+            ]
+        });
+        let ev: crate::Event = serde_json::from_value(frame.clone()).unwrap();
+        hub.handle(&ev, &frame.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert!(hub.has_stt_holds());
+        while hub.has_stt_holds() {
+            hub.stt_notified().await;
+            hub.tick("bot", 9001).await.unwrap();
+        }
+
+        let state = hub.state().unwrap();
+        let recent = state["conversations"]["group:420042"]["recentMessages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        let unread = state["conversations"]["group:420042"]["unread"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        let recent_tail = recent["tail"].as_str().unwrap();
+        let unread_tail = unread["tail"].as_str().unwrap();
+        assert!(
+            recent_tail.contains("[语音转文字] 你好世界") && !recent_tail.contains("[语音]"),
+            "recentMessages tail must patch truncated plain before re-truncating: {recent_tail}"
+        );
+        assert!(
+            unread_tail.contains("[语音转文字] 你好世界") && !unread_tail.contains("[语音]"),
+            "unread tail must patch truncated plain before re-truncating: {unread_tail}"
+        );
+        let full_text = recent["fullText"].as_str().unwrap();
+        assert!(
+            full_text.contains("[语音转文字] 你好世界") && !full_text.contains("[语音]"),
+            "fullText must replace [语音] with transcript: {full_text}"
+        );
+
+        for active in hub.active.values() {
+            active.task.abort();
+        }
+        drop(hub);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     mod ticket24_base { include!("reserved2_ticket24_base_tests.rs"); }

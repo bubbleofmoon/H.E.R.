@@ -32,6 +32,7 @@ fn run_with_config(cfg: CliConfig) -> ExitCode {
     let server_cfg = ServerConfig {
         max_seconds: cfg.max_seconds,
         max_bytes: cfg.max_bytes,
+        ..ServerConfig::default()
     };
     if let Err(err) = her_voice::server::run_blocking(listener, server_cfg, engine, None) {
         eprintln!("[her-voice] server stopped: {}", err.kind());
