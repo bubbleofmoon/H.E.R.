@@ -40,6 +40,7 @@ import {
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import { useSettingsDrafts } from '../../utils/herHelpers';
+import { MemoryMigrationCard } from './MemoryMigrationCard';
 
 export const MemoryLibraryTab: React.FC = () => {
   const { settings, conversations, setInspector, openConfirm, pushToast } = useConsole();
@@ -865,6 +866,8 @@ export const MemoryLibraryTab: React.FC = () => {
             )}
           </div>
         </Card>
+
+        <MemoryMigrationCard />
       </div>
 
       <Card>
