@@ -23,10 +23,14 @@ pub(crate) const SUMMARY: &str = "summary";
 pub(crate) const SLANG: &str = "slang";
 /// The `job` of the persona suggestion checker's samples.
 pub(crate) const PERSONA_CHECKER: &str = "persona_checker";
+/// The `job` of offline playbook evaluation samples.
+pub(crate) const PLAYBOOK_OFFLINE: &str = "playbook_offline";
 /// The ledger key the digest's samples are filed under.
 pub(crate) const DIGEST_KEY: &str = "internal:digest";
 /// The ledger key the persona suggestion checker's samples are filed under.
 pub(crate) const PERSONA_CHECKER_KEY: &str = "internal:persona-checker";
+/// The ledger key offline playbook evaluation samples are filed under.
+pub(crate) const PLAYBOOK_OFFLINE_KEY: &str = "internal:playbook-offline";
 
 /// Where one request is filed in the token ledger.
 #[derive(Clone, Debug, PartialEq)]

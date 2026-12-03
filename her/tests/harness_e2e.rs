@@ -4046,7 +4046,8 @@ fn task_state(rig: &Rig, id: &str) -> Value {
 #[test]
 fn one_shot_job_digest_of_a_harness_conversation_survives_a_console_kill_and_rerun() {
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let digest = r#"[{"subject":"打球","content":"tester 约周六打球"}]"#;
+    let digest =
+        r#"[{"subject":"打球","content":"tester 约周六打球","seq":1,"quote":"周六一起打球吗"}]"#;
     let model = FakeModel::script(vec![
         ModelReply::Text("周六下午见".into()),
         ModelReply::Delayed {
