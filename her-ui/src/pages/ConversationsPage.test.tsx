@@ -180,6 +180,10 @@ describe('ConversationsPage keyboard access, loading skeletons, and empty states
 
     const kindSelect = screen.getByLabelText('会话类型');
     const idInput = screen.getByLabelText('QQ 群号 / 用户 QQ 号');
+    const searchInput = screen.getByPlaceholderText('搜索会话名、ID、人设、路由…');
+    expect(kindSelect.className).not.toContain('focus:outline-none');
+    expect(idInput.className).not.toContain('focus:outline-none');
+    expect(searchInput.className).not.toContain('focus:outline-none');
     const kindLabel = screen.getByText('会话类型', { selector: 'label' });
     const idLabel = screen.getByText('QQ 群号 / 用户 QQ 号', { selector: 'label' });
     expect(kindLabel).toHaveAttribute('for', kindSelect.getAttribute('id'));
@@ -205,5 +209,42 @@ describe('ConversationsPage keyboard access, loading skeletons, and empty states
     expect(idInput).not.toHaveAttribute('aria-invalid');
     expect(screen.queryByRole('alert')).toBeNull();
     expect(submitBtn).toBeEnabled();
+  });
+
+  it('renders loadNotice warning via Callout role="note" without colliding with validation role="alert"', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('/api/auth/status')) {
+          return jsonResponse({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+        }
+        if (url.startsWith('/api/settings/conversations')) {
+          return jsonResponse({ ok: true, conversations: [{ conversation: 'group:10001', admitted: true }] });
+        }
+        if (url.startsWith('/api/settings/models')) {
+          return new Response(JSON.stringify({ ok: false, error: 'route store offline' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return jsonResponse({ ok: true, settings: [], conversations: [], pending: [], personas: [], sessions: [], paused: [], unresolvedGaps: [], overrides: {}, default: null });
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(
+      <ConsoleProvider>
+        <ConversationsPage />
+      </ConsoleProvider>,
+    );
+
+    const notice = await screen.findByRole('note');
+    expect(notice).toHaveTextContent('模型路由读取失败');
+
+    await user.click(screen.getByRole('button', { name: '添加会话' }));
+    const idInput = screen.getByLabelText('QQ 群号 / 用户 QQ 号');
+    await user.type(idInput, 'abc');
+    expect(screen.getByRole('alert')).toHaveTextContent(/正整数/);
   });
 });

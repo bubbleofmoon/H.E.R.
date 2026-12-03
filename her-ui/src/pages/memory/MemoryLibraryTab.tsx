@@ -25,10 +25,21 @@ import {
   writeMemory,
 } from '../../api/her';
 import { EmptyState, SearchInput, SkeletonLines } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader, SettingField } from '../../components/Primitives';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  IconButton,
+  Select,
+  SettingField,
+  TextInput,
+  Textarea,
+} from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
-import { INPUT_CLASS, useSettingsDrafts } from '../../utils/herHelpers';
+import { useSettingsDrafts } from '../../utils/herHelpers';
 
 export const MemoryLibraryTab: React.FC = () => {
   const { settings, conversations, setInspector, openConfirm, pushToast } = useConsole();
@@ -408,29 +419,31 @@ export const MemoryLibraryTab: React.FC = () => {
         <CardHeader
           title={
             <span className="flex items-center gap-2">
-              <Database className="h-4 w-4 text-[var(--accent)]" />
+              <Database className="h-4 w-4 text-accent-fg" aria-hidden={true} />
               <span>长期记忆检索、召回预览与归档</span>
             </span>
           }
           subtitle="按事实/推断溯源与作用域筛选、预览唤醒注入块、查看索引或执行按 ID 归档。"
           actions={
-            <select
-              value={selectedKey}
-              aria-label="选择记忆库目标会话"
-              onChange={(e) => handleSelectKey(e.target.value)}
-              className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
-            >
-              {conversations.length === 0 && <option value="">暂无会话</option>}
-              {conversations.map((c) => (
-                <option key={c.key} value={c.key}>
-                  {c.name ? `${c.name} (${c.key})` : c.key}
-                </option>
-              ))}
-            </select>
+            <div className="shrink-0">
+              <Select
+                controlSize="sm"
+                value={selectedKey}
+                aria-label="选择记忆库目标会话"
+                onChange={(e) => handleSelectKey(e.target.value)}
+              >
+                {conversations.length === 0 && <option value="">暂无会话</option>}
+                {conversations.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    {c.name ? `${c.name} (${c.key})` : c.key}
+                  </option>
+                ))}
+              </Select>
+            </div>
           }
         />
 
-        <div className="space-y-3 p-4 text-xs">
+        <div className="space-y-3 p-4 text-compact">
           <form
             className="flex flex-wrap items-center gap-2"
             onSubmit={(e) => void handleSearchLongTerm(e)}
@@ -442,41 +455,44 @@ export const MemoryLibraryTab: React.FC = () => {
                 placeholder="输入关键词检索（留空返回置顶与近期记忆）…"
               />
             </div>
-            <select
-              value={provenanceFilter}
-              aria-label="按溯源过滤记忆"
-              onChange={(e) =>
-                setProvenanceFilter(e.target.value as 'all' | 'fact' | 'inference')
-              }
-              className="h-8 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs"
-            >
-              <option value="all">全部溯源</option>
-              <option value="fact">仅事实 (fact)</option>
-              <option value="inference">仅推断 (inference)</option>
-            </select>
-            <select
-              value={scopeFilter}
-              aria-label="按作用域过滤记忆"
-              onChange={(e) => setScopeFilter(e.target.value)}
-              className="h-8 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs"
-            >
-              <option value="all">全部范围</option>
-              {scopeOptions.map((sc) => (
-                <option key={sc} value={sc}>
-                  范围: {sc}
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              value={kindFilter}
-              onChange={(e) => setKindFilter(e.target.value)}
-              placeholder="类型过滤 (fact,inference)"
-              aria-label="记忆类型过滤"
-              className="h-8 w-40 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs"
-            />
+            <div className="shrink-0">
+              <Select
+                value={provenanceFilter}
+                aria-label="按溯源过滤记忆"
+                onChange={(e) =>
+                  setProvenanceFilter(e.target.value as 'all' | 'fact' | 'inference')
+                }
+              >
+                <option value="all">全部溯源</option>
+                <option value="fact">仅事实 (fact)</option>
+                <option value="inference">仅推断 (inference)</option>
+              </Select>
+            </div>
+            <div className="shrink-0">
+              <Select
+                value={scopeFilter}
+                aria-label="按作用域过滤记忆"
+                onChange={(e) => setScopeFilter(e.target.value)}
+              >
+                <option value="all">全部范围</option>
+                {scopeOptions.map((sc) => (
+                  <option key={sc} value={sc}>
+                    范围: {sc}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div className="w-40">
+              <TextInput
+                type="text"
+                value={kindFilter}
+                onChange={(e) => setKindFilter(e.target.value)}
+                placeholder="类型过滤 (fact,inference)"
+                aria-label="记忆类型过滤"
+              />
+            </div>
             <Button size="sm" variant="primary" type="submit" disabled={longTermBusy || !selectedKey}>
-              <Search className="h-3.5 w-3.5" />
+              <Search className="h-3.5 w-3.5" aria-hidden={true} />
               搜索
             </Button>
             <Button
@@ -485,7 +501,7 @@ export const MemoryLibraryTab: React.FC = () => {
               disabled={longTermBusy || !selectedKey}
               onClick={() => void handlePreviewLongTerm()}
             >
-              <Eye className="h-3.5 w-3.5" />
+              <Eye className="h-3.5 w-3.5" aria-hidden={true} />
               召回预览
             </Button>
             <Button
@@ -494,54 +510,54 @@ export const MemoryLibraryTab: React.FC = () => {
               disabled={longTermBusy || !selectedKey}
               onClick={() => void handleIndexLongTerm()}
             >
-              <BookOpen className="h-3.5 w-3.5" />
+              <BookOpen className="h-3.5 w-3.5" aria-hidden={true} />
               索引词
             </Button>
             <Button size="sm" variant="secondary" onClick={() => setWriteOpen((v) => !v)}>
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-3.5 w-3.5" aria-hidden={true} />
               写入记忆
             </Button>
           </form>
 
           {writeOpen && (
-            <Card className="bg-[var(--bg-subtle)]/40 p-3">
+            <Card className="bg-subtle/40 p-3">
               <form className="space-y-2" onSubmit={(e) => void handleWriteLongTerm(e)}>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
-                  <input
+                  <TextInput
                     type="text"
                     value={writeKind}
                     onChange={(e) => setWriteKind(e.target.value)}
                     placeholder="kind (如 fact / inference)"
-                    className={INPUT_CLASS}
+                    aria-label="记忆类型 (kind)"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     value={writeScope}
                     onChange={(e) => setWriteScope(e.target.value)}
                     placeholder="scope (默认按会话)"
-                    className={INPUT_CLASS}
+                    aria-label="记忆作用域 (scope)"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     value={writeSubject}
                     onChange={(e) => setWriteSubject(e.target.value)}
                     placeholder="subject（可选）"
-                    className={INPUT_CLASS}
+                    aria-label="记忆主题 (subject)"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     value={writeTags}
                     onChange={(e) => setWriteTags(e.target.value)}
                     placeholder="tags（可选）"
-                    className={INPUT_CLASS}
+                    aria-label="记忆标签 (tags)"
                   />
                 </div>
-                <textarea
+                <Textarea
                   rows={3}
                   value={writeContent}
                   onChange={(e) => setWriteContent(e.target.value)}
                   placeholder={`为 ${selectedKey || '所选会话'} 写入记忆正文 *`}
-                  className={INPUT_CLASS}
+                  aria-label="记忆正文"
                 />
                 <div className="flex justify-end gap-2">
                   <Button size="sm" variant="primary" type="submit" disabled={longTermBusy}>
@@ -553,36 +569,36 @@ export const MemoryLibraryTab: React.FC = () => {
           )}
 
           {longTermNotice && (
-            <div className="rounded-md border border-amber-300 bg-[var(--warn-soft)] p-3 text-xs text-[var(--warn)] dark:border-amber-900">
+            <Callout tone="warn" compact>
               {longTermNotice}
-            </div>
+            </Callout>
           )}
 
           {previewBlock && (
-            <Card className="bg-[var(--bg-subtle)]/40 p-3">
-              <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+            <Card className="bg-subtle/40 p-3">
+              <div className="mb-1.5 flex items-center justify-between text-micro text-fg-muted">
                 <span>唤醒召回注入预览（{previewBlock.chars} 字符）</span>
                 <button
                   type="button"
                   onClick={() => setPreviewBlock(null)}
-                  className="hover:text-[var(--text-primary)]"
+                  className="hover:text-fg"
                 >
                   关闭
                 </button>
               </div>
-              <pre className="max-h-56 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-[var(--text-secondary)]">
+              <pre className="max-h-56 overflow-auto whitespace-pre-wrap font-mono text-micro text-fg-secondary">
                 {previewBlock.block || '（当前无召回注入内容）'}
               </pre>
             </Card>
           )}
 
           {indexInfo && (
-            <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-[var(--border-hairline)] p-2.5">
-              <span className="text-[11px] text-[var(--text-muted)]">
+            <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-hairline p-2.5">
+              <span className="text-micro text-fg-muted">
                 可见记忆总数 {indexInfo.total} · 索引词：
               </span>
               {indexInfo.terms.length === 0 ? (
-                <span className="text-[11px] text-[var(--text-muted)]">（空）</span>
+                <span className="text-micro text-fg-muted">（空）</span>
               ) : (
                 indexInfo.terms.map((t) => (
                   <Badge key={t} tone="neutral">
@@ -617,7 +633,7 @@ export const MemoryLibraryTab: React.FC = () => {
                       </Button>
                     )}
                     <Button size="sm" variant="primary" onClick={() => setWriteOpen(true)}>
-                      <Plus className="h-3.5 w-3.5" />
+                      <Plus className="h-3.5 w-3.5" aria-hidden={true} />
                       写入记忆
                     </Button>
                   </div>
@@ -645,11 +661,11 @@ export const MemoryLibraryTab: React.FC = () => {
                 {filteredHits.map((hit) => (
                   <div
                     key={hit.id}
-                    className="rounded-md border border-[var(--border-hairline)] p-3"
+                    className="rounded-md border border-hairline p-3"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono text-[11px] font-semibold">#{hit.id}</span>
+                        <span className="font-mono text-micro font-semibold">#{hit.id}</span>
                         <Badge tone={hit.provenance === 'fact' ? 'success' : 'accent'}>
                           {hit.provenance === 'fact' ? '事实' : '推断'}
                         </Badge>
@@ -657,7 +673,7 @@ export const MemoryLibraryTab: React.FC = () => {
                         <Badge tone="neutral">{hit.scope}</Badge>
                         {hit.archived === 1 && <Badge tone="warn">已归档</Badge>}
                         {hit.attributed_to && (
-                          <span className="text-[11px] text-[var(--text-muted)]">
+                          <span className="text-micro text-fg-muted">
                             引用发言人 {hit.attributed_to}
                           </span>
                         )}
@@ -669,7 +685,7 @@ export const MemoryLibraryTab: React.FC = () => {
                           disabled={longTermBusy}
                           onClick={() => void handleToggleArchiveHit(hit)}
                         >
-                          <Archive className="h-3 w-3" />
+                          <Archive className="h-3 w-3" aria-hidden={true} />
                           {hit.archived === 0 ? '归档' : '取消归档'}
                         </Button>
                         <Button
@@ -678,17 +694,17 @@ export const MemoryLibraryTab: React.FC = () => {
                           disabled={longTermBusy}
                           onClick={() => setForgetIdInput(String(hit.id))}
                         >
-                          <Trash2 className="h-3 w-3 text-[var(--danger)]" />
+                          <Trash2 className="h-3 w-3 text-danger-fg" aria-hidden={true} />
                           填入下方遗忘区
                         </Button>
                       </div>
                     </div>
-                    <p className="mt-1.5 text-xs text-[var(--text-primary)]">{hit.content}</p>
-                    <div className="mt-1 flex flex-wrap gap-3 text-[10.5px] text-[var(--text-muted)]">
+                    <p className="mt-1.5 text-compact text-fg">{hit.content}</p>
+                    <div className="mt-1 flex flex-wrap gap-3 text-micro text-fg-muted">
                       <span>owner={hit.owner_id}</span>
                       {hit.subject && <span>subject={hit.subject}</span>}
-                      <span>命中 {hit.hits}</span>
-                      <span>创建于 {formatDateTimeMs(hit.created_at)}</span>
+                      <span className="tabular-nums">命中 {hit.hits}</span>
+                      <span className="tabular-nums">创建于 {formatDateTimeMs(hit.created_at)}</span>
                     </div>
                   </div>
                 ))}
@@ -696,26 +712,29 @@ export const MemoryLibraryTab: React.FC = () => {
             ))
           )}
 
-          <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-hairline)] pt-3">
-            <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+          <div className="flex flex-wrap items-center gap-2 border-t border-hairline pt-3">
+            <span className="text-micro font-medium text-fg-secondary">
               按记录 ID 归档 / 恢复（管理员直通）：
             </span>
-            <input
-              type="number"
-              min={1}
-              value={archiveIdInput}
-              onChange={(e) => setArchiveIdInput(e.target.value)}
-              placeholder="输入记忆 ID"
-              aria-label="按 ID 归档的记忆编号"
-              className="h-7 w-36 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs"
-            />
+            <div className="w-36">
+              <TextInput
+                controlSize="sm"
+                type="number"
+                min={1}
+                value={archiveIdInput}
+                onChange={(e) => setArchiveIdInput(e.target.value)}
+                placeholder="输入记忆 ID"
+                aria-label="按 ID 归档的记忆编号"
+                className="tabular-nums"
+              />
+            </div>
             <Button
               size="sm"
               variant="secondary"
               disabled={longTermBusy}
               onClick={() => void handleArchiveById(true)}
             >
-              <Archive className="h-3 w-3" />
+              <Archive className="h-3 w-3" aria-hidden={true} />
               归档
             </Button>
             <Button
@@ -735,22 +754,22 @@ export const MemoryLibraryTab: React.FC = () => {
           <CardHeader
             title={
               <span className="flex items-center gap-2">
-                <Brain className="h-4 w-4 text-[var(--accent)]" />
+                <Brain className="h-4 w-4 text-accent-fg" aria-hidden={true} />
                 <span>对话轻记忆总览 ({selectedKey || '未选'})</span>
               </span>
             }
             subtitle="单会话轻记忆的唯一编辑入口位于「会话」右侧抽屉；此处仅提供只读查看与直达入口。"
             actions={
               <div className="flex items-center gap-1.5">
-                <Button
+                <IconButton
                   size="sm"
                   variant="ghost"
-                  aria-label="刷新对话轻记忆"
+                  label="刷新对话轻记忆"
                   disabled={lightLoading || !selectedKey}
                   onClick={() => void loadLight(selectedKey)}
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${lightLoading ? 'animate-spin' : ''}`} />
-                </Button>
+                  <RefreshCw className={`h-3.5 w-3.5 ${lightLoading ? 'animate-spin' : ''}`} aria-hidden={true} />
+                </IconButton>
                 <Button
                   size="sm"
                   variant="secondary"
@@ -759,17 +778,17 @@ export const MemoryLibraryTab: React.FC = () => {
                     selectedKey && setInspector({ kind: 'conversation', id: selectedKey })
                   }
                 >
-                  <ArrowUpRight className="h-3.5 w-3.5" />
+                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden={true} />
                   在会话抽屉中编辑轻记忆
                 </Button>
               </div>
             }
           />
-          <div className="space-y-3 p-4 text-xs">
+          <div className="space-y-3 p-4 text-compact">
             {lightError && (
-              <div className="rounded border border-rose-300 bg-[var(--danger-soft)] p-2.5 text-[var(--danger)]">
+              <Callout tone="danger" role="alert" compact>
                 {lightError}
-              </div>
+              </Callout>
             )}
 
             {lightLoading && !lightMatched && <SkeletonLines lines={3} />}
@@ -777,20 +796,20 @@ export const MemoryLibraryTab: React.FC = () => {
             {lightMatched && lightMemory && (
               <div className="space-y-2.5">
                 <div>
-                  <div className="mb-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+                  <div className="mb-1 text-micro font-semibold text-fg-secondary">
                     活跃话题 ({lightMemory.raw.activeTopics.length})
                   </div>
                   {lightMemory.raw.activeTopics.length === 0 ? (
-                    <div className="text-[11px] text-[var(--text-muted)]">无</div>
+                    <div className="text-micro text-fg-muted">无</div>
                   ) : (
                     lightMemory.raw.activeTopics.map((t) => (
                       <div
                         key={t.text}
-                        className="mb-1 rounded border border-[var(--border-hairline)] px-2.5 py-1.5"
+                        className="mb-1 rounded-md border border-hairline px-2.5 py-1.5"
                       >
-                        <div className="text-[var(--text-primary)]">{t.text}</div>
+                        <div className="text-fg">{t.text}</div>
                         {t.pendingQuestion && (
-                          <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          <div className="mt-0.5 text-micro text-fg-muted">
                             待跟进：{t.pendingQuestion}
                           </div>
                         )}
@@ -800,20 +819,20 @@ export const MemoryLibraryTab: React.FC = () => {
                 </div>
 
                 <div>
-                  <div className="mb-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+                  <div className="mb-1 text-micro font-semibold text-fg-secondary">
                     待处理想法 ({lightMemory.raw.pendingThoughts.length})
                   </div>
                   {lightMemory.raw.pendingThoughts.length === 0 ? (
-                    <div className="text-[11px] text-[var(--text-muted)]">无</div>
+                    <div className="text-micro text-fg-muted">无</div>
                   ) : (
                     lightMemory.raw.pendingThoughts.map((t) => (
                       <div
                         key={t.text}
-                        className="mb-1 rounded border border-[var(--border-hairline)] px-2.5 py-1.5"
+                        className="mb-1 rounded-md border border-hairline px-2.5 py-1.5"
                       >
-                        <div className="text-[var(--text-primary)]">{t.text}</div>
+                        <div className="text-fg">{t.text}</div>
                         {t.motivation && (
-                          <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          <div className="mt-0.5 text-micro text-fg-muted">
                             动机：{t.motivation}
                           </div>
                         )}
@@ -823,19 +842,19 @@ export const MemoryLibraryTab: React.FC = () => {
                 </div>
 
                 <div>
-                  <div className="mb-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+                  <div className="mb-1 text-micro font-semibold text-fg-secondary">
                     成员印象 ({Object.keys(lightMemory.raw.memberImpressions).length})
                   </div>
                   {Object.keys(lightMemory.raw.memberImpressions).length === 0 ? (
-                    <div className="text-[11px] text-[var(--text-muted)]">无</div>
+                    <div className="text-micro text-fg-muted">无</div>
                   ) : (
                     Object.entries(lightMemory.raw.memberImpressions).map(([member, info]) => (
                       <div
                         key={member}
-                        className="mb-1 flex items-center justify-between gap-2 rounded border border-[var(--border-hairline)] px-2.5 py-1.5"
+                        className="mb-1 flex items-center justify-between gap-2 rounded-md border border-hairline px-2.5 py-1.5"
                       >
                         <span className="font-mono font-medium">{member}</span>
-                        <span className="truncate text-[var(--text-secondary)]">
+                        <span className="truncate text-fg-secondary">
                           {(info.traits ?? []).join(', ') || '（无特征）'}
                         </span>
                       </div>
@@ -860,7 +879,7 @@ export const MemoryLibraryTab: React.FC = () => {
             return (
               <div
                 key={setting.key}
-                className="rounded-md border border-[var(--border-hairline)] p-3"
+                className="rounded-md border border-hairline p-3"
               >
                 <SettingField
                   setting={setting}
@@ -877,30 +896,32 @@ export const MemoryLibraryTab: React.FC = () => {
       <Card danger>
         <CardHeader
           title={
-            <span className="flex items-center gap-2 text-[var(--danger)]">
-              <AlertTriangle className="h-4 w-4" />
+            <span className="flex items-center gap-2 text-danger-fg">
+              <AlertTriangle className="h-4 w-4" aria-hidden={true} />
               <span>危险操作：永久遗忘长期记忆</span>
             </span>
           }
           subtitle="从 SQLite 与 FTS 索引中物理删除指定记忆（需当前选定会话权限，执行前需二次确认，不可恢复）。"
         />
-        <div className="flex flex-wrap items-center gap-2 p-4 text-xs">
-          <input
-            type="number"
-            min={1}
-            value={forgetIdInput}
-            onChange={(e) => setForgetIdInput(e.target.value)}
-            placeholder="输入要遗忘的记忆 ID"
-            aria-label="永久遗忘记忆 ID"
-            className="h-8 w-44 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs"
-          />
+        <div className="flex flex-wrap items-center gap-2 p-4 text-compact">
+          <div className="w-44">
+            <TextInput
+              type="number"
+              min={1}
+              value={forgetIdInput}
+              onChange={(e) => setForgetIdInput(e.target.value)}
+              placeholder="输入要遗忘的记忆 ID"
+              aria-label="永久遗忘记忆 ID"
+              className="tabular-nums"
+            />
+          </div>
           <Button
             size="sm"
             variant="danger"
             disabled={longTermBusy || !selectedKey || !forgetIdInput.trim()}
             onClick={() => handleForgetById(Number(forgetIdInput.trim()))}
           >
-            <Trash2 className="h-3.5 w-3.5" />
+            <Trash2 className="h-3.5 w-3.5" aria-hidden={true} />
             永久遗忘
           </Button>
         </div>

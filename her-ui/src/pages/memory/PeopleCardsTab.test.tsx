@@ -217,6 +217,11 @@ describe('PeopleCardsTab read-only card viewer, pending approval, and owner corr
     });
 
     const newLineInput = screen.getByLabelText('纠正后的管理员事实 *');
+    expect(screen.getByLabelText('作用域筛选').className).not.toContain('focus:outline-none');
+    expect(screen.getByLabelText('要替代的原条目（可选，留空则追加事实）').className).not.toContain('focus:outline-none');
+    expect(newLineInput.className).not.toContain('focus:outline-none');
+    const personCardBtn = screen.getByRole('button', { name: /1001/ });
+    expect(personCardBtn.className).not.toContain('focus:outline-none');
     fireEvent.change(newLineInput, { target: { value: '只喝黑咖啡' } });
     fireEvent.click(screen.getByRole('button', { name: '提交管理员事实' }));
 
