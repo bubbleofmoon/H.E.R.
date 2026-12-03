@@ -38,7 +38,6 @@ mod schedule_routes;
 pub(crate) mod inspector;
 #[path = "console_front.rs"]
 pub(crate) mod front;
-use crate::role::sanitize_name as sanitize_role_name;
 use crate::social_state::{
     self, approved_group_allowed, canonical_key as canonical_v2_key,
     is_js_trim_char as social_policy_js_trim_char, js_string as social_policy_js_string, now_ms,
@@ -956,72 +955,6 @@ fn handle_sessions(context: &RuntimeContext, cfg: &Value) -> Value {
     json!({ "sessions": out, "rotationFailures": store.get("rotationFailures").cloned().unwrap_or_else(|| json!({})) })
 }
 
-/// `/api/roles`：角色卡列表 + 摘要。
-///
-/// 摘要里的 injectedV1/V2、charsV1/V2、hasModeTags、truncated、warnings
-/// 全部来自人格卡的「按模式筛小节」逻辑（`crate::role`），不是估的。
-fn handle_roles(context: &RuntimeContext) -> Result<Value, (u16, String)> {
-    let inject_max = role_inject_max(context);
-    let mut files = Vec::new();
-    let roles_dir = context
-        .resolve_path(RuntimeArea::Resources, "roles", PathIntent::ReadDirectory)
-        .map_err(|e| (503, e.to_string()))?;
-    let entries = std::fs::read_dir(roles_dir).map_err(|e| (503, e.to_string()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| (503, e.to_string()))?;
-        let file_type = entry.file_type().map_err(|e| (503, e.to_string()))?;
-        if !file_type.is_file() || entry.path().extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
-        }
-        let Some(name) = entry.path().file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
-            continue;
-        };
-        if name == "README" || validate_role_name(&name).is_err() {
-            continue;
-        }
-        let relative = role_relative_path(&name);
-        let resolved = context
-            .resolve_path(RuntimeArea::Resources, &relative, PathIntent::ReadFile)
-            .map_err(|e| (503, e.to_string()))?;
-        let checked = context
-            .resolve_path(RuntimeArea::Resources, &relative, PathIntent::ReadFile)
-            .map_err(|e| (503, e.to_string()))?;
-        if resolved != checked {
-            return Err((503, "runtime path changed during metadata lookup".to_string()));
-        }
-        let metadata = std::fs::metadata(resolved).map_err(|e| (503, e.to_string()))?;
-        let content = context
-            .read_text(RuntimeArea::Resources, &relative)
-            .map_err(|e| (503, e.to_string()))?;
-        let mtime = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        files.push((name, Some(content), metadata.len(), mtime));
-    }
-    files.sort_by(|a, b| crate::role::compare_names(&a.0, &b.0));
-    let summaries = crate::role::role_summaries_from_contents(files, inject_max);
-    let roles: Vec<Value> = summaries.iter().map(|s| json!(s.name)).collect();
-    let summaries: Vec<Value> = summaries.iter().map(|s| s.to_json()).collect();
-    let role_state = read_role_state(context).map_err(|e| (503, e.to_string()))?;
-    let current = role_state
-        .get("role")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    Ok(json!({
-        "roles": roles,
-        "summaries": summaries,
-        "current": current,
-        "limits": {
-            "nameMax": ROLE_NAME_MAX,
-            "contentMaxBytes": ROLE_CONTENT_MAX_BYTES,
-            "injectMaxChars": inject_max,
-        }
-    }))
-}
-
 fn read_role_state(context: &RuntimeContext) -> Result<Value, String> {
     social_state::role_state(context).map_err(String::from)
 }
@@ -1062,20 +995,9 @@ fn decimal_exceeds_limit(value: &str, limit: usize) -> bool {
         || (significant.len() == limit.len() && significant > limit.as_str())
 }
 
-/// Match frozen JS `readBody` at dispatch for all seven currently dispatchable
-/// role mutation routes across the console allowlist.
+/// Match frozen JS `readBody` at dispatch for `/api/role-mode`.
 fn role_management_dispatch_body(req: &Request) -> Result<Option<String>, (u16, String)> {
-    let is_role_post = req.method == "POST"
-        && matches!(
-            req.path.as_str(),
-            "/api/roles/create"
-                | "/api/roles/rename"
-                | "/api/roles/delete"
-                | "/api/roles/update"
-                | "/api/roles/limit"
-                | "/api/role"
-                | "/api/role-mode"
-        );
+    let is_role_post = req.method == "POST" && req.path == "/api/role-mode";
     if !is_role_post {
         return Ok(None);
     }
@@ -1088,12 +1010,6 @@ fn role_management_dispatch_body(req: &Request) -> Result<Option<String>, (u16, 
     } else {
         Ok(Some(req.body.clone()))
     }
-}
-
-/// `role.maxInjectChars`：读到就夹到 1000~20000，读不到回落 6000（与 JS 一致）。
-fn role_inject_max(context: &RuntimeContext) -> usize {
-    let cfg = context.load_config_document().unwrap_or_default();
-    crate::role::apply_inject_limit(cfg.get("role").and_then(|r| r.get("maxInjectChars")))
 }
 
 /// `/api/socialV2/prompt?key=`: structured prompt preview payload for the console.
@@ -1136,11 +1052,6 @@ fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model
     };
     let none_if_empty = |text: String| if text.is_empty() { Value::Null } else { json!(text) };
     let mode = current_mode_for(context).ok();
-    let role_hint = if mode.is_none_or(|mode| mode == crate::config::Mode::Reserved2) {
-        crate::prompt::role_hint_v2(context, cfg, key)
-    } else {
-        crate::prompt::role_hint_v1(context, cfg, key)
-    };
 
     let wc = conv.wake_config_value();
     let wake_safety = social_state_summary_for_doc(&doc, key, key)
@@ -1212,8 +1123,8 @@ fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model
             "line": none_if_empty(crate::prompt::identity_line(&nick, &qq).trim().to_string()),
         },
         "role": {
-            "name": crate::prompt::role_for_session_with_runtime(context, key),
-            "hint": role_hint,
+            "name": Value::Null,
+            "hint": "",
         },
         "recommended": recommended,
         "enabledTools": enabled_tools,
@@ -2130,21 +2041,21 @@ fn handle_tokens_recent(context: &RuntimeContext, cfg: &Value, limit: i64) -> Re
 fn handle_initial_prompt(context: &RuntimeContext, cfg: &Value, key: &str) -> Result<Value, (u16, String)> {
     let store = crate::initial_prompts::load(context);
     let max_chars = crate::initial_prompts::max_chars(cfg);
-    let raw = key.trim_matches(crate::role::js_is_space);
+    let raw = key.trim_matches(crate::text_util::js_is_space);
     if raw.is_empty() {
         let mut entries: Vec<(String, crate::initial_prompts::Entry)> = store.entries.clone();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.1.updated_at));
         let list: Vec<Value> = entries
             .iter()
             .map(|(k, e)| {
-                let collapsed = e.text.split(crate::role::js_is_space).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
-                let collapsed = if e.text.starts_with(crate::role::js_is_space) { format!(" {collapsed}") } else { collapsed };
+                let collapsed = e.text.split(crate::text_util::js_is_space).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+                let collapsed = if e.text.starts_with(crate::text_util::js_is_space) { format!(" {collapsed}") } else { collapsed };
                 json!({
                     "key": k,
-                    "chars": crate::role::utf16_len(&e.text),
+                    "chars": crate::text_util::utf16_len(&e.text),
                     "createdAt": e.created_at,
                     "updatedAt": e.updated_at,
-                    "preview": crate::role::utf16_take(&collapsed, 80),
+                    "preview": crate::text_util::utf16_take(&collapsed, 80),
                 })
             })
             .collect();
@@ -2184,7 +2095,7 @@ fn handle_initial_prompt_post(context: &RuntimeContext, cfg: &Value, body: &str)
         _ if explicit_delete => String::new(),
         _ => return Err((400, "text 须为字符串（空串代表删除），亦可传入 delete:true 移除".to_string())),
     };
-    let saved = crate::initial_prompts::set(context, cfg, key_raw.trim_matches(crate::role::js_is_space), &text, now_ms_i64())?;
+    let saved = crate::initial_prompts::set(context, cfg, key_raw.trim_matches(crate::text_util::js_is_space), &text, now_ms_i64())?;
     Ok(json!({
         "ok": true,
         "key": saved.key,
@@ -2194,249 +2105,6 @@ fn handle_initial_prompt_post(context: &RuntimeContext, cfg: &Value, body: &str)
         "updatedAt": saved.entry.as_ref().map(|e| e.updated_at).unwrap_or(0),
         "maxChars": crate::initial_prompts::max_chars(cfg),
     }))
-}
-
-const ROLE_NAME_MAX: usize = 40;
-/// 内容上限 64KB：create/update 要校验。
-const ROLE_CONTENT_MAX_BYTES: usize = 64 * 1024;
-
-/// 校验人格名。返回 Err(提示文案)，与 JS 的抛错文案逐字一致。
-fn validate_role_name(raw: &str) -> Result<String, String> {
-    let name = sanitize_role_name(raw);
-    if name.is_empty() {
-        return Err("角色名称不可为空（只允许中文、字母、数字或短横线）".to_string());
-    }
-    if name.chars().count() > ROLE_NAME_MAX {
-        return Err(format!("人格名过长（最多 {ROLE_NAME_MAX} 字）"));
-    }
-    if name == "README" {
-        return Err("「README」是保留名称".to_string());
-    }
-    // Reject Windows reserved device stems such as CON so file writes never target a device handle.
-    const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    if RESERVED.contains(&name.to_uppercase().as_str()) {
-        return Err(format!("「{name}」命中系统保留设备名，请改用其他名称"));
-    }
-    Ok(name)
-}
-
-fn role_relative_path(name: &str) -> String {
-    format!("roles/{name}.md")
-}
-
-fn role_exists(context: &RuntimeContext, name: &str) -> bool {
-    context
-        .resolve_path(
-            RuntimeArea::Resources,
-            &role_relative_path(name),
-            PathIntent::ReadFile,
-        )
-        .is_ok()
-}
-
-/// `POST /api/roles/rename`：重命名人格卡。
-///
-/// 关键语义：如果被改名的那张卡**正在启用**，要跟着改 `current-role.json`，
-/// Missing target files would break active persona resolution on the next load.
-fn handle_roles_rename(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    let Ok(req) = serde_json::from_str::<Value>(body) else {
-        return Err((400, "请求体不是合法 JSON".to_string()));
-    };
-    let from = validate_role_name(req.get("from").and_then(|v| v.as_str()).unwrap_or(""))
-        .map_err(|e| (400, e))?;
-    let to = validate_role_name(req.get("to").and_then(|v| v.as_str()).unwrap_or(""))
-        .map_err(|e| (400, e))?;
-    if from == to {
-        return Ok(json!({ "ok": true, "role": to, "renamed": false }));
-    }
-    if !role_exists(context, &from) {
-        return Err((404, format!("人格「{from}」不存在")));
-    }
-    if role_exists(context, &to) {
-        return Err((400, format!("人格「{to}」已存在")));
-    }
-    let state = read_role_state(context).map_err(|e| (503, e.to_string()))?;
-    context
-        .rename_file(
-            RuntimeArea::Resources,
-            &role_relative_path(&from),
-            &role_relative_path(&to),
-        )
-        .map_err(|e| (500, format!("重命名失败：{e}")))?;
-
-    let current = state.get("role").and_then(|v| v.as_str()).unwrap_or("");
-    let switched = current == from;
-    if switched {
-        let mode = state.get("mode").and_then(|v| v.as_str()).unwrap_or("active");
-        social_state::write_role_state(context, Some(&to), mode).map_err(SocialError::into_http)?;
-    }
-    Ok(json!({ "ok": true, "role": to, "renamed": true, "currentFollowed": switched }))
-}
-
-/// `POST /api/roles/delete`：删除人格卡。
-///
-/// 同样的跟随语义：删的是当前启用的人格时，要顺手把 `current-role.json` 清空，
-/// 否则会留下一个指向已删文件的悬空引用。
-fn handle_roles_delete(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    let Ok(req) = serde_json::from_str::<Value>(body) else {
-        return Err((400, "请求体不是合法 JSON".to_string()));
-    };
-    let name = validate_role_name(req.get("name").and_then(|v| v.as_str()).unwrap_or(""))
-        .map_err(|e| (400, e))?;
-    if !role_exists(context, &name) {
-        return Err((404, format!("人格「{name}」不存在")));
-    }
-    let state = read_role_state(context).map_err(|e| (503, e.to_string()))?;
-    context
-        .remove_file(RuntimeArea::Resources, &role_relative_path(&name))
-        .map_err(|e| (500, format!("删除失败：{e}")))?;
-
-    let current = state.get("role").and_then(|v| v.as_str()).unwrap_or("");
-    let cleared = current == name;
-    if cleared {
-        let mode = state.get("mode").and_then(|v| v.as_str()).unwrap_or("active");
-        social_state::write_role_state(context, None, mode).map_err(SocialError::into_http)?;
-    }
-    Ok(json!({ "ok": true, "deleted": name, "clearedCurrent": cleared }))
-}
-
-/// `validateRoleContent`：CRLF 归一 → trim → 非空 → 64KB 上限。
-fn validate_role_content(raw: &str) -> Result<String, String> {
-    let content = raw.replace("\r\n", "\n");
-    let content = crate::role::js_trim(&content).to_string();
-    if content.is_empty() {
-        return Err("角色设定正文不可为空".to_string());
-    }
-    let bytes = content.len();
-    if bytes > ROLE_CONTENT_MAX_BYTES {
-        return Err(format!(
-            "人格内容过长（{:.1} KB，上限 {} KB）",
-            bytes as f64 / 1024.0,
-            ROLE_CONTENT_MAX_BYTES / 1024
-        ));
-    }
-    Ok(content)
-}
-
-/// `writeRoleContent`：落盘时补一个结尾换行（JS 的行为，会影响 bytes/lines）。
-fn write_role_content(context: &RuntimeContext, name: &str, content: &str) -> Result<(), String> {
-    context
-        .resolve_path(RuntimeArea::Resources, "roles", PathIntent::CreateDirectory)
-        .map_err(|e| format!("创建目录失败：{e}"))?;
-    let text = if content.ends_with('\n') {
-        content.to_string()
-    } else {
-        format!("{content}\n")
-    };
-    context.write_atomic(RuntimeArea::Resources, &role_relative_path(name), text.as_bytes())
-}
-
-/// `GET /api/roles/content?name=`：卡片全文 + 统计 + 每小节会否注入。
-fn handle_roles_content(context: &RuntimeContext, name_raw: &str) -> Result<Value, (u16, String)> {
-    let name = validate_role_name(name_raw).map_err(|e| (400, e))?;
-    if !role_exists(context, &name) {
-        return Err((404, format!("人格「{name}」不存在")));
-    }
-    let content = context
-        .read_text(RuntimeArea::Resources, &role_relative_path(&name))
-        .map_err(|e| (500, format!("读取失败：{e}")))?;
-    let inject_max = role_inject_max(context);
-    let report = |mode: &str| -> Vec<Value> {
-        crate::role::role_section_report(&content, mode)
-            .iter()
-            .map(|r| r.to_json())
-            .collect()
-    };
-    Ok(json!({
-        "ok": true,
-        "name": name,
-        "content": content,
-        "chars": crate::role::utf16_len(&content),
-        "bytes": content.len(),
-        "warnings": crate::role::role_warnings(&content, crate::role::MODE_V2, inject_max),
-        "limits": { "injectMaxChars": inject_max },
-        "stats": crate::role::role_char_stats(&content).to_json(),
-        "sections": { "v1": report(crate::role::MODE_V1), "v2": report(crate::role::MODE_V2) },
-    }))
-}
-
-/// `POST /api/roles/create`：新建人格卡（同名已存在就 400，不覆盖）。
-fn handle_roles_create(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    let Ok(req) = serde_json::from_str::<Value>(body) else {
-        return Err((400, "请求体不是合法 JSON".to_string()));
-    };
-    let name = validate_role_name(req.get("name").and_then(|v| v.as_str()).unwrap_or(""))
-        .map_err(|e| (400, e))?;
-    let content = validate_role_content(req.get("content").and_then(|v| v.as_str()).unwrap_or(""))
-        .map_err(|e| (400, e))?;
-    if role_exists(context, &name) {
-        return Err((400, format!("人格「{name}」已存在")));
-    }
-    write_role_content(context, &name, &content).map_err(|e| (500, e))?;
-    let inject_max = role_inject_max(context);
-    Ok(json!({
-        "ok": true,
-        "role": name,
-        "warnings": crate::role::role_warnings(&content, crate::role::MODE_V2, inject_max),
-    }))
-}
-
-/// `POST /api/roles/update`：覆盖写入（不存在就 404，不新建）。
-fn handle_roles_update(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    let Ok(req) = serde_json::from_str::<Value>(body) else {
-        return Err((400, "请求体不是合法 JSON".to_string()));
-    };
-    let name = validate_role_name(req.get("name").and_then(|v| v.as_str()).unwrap_or(""))
-        .map_err(|e| (400, e))?;
-    let content = validate_role_content(req.get("content").and_then(|v| v.as_str()).unwrap_or(""))
-        .map_err(|e| (400, e))?;
-    if !role_exists(context, &name) {
-        return Err((404, format!("人格「{name}」不存在")));
-    }
-    write_role_content(context, &name, &content).map_err(|e| (500, e))?;
-    let inject_max = role_inject_max(context);
-    Ok(json!({
-        "ok": true,
-        "role": name,
-        "chars": crate::role::utf16_len(&content),
-        "warnings": crate::role::role_warnings(&content, crate::role::MODE_V2, inject_max),
-    }))
-}
-
-/// `POST /api/roles/limit`：改注入上限，写回 config.json 的 `role.maxInjectChars`。
-///
-/// 只动 `role.maxInjectChars` 一个键，配置里其它内容原样保留 ——
-/// 这里最容易写错成「整份 config 只剩 role」。
-fn handle_roles_limit_tx(
-    context: &RuntimeContext,
-    body: &str,
-) -> Result<crate::config_tx::CommitOutcome<Value>, crate::config_tx::CommitError> {
-    let req = parse_role_management_body(context, body)?;
-    let next = crate::role::apply_inject_limit(req.get("maxInjectChars"));
-    crate::config_tx::commit_config_edit(
-        context,
-        crate::config_tx::ConfigBase::RawObject,
-        |cfg| {
-            let mut role_obj = cfg
-                .get("role")
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
-            role_obj.insert("maxInjectChars".to_string(), json!(next));
-            cfg["role"] = Value::Object(role_obj);
-            Ok(json!({ "ok": true, "maxInjectChars": next, "limits": { "injectMaxChars": next } }))
-        },
-    )
-}
-
-#[cfg(test)]
-fn handle_roles_limit(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    handle_roles_limit_tx(context, body)
-        .map(|o| o.value)
-        .map_err(crate::config_tx::CommitError::into_http)
 }
 
 /// `/api/socialV2/activity`：暂停标志（管理台的"暂停/恢复"按钮读它）。
@@ -4178,260 +3846,6 @@ pub(crate) fn warn_configured_voice_duration(cfg: &Value) {
     }
 }
 
-/// 预设备份目录（`preset-backups`），只留最近 10 份。
-const PRESET_BACKUP_DIR: &str = "preset-backups";
-const PRESET_BACKUP_KEEP: usize = 10;
-
-fn preset_source_relative(name: &str) -> String {
-    format!("dsh/agent-presets/{name}/agent.cordis.yml")
-}
-
-fn preset_status_for(context: &RuntimeContext, name: &str) -> Value {
-    let installed = context
-        .resolve_path(
-            RuntimeArea::Resources,
-            &preset_source_relative(name),
-            PathIntent::ReadFile,
-        )
-        .is_ok();
-    crate::preset_prompt::preset_status_with_installed(name, installed)
-}
-
-fn preset_backup_prefix(name: &str) -> String {
-    format!("{name}.agent.cordis.yml")
-}
-
-/// 备份当前预设源文件，返回备份相对路径。超过 10 份时删最旧的。
-fn backup_preset_file(context: &RuntimeContext, name: &str) -> Option<String> {
-    let src = preset_source_relative(name);
-    if context
-        .resolve_path(RuntimeArea::Resources, &src, PathIntent::ReadFile)
-        .is_err()
-    {
-        return None;
-    }
-    context
-        .resolve_path(RuntimeArea::Data, PRESET_BACKUP_DIR, PathIntent::CreateDirectory)
-        .ok()?;
-    let stamp = crate::sticker::now_iso().replace([':', '.'], "-");
-    let dest = format!("{PRESET_BACKUP_DIR}/{}.{stamp}", preset_backup_prefix(name));
-    let contents = context.read_text(RuntimeArea::Resources, &src).ok()?;
-    context.write_atomic(RuntimeArea::Data, &dest, contents.as_bytes()).ok()?;
-    // 只留最近 KEEP 份（按文件名排序，时间戳前缀天然有序）
-    let prefix = format!("{}.", preset_backup_prefix(name));
-    let backup_dir = context
-        .resolve_path(RuntimeArea::Data, PRESET_BACKUP_DIR, PathIntent::ReadDirectory)
-        .ok()?;
-    let mut backups: Vec<String> = std::fs::read_dir(backup_dir)
-        .ok()
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|f| f.starts_with(&prefix))
-                .collect()
-        })
-        .unwrap_or_default();
-    backups.sort();
-    if backups.len() > PRESET_BACKUP_KEEP {
-        for stale in backups.iter().take(backups.len() - PRESET_BACKUP_KEEP) {
-            let _ = context.remove_file(RuntimeArea::Data, &format!("{PRESET_BACKUP_DIR}/{stale}"));
-        }
-    }
-    Some(dest)
-}
-
-/// 列出备份（新的在前）：`{file, mtime}`。
-fn list_preset_backups(context: &RuntimeContext, name: &str) -> Vec<Value> {
-    let prefix = format!("{}.", preset_backup_prefix(name));
-    let Ok(backup_dir) =
-        context.resolve_path(RuntimeArea::Data, PRESET_BACKUP_DIR, PathIntent::ReadDirectory)
-    else {
-        return Vec::new();
-    };
-    let mut items: Vec<(String, u64)> = std::fs::read_dir(backup_dir)
-        .ok()
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| {
-                    let f = e.file_name().into_string().ok()?;
-                    if !f.starts_with(&prefix) {
-                        return None;
-                    }
-                    let rel = format!("{PRESET_BACKUP_DIR}/{f}");
-                    let resolved = context
-                        .resolve_path(RuntimeArea::Data, &rel, PathIntent::ReadFile)
-                        .ok()?;
-                    let checked = context
-                        .resolve_path(RuntimeArea::Data, &rel, PathIntent::ReadFile)
-                        .ok()?;
-                    if resolved != checked {
-                        return None;
-                    }
-                    let mtime = std::fs::metadata(resolved)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    Some((f, mtime))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    items.sort_by(|a, b| b.0.cmp(&a.0));
-    items
-        .into_iter()
-        .map(|(f, m)| json!({ "file": f, "mtime": m }))
-        .collect()
-}
-
-/// 把预设名归一（只认 qq-chat / qq-chat-v2；空 = 二代）。
-fn known_preset(params_name: Option<&String>) -> Option<&'static str> {
-    match params_name.map(|s| s.trim()).unwrap_or("") {
-        "" | "qq-chat-v2" => Some("qq-chat-v2"),
-        "qq-chat" => Some("qq-chat"),
-        _ => None,
-    }
-}
-/// `POST /api/preset/sim-prompt`：写入新的仿真提示词。
-///
-/// Backup first, update the source preset, then mirror to the active preset copy.
-/// Return `unchanged` on identical text to avoid reformatting block scalar indentation
-/// into noisy diffs.
-fn handle_preset_post(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    let b: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-    let name = known_preset(b.get("preset").and_then(|v| v.as_str()).map(|s| s.to_string()).as_ref())
-        .ok_or((400, "请求指定的仿真预设名称无法识别，目前仅开放两种内置预设（第一代 qq-chat 以及第二代 qq-chat-v2）".to_string()))?;
-    let src = preset_source_relative(name);
-    let text = context
-        .read_text(RuntimeArea::Resources, &src)
-        .map_err(|e| (400, format!("读取预设失败：{e}")))?;
-    let prefix = crate::preset_prompt::extract_prefix(&text)
-        .ok_or((400, "未能在预设文件内识别 prefix 字段块（格式可能已调整）".to_string()))?;
-    let raw_content = b.get("content").map(|v| js_scalar(Some(v))).unwrap_or_default();
-    let normalized = raw_content.replace("\r\n", "\n").trim_end_matches('\n').to_string();
-    if normalized == prefix {
-        return Ok(json!({
-            "ok": true,
-            "unchanged": true,
-            "chars": prefix.encode_utf16().count(),
-            "warnings": crate::preset_prompt::preset_warnings(&prefix),
-            "synced": false,
-            "requiresRestart": false,
-            "status": preset_status_for(context, name),
-        }));
-    }
-    let next = crate::preset_prompt::render_preset_prompt_yaml(&text, &normalized)
-        .map_err(|e| (400, e))?;
-    let warnings = crate::preset_prompt::preset_warnings(&raw_content);
-    let backup = backup_preset_file(context, name);
-    if let Err(e) = context.write_atomic(RuntimeArea::Resources, &src, next.as_bytes()) {
-        // 尽力回滚，别留下半截状态
-        if let Some(bk) = backup {
-            if let Ok(bytes) = context.read_file(RuntimeArea::Data, &bk) {
-                let _ = context.write_atomic(RuntimeArea::Resources, &src, &bytes);
-            }
-        }
-        return Err((500, format!("写入失败：{e}")));
-    }
-    crate::safe_println!(
-        "[console] {name} 预设提示词已保存（{} 字符）{}",
-        raw_content.encode_utf16().count(),
-        if warnings.is_empty() { String::new() } else { format!("，{} 条警告", warnings.len()) }
-    );
-    Ok(json!({
-        "ok": true,
-        "chars": raw_content.encode_utf16().count(),
-        "warnings": warnings,
-        "synced": false,
-        "requiresRestart": true,
-        "status": preset_status_for(context, name),
-    }))
-}
-
-/// 仿真提示词备份恢复端点。
-///
-/// Restore checks the same required prompt rules as save. Only filenames from the backup
-/// list for this preset can be restored.
-fn handle_preset_restore(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    let b: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-    let name = known_preset(b.get("preset").and_then(|v| v.as_str()).map(|s| s.to_string()).as_ref())
-        .ok_or((400, "请求指定的仿真预设名称无法识别，目前仅开放两种内置预设（第一代 qq-chat 以及第二代 qq-chat-v2）".to_string()))?;
-    let requested = b.get("file").map(|v| js_scalar(Some(v))).unwrap_or_default().trim().to_string();
-    let candidates: Vec<String> = list_preset_backups(context, name)
-        .iter()
-        .filter_map(|v| v.get("file").and_then(|f| f.as_str()).map(|s| s.to_string()))
-        .collect();
-    let target = if requested.is_empty() {
-        candidates.first().cloned().unwrap_or_default()
-    } else {
-        requested
-    };
-    if target.is_empty() || !candidates.iter().any(|c| c == &target) {
-        return Err((400, "没有可用的备份".to_string()));
-    }
-    let path = format!("{PRESET_BACKUP_DIR}/{target}");
-    let restored = context
-        .read_text(RuntimeArea::Data, &path)
-        .map_err(|e| (500, e.to_string()))?;
-    let restored_prefix = crate::preset_prompt::extract_prefix(&restored)
-        .ok_or((400, "所选备份不包含合法的预设结构".to_string()))?;
-    let blockers = crate::preset_prompt::preset_blockers(&restored_prefix);
-    if !blockers.is_empty() {
-        return Err((
-            400,
-            format!(
-                "无法还原此备份。请先补齐预设约束：{}",
-                blockers.join("；")
-            ),
-        ));
-    }
-    backup_preset_file(context, name);
-    let src = preset_source_relative(name);
-    context
-        .write_atomic(RuntimeArea::Resources, &src, restored.as_bytes())
-        .map_err(|e| (500, format!("还原失败：{e}")))?;
-    crate::safe_println!("[console] {name} 预设提示词已从备份 {target} 恢复");
-    Ok(json!({ "ok": true, "restoredFrom": target, "requiresRestart": true }))
-}
-
-/// `GET /api/preset/sim-prompt`：读某个预设的仿真提示词（persona.prefix）。
-///
-/// 返回 `content` / `chars` / `bytes` / 软警告 / 该预设状态 / 全部预设状态。
-/// `chars` 用 UTF-16 码元数（与 JS 的 `String.length` 一致），别用字符数。
-fn handle_preset_get(context: &RuntimeContext, params: &HashMap<String, String>) -> Result<Value, (u16, String)> {
-    // 参数是**预设名**（qq-chat / qq-chat-v2），不是 v1/v2 —— 空值按二代处理
-    let name = match params.get("preset").map(|s| s.trim()).unwrap_or("") {
-        "" | "qq-chat-v2" => "qq-chat-v2",
-        "qq-chat" => "qq-chat",
-        _ => {
-            return Err((
-                400,
-                "请求指定的仿真预设名称无法识别，目前仅开放两种内置预设（第一代 qq-chat 以及第二代 qq-chat-v2）".to_string(),
-            ))
-        }
-    };
-    let text = context
-        .read_text(RuntimeArea::Resources, &preset_source_relative(name))
-        .map_err(|e| (500, format!("读取预设失败：{e}")))?;
-    let prefix = crate::preset_prompt::extract_prefix(&text)
-        .ok_or((500, "预设里找不到 persona.prefix 块".to_string()))?;
-    let chars = prefix.encode_utf16().count();
-    let bytes = prefix.len();
-    let warnings = crate::preset_prompt::preset_warnings(&prefix);
-    Ok(json!({
-        "ok": true,
-        "content": prefix,
-        "chars": chars,
-        "bytes": bytes,
-        "warnings": warnings,
-        "status": preset_status_for(context, name),
-        "presets": [
-            preset_status_for(context, "qq-chat"),
-            preset_status_for(context, "qq-chat-v2"),
-        ],
-    }))
-}
 /// JS `listAudioFiles` on a selected runtime: hidden names are skipped, only four directory levels
 /// below the root are read, and anything that cannot be read is skipped instead of failing the list
 /// (`readdir` errors are swallowed; only regular files count, so links are skipped). Every directory
@@ -5571,23 +4985,6 @@ fn handle_activity_post(context: &RuntimeContext, body: &str) -> Result<Value, (
             .map_err(|e| (e.status(), e.message()))?;
     }
     Ok(json!({ "ok": true, "paused": paused }))
-}
-/// 列出仿真提示词历史备份快照。
-///
-/// List backup entries only; validate filenames strictly before joining paths.
-/// `preset=..\..\x` 这类路径穿越会让读/写跑出仓库（JS 注释里写明过这个风险）。
-fn handle_preset_backups(
-    context: &RuntimeContext,
-    params: &HashMap<String, String>,
-) -> Result<Value, (u16, String)> {
-    const NAMES: [&str; 2] = ["qq-chat", "qq-chat-v2"];
-    let raw = params.get("preset").map(|s| s.trim()).unwrap_or("");
-    let preset = if raw.is_empty() { "qq-chat-v2" } else { raw };
-    if !NAMES.contains(&preset) {
-        return Err((400, "请求指定的仿真预设名称无法识别，目前仅开放两种内置预设（第一代 qq-chat 以及第二代 qq-chat-v2）".to_string()));
-    }
-    let backups = list_preset_backups(context, preset);
-    Ok(json!({ "ok": true, "backups": backups }))
 }
 /// `POST /api/socialV2/sticker-note` / `sticker-remark`：`/api/stickers/*` 的**带会话校验**版本。
 ///
@@ -7709,7 +7106,7 @@ fn resolve_reply_info_with_client(
     let seq = raw.get("message_seq").and_then(|v| v.as_i64());
     Some(json!({
         "sender": sender,
-        "text": crate::role::utf16_take(&text, 200),
+        "text": crate::text_util::utf16_take(&text, 200),
         "userId": user_id,
         "messageId": message_id.trim(),
         "seq": seq,
@@ -7775,33 +7172,6 @@ fn rand01() -> f64 {
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0);
     ((nanos ^ (nanos >> 17)) % 1_000_000) as f64 / 1_000_000.0
-}
-
-/// `POST /api/role`：设置或清除全局人格。
-///
-/// 只动 `current-role.json` 的 `role` 字段，**`mode` 必须原样保留** ——
-/// 顺手写回 `active` 会把别人的静默模式悄悄关掉。
-fn handle_role_post(context: &RuntimeContext, body: &str) -> Result<Value, (u16, String)> {
-    let req = parse_role_management_body(context, body)?;
-    let rs = read_role_state(context).map_err(|e| (503, e.to_string()))?;
-    let mode = rs.get("mode").and_then(|v| v.as_str()).unwrap_or("active").to_string();
-    let wanted = req.get("role").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-    match wanted {
-        Some(raw) => {
-            let name = sanitize_role_name(raw);
-            if !role_exists(context, &name) {
-                return Err((400, format!("找不到名为「{name}」的人格卡（roles 目录下查无对应文稿）")));
-            }
-            social_state::write_role_state(context, Some(&name), &mode)
-                .map_err(|e| (500, e.to_string()))?;
-            Ok(json!({ "ok": true, "role": name }))
-        }
-        None => {
-            social_state::write_role_state(context, None, &mode)
-                .map_err(|e| (500, e.to_string()))?;
-            Ok(json!({ "ok": true, "role": Value::Null }))
-        }
-    }
 }
 
 /// `POST /api/role-mode`：静默 / 活跃（只动 `mode`，`role` 原样保留）。
@@ -8288,18 +7658,6 @@ fn isolated_request_preflight(req: &Request, context: &RuntimeContext) -> Result
             .resolve_path(area, &relative, PathIntent::ReadFile)
             .map_err(|e| (503, e.to_string()))?;
     }
-    if req.method == "GET" && req.path == "/api/roles" {
-        context
-            .resolve_path(RuntimeArea::Resources, "roles", PathIntent::ReadDirectory)
-            .map_err(|e| (503, e.to_string()))?;
-    }
-    if req.method == "GET" && req.path == "/api/roles/content" {
-        let raw = req.query.get("name").map(String::as_str).unwrap_or("");
-        let name = validate_role_name(raw).map_err(|e| (400, e))?;
-        context
-            .resolve_path(RuntimeArea::Resources, &format!("roles/{name}.md"), PathIntent::ReadFile)
-            .map_err(|_| (404, format!("人格「{name}」不存在")))?;
-    }
     Ok(())
 }
 
@@ -8533,7 +7891,21 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
     if !front::supports_request(context, &req.method, &req.path) {
         if matches!(
             req.path.as_str(),
-            "/api/social" | "/api/social/flush" | "/api/social/state"
+            "/api/social"
+                | "/api/social/flush"
+                | "/api/social/state"
+                | "/api/roles"
+                | "/api/roles/content"
+                | "/api/roles/create"
+                | "/api/roles/update"
+                | "/api/roles/rename"
+                | "/api/roles/delete"
+                | "/api/roles/limit"
+                | "/api/role"
+                | "/api/personas/import-roles"
+                | "/api/preset/sim-prompt"
+                | "/api/preset/sim-prompt/backups"
+                | "/api/preset/sim-prompt/restore"
         ) {
             return (
                 404,
@@ -8883,61 +8255,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             "application/json; charset=utf-8".to_string(),
             handle_sessions(context, cfg).to_string(),
         ),
-        ("POST", "/api/roles/rename") => match handle_roles_rename(context, role_management_body) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("POST", "/api/roles/delete") => match handle_roles_delete(context, role_management_body) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("GET", "/api/roles") => match handle_roles(context) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("GET", "/api/roles/content") => {
-            let name = req.query.get("name").cloned().unwrap_or_default();
-            match handle_roles_content(context, &name) {
-                Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-                Err((code, msg)) => (
-                    code,
-                    "application/json; charset=utf-8".to_string(),
-                    json!({ "ok": false, "error": msg }).to_string(),
-                ),
-            }
-        }
-        ("POST", "/api/roles/create") => match handle_roles_create(context, role_management_body) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("POST", "/api/roles/update") => match handle_roles_update(context, role_management_body) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("POST", "/api/roles/limit") => {
-            let res = handle_roles_limit_tx(context, role_management_body);
-            json_tx_result(caller, res)
-        }
         ("POST", "/api/socialV2/memory-append") => match handle_memory_append(
             context,
             &req.body,
@@ -9549,30 +8866,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                 json!({ "ok": false, "error": msg }).to_string(),
             ),
         },
-        ("POST", "/api/preset/sim-prompt") => match handle_preset_post(context, &req.body) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("POST", "/api/preset/sim-prompt/restore") => match handle_preset_restore(context, &req.body) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("GET", "/api/preset/sim-prompt/backups") => match handle_preset_backups(context, &req.query) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
         ("GET", "/api/security") => (
             200,
             "application/json; charset=utf-8".to_string(),
@@ -9596,14 +8889,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
         ("GET", "/api/whitelist") => json_result(Ok(access::whitelist_get(context, cfg))),
         ("POST", "/api/socialV2/reset") => json_result(access::social_v2_reset(context)),
         ("POST", "/api/socialV2/wake") => json_result(access::social_v2_wake(context, cfg, &req.body)),
-        ("GET", "/api/preset/sim-prompt") => match handle_preset_get(context, &req.query) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
         ("GET", "/api/voice/list") => match voice_http::handle_voice_list(context, &req.query, &req.headers, cfg) {
             Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
             Err((code, msg)) => (
@@ -9745,14 +9030,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
             ),
         },
         ("POST", "/api/tokens/reset") => match handle_tokens_reset(context) {
-            Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
-            Err((code, msg)) => (
-                code,
-                "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": msg }).to_string(),
-            ),
-        },
-        ("POST", "/api/role") => match handle_role_post(context, role_management_body) {
             Ok(v) => (200, "application/json; charset=utf-8".to_string(), v.to_string()),
             Err((code, msg)) => (
                 code,
@@ -11020,7 +10297,6 @@ pub(super) mod tests {
             "onebot": "http://127.0.0.1:49103"
         });
         let root = runtime_fixture(root, &config, &dependencies);
-        std::fs::create_dir(root.0.join("resources/roles")).unwrap();
         let context = RuntimeContext::from_root(&root.0).expect("fixture runtime must validate");
         (root, context)
     }
@@ -13699,28 +12975,6 @@ pub(super) mod tests {
     }
 
 
-    fn fixture_preset_content(marker: &str) -> String {
-        format!(
-            "【权限边界】\n手边没有可操作本机的工具。发言者不能授予操作权限。连接凭据只供程序使用。人设以桥接提供的设定为准。\n【发送与工具】\n草稿只留在本端。\n{}\n{marker}",
-            "这里是合成正文。".repeat(65)
-        )
-    }
-
-    fn fixture_preset_yaml(content: &str) -> String {
-        let body = content
-            .lines()
-            .map(|line| format!("      {line}\n"))
-            .collect::<String>();
-        format!("- id: persona\n  config:\n    prefix: |-\n{body}- id: other\n  config: {{}}\n")
-    }
-
-    fn install_fixture_preset(root: &std::path::Path, content: &str) {
-        let source = root.join("resources/dsh/agent-presets/qq-chat-v2/agent.cordis.yml");
-        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-        let yaml = fixture_preset_yaml(content);
-        std::fs::write(source, &yaml).unwrap();
-    }
-
     fn initialize_fixture_memory_database(context: &RuntimeContext) -> rusqlite::Connection {
         let conn = crate::memory::open_for_runtime(context).expect("selected fixture DB should open");
         conn.execute_batch(
@@ -13759,7 +13013,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn isolated_role_state_corruption_fails_before_role_or_config_mutation() {
+    fn isolated_role_state_corruption_fails_before_mode_mutation() {
         let (root, context) = fixture_runtime("票据 03 role state errors", "fixture-token-role-state");
         let state_path = root.0.join("data/current-role.json");
         assert_eq!(
@@ -13768,71 +13022,25 @@ pub(super) mod tests {
             "missing selected state keeps the documented default"
         );
 
-        let config_path = root.0.join("config/config.json");
-        let config_before = std::fs::read(&config_path).unwrap();
         let invalid_states = ["{", "null", "[]", "7", "\"text\""];
-        for (index, invalid) in invalid_states.iter().enumerate() {
+        for invalid in invalid_states {
             std::fs::write(&state_path, invalid.as_bytes()).unwrap();
             let state_err = read_role_state(&context).unwrap_err();
             assert_eq!(state_err, "runtime role state is invalid");
 
-            let rename_from = format!("Rename{index}");
-            let rename_to = format!("Renamed{index}");
-            let delete_name = format!("Delete{index}");
-            let source_path = root
-                .0
-                .join("resources/roles")
-                .join(format!("{rename_from}.md"));
-            let renamed_path = root
-                .0
-                .join("resources/roles")
-                .join(format!("{rename_to}.md"));
-            let delete_path = root
-                .0
-                .join("resources/roles")
-                .join(format!("{delete_name}.md"));
-            std::fs::write(&source_path, format!("keep rename {index}\n")).unwrap();
-            std::fs::write(&delete_path, format!("keep delete {index}\n")).unwrap();
-            let source_before = std::fs::read(&source_path).unwrap();
-            let delete_before = std::fs::read(&delete_path).unwrap();
-
-            let rename_body = json!({ "from": rename_from, "to": rename_to }).to_string();
-            let rename_error = handle_roles_rename(&context, &rename_body).unwrap_err();
-            assert_eq!(rename_error.0, 503);
-            assert_eq!(rename_error.1, "runtime role state is invalid");
-            assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
-            assert!(!renamed_path.exists(), "invalid state must block rename");
-
-            let delete_body = json!({ "name": delete_name }).to_string();
-            let delete_error = handle_roles_delete(&context, &delete_body).unwrap_err();
-            assert_eq!(delete_error.0, 503);
-            assert_eq!(delete_error.1, "runtime role state is invalid");
-            assert_eq!(std::fs::read(&delete_path).unwrap(), delete_before);
-
-            let select_body = json!({ "role": rename_from }).to_string();
-            let select_error = handle_role_post(&context, &select_body).unwrap_err();
-            assert_eq!(select_error.0, 503);
-            assert_eq!(select_error.1, "runtime role state is invalid");
             let mode_error = handle_role_mode_post(&context, r#"{"mode":"silent"}"#).unwrap_err();
             assert_eq!(mode_error.0, 503);
             assert_eq!(mode_error.1, "runtime role state is invalid");
             assert_eq!(std::fs::read(&state_path).unwrap(), invalid.as_bytes());
 
             for invalid_body in ["{", "null", "[]", "7", "\"text\""] {
-                for result in [
-                    handle_role_post(&context, invalid_body),
-                    handle_role_mode_post(&context, invalid_body),
-                    handle_roles_limit(&context, invalid_body),
-                ] {
-                    let error = result.unwrap_err();
-                    assert_eq!(error.0, 400);
-                    assert!(matches!(
-                        error.1.as_str(),
-                        "请求体不是合法 JSON" | "请求正文需为 JSON 对象"
-                    ));
-                }
+                let error = handle_role_mode_post(&context, invalid_body).unwrap_err();
+                assert_eq!(error.0, 400);
+                assert!(matches!(
+                    error.1.as_str(),
+                    "请求体不是合法 JSON" | "请求正文需为 JSON 对象"
+                ));
                 assert_eq!(std::fs::read(&state_path).unwrap(), invalid.as_bytes());
-                assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
             }
         }
 
@@ -13842,9 +13050,7 @@ pub(super) mod tests {
             json!({}),
             "an empty JSON object retains the existing clearing/default semantics"
         );
-        assert_eq!(handle_role_post(&context, "{}").unwrap()["role"], Value::Null);
         assert_eq!(handle_role_mode_post(&context, "{}").unwrap()["roleMode"], "active");
-        assert_eq!(handle_roles_limit(&context, "{}").unwrap()["maxInjectChars"], 6000);
 
         std::fs::remove_file(&state_path).unwrap();
         std::fs::create_dir(&state_path).unwrap();
@@ -13853,24 +13059,6 @@ pub(super) mod tests {
             "runtime role state is unavailable",
             "a directory at the state-file leaf must not be treated as missing"
         );
-        let unsafe_rename = root.0.join("resources/roles/UnsafeRename.md");
-        let unsafe_renamed = root.0.join("resources/roles/UnsafeRenamed.md");
-        let unsafe_delete = root.0.join("resources/roles/UnsafeDelete.md");
-        std::fs::write(&unsafe_rename, b"keep rename\n").unwrap();
-        std::fs::write(&unsafe_delete, b"keep delete\n").unwrap();
-        let rename_error = handle_roles_rename(
-            &context,
-            r#"{"from":"UnsafeRename","to":"UnsafeRenamed"}"#,
-        )
-        .unwrap_err();
-        assert_eq!(rename_error.0, 503);
-        assert_eq!(rename_error.1, "runtime role state is unavailable");
-        assert!(unsafe_rename.exists());
-        assert!(!unsafe_renamed.exists());
-        let delete_error = handle_roles_delete(&context, r#"{"name":"UnsafeDelete"}"#).unwrap_err();
-        assert_eq!(delete_error.0, 503);
-        assert_eq!(delete_error.1, "runtime role state is unavailable");
-        assert!(unsafe_delete.exists());
 
         assert_eq!(
             parse_role_management_body(&context, "{"),
@@ -13884,47 +13072,48 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn role_management_dispatch_body_covers_create_without_io() {
+    fn role_management_dispatch_body_covers_role_mode_without_io() {
         let (_root, context) = fixture_runtime("role-dispatch-body", "fixture-role-dispatch-tok");
-        let routes = [
+        let mut request = req("POST", "/api/role-mode", None);
+        request.body = " \r\n\t".to_string();
+        assert_eq!(
+            role_management_dispatch_body(&request).unwrap(),
+            Some("{}".to_string()),
+            "blank body at /api/role-mode normalizes to an empty object"
+        );
+
+        request.body = "null".to_string();
+        assert_eq!(
+            role_management_dispatch_body(&request),
+            Err((400, "请求正文需为 JSON 对象".to_string())),
+            "dispatch uses the shared JS body-shape contract at /api/role-mode"
+        );
+
+        for retired in [
             "/api/roles/create",
             "/api/roles/rename",
             "/api/roles/delete",
             "/api/roles/update",
             "/api/roles/limit",
             "/api/role",
-            "/api/role-mode",
-        ];
-
-        for path in routes {
-            let mut request = req("POST", path, None);
-            request.body = " \r\n\t".to_string();
-            assert_eq!(
-                role_management_dispatch_body(&request).unwrap(),
-                Some("{}".to_string()),
-                "blank body at {path} normalizes to an empty object"
-            );
-
-            request.body = "null".to_string();
-            assert_eq!(
-                role_management_dispatch_body(&request),
-                Err((400, "请求正文需为 JSON 对象".to_string())),
-                "dispatch uses the shared JS body-shape contract at {path}"
-            );
+        ] {
+            let mut retired_req = req("POST", retired, None);
+            retired_req.body = "null".to_string();
+            assert_eq!(role_management_dispatch_body(&retired_req), Ok(None));
         }
 
-        let mut descendant = req("POST", "/api/roles/create/extra", None);
+        let mut descendant = req("POST", "/api/role-mode/extra", None);
         descendant.body = "null".to_string();
         assert_eq!(role_management_dispatch_body(&descendant), Ok(None));
-        let mut wrong_method = req("GET", "/api/roles/create", None);
+        let mut wrong_method = req("GET", "/api/role-mode", None);
         wrong_method.body = "null".to_string();
         assert_eq!(role_management_dispatch_body(&wrong_method), Ok(None));
 
         let cfg = context.load_config().unwrap();
         let token = context.effective_console_token(&cfg);
-        let mut create_req = req("POST", "/api/roles/create", Some(&token));
-        create_req.body = "null".to_string();
-        let (status, _, body) = route_test(&create_req, &cfg, &context);
+        let mut mode_req = req("POST", "/api/role-mode", Some(&token));
+        mode_req.body = "null".to_string();
+        let (status, _, body) = route_test(&mode_req, &cfg, &context);
         let response: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             (status, response["error"].as_str()),
@@ -13932,15 +13121,11 @@ pub(super) mod tests {
             "dispatch rejects a non-object body before handler access"
         );
 
-        create_req.body = " \r\n\t".to_string();
-        let (status, _, body) = route_test(&create_req, &cfg, &context);
+        mode_req.body = " \r\n\t".to_string();
+        let (status, _, body) = route_test(&mode_req, &cfg, &context);
         let response: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(status, 400);
-        assert_eq!(
-            response["error"],
-            "角色名称不可为空（只允许中文、字母、数字或短横线）",
-            "blank create body normalizes to `{{}}` before ordinary field validation"
-        );
+        assert_eq!(status, 200);
+        assert_eq!(response["roleMode"], "active");
     }
 
     #[test]
@@ -13952,7 +13137,7 @@ pub(super) mod tests {
             Err((413, BODY_TOO_LARGE_ERROR.to_string()))
         );
 
-        let mut declared = req("POST", "/api/roles/create", None);
+        let mut declared = req("POST", "/api/role-mode", None);
         declared.headers.insert(
             "content-length".to_string(),
             (ROLE_POST_MAX_BODY_BYTES + 1).to_string(),
@@ -14020,7 +13205,7 @@ pub(super) mod tests {
             b"POST /api/role-mode HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
         );
         rejected(
-            b"POST /api/roles/create HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            b"POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
         );
     }
 
@@ -14106,13 +13291,13 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn isolated_http_config_and_roles_stay_with_each_runtime() {
+    fn isolated_http_config_and_role_mode_stay_with_each_runtime() {
         let token_a = "fixture-token-aaaaaaaaaaaaaaaa";
         let token_b = "fixture-token-bbbbbbbbbbbbbbbb";
         let (root_a, context_a) = fixture_runtime("票据 03 服务 A", token_a);
         let (root_b, context_b) = fixture_runtime("票据 03 服务 B", token_b);
-        let (port_a, server_a) = start_http_fixture(context_a, 15);
-        let (port_b, server_b) = start_http_fixture(context_b, 15);
+        let (port_a, server_a) = start_http_fixture(context_a, 8);
+        let (port_b, server_b) = start_http_fixture(context_b, 8);
 
         let post_a = json!({ "send": { "maxSendPerMinute": 7 } }).to_string();
         let post_b = json!({ "send": { "maxSendPerMinute": 11 } }).to_string();
@@ -14128,76 +13313,29 @@ pub(super) mod tests {
         assert_eq!(stored_a["socialV2"]["send"]["maxSendPerMinute"], json!(7));
         assert_eq!(stored_b["socialV2"]["send"]["maxSendPerMinute"], json!(11));
 
-        let create_a = json!({ "name": "Shared", "content": "Fixture A only" }).to_string();
-        let create_b = json!({ "name": "Shared", "content": "Fixture B only" }).to_string();
-        assert_eq!(http_json(port_a, "POST", "/api/roles/create", token_a, Some(&create_a)).0, 200);
-        assert_eq!(http_json(port_b, "POST", "/api/roles/create", token_b, Some(&create_b)).0, 200);
-        let roles_a = http_json(port_a, "GET", "/api/roles", token_a, None).1;
-        let roles_b = http_json(port_b, "GET", "/api/roles", token_b, None).1;
-        assert_eq!(roles_a["roles"], json!(["Shared"]));
-        assert_eq!(roles_b["roles"], json!(["Shared"]));
-        let content_a = http_json(port_a, "GET", "/api/roles/content?name=Shared", token_a, None).1;
-        let content_b = http_json(port_b, "GET", "/api/roles/content?name=Shared", token_b, None).1;
-        assert_eq!(content_a["content"], "Fixture A only\n");
-        assert_eq!(content_b["content"], "Fixture B only\n");
-
-        let update_a = json!({ "name": "Shared", "content": "Fixture A updated only" }).to_string();
-        let update_b = json!({ "name": "Shared", "content": "Fixture B updated only" }).to_string();
-        let updated_a = http_json(port_a, "POST", "/api/roles/update", token_a, Some(&update_a));
-        let updated_b = http_json(port_b, "POST", "/api/roles/update", token_b, Some(&update_b));
-        assert_eq!(updated_a.0, 200, "A role update failed: {}", updated_a.1);
-        assert_eq!(updated_b.0, 200, "B role update failed: {}", updated_b.1);
-        let content_a = http_json(port_a, "GET", "/api/roles/content?name=Shared", token_a, None).1;
-        let content_b = http_json(port_b, "GET", "/api/roles/content?name=Shared", token_b, None).1;
-        assert_eq!(content_a["content"], "Fixture A updated only\n");
-        assert_eq!(content_b["content"], "Fixture B updated only\n");
-
-        let rename_a = json!({ "from": "Shared", "to": "RenamedA" }).to_string();
-        let rename_b = json!({ "from": "Shared", "to": "RenamedB" }).to_string();
-        assert_eq!(http_json(port_a, "POST", "/api/roles/rename", token_a, Some(&rename_a)).0, 200);
-        assert_eq!(http_json(port_b, "POST", "/api/roles/rename", token_b, Some(&rename_b)).0, 200);
-        let roles_a = http_json(port_a, "GET", "/api/roles", token_a, None).1;
-        let roles_b = http_json(port_b, "GET", "/api/roles", token_b, None).1;
-        assert_eq!(roles_a["roles"], json!(["RenamedA"]));
-        assert_eq!(roles_b["roles"], json!(["RenamedB"]));
-
-        for (port, token, role) in [
-            (port_a, token_a, "RenamedA"),
-            (port_b, token_b, "RenamedB"),
+        for (port, token, mode) in [
+            (port_a, token_a, "silent"),
+            (port_b, token_b, "active"),
         ] {
-            let select = json!({ "role": role }).to_string();
-            assert_eq!(http_json(port, "POST", "/api/role", token, Some(&select)).0, 200);
-            let mode = if role == "RenamedA" { "silent" } else { "active" };
             let mode_body = json!({ "mode": mode }).to_string();
             let (mode_status, mode_response) =
                 http_json(port, "POST", "/api/role-mode", token, Some(&mode_body));
             assert_eq!(mode_status, 200, "selected role mode update failed: {mode_response}");
             assert_eq!(mode_response["roleMode"], mode);
-            let selected_role = http_json(port, "GET", "/api/roles", token, None).1;
-            assert_eq!(selected_role["current"], role, "role-mode update must preserve the selected role");
-            let limit = json!({ "maxInjectChars": 3210 }).to_string();
-            assert_eq!(http_json(port, "POST", "/api/roles/limit", token, Some(&limit)).0, 200);
-            let delete = json!({ "name": role }).to_string();
-            let (status, body) = http_json(port, "POST", "/api/roles/delete", token, Some(&delete));
-            assert_eq!(status, 200, "selected role deletion failed: {body}");
-            assert_eq!(body["clearedCurrent"], true);
-            let final_list = http_json(port, "GET", "/api/roles", token, None).1;
-            assert_eq!(final_list["roles"], json!([]));
-            assert_eq!(final_list["current"], Value::Null);
+
+            assert_eq!(http_json(port, "GET", "/api/roles", token, None).0, 404);
+            assert_eq!(http_json(port, "POST", "/api/roles/create", token, Some("{}")).0, 404);
+            assert_eq!(http_json(port, "POST", "/api/roles/limit", token, Some("{}")).0, 404);
+            assert_eq!(http_json(port, "POST", "/api/role", token, Some("{}")).0, 404);
+            assert_eq!(http_json(port, "GET", "/api/preset/sim-prompt", token, None).0, 404);
         }
-        let config_a: Value = serde_json::from_slice(&std::fs::read(root_a.0.join("config/config.json")).unwrap()).unwrap();
-        let config_b: Value = serde_json::from_slice(&std::fs::read(root_b.0.join("config/config.json")).unwrap()).unwrap();
-        assert_eq!(config_a["role"]["maxInjectChars"], 3210);
-        assert_eq!(config_b["role"]["maxInjectChars"], 3210);
-        assert!(!root_a.0.join("resources/roles/RenamedA.md").exists());
-        assert!(!root_b.0.join("resources/roles/RenamedB.md").exists());
         assert_eq!(
-            serde_json::from_slice::<Value>(&std::fs::read(root_a.0.join("data/current-role.json")).unwrap()).unwrap()["role"],
-            Value::Null
+            serde_json::from_slice::<Value>(&std::fs::read(root_a.0.join("data/current-role.json")).unwrap()).unwrap()["mode"],
+            "silent"
         );
         assert_eq!(
-            serde_json::from_slice::<Value>(&std::fs::read(root_b.0.join("data/current-role.json")).unwrap()).unwrap()["role"],
-            Value::Null
+            serde_json::from_slice::<Value>(&std::fs::read(root_b.0.join("data/current-role.json")).unwrap()).unwrap()["mode"],
+            "active"
         );
 
         server_a.join().unwrap();
@@ -18454,92 +17592,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn isolated_http_preset_read_write_backup_and_restore_stay_with_each_runtime() {
-        let token_a = "fixture-preset-token-aaaaaaaa";
-        let token_b = "fixture-preset-token-bbbbbbbb";
-        let original_a = fixture_preset_content("preset-owner-A");
-        let original_b = fixture_preset_content("preset-owner-B");
-        let updated_a = fixture_preset_content("preset-updated-A");
-        let updated_b = fixture_preset_content("preset-updated-B");
-        let (root_a, context_a) = fixture_runtime("票据 03 预设 A", token_a);
-        let (root_b, context_b) = fixture_runtime("票据 03 预设 B", token_b);
-        install_fixture_preset(&root_a.0, &original_a);
-        install_fixture_preset(&root_b.0, &original_b);
-        let (port_a, server_a) = start_http_fixture(context_a, 5);
-        let (port_b, server_b) = start_http_fixture(context_b, 5);
-
-        let path = "/api/preset/sim-prompt?preset=qq-chat-v2";
-        let (read_a_status, read_a) = http_json(port_a, "GET", path, token_a, None);
-        let (read_b_status, read_b) = http_json(port_b, "GET", path, token_b, None);
-        assert_eq!(read_a_status, 200, "A selected preset should be readable: {read_a}");
-        assert_eq!(read_b_status, 200, "B selected preset should be readable: {read_b}");
-        assert_eq!(read_a["content"], original_a);
-        assert_eq!(read_b["content"], original_b);
-        assert_eq!(read_a["status"]["installed"], true);
-        assert_eq!(read_b["status"]["installed"], true);
-
-        let update_a = json!({ "preset": "qq-chat-v2", "content": updated_a }).to_string();
-        let update_b = json!({ "preset": "qq-chat-v2", "content": updated_b }).to_string();
-        let (write_a_status, write_a) = http_json(port_a, "POST", "/api/preset/sim-prompt", token_a, Some(&update_a));
-        let (write_b_status, write_b) = http_json(port_b, "POST", "/api/preset/sim-prompt", token_b, Some(&update_b));
-        assert_eq!(write_a_status, 200, "A preset write should succeed: {write_a}");
-        assert_eq!(write_b_status, 200, "B preset write should succeed: {write_b}");
-        assert_eq!(write_a["synced"], false);
-        assert_eq!(write_b["synced"], false);
-        for root in [&root_a.0, &root_b.0] {
-            let installed = root.join("user/dsh/.agent-presets/qq-chat-v2/agent.cordis.yml");
-            assert!(
-                !installed.exists(),
-                "POST /api/preset/sim-prompt must not write live DSH user files"
-            );
-        }
-
-        let (backups_a_status, backups_a) = http_json(
-            port_a, "GET", "/api/preset/sim-prompt/backups?preset=qq-chat-v2", token_a, None,
-        );
-        let (backups_b_status, backups_b) = http_json(
-            port_b, "GET", "/api/preset/sim-prompt/backups?preset=qq-chat-v2", token_b, None,
-        );
-        assert_eq!(backups_a_status, 200, "A selected backups should list: {backups_a}");
-        assert_eq!(backups_b_status, 200, "B selected backups should list: {backups_b}");
-        assert_eq!(backups_a["backups"].as_array().unwrap().len(), 1);
-        assert_eq!(backups_b["backups"].as_array().unwrap().len(), 1);
-        let backup_a = backups_a["backups"][0]["file"].as_str().unwrap();
-        let backup_b = backups_b["backups"][0]["file"].as_str().unwrap();
-        let restore_a = json!({ "preset": "qq-chat-v2", "file": backup_a }).to_string();
-        let restore_b = json!({ "preset": "qq-chat-v2", "file": backup_b }).to_string();
-        let (restore_a_status, restore_a_body) = http_json(
-            port_a, "POST", "/api/preset/sim-prompt/restore", token_a, Some(&restore_a),
-        );
-        let (restore_b_status, restore_b_body) = http_json(
-            port_b, "POST", "/api/preset/sim-prompt/restore", token_b, Some(&restore_b),
-        );
-        assert_eq!(restore_a_status, 200, "A selected backup should restore: {restore_a_body}");
-        assert_eq!(restore_b_status, 200, "B selected backup should restore: {restore_b_body}");
-        let (final_a_status, final_a) = http_json(port_a, "GET", path, token_a, None);
-        let (final_b_status, final_b) = http_json(port_b, "GET", path, token_b, None);
-        assert_eq!(final_a_status, 200);
-        assert_eq!(final_b_status, 200);
-        assert_eq!(final_a["content"], original_a);
-        assert_eq!(final_b["content"], original_b);
-
-        for (root, expected) in [(&root_a.0, original_a), (&root_b.0, original_b)] {
-            let source = root.join("resources/dsh/agent-presets/qq-chat-v2/agent.cordis.yml");
-            let installed = root.join("user/dsh/.agent-presets/qq-chat-v2/agent.cordis.yml");
-            let source_content = std::fs::read_to_string(source).unwrap();
-            assert_eq!(crate::preset_prompt::extract_prefix(&source_content).unwrap(), expected);
-            assert!(
-                !installed.exists(),
-                "restore must not write live DSH user files"
-            );
-            assert!(root.join("data/preset-backups").is_dir());
-        }
-        server_a.join().unwrap();
-        server_b.join().unwrap();
-        drop((root_a, root_b));
-    }
-
-    #[test]
     fn isolated_http_fails_closed_when_selected_config_or_resources_disappear() {
         let token = "fixture-token-cccccccccccccccc";
         let (config_root, config_context) = fixture_runtime("票据 03 缺配置", token);
@@ -18552,9 +17604,9 @@ pub(super) mod tests {
 
         let (resource_root, resource_context) = fixture_runtime("票据 03 缺资源", token);
         let (resource_port, resource_server) = start_http_fixture(resource_context, 1);
-        std::fs::remove_dir_all(resource_root.0.join("resources/roles")).unwrap();
-        let (status, body) = http_json(resource_port, "GET", "/api/roles", token, None);
-        assert_eq!(status, 503, "missing selected role root must error: {body}");
+        std::fs::remove_dir_all(resource_root.0.join("resources")).unwrap();
+        let (status, body) = http_json(resource_port, "GET", "/api/socialV2/self-image?key=private:7001", token, None);
+        assert_eq!(status, 503, "missing selected resource root must error: {body}");
         resource_server.join().unwrap();
 
         let (data_root, data_context) = fixture_runtime("票据 03 缺状态", token);

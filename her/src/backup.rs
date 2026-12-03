@@ -1408,7 +1408,7 @@ pub(crate) fn runtime_inventory(
         }
         Ok(())
     }
-    for (name, recursive) in [("roles", false), ("patches", true), ("docs", true)] {
+    for (name, recursive) in [("patches", true), ("docs", true)] {
         tree(context, name, recursive, &mut files, check)?;
     }
     let readme = context.resolve_path(
@@ -2476,7 +2476,6 @@ mod tests {
                 "manifest.json",
                 "memory.db",
                 "patches/nested/fix.txt",
-                "roles/main.md",
                 "state/social-v2.json",
                 "说明.md"
             ]

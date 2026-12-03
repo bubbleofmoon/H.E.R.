@@ -75,9 +75,65 @@ pub fn format_duration(seconds: f64) -> String {
     }
 }
 
+fn is_han(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF)
+}
+
+const HAN_ORDER: &str = include_str!("role_han_order.txt");
+
+fn han_rank(c: char) -> u32 {
+    static RANKS: std::sync::OnceLock<HashMap<char, u32>> = std::sync::OnceLock::new();
+    let ranks = RANKS.get_or_init(|| HAN_ORDER.chars().enumerate().map(|(i, c)| (c, i as u32)).collect());
+    ranks.get(&c).copied().unwrap_or(c as u32)
+}
+
+fn han_group_key(s: &str) -> Vec<(u8, u32)> {
+    s.chars()
+        .map(|c| {
+            if is_han(c) {
+                (2, han_rank(c))
+            } else if c.is_alphabetic() {
+                (3, c.to_lowercase().next().unwrap_or(c) as u32)
+            } else if c.is_numeric() {
+                (1, c as u32)
+            } else {
+                (0, c as u32)
+            }
+        })
+        .collect()
+}
+
+fn latin_key(s: &str) -> Vec<(u8, char)> {
+    s.chars()
+        .map(|c| {
+            let class = if c.is_alphabetic() {
+                2
+            } else if c.is_numeric() {
+                1
+            } else {
+                0
+            };
+            (class, c.to_lowercase().next().unwrap_or(c))
+        })
+        .collect()
+}
+
 /// JS `a.localeCompare(b, 'zh-Hans-CN')` for library names: Han by pinyin first, then Latin.
 pub fn compare_names(a: &str, b: &str) -> std::cmp::Ordering {
-    crate::role::compare_names(a, b)
+    let (ha, hb) = (a.chars().next().is_some_and(is_han), b.chars().next().is_some_and(is_han));
+    if ha != hb {
+        return if ha { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+    }
+    if ha {
+        return han_group_key(a)
+            .cmp(&han_group_key(b))
+            // same letters: lowercase first, as ICU's tertiary level does
+            .then_with(|| b.cmp(a));
+    }
+    latin_key(a)
+        .cmp(&latin_key(b))
+        // same letters: lowercase first, as ICU's tertiary level does
+        .then_with(|| b.cmp(a))
 }
 
 /// Normalize `.`/`..` without touching the filesystem (Node `path.resolve`).
@@ -886,5 +942,24 @@ mod tests {
     fn silk_magic_detection() {
         assert!(looks_like_silk(b"#!SILK_V3") && looks_like_silk(b"\x02#!SILK_V3"));
         assert!(!looks_like_silk(b"\x03#!SILK_V3") && !looks_like_silk(b"#!SILK") && !looks_like_silk(b""));
+    }
+
+    #[test]
+    fn voice_names_sort_han_first_by_pinyin_then_latin_case_insensitively() {
+        let mut names = vec!["crlf", "Beta", "alpha", "新语音", "测试语音", "10x"];
+        names.sort_by(|a, b| compare_names(a, b));
+        assert_eq!(names, vec!["测试语音", "新语音", "10x", "alpha", "Beta", "crlf"]);
+    }
+
+    #[test]
+    fn han_names_follow_the_node_icu_zh_cn_order_on_every_platform() {
+        let expected = [
+            "阿", "啊", "艾", "爱", "白", "测 x", "测-x", "测1", "测试", "测试10", "测试2", "测试角色", "测a", "测A",
+            "龘", "二", "角色二", "角色一", "角色a", "角色B", "鲸", "李四", "龙", "哦", "三", "十", "王五", "小鲸", "小鲸鱼",
+            "新角色", "行", "一", "乙", "银行", "张三", "长", "长城", "赵六", "中", "重", "㐀",
+        ];
+        let mut names: Vec<&str> = expected.iter().rev().copied().collect();
+        names.sort_by(|a, b| compare_names(a, b));
+        assert_eq!(names, expected);
     }
 }

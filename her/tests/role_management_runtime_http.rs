@@ -521,20 +521,6 @@ fn selected_state(root: &Path) -> Value {
     .expect("parse selected current-role state")
 }
 
-fn assert_role_names(roles: &Value, expected: &[&str], current: Option<&str>) {
-    let names: Vec<&str> = roles["roles"]
-        .as_array()
-        .expect("role list is an array")
-        .iter()
-        .map(|name| name.as_str().expect("role name is a string"))
-        .collect();
-    assert_eq!(names.as_slice(), expected);
-    match current {
-        Some(role) => assert_eq!(roles["current"], role),
-        None => assert!(roles["current"].is_null()),
-    }
-}
-
 fn create_directory_reparse_point(link: &Path, target: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -584,7 +570,7 @@ impl Drop for DirectoryReparsePoint {
 }
 
 #[test]
-fn role_management_lifecycle_uses_each_selected_runtime_root() {
+fn role_mode_lifecycle_uses_each_selected_runtime_root() {
     let workspace = FixtureWorkspace::new();
     let root_a = workspace.root("selected role root A");
     let root_b = workspace.root("selected role root B");
@@ -597,292 +583,28 @@ fn role_management_lifecycle_uses_each_selected_runtime_root() {
     let config_a_initial = fs::read(&config_a_path).expect("snapshot A selected config");
     let config_b_initial = fs::read(&config_b_path).expect("snapshot B selected config");
 
-    // This is the path a raw `roles/../../outside.md` could reach if name sanitization or
-    // selected-area containment were bypassed. Keep it inside the synthetic runtime root but
-    // outside its `resources` area; no production path is involved.
-    let outside_sentinel = root_a.join("outside.md");
-    fs::write(&outside_sentinel, b"outside resource-area sentinel")
-        .expect("write synthetic outside-resource sentinel");
-    let outside_sentinel_before = fs::read(&outside_sentinel).expect("snapshot outside sentinel");
+    let stale_a = root_a.join("resources/roles/LegacyA.md");
+    let stale_b = root_b.join("resources/roles/LegacyB.md");
+    fs::write(&stale_a, b"A stale card\n").unwrap();
+    fs::write(&stale_b, b"B stale card\n").unwrap();
+    let state_a = root_a.join("data/current-role.json");
+    let state_b = root_b.join("data/current-role.json");
+    fs::write(&state_a, br#"{"role":"LegacyA","mode":"active"}"#).unwrap();
+    fs::write(&state_b, br#"{"role":"LegacyB","mode":"active"}"#).unwrap();
 
     let (port_a, port_b) = reserve_distinct_ports();
-    let mut console_a =
-        ConsoleProcess::start("role lifecycle root A", &root_a, port_a, &dsh_home_a);
-    let mut console_b =
-        ConsoleProcess::start("role lifecycle root B", &root_b, port_b, &dsh_home_b);
+    let mut console_a = ConsoleProcess::start("role-mode root A", &root_a, port_a, &dsh_home_a);
+    let mut console_b = ConsoleProcess::start("role-mode root B", &root_b, port_b, &dsh_home_b);
     assert_ne!(console_a.port, console_b.port);
 
-    let initial_a = "A original persona\nselected-root alpha";
-    let initial_b = "B original persona\nselected-root beta";
-    for (process, token, content, root, foreign_marker) in [
-        (
-            &console_a,
-            token_a,
-            initial_a,
-            &root_a,
-            "selected-root beta",
-        ),
-        (
-            &console_b,
-            token_b,
-            initial_b,
-            &root_b,
-            "selected-root alpha",
-        ),
-    ] {
-        let created = post_json(
-            process.port,
-            token,
-            "/api/roles/create",
-            &json!({ "name": "Shared", "content": content }),
-            200,
-        );
-        assert_eq!(created["ok"], true);
-        assert_eq!(created["role"], "Shared");
-        assert!(created["warnings"].is_array());
-        let role_file = root.join("resources/roles/Shared.md");
-        assert_eq!(
-            fs::read_to_string(&role_file).expect("read created selected role"),
-            format!("{content}\n")
-        );
-        assert!(!fs::read_to_string(role_file)
-            .unwrap()
-            .contains(foreign_marker));
-    }
-
-    let a_roles = get_json(port_a, token_a, "/api/roles", 200);
-    let b_roles = get_json(port_b, token_b, "/api/roles", 200);
-    assert_role_names(&a_roles, &["Shared"], None);
-    assert_role_names(&b_roles, &["Shared"], None);
-    assert_eq!(a_roles["limits"]["nameMax"], 40);
-    assert_eq!(a_roles["limits"]["contentMaxBytes"], 64 * 1024);
-
-    let content_a = get_json(port_a, token_a, "/api/roles/content?name=Shared", 200);
-    let content_b = get_json(port_b, token_b, "/api/roles/content?name=Shared", 200);
-    assert_eq!(content_a["name"], "Shared");
-    assert_eq!(content_a["content"], format!("{initial_a}\n"));
-    assert_eq!(content_b["name"], "Shared");
-    assert_eq!(content_b["content"], format!("{initial_b}\n"));
-    assert_eq!(content_a["bytes"], format!("{initial_a}\n").len());
-    assert_eq!(
-        content_a["chars"],
-        format!("{initial_a}\n").encode_utf16().count()
-    );
-
-    let wrong_console_token = get_json(port_a, token_b, "/api/roles/content?name=Shared", 401);
-    assert_eq!(wrong_console_token["ok"], false);
-    let wrong_create = post_json(
+    let wrong_mode = post_json(
         port_a,
         token_b,
-        "/api/roles/create",
-        &json!({ "name": "Unauthorized", "content": "must not be written" }),
+        "/api/role-mode",
+        &json!({ "mode": "silent" }),
         401,
     );
-    assert_eq!(wrong_create["ok"], false);
-    assert!(!root_a.join("resources/roles/Unauthorized.md").exists());
-
-    let empty_name = post_json(
-        port_a,
-        token_a,
-        "/api/roles/create",
-        &json!({ "name": "***", "content": "invalid name" }),
-        400,
-    );
-    assert_eq!(
-        empty_name["error"],
-        "角色名称不可为空（只允许中文、字母、数字或短横线）"
-    );
-    let reserved_name = post_json(
-        port_a,
-        token_a,
-        "/api/roles/create",
-        &json!({ "name": "README", "content": "reserved name" }),
-        400,
-    );
-    assert_eq!(reserved_name["error"], "「README」是保留名称");
-    let device_name = post_json(
-        port_a,
-        token_a,
-        "/api/roles/create",
-        &json!({ "name": "CON", "content": "device name" }),
-        400,
-    );
-    assert_eq!(
-        device_name["error"],
-        "「CON」命中系统保留设备名，请改用其他名称"
-    );
-    assert!(!root_a.join("resources/roles/README.md").exists());
-    assert!(!root_a.join("resources/roles/CON.md").exists());
-
-    let duplicate = post_json(
-        port_a,
-        token_a,
-        "/api/roles/create",
-        &json!({ "name": "Shared", "content": "must not replace A" }),
-        400,
-    );
-    assert_eq!(duplicate["error"], "人格「Shared」已存在");
-    assert_eq!(
-        fs::read_to_string(root_a.join("resources/roles/Shared.md")).unwrap(),
-        format!("{initial_a}\n")
-    );
-
-    let sanitized_create = post_json(
-        port_a,
-        token_a,
-        "/api/roles/create",
-        &json!({ "name": "../../outside", "content": "sanitized safe basename" }),
-        200,
-    );
-    assert_eq!(sanitized_create["role"], "outside");
-    assert_eq!(
-        fs::read_to_string(root_a.join("resources/roles/outside.md")).unwrap(),
-        "sanitized safe basename\n"
-    );
-    assert_eq!(
-        fs::read(&outside_sentinel).expect("outside sentinel survives sanitized create"),
-        outside_sentinel_before
-    );
-    let sanitized_read = get_json(
-        port_a,
-        token_a,
-        "/api/roles/content?name=../../outside",
-        200,
-    );
-    assert_eq!(sanitized_read["name"], "outside");
-    assert_eq!(sanitized_read["content"], "sanitized safe basename\n");
-
-    let missing_role = get_json(port_a, token_a, "/api/roles/content?name=Missing", 404);
-    assert_eq!(missing_role["error"], "人格「Missing」不存在");
-    let sanitized_missing = get_json(port_a, token_a, "/api/roles/content?name=../../absent", 404);
-    assert_eq!(sanitized_missing["error"], "人格「absent」不存在");
-    let invalid_read_name = get_json(port_a, token_a, "/api/roles/content?name=README", 400);
-    assert_eq!(invalid_read_name["error"], "「README」是保留名称");
-
-    let updated_a = "A revised persona\n中文 and 😀";
-    let updated_b = "B revised persona\n另一组选定根";
-    for (process, token, content) in [
-        (&console_a, token_a, updated_a),
-        (&console_b, token_b, updated_b),
-    ] {
-        let updated = post_json(
-            process.port,
-            token,
-            "/api/roles/update",
-            &json!({ "name": "Shared", "content": content }),
-            200,
-        );
-        assert_eq!(updated["ok"], true);
-        assert_eq!(updated["role"], "Shared");
-        assert_eq!(updated["chars"], content.encode_utf16().count());
-        assert!(updated["warnings"].is_array());
-    }
-    assert_eq!(
-        fs::read_to_string(root_a.join("resources/roles/Shared.md")).unwrap(),
-        format!("{updated_a}\n")
-    );
-    assert_eq!(
-        fs::read_to_string(root_b.join("resources/roles/Shared.md")).unwrap(),
-        format!("{updated_b}\n")
-    );
-    let after_update_a = get_json(port_a, token_a, "/api/roles/content?name=Shared", 200);
-    let after_update_b = get_json(port_b, token_b, "/api/roles/content?name=Shared", 200);
-    assert_eq!(after_update_a["content"], format!("{updated_a}\n"));
-    assert_eq!(after_update_b["content"], format!("{updated_b}\n"));
-    assert!(!after_update_a["content"]
-        .as_str()
-        .unwrap()
-        .contains("另一组选定根"));
-    assert!(!after_update_b["content"]
-        .as_str()
-        .unwrap()
-        .contains("A revised persona"));
-
-    let wrong_update = post_json(
-        port_a,
-        token_b,
-        "/api/roles/update",
-        &json!({ "name": "Shared", "content": "unauthorized overwrite" }),
-        401,
-    );
-    assert_eq!(wrong_update["ok"], false);
-    let nonexistent_update = post_json(
-        port_a,
-        token_a,
-        "/api/roles/update",
-        &json!({ "name": "Absent", "content": "must not create" }),
-        404,
-    );
-    assert_eq!(nonexistent_update["error"], "人格「Absent」不存在");
-    let sanitized_update_missing = post_json(
-        port_a,
-        token_a,
-        "/api/roles/update",
-        &json!({ "name": "../../absent", "content": "outside must not change" }),
-        404,
-    );
-    assert_eq!(sanitized_update_missing["error"], "人格「absent」不存在");
-    assert_eq!(
-        fs::read(&outside_sentinel).expect("outside sentinel survives sanitized update"),
-        outside_sentinel_before
-    );
-    assert_eq!(
-        fs::read_to_string(root_a.join("resources/roles/outside.md")).unwrap(),
-        "sanitized safe basename\n"
-    );
-
-    let invalid_update_content = post_json(
-        port_a,
-        token_a,
-        "/api/roles/update",
-        &json!({ "name": "Shared", "content": "   " }),
-        400,
-    );
-    assert_eq!(invalid_update_content["error"], "角色设定正文不可为空");
-
-    let rename_duplicate = post_json(
-        port_a,
-        token_a,
-        "/api/roles/rename",
-        &json!({ "from": "Shared", "to": "outside" }),
-        400,
-    );
-    assert_eq!(rename_duplicate["error"], "人格「outside」已存在");
-    let rename_missing = post_json(
-        port_b,
-        token_b,
-        "/api/roles/rename",
-        &json!({ "from": "Absent", "to": "RenamedB" }),
-        404,
-    );
-    assert_eq!(rename_missing["error"], "人格「Absent」不存在");
-    let rename_invalid = post_json(
-        port_a,
-        token_a,
-        "/api/roles/rename",
-        &json!({ "from": "Shared", "to": "***" }),
-        400,
-    );
-    assert_eq!(
-        rename_invalid["error"],
-        "角色名称不可为空（只允许中文、字母、数字或短横线）"
-    );
-
-    let select_missing = post_json(
-        port_a,
-        token_a,
-        "/api/role",
-        &json!({ "role": "Missing" }),
-        400,
-    );
-    assert_eq!(
-        select_missing["error"],
-        "找不到名为「Missing」的人格卡（roles 目录下查无对应文稿）"
-    );
-    assert!(
-        !root_a.join("data/current-role.json").exists(),
-        "failed selection must not create or alter role state"
-    );
+    assert_eq!(wrong_mode["ok"], false);
 
     let mode_a = post_json(
         port_a,
@@ -892,31 +614,15 @@ fn role_management_lifecycle_uses_each_selected_runtime_root() {
         200,
     );
     assert_eq!(mode_a, json!({ "ok": true, "roleMode": "silent" }));
-    let select_a = post_json(
-        port_a,
-        token_a,
-        "/api/role",
-        &json!({ "role": "Shared" }),
-        200,
-    );
-    assert_eq!(select_a["role"], "Shared");
     assert_eq!(
         selected_state(&root_a),
-        json!({ "role": "Shared", "mode": "silent" })
+        json!({ "role": "LegacyA", "mode": "silent" })
     );
-
-    let select_b = post_json(
-        port_b,
-        token_b,
-        "/api/role",
-        &json!({ "role": "Shared" }),
-        200,
-    );
-    assert_eq!(select_b["role"], "Shared");
     assert_eq!(
         selected_state(&root_b),
-        json!({ "role": "Shared", "mode": "active" })
+        json!({ "role": "LegacyB", "mode": "active" })
     );
+
     let mode_b_silent = post_json(
         port_b,
         token_b,
@@ -925,21 +631,11 @@ fn role_management_lifecycle_uses_each_selected_runtime_root() {
         200,
     );
     assert_eq!(mode_b_silent, json!({ "ok": true, "roleMode": "silent" }));
-    assert_role_names(
-        &get_json(port_b, token_b, "/api/roles", 200),
-        &["Shared"],
-        Some("Shared"),
-    );
     let mode_b_active_response =
         http_request_raw_body(port_b, "POST", "/api/role-mode", Some(token_b), "")
             .expect("POST /api/role-mode blank-body request must reach selected console");
     let mode_b_active = expect_json(mode_b_active_response, 200, "blank POST /api/role-mode");
     assert_eq!(mode_b_active, json!({ "ok": true, "roleMode": "active" }));
-    assert_role_names(
-        &get_json(port_b, token_b, "/api/roles", 200),
-        &["Shared"],
-        Some("Shared"),
-    );
     let mode_b_unsupported_value = post_json(
         port_b,
         token_b,
@@ -951,203 +647,14 @@ fn role_management_lifecycle_uses_each_selected_runtime_root() {
         mode_b_unsupported_value,
         json!({ "ok": true, "roleMode": "active" })
     );
-    assert_role_names(
-        &get_json(port_b, token_b, "/api/roles", 200),
-        &["Shared"],
-        Some("Shared"),
-    );
-    assert_eq!(
-        selected_state(&root_a),
-        json!({ "role": "Shared", "mode": "silent" })
-    );
     assert_eq!(
         selected_state(&root_b),
-        json!({ "role": "Shared", "mode": "active" })
+        json!({ "role": "LegacyB", "mode": "active" })
     );
     assert_eq!(fs::read(&config_a_path).unwrap(), config_a_initial);
     assert_eq!(fs::read(&config_b_path).unwrap(), config_b_initial);
-
-    for (process, token, from, to, mode) in [
-        (&console_a, token_a, "Shared", "RenamedA", "silent"),
-        (&console_b, token_b, "Shared", "RenamedB", "active"),
-    ] {
-        let renamed = post_json(
-            process.port,
-            token,
-            "/api/roles/rename",
-            &json!({ "from": from, "to": to }),
-            200,
-        );
-        assert_eq!(renamed["ok"], true);
-        assert_eq!(renamed["role"], to);
-        assert_eq!(renamed["renamed"], true);
-        assert_eq!(renamed["currentFollowed"], true);
-        assert_eq!(
-            selected_state(if to == "RenamedA" { &root_a } else { &root_b }),
-            json!({ "role": to, "mode": mode })
-        );
-    }
-    assert!(!root_a.join("resources/roles/Shared.md").exists());
-    assert!(!root_b.join("resources/roles/Shared.md").exists());
-    assert_eq!(
-        fs::read_to_string(root_a.join("resources/roles/RenamedA.md")).unwrap(),
-        format!("{updated_a}\n")
-    );
-    assert_eq!(
-        fs::read_to_string(root_b.join("resources/roles/RenamedB.md")).unwrap(),
-        format!("{updated_b}\n")
-    );
-    assert_role_names(
-        &get_json(port_a, token_a, "/api/roles", 200),
-        // Frozen JS `localeCompare('zh-CN')` order: case-insensitive, so "outside" precedes "RenamedA".
-        &["outside", "RenamedA"],
-        Some("RenamedA"),
-    );
-    assert_role_names(
-        &get_json(port_b, token_b, "/api/roles", 200),
-        &["RenamedB"],
-        Some("RenamedB"),
-    );
-
-    let clear_selection = post_json(port_a, token_a, "/api/role", &json!({}), 200);
-    assert_eq!(clear_selection["ok"], true);
-    assert!(clear_selection["role"].is_null());
-    assert_eq!(
-        selected_state(&root_a),
-        json!({ "role": null, "mode": "silent" })
-    );
-    let reselect_a = post_json(
-        port_a,
-        token_a,
-        "/api/role",
-        &json!({ "role": "RenamedA" }),
-        200,
-    );
-    assert_eq!(reselect_a["role"], "RenamedA");
-    assert_eq!(
-        selected_state(&root_a),
-        json!({ "role": "RenamedA", "mode": "silent" })
-    );
-
-    let limit_a = post_json(
-        port_a,
-        token_a,
-        "/api/roles/limit",
-        &json!({ "maxInjectChars": 500 }),
-        200,
-    );
-    assert_eq!(limit_a["ok"], true);
-    assert_eq!(limit_a["maxInjectChars"], 1000);
-    assert_eq!(limit_a["limits"]["injectMaxChars"], 1000);
-    assert_eq!(fs::read(&config_b_path).unwrap(), config_b_initial);
-    let config_a_after_limit: Value = serde_json::from_slice(&fs::read(&config_a_path).unwrap())
-        .expect("parse A config after role limit update");
-    assert_eq!(config_a_after_limit["role"]["maxInjectChars"], 1000);
-    assert_eq!(config_a_after_limit["role"]["profile"], "profile-config-a");
-    assert_eq!(config_a_after_limit["configMarker"], "config-a");
-    assert_eq!(config_a_after_limit["consoleToken"], token_a);
-
-    let limit_a_default = post_json(port_a, token_a, "/api/roles/limit", &json!({}), 200);
-    assert_eq!(limit_a_default["maxInjectChars"], 6000);
-    assert_eq!(limit_a_default["limits"]["injectMaxChars"], 6000);
-    let config_a_after_default_limit: Value =
-        serde_json::from_slice(&fs::read(&config_a_path).unwrap())
-            .expect("parse A config after default role limit update");
-    assert_eq!(config_a_after_default_limit["role"]["maxInjectChars"], 6000);
-    assert_eq!(
-        config_a_after_default_limit["role"]["profile"],
-        "profile-config-a"
-    );
-    assert_eq!(config_a_after_default_limit["configMarker"], "config-a");
-    assert_eq!(config_a_after_default_limit["consoleToken"], token_a);
-
-    let limit_b = post_json(
-        port_b,
-        token_b,
-        "/api/roles/limit",
-        &json!({ "maxInjectChars": 25000 }),
-        200,
-    );
-    assert_eq!(limit_b["maxInjectChars"], 20000);
-    assert_eq!(limit_b["limits"]["injectMaxChars"], 20000);
-    let config_b_after_limit: Value = serde_json::from_slice(&fs::read(&config_b_path).unwrap())
-        .expect("parse B config after role limit update");
-    assert_eq!(config_b_after_limit["role"]["maxInjectChars"], 20000);
-    assert_eq!(config_b_after_limit["role"]["profile"], "profile-config-b");
-    assert_eq!(config_b_after_limit["configMarker"], "config-b");
-    assert_eq!(config_b_after_limit["consoleToken"], token_b);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(&config_a_path).unwrap()).unwrap()["role"]
-            ["maxInjectChars"],
-        6000
-    );
-
-    let delete_missing = post_json(
-        port_a,
-        token_a,
-        "/api/roles/delete",
-        &json!({ "name": "Absent" }),
-        404,
-    );
-    assert_eq!(delete_missing["error"], "人格「Absent」不存在");
-    let delete_invalid = post_json(
-        port_a,
-        token_a,
-        "/api/roles/delete",
-        &json!({ "name": "README" }),
-        400,
-    );
-    assert_eq!(delete_invalid["error"], "「README」是保留名称");
-
-    let deleted_a = post_json(
-        port_a,
-        token_a,
-        "/api/roles/delete",
-        &json!({ "name": "RenamedA" }),
-        200,
-    );
-    assert_eq!(deleted_a["ok"], true);
-    assert_eq!(deleted_a["deleted"], "RenamedA");
-    assert_eq!(deleted_a["clearedCurrent"], true);
-    assert!(!root_a.join("resources/roles/RenamedA.md").exists());
-    assert_eq!(
-        selected_state(&root_a),
-        json!({ "role": null, "mode": "silent" })
-    );
-    assert_eq!(
-        selected_state(&root_b),
-        json!({ "role": "RenamedB", "mode": "active" })
-    );
-    assert!(root_b.join("resources/roles/RenamedB.md").exists());
-
-    fs::remove_dir_all(root_a.join("resources/roles"))
-        .expect("remove only A selected role-resource directory");
-    let missing_resource = get_json(port_a, token_a, "/api/roles", 503);
-    assert_eq!(missing_resource["ok"], false);
-    assert!(!missing_resource
-        .to_string()
-        .contains(&root_a.to_string_lossy().to_string()));
-    let b_after_a_missing = get_json(port_b, token_b, "/api/roles", 200);
-    assert_role_names(&b_after_a_missing, &["RenamedB"], Some("RenamedB"));
-
-    let deleted_b = post_json(
-        port_b,
-        token_b,
-        "/api/roles/delete",
-        &json!({ "name": "RenamedB" }),
-        200,
-    );
-    assert_eq!(deleted_b["deleted"], "RenamedB");
-    assert_eq!(deleted_b["clearedCurrent"], true);
-    assert_eq!(
-        selected_state(&root_b),
-        json!({ "role": null, "mode": "active" })
-    );
-    assert_role_names(&get_json(port_b, token_b, "/api/roles", 200), &[], None);
-    assert_eq!(
-        fs::read(&outside_sentinel).unwrap(),
-        outside_sentinel_before
-    );
+    assert_eq!(fs::read(&stale_a).unwrap(), b"A stale card\n");
+    assert_eq!(fs::read(&stale_b).unwrap(), b"B stale card\n");
 
     console_a
         .stop()
@@ -1209,7 +716,7 @@ fn role_mode_accepts_chunked_body_and_changes_only_selected_mode() {
 }
 
 #[test]
-fn role_management_rejects_bad_json_shapes_without_selected_root_writes() {
+fn role_mode_rejects_bad_json_shapes_without_selected_root_writes() {
     let workspace = FixtureWorkspace::new();
     let root_a = workspace.root("body-shape root A");
     let root_b = workspace.root("body-shape root B");
@@ -1248,54 +755,19 @@ fn role_management_rejects_bad_json_shapes_without_selected_root_writes() {
         ("\"scalar\"", "请求正文需为 JSON 对象"),
         ("true", "请求正文需为 JSON 对象"),
     ];
-    let routes = [
-        "/api/roles/create",
-        "/api/roles/update",
-        "/api/roles/rename",
-        "/api/roles/delete",
-        "/api/role",
-        "/api/role-mode",
-        "/api/roles/limit",
-    ];
-    for (route_index, route) in routes.iter().enumerate() {
-        for (body_index, (body, expected_error)) in bodies.iter().enumerate() {
-            let (port, token) = if (route_index + body_index) % 2 == 0 {
-                (port_a, token_a)
-            } else {
-                (port_b, token_b)
-            };
-            post_raw_error(port, token, route, body, 400, expected_error);
-            assert_eq!(
-                fs::read(&state_a).unwrap(),
-                state_a_before,
-                "A state after {route} body {body}"
-            );
-            assert_eq!(
-                fs::read(&state_b).unwrap(),
-                state_b_before,
-                "B state after {route} body {body}"
-            );
-            assert_eq!(
-                fs::read(&config_a).unwrap(),
-                config_a_before,
-                "A config after {route} body {body}"
-            );
-            assert_eq!(
-                fs::read(&config_b).unwrap(),
-                config_b_before,
-                "B config after {route} body {body}"
-            );
-            assert_eq!(
-                fs::read(&role_a).unwrap(),
-                role_a_before,
-                "A role after {route} body {body}"
-            );
-            assert_eq!(
-                fs::read(&role_b).unwrap(),
-                role_b_before,
-                "B role after {route} body {body}"
-            );
-        }
+    for (body_index, (body, expected_error)) in bodies.iter().enumerate() {
+        let (port, token) = if body_index % 2 == 0 {
+            (port_a, token_a)
+        } else {
+            (port_b, token_b)
+        };
+        post_raw_error(port, token, "/api/role-mode", body, 400, expected_error);
+        assert_eq!(fs::read(&state_a).unwrap(), state_a_before);
+        assert_eq!(fs::read(&state_b).unwrap(), state_b_before);
+        assert_eq!(fs::read(&config_a).unwrap(), config_a_before);
+        assert_eq!(fs::read(&config_b).unwrap(), config_b_before);
+        assert_eq!(fs::read(&role_a).unwrap(), role_a_before);
+        assert_eq!(fs::read(&role_b).unwrap(), role_b_before);
     }
 
     let unauthorized_oversized_response = http_request_declared_body_length(
@@ -1327,47 +799,13 @@ fn role_management_rejects_bad_json_shapes_without_selected_root_writes() {
         "请求体过大（超过 1MB）",
         "POST /api/role-mode with oversized declared Content-Length",
     );
-    assert_eq!(
-        fs::read(&state_a).unwrap(),
-        state_a_before,
-        "A state after oversized request"
-    );
-    assert_eq!(
-        fs::read(&state_b).unwrap(),
-        state_b_before,
-        "B state after oversized request"
-    );
-    assert_eq!(
-        fs::read(&config_a).unwrap(),
-        config_a_before,
-        "A config after oversized request"
-    );
-    assert_eq!(
-        fs::read(&config_b).unwrap(),
-        config_b_before,
-        "B config after oversized request"
-    );
-    assert_eq!(
-        fs::read(&role_a).unwrap(),
-        role_a_before,
-        "A role after oversized request"
-    );
-    assert_eq!(
-        fs::read(&role_b).unwrap(),
-        role_b_before,
-        "B role after oversized request"
-    );
+    assert_eq!(fs::read(&state_a).unwrap(), state_a_before);
+    assert_eq!(fs::read(&state_b).unwrap(), state_b_before);
+    assert_eq!(fs::read(&config_a).unwrap(), config_a_before);
+    assert_eq!(fs::read(&config_b).unwrap(), config_b_before);
+    assert_eq!(fs::read(&role_a).unwrap(), role_a_before);
+    assert_eq!(fs::read(&role_b).unwrap(), role_b_before);
 
-    assert_role_names(
-        &get_json(port_a, token_a, "/api/roles", 200),
-        &["BodyA"],
-        Some("BodyA"),
-    );
-    assert_role_names(
-        &get_json(port_b, token_b, "/api/roles", 200),
-        &["BodyB"],
-        Some("BodyB"),
-    );
     console_a
         .stop()
         .expect("stop selected A console process within cleanup bound");
@@ -1377,7 +815,7 @@ fn role_management_rejects_bad_json_shapes_without_selected_root_writes() {
 }
 
 #[test]
-fn role_management_rejects_invalid_selected_state_before_mutations() {
+fn role_mode_rejects_invalid_selected_state_before_mutations() {
     let workspace = FixtureWorkspace::new();
     let root_a = workspace.root("invalid-state root A");
     let root_b = workspace.root("invalid-state root B");
@@ -1388,17 +826,11 @@ fn role_management_rejects_invalid_selected_state_before_mutations() {
     let data_a = root_a.join("data");
     let state_a = data_a.join("current-role.json");
     let state_b = root_b.join("data/current-role.json");
-    let role_a = root_a.join("resources/roles/RenamedA.md");
-    let role_b = root_b.join("resources/roles/RenamedB.md");
     let valid_state_a = br#"{"role":"RenamedA","mode":"silent"}"#;
     let valid_state_b = br#"{"role":"RenamedB","mode":"active"}"#;
     fs::write(&state_a, valid_state_a).expect("write selected A state fixture");
     fs::write(&state_b, valid_state_b).expect("write selected B state fixture");
-    fs::write(&role_a, b"A rename/delete sentinel\n").expect("write selected A role fixture");
-    fs::write(&role_b, b"B rename/delete sentinel\n").expect("write selected B role fixture");
     let state_b_before = fs::read(&state_b).expect("snapshot selected B state");
-    let role_a_before = fs::read(&role_a).expect("snapshot selected A role");
-    let role_b_before = fs::read(&role_b).expect("snapshot selected B role");
 
     let (port_a, port_b) = reserve_distinct_ports();
     let mut console_a = ConsoleProcess::start(
@@ -1415,18 +847,15 @@ fn role_management_rejects_invalid_selected_state_before_mutations() {
     );
 
     fs::remove_file(&state_a).expect("remove only A current-role fixture");
-    let missing_a = get_json(port_a, token_a, "/api/roles", 200);
-    assert_role_names(&missing_a, &["RenamedA"], None);
+    assert_eq!(
+        get_json(port_a, token_a, "/api/status", 200)["roleMode"],
+        "active"
+    );
     assert!(
         !state_a.exists(),
         "a read must retain missing-state default behavior"
     );
     assert_eq!(fs::read(&state_b).unwrap(), state_b_before);
-    assert_role_names(
-        &get_json(port_b, token_b, "/api/roles", 200),
-        &["RenamedB"],
-        Some("RenamedB"),
-    );
     fs::write(&state_a, valid_state_a).expect("restore selected A state fixture");
 
     let invalid_states: [(&str, &[u8]); 5] = [
@@ -1440,55 +869,28 @@ fn role_management_rejects_invalid_selected_state_before_mutations() {
         fs::write(&state_a, invalid_bytes).expect("write invalid selected A state");
         let expected_state_bytes = fs::read(&state_a).expect("snapshot invalid A state bytes");
 
-        let list_response = http_request(port_a, "GET", "/api/roles", Some(token_a), None)
-            .expect("GET selected A roles with invalid state");
+        let response = http_request_raw_body(
+            port_a,
+            "POST",
+            "/api/role-mode",
+            Some(token_a),
+            r#"{"mode":"active"}"#,
+        )
+        .unwrap_or_else(|error| panic!("POST /api/role-mode with {label} state: {error}"));
         assert_http_error(
-            list_response,
+            response,
             503,
             "runtime role state is invalid",
-            &format!("GET /api/roles with {label}"),
+            &format!("POST /api/role-mode with {label}"),
         );
-        for (path, body) in [
-            ("/api/role", "{}"),
-            ("/api/role-mode", r#"{"mode":"active"}"#),
-            ("/api/roles/rename", r#"{"from":"RenamedA","to":"MovedA"}"#),
-            ("/api/roles/delete", r#"{"name":"RenamedA"}"#),
-        ] {
-            let response = http_request_raw_body(port_a, "POST", path, Some(token_a), body)
-                .unwrap_or_else(|error| panic!("POST {path} with {label} state: {error}"));
-            assert_http_error(
-                response,
-                503,
-                "runtime role state is invalid",
-                &format!("POST {path} with {label}"),
-            );
-            assert_eq!(
-                fs::read(&state_a).unwrap(),
-                expected_state_bytes,
-                "A state after {path} with {label}"
-            );
-            assert_eq!(
-                fs::read(&role_a).unwrap(),
-                role_a_before,
-                "A role after {path} with {label}"
-            );
-            assert!(!root_a.join("resources/roles/MovedA.md").exists());
-            assert_eq!(fs::read(&state_b).unwrap(), state_b_before);
-            assert_eq!(fs::read(&role_b).unwrap(), role_b_before);
-        }
-        assert_role_names(
-            &get_json(port_b, token_b, "/api/roles", 200),
-            &["RenamedB"],
-            Some("RenamedB"),
-        );
+        assert_eq!(fs::read(&state_a).unwrap(), expected_state_bytes);
+        assert_eq!(fs::read(&state_b).unwrap(), state_b_before);
         fs::write(&state_a, valid_state_a).expect("restore selected A state after invalid fixture");
     }
 
     let saved_data_a = workspace.root("saved selected data A");
     let outside_data_a = workspace.root("outside selected data A");
     #[cfg(windows)]
-    // Retain the live owner's locked handle while allowing this synthetic data
-    // directory to move. No second owner starts during this replacement.
     fs::rename(
         data_a.join("logs/rbridge-console.lock"),
         root_a.join("parked-console.lock"),
@@ -1504,47 +906,35 @@ fn role_management_rejects_invalid_selected_state_before_mutations() {
         .unwrap_or_else(|error| panic!("create data-area reparse fixture: {error}"));
     let junction = DirectoryReparsePoint(data_a.clone());
 
-    // GET and POST both load the selected config in the console front before routing or audit
-    // (`docs/agents/social-state.md`), reading `data/mode.json` for the closed-agent owner overlay;
-    // a reparse-point data area therefore fails closed with `503 "runtime config is unavailable"`.
-    let list_response = http_request(port_a, "GET", "/api/roles", Some(token_a), None)
-        .expect("GET selected A roles through data-area reparse fixture");
+    let status_response = http_request(port_a, "GET", "/api/status", Some(token_a), None)
+        .expect("GET selected A status through data-area reparse fixture");
     assert_http_error(
-        list_response,
+        status_response,
         503,
         "runtime config is unavailable",
-        "GET /api/roles through selected data reparse point",
+        "GET /api/status through selected data reparse point",
     );
-    for (path, body) in [
-        ("/api/role", "{}"),
-        ("/api/role-mode", r#"{"mode":"active"}"#),
-        ("/api/roles/rename", r#"{"from":"RenamedA","to":"MovedA"}"#),
-        ("/api/roles/delete", r#"{"name":"RenamedA"}"#),
-    ] {
-        let response = http_request_raw_body(port_a, "POST", path, Some(token_a), body)
-            .unwrap_or_else(|error| {
-                panic!("POST {path} through data-area reparse fixture: {error}")
-            });
-        assert_http_error(
-            response,
-            503,
-            "runtime config is unavailable",
-            &format!("POST {path} through selected data reparse point"),
-        );
-        assert_eq!(
-            fs::read(&role_a).unwrap(),
-            role_a_before,
-            "A role after {path}"
-        );
-        assert!(!root_a.join("resources/roles/MovedA.md").exists());
-        assert_eq!(fs::read(&state_b).unwrap(), state_b_before);
-        assert_eq!(fs::read(&role_b).unwrap(), role_b_before);
-        assert_eq!(fs::read(&outside_state).unwrap(), outside_state_before);
-    }
-    assert_role_names(
-        &get_json(port_b, token_b, "/api/roles", 200),
-        &["RenamedB"],
-        Some("RenamedB"),
+    let response = http_request_raw_body(
+        port_a,
+        "POST",
+        "/api/role-mode",
+        Some(token_a),
+        r#"{"mode":"active"}"#,
+    )
+    .unwrap_or_else(|error| {
+        panic!("POST /api/role-mode through data-area reparse fixture: {error}")
+    });
+    assert_http_error(
+        response,
+        503,
+        "runtime config is unavailable",
+        "POST /api/role-mode through selected data reparse point",
+    );
+    assert_eq!(fs::read(&state_b).unwrap(), state_b_before);
+    assert_eq!(fs::read(&outside_state).unwrap(), outside_state_before);
+    assert_eq!(
+        get_json(port_b, token_b, "/api/status", 200)["roleMode"],
+        "active"
     );
 
     drop(junction);
@@ -1556,4 +946,93 @@ fn role_management_rejects_invalid_selected_state_before_mutations() {
     console_b
         .stop()
         .expect("stop selected B console process within cleanup bound");
+}
+
+#[test]
+fn retired_role_and_preset_routes_return_404_while_role_mode_remains_live() {
+    let workspace = FixtureWorkspace::new();
+    let root = workspace.root("retired-routes");
+    let token = "fixture-retired-token-abcdefghij";
+    let profile = prepare_runtime_root(&root, token, "retired-routes");
+    fs::write(
+        root.join("resources/roles/Legacy.md"),
+        "# Legacy\nStale role card.\n",
+    )
+    .expect("seed stale legacy role card");
+    let (port, _) = reserve_distinct_ports();
+    let mut console = ConsoleProcess::start("retired-routes", &root, port, &profile);
+
+    for (method, path, body) in [
+        ("GET", "/api/roles", None),
+        ("GET", "/api/roles/content?name=Legacy", None),
+        (
+            "POST",
+            "/api/roles/create",
+            Some(json!({"name": "New", "content": "body"})),
+        ),
+        (
+            "POST",
+            "/api/roles/update",
+            Some(json!({"name": "Legacy", "content": "body"})),
+        ),
+        (
+            "POST",
+            "/api/roles/rename",
+            Some(json!({"from": "Legacy", "to": "Other"})),
+        ),
+        ("POST", "/api/roles/delete", Some(json!({"name": "Legacy"}))),
+        (
+            "POST",
+            "/api/roles/limit",
+            Some(json!({"maxInjectChars": 5000})),
+        ),
+        ("POST", "/api/role", Some(json!({"role": "Legacy"}))),
+        ("POST", "/api/personas/import-roles", Some(json!({}))),
+        ("GET", "/api/preset/sim-prompt?preset=qq-chat-v2", None),
+        (
+            "GET",
+            "/api/preset/sim-prompt/backups?preset=qq-chat-v2",
+            None,
+        ),
+        (
+            "POST",
+            "/api/preset/sim-prompt",
+            Some(json!({"preset": "qq-chat-v2", "content": "x"})),
+        ),
+        (
+            "POST",
+            "/api/preset/sim-prompt/restore",
+            Some(json!({"preset": "qq-chat-v2", "file": "x"})),
+        ),
+    ] {
+        let resp = http_request(port, method, path, Some(token), body.as_ref())
+            .expect("retired route request should complete");
+        assert_eq!(
+            resp.status, 404,
+            "{method} {path} must return 404: {}",
+            resp.body
+        );
+    }
+
+    let silent = post_json(
+        port,
+        token,
+        "/api/role-mode",
+        &json!({"mode": "silent"}),
+        200,
+    );
+    assert_eq!(silent["roleMode"], "silent");
+    assert_eq!(selected_state(&root)["mode"], "silent");
+
+    let active = post_json(
+        port,
+        token,
+        "/api/role-mode",
+        &json!({"mode": "active"}),
+        200,
+    );
+    assert_eq!(active["roleMode"], "active");
+    assert_eq!(selected_state(&root)["mode"], "active");
+
+    console.stop().expect("stop console");
 }

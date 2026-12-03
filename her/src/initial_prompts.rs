@@ -10,7 +10,7 @@
 //!   injection only;
 //! - `chars`/limits count UTF-16 code units, as JS `String.length` does.
 
-use crate::role::{js_is_space, utf16_len};
+use crate::text_util::{js_is_space, utf16_len};
 use crate::runtime::{RuntimeArea, RuntimeContext};
 use serde_json::{json, Map, Value};
 use std::sync::Mutex;

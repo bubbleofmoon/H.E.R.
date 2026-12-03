@@ -135,7 +135,7 @@ export async function waitHttp(port, timeoutMs = 30_000) {
     try {
       const request = route => loopbackRequest(port, route, { headers: { 'x-console-token': CONSOLE_TOKEN }, signal: AbortSignal.timeout(Math.max(1, Math.min(5000, Math.ceil(deadline - performance.now())))) });
       let r = await request('/api/health');
-      if (r.status !== 200) r = await request('/api/roles');
+      if (r.status !== 200) r = await request('/api/status');
       last = {status: r.status};
       if (r.status === 200) return true;
     } catch (error) { last = {error: String(error)}; }
@@ -185,7 +185,7 @@ export async function startRustSide(runRoot, exePath, opts = {}) {
   developmentRoot(path.join(runRoot, 'rust-root'), exePath);
   fs.rmSync(runRoot, { recursive: true, force: true });
   const root = path.join(runRoot, 'rust-root');
-  for (const dir of ['config', 'data', 'resources/roles']) fs.mkdirSync(path.join(root, dir), { recursive: true });
+  for (const dir of ['config', 'data']) fs.mkdirSync(path.join(root, dir), { recursive: true });
   const home = path.join(runRoot, 'rust-home');
   fs.mkdirSync(home, { recursive: true });
   const world = await startFakeWorld({ scenario: scenarioFor(opts) });

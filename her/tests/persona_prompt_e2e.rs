@@ -740,7 +740,6 @@ fn spawn_console(root: &Path, port: u16) -> Child {
 
 /// A card with both mode-tagged sections and a first-generation example section.
 const CARD_SHARED: &str = "# 小鲸鱼\n你是一只爱聊天的小鲸鱼。\n\n## 表情包体系 〔二代〕\n只在二代出现。\n\n## 分条方式 〔一代〕\n用空格分条，沉默时输出 [SILENT]。\n\n## 回复示例\n你好 世界\n";
-const CARD_OVERRIDE: &str = "你是会计助手，只讲数字。\n";
 const INITIAL_TEXT: &str = "这是一个动漫讨论群。\n氛围轻松，别太正式。";
 
 /// A stored library with one approved default persona.
@@ -1682,58 +1681,18 @@ fn persona_library_crud_versions_and_approval_over_console_http() {
 }
 
 #[test]
-fn role_cards_are_imported_once_as_approved_personas() {
+fn retired_import_roles_route_returns_404() {
     let rig = Rig::new(
-        "persona-import",
+        "persona-import-retired",
         Seed {
-            roles: vec![("小鲸鱼", CARD_SHARED), ("会计", CARD_OVERRIDE)],
+            roles: vec![("小鲸鱼", CARD_SHARED)],
             ..Seed::default()
         },
     );
-    let (status, imported) = rig.console("POST", "/api/personas/import-roles", Some(&json!({})));
-    assert_eq!(status, 200, "{imported}");
-    let mut names: Vec<String> = imported["imported"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p["name"].as_str().unwrap().to_string())
-        .collect();
-    names.sort();
-    let mut expected = vec!["会计".to_string(), "小鲸鱼".to_string()];
-    expected.sort();
-    assert_eq!(names, expected);
-    let (_, listed) = rig.console("GET", "/api/personas", None);
-    for persona in listed["personas"].as_array().unwrap() {
-        let (_, item) = rig.console(
-            "GET",
-            &format!("/api/personas/item?id={}", persona["id"].as_str().unwrap()),
-            None,
-        );
-        let version = &item["persona"]["versions"][0];
-        assert_eq!(version["approved"], json!(true));
-        assert_eq!(version["source"], json!("import"));
-        assert_eq!(item["persona"]["activeVersion"], json!(1));
-        // Imported like the old reserved2 hint: v2 and untagged sections verbatim (F28),
-        // without first-generation line deletion or example space-to-comma rewriting.
-        let core = version["core"].as_str().unwrap_or("");
-        if persona["name"] == "会计" {
-            assert_eq!(core, "你是会计助手，只讲数字。");
-        } else {
-            for kept in ["你是一只爱聊天的小鲸鱼。", "只在二代出现。", "你好 世界"]
-            {
-                assert!(core.contains(kept), "{kept} missing: {core}");
-            }
-            for dropped in ["[SILENT]", "用空格分条", "〔二代〕", "〔一代〕"] {
-                assert!(!core.contains(dropped), "{dropped} kept: {core}");
-            }
-        }
-    }
-    assert!(listed["importedRolesAt"].is_number());
+    let (status, _) = rig.console("POST", "/api/personas/import-roles", Some(&json!({})));
     assert_eq!(
-        rig.console("POST", "/api/personas/import-roles", Some(&json!({})))
-            .0,
-        409,
-        "import runs once"
+        status, 404,
+        "retired /api/personas/import-roles must return 404"
     );
 }
 

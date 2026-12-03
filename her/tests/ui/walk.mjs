@@ -342,8 +342,6 @@ export const walks = {
       await usable(page.getByRole('button', { name: '新建人设', exact: true }));
       await usable(page.getByText('暂无人设').first());
     },
-    import: ({ page }) => clickConfirm(page, page.getByRole('button', { name: /从角色卡导入|已导入角色卡/ }),
-      'POST', '/api/personas/import-roles', 200, /开始导入/),
     create: async ({ page, state }) => {
       await page.getByRole('button', { name: '新建人设', exact: true }).click();
       await page.getByPlaceholder('人设名称（单行，≤ 40 字符）*').fill('Fixture persona');
@@ -425,11 +423,6 @@ export const walks = {
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
       await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
-    'inject-limit': async ({ page }) => {
-      const card = page.locator('section').filter({ hasText: '注入上限' }).first();
-      await card.locator('input[type="number"]').fill('6000');
-      await click(page, card.getByRole('button', { name: '保存上限' }), 'POST', '/api/roles/limit');
-    },
     'wake-load': async ({ page }) => {
       await page.getByLabel('选择查看唤醒词的会话').selectOption(GROUP_KEY);
       await click(page, page.getByRole('button', { name: '刷新唤醒词记录' }).or(
@@ -465,24 +458,8 @@ export const walks = {
       const btn = page.getByRole('button', { name: '拒绝', exact: true }).first();
       await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/reject', 200, /确认拒绝/);
     },
-    'sim-prompt-show': async ({ page }) => {
-      await switchTab(page, '仿真提示词');
-      await usable(page.getByLabel('仿真预设提示词正文'));
-    },
-    'sim-prompt-save': async ({ page }) => {
-      const box = page.getByLabel('仿真预设提示词正文');
-      const current = await box.inputValue();
-      await box.fill(`${current}\n# fixture check line`);
-      await click(page, page.getByRole('button', { name: '保存', exact: true }).last(), 'POST', '/api/preset/sim-prompt');
-    },
-    'sim-prompt-backups': async ({ page }) => {
-      await usable(page.getByRole('button', { name: '还原' }).first());
-    },
-    'sim-prompt-restore': async ({ page }) => {
-      await clickConfirm(page, page.getByRole('button', { name: '还原' }).first(),
-        'POST', '/api/preset/sim-prompt/restore', 200, /还原|确认/);
-    },
     'effective-prompt': async ({ page }) => {
+      await switchTab(page, '仿真提示词');
       await page.getByLabel('选择提示词预览会话').selectOption(GROUP_KEY);
       await click(page, page.getByRole('button', { name: '加载预览' }), 'GET', '/api/socialV2/prompt');
     },

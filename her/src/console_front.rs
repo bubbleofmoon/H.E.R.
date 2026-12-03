@@ -645,37 +645,7 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
         "/api/slang/extract",
         RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
     ),
-    // Role management POST routes (1 MB bounded JSON).
-    (
-        "POST",
-        "/api/roles/create",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
-    (
-        "POST",
-        "/api/roles/update",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
-    (
-        "POST",
-        "/api/roles/rename",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
-    (
-        "POST",
-        "/api/roles/delete",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
-    (
-        "POST",
-        "/api/roles/limit",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
-    (
-        "POST",
-        "/api/role",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
+    // Role-mode POST route (1 MB bounded JSON).
     (
         "POST",
         "/api/role-mode",
@@ -720,36 +690,6 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
     (
         "POST",
         "/api/audit/undo",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "GET",
-        "/api/roles",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "GET",
-        "/api/roles/content",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "GET",
-        "/api/preset/sim-prompt",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "GET",
-        "/api/preset/sim-prompt/backups",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "POST",
-        "/api/preset/sim-prompt",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "POST",
-        "/api/preset/sim-prompt/restore",
         RoutePolicy::console_or_agent(KeyPreflight::None),
     ),
     (
@@ -853,9 +793,7 @@ pub(crate) fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
                 .with_body(body_limit),
         );
     }
-    if matches!(method, "GET" | "POST")
-        && (path == "/api/personas" || path.starts_with("/api/personas/"))
-    {
+    if crate::console_persona::is_route_for(method, path) {
         let body_limit = if method == "POST" {
             BodyLimit::Max1Mb
         } else {
@@ -2600,7 +2538,7 @@ mod tests {
             ("POST", "/api/restart"),
             ("POST", "/api/tokens/reset"),
             ("POST", "/api/auth/login"),
-            ("POST", "/api/roles/create"),
+            ("POST", "/api/role-mode"),
             ("POST", "/api/socialV2/send-message"),
         ] {
             assert!(
@@ -2797,33 +2735,31 @@ mod tests {
             "role-management-http-allowlist",
             "fixture-front-token",
         );
-        for path in [
-            "/api/roles/update",
-            "/api/roles/rename",
-            "/api/roles/delete",
-            "/api/roles/limit",
-            "/api/role",
-            "/api/role-mode",
-        ] {
-            assert!(
-                supports_request(&context, "POST", path),
-                "expected POST {path}"
-            );
-        }
+        assert!(
+            supports_request(&context, "POST", "/api/role-mode"),
+            "expected POST /api/role-mode"
+        );
         for (method, path) in [
-            ("GET", "/api/roles/update"),
+            ("GET", "/api/roles"),
+            ("GET", "/api/roles/content"),
+            ("POST", "/api/roles/create"),
+            ("POST", "/api/roles/update"),
             ("PUT", "/api/roles/update"),
-            ("GET", "/api/roles/rename"),
-            ("POST", "/api/roles/rename/"),
-            ("POST", "/api/roles/delete/extra"),
-            ("GET", "/api/roles/limit"),
-            ("POST", "/api/role/"),
+            ("POST", "/api/roles/rename"),
+            ("POST", "/api/roles/delete"),
+            ("POST", "/api/roles/limit"),
+            ("POST", "/api/role"),
+            ("POST", "/api/personas/import-roles"),
+            ("GET", "/api/preset/sim-prompt"),
+            ("GET", "/api/preset/sim-prompt/backups"),
+            ("POST", "/api/preset/sim-prompt"),
+            ("POST", "/api/preset/sim-prompt/restore"),
             ("GET", "/api/role-mode"),
             ("POST", "/api/role-mode/extra"),
         ] {
             assert!(
                 !supports_request(&context, method, path),
-                "unexpectedly opened {method} {path}"
+                "retired or invalid route unexpectedly opened {method} {path}"
             );
         }
     }

@@ -1035,7 +1035,7 @@ fn restore_with_fake_peers(never_ready: bool) {
         let db = rusqlite::Connection::open(root.join("data/memory.db")).unwrap();
         db.execute_batch("CREATE TABLE restore_probe(value TEXT); INSERT INTO restore_probe VALUES('archived memory');").unwrap();
         drop(db);
-        std::fs::write(root.join("resources/roles/restore.md"), "archived role").unwrap();
+        std::fs::write(root.join("resources/docs/restore.md"), "archived doc").unwrap();
         let snapshot = root.join("archive-memory.db");
         let source = rusqlite::Connection::open(root.join("data/memory.db")).unwrap();
         let mut copy = rusqlite::Connection::open(&snapshot).unwrap();
@@ -1052,7 +1052,7 @@ fn restore_with_fake_peers(never_ready: bool) {
         for (name, source) in [
             ("memory.db", "archive-memory.db"),
             ("config.json", "config/config.json"),
-            ("roles/restore.md", "resources/roles/restore.md"),
+            ("docs/restore.md", "resources/docs/restore.md"),
             ("state/social-v2.json", "data/social-v2.json"),
         ] {
             use sha2::{Digest, Sha256};
@@ -1074,7 +1074,7 @@ fn restore_with_fake_peers(never_ready: bool) {
             .unwrap()
             .execute("UPDATE restore_probe SET value='current memory'", [])
             .unwrap();
-        std::fs::write(root.join("resources/roles/restore.md"), "current role").unwrap();
+        std::fs::write(root.join("resources/docs/restore.md"), "current doc").unwrap();
         let command = || {
             let mut cmd = hidden(env!("CARGO_BIN_EXE_her-cli"));
             cmd.args(["backup", "restore"])
@@ -1122,8 +1122,8 @@ fn restore_with_fake_peers(never_ready: bool) {
                     "rollback restores the pre-restore database"
                 );
                 assert_eq!(
-                    std::fs::read_to_string(root.join("resources/roles/restore.md")).unwrap(),
-                    "current role"
+                    std::fs::read_to_string(root.join("resources/docs/restore.md")).unwrap(),
+                    "current doc"
                 );
                 let audit = std::fs::read_to_string(root.join("data/audit/audit.jsonl")).unwrap();
                 assert!(audit
@@ -1195,8 +1195,8 @@ fn restore_with_fake_peers(never_ready: bool) {
         assert_eq!(heartbeat["live"], true, "{heartbeat}");
         assert_eq!(heartbeat["groups"], json!(["group:123456"]));
         assert_eq!(
-            std::fs::read_to_string(root.join("resources/roles/restore.md")).unwrap(),
-            "archived role"
+            std::fs::read_to_string(root.join("resources/docs/restore.md")).unwrap(),
+            "archived doc"
         );
         let value: String = rusqlite::Connection::open(root.join("data/memory.db"))
             .unwrap()

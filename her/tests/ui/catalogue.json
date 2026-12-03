@@ -2,7 +2,7 @@
   "inventory": {
     "overview": 4,
     "conversations": 17,
-    "persona": 26,
+    "persona": 20,
     "memory": 30,
     "rules": 3,
     "behavior": 11,
@@ -139,14 +139,6 @@
         "persona.delete"
       ]
     },
-    "persona-inject": {
-      "label": "人格注入上限",
-      "area": "persona",
-      "section": "personas",
-      "sources": [
-        "persona.inject-limit"
-      ]
-    },
     "persona-default": {
       "label": "设置默认人格",
       "area": "persona",
@@ -169,14 +161,6 @@
       "section": "personas",
       "sources": [
         "persona.assign-override"
-      ]
-    },
-    "persona-import": {
-      "label": "导入旧角色卡",
-      "area": "persona",
-      "section": "personas",
-      "sources": [
-        "persona.import"
       ]
     },
     "persona-versions": {
@@ -233,38 +217,6 @@
       "section": "suggestions",
       "sources": [
         "persona.suggestions-reject"
-      ]
-    },
-    "sim-prompt-view": {
-      "label": "查看预设仿真提示词",
-      "area": "persona",
-      "section": "prompts",
-      "sources": [
-        "persona.sim-prompt-show"
-      ]
-    },
-    "sim-prompt-save": {
-      "label": "保存并同步仿真提示词",
-      "area": "persona",
-      "section": "prompts",
-      "sources": [
-        "persona.sim-prompt-save"
-      ]
-    },
-    "sim-prompt-backups": {
-      "label": "仿真提示词备份列表",
-      "area": "persona",
-      "section": "prompts",
-      "sources": [
-        "persona.sim-prompt-backups"
-      ]
-    },
-    "sim-prompt-restore": {
-      "label": "还原仿真提示词备份",
-      "area": "persona",
-      "section": "prompts",
-      "sources": [
-        "persona.sim-prompt-restore"
       ]
     },
     "initial-prompt-load": {

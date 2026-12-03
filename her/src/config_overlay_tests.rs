@@ -107,6 +107,11 @@ fn config_overlay_reaches_the_prompt_config() {
     });
 }
 
+fn role_inject_max(context: &RuntimeContext) -> usize {
+    let cfg = context.load_config_document().unwrap_or_default();
+    crate::prompt::role_inject_limit(&cfg)
+}
+
 #[test]
 fn config_overlay_reaches_the_role_inject_limit() {
     let (_root, context) = overlay_fixture("config overlay role limit");

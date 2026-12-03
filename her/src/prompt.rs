@@ -30,71 +30,6 @@ pub(crate) fn read_data_json(context: &RuntimeContext, relative: &str) -> Option
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
 }
 
-pub fn role_for_session_with_runtime(context: &RuntimeContext, key: &str) -> Option<String> {
-    // Role cards are retired in companion modes; identity comes from the persona library there.
-    if crate::persona::applies(context) {
-        return None;
-    }
-    let map = read_data_json(context, "role-map.json").unwrap_or_else(|| serde_json::json!({}));
-
-    if let Some(sessions) = map.get("sessions").and_then(|s| s.as_object()) {
-        if let Some(v) = sessions.get(key) {
-            match v {
-                Value::Null => return None,
-                Value::String(s) if s.is_empty() => return None,
-                Value::String(s) => return Some(s.clone()),
-                _ => {} // Ignore unexpected types and continue fallback.
-            }
-        }
-    }
-
-    if let Some(groups) = map.get("roleGroups").and_then(|g| g.as_array()) {
-        let wanted = key.trim_matches(crate::role::js_is_space);
-        for g in groups {
-            let hit = g
-                .get("sessions")
-                .and_then(|s| s.as_array())
-                .map(|a| {
-                    a.iter().any(|x| match x {
-                        Value::String(s) => s.trim_matches(crate::role::js_is_space) == wanted,
-                        Value::Number(n) => n.to_string() == wanted,
-                        _ => false,
-                    })
-                })
-                .unwrap_or(false);
-            if !hit {
-                continue;
-            }
-            match g.get("role") {
-                Some(Value::Null) => return None,
-                Some(Value::String(s)) if s.is_empty() => return None,
-                Some(Value::String(s)) => return Some(s.clone()),
-                _ => break,
-            }
-        }
-    }
-
-    // JS: a string default wins ("" means no role); an explicit null means no role.
-    match map.get("default") {
-        Some(Value::String(s)) if s.is_empty() => return None,
-        Some(Value::String(s)) => return Some(s.clone()),
-        Some(Value::Null) => return None,
-        _ => {}
-    }
-
-    read_data_json(context, "current-role.json")
-        .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(|s| s.to_string()))
-        .filter(|s| !s.is_empty())
-}
-
-/// 角色行（对应 JS 的 roleLine）。没配角色卡时返回空串。
-pub fn role_line_with_runtime(context: &RuntimeContext, key: &str) -> String {
-    match role_for_session_with_runtime(context, key) {
-        Some(name) => format!("【当前角色】{name}（如需查阅当前启用的完整角色卡正文内容，请调用提示词查询接口 qq_get_prompt 读取）\n\n"),
-        None => String::new(),
-    }
-}
-
 /// Resolved persona identity block for a conversation against its Identity layer budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResolvedIdentity {
@@ -162,62 +97,13 @@ pub(crate) fn identity_core(context: &RuntimeContext, cfg: &Value, key: &str) ->
     }
 }
 
-/// Chat and first-generation prompts: the persona core, else the role card (closed-agent).
+/// Chat and first-generation prompts: the active persona core; empty in closed-agent.
 pub fn identity_hint_v1(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
-    let core = identity_core(context, cfg, key);
-    if core.is_empty() { role_hint_v1(context, cfg, key) } else { core.trim_end().to_string() }
-}
-
-/// JS `roleRawContent(key)`: the role card file of the session's role, or an empty string.
-/// The name is sanitized again at read time (the state files are hand-editable) and must stay
-/// inside the roles directory.
-pub fn role_raw_content(context: &RuntimeContext, key: &str) -> String {
-    let Some(name) = role_for_session_with_runtime(context, key) else { return String::new() };
-    let safe = crate::role::sanitize_name(&name);
-    if safe.is_empty() || safe.contains("..") {
-        return String::new();
-    }
-    context
-        .read_text(RuntimeArea::Resources, &format!("roles/{safe}.md"))
-        .unwrap_or_default()
+    identity_core(context, cfg, key).trim_end().to_string()
 }
 
 pub(crate) fn role_inject_limit(cfg: &Value) -> usize {
-    crate::role::apply_inject_limit(cfg.get("role").and_then(|r| r.get("maxInjectChars")))
-}
-
-/// JS `roleHintForMode(mode, key)`: keep the sections of this mode, then cut to the limit.
-fn role_hint_for_mode(context: &RuntimeContext, cfg: &Value, key: &str, mode: &str) -> String {
-    let selected = crate::role::select_role_text(&role_raw_content(context, key), mode);
-    if selected.is_empty() {
-        return String::new();
-    }
-    let limit = role_inject_limit(cfg);
-    if crate::role::utf16_len(&selected) > limit {
-        crate::social_mem::truncate_text(&selected, limit as i64)
-    } else {
-        selected
-    }
-}
-
-/// JS `currentRoleHint(key)` (first-generation card text).
-pub fn role_hint_v1(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
-    role_hint_for_mode(context, cfg, key, crate::role::MODE_V1)
-}
-
-/// JS `currentRoleHintV2(key)`: the second-generation card text filtered by explicit mode sections.
-pub fn role_hint_v2(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
-    v2_card_lines(&role_hint_for_mode(context, cfg, key, crate::role::MODE_V2))
-}
-
-/// The reserved2 view of a whole role card, uncut; persona import stores it as the core.
-pub(crate) fn role_card_v2_text(card: &str) -> String {
-    v2_card_lines(&crate::role::select_role_text(card, crate::role::MODE_V2))
-}
-
-/// Preserves explicit mode-filtered persona prose verbatim without substring line deletion or space rewriting.
-fn v2_card_lines(raw: &str) -> String {
-    raw.to_string()
+    crate::text_util::apply_inject_limit(cfg.get("role").and_then(|r| r.get("maxInjectChars")))
 }
 
 /// Operator-configured initial prompt, injected only on the first bootstrap wake so it is not repeated every turn.
@@ -416,13 +302,17 @@ fn hf119_reply_prompt_leaves_timing_to_the_bridge() {
     let line = reply_line(&serde_json::json!({}), &serde_json::json!({}));
     assert!(!line.contains("qq_wait_for_messages"), "reply timing must be enforced in code: {line}");
     assert!(line.contains("桥接") && line.contains("自动") && line.contains("newMessages"), "{line}");
-    let yaml = include_str!("../tests/fixtures/qq-chat-v2-reply-timing.yml");
-    let preset = crate::preset_prompt::extract_prefix(yaml).expect("fixture contains a persona prefix");
-    assert!(
-        preset.starts_with("【纸灯值班手册】\n准备好回复就调用发送工具，首条消息也一样。"),
-        "wrong preset prefix for the reply-timing check"
-    );
-    assert!(!preset.contains("purpose=\"reply\""), "preset still instructs a first-reply wait");
+    assert!(!line.contains("purpose=\"reply\""), "reply line must not instruct a first-reply wait");
+    for default_text in [
+        crate::prompt_text::GROUP_CONDUCT,
+        crate::prompt_text::REPEAT,
+        crate::prompt_text::NO_MODE_PROMPT,
+    ] {
+        assert!(
+            !default_text.contains("purpose=\"reply\""),
+            "live prompt defaults must not instruct a first-reply wait: {default_text}"
+        );
+    }
 }
 
 fn question_line(cfg: &Value) -> String {
@@ -1393,9 +1283,6 @@ pub fn build_reminder_with_runtime(
     let pre_sleep_ms = crate::wake::required_pre_sleep_ms(&cfg, key);
 
     let mut out = String::new();
-    // 角色行必须在最前（JS 的 roleLine）：有角色卡的会话，提醒里也得先报身份，
-    // 否则模型可能在"没有角色"的语境下收尾。之前漏了这一段。
-    out.push_str(&role_line_with_runtime(context, key));
     out.push_str(&identity_line(&crate::model_view::strip_from_model_text(self_name, &cfg), self_qq));
     out.push_str(&token_line(token));
     out.push_str("【提醒】本轮对话还没执行收尾动作。离开前务必借助 qq_set_wake_config 设妥下一次唤醒方案（定时休眠、被艾特、称呼、触发词、直问、随机概率或特定成员等），或者提交本轮已阅览妥当的本地进度序号标记已读，避免会话陷入无法再被唤起的「永眠」状态。");
@@ -1510,7 +1397,6 @@ fn build_inner_with_refs(
     let token = conv.token().unwrap_or("");
 
     let mut out = String::new();
-    out.push_str(&role_line_with_runtime(context, key));
     out.push_str(&identity_core(context, &cfg, key));
     if crate::persona::applies(context) {
         out.push_str(&crate::rules::boundary_core_block(&cfg));
@@ -1595,8 +1481,6 @@ mod tests {
             r#"{"conversations":{"group:1":{"agentToken":"fixture-agent-token","unread":[],"recentMessages":[]}}}"#,
         )
         .unwrap();
-        std::fs::write(root.join("data/role-map.json"), r#"{"sessions":{"group:1":"测试角色"}}"#)
-            .unwrap();
         std::fs::write(
             root.join("dependencies.json"),
             r#"{"dsh":"http://127.0.0.1:43101","model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
@@ -1709,13 +1593,8 @@ mod tests {
         assert!(p.contains("永眠"), "必须点明后果，否则模型不当回事");
         assert!(!p.contains("qq_wait_for_messages(timeoutMs="), "private closeout has no mandatory wait");
         assert!(!p.contains("【此刻状态】"), "提醒 prompt 不该带状态块");
-        // 有角色卡的会话：提醒里必须先报身份（JS 的 roleLine 在最前）。
-        // 这条以前漏了，模型会在"没有角色"的语境下收尾。
-        let with_role = role_line_with_runtime(&context, "group:1");
-        if !with_role.is_empty() {
-            let r = build_reminder_with_runtime(&context, "group:1", "Fixture Bot", "7004");
-            assert!(r.starts_with("【当前角色】"), "角色行必须在最前：{r:.40}");
-        }
+        let r = build_reminder_with_runtime(&context, "group:1", "Fixture Bot", "7004");
+        assert!(r.starts_with("【你的身份】"), "retired role cards leave identity first: {r:.40}");
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
@@ -1929,66 +1808,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    const CARD: &str = "# 卡
-人格正文。
-
-## 表情 〔二代〕
-二代内容。
-
-## 分条 〔一代〕
-用空格分条 [SILENT]
-
-## 回复示例（空格代表分开发两条）
-你好 世界 abc def
-/usr 路径
-";
-
-    #[test]
-    fn role_hint_v2_selects_v2_sections_without_mutating_prose() {
-        let (root, context) = runtime_fixture("role-hint");
-        std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap(); // roles remain for closed-agent only
-        std::fs::create_dir_all(root.join("resources/roles")).unwrap();
-        std::fs::write(root.join("resources/roles/测试角色.md"), CARD).unwrap();
-        let cfg = serde_json::json!({});
-        assert_eq!(
-            role_hint_v2(&context, &cfg, "group:1"),
-            "# 卡
-人格正文。
-
-## 表情
-二代内容。
-
-## 回复示例（空格代表分开发两条）
-你好 世界 abc def
-/usr 路径"
-        );
-        let v1 = role_hint_v1(&context, &cfg, "group:1");
-        assert!(v1.contains("用空格分条 [SILENT]") && !v1.contains("二代内容"), "{v1}");
-        // The limit applies after the mode filter, by UTF-16 units (minimum 1000).
-        std::fs::write(root.join("resources/roles/测试角色.md"), format!("# 卡
-{}", "长".repeat(1500))).unwrap();
-        let cut = role_hint_v2(&context, &serde_json::json!({"role": {"maxInjectChars": 1000}}), "group:1");
-        assert_eq!(crate::role::utf16_len(&cut), 1000);
-        // A hand-edited traversal name never leaves the roles directory.
-        std::fs::write(root.join("data/role-map.json"), r#"{"sessions":{"group:1":"..\..\config"}}"#).unwrap();
-        assert_eq!(role_raw_content(&context, "group:1"), "");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn role_hint_v2_preserves_trailing_parenthetical_after_example_heading() {
-        let input = "# 卡\n\n## 回复示例（空格代表分两条）（保留附注）\n甲 乙\n";
-        let out = v2_card_lines(input);
-        assert_eq!(out, input);
-    }
-
-    #[test]
-    fn t45_f28_v2_card_lines_preserves_prose_and_example_spaces() {
-        let input = "# 卡\n输出 [SILENT] 或用空格分条，支持自动转发。\n\n## 回复示例（空格代表分两条）\n你好 世界 abc def\n/usr 路径\n";
-        let out = v2_card_lines(input);
-        assert_eq!(out, input);
-    }
-
     #[test]
     fn t45_f35_sticker_context_prefers_labeled_and_least_used_with_neutral_header() {
         let list = vec![
@@ -2019,20 +1838,6 @@ mod tests {
     }
 
     #[test]
-    fn role_map_default_empty_string_means_no_role_even_with_a_global_role() {
-        let (root, context) = runtime_fixture("role-default");
-        std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap(); // roles remain for closed-agent only
-        std::fs::write(root.join("data/current-role.json"), r#"{"role":"全局","mode":"active"}"#).unwrap();
-        std::fs::write(root.join("data/role-map.json"), r#"{"default":""}"#).unwrap();
-        assert_eq!(role_for_session_with_runtime(&context, "group:9"), None);
-        std::fs::write(root.join("data/role-map.json"), r#"{"roleGroups":[{"role":"组角色","sessions":[" group:9 "]}]}"#).unwrap();
-        assert_eq!(role_for_session_with_runtime(&context, "group:9"), Some("组角色".to_string()));
-        std::fs::write(root.join("data/role-map.json"), "{}").unwrap();
-        assert_eq!(role_for_session_with_runtime(&context, "group:9"), Some("全局".to_string()));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn only_an_approved_complete_active_version_is_rendered_and_the_core_is_capped() {
         let (root, context) = runtime_fixture("persona validation");
         let cfg = serde_json::json!({});
@@ -2057,18 +1862,23 @@ mod tests {
     }
 
     #[test]
-    fn closed_agent_prompts_keep_the_role_card_and_render_no_persona() {
+    fn closed_agent_prompts_ignore_stale_role_cards_and_render_no_persona() {
         let (root, context) = runtime_fixture("closed-agent persona");
         std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
         std::fs::create_dir_all(root.join("resources/roles")).unwrap();
-        std::fs::write(root.join("resources/roles/测试角色.md"), CARD).unwrap();
+        std::fs::write(root.join("resources/roles/测试角色.md"), "# 过期角色卡\n不要读取旧角色卡。\n").unwrap();
+        std::fs::write(root.join("data/current-role.json"), r#"{"role":"测试角色","mode":"active"}"#).unwrap();
         std::fs::write(root.join("data/personas.json"), r#"{"format":1,"nextId":2,"default":null,"overrides":{"group:1":"p1"},"importedRolesAt":null,"personas":{"p1":{"id":"p1","activeVersion":1,"versions":[{"version":1,"approved":true,"name":"测试人设","core":"测试人设核心。"}]}}}"#).unwrap();
         let cfg = serde_json::json!({});
         assert_eq!(identity_core(&context, &cfg, "group:1"), "");
-        let hint = identity_hint_v1(&context, &cfg, "group:1");
-        assert!(!hint.is_empty() && hint == role_hint_v1(&context, &cfg, "group:1"), "{hint}");
+        assert_eq!(identity_hint_v1(&context, &cfg, "group:1"), "");
         let prompt = build_with_runtime(&context, "group:1", "atMention", "bot", "9001");
-        assert!(prompt.contains("【当前角色】测试角色") && !prompt.contains("【人设】"), "{prompt}");
+        assert!(
+            !prompt.contains("【当前角色】")
+                && !prompt.contains("过期角色卡")
+                && !prompt.contains("【人设】"),
+            "{prompt}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

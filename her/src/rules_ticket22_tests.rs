@@ -416,11 +416,11 @@ fn seam3_chat_and_persona_guards_change_when_red_lines_off() {
         role: None,
     };
     assert!(matches!(
-        crate::chat::decide_with_group_admin(&facts, false, &|_| false),
+        crate::chat::decide_with_group_admin(&facts, false),
         crate::chat::Decision::Ignore("member-slash")
     ));
     assert!(matches!(
-        crate::chat::decide_with_group_admin(&facts, true, &|_| false),
+        crate::chat::decide_with_group_admin(&facts, true),
         crate::chat::Decision::Say(_)
     ));
 

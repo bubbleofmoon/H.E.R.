@@ -67,7 +67,7 @@ const CASES = {
       assert.deepEqual((await waitPromptIdentity(port, { exitCode: null }, expected, 5000)).self, expected);
       const rawBody = '{"fixture":"测试"}';
       assert.equal((await httpCall({ port }, { path: '/fixture', method: 'POST', rawBody, contentType: 'application/json; charset=utf-8' })).status, 200);
-      assert.deepEqual(observed.map(entry => entry.path), ['/api/health', '/api/roles', `/api/socialV2/prompt?key=${GROUP_KEY}`, '/fixture']);
+      assert.deepEqual(observed.map(entry => entry.path), ['/api/health', '/api/status', `/api/socialV2/prompt?key=${GROUP_KEY}`, '/fixture']);
       for (const entry of observed) {
         assert.ok(!Object.keys(entry.headers).some(name => name.startsWith('sec-fetch-')), `${entry.path} must send no Fetch Metadata`);
         assert.equal(entry.headers['x-console-token'], CONSOLE_TOKEN);
@@ -81,7 +81,7 @@ const CASES = {
       await new Promise(resolve => server.close(resolve));
     }
     const side = await ctx.start(base());
-    assert.equal((await api(side, '/api/roles')).status, 200);
+    assert.equal((await api(side, '/api/status')).status, 200);
   },
 
   // A reply timeout never re-delivers the whole prompt to the next candidate; the turn settles and revokes the old epoch.

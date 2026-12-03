@@ -634,10 +634,8 @@ fn assemble_core(
                 "identity",
                 Some(Layer::Identity),
                 vec![
-                    crate::prompt::role_line_with_runtime(context, key),
                     persona_identity.block().to_string(),
                     live_identity,
-                    crate::prompt::role_hint_v2(context, cfg, key),
                 ],
             ),
             Section::parts(

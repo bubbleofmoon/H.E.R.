@@ -421,7 +421,7 @@ fn candidate_drift_failures(
     let trimmed_name = persona_name.trim();
     if trimmed_name.is_empty()
         || trimmed_name.contains('\n')
-        || crate::role::utf16_len(trimmed_name) > 40
+        || crate::text_util::utf16_len(trimmed_name) > 40
     {
         failures
             .push("candidate persona name is empty, multiline, or exceeds 40 UTF-16 units".into());

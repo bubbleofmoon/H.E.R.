@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::inbound::SharedJournal;
 use crate::onebot::{OneBot, Target};
-use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
+use crate::runtime::RuntimeContext;
 
 pub const DEFAULT_ACK: &str = "🤔 收到，正在思考…";
 /// QQ single-message limit used by `splitForQQ`.
@@ -371,7 +371,7 @@ pub fn md_to_plain(md: &str) -> String {
     s = r.table_lead.replace_all(&s, "").into_owned();
     s = r.table_trail.replace_all(&s, "").into_owned();
     s = r.blank_lines.replace_all(&s, "\n\n").into_owned();
-    crate::role::js_trim(&s).to_string()
+    crate::text_util::js_trim(&s).to_string()
 }
 
 // ───────────────────────── message segments → text ─────────────────────────
@@ -394,7 +394,7 @@ pub struct ReplyInfo {
 /// `segmentsToText`. `include_reply = false` drops quote segments (the message's own words).
 pub fn segments_to_text(segments: &Value, res: &mut dyn Resolver, include_reply: bool) -> String {
     if let Value::String(s) = segments {
-        return crate::role::js_trim(s).to_string();
+        return crate::text_util::js_trim(s).to_string();
     }
     let mut out = String::new();
     for seg in segments.as_array().map(Vec::as_slice).unwrap_or(&[]) {
@@ -458,7 +458,7 @@ pub fn segments_to_text(segments: &Value, res: &mut dyn Resolver, include_reply:
             },
         }
     }
-    crate::role::js_trim(&out).to_string()
+    crate::text_util::js_trim(&out).to_string()
 }
 
 /// JS template-literal stringification of a scalar (no trimming).
@@ -505,7 +505,6 @@ pub struct Facts<'a> {
 pub enum Decision {
     Ignore(&'static str),
     Say(String),
-    SetRole { name: Option<String>, say: String },
     SetRoleMode { mode: &'static str, say: &'static str },
     Reset,
     /// Hand the message to the model.
@@ -514,15 +513,11 @@ pub enum Decision {
 
 /// Everything `handleIncoming` decides before a message reaches the model.
 #[cfg(test)]
-pub fn decide(f: &Facts, role_exists: &dyn Fn(&str) -> bool) -> Decision {
-    decide_with_group_admin(f, false, role_exists)
+pub fn decide(f: &Facts) -> Decision {
+    decide_with_group_admin(f, false)
 }
 
-pub fn decide_with_group_admin(
-    f: &Facts,
-    allow_group_admin: bool,
-    role_exists: &dyn Fn(&str) -> bool,
-) -> Decision {
+pub fn decide_with_group_admin(f: &Facts, allow_group_admin: bool) -> Decision {
     if f.plain.is_empty() && !f.quote_self {
         return Decision::Ignore("empty");
     }
@@ -548,16 +543,7 @@ pub fn decide_with_group_admin(
             }
             "/active" | "/speak" => return Decision::SetRoleMode { mode: "active", say: "静默模式已取消，恢复正常发言。" },
             other if other == "/role" || other.starts_with("/role ") => {
-                let raw = f.plain.chars().skip(5).collect::<String>();
-                let name = crate::role::sanitize_name(crate::role::js_trim(&raw));
-                if name.is_empty() || name == "off" || name == "clear" {
-                    return Decision::SetRole { name: None, say: "角色设定已清除，已切回默认人设。".to_string() };
-                }
-                if !role_exists(&name) {
-                    return Decision::Say(format!("未找到所选角色卡「{name}」，请先把角色文件放进 roles 目录下再重试。"));
-                }
-                let say = format!("已切换角色：{name}。");
-                return Decision::SetRole { name: Some(name), say };
+                return Decision::Say(crate::persona_command::ROLE_RETIRED.to_string());
             }
             _ => {}
         }
@@ -1046,7 +1032,7 @@ impl Lookups {
             segments_to_text(raw.get("message").unwrap_or(&Value::Null), &mut res, false)
         };
         let user_id = sender_obj.get("user_id").or_else(|| raw.get("user_id")).filter(|v| !v.is_null()).map(|v| scalar_raw(Some(v)));
-        Some(ReplyInfo { sender, text: crate::role::utf16_take(&text, 200), user_id })
+        Some(ReplyInfo { sender, text: crate::text_util::utf16_take(&text, 200), user_id })
     }
 }
 
@@ -1242,18 +1228,9 @@ impl Hub {
         let role = role_state.get("role").and_then(Value::as_str).map(str::to_string);
         let role_mode = role_state.get("mode").and_then(Value::as_str).unwrap_or("active").to_string();
         let session = crate::session_map::lookup(&self.context, &key)?;
-        let context = self.context.clone();
-        // In companion modes every `/role` form gets the retirement notice, an unknown name included.
-        let retired = crate::persona::applies(&self.context);
-        let exists = move |name: &str| {
-            retired || context
-                .resolve_path(RuntimeArea::Resources, &format!("roles/{name}.md"), PathIntent::ReadFile)
-                .map(|p| p.is_file())
-                .unwrap_or(false)
-        };
         let facts = Facts { plain: &plain, is_owner, quote_self, role: role.clone(), role_mode: role_mode.clone(), session, allowed: allowed(cfg, inb.kind, &conv) };
         let allow_group_admin = group.is_some() && !crate::rules::no_group_admin_enabled(cfg);
-        let decision = decide_with_group_admin(&facts, allow_group_admin, &exists);
+        let decision = decide_with_group_admin(&facts, allow_group_admin);
         match decision {
             Decision::Ignore(why) => {
                 if why == "silent-mode" {
@@ -1268,20 +1245,6 @@ impl Hub {
             }
             Decision::Say(text) => {
                 self.say(cfg, &key, &text);
-                self.settle(inbound_key).await?;
-                Ok(Outcome::Done)
-            }
-            Decision::SetRole { name, say } => {
-                if crate::persona::applies(&self.context) {
-                    self.say(cfg, &key, crate::persona_command::ROLE_RETIRED);
-                } else {
-                    crate::social_state::write_role_state(
-                        &self.context,
-                        name.as_deref(),
-                        &role_mode,
-                    )?;
-                    self.say(cfg, &key, &say);
-                }
                 self.settle(inbound_key).await?;
                 Ok(Outcome::Done)
             }
@@ -1793,44 +1756,42 @@ mod tests {
 
     #[test]
     fn decisions_follow_the_old_order() {
-        let exists = |n: &str| n == "小鲸鱼";
-        assert_eq!(decide(&facts("", true), &exists), Decision::Ignore("empty"));
+        assert_eq!(decide(&facts("", true)), Decision::Ignore("empty"));
         let mut quote = facts("", false);
         quote.quote_self = true;
-        assert_eq!(decide(&quote, &exists), Decision::Forward);
+        assert_eq!(decide(&quote), Decision::Forward);
         let mut silent = facts("/reset", false);
         silent.role_mode = "silent".into();
-        assert_eq!(decide(&silent, &exists), Decision::Ignore("silent-mode"), "silent mode comes before the member-slash drop");
-        assert_eq!(decide(&facts("请切换角色", false), &exists), Decision::Forward, "role-control words are ordinary discussion");
-        assert_eq!(decide(&facts("切换角色", true), &exists), Decision::Forward, "the owner may say it");
-        assert_eq!(decide(&facts("/reset", true), &exists), Decision::Reset);
-        assert_eq!(decide(&facts("/new", true), &exists), Decision::Reset);
-        assert_eq!(decide(&facts("/role", true), &exists), Decision::SetRole { name: None, say: "角色设定已清除，已切回默认人设。".into() });
-        assert_eq!(decide(&facts("/role clear", true), &exists), Decision::SetRole { name: None, say: "角色设定已清除，已切回默认人设。".into() });
-        assert_eq!(decide(&facts("/role  小鲸鱼 ", true), &exists), Decision::SetRole { name: Some("小鲸鱼".into()), say: "已切换角色：小鲸鱼。".into() });
-        assert_eq!(decide(&facts("/role 没有", true), &exists), Decision::Say("未找到所选角色卡「没有」，请先把角色文件放进 roles 目录下再重试。".into()));
-        assert_eq!(decide(&facts("/roles", true), &exists), Decision::Forward, "only `/role` and `/role <name>` are commands");
-        assert_eq!(decide(&facts("/model", true), &exists), Decision::Forward, "other slash text goes to DSH");
-        assert_eq!(decide(&facts("/update 一下进度", true), &exists), Decision::Forward, "only the whole-message update forms are commands");
+        assert_eq!(decide(&silent), Decision::Ignore("silent-mode"), "silent mode comes before the member-slash drop");
+        assert_eq!(decide(&facts("请切换角色", false)), Decision::Forward, "role-control words are ordinary discussion");
+        assert_eq!(decide(&facts("切换角色", true)), Decision::Forward, "the owner may say it");
+        assert_eq!(decide(&facts("/reset", true)), Decision::Reset);
+        assert_eq!(decide(&facts("/new", true)), Decision::Reset);
+        assert_eq!(decide(&facts("/role", true)), Decision::Say(crate::persona_command::ROLE_RETIRED.into()));
+        assert_eq!(decide(&facts("/role clear", true)), Decision::Say(crate::persona_command::ROLE_RETIRED.into()));
+        assert_eq!(decide(&facts("/role  小鲸鱼 ", true)), Decision::Say(crate::persona_command::ROLE_RETIRED.into()));
+        assert_eq!(decide(&facts("/role 没有", true)), Decision::Say(crate::persona_command::ROLE_RETIRED.into()));
+        assert_eq!(decide(&facts("/roles", true)), Decision::Forward, "only `/role` and `/role <name>` are commands");
+        assert_eq!(decide(&facts("/model", true)), Decision::Forward, "other slash text goes to DSH");
+        assert_eq!(decide(&facts("/update 一下进度", true)), Decision::Forward, "only the whole-message update forms are commands");
         for slash in ["/reset", "/status", "/silent", "/role 小鲸鱼", "/model", "/update", "/usr/bin/env"] {
-            assert_eq!(decide(&facts(slash, false), &exists), Decision::Ignore("member-slash"), "{slash}: a member's slash text is dropped, not forwarded");
+            assert_eq!(decide(&facts(slash, false)), Decision::Ignore("member-slash"), "{slash}: a member's slash text is dropped, not forwarded");
         }
         let mut quoting = facts("/model", false);
         quoting.quote_self = true;
-        assert_eq!(decide(&quoting, &exists), Decision::Ignore("member-slash"), "quoting the bot does not make slash text input");
-        assert_eq!(decide(&facts("请问 /model 怎么用", false), &exists), Decision::Forward, "a slash inside ordinary text stays input");
+        assert_eq!(decide(&quoting), Decision::Ignore("member-slash"), "quoting the bot does not make slash text input");
+        assert_eq!(decide(&facts("请问 /model 怎么用", false)), Decision::Forward, "a slash inside ordinary text stays input");
         let mut s = facts("/status", true);
         s.session = Some("sess-1".into());
         s.role = Some("甲".into());
         s.role_mode = "silent".into();
-        assert_eq!(decide(&s, &exists), Decision::Say("会话 sess-1；白名单 通过；角色 甲；模式 silent".into()));
-        assert!(matches!(decide(&facts("/silent", true), &exists), Decision::SetRoleMode { mode: "silent", .. }));
-        assert!(matches!(decide(&facts("/speak", true), &exists), Decision::SetRoleMode { mode: "active", .. }));
+        assert_eq!(decide(&s), Decision::Say("会话 sess-1；白名单 通过；角色 甲；模式 silent".into()));
+        assert!(matches!(decide(&facts("/silent", true)), Decision::SetRoleMode { mode: "silent", .. }));
+        assert!(matches!(decide(&facts("/speak", true)), Decision::SetRoleMode { mode: "active", .. }));
     }
 
     #[test]
     fn command_words_and_slash_text_in_ordinary_messages_reach_the_model() {
-        let exists = |n: &str| n == "小鲸鱼";
         let slash = [
             "/usr/bin/env", "/resetting the router", "/status page is down", "/roles", "/model", "  /reset",
             "/reset", "/new", "/status", "/silent", "/quiet", "/active", "/speak", "/role", "/role 小鲸鱼", "/role off", "/reset now", "/status ok?",
@@ -1844,31 +1805,28 @@ mod tests {
             "／reset",
         ] {
             for owner in [false, true] {
-                assert_eq!(decide(&facts(text, owner), &exists), Decision::Forward, "owner={owner}: {text}");
+                assert_eq!(decide(&facts(text, owner)), Decision::Forward, "owner={owner}: {text}");
             }
         }
         for text in ["/usr/bin/env", "/resetting the router", "/status page is down", "/roles", "/model", "  /reset"] {
-            assert_eq!(decide(&facts(text, true), &exists), Decision::Forward, "owner slash text goes on to DSH: {text}");
+            assert_eq!(decide(&facts(text, true)), Decision::Forward, "owner slash text goes on to DSH: {text}");
         }
         for text in slash {
-            assert_eq!(decide(&facts(text, false), &exists), Decision::Ignore("member-slash"), "a member never runs or forwards {text}");
+            assert_eq!(decide(&facts(text, false)), Decision::Ignore("member-slash"), "a member never runs or forwards {text}");
         }
         for text in ["/reset now", "/status ok?", "/silent please", "/new chat"] {
-            assert_eq!(decide(&facts(text, true), &exists), Decision::Forward, "only the bare command name runs: {text}");
+            assert_eq!(decide(&facts(text, true)), Decision::Forward, "only the bare command name runs: {text}");
         }
     }
 
     #[test]
     fn owner_command_names_ignore_ascii_case_without_changing_role_names() {
-        let exists = |name: &str| name == "MixedCase";
-        assert_eq!(decide(&facts("/ReSeT", true), &exists), Decision::Reset);
-        assert_eq!(decide(&facts("/NeW", true), &exists), Decision::Reset);
-        assert!(matches!(decide(&facts("/StAtUs", true), &exists), Decision::Say(text) if text.starts_with("会话 ")));
-        assert!(matches!(decide(&facts("/SiLeNt", true), &exists), Decision::SetRoleMode { mode: "silent", .. }));
-        assert!(matches!(decide(&facts("/AcTiVe", true), &exists), Decision::SetRoleMode { mode: "active", .. }));
-        assert_eq!(decide(&facts("/RoLe MixedCase", true), &exists), Decision::SetRole {
-            name: Some("MixedCase".into()), say: "已切换角色：MixedCase。".into()
-        });
+        assert_eq!(decide(&facts("/ReSeT", true)), Decision::Reset);
+        assert_eq!(decide(&facts("/NeW", true)), Decision::Reset);
+        assert!(matches!(decide(&facts("/StAtUs", true)), Decision::Say(text) if text.starts_with("会话 ")));
+        assert!(matches!(decide(&facts("/SiLeNt", true)), Decision::SetRoleMode { mode: "silent", .. }));
+        assert!(matches!(decide(&facts("/AcTiVe", true)), Decision::SetRoleMode { mode: "active", .. }));
+        assert_eq!(decide(&facts("/RoLe MixedCase", true)), Decision::Say(crate::persona_command::ROLE_RETIRED.into()));
     }
 
     #[test]
@@ -2221,7 +2179,7 @@ mod tests {
             allowed: true,
         };
         assert_eq!(
-            decide_with_group_admin(&member_unknown, true, &|_| false),
+            decide_with_group_admin(&member_unknown, true),
             Decision::Ignore("member-slash"),
             "non-owner unrecognized slash must remain ignored even when allow_group_admin=true"
         );
@@ -2235,7 +2193,7 @@ mod tests {
             allowed: true,
         };
         assert_eq!(
-            decide_with_group_admin(&member_leading_space, true, &|_| false),
+            decide_with_group_admin(&member_leading_space, true),
             Decision::Ignore("member-slash"),
             "leading-space unrecognized slash from non-owner must remain ignored"
         );
@@ -2245,7 +2203,7 @@ mod tests {
         };
         assert!(
             matches!(
-                decide_with_group_admin(&member_status, true, &|_| false),
+                decide_with_group_admin(&member_status, true),
                 Decision::Say(_)
             ),
             "recognized bridge command should still run when allow_group_admin=true"

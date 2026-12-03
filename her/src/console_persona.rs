@@ -8,7 +8,28 @@ use std::collections::HashMap;
 const JSON_TYPE: &str = "application/json; charset=utf-8";
 
 pub fn is_route(path: &str) -> bool {
-    path == "/api/personas" || path.starts_with("/api/personas/")
+    is_route_for("GET", path) || is_route_for("POST", path)
+}
+
+pub fn is_route_for(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("GET", "/api/personas")
+            | ("GET", "/api/personas/item")
+            | ("POST", "/api/personas/create")
+            | ("POST", "/api/personas/update")
+            | ("POST", "/api/personas/duplicate")
+            | ("POST", "/api/personas/delete")
+            | ("POST", "/api/personas/approve")
+            | ("POST", "/api/personas/assign")
+            | ("GET", "/api/personas/suggestions")
+            | ("POST", "/api/personas/suggestions/approve")
+            | ("POST", "/api/personas/suggestions/reject")
+            | ("POST", "/api/personas/suggestions/undo")
+            | ("POST", "/api/personas/auto-rules")
+            | ("GET", "/api/personas/wake-words")
+            | ("POST", "/api/personas/wake-words/undo")
+    )
 }
 
 pub fn route(
@@ -30,7 +51,6 @@ pub fn route(
         ("POST", "/api/personas/delete") => object().and_then(|b| caller.with_authority(|a| crate::persona::delete(context, &b, a))),
         ("POST", "/api/personas/approve") => object().and_then(|b| caller.with_authority(|a| crate::persona::approve(context, &b, a))),
         ("POST", "/api/personas/assign") => object().and_then(|b| caller.with_authority(|a| crate::persona::assign(context, &b, a))),
-        ("POST", "/api/personas/import-roles") => caller.with_authority(|a| crate::persona::import_roles(context, a)),
         ("GET", "/api/personas/suggestions") => crate::persona_suggestions::list(
             context,
             query.get("personaId").map(String::as_str),

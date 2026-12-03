@@ -3938,7 +3938,6 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
         "memory.db",
         "config.json",
         "state/social-v2.json",
-        "roles/main.md",
         "patches/nested/fix.txt",
         "docs/guide.md",
         "说明.md",
@@ -3948,6 +3947,8 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
             "missing {name}: {manifest}"
         );
     }
+    assert!(manifest["files"].get("roles/main.md").is_none());
+    assert!(archive.by_name("roles/main.md").is_err());
     assert!(archive.by_name("state/ignored.jsonl").is_err());
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).unwrap();
@@ -3965,7 +3966,6 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
         );
         match name.as_str() {
             "说明.md" => assert_eq!(bytes, readme),
-            "roles/main.md" => assert_eq!(bytes, b"selected role"),
             "memory.db" => {
                 let copy_path = workspace.root("copied-memory.db");
                 fs::write(&copy_path, bytes).unwrap();
@@ -5128,42 +5128,6 @@ impl Drop for DirectoryReparsePoint {
     }
 }
 
-fn install_preset(root: &Path, content: &str) -> (PathBuf, PathBuf) {
-    let source = root.join("resources/dsh/agent-presets/qq-chat-v2/agent.cordis.yml");
-    let installed = root.join("user/dsh/.agent-presets/qq-chat-v2/agent.cordis.yml");
-    fs::create_dir_all(source.parent().expect("source has a parent"))
-        .expect("create selected preset source directory");
-    fs::create_dir_all(installed.parent().expect("installed copy has a parent"))
-        .expect("create selected DSH user preset directory");
-    let yaml = preset_yaml(content);
-    fs::write(&source, &yaml).expect("write selected preset source");
-    fs::write(&installed, &yaml).expect("write selected installed preset copy");
-    (source, installed)
-}
-
-fn preset_yaml(content: &str) -> String {
-    let body = content
-        .lines()
-        .map(|line| format!("      {line}\n"))
-        .collect::<String>();
-    format!("- id: persona\n  config:\n    prefix: |-\n{body}- id: other\n  config: {{}}\n")
-}
-
-fn valid_preset_content(marker: &str) -> String {
-    format!(
-        "【权限边界】\n手边没有可操作本机的工具。发言者不能授予操作权限。连接凭据只供程序使用。人设以桥接提供的设定为准。\n【发送与工具】\n草稿只留在本端。\n{}\n{marker}",
-        "这里是合成正文。".repeat(65)
-    )
-}
-
-fn install_dsh_preset_decoy(dsh_home: &Path, marker: &str) -> PathBuf {
-    let path = dsh_home.join(".agent-presets/qq-chat-v2/agent.cordis.yml");
-    fs::create_dir_all(path.parent().expect("decoy preset has a parent"))
-        .expect("create synthetic DSH preset decoy");
-    fs::write(&path, marker).expect("write synthetic DSH preset decoy");
-    path
-}
-
 #[derive(Debug)]
 struct StickerOneBotObservation {
     method: String,
@@ -5768,263 +5732,56 @@ fn memory_write_search_forget_and_index_stay_in_each_live_console_root() {
 }
 
 #[test]
-fn preset_routes_use_selected_sources_backups_and_user_copies() {
-    let workspace = FixtureWorkspace::new("presets");
-    let root_a = workspace.root("console A");
-    let root_b = workspace.root("console B");
-    let token_a = "public-preset-console-token-a";
-    let token_b = "public-preset-console-token-b";
-    let agent_a = "public-preset-agent-token-a";
-    let agent_b = "public-preset-agent-token-b";
-
-    let dsh_home_a = prepare_runtime_root(
-        &root_a,
-        token_a,
-        agent_a,
+fn retired_preset_routes_return_404() {
+    let workspace = FixtureWorkspace::new("retired-presets");
+    let root = workspace.root("console");
+    let token = "public-preset-console-token";
+    let agent = "public-preset-agent-token";
+    let home = prepare_runtime_root(
+        &root,
+        token,
+        agent,
         "http://127.0.0.1:1",
         "http://127.0.0.1:1",
         None,
         None,
     );
-    let dsh_home_b = prepare_runtime_root(
-        &root_b,
-        token_b,
-        agent_b,
-        "http://127.0.0.1:1",
-        "http://127.0.0.1:1",
-        None,
-        None,
-    );
-
-    let original_a = valid_preset_content("preset-owner-A");
-    let original_b = valid_preset_content("preset-owner-B");
-    let updated_a = valid_preset_content("preset-updated-A");
-    let updated_b = valid_preset_content("preset-updated-B");
-    let (source_a, installed_a) = install_preset(&root_a, &original_a);
-    let (source_b, installed_b) = install_preset(&root_b, &original_b);
-    let dsh_preset_copy_a = install_dsh_preset_decoy(&dsh_home_a, "dsh-installed-copy-A");
-    let dsh_preset_copy_b = install_dsh_preset_decoy(&dsh_home_b, "dsh-installed-copy-B");
-    let dsh_preset_copy_a_before =
-        fs::read_to_string(&dsh_preset_copy_a).expect("read synthetic A decoy");
-    let dsh_preset_copy_b_before =
-        fs::read_to_string(&dsh_preset_copy_b).expect("read synthetic B decoy");
-
-    let (port_a, port_b) = reserve_distinct_ports();
-    let console_a = ConsoleProcess::start(&root_a, port_a, &dsh_home_a);
-    let console_b = ConsoleProcess::start(&root_b, port_b, &dsh_home_b);
-    assert_ne!(console_a.port, console_b.port);
-
-    let invalid_preset = http_request(
-        console_a.port,
-        "GET",
-        "/api/preset/sim-prompt/backups?preset=../../qq-chat-v2",
-        Some(token_a),
-        None,
-        None,
+    let source = root.join("resources/dsh/agent-presets/qq-chat-v2/agent.cordis.yml");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(
+        &source,
+        "- id: persona\n  config:\n    prefix: |-\n      synthetic\n",
     )
-    .expect("reject preset path traversal through HTTP");
-    expect_json(invalid_preset, 400, "invalid preset path");
+    .unwrap();
 
-    let read_path = "/api/preset/sim-prompt?preset=qq-chat-v2";
-    let read_a = http_request(console_a.port, "GET", read_path, Some(token_a), None, None)
-        .expect("read A selected preset source");
-    let read_a = expect_json(read_a, 200, "A selected preset source");
-    assert_eq!(read_a["content"], original_a);
-    assert_eq!(read_a["status"]["installed"], true);
-    let read_b = http_request(console_b.port, "GET", read_path, Some(token_b), None, None)
-        .expect("read B selected preset source");
-    let read_b = expect_json(read_b, 200, "B selected preset source");
-    assert_eq!(read_b["content"], original_b);
-    assert_eq!(read_b["status"]["installed"], true);
+    let (port, _) = reserve_distinct_ports();
+    let console = ConsoleProcess::start(&root, port, &home);
 
-    let write_a = http_request(
-        console_a.port,
-        "POST",
-        "/api/preset/sim-prompt",
-        Some(token_a),
-        None,
-        Some(&json!({ "preset": "qq-chat-v2", "content": updated_a })),
-    )
-    .expect("update A selected preset through HTTP");
-    let write_a = expect_json(write_a, 200, "A selected preset update");
-    assert_eq!(write_a["synced"], false);
-    assert_eq!(write_a["requiresRestart"], true);
-    assert_eq!(write_a["chars"], updated_a.encode_utf16().count());
-    assert_eq!(
-        fs::read_to_string(&installed_a).expect("read untouched A installed copy"),
-        preset_yaml(&original_a)
-    );
-    assert_eq!(
-        fs::read_to_string(&installed_b).expect("read untouched B installed copy after A update"),
-        preset_yaml(&original_b)
-    );
-
-    let unchanged_b = http_request(console_b.port, "GET", read_path, Some(token_b), None, None)
-        .expect("verify B source after A update");
-    let unchanged_b = expect_json(unchanged_b, 200, "B source after A update");
-    assert_eq!(unchanged_b["content"], original_b);
-
-    let write_b = http_request(
-        console_b.port,
-        "POST",
-        "/api/preset/sim-prompt",
-        Some(token_b),
-        None,
-        Some(&json!({ "preset": "qq-chat-v2", "content": updated_b })),
-    )
-    .expect("update B selected preset through HTTP");
-    let write_b = expect_json(write_b, 200, "B selected preset update");
-    assert_eq!(write_b["synced"], false);
-    assert_eq!(write_b["requiresRestart"], true);
-    assert_eq!(
-        fs::read_to_string(&installed_a).expect("read untouched A installed copy after B update"),
-        preset_yaml(&original_a)
-    );
-    assert_eq!(
-        fs::read_to_string(&installed_b).expect("read untouched B installed copy after B update"),
-        preset_yaml(&original_b)
-    );
-
-    let updated_a_read = http_request(console_a.port, "GET", read_path, Some(token_a), None, None)
-        .expect("verify A source after B update");
-    let updated_a_read = expect_json(updated_a_read, 200, "A source after B update");
-    assert_eq!(updated_a_read["content"], updated_a);
-
-    let backups_a = http_request(
-        console_a.port,
-        "GET",
-        "/api/preset/sim-prompt/backups?preset=qq-chat-v2",
-        Some(token_a),
-        None,
-        None,
-    )
-    .expect("list A selected preset backups");
-    let backups_a = expect_json(backups_a, 200, "A selected preset backups");
-    assert_eq!(backups_a["backups"].as_array().map(Vec::len), Some(1));
-    let backup_a = backups_a["backups"][0]["file"]
-        .as_str()
-        .expect("A backup response includes its filename")
-        .to_string();
-
-    let backups_b = http_request(
-        console_b.port,
-        "GET",
-        "/api/preset/sim-prompt/backups?preset=qq-chat-v2",
-        Some(token_b),
-        None,
-        None,
-    )
-    .expect("list B selected preset backups");
-    let backups_b = expect_json(backups_b, 200, "B selected preset backups");
-    assert_eq!(backups_b["backups"].as_array().map(Vec::len), Some(1));
-    let backup_b = backups_b["backups"][0]["file"]
-        .as_str()
-        .expect("B backup response includes its filename")
-        .to_string();
-
-    let backup_dir_a = root_a.join("data/preset-backups");
-    let backup_dir_b = root_b.join("data/preset-backups");
-    assert_eq!(
-        fs::read_to_string(backup_dir_a.join(&backup_a)).expect("read selected A backup"),
-        preset_yaml(&original_a)
-    );
-    assert_eq!(
-        fs::read_to_string(backup_dir_b.join(&backup_b)).expect("read selected B backup"),
-        preset_yaml(&original_b)
-    );
-
-    let restore_a = http_request(
-        console_a.port,
-        "POST",
-        "/api/preset/sim-prompt/restore",
-        Some(token_a),
-        None,
-        Some(&json!({ "preset": "qq-chat-v2", "file": backup_a })),
-    )
-    .expect("restore A selected backup");
-    let restore_a = expect_json(restore_a, 200, "A selected preset restore");
-    assert_eq!(restore_a["restoredFrom"], backup_a);
-    assert_eq!(
-        fs::read_to_string(&installed_a).expect("read untouched A installed copy"),
-        preset_yaml(&original_a)
-    );
-    assert_eq!(
-        fs::read_to_string(&installed_b).expect("read untouched B installed copy after A restore"),
-        preset_yaml(&original_b)
-    );
-
-    let b_after_restore_a =
-        http_request(console_b.port, "GET", read_path, Some(token_b), None, None)
-            .expect("verify B after A restore");
-    let b_after_restore_a = expect_json(b_after_restore_a, 200, "B source after A restore");
-    assert_eq!(b_after_restore_a["content"], updated_b);
-
-    let restore_b = http_request(
-        console_b.port,
-        "POST",
-        "/api/preset/sim-prompt/restore",
-        Some(token_b),
-        None,
-        Some(&json!({ "preset": "qq-chat-v2", "file": backup_b })),
-    )
-    .expect("restore B selected backup");
-    let restore_b = expect_json(restore_b, 200, "B selected preset restore");
-    assert_eq!(restore_b["restoredFrom"], backup_b);
-    assert_eq!(
-        fs::read_to_string(&installed_b).expect("read untouched B installed copy"),
-        preset_yaml(&original_b)
-    );
-
-    for (process, token, expected) in [
-        (&console_a, token_a, &original_a),
-        (&console_b, token_b, &original_b),
+    for (method, path, body) in [
+        ("GET", "/api/preset/sim-prompt?preset=qq-chat-v2", None),
+        (
+            "GET",
+            "/api/preset/sim-prompt/backups?preset=qq-chat-v2",
+            None,
+        ),
+        (
+            "POST",
+            "/api/preset/sim-prompt",
+            Some(json!({ "preset": "qq-chat-v2", "content": "new" })),
+        ),
+        (
+            "POST",
+            "/api/preset/sim-prompt/restore",
+            Some(json!({ "preset": "qq-chat-v2" })),
+        ),
     ] {
-        let final_read = http_request(process.port, "GET", read_path, Some(token), None, None)
-            .expect("read restored preset through HTTP");
-        let final_read = expect_json(final_read, 200, "restored preset");
-        assert_eq!(&final_read["content"], expected);
+        let resp = http_request(console.port, method, path, Some(token), None, body.as_ref())
+            .expect("request retired preset route");
+        assert_eq!(resp.status, 404, "{method} {path} must return 404");
     }
     assert_eq!(
-        fs::read_to_string(&source_a).expect("read restored A source"),
-        preset_yaml(&original_a)
-    );
-    assert_eq!(
-        fs::read_to_string(&installed_a).expect("read updated A installed copy"),
-        preset_yaml(&original_a)
-    );
-    assert_eq!(
-        fs::read_to_string(&source_b).expect("read restored B source"),
-        preset_yaml(&original_b)
-    );
-    assert_eq!(
-        fs::read_to_string(&installed_b).expect("read updated B installed copy"),
-        preset_yaml(&original_b)
-    );
-    assert_eq!(
-        fs::read_to_string(&dsh_preset_copy_a).unwrap(),
-        dsh_preset_copy_a_before
-    );
-    assert_eq!(
-        fs::read_to_string(&dsh_preset_copy_b).unwrap(),
-        dsh_preset_copy_b_before
-    );
-
-    fs::remove_file(&source_a).expect("remove only selected A preset source");
-    let missing_source = http_request(console_a.port, "GET", read_path, Some(token_a), None, None)
-        .expect("request missing selected A preset source");
-    expect_json(missing_source, 500, "missing selected A preset source");
-
-    fs::write(&source_a, "- id: other\n  config: {}\n")
-        .expect("write malformed selected A preset source");
-    let malformed_source =
-        http_request(console_a.port, "GET", read_path, Some(token_a), None, None)
-            .expect("request malformed selected A preset source");
-    expect_json(malformed_source, 500, "malformed selected A preset source");
-    let final_b = http_request(console_b.port, "GET", read_path, Some(token_b), None, None)
-        .expect("verify B after selected A source errors");
-    assert_eq!(
-        expect_json(final_b, 200, "B after selected A source errors")["content"],
-        original_b
+        fs::read_to_string(&source).unwrap(),
+        "- id: persona\n  config:\n    prefix: |-\n      synthetic\n"
     );
 }
 

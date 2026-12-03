@@ -599,7 +599,7 @@ fn ticket24_fix2_a_generated_token_stays_out_of_config_settings_and_audit() {
     let generated = reply["token"].as_str().unwrap().to_string();
     let writes = [
         ("/api/socialV2/config", json!({"send": {"maxSendPerMinute": 7}})),
-        ("/api/roles/limit", json!({"maxInjectChars": 5000})),
+        ("/api/role-mode", json!({"mode": "active"})),
         ("/api/slang/config", json!({"injectMax": 5})),
         ("/api/security", json!({"interceptNotify": false, "confirm": true})),
         ("/api/whitelist", json!({"allow": {"groups": [420042, 420043]}, "confirm": true})),
@@ -643,7 +643,7 @@ fn ticket24_fix2_every_config_writer_waits_for_the_gate_and_rereads_inside_it() 
     type Call = Box<dyn FnOnce(RuntimeContext) -> (u16, Value) + Send>;
     let post = |path: &'static str, body: Value| -> Call { Box::new(move |c: RuntimeContext| admin_request(&c, "POST", path, Some(&body))) };
     let writers: Vec<(&str, Call, fn(&Value) -> bool)> = vec![
-        ("roles-limit", post("/api/roles/limit", json!({"maxInjectChars": 5001})), |c| c["role"]["maxInjectChars"] == 5001),
+        ("slang-config", post("/api/slang/config", json!({"injectMax": 7})), |c| c["slang"]["injectMax"] == 7),
         ("socialV2-config", post("/api/socialV2/config", json!({"send": {"maxSendPerMinute": 9}})), |c| c["socialV2"]["send"]["maxSendPerMinute"] == 9),
     ];
     for (name, call, landed) in writers {

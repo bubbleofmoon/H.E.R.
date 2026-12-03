@@ -9,7 +9,7 @@
 
 use crate::{
     conversation_state::{Conversation, MemberImpression, UnreadMessage},
-    role::js_trim,
+    text_util::js_trim,
 };
 use indexmap::IndexMap;
 use serde_json::{json, Value};

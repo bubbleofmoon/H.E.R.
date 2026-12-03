@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Copy,
-  Download,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -12,7 +11,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  LegacyRolesSummaryResponse,
   PERSONA_UPDATED_EVENT,
   PersonaListResponse,
   WakeWordsResponse,
@@ -22,11 +20,8 @@ import {
   duplicatePersona,
   emitPersonaUpdated,
   fetchPersonasList,
-  fetchRoles,
   fetchWakeWords,
-  importRoleCards,
   undoWakeWords,
-  updateRoleInjectLimit,
 } from '../../api/her';
 import { EmptyState, SearchInput, SkeletonLines, SkeletonRows } from '../../components/ConsoleWidgets';
 import {
@@ -49,12 +44,9 @@ export const PersonaLibraryTab: React.FC = () => {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [rolesError, setRolesError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const [personaData, setPersonaData] = useState<PersonaListResponse | null>(null);
-  const [rolesData, setRolesData] = useState<LegacyRolesSummaryResponse | null>(null);
-  const [injectLimitInput, setInjectLimitInput] = useState('');
   const [search, setSearch] = useState('');
 
   // Create form
@@ -80,7 +72,6 @@ export const PersonaLibraryTab: React.FC = () => {
 
   const mountedRef = useRef(true);
   const listGenRef = useRef(0);
-  const rolesGenRef = useRef(0);
   const wakeGenRef = useRef(0);
 
   useEffect(() => {
@@ -88,21 +79,6 @@ export const PersonaLibraryTab: React.FC = () => {
     return () => {
       mountedRef.current = false;
     };
-  }, []);
-
-  const loadRolesSummary = useCallback(async () => {
-    const gen = ++rolesGenRef.current;
-    setRolesError(null);
-    try {
-      const rRes = await fetchRoles();
-      if (!mountedRef.current || gen !== rolesGenRef.current) return;
-      setRolesData(rRes);
-      setInjectLimitInput(String(rRes.limits?.injectMaxChars ?? 6000));
-    } catch (err) {
-      if (!mountedRef.current || gen !== rolesGenRef.current) return;
-      setRolesData(null);
-      setRolesError(formatErrorMessage(err, '读取遗留角色注入上限失败'));
-    }
   }, []);
 
   const loadAll = useCallback(async () => {
@@ -121,8 +97,7 @@ export const PersonaLibraryTab: React.FC = () => {
         setLoading(false);
       }
     }
-    void loadRolesSummary();
-  }, [loadRolesSummary]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -369,53 +344,6 @@ export const PersonaLibraryTab: React.FC = () => {
     });
   };
 
-  const handleImportRoles = () => {
-    openConfirm({
-      title: '确认从角色卡导入人设？',
-      description:
-        '将一次性扫描并导入 resources/roles/*.md 为已批准人设。导入后该操作不可重复触发。',
-      confirmLabel: '开始导入',
-      onConfirm: async () => {
-        setBusy(true);
-        try {
-          const res = await importRoleCards();
-          if (!mountedRef.current) return;
-          pushToast(
-            `已导入 ${res.imported.length} 个人设${res.skipped.length > 0 ? `，跳过 ${res.skipped.length} 个` : ''}`,
-            'success',
-          );
-          emitPersonaUpdated();
-        } catch (err) {
-          throw new Error(formatErrorMessage(err, '导入角色卡失败'));
-        } finally {
-          if (mountedRef.current) setBusy(false);
-        }
-      },
-    });
-  };
-
-  const handleSaveInjectLimit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!rolesData || rolesError) return;
-    const num = Number(injectLimitInput);
-    if (!Number.isFinite(num) || num < 1000 || num > 20000) {
-      pushToast('注入上限需在 1000 到 20000 字符之间', 'warn');
-      return;
-    }
-    setBusy(true);
-    try {
-      const res = await updateRoleInjectLimit(Math.round(num));
-      if (!mountedRef.current) return;
-      setInjectLimitInput(String(res.maxInjectChars));
-      pushToast(`已更新角色注入上限为 ${res.maxInjectChars} 字符`, 'success');
-      await loadRolesSummary();
-    } catch (err) {
-      pushToast(formatErrorMessage(err, '更新注入上限失败'), 'danger');
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  };
-
   const handleUndoWakeLog = (targetConv: string, logId: number) => {
     if (!targetConv || targetConv !== wakeConv) return;
     openConfirm({
@@ -474,15 +402,6 @@ export const PersonaLibraryTab: React.FC = () => {
           subtitle="点击任意人设行在右侧抽屉编辑 core / compact / notes、审批版本或调整粘人度。"
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={busy || personaData?.importedRolesAt != null}
-                onClick={handleImportRoles}
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden={true} />
-                {personaData?.importedRolesAt ? '已导入角色卡' : '从角色卡导入'}
-              </Button>
               <Button size="sm" variant="primary" onClick={() => setCreateOpen((v) => !v)}>
                 <Plus className="h-3.5 w-3.5" aria-hidden={true} />
                 新建人设
@@ -657,11 +576,6 @@ export const PersonaLibraryTab: React.FC = () => {
             <div className="w-full max-w-xs">
               <SearchInput value={search} onChange={setSearch} placeholder="筛选人设名称或 ID…" />
             </div>
-            {personaData?.importedRolesAt && (
-              <span className="text-micro text-fg-muted">
-                角色卡已导入于 {formatDateTimeMs(personaData.importedRolesAt)}
-              </span>
-            )}
           </div>
 
           {error && (
@@ -673,7 +587,7 @@ export const PersonaLibraryTab: React.FC = () => {
           {!loading && (personaData?.personas.length ?? 0) === 0 ? (
             <EmptyState
               title="暂无人设"
-              description="可点击下方按钮新建人设，或从已有角色卡一次性导入。"
+              description="可点击下方按钮新建人设。"
               action={
                 <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
                   <Plus className="h-3.5 w-3.5" aria-hidden={true} />
@@ -934,61 +848,6 @@ export const PersonaLibraryTab: React.FC = () => {
         </Card>
 
         <div className="space-y-4">
-          <Card>
-            <CardHeader
-              title="角色卡注入上限（管理员代理 / 兼容层）"
-              subtitle="人设库已统一承担所有版本化编辑与分配；此处仅保留角色文本注入长度限制。"
-            />
-            <div className="space-y-3 p-4 text-compact">
-              {rolesError && (
-                <Callout
-                  tone="danger"
-                  role="alert"
-                  compact
-                  actions={
-                    <Button size="sm" variant="secondary" onClick={() => void loadRolesSummary()}>
-                      重试
-                    </Button>
-                  }
-                >
-                  {rolesError}
-                </Callout>
-              )}
-
-              <form className="flex flex-wrap items-end gap-2" onSubmit={(e) => void handleSaveInjectLimit(e)}>
-                <div className="flex-1 space-y-1">
-                  <label htmlFor="persona-inject-limit" className="block text-micro text-fg-secondary">
-                    最大注入字符数 (1000–20000)
-                  </label>
-                  <TextInput
-                    id="persona-inject-limit"
-                    type="number"
-                    min={1000}
-                    max={20000}
-                    disabled={!rolesData || Boolean(rolesError)}
-                    value={injectLimitInput}
-                    onChange={(e) => setInjectLimitInput(e.target.value)}
-                    className="tabular-nums"
-                  />
-                </div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  type="submit"
-                  disabled={busy || !rolesData || Boolean(rolesError)}
-                >
-                  保存上限
-                </Button>
-              </form>
-              {rolesData && (
-                <div className="text-micro text-fg-muted">
-                  当前共有 {rolesData.roles.length} 张遗留角色卡文件
-                  {rolesData.current ? `，管理员代理模式当前选用「${rolesData.current}」` : ''}。
-                </div>
-              )}
-            </div>
-          </Card>
-
           <Card>
             <CardHeader
               title={
