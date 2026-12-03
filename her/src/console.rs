@@ -8152,6 +8152,11 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
         let (status, content_type, body) = crate::console_eval::route(admin_caller, &req.method, &req.path, &req.query, &req.body);
         return (status, content_type.to_string(), body);
     }
+    if crate::console_skills::is_route(&req.path) {
+        let Some(admin_caller) = caller.admin() else { return admin_required(); };
+        let (status, content_type, body) = crate::console_skills::route(admin_caller, &req.method, &req.path, &req.query, &req.body);
+        return (status, content_type.to_string(), body);
+    }
     let role_management_body = match role_management_dispatch_body(req) {
         Ok(body) => body,
         Err((status, message)) => {

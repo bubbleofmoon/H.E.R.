@@ -713,6 +713,15 @@ fn assemble_core(
                 None,
                 vec![crate::rules::boundary_core_block(cfg).trim_end().to_string()],
             ),
+            Section::parts(
+                "skills",
+                None,
+                vec![crate::hand_skills::render_active_skill_index(
+                    context,
+                    cfg,
+                    crate::hand_skills::ACTIVE_SKILL_INDEX_MAX_TOKENS,
+                )],
+            ),
         ],
         &Budgets::from_cfg(cfg),
     );

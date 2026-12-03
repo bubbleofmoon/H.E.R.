@@ -820,6 +820,17 @@ pub(crate) fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
                 .with_body(body_limit),
         );
     }
+    if crate::console_skills::is_route_for(method, path) {
+        let body_limit = if method == "POST" {
+            BodyLimit::Max1Mb
+        } else {
+            BodyLimit::None
+        };
+        return Some(
+            RoutePolicy::admin("hand skill routes are restricted to administrators")
+                .with_body(body_limit),
+        );
+    }
     if crate::console_eval::is_route_for(method, path) {
         let body_limit = if method == "POST" {
             BodyLimit::Max1Mb

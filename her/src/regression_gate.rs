@@ -371,26 +371,7 @@ fn check_diff_leakage(
                 detail: format!("candidate diff contains conversation scope key '{scope}'"),
             });
         }
-        let lower = seg.to_ascii_lowercase();
-        let has_eval_marker = [
-            "messageid",
-            "message_id",
-            "seq=",
-            "seq:",
-            "[m-",
-            "m-self-",
-            "m-priv-",
-            "eval-",
-            "faithfulness-",
-            "评测集",
-            "eval set",
-            "基准测试",
-            "只在这条消息",
-            "在刚才那条消息",
-        ]
-        .iter()
-        .any(|m| lower.contains(m));
-        if has_eval_marker || contains_speaker_hearsay_id(seg) {
+        if has_eval_log_overfitting(seg) {
             findings.push(LeakageFinding {
                 kind: "eval_log_overfitting".to_string(),
                 detail: "candidate diff overfits to eval-log or message/member record identifiers"
@@ -400,6 +381,29 @@ fn check_diff_leakage(
     }
 
     findings
+}
+
+pub(crate) fn has_eval_log_overfitting(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_eval_marker = [
+        "messageid",
+        "message_id",
+        "seq=",
+        "seq:",
+        "[m-",
+        "m-self-",
+        "m-priv-",
+        "eval-",
+        "faithfulness-",
+        "评测集",
+        "eval set",
+        "基准测试",
+        "只在这条消息",
+        "在刚才那条消息",
+    ]
+    .iter()
+    .any(|m| lower.contains(m));
+    has_eval_marker || contains_speaker_hearsay_id(text)
 }
 
 pub(crate) fn contains_speaker_hearsay_id(text: &str) -> bool {
@@ -605,7 +609,7 @@ pub(crate) fn check_layer1_and_leakage(
     (l1_failures, leakage)
 }
 
-fn prune_text_lines(text: &str, forbidden_dups: &HashSet<String>) -> (String, usize) {
+pub(crate) fn prune_text_lines(text: &str, forbidden_dups: &HashSet<String>) -> (String, usize) {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out_lines: Vec<String> = Vec::new();
     let mut pruned = 0usize;

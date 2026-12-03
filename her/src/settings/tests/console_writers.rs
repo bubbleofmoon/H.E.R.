@@ -484,6 +484,7 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         ("console_persona.rs", include_str!("../../console_persona.rs")),
         ("console_evolution.rs", include_str!("../../console_evolution.rs")),
         ("console_playbook.rs", include_str!("../../console_playbook.rs")),
+        ("console_skills.rs", include_str!("../../console_skills.rs")),
         ("console_eval.rs", include_str!("../../console_eval.rs")),
         ("console_reply.rs", include_str!("../../console_reply.rs")),
         ("console_rules.rs", include_str!("../../console_rules.rs")),
