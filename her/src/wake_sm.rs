@@ -180,6 +180,7 @@ pub(crate) fn proactive_target_label_with_store(
         .or_else(|| conv.last_reach_out_target().map(str::to_string))
 }
 
+#[cfg(test)]
 pub(crate) fn proactive_target_label_for_runtime(
     context: &RuntimeContext,
     cfg: &Value,

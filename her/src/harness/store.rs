@@ -1378,22 +1378,18 @@ mod tests {
         let root = &fixture.0;
         std::fs::write(root.join("config/harness-api-key"), "fixture-harness-record-key").unwrap();
         let context = RuntimeContext::from_root(root).unwrap();
-        let secret = "fixture-endpoint-record-key";
-        crate::settings::apply(&context, crate::settings::CLI_MODEL_API_KEY.key, &json!(secret), "fixture", "console").unwrap();
         let harness_secret = "fixture-harness-db-record-key";
         crate::settings::apply(&context, crate::settings::HARNESS_API_KEY.key, &json!(harness_secret), "fixture", "console").unwrap();
         let known = record_credentials(&context).unwrap();
-        let captured = safe_record(&known, &json!({"body": format!("{secret} {harness_secret}")}));
-        let message = safe_message(&known, ChatMessage::assistant(format!("before {secret} {harness_secret} after"))).unwrap();
+        let captured = safe_record(&known, &json!({"body": harness_secret}));
+        let message = safe_message(&known, ChatMessage::assistant(format!("before {harness_secret} after"))).unwrap();
         assert!(
-            !captured.to_string().contains(secret)
-                && !captured.to_string().contains(harness_secret)
-                && !message.to_string().contains(secret)
+            !captured.to_string().contains(harness_secret)
                 && !message.to_string().contains(harness_secret),
             "harness record exposed a stored credential"
         );
         let route = ModelRoute::for_model(&context, "fixture-model").unwrap();
-        assert_eq!(route.redact(&format!("fixture-harness-record-key {secret} {harness_secret}")), "[REDACTED] [REDACTED] [REDACTED]");
+        assert_eq!(route.redact(&format!("fixture-harness-record-key {harness_secret}")), "[REDACTED] [REDACTED]");
     }
 
     #[test]

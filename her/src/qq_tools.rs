@@ -364,10 +364,6 @@ impl ApiCall {
         self.timeout_ms = ms;
         self
     }
-    fn connect_timeout(mut self, ms: u64) -> Self {
-        self.connect_timeout_ms = ms;
-        self
-    }
 }
 
 #[derive(Debug)]
@@ -453,12 +449,6 @@ impl Api<'_> {
                 }
             }
         })
-    }
-
-    fn response(&self, call: ApiCall, send: bool) -> Result<(u16, Value), ApiFailure> {
-        let reply = self.request(call, send)?;
-        let body = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-        Ok((reply.status, body))
     }
 
     /// JS `onebot(action, params)`: Ok(data) or Err(message).
@@ -614,25 +604,6 @@ fn put(map: &mut Map<String, Value>, key: &str, value: Option<&Value>) {
     if let Some(v) = value {
         map.insert(key.to_string(), v.clone());
     }
-}
-
-/// Reserved2 CLI drafts share the authenticated QQ send endpoint.
-pub(crate) fn send_reserved2_reply_with_at(
-    context: &RuntimeContext,
-    key: &str,
-    token: &str,
-    text: &str,
-    at_user_id: Option<i64>,
-) -> Result<(u16, Value), ApiFailure> {
-    let mut body = json!({"key": key, "messages": [text]});
-    if let Some(uid) = at_user_id.filter(|&uid| uid > 0 && key.starts_with("group:")) {
-        body["atUserId"] = json!(uid);
-    }
-    Api { context, filter_reads: false }.response(
-        ApiCall::post("/api/socialV2/send-message", body)
-            .token(token).timeout(300_000).connect_timeout(1000),
-        true,
-    )
 }
 
 // ----- tool execution -------------------------------------------------------------------------------------

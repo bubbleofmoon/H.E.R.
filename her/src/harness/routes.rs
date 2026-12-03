@@ -783,7 +783,7 @@ pub(crate) fn model_failure(error: &genai::Error) -> crate::model_failure::Failu
         _ => None,
     };
     if let Some(body) = &body {
-        if let Some(failure) = crate::backend::json_output_failure(body) {
+        if let Some(failure) = crate::model_failure::json_output_failure(body) {
             return failure;
         }
     }

@@ -29,11 +29,6 @@
     "expect": 1,
     "undocumented_unsafe": 0
   },
-  "her/src/backend.rs": {
-    "unwrap": 1,
-    "expect": 1,
-    "undocumented_unsafe": 0
-  },
   "her/src/backup.rs": {
     "unwrap": 0,
     "expect": 6,
@@ -187,7 +182,7 @@
   "her/src/process_tree.rs": {
     "unwrap": 0,
     "expect": 0,
-    "undocumented_unsafe": 31
+    "undocumented_unsafe": 1
   },
   "her/src/question.rs": {
     "unwrap": 3,
@@ -265,7 +260,7 @@
     "undocumented_unsafe": 0
   },
   "her/src/turn_engine.rs": {
-    "unwrap": 2,
+    "unwrap": 1,
     "expect": 0,
     "undocumented_unsafe": 0
   },

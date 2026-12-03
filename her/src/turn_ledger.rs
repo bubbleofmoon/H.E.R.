@@ -2503,6 +2503,7 @@ impl Recorder {
     }
 
     /// Must succeed before model execution starts.
+    #[cfg(test)]
     pub fn attempt(&self, rpc_id: &str, session_id: &str) -> Result<(), String> {
         self.attempt_with_layers(rpc_id, session_id, None)
     }

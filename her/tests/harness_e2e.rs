@@ -3097,21 +3097,29 @@ fn tool_preview_of_a_long_qq_read_keeps_its_refusal_references() {
 // Isolated CLI containment is Windows-only; the portable exit-code test covers its decoder here.
 #[cfg(windows)]
 #[test]
-fn nonzero_cli_private_output_stays_out_of_trial_logs_errors_and_owner_alerts() {
-    // The pinned CLI route is a reserved2 route (docs/agents/dependency-recovery.md); chat mode ignores the pin.
-    for mode in ["reserved2"] {
+fn active_cli_pin_fails_closed_without_harness_fallback_and_dormant_dsh_uses_harness() {
+    for mode in ["reserved2", "chat"] {
+        let model = FakeModel::script(vec![ModelReply::Text("unexpected harness reply".into())]);
         let mut rig = Rig::new(
-            &format!("cli-private-output-{mode}"),
+            &format!("cli-pin-fail-closed-{mode}"),
             Seed {
                 mode,
-                config: json!({"backends":{"sessions":{GROUP_KEY:"private-output-cli"},"list":[{
-                    "id":"private-output-cli","env":{"OPENAI_API_KEY":"fixture-local-cli-key"},"kind":"cli","cmd":"powershell.exe",
-                    "args":["-NoProfile","-NonInteractive","-Command",
-                        "$null = [Console]::In.ReadToEnd(); [IO.File]::WriteAllText((Join-Path $env:HER_RUNTIME_ROOT 'data/cli-private-probe.txt'), '7'); [Console]::Out.WriteLine('CHAT_SECRET synthetic-nickname token-fixture'); [Console]::Error.WriteLine('CHAT_SECRET synthetic-nickname token-fixture'); exit 7"]
-                }]}}),
+                config: json!({
+                    "harness": {"model": "fake-chat"},
+                    "backends": {"sessions": {GROUP_KEY: "retired-cli"}}
+                }),
                 ..Seed::default()
             },
         );
+        fs::write(
+            rig.root.join("config/harness-api-key"),
+            "synthetic-model-key-67",
+        )
+        .unwrap();
+        let deps_path = rig.root.join("dependencies.json");
+        let mut deps: Value = serde_json::from_slice(&fs::read(&deps_path).unwrap()).unwrap();
+        deps["model"] = json!(model.base);
+        fs::write(deps_path, deps.to_string()).unwrap();
         rig.start();
         rig.push(group_event(
             81806,
@@ -3120,52 +3128,38 @@ fn nonzero_cli_private_output_stays_out_of_trial_logs_errors_and_owner_alerts() 
             "",
             vec![text_seg("hello CLI")],
         ));
-        assert!(wait_for(LONG, || rig
-            .ledger()
-            .iter()
-            .any(|r| r["k"] == "ended" && r["outcome"] == "failed")));
-        assert_eq!(
-            fs::read_to_string(rig.root.join("data/cli-private-probe.txt")).unwrap(),
-            "7",
-            "the synthetic CLI must actually execute before privacy is checked"
+        assert!(
+            wait_for(LONG, || {
+                fs::read_to_string(rig.root.join("candidate-out.log"))
+                    .unwrap_or_default()
+                    .contains("retired")
+            }),
+            "{mode}: candidate-out.log did not record retired CLI diagnostic"
         );
-        let alerts = rig.wait_texts(OWNER_KEY, 1);
-        let trials = rig.data_lines("logs/opencode-trial.jsonl");
-        assert_eq!(trials.len(), 1, "{mode}");
-        assert_eq!(trials[0]["ok"], false);
-        assert!(alerts[0].contains("backend=private-output-cli"));
-        for private in ["CHAT_SECRET", "synthetic-nickname", "token-fixture"] {
-            assert!(
-                !trials[0].to_string().contains(private),
-                "{mode}: {trials:?}"
-            );
-            assert!(!alerts[0].contains(private), "{mode}: {alerts:?}");
-            assert!(!serde_json::to_string(&rig.ledger())
-                .unwrap()
-                .contains(private));
-            assert!(!fs::read_to_string(rig.root.join("candidate-err.log"))
-                .unwrap_or_default()
-                .contains(private));
-        }
+        assert!(
+            lock(&model.requests).is_empty(),
+            "{mode}: failed-closed CLI pin must never contact Harness model endpoint"
+        );
+        assert!(
+            rig.ledger().is_empty(),
+            "{mode}: no turn may begin on Harness"
+        );
         assert!(rig.texts_to(GROUP_KEY).iter().all(|s| s == ACK));
     }
-}
 
-#[cfg(windows)]
-#[test]
-fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_harness() {
-    let model = FakeModel::script(vec![ModelReply::Text("harness chat reply".into())]);
+    let model = FakeModel::script(vec![ModelReply::Text("harness dormant reply".into())]);
     let mut rig = Rig::new(
-        "cli-pin-ignored-chat",
+        "dormant-dsh-uses-harness",
         Seed {
             mode: "chat",
             config: json!({
                 "harness": {"model": "fake-chat"},
-                "backends":{"sessions":{GROUP_KEY:"private-output-cli"},"list":[{
-                "id":"private-output-cli","env":{"OPENAI_API_KEY":"fixture-local-cli-key"}, "kind":"cli","cmd":"powershell.exe",
-                "args":["-NoProfile","-NonInteractive","-Command",
-                    "$null = [Console]::In.ReadToEnd(); [IO.File]::WriteAllText((Join-Path $env:HER_RUNTIME_ROOT 'data/cli-private-probe.txt'), '7'); [Console]::Out.WriteLine('CHAT_SECRET synthetic-nickname token-fixture'); [Console]::Error.WriteLine('CHAT_SECRET synthetic-nickname token-fixture'); exit 7"]
-            }]}}),
+                "backends": {
+                    "default": "dsh",
+                    "mcpRustBridge": true,
+                    "list": [{"id": "dsh-unused", "kind": "cli", "cmd": "nonexistent-cli"}]
+                }
+            }),
             ..Seed::default()
         },
     );
@@ -3180,11 +3174,11 @@ fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_harness() {
     fs::write(deps_path, deps.to_string()).unwrap();
     rig.start();
     rig.push(group_event(
-        81806,
+        81807,
         1001,
         "tester",
         "",
-        vec![text_seg("hello CLI")],
+        vec![text_seg("hello dormant dsh")],
     ));
     assert!(wait_for(LONG, || rig
         .ledger()
@@ -3194,19 +3188,14 @@ fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_harness() {
         rig.ledger()
             .iter()
             .any(|r| r["k"] == "begun" && r["backend"] == "harness"),
-        "chat mode must run the turn on harness: {:?}",
+        "dormant backends.default=dsh must run on harness: {:?}",
         rig.ledger()
     );
     assert!(
-        !rig.root.join("data/cli-private-probe.txt").exists(),
-        "chat mode must not start the pinned CLI"
-    );
-    assert!(rig.data_lines("logs/opencode-trial.jsonl").is_empty());
-    assert!(
         rig.texts_to(GROUP_KEY)
             .iter()
-            .any(|t| t == "harness chat reply"),
-        "harness must answer the chat turn"
+            .any(|t| t == "harness dormant reply"),
+        "harness must answer when backends.default=dsh is dormant"
     );
 }
 

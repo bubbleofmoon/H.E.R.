@@ -16,19 +16,6 @@ pub(crate) const WEB_SEARCH_API_KEY: Setting = Setting {
     secret: true,
 };
 
-pub(crate) const CLI_MODEL_API_KEY: Setting = Setting {
-    key: "cliModel.apiKey",
-    pointer: "/cliModel/apiKey",
-    kind: &ApiKey,
-    applies: "live",
-    group: "endpoint credentials",
-    label: "CLI model relay API key",
-    hint:
-        "Used for the selected runtime's model endpoint. Set it again after changing that endpoint.",
-    chat: false,
-    secret: true,
-};
-
 pub(crate) const HARNESS_API_KEY: Setting = Setting {
     key: "harness.apiKey",
     pointer: "/harness/apiKey",
@@ -55,7 +42,6 @@ pub(crate) const ADMINISTRATOR_PASSWORD: Setting = Setting {
 
 pub(super) const SETTINGS: &[Setting] = &[
     WEB_SEARCH_API_KEY,
-    CLI_MODEL_API_KEY,
     HARNESS_API_KEY,
     ADMINISTRATOR_PASSWORD,
 ];

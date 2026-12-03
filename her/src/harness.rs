@@ -1595,7 +1595,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             let calls: Vec<_> = content.tool_calls().into_iter().cloned().collect();
             let text = content.joined_texts().unwrap_or_default();
             if calls.is_empty() {
-                if let Some(failure) = crate::backend::plain_output_failure(&text) {
+                if let Some(failure) = crate::model_failure::plain_output_failure(&text) {
                     return missed_step(
                         failure.class,
                         failure.summary(),

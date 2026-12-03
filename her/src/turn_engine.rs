@@ -81,6 +81,33 @@ pub(crate) fn handover_summary(
         .filter(|_| record.engine.as_deref() == Some("harness") && record.epoch.as_deref() == Some(generation)))
 }
 
+/// Return a retirement diagnostic when config actively pins a conversation or default engine to a retired CLI backend.
+/// Dormant `"backends": {"default": "dsh" | "harness" | "", "list": [...], "mcpRustBridge": true}` returns `None`.
+pub(crate) fn retired_cli_pin(cfg: &Value, conversation: &str) -> Option<String> {
+    if let Some(id) = cfg
+        .pointer("/backends/sessions")
+        .and_then(|sessions| sessions.get(conversation))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(format!(
+            "legacy CLI backend \"{id}\" is retired; remove backends.sessions[\"{conversation}\"] to run on Harness"
+        ));
+    }
+    if let Some(id) = cfg
+        .pointer("/backends/default")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !matches!(*id, "dsh" | "harness"))
+    {
+        return Some(format!(
+            "legacy CLI backend \"{id}\" is retired; remove backends.default to run on Harness"
+        ));
+    }
+    None
+}
+
 /// The turn engine (`Harness`).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -89,7 +116,10 @@ pub enum Engine {
 }
 
 impl Engine {
-    pub fn selected(_context: &RuntimeContext, _cfg: &Value, _conversation: &str, _mode: Mode) -> Result<Self, String> {
+    pub fn selected(_context: &RuntimeContext, cfg: &Value, conversation: &str, _mode: Mode) -> Result<Self, String> {
+        if let Some(err) = retired_cli_pin(cfg, conversation) {
+            return Err(err);
+        }
         Ok(Self::Harness)
     }
 
@@ -122,9 +152,6 @@ pub(crate) const ADMISSION_CHANGED: &str = "turn engine changed before admission
 #[derive(Clone)]
 pub(crate) enum Adapter {
     Harness,
-    PinnedCli {
-        backend_id: String,
-    },
     #[cfg(test)]
     Scripted(Script),
 }
@@ -141,7 +168,6 @@ impl Adapter {
     pub(crate) fn id(&self) -> &'static str {
         match self {
             Self::Harness => Engine::Harness.id(),
-            Self::PinnedCli { .. } => "cli",
             #[cfg(test)]
             Self::Scripted(_) => "scripted",
         }
@@ -151,7 +177,6 @@ impl Adapter {
     pub(crate) fn supports(&self, mode: Mode) -> bool {
         match self {
             Self::Harness => Engine::Harness.supports(mode),
-            Self::PinnedCli { .. } => mode == Mode::Reserved2,
             #[cfg(test)]
             Self::Scripted(_) => true,
         }
@@ -160,7 +185,6 @@ impl Adapter {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TurnRoute {
-    Cli,
     #[default]
     PendingHarness,
     Harness,
@@ -212,10 +236,8 @@ impl TurnControl {
     }
 
     pub(crate) fn uses_harness(&self) -> bool {
-        matches!(
-            self.route(),
-            TurnRoute::PendingHarness | TurnRoute::Harness | TurnRoute::ExpiredBeforeAdmission
-        )
+        let _ = self.route();
+        true
     }
 
     pub(crate) fn preserve_harness_cap(&self) -> bool {
@@ -226,7 +248,6 @@ impl TurnControl {
                 true
             }
             TurnRoute::Harness | TurnRoute::ExpiredBeforeAdmission => true,
-            TurnRoute::Cli => false,
         }
     }
 
@@ -465,10 +486,6 @@ impl TurnOutcome {
     }
 }
 
-#[cfg(test)]
-pub(crate) type CliTestProvider =
-    Arc<Mutex<Box<dyn FnMut(&str) -> Result<(String, String), crate::backend::BackendError> + Send>>>;
-
 pub(crate) enum TurnPayload {
     Chat {
         prompt: crate::chat::Prompt,
@@ -479,8 +496,6 @@ pub(crate) enum TurnPayload {
     },
     Reserved2 {
         harness_prompt: String,
-        cli_prompt: String,
-        cli_prompt_refs: Vec<Value>,
         self_identity: Option<(String, String)>,
         dispatch_token: Option<String>,
         dispatch_deadline: Option<i64>,
@@ -497,8 +512,6 @@ pub(crate) struct TurnRequest {
     pub cfg: Value,
     pub control: TurnControl,
     pub payload: TurnPayload,
-    #[cfg(test)]
-    pub cli_provider: Option<CliTestProvider>,
 }
 
 #[derive(Clone)]
@@ -519,13 +532,6 @@ pub(crate) struct TurnEngine {
         Arc<Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>>,
     #[cfg(test)]
     rotation_locked_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
-}
-
-pub(crate) fn stored_harness_override(context: &RuntimeContext, key: &str) -> bool {
-    crate::settings::conversation_value(context, key, "conversation.engine")
-        .as_ref()
-        .and_then(|v| v.as_str())
-        == Some("harness")
 }
 
 impl TurnEngine {
@@ -605,12 +611,6 @@ impl TurnEngine {
         clock: Option<Arc<std::sync::atomic::AtomicI64>>,
     ) -> Self {
         self.cap_clock = clock;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_secrets(mut self, secrets: Vec<String>) -> Self {
-        self.secrets = secrets;
         self
     }
 
@@ -742,17 +742,6 @@ impl TurnEngine {
             .context
             .load_config()
             .map_err(|error| error.to_string())?;
-        if mode == Mode::Reserved2 && !stored_harness_override(&self.context, key) {
-            if let Some(backend_id) = crate::pipeline::pinned_cli_backend(&cfg, key) {
-                return Ok((
-                    Adapter::PinnedCli {
-                        backend_id: backend_id.to_string(),
-                    },
-                    Some(gates),
-                    Some(cfg),
-                ));
-            }
-        }
         let engine = Engine::selected(&self.context, &cfg, key, mode)?;
         let simulation = mode == Mode::Reserved2;
         Ok((
@@ -771,8 +760,6 @@ impl TurnEngine {
             cfg,
             control,
             payload,
-            #[cfg(test)]
-            cli_provider,
         } = request;
 
         let mut active = ActiveTurn::new(&key, &reason, &cfg, &payload, control.clone());
@@ -780,8 +767,6 @@ impl TurnEngine {
         match payload {
             TurnPayload::Reserved2 {
                 harness_prompt,
-                cli_prompt,
-                cli_prompt_refs,
                 self_identity,
                 dispatch_token,
                 dispatch_deadline,
@@ -797,12 +782,8 @@ impl TurnEngine {
                     inbound,
                     prompt_refs,
                     &harness_prompt,
-                    &cli_prompt,
-                    cli_prompt_refs,
                     self_identity,
                     dispatch_token,
-                    #[cfg(test)]
-                    cli_provider,
                 )
                 .await
             }
@@ -838,11 +819,8 @@ impl TurnEngine {
         inbound: Vec<String>,
         prompt_refs: Vec<Value>,
         harness_prompt: &str,
-        cli_prompt: &str,
-        cli_prompt_refs: Vec<Value>,
         self_identity: Option<(String, String)>,
         dispatch_token: Option<String>,
-        #[cfg(test)] cli_provider: Option<CliTestProvider>,
     ) -> TurnOutcome {
         let admission = self
             .admit_turn_adapter(&active.key, Mode::Reserved2, &active.control)
@@ -875,21 +853,8 @@ impl TurnEngine {
                 return TurnOutcome::bridge_failure("harness", None, None, true, error);
             }
         };
-        let cli_cfg = admitted_cfg.as_ref().unwrap_or(cfg);
-        match &adapter {
-            Adapter::PinnedCli { .. } => active.control.set_route(TurnRoute::Cli),
-            Adapter::Harness => active.control.set_route(TurnRoute::Harness),
-            #[cfg(test)]
-            Adapter::Scripted(_) => {
-                if !stored_harness_override(&self.context, &active.key)
-                    && crate::pipeline::pinned_cli_backend(cli_cfg, &active.key).is_some()
-                {
-                    active.control.set_route(TurnRoute::Cli);
-                } else {
-                    active.control.set_route(TurnRoute::Harness);
-                }
-            }
-        }
+        let _admitted_cfg = admitted_cfg.as_ref().unwrap_or(cfg);
+        active.control.set_route(TurnRoute::Harness);
         let adapter_id = adapter.id();
         let harness = matches!(&adapter, Adapter::Harness);
         let wake_token = dispatch_token.clone();
@@ -906,9 +871,7 @@ impl TurnEngine {
                 blocking_turn,
                 inbound: held_inbound,
             }) => {
-                if (harness || matches!(&adapter, Adapter::PinnedCli { .. }))
-                    && self.dispatch_expired(active.dispatch_deadline)
-                {
+                if harness && self.dispatch_expired(active.dispatch_deadline) {
                     if let Err(err) =
                         crate::turn_ledger::record_ended_hold(&self.context, &active.key, &held_inbound)
                     {
@@ -1034,89 +997,12 @@ impl TurnEngine {
             );
         }
 
-        let (harness_prompt, cli_prompt) = match &adapter {
-            Adapter::PinnedCli { .. } => {
-                let (built_cli, built_refs) = if cli_prompt.is_empty() {
-                    if let Some((nick, self_id)) = self_identity.as_ref() {
-                        let context = self.context.clone();
-                        let key = active.key.clone();
-                        let reason = active.reason.clone();
-                        let nick = nick.clone();
-                        let self_id = self_id.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            crate::prompt::try_build_text_only_for_wake_with_refs(
-                                &context, &key, &reason, &nick, &self_id,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(Ok(pair)) => pair,
-                            Ok(Err(crate::briefing::BriefingError::IdentityUnavailable(reason))) => {
-                                crate::briefing::alert_identity_unavailable(
-                                    &self.context,
-                                    cli_cfg,
-                                    &active.key,
-                                    &active.turn_epoch,
-                                    &active.turn_epoch,
-                                    0,
-                                    &reason,
-                                );
-                                self.finish_turn(active, "cancelled", &reason);
-                                return TurnOutcome {
-                                    disposition: TurnDisposition::Deferred { reason },
-                                    adapter: adapter_id,
-                                    turn_id: active.turn_id(),
-                                    admitted_token: Some(token),
-                                    end_kind: Some("deferred".into()),
-                                };
-                            }
-                            Ok(Err(err)) => {
-                                let error = err.into_message();
-                                self.finish_turn(active, "failed", &error);
-                                return TurnOutcome::bridge_failure(
-                                    adapter_id,
-                                    active.turn_id(),
-                                    Some(token),
-                                    active.unsubmitted,
-                                    error,
-                                );
-                            }
-                            Err(_) => {
-                                let error = "cli wake prompt worker stopped".to_owned();
-                                self.finish_turn(active, "failed", &error);
-                                return TurnOutcome::bridge_failure(
-                                    adapter_id,
-                                    active.turn_id(),
-                                    Some(token),
-                                    active.unsubmitted,
-                                    error,
-                                );
-                            }
-                        }
-                    } else {
-                        (String::new(), Vec::new())
-                    }
-                } else {
-                    (cli_prompt.to_owned(), Vec::new())
-                };
-                let refs = if !cli_prompt_refs.is_empty() {
-                    cli_prompt_refs
-                } else if !built_refs.is_empty() {
-                    built_refs
-                } else {
-                    crate::model_failure::snapshot_refs(&built_cli).unwrap_or_default()
-                };
-                if !refs.is_empty() {
-                    active.carried_messages = refs;
-                }
-                let _ = cli_cfg;
-                (harness_prompt.to_owned(), built_cli)
-            }
+        let harness_prompt = match &adapter {
             Adapter::Harness => {
                 if !prompt_refs.is_empty() {
                     active.carried_messages = prompt_refs;
                 }
-                let built = if harness_prompt.is_empty() {
+                if harness_prompt.is_empty() {
                     if let Some((nick, self_id)) = self_identity.as_ref() {
                         if active.reason == "wakeReminder" {
                             let context = self.context.clone();
@@ -1164,8 +1050,7 @@ impl TurnEngine {
                     }
                 } else {
                     harness_prompt.to_owned()
-                };
-                (built, cli_prompt.to_owned())
+                }
             }
             #[cfg(test)]
             Adapter::Scripted(_) => {
@@ -1201,12 +1086,12 @@ impl TurnEngine {
                 } else if !built_refs.is_empty() {
                     active.carried_messages = built_refs;
                 }
-                (built, cli_prompt.to_owned())
+                built
             }
         };
 
         let harness_prompt = crate::pipeline::patch_token_line(&harness_prompt, &token);
-        let delivered = if matches!(&adapter, Adapter::Harness | Adapter::PinnedCli { .. }) {
+        let delivered = if matches!(&adapter, Adapter::Harness) {
             harness_prompt
         } else {
             crate::prompt::wrap_for_delivery_with_runtime(
@@ -1222,11 +1107,8 @@ impl TurnEngine {
                 active,
                 &adapter,
                 &delivered,
-                &cli_prompt,
                 Duration::ZERO,
-                cli_cfg,
-                #[cfg(test)]
-                cli_provider,
+                cfg,
             )
             .await;
 
@@ -1338,11 +1220,8 @@ impl TurnEngine {
             active,
             &adapter,
             &delivered,
-            "",
             timeout,
             cfg,
-            #[cfg(test)]
-            None,
         )
         .await
     }
@@ -2159,16 +2038,13 @@ impl TurnEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute_admitted(
         &self,
         active: &mut ActiveTurn,
         adapter: &Adapter,
         prompt: &str,
-        cli_prompt: &str,
         timeout: Duration,
-        cfg: &Value,
-        #[cfg(test)] cli_provider: Option<CliTestProvider>,
+        #[cfg_attr(not(test), allow(unused_variables))] cfg: &Value,
     ) -> TurnOutcome {
         match adapter {
             Adapter::Harness => {
@@ -2188,830 +2064,11 @@ impl TurnEngine {
                 };
                 self.run_harness(active, prompt, timeout, &fresh).await
             }
-            Adapter::PinnedCli { backend_id } => {
-                self.run_pinned_cli(
-                    active,
-                    backend_id,
-                    cli_prompt,
-                    cfg,
-                    #[cfg(test)]
-                    cli_provider,
-                )
-                .await
-            }
             #[cfg(test)]
             Adapter::Scripted(script) => {
                 self.run_scripted(active, script, prompt, cfg).await
             }
         }
-    }
-
-    async fn run_pinned_cli(
-        &self,
-        active: &mut ActiveTurn,
-        backend_id: &str,
-        cli_prompt: &str,
-        cfg: &Value,
-        #[cfg(test)] cli_provider: Option<CliTestProvider>,
-    ) -> TurnOutcome {
-        use crate::backend::BackendError;
-
-        let key = active.key.clone();
-        let begun = std::time::Instant::now();
-        match self
-            .check_turn_cap_blocking(active)
-            .await
-            .map_err(AuthorityCheckError::into_message)
-        {
-            Ok(true) => {
-                let expired = self.expire_unadmitted_harness(active);
-                return TurnOutcome {
-                    disposition: TurnDisposition::ExpiredBeforeAdmission,
-                    adapter: "cli",
-                    turn_id: active.turn_id(),
-                    admitted_token: Some(active.turn_token.clone()),
-                    end_kind: Some(expired),
-                };
-            }
-            Err(err) => {
-                self.finish_turn(active, "failed", &err);
-                return TurnOutcome::bridge_failure(
-                    "cli",
-                    active.turn_id(),
-                    Some(active.turn_token.clone()),
-                    active.unsubmitted,
-                    err,
-                );
-            }
-            Ok(false) => {}
-        }
-
-        let Some(recorder) = active.recorder.clone() else {
-            return TurnOutcome::bridge_failure(
-                "cli",
-                None,
-                Some(active.turn_token.clone()),
-                active.unsubmitted,
-                "pinned CLI requires a durable bridge turn".into(),
-            );
-        };
-        if active.control.is_cancelled() {
-            let reason = active
-                .control
-                .cancel_reason()
-                .unwrap_or_else(|| "cancelled".into());
-            let capped = reason == "turnTimeout";
-            self.record_facts(
-                &key,
-                Some(&recorder.id),
-                &Facts {
-                    ok: false,
-                    end_kind: if capped { None } else { Some("cancelled".into()) },
-                    cancel_reason: Some(if capped { "harnessDeadline" } else { "harnessCancelled" }),
-                    attempt: String::new(),
-                    model: None,
-                    attempts: 0,
-                    prompt_chars: cli_prompt.chars().count(),
-                    segments: Vec::new(),
-                    turn_ms: 0,
-                    total_ms: begun.elapsed().as_millis() as i64,
-                },
-            );
-            self.finalize_cancellation(active, &recorder, "cancelled", &reason);
-            return TurnOutcome::cancelled(
-                "cli",
-                Some(recorder.id),
-                Some(active.turn_token.clone()),
-                reason,
-            );
-        }
-        let mut attempt = format!("cli:{}", recorder.id);
-        if let Err(err) = recorder.attempt(&attempt, "") {
-            self.finish_turn(active, "failed", &err);
-            return TurnOutcome::bridge_failure(
-                "cli",
-                Some(recorder.id),
-                Some(active.turn_token.clone()),
-                active.unsubmitted,
-                err,
-            );
-        }
-        active.unsubmitted = false;
-        if let Err(err) = recorder.accepted(&attempt) {
-            self.finish_turn(active, "failed", &err);
-            return TurnOutcome::bridge_failure(
-                "cli",
-                Some(recorder.id),
-                Some(active.turn_token.clone()),
-                false,
-                err,
-            );
-        }
-        if let Err(err) = recorder.started() {
-            self.finish_turn(active, "failed", &err);
-            return TurnOutcome::bridge_failure(
-                "cli",
-                Some(recorder.id),
-                Some(active.turn_token.clone()),
-                false,
-                err,
-            );
-        }
-
-        let (provider_name, model_name) = crate::model_failure::cli_identity(cfg, backend_id);
-        let model_label = Some(format!("{provider_name}/{model_name}"));
-        let prompt_chars = cli_prompt.chars().count();
-        let mut mask_tokens = crate::activity::known_session_tokens(&self.context);
-        if !active.turn_token.is_empty() && !mask_tokens.contains(&active.turn_token) {
-            mask_tokens.push(active.turn_token.clone());
-        }
-        let mut draft_prompt = crate::activity::mask_session_tokens(cli_prompt, &mask_tokens);
-        let started_turn = std::time::Instant::now();
-        let mut cancel_rx = active.control.subscribe_cancel();
-        let mut capped = false;
-        let mut invalidated = false;
-
-        for revision in 0..=3 {
-            if active.control.is_cancelled() {
-                if active.control.cancel_reason().as_deref() == Some("turnTimeout") {
-                    capped = true;
-                }
-            } else {
-                match self.check_turn_cap_blocking(active).await {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        self.revoke_harness_cap(active);
-                        active.control.cancel("turnTimeout");
-                        capped = true;
-                    }
-                    Err(err) if err.is_unavailable() => {
-                        eprintln!(
-                            "[turn] {} authority check temporarily unavailable: {}",
-                            key,
-                            err.into_message()
-                        );
-                    }
-                    Err(_) => {
-                        active.control.cancel("turnInvalidated");
-                        invalidated = true;
-                    }
-                }
-            }
-            if capped || invalidated || active.control.is_cancelled() {
-                let cancel_reason = if capped {
-                    "harnessDeadline"
-                } else if invalidated {
-                    "turnInvalidated"
-                } else {
-                    "harnessCancelled"
-                };
-                self.record_facts(
-                    &key,
-                    Some(&recorder.id),
-                    &Facts {
-                        ok: false,
-                        end_kind: if capped { None } else { Some("cancelled".into()) },
-                        cancel_reason: Some(cancel_reason),
-                        attempt,
-                        model: model_label,
-                        attempts: revision.max(1),
-                        prompt_chars,
-                        segments: Vec::new(),
-                        turn_ms: started_turn.elapsed().as_millis() as i64,
-                        total_ms: begun.elapsed().as_millis() as i64,
-                    },
-                );
-                let reason = if capped {
-                    "turnTimeout".to_string()
-                } else if invalidated {
-                    "mode, permission or turn generation changed".to_string()
-                } else {
-                    active
-                        .control
-                        .cancel_reason()
-                        .unwrap_or_else(|| "cancelled".into())
-                };
-                self.finalize_cancellation(active, &recorder, "cancelled", &reason);
-                return TurnOutcome::cancelled(
-                    "cli",
-                    Some(recorder.id),
-                    Some(active.turn_token.clone()),
-                    reason,
-                );
-            }
-            if revision > 0 {
-                attempt = format!("cli:{}", crate::turn_ledger::mint_id(""));
-                if let Err(err) = recorder
-                    .attempt(&attempt, "")
-                    .and_then(|_| recorder.accepted(&attempt))
-                {
-                    let message = format!("回合账本写入失败，不代发：{err}");
-                    self.record_facts(
-                        &key,
-                        Some(&recorder.id),
-                        &Facts {
-                            ok: false,
-                            end_kind: Some("error".into()),
-                            cancel_reason: None,
-                            attempt,
-                            model: model_label,
-                            attempts: revision + 1,
-                            prompt_chars,
-                            segments: Vec::new(),
-                            turn_ms: started_turn.elapsed().as_millis() as i64,
-                            total_ms: begun.elapsed().as_millis() as i64,
-                        },
-                    );
-                    self.finish_turn(active, "failed", &message);
-                    return TurnOutcome::bridge_failure(
-                        "cli",
-                        Some(recorder.id),
-                        Some(active.turn_token.clone()),
-                        false,
-                        message,
-                    );
-                }
-            }
-            let step_started = std::time::Instant::now();
-            #[cfg(test)]
-            let provider_hook = cli_provider.clone();
-            let context = self.context.clone();
-            let backend_cfg = cfg.clone();
-            let id = backend_id.to_string();
-            let req_key = key.clone();
-            let prompt_copy = draft_prompt.clone();
-            let step_cancel = cancel_rx.clone();
-
-            let mut handle = tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some(provider) = provider_hook {
-                    return provider
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())(&prompt_copy);
-                }
-                crate::backend::run_cli_by_id_with_cancel(
-                    &context,
-                    &backend_cfg,
-                    &id,
-                    &req_key,
-                    &prompt_copy,
-                    30,
-                    Some(&step_cancel),
-                )
-            });
-
-            let result = loop {
-                tokio::select! { biased;
-                    changed = cancel_rx.changed(), if !*cancel_rx.borrow() => {
-                        if changed.is_ok() && *cancel_rx.borrow() {
-                            if active.control.cancel_reason().as_deref() == Some("turnTimeout") {
-                                capped = true;
-                            }
-                            break match handle.await {
-                                Ok(res) => res,
-                                Err(_) => Err(BackendError::Cancelled("CLI worker cancelled".into())),
-                            };
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        match self.check_turn_cap_blocking(active).await {
-                            Ok(false) => continue,
-                            Ok(true) => {
-                                self.revoke_harness_cap(active);
-                                active.control.cancel("turnTimeout");
-                                capped = true;
-                            }
-                            Err(err) if err.is_unavailable() => {
-                                eprintln!(
-                                    "[turn] {} authority poll temporarily unavailable: {}",
-                                    key,
-                                    err.into_message()
-                                );
-                                continue;
-                            }
-                            Err(_) => {
-                                active.control.cancel("turnInvalidated");
-                                invalidated = true;
-                            }
-                        }
-                        break match handle.await {
-                            Ok(res) => res,
-                            Err(_) => Err(BackendError::Cancelled("CLI worker cancelled".into())),
-                        };
-                    }
-                    joined = &mut handle => {
-                        break match joined {
-                            Ok(res) => res,
-                            Err(_) => Err(BackendError::Failed("CLI worker panicked".into())),
-                        };
-                    }
-                }
-            };
-
-            let elapsed_ms = step_started.elapsed().as_millis() as i64;
-            let cancelled = capped
-                || invalidated
-                || active.control.is_cancelled()
-                || matches!(&result, Err(BackendError::Cancelled(_)));
-
-            let trial_record = serde_json::json!({
-                "ts": crate::turn_ledger::now_ms(),
-                "key": key,
-                "backend": backend_id,
-                "mode": "text-only",
-                "elapsedMs": elapsed_ms,
-                "ok": result.is_ok(),
-                "chars": result.as_ref().map(|(_, t)| t.trim().chars().count()).unwrap_or(0),
-                "err": result.as_ref().err().map(|error| crate::model_failure::Failure::classify("", error.message()).summary()).unwrap_or_default(),
-            })
-            .to_string();
-            let _ = crate::pipeline::append_runtime_log(
-                &self.context,
-                "logs/opencode-trial.jsonl",
-                &trial_record,
-            );
-
-            if let Err(BackendError::StopUnconfirmed(detail)) = &result {
-                let detail = detail.clone();
-                self.pause_unknown(active, "send-unresolved", &detail);
-                return TurnOutcome {
-                    disposition: TurnDisposition::Paused {
-                        reason: "send-unresolved".into(),
-                        detail,
-                    },
-                    adapter: "cli",
-                    turn_id: Some(recorder.id),
-                    admitted_token: Some(active.turn_token.clone()),
-                    end_kind: None,
-                };
-            }
-
-            if cancelled {
-                let cancel_reason = if capped {
-                    "harnessDeadline"
-                } else if invalidated {
-                    "turnInvalidated"
-                } else {
-                    "harnessCancelled"
-                };
-                self.record_facts(
-                    &key,
-                    Some(&recorder.id),
-                    &Facts {
-                        ok: false,
-                        end_kind: if capped { None } else { Some("cancelled".into()) },
-                        cancel_reason: Some(cancel_reason),
-                        attempt,
-                        model: model_label,
-                        attempts: revision + 1,
-                        prompt_chars,
-                        segments: Vec::new(),
-                        turn_ms: started_turn.elapsed().as_millis() as i64,
-                        total_ms: begun.elapsed().as_millis() as i64,
-                    },
-                );
-                let reason = if capped {
-                    "turnTimeout".to_string()
-                } else if invalidated {
-                    "mode, permission or turn generation changed".to_string()
-                } else {
-                    active
-                        .control
-                        .cancel_reason()
-                        .unwrap_or_else(|| "cancelled".into())
-                };
-                self.finalize_cancellation(active, &recorder, "cancelled", &reason);
-                return TurnOutcome::cancelled(
-                    "cli",
-                    Some(recorder.id),
-                    Some(active.turn_token.clone()),
-                    reason,
-                );
-            }
-
-            let (used, text) = match result {
-                Ok(value) => value,
-                Err(error @ (BackendError::Config(_) | BackendError::Unavailable(_))) => {
-                    let message = error.message().to_string();
-                    let code = match &error {
-                        BackendError::Config(_) => "CLI_CONFIG",
-                        BackendError::Unavailable(_) => "CLI_UNAVAILABLE",
-                        _ => "BACKEND_ERROR",
-                    };
-                    let failure = crate::model_failure::Failure::new("backend", code);
-                    crate::model_failure::notify(
-                        &self.context,
-                        cfg,
-                        &key,
-                        backend_id,
-                        &provider_name,
-                        &model_name,
-                        &failure,
-                    );
-                    self.record_facts(
-                        &key,
-                        Some(&recorder.id),
-                        &Facts {
-                            ok: false,
-                            end_kind: Some("error".into()),
-                            cancel_reason: None,
-                            attempt,
-                            model: model_label,
-                            attempts: revision + 1,
-                            prompt_chars,
-                            segments: Vec::new(),
-                            turn_ms: started_turn.elapsed().as_millis() as i64,
-                            total_ms: begun.elapsed().as_millis() as i64,
-                        },
-                    );
-                    self.finish_turn(active, "failed", &message);
-                    return TurnOutcome::bridge_failure(
-                        "cli",
-                        Some(recorder.id),
-                        Some(active.turn_token.clone()),
-                        false,
-                        message,
-                    );
-                }
-                Err(error) => {
-                    let failure = crate::model_failure::Failure::classify("", error.message());
-                    let call = crate::model_failure::RefusalCall {
-                        turn_id: &recorder.id,
-                        index: Some(revision + 1),
-                        rpc_id: Some(&attempt),
-                    };
-                    self.alert_backend_failure(
-                        active,
-                        cfg,
-                        backend_id,
-                        &provider_name,
-                        &model_name,
-                        &failure,
-                        &[],
-                        Some(call),
-                        true,
-                    );
-                    let attr = active.last_attribution.clone().unwrap();
-                    if failure.code != "EMPTY_ANSWER"
-                        && self.send_persona_failure_line(active, Some(&attr)).await
-                    {
-                        return Self::paused_unknown_outcome(
-                            "cli",
-                            recorder.id,
-                            active.turn_token.clone(),
-                            "persona failure line delivery is unverified",
-                        );
-                    }
-                    self.record_facts(
-                        &key,
-                        Some(&recorder.id),
-                        &Facts {
-                            ok: false,
-                            end_kind: Some("error".into()),
-                            cancel_reason: None,
-                            attempt,
-                            model: model_label,
-                            attempts: revision + 1,
-                            prompt_chars,
-                            segments: Vec::new(),
-                            turn_ms: started_turn.elapsed().as_millis() as i64,
-                            total_ms: begun.elapsed().as_millis() as i64,
-                        },
-                    );
-                    self.finish_turn(active, "failed", &failure.summary());
-                    return TurnOutcome {
-                        disposition: TurnDisposition::Failed {
-                            attribution: attr,
-                            unsubmitted: false,
-                            owner_interaction_closed: false,
-                        },
-                        adapter: "cli",
-                        turn_id: Some(recorder.id),
-                        admitted_token: Some(active.turn_token.clone()),
-                        end_kind: Some("error".into()),
-                    };
-                }
-            };
-
-            if text.trim().is_empty() || crate::pipeline::is_silent_marker(&text) {
-                self.record_facts(
-                    &key,
-                    Some(&recorder.id),
-                    &Facts {
-                        ok: true,
-                        end_kind: Some("completed".into()),
-                        cancel_reason: None,
-                        attempt,
-                        model: model_label,
-                        attempts: revision + 1,
-                        prompt_chars,
-                        segments: Vec::new(),
-                        turn_ms: started_turn.elapsed().as_millis() as i64,
-                        total_ms: begun.elapsed().as_millis() as i64,
-                    },
-                );
-                let observation_sleep = self.finish_turn(active, "completed", "ok");
-                return TurnOutcome {
-                    disposition: TurnDisposition::Completed {
-                        observation_sleep,
-                        chars: 0,
-                    },
-                    adapter: "cli",
-                    turn_id: Some(recorder.id),
-                    admitted_token: Some(active.turn_token.clone()),
-                    end_kind: Some("completed".into()),
-                };
-            }
-
-            let fresh = match self.context.load_config() {
-                Ok(c) => c,
-                Err(e) => {
-                    let message = e.to_string();
-                    self.finish_turn(active, "failed", &message);
-                    return TurnOutcome::bridge_failure(
-                        "cli",
-                        Some(recorder.id),
-                        Some(active.turn_token.clone()),
-                        false,
-                        message,
-                    );
-                }
-            };
-            let mut outbound_secrets = self.secrets.clone();
-            if !active.turn_token.is_empty() {
-                outbound_secrets.push(active.turn_token.clone());
-            }
-            if let Some(why) =
-                crate::pipeline::configured_outbound_violation(&fresh, &text, &outbound_secrets)
-            {
-                let message = format!("被出站哨兵拦下：{why}");
-                self.record_facts(
-                    &key,
-                    Some(&recorder.id),
-                    &Facts {
-                        ok: false,
-                        end_kind: Some("error".into()),
-                        cancel_reason: None,
-                        attempt,
-                        model: model_label,
-                        attempts: revision + 1,
-                        prompt_chars,
-                        segments: Vec::new(),
-                        turn_ms: started_turn.elapsed().as_millis() as i64,
-                        total_ms: begun.elapsed().as_millis() as i64,
-                    },
-                );
-                self.finish_turn(active, "failed", &message);
-                return TurnOutcome::bridge_failure(
-                    "cli",
-                    Some(recorder.id),
-                    Some(active.turn_token.clone()),
-                    false,
-                    message,
-                );
-            }
-
-            let (context, send_key, send_token, send_text, send_at) = (
-                self.context.clone(),
-                key.clone(),
-                active.turn_token.clone(),
-                text.clone(),
-                self.reminder_group_target_uid(&key, &active.reason),
-            );
-            let sent = tokio::task::spawn_blocking(move || {
-                crate::qq_tools::send_reserved2_reply_with_at(
-                    &context,
-                    &send_key,
-                    &send_token,
-                    &send_text,
-                    send_at,
-                )
-            })
-            .await;
-            let sent = match sent {
-                Ok(res) => res,
-                Err(_) => {
-                    let message = "CLI send worker did not complete".to_string();
-                    self.finish_turn(active, "failed", &message);
-                    return TurnOutcome::bridge_failure(
-                        "cli",
-                        Some(recorder.id),
-                        Some(active.turn_token.clone()),
-                        false,
-                        message,
-                    );
-                }
-            };
-            let (status, response) = match sent {
-                Ok(pair) => pair,
-                Err(err) if err.delivery_unknown => {
-                    self.pause_unknown(active, "send-unresolved", &err.message);
-                    return TurnOutcome {
-                        disposition: TurnDisposition::Paused {
-                            reason: "send-unresolved".into(),
-                            detail: err.message,
-                        },
-                        adapter: "cli",
-                        turn_id: Some(recorder.id),
-                        admitted_token: Some(active.turn_token.clone()),
-                        end_kind: None,
-                    };
-                }
-                Err(_) => {
-                    let message = "CLI reply send failed: companion console unavailable".to_string();
-                    eprintln!("[pipeline] {message}");
-                    self.record_facts(
-                        &key,
-                        Some(&recorder.id),
-                        &Facts {
-                            ok: false,
-                            end_kind: Some("error".into()),
-                            cancel_reason: None,
-                            attempt,
-                            model: model_label,
-                            attempts: revision + 1,
-                            prompt_chars,
-                            segments: Vec::new(),
-                            turn_ms: started_turn.elapsed().as_millis() as i64,
-                            total_ms: begun.elapsed().as_millis() as i64,
-                        },
-                    );
-                    self.finish_turn(active, "failed", &message);
-                    return TurnOutcome::bridge_failure(
-                        "cli",
-                        Some(recorder.id),
-                        Some(active.turn_token.clone()),
-                        false,
-                        message,
-                    );
-                }
-            };
-            if status == 500
-                && response["unknown"]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty())
-            {
-                let detail = format!("CLI reply send delivery is unverified (HTTP {status})");
-                self.pause_unknown(active, "send-unresolved", &detail);
-                return TurnOutcome {
-                    disposition: TurnDisposition::Paused {
-                        reason: "send-unresolved".into(),
-                        detail,
-                    },
-                    adapter: "cli",
-                    turn_id: Some(recorder.id),
-                    admitted_token: Some(active.turn_token.clone()),
-                    end_kind: None,
-                };
-            }
-            if status == 429
-                || (status == 403 && crate::group_mute::active(&self.context, &key).is_some())
-            {
-                if status == 403 {
-                    println!("[pipeline] {key} 禁言中，CLI 回复未发送");
-                }
-                self.record_facts(
-                    &key,
-                    Some(&recorder.id),
-                    &Facts {
-                        ok: true,
-                        end_kind: Some("completed".into()),
-                        cancel_reason: None,
-                        attempt,
-                        model: model_label,
-                        attempts: revision + 1,
-                        prompt_chars,
-                        segments: Vec::new(),
-                        turn_ms: started_turn.elapsed().as_millis() as i64,
-                        total_ms: begun.elapsed().as_millis() as i64,
-                    },
-                );
-                let observation_sleep = self.finish_turn(active, "completed", "ok");
-                return TurnOutcome {
-                    disposition: TurnDisposition::Completed {
-                        observation_sleep,
-                        chars: 0,
-                    },
-                    adapter: "cli",
-                    turn_id: Some(recorder.id),
-                    admitted_token: Some(active.turn_token.clone()),
-                    end_kind: Some("completed".into()),
-                };
-            }
-            if !(200..300).contains(&status) || response["ok"] == false {
-                let message = format!("CLI reply send failed: HTTP {status}");
-                self.record_facts(
-                    &key,
-                    Some(&recorder.id),
-                    &Facts {
-                        ok: false,
-                        end_kind: Some("error".into()),
-                        cancel_reason: None,
-                        attempt,
-                        model: model_label,
-                        attempts: revision + 1,
-                        prompt_chars,
-                        segments: Vec::new(),
-                        turn_ms: started_turn.elapsed().as_millis() as i64,
-                        total_ms: begun.elapsed().as_millis() as i64,
-                    },
-                );
-                self.finish_turn(active, "failed", &message);
-                return TurnOutcome::bridge_failure(
-                    "cli",
-                    Some(recorder.id),
-                    Some(active.turn_token.clone()),
-                    false,
-                    message,
-                );
-            }
-            if response["reviseRequired"] == true {
-                if revision == 3 {
-                    let message = "CLI reply revision budget is exhausted".to_string();
-                    self.record_facts(
-                        &key,
-                        Some(&recorder.id),
-                        &Facts {
-                            ok: false,
-                            end_kind: Some("error".into()),
-                            cancel_reason: None,
-                            attempt,
-                            model: model_label,
-                            attempts: revision + 1,
-                            prompt_chars,
-                            segments: Vec::new(),
-                            turn_ms: started_turn.elapsed().as_millis() as i64,
-                            total_ms: begun.elapsed().as_millis() as i64,
-                        },
-                    );
-                    self.finish_turn(active, "failed", &message);
-                    return TurnOutcome::bridge_failure(
-                        "cli",
-                        Some(recorder.id),
-                        Some(active.turn_token.clone()),
-                        false,
-                        message,
-                    );
-                }
-                crate::model_failure::merge_refs(
-                    &mut active.carried_messages,
-                    crate::model_failure::message_refs(&response["newMessages"]),
-                );
-                let response =
-                    crate::model_view::strip_chat_with_runtime(&self.context, &response, &fresh);
-                draft_prompt = crate::activity::mask_session_tokens(
-                    &format!(
-                        "{draft_prompt}\n\n上一条草稿没有发送：等待期间又有新消息。请据此重写回复，只输出要发到 QQ 的正文；无需回复就输出 [SILENT]。\n【本次消息快照】\n{response}"
-                    ),
-                    &mask_tokens,
-                );
-                continue;
-            }
-            let Some(sent_count) = response["sent"].as_u64() else {
-                let message = "CLI send result is unavailable".to_string();
-                self.finish_turn(active, "failed", &message);
-                return TurnOutcome::bridge_failure(
-                    "cli",
-                    Some(recorder.id),
-                    Some(active.turn_token.clone()),
-                    false,
-                    message,
-                );
-            };
-            println!("[pipeline] {key} CLI {used} ({elapsed_ms}ms): sent {sent_count}");
-            self.record_facts(
-                &key,
-                Some(&recorder.id),
-                &Facts {
-                    ok: true,
-                    end_kind: Some("completed".into()),
-                    cancel_reason: None,
-                    attempt,
-                    model: model_label,
-                    attempts: revision + 1,
-                    prompt_chars,
-                    segments: Vec::new(),
-                    turn_ms: started_turn.elapsed().as_millis() as i64,
-                    total_ms: begun.elapsed().as_millis() as i64,
-                },
-            );
-            let observation_sleep = self.finish_turn(active, "completed", "ok");
-            return TurnOutcome {
-                disposition: TurnDisposition::Completed {
-                    observation_sleep,
-                    chars: if sent_count > 0 {
-                        text.chars().count()
-                    } else {
-                        0
-                    },
-                },
-                adapter: "cli",
-                turn_id: Some(recorder.id),
-                admitted_token: Some(active.turn_token.clone()),
-                end_kind: Some("completed".into()),
-            };
-        }
-        unreachable!("bounded CLI revision loop always returns")
     }
 
     fn reminder_group_target_uid(&self, key: &str, reason: &str) -> Option<i64> {
@@ -4673,11 +3730,6 @@ mod tests {
         for mode in [Mode::Chat, Mode::ClosedAgent, Mode::Reserved2] {
             assert!(harness.supports(mode), "the harness runs {mode}");
         }
-        let cli = Adapter::PinnedCli {
-            backend_id: "fake".into(),
-        };
-        assert!(cli.supports(Mode::Reserved2));
-        assert!(!cli.supports(Mode::Chat) && !cli.supports(Mode::ClosedAgent));
         let scripted = Adapter::Scripted(Script::answering("ok"));
         assert_eq!(scripted.id(), "scripted");
         assert!(
@@ -4888,7 +3940,6 @@ mod tests {
                             ack: None,
                             before_turn: None,
                         },
-                        cli_provider: None,
                     })
                     .await
             }
@@ -4949,15 +4000,12 @@ mod tests {
                         control,
                         payload: TurnPayload::Reserved2 {
                             harness_prompt: "wake".into(),
-                            cli_prompt: String::new(),
-                            cli_prompt_refs: vec![],
                             self_identity: None,
                             dispatch_token: Some(token),
                             dispatch_deadline: Some(2_000),
                             dispatch_wake: None,
                             retries_remaining: Some(false),
                         },
-                        cli_provider: None,
                     })
                     .await
             }
@@ -5035,15 +4083,12 @@ mod tests {
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Reserved2 {
                     harness_prompt: "wake".into(),
-                    cli_prompt: String::new(),
-                    cli_prompt_refs: vec![],
                     self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
                     retries_remaining: Some(false),
                 },
-                cli_provider: None,
             })
             .await;
         assert!(matches!(
@@ -5101,15 +4146,12 @@ mod tests {
             control: TurnControl::default_harness(),
             payload: TurnPayload::Reserved2 {
                 harness_prompt: "wake".into(),
-                cli_prompt: String::new(),
-                cli_prompt_refs: vec![],
                 self_identity: None,
                 dispatch_token: None,
                 dispatch_deadline: None,
                 dispatch_wake: None,
                 retries_remaining: Some(true),
             },
-            cli_provider: None,
         };
         let first = engine.run(make_req()).await;
         assert!(matches!(
@@ -5151,214 +4193,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn t344_pinned_cli_runs_through_turn_engine_records_ledger_timing_and_handles_empty_draft() {
-        let fix = EngineFixture::new(
-            "cli-empty",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
-        let outcome = engine
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix.cfg(),
-                control: TurnControl::new(TurnRoute::Cli),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused harness".into(),
-                    cli_prompt: "cli prompt".into(),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(|_| {
-                    Ok(("fixture-cli".into(), "[SILENT]".into()))
-                })))),
-            })
-            .await;
-        assert_eq!(
-            outcome.disposition,
-            TurnDisposition::Completed {
-                observation_sleep: false,
-                chars: 0,
-            }
-        );
-        assert_eq!(outcome.adapter, "cli");
-        let turn_id = outcome.turn_id.expect("pinned CLI turn must open a ledger turn");
-        let turn = crate::turn_ledger::read_turn(&fix.context, &turn_id).unwrap().unwrap();
-        assert_eq!(turn.backend, "cli");
-        let attempt = format!("cli:{turn_id}");
-        assert!(
-            turn.attempts.iter().any(|a| a.rpc_id == attempt && a.accepted),
-            "missing accepted attempt for {turn_id}: {:?}",
-            turn.attempts
-        );
-        assert!(turn.started_at.is_some());
-        assert_eq!(turn.state, crate::turn_ledger::State::Completed);
-        let timings = fix.timings();
-        assert!(
-            timings
-                .iter()
-                .any(|t| t["turnId"] == turn_id && t["ok"] == true && t["endKind"] == "completed"),
-            "missing turn-timing.jsonl record for pinned CLI: {timings:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn t344_pinned_cli_cancellation_terminates_and_reaps_process_tree() {
-        let (cmd, args): (&str, Vec<String>) = if cfg!(windows) {
-            ("cmd.exe", vec!["/c".into(), "slow-cli.cmd".into()])
-        } else {
-            (
-                "sh",
-                vec![
-                    "-c".into(),
-                    "cat >/dev/null; printf 1 > \"$HER_RUNTIME_ROOT/data/cli-started.txt\"; sleep 30".into(),
-                ],
-            )
-        };
-        let fix = EngineFixture::new(
-            "cli-cancel",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {
-                    "sessions": {"group:42": "slow-cli"},
-                    "list": [{
-                        "id": "slow-cli",
-                        "kind": "cli",
-                        "cmd": cmd,
-                        "args": args,
-                        "env": {"OPENAI_API_KEY": "fixture-cli-key"}
-                    }]
-                }
-            }),
-        );
-        if cfg!(windows) {
-            std::fs::write(
-                fix.root.join("resources/slow-cli.cmd"),
-                "@echo off\r\nfindstr . >nul\r\necho 1 > \"%HER_RUNTIME_ROOT%\\data\\cli-started.txt\"\r\nping -n 31 127.0.0.1 >nul\r\n",
-            )
-            .unwrap();
-        }
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
-        let control = TurnControl::new(TurnRoute::Cli);
-        let started_marker = fix.root.join("data/cli-started.txt");
-        let handle = tokio::spawn({
-            let engine = engine.clone();
-            let cfg = fix.cfg();
-            let control = control.clone();
-            async move {
-                engine
-                    .run(TurnRequest {
-                        key: "group:42".into(),
-                        reason: "atMention".into(),
-                        inbound: vec![],
-                        prompt_refs: vec![],
-                        cfg,
-                        control,
-                        payload: TurnPayload::Reserved2 {
-                            harness_prompt: "unused".into(),
-                            cli_prompt: "hello slow cli".into(),
-                            cli_prompt_refs: vec![],
-                            self_identity: None,
-                            dispatch_token: None,
-                            dispatch_deadline: None,
-                            dispatch_wake: None,
-                            retries_remaining: Some(false),
-                        },
-                        cli_provider: None,
-                    })
-                    .await
-            }
-        });
-        let wait_started = tokio::time::timeout(Duration::from_secs(30), async {
-            while !started_marker.exists() {
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        })
-        .await;
-        assert!(wait_started.is_ok(), "pinned CLI subprocess never started");
-        let cancel_at = std::time::Instant::now();
-        control.cancel("superseded");
-        let outcome = tokio::time::timeout(Duration::from_secs(10), handle)
-            .await
-            .expect("pinned CLI cancellation must reap process tree promptly")
-            .unwrap();
-        assert!(
-            cancel_at.elapsed() < Duration::from_secs(10),
-            "cancellation took too long: {:?}",
-            cancel_at.elapsed()
-        );
-        assert!(
-            matches!(outcome.disposition, TurnDisposition::Cancelled { .. }),
-            "expected Cancelled disposition, got {outcome:?}"
-        );
-        let turn_id = outcome.turn_id.unwrap();
-        let turn = crate::turn_ledger::read_turn(&fix.context, &turn_id).unwrap().unwrap();
-        assert_eq!(turn.state, crate::turn_ledger::State::Cancelled);
-        let timings = fix.timings();
-        assert!(
-            timings
-                .iter()
-                .any(|t| t["turnId"] == turn_id && t["cancelled"] == true),
-            "cancelled pinned CLI must emit timing record: {timings:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn item6_stored_harness_precedence_overrides_cli_pin() {
-        let fix = EngineFixture::new(
-            "stored-harness-over-pin",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        crate::settings::apply_conversation(
-            &fix.context,
-            "group:42",
-            crate::settings::CONVERSATION_ROUTE.key,
-            &json!("primary"),
-            "fixture",
-            "test",
-        )
-        .unwrap();
-        crate::settings::StoreProbe::at(&fix.root).insert_conversation_value(
-            "group:42",
-            "conversation.engine",
-            "\"harness\"",
-        );
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), false).unwrap();
-        let (adapter, _gates, _) = engine
-            .admit_turn_adapter("group:42", Mode::Reserved2, &TurnControl::default_harness())
-            .await
-            .unwrap();
-        assert!(
-            matches!(adapter, Adapter::Harness),
-            "stored conversation.engine=harness must override CLI pin, got {}",
-            adapter.id()
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn item7_pre_subscription_cancel_is_durable_and_skips_cli_spawn_and_scripted_started_tx() {
-        let control = TurnControl::new(TurnRoute::Cli);
+    async fn item7_pre_subscription_cancel_is_durable_and_skips_scripted_started_tx() {
+        let control = TurnControl::default_harness();
         control.cancel("superseded-before-subscribe");
         assert!(
             control.is_cancelled(),
@@ -5372,46 +4208,9 @@ mod tests {
             json!({
                 "consoleToken": "fixture-token",
                 "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
+                "allow": {"groups": [42]}
             }),
         );
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
-        let spawned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let spawned_flag = spawned.clone();
-        let cli_outcome = engine
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix.cfg(),
-                control: control.clone(),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused".into(),
-                    cli_prompt: "should never run".into(),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(move |_| {
-                    spawned_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Ok(("fixture-cli".into(), "unexpected".into()))
-                })))),
-            })
-            .await;
-        assert!(
-            !spawned.load(std::sync::atomic::Ordering::SeqCst),
-            "pre-cancelled pinned CLI must not spawn"
-        );
-        assert!(
-            matches!(cli_outcome.disposition, TurnDisposition::Cancelled { .. }),
-            "expected Cancelled disposition, got {cli_outcome:?}"
-        );
-
         let (started_tx, mut started_rx) = tokio::sync::oneshot::channel();
         let script = Script::sequence(vec![ScriptTurn {
             started_tx: Some(Arc::new(Mutex::new(Some(started_tx)))),
@@ -5432,15 +4231,12 @@ mod tests {
                 control: scripted_ctl,
                 payload: TurnPayload::Reserved2 {
                     harness_prompt: "wake".into(),
-                    cli_prompt: String::new(),
-                    cli_prompt_refs: vec![],
                     self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: None,
                     dispatch_wake: None,
                     retries_remaining: Some(false),
                 },
-                cli_provider: None,
             })
             .await;
         assert!(
@@ -5453,560 +4249,9 @@ mod tests {
         );
     }
 
-    fn start_mock_send_server(
-        responses: Vec<(u16, String)>,
-    ) -> (u16, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_flag = stop.clone();
-        let handle = std::thread::spawn(move || {
-            let mut queue = std::collections::VecDeque::from(responses);
-            while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                        let mut buf = [0u8; 4096];
-                        let _ = stream.read(&mut buf);
-                        let (status, body) = queue
-                            .pop_front()
-                            .unwrap_or((200, r#"{"ok":true,"sent":1}"#.to_string()));
-                        let reason = if status == 200 { "OK" } else { "Internal Server Error" };
-                        let reply = format!(
-                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(reply.as_bytes());
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        (port, stop, handle)
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn item8_cli_revision_rechecks_cancel_cap_and_keeps_attempt_consistent() {
-        // 1) Cancellation between revision 0 reviseRequired and revision 1 prevents spawning revision 1.
-        let mut fix_a = EngineFixture::new(
-            "cli-rev-cancel",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        let control_a = TurnControl::new(TurnRoute::Cli);
-        let calls_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_a_ref = calls_a.clone();
-        // Cancel via a background hook right after revision 0 draft finishes and enters HTTP send.
-        let (port_a, stop_a, srv_a) = {
-            use std::io::{Read, Write};
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_flag = stop.clone();
-            let ctl_hook = control_a.clone();
-            let handle = std::thread::spawn(move || {
-                while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                            let mut buf = [0u8; 4096];
-                            let _ = stream.read(&mut buf);
-                            // Cancel BEFORE returning reviseRequired:true so revision 1 sees cancellation at top of loop.
-                            ctl_hook.cancel("superseded-between-revisions");
-                            let body = json!({"ok": true, "reviseRequired": true, "newMessages": []}).to_string();
-                            let reply = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(reply.as_bytes());
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            (port, stop, handle)
-        };
-        fix_a.context = fix_a.context.clone().with_console_port(port_a);
-        let engine_a = TurnEngine::new(&fix_a.context, &fix_a.cfg(), true).unwrap();
-        let outcome_a = engine_a
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix_a.cfg(),
-                control: control_a,
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused".into(),
-                    cli_prompt: "draft 0".into(),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(move |_| {
-                    let idx = calls_a_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(("fixture-cli".into(), format!("draft {idx}")))
-                })))),
-            })
-            .await;
-        stop_a.store(true, std::sync::atomic::Ordering::SeqCst);
-        srv_a.join().unwrap();
-        assert_eq!(
-            calls_a.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "cancelled revision loop must not spawn revision 1"
-        );
-        assert!(
-            matches!(outcome_a.disposition, TurnDisposition::Cancelled { .. }),
-            "expected Cancelled disposition, got {outcome_a:?}"
-        );
-
-        // 2) Revision attempt consistency: revision 1 updates attempt/accepted so report/timing match last attempt.
-        let (port_b, stop_b, srv_b) = start_mock_send_server(vec![
-            (200, json!({"ok": true, "reviseRequired": true, "newMessages": []}).to_string()),
-            (200, json!({"ok": true, "sent": 1}).to_string()),
-        ]);
-        let mut fix_b = EngineFixture::new(
-            "cli-rev-attempt",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        fix_b.context = fix_b.context.clone().with_console_port(port_b);
-        let engine_b = TurnEngine::new(&fix_b.context, &fix_b.cfg(), true).unwrap();
-        let calls_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_b_ref = calls_b.clone();
-        let outcome_b = engine_b
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix_b.cfg(),
-                control: TurnControl::new(TurnRoute::Cli),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused".into(),
-                    cli_prompt: "draft 0".into(),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(move |_| {
-                    let n = calls_b_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(("fixture-cli".into(), format!("draft {n}")))
-                })))),
-            })
-            .await;
-        stop_b.store(true, std::sync::atomic::Ordering::SeqCst);
-        srv_b.join().unwrap();
-        assert!(matches!(outcome_b.disposition, TurnDisposition::Completed { .. }));
-        let turn_id = outcome_b.turn_id.unwrap();
-        let turn = crate::turn_ledger::read_turn(&fix_b.context, &turn_id).unwrap().unwrap();
-        assert_eq!(turn.attempts.len(), 2, "expected 2 attempts across 1 revision: {:?}", turn.attempts);
-        assert!(turn.attempts[1].accepted, "revision 1 attempt must be accepted");
-        let timings = fix_b.timings();
-        let timing = timings.iter().find(|t| t["turnId"] == turn_id).unwrap();
-        assert_eq!(timing["attempts"], 2);
-        assert_eq!(
-            timing["attemptRpcId"],
-            json!(turn.attempts.last().unwrap().rpc_id),
-            "timing attemptRpcId must match last ledger attempt"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn item9_local_cli_policy_or_unavailable_is_bridge_failure_without_refusal_or_failure_line() {
-        for err_kind in ["config", "unavailable"] {
-            let fix = EngineFixture::new(
-                err_kind,
-                "reserved2",
-                json!({
-                    "consoleToken": "fixture-token",
-                    "ownerQQ": 8808,
-                    "allow": {"groups": [42]},
-                    "backends": {"sessions": {"group:42": "fixture-cli"}}
-                }),
-            );
-            std::fs::write(
-                fix.root.join("data/personas.json"),
-                json!({
-                    "format": 1, "nextId": 2, "default": "p1", "overrides": {},
-                    "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
-                        {"version": 1, "approved": true, "name": "Fixture", "core": "Speak.", "failureLine": "Should never fire on local bridge failure."}
-                    ]}}
-                })
-                .to_string(),
-            )
-            .unwrap();
-            let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
-            let outcome = engine
-                .run(TurnRequest {
-                    key: "group:42".into(),
-                    reason: "atMention".into(),
-                    inbound: vec![],
-                    prompt_refs: vec![],
-                    cfg: fix.cfg(),
-                    control: TurnControl::new(TurnRoute::Cli),
-                    payload: TurnPayload::Reserved2 {
-                        harness_prompt: "unused".into(),
-                        cli_prompt: "prompt".into(),
-                        cli_prompt_refs: vec![],
-                        self_identity: None,
-                        dispatch_token: None,
-                        dispatch_deadline: None,
-                        dispatch_wake: None,
-                        retries_remaining: Some(false),
-                    },
-                    cli_provider: Some(Arc::new(Mutex::new(Box::new(move |_| {
-                        if err_kind == "config" {
-                            Err(crate::backend::BackendError::Config("URL outside selected dependencies (content policy)".into()))
-                        } else {
-                            Err(crate::backend::BackendError::Unavailable("CLI binary missing".into()))
-                        }
-                    })))),
-                })
-                .await;
-            assert!(
-                matches!(
-                    outcome.disposition,
-                    TurnDisposition::Failed {
-                        attribution: FailureAttribution::BridgeFailure { .. },
-                        ..
-                    }
-                ),
-                "{err_kind} must yield BridgeFailure, got {outcome:?}"
-            );
-            assert!(
-                !fix.root.join("data/logs/model-refusals.jsonl").exists(),
-                "{err_kind} must not write model-refusals.jsonl"
-            );
-            let outbox = crate::send_outbox::read_records(&fix.context).unwrap();
-            assert!(
-                !outbox.iter().any(|r| r["purpose"] == crate::send_outbox::PERSONA_FAILURE_SEND),
-                "{err_kind} must not send persona failureLine"
-            );
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn item10_pinned_cli_empty_answer_suppresses_failure_line_and_exit0_diagnostic_never_sends_to_qq() {
-        let fix = EngineFixture::new(
-            "cli-empty-answer",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        std::fs::write(
-            fix.root.join("data/personas.json"),
-            json!({
-                "format": 1, "nextId": 2, "default": "p1", "overrides": {},
-                "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
-                    {"version": 1, "approved": true, "name": "Fixture", "core": "Speak.", "failureLine": "Should not send on EMPTY_ANSWER."}
-                ]}}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
-        let outcome = engine
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix.cfg(),
-                control: TurnControl::new(TurnRoute::Cli),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused".into(),
-                    cli_prompt: "prompt".into(),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(|_| {
-                    crate::backend::decode_cli_exit("", "", false, "fixture-cli", Some(0))
-                        .map(|text| ("fixture-cli".into(), text))
-                })))),
-            })
-            .await;
-        assert!(matches!(outcome.disposition, TurnDisposition::Failed { .. }));
-        let outbox = crate::send_outbox::read_records(&fix.context).unwrap();
-        assert!(
-            !outbox.iter().any(|r| r["purpose"] == crate::send_outbox::PERSONA_FAILURE_SEND),
-            "EMPTY_ANSWER must suppress persona failureLine: {outbox:?}"
-        );
-
-        // Exit-0 JSON error envelopes must fail decode_cli_exit and never hit the QQ send endpoint
-        // (while unstructured exit-0 plaintext prose is preserved).
-        let send_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hits_flag = send_hits.clone();
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_flag = stop.clone();
-        let srv = std::thread::spawn(move || {
-            use std::io::Write;
-            while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        hits_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"ok\":true,\"sent\":1}");
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
-                    Err(_) => break,
-                }
-            }
-        });
-        let mut fix2 = EngineFixture::new(
-            "cli-exit0-diag",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        fix2.context = fix2.context.clone().with_console_port(port);
-        let engine2 = TurnEngine::new(&fix2.context, &fix2.cfg(), true).unwrap();
-        let outcome2 = engine2
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix2.cfg(),
-                control: TurnControl::new(TurnRoute::Cli),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused".into(),
-                    cli_prompt: "prompt".into(),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(|_| {
-                    crate::backend::decode_cli_exit(
-                        r#"{"type":"error","code":"QUOTA_EXCEEDED","message":"quota"}"#,
-                        "",
-                        false,
-                        "fixture-cli",
-                        Some(0),
-                    )
-                    .map(|text| ("fixture-cli".into(), text))
-                })))),
-            })
-            .await;
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        srv.join().unwrap();
-        assert_eq!(send_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "diagnostic must never be sent to QQ");
-        assert!(matches!(outcome2.disposition, TurnDisposition::Failed { .. }));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn item11_unconfirmed_cli_stop_pauses_instead_of_cancelling() {
-        let fix = EngineFixture::new(
-            "cli-stop-unconfirmed",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
-        let outcome = engine
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix.cfg(),
-                control: TurnControl::new(TurnRoute::Cli),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused".into(),
-                    cli_prompt: "prompt".into(),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(|_| {
-                    Err(crate::backend::BackendError::StopUnconfirmed(
-                        "process tree cleanup unconfirmed".into(),
-                    ))
-                })))),
-            })
-            .await;
-        assert!(
-            matches!(
-                outcome.disposition,
-                TurnDisposition::Paused { ref reason, .. } if reason == "send-unresolved"
-            ),
-            "unconfirmed CLI stop must pause instead of cancelling/failing, got {outcome:?}"
-        );
-        let turn = crate::turn_ledger::read_turn(&fix.context, &outcome.turn_id.unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(turn.state, crate::turn_ledger::State::Paused);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn item12_ambiguous_qq_delivery_pauses_pinned_cli_and_deliver_chat_reply() {
-        // 1) PinnedCli HTTP 500 with unknown outbox entries pauses.
-        let (port_a, stop_a, srv_a) = start_mock_send_server(vec![(
-            500,
-            json!({"ok": false, "unknown": ["batch-1"]}).to_string(),
-        )]);
-        let mut fix_a = EngineFixture::new(
-            "cli-http500-unknown",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        fix_a.context = fix_a.context.clone().with_console_port(port_a);
-        let engine_a = TurnEngine::new(&fix_a.context, &fix_a.cfg(), true).unwrap();
-        let outcome_a = engine_a
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix_a.cfg(),
-                control: TurnControl::new(TurnRoute::Cli),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused".into(),
-                    cli_prompt: "prompt".into(),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(|_| {
-                    Ok(("fixture-cli".into(), "hello group".into()))
-                })))),
-            })
-            .await;
-        stop_a.store(true, std::sync::atomic::Ordering::SeqCst);
-        srv_a.join().unwrap();
-        assert!(
-            matches!(
-                outcome_a.disposition,
-                TurnDisposition::Paused { ref reason, .. } if reason == "send-unresolved"
-            ),
-            "HTTP 500 with unknown outbox items must pause, got {outcome_a:?}"
-        );
-
-        // 2) PinnedCli transport ambiguity (server closes connection after reading request without response) pauses.
-        let listener_b = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener_b.set_nonblocking(true).unwrap();
-        let port_b = listener_b.local_addr().unwrap().port();
-        let stop_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_b_flag = stop_b.clone();
-        let srv_b = std::thread::spawn(move || {
-            use std::io::Read;
-            while !stop_b_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                match listener_b.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                        let mut buf = [0u8; 4096];
-                        let _ = stream.read(&mut buf);
-                        drop(stream);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
-                    Err(_) => break,
-                }
-            }
-        });
-        let mut fix_b = EngineFixture::new(
-            "cli-transport-unknown",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        fix_b.context = fix_b.context.clone().with_console_port(port_b);
-        let engine_b = TurnEngine::new(&fix_b.context, &fix_b.cfg(), true).unwrap();
-        let outcome_b = engine_b
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix_b.cfg(),
-                control: TurnControl::new(TurnRoute::Cli),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused".into(),
-                    cli_prompt: "prompt".into(),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(|_| {
-                    Ok(("fixture-cli".into(), "hello group".into()))
-                })))),
-            })
-            .await;
-        stop_b.store(true, std::sync::atomic::Ordering::SeqCst);
-        srv_b.join().unwrap();
-        assert!(
-            matches!(
-                outcome_b.disposition,
-                TurnDisposition::Paused { ref reason, .. } if reason == "send-unresolved"
-            ),
-            "transport ambiguity on pinned CLI send must pause, got {outcome_b:?}"
-        );
-
-        // 3) Chat automatic reply (deliver_chat_or_reserved_reply) pauses when OneBot transport is ambiguous.
+    async fn item12_ambiguous_qq_delivery_pauses_deliver_chat_reply() {
+        // Chat automatic reply (deliver_chat_or_reserved_reply) pauses when OneBot transport is ambiguous.
         let ob_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         ob_listener.set_nonblocking(true).unwrap();
         let ob_port = ob_listener.local_addr().unwrap().port();
@@ -6061,7 +4306,6 @@ mod tests {
                     ack: None,
                     before_turn: None,
                 },
-                cli_provider: None,
             })
             .await;
         stop_ob.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6076,11 +4320,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn item13_masks_known_tokens_across_all_modes_and_blocks_turn_token_in_cli_outbound() {
+    async fn item13_masks_known_tokens_in_chat_mode_harness() {
         use std::io::{Read, Write};
         let other_tok = "other-known-session-token-98765";
 
-        // 1) Chat mode (run_harness) masks known_session_tokens before reaching the model endpoint.
+        // Chat mode (run_harness) masks known_session_tokens before reaching the model endpoint.
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let model_port = listener.local_addr().unwrap().port();
@@ -6153,7 +4397,6 @@ mod tests {
                     ack: None,
                     before_turn: None,
                 },
-                cli_provider: None,
             })
             .await;
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6166,124 +4409,6 @@ mod tests {
                 "chat mode run_harness leaked known session token to model: {bodies:?}"
             );
         }
-
-        // 2) PinnedCli masks known_session_tokens on initial and revised draft_prompt, and blocks active.turn_token outbound.
-        let (port_cli, stop_cli, srv_cli) = start_mock_send_server(vec![
-            (
-                200,
-                json!({
-                    "ok": true,
-                    "reviseRequired": true,
-                    "newMessages": [{"sender": "u", "text": format!("new {other_tok}")}]
-                })
-                .to_string(),
-            ),
-            (200, json!({"ok": true, "sent": 1}).to_string()),
-        ]);
-        let mut fix_cli = EngineFixture::new(
-            "mask-cli",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        std::fs::write(
-            fix_cli.root.join("data/social-v2.json"),
-            json!({"conversations": {"group:99": {"agentToken": other_tok}}}).to_string(),
-        )
-        .unwrap();
-        fix_cli.context = RuntimeContext::from_root(&fix_cli.root)
-            .unwrap()
-            .with_console_port(port_cli);
-        let engine_cli = TurnEngine::new(&fix_cli.context, &fix_cli.cfg(), true).unwrap();
-        let seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_ref = seen_prompts.clone();
-        let _ = engine_cli
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix_cli.cfg(),
-                control: TurnControl::new(TurnRoute::Cli),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused".into(),
-                    cli_prompt: format!("init {other_tok}"),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(move |p| {
-                    seen_ref.lock().unwrap().push(p.to_string());
-                    Ok(("fixture-cli".into(), "safe reply".into()))
-                })))),
-            })
-            .await;
-        stop_cli.store(true, std::sync::atomic::Ordering::SeqCst);
-        srv_cli.join().unwrap();
-        {
-            let prompts = seen_prompts.lock().unwrap();
-            assert_eq!(prompts.len(), 2, "expected initial + revised prompt: {prompts:?}");
-            assert!(
-                prompts.iter().all(|p| !p.contains(other_tok)),
-                "pinned CLI leaked known session token in prompt: {prompts:?}"
-            );
-        }
-
-        // 3) Outbound sentinel in run_pinned_cli blocks active.turn_token even when engine.secrets is empty.
-        let fix_tok = EngineFixture::new(
-            "cli-turn-token-outbound",
-            "reserved2",
-            json!({
-                "consoleToken": "fixture-token",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        let dispatch_tok = "turn-dispatch-secret-token-xyz".to_string();
-        std::fs::write(
-            fix_tok.root.join("data/social-v2.json"),
-            json!({"conversations": {"group:42": {"agentToken": dispatch_tok}}}).to_string(),
-        )
-        .unwrap();
-        let engine_tok = TurnEngine::new(&fix_tok.context, &fix_tok.cfg(), true).unwrap();
-        let leaked_draft = format!("my token is {dispatch_tok}");
-        let outcome_tok = engine_tok
-            .run(TurnRequest {
-                key: "group:42".into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix_tok.cfg(),
-                control: TurnControl::new(TurnRoute::Cli),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: "unused".into(),
-                    cli_prompt: "prompt".into(),
-                    cli_prompt_refs: vec![],
-                    self_identity: None,
-                    dispatch_token: Some(dispatch_tok),
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(move |_| {
-                    Ok(("fixture-cli".into(), leaked_draft.clone()))
-                })))),
-            })
-            .await;
-        assert!(
-            outcome_tok
-                .error_message()
-                .is_some_and(|m| m.contains("出站哨兵")),
-            "pinned CLI outbound sentinel must block active.turn_token: {outcome_tok:?}"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6354,7 +4479,6 @@ mod tests {
                 key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
                 cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
                 payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: Some("thinking".into()), before_turn: None },
-                cli_provider: None,
             }).await;
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             srv.join().unwrap();
@@ -6373,7 +4497,6 @@ mod tests {
                 key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
                 cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
                 payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: Some("thinking".into()), before_turn: None },
-                cli_provider: None,
             }).await;
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             srv.join().unwrap();
@@ -6392,7 +4515,6 @@ mod tests {
                 key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
                 cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
                 payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: None, before_turn: None },
-                cli_provider: None,
             }).await;
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             srv.join().unwrap();
@@ -6455,7 +4577,6 @@ mod tests {
                 ack: None,
                 before_turn: None,
             },
-            cli_provider: None,
         }).await;
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
@@ -6558,8 +4679,6 @@ mod tests {
         let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
         let payload = TurnPayload::Reserved2 {
             harness_prompt: "hi".into(),
-            cli_prompt: "hi".into(),
-            cli_prompt_refs: vec![],
             self_identity: None,
             dispatch_token: None,
             dispatch_deadline: None,
@@ -6638,7 +4757,6 @@ mod tests {
             key: "group:42".into(), reason: "chat".into(), inbound: vec![], prompt_refs: vec![],
             cfg: ctx.load_config().unwrap(), control: TurnControl::default_harness(),
             payload: TurnPayload::Chat { prompt: crate::chat::Prompt::from("hi"), mode: Mode::Chat, media: vec![], ack: None, before_turn: None },
-            cli_provider: None,
         }).await;
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
@@ -6701,7 +4819,6 @@ mod tests {
                 ack: None,
                 before_turn: None,
             },
-            cli_provider: None,
         }).await;
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
@@ -6869,15 +4986,12 @@ mod tests {
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Reserved2 {
                     harness_prompt: "wake".into(),
-                    cli_prompt: String::new(),
-                    cli_prompt_refs: vec![],
                     self_identity: None,
                     dispatch_token: Some(token),
                     dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
                     dispatch_wake: None,
                     retries_remaining: Some(false),
                 },
-                cli_provider: None,
             })
             .await;
 
@@ -7087,15 +5201,12 @@ mod tests {
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Reserved2 {
                     harness_prompt: "wake".into(),
-                    cli_prompt: String::new(),
-                    cli_prompt_refs: vec![],
                     self_identity: None,
                     dispatch_token: Some(token),
                     dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
                     dispatch_wake: None,
                     retries_remaining: Some(false),
                 },
-                cli_provider: None,
             })
             .await;
 
@@ -7245,15 +5356,12 @@ mod tests {
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Reserved2 {
                     harness_prompt: "wake".into(),
-                    cli_prompt: String::new(),
-                    cli_prompt_refs: vec![],
                     self_identity: None,
                     dispatch_token: Some(token.clone()),
                     dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
                     dispatch_wake: None,
                     retries_remaining: Some(false),
                 },
-                cli_provider: None,
             })
             .await;
         assert!(
@@ -7280,15 +5388,12 @@ mod tests {
                 control: TurnControl::default_harness(),
                 payload: TurnPayload::Reserved2 {
                     harness_prompt: "wake".into(),
-                    cli_prompt: String::new(),
-                    cli_prompt_refs: vec![],
                     self_identity: None,
                     dispatch_token: Some(token),
                     dispatch_deadline: Some(crate::turn_ledger::now_ms() + 10_000),
                     dispatch_wake: None,
                     retries_remaining: Some(false),
                 },
-                cli_provider: None,
             })
             .await;
         assert!(
@@ -7317,61 +5422,6 @@ mod tests {
             "replayed reserved2 briefing without snapshot must apply config stripFromModelText: {}",
             user_texts[0]
         );
-    }
-
-    #[tokio::test]
-    async fn reserved2_pinned_cli_builds_text_only_prompt_only_when_selected() {
-        let fix = EngineFixture::new(
-            "pinned-cli-lazy-prompt",
-            "reserved2",
-            json!({
-                "consoleToken": "synthetic-console-token-cli-lazy",
-                "ownerQQ": 8808,
-                "allow": {"groups": [42]},
-                "backends": {"sessions": {"group:42": "fixture-cli"}}
-            }),
-        );
-        let key = "group:42";
-        let store_probe = crate::memory::install_open_probe(&fix.context);
-        let bl_probe = crate::model_view::install_blacklist_read_probe(&fix.context);
-        let captured = Arc::new(Mutex::new(String::new()));
-        let captured_ref = captured.clone();
-        let engine = TurnEngine::new(&fix.context, &fix.cfg(), true).unwrap();
-        let outcome = engine
-            .run(TurnRequest {
-                key: key.into(),
-                reason: "atMention".into(),
-                inbound: vec![],
-                prompt_refs: vec![],
-                cfg: fix.cfg(),
-                control: TurnControl::new(TurnRoute::Cli),
-                payload: TurnPayload::Reserved2 {
-                    harness_prompt: String::new(),
-                    cli_prompt: String::new(),
-                    cli_prompt_refs: vec![],
-                    self_identity: Some(("FixtureBot".into(), "9001".into())),
-                    dispatch_token: None,
-                    dispatch_deadline: None,
-                    dispatch_wake: None,
-                    retries_remaining: Some(false),
-                },
-                cli_provider: Some(Arc::new(Mutex::new(Box::new(move |prompt| {
-                    *captured_ref.lock().unwrap() = prompt.to_string();
-                    Ok(("fixture-cli".into(), "[SILENT]".into()))
-                })))),
-            })
-            .await;
-        assert!(
-            matches!(outcome.disposition, TurnDisposition::Completed { .. }),
-            "expected completed pinned CLI wake: {outcome:?}"
-        );
-        assert_eq!(outcome.adapter, "cli");
-        let seen = captured.lock().unwrap().clone();
-        assert!(seen.contains("FixtureBot"), "CLI prompt must carry identity: {seen}");
-        assert!(seen.contains("【这次怎么做】"), "CLI prompt must carry text-only instructions: {seen}");
-        assert!(seen.contains("【输出要求】"), "CLI prompt must carry output rules: {seen}");
-        assert_eq!(store_probe.opens(), 0, "pinned CLI wake must not open MemoryStore");
-        assert_eq!(bl_probe.reads(), 1, "pinned CLI wake must read blacklist once");
     }
 
     #[test]
@@ -7409,5 +5459,110 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn retired_cli_backend_pin_fails_closed_without_harness_fallback() {
+        use std::net::TcpListener;
+
+        let model_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        model_listener.set_nonblocking(true).unwrap();
+        let model_port = model_listener.local_addr().unwrap().port();
+
+        let fix = EngineFixture::new(
+            "retired-cli-pin",
+            "reserved2",
+            json!({
+                "consoleToken": "fixture-token",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]},
+                "harness": {"model": "fake-chat"}
+            }),
+        );
+        std::fs::write(
+            fix.root.join("dependencies.json"),
+            json!({"model": format!("http://127.0.0.1:{model_port}"), "onebot": "http://127.0.0.1:1"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(fix.root.join("config/harness-api-key"), "fixture-key").unwrap();
+        let context = RuntimeContext::from_root(&fix.root).unwrap();
+
+        for dormant in [
+            json!({"consoleToken": "fixture-token", "ownerQQ": 8808, "allow": {"groups": [42]}}),
+            json!({"consoleToken": "fixture-token", "ownerQQ": 8808, "allow": {"groups": [42]},
+                   "backends": {"default": "dsh", "list": [{"id": "legacy-cli", "kind": "cli", "cmd": "x"}], "mcpRustBridge": true}}),
+            json!({"consoleToken": "fixture-token", "ownerQQ": 8808, "allow": {"groups": [42]},
+                   "backends": {"default": "harness"}}),
+            json!({"consoleToken": "fixture-token", "ownerQQ": 8808, "allow": {"groups": [42]},
+                   "backends": {"default": "   "}}),
+        ] {
+            for mode in [Mode::Reserved2, Mode::Chat, Mode::ClosedAgent] {
+                assert_eq!(
+                    Engine::selected(&context, &dormant, "group:42", mode),
+                    Ok(Engine::Harness),
+                    "dormant config must keep running on Harness ({mode}): {dormant}"
+                );
+            }
+        }
+
+        for (label, backends) in [
+            ("session-pin", json!({"sessions": {"group:42": "legacy-cli"}})),
+            ("default-cli", json!({"default": "legacy-cli"})),
+        ] {
+            let cfg = json!({
+                "consoleToken": "fixture-token",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]},
+                "harness": {"model": "fake-chat"},
+                "backends": backends
+            });
+            std::fs::write(fix.root.join("config/config.json"), cfg.to_string()).unwrap();
+
+            let err = Engine::selected(&context, &cfg, "group:42", Mode::Reserved2).unwrap_err();
+            assert!(
+                err.contains("retired") && err.contains("legacy-cli"),
+                "{label}: expected retirement diagnostic, got: {err}"
+            );
+            let chat_err = Engine::selected(&context, &cfg, "group:42", Mode::Chat).unwrap_err();
+            assert!(
+                chat_err.contains("retired") && chat_err.contains("legacy-cli"),
+                "{label} chat: expected retirement diagnostic, got: {chat_err}"
+            );
+
+            let engine = TurnEngine::new(&context, &cfg, true).unwrap();
+            let outcome = engine
+                .run(TurnRequest {
+                    key: "group:42".into(),
+                    reason: "atMention".into(),
+                    inbound: vec![],
+                    prompt_refs: vec![],
+                    cfg: cfg.clone(),
+                    control: TurnControl::default_harness(),
+                    payload: TurnPayload::Reserved2 {
+                        harness_prompt: String::new(),
+                        self_identity: None,
+                        dispatch_token: None,
+                        dispatch_deadline: None,
+                        dispatch_wake: None,
+                        retries_remaining: Some(false),
+                    },
+                })
+                .await;
+            assert!(
+                matches!(
+                    outcome.disposition,
+                    TurnDisposition::Failed {
+                        attribution: FailureAttribution::BridgeFailure { ref message },
+                        unsubmitted: true,
+                        ..
+                    } if message.contains("retired") && message.contains("legacy-cli")
+                ),
+                "{label}: pinned CLI turn must fail closed without Harness fallback: {outcome:?}"
+            );
+            assert!(
+                matches!(model_listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "{label}: failed-closed CLI pin must not contact Harness model endpoint"
+            );
+        }
     }
 }

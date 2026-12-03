@@ -64,7 +64,6 @@ mod social_mem;
 mod slang;
 mod slang_learn;
 mod wait_util;
-mod backend;
 mod safe_fetch;
 mod self_avatar;
 mod media_normalize;

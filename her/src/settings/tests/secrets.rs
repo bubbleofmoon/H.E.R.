@@ -1,7 +1,7 @@
 use super::*;
 
 const SEARCH: &str = "webSearch.apiKey";
-const CLI: &str = "cliModel.apiKey";
+const CLI: &str = "harness.apiKey";
 const RELAY: &str = "http://127.0.0.1:49102";
 const KEY: &str = "fixture-search-credential";
 const CLI_KEY: &str = "fixture-cli-credential";
@@ -11,13 +11,30 @@ fn put(context: &RuntimeContext, key: &str, value: &str) -> (u16, Value) {
 }
 
 #[test]
+fn retired_cli_model_api_key_setting_fails_closed() {
+    let (_root, context) = settings_fixture("retired cliModel apiKey");
+    assert!(
+        crate::settings::find("cliModel.apiKey").is_none(),
+        "cliModel.apiKey must be retired from the settings registry"
+    );
+    for (route, body) in [
+        ("/api/settings/set", json!({"setting": "cliModel.apiKey", "value": "fixture-retired-key"})),
+        ("/api/settings/set", json!({"setting": "cliModel.apiKey", "value": "fixture-retired-key", "expectedEndpoint": RELAY})),
+        ("/api/settings/reset", json!({"setting": "cliModel.apiKey"})),
+    ] {
+        let (status, reply) = post(&context, route, body);
+        assert_eq!(status, 400, "{route} must fail closed for retired cliModel.apiKey: {reply}");
+    }
+}
+
+#[test]
 fn ticket219_core_registry_and_chat() {
     let (_root, context) = chat_fixture("credential registry");
     let registered: Vec<_> = crate::settings::registry()
         .filter(|setting| setting.secret)
         .map(|setting| setting.key)
         .collect();
-    assert_eq!(registered, [SEARCH, CLI, "harness.apiKey", "console.administratorPassword"]);
+    assert_eq!(registered, [SEARCH, "harness.apiKey", "console.administratorPassword"]);
     assert!(
         crate::settings::registry().all(|setting| !setting.secret || !setting.chat),
         "a credential cannot be chat-visible",
@@ -88,7 +105,7 @@ fn ticket219_core_overlay_and_mirror_exclude_credentials() {
     crate::settings::mirror_into(&context, &mut pending_write).unwrap();
     let clean = [effective, pending_write, stored_config(&root)].iter().all(|document| {
         document.pointer("/webSearch/apiKey") == Some(&json!("legacy-search-fixture"))
-            && document.pointer("/cliModel/apiKey").is_none()
+            && document.pointer("/harness/apiKey").is_none()
     });
     assert!(clean, "credential crossed the configuration overlay or mirror");
 }
@@ -142,11 +159,11 @@ fn ticket219_core_history_redacts_imported_rows_on_every_page() {
 fn ticket219_core_undo_refuses_a_credential_change() {
     let (_root, context) = settings_fixture("credential undo");
     assert_eq!(put(&context, CLI, CLI_KEY).0, 200);
-    let entry = history_page(&context, "?setting=cliModel.apiKey").0[0]["entry"].clone();
+    let entry = history_page(&context, "?setting=harness.apiKey").0[0]["entry"].clone();
     let (status, reply) = post(&context, "/api/settings/undo", json!({"entry": entry}));
     assert_eq!(status, 409);
     assert_eq!(reply["error"], "this entry cannot be undone");
-    assert_eq!(crate::settings::secret_value(&context, &crate::settings::CLI_MODEL_API_KEY, RELAY).unwrap().as_deref(), Some(CLI_KEY));
+    assert_eq!(crate::settings::secret_value(&context, &crate::settings::HARNESS_API_KEY, RELAY).unwrap().as_deref(), Some(CLI_KEY));
 }
 
 #[test]
@@ -251,7 +268,7 @@ fn ticket219_core_interrupted_credential_write_keeps_previous_value() {
     crate::settings::FAIL_BEFORE_AUDIT.with(|fail| fail.set(true));
     assert_eq!(put(&context, CLI, "fixture-pending-rotation").0, 503, "interrupted write was accepted");
     let reopened = RuntimeContext::from_root(&root.0).unwrap();
-    assert_eq!(crate::settings::secret_value(&reopened, &crate::settings::CLI_MODEL_API_KEY, RELAY).unwrap().as_deref(), Some(CLI_KEY));
+    assert_eq!(crate::settings::secret_value(&reopened, &crate::settings::HARNESS_API_KEY, RELAY).unwrap().as_deref(), Some(CLI_KEY));
     assert_eq!(audit_rows(&root).len(), 1);
 }
 
@@ -447,7 +464,7 @@ fn ticket443_r2_credential_url_hidden_cli_source_and_blank_expected_endpoint() {
     assert_eq!(cli_moved.get("source"), Some(&Value::Null), "moved cliModel.apiKey must report source=null: {cli_moved}");
 
     // 2. Blank string expectedEndpoint reaches transactional store check and returns 409 (not 400).
-    for (setting, exp) in [(HARNESS_KEY_SETTING, ""), (CLI, "   ")] {
+    for (setting, exp) in [(HARNESS_KEY_SETTING, ""), (HARNESS_KEY_SETTING, "   ")] {
         let (status, reply) = post(
             &context,
             "/api/settings/set",

@@ -47,7 +47,6 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/turn_engine.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/turn_recovery.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
     ("her/src/pipeline.rs", ("unit", "chat_mode_e2e", "session_turn_recovery_e2e", "persona_prompt_e2e", "harness_e2e")),
-    ("her/src/backend.rs", ("unit", "chat_mode_e2e", "harness_e2e", "session_turn_recovery_e2e", "isolated_live_e2e")),
     ("her/src/subprocess.rs", ("unit", "chat_mode_e2e", "harness_e2e", "supervisor_dependencies", "lifecycle_cli")),
     ("her/src/outbound_message.rs", ("unit", "chat_mode_e2e", "send_message_runtime_http", "session_turn_recovery_e2e")),
     ("her/src/send_outbox.rs", ("unit", "chat_mode_e2e", "send_message_runtime_http", "session_turn_recovery_e2e")),

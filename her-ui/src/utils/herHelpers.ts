@@ -53,10 +53,6 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
     label: '网页检索 API 密钥',
     hint: '外部网页搜索服务的鉴权密钥（8–4096 字节可打印 ASCII，不含空格）；仅显示已设置状态，不回显原文。',
   },
-  'cliModel.apiKey': {
-    label: '中继模型服务 API 密钥',
-    hint: '与当前生效模型接口地址绑定的 CLI 调用凭据（8–4096 字节可打印 ASCII，不含空格）；仅显示已设置状态，不回显原文。更改模型接口地址后需重新输入。',
-  },
   'harness.apiKey': {
     label: '对话模型接口 API 密钥（harness.apiKey）',
     hint: '仅写凭据（8–4096 字节可打印 ASCII，不含空格），与当前生效的模型接口地址绑定；当使用 dependencies.json 默认地址且未在设置库保存时，回退读取 config/harness-api-key。更改模型接口地址后需重新输入。',
@@ -197,7 +193,7 @@ export interface ExtraDirtySource {
 }
 
 export const MODEL_ENDPOINT_KEY = 'harness.apiBaseUrl';
-export const MODEL_CREDENTIAL_KEYS = new Set(['harness.apiKey', 'cliModel.apiKey']);
+export const MODEL_CREDENTIAL_KEYS = new Set(['harness.apiKey']);
 
 export function canonicalModelEndpoint(url: unknown): string | undefined {
   if (typeof url !== 'string') return undefined;

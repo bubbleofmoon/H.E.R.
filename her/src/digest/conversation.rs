@@ -889,7 +889,7 @@ fn parse_event_items(values: &[Value]) -> Vec<ParsedEvent> {
 fn parse_output(answer: &str) -> Result<ParsedOutput, DigestError> {
     let text = answer.trim();
     if text.is_empty() { return Err(DigestError::Output("empty")); }
-    if crate::model_failure::Failure::is_refusal(text) || crate::backend::plain_output_failure(text).is_some()
+    if crate::model_failure::Failure::is_refusal(text) || crate::model_failure::plain_output_failure(text).is_some()
         || text.to_ascii_lowercase().starts_with("model/backend ") {
         return Err(DigestError::Output("refusal-or-error"));
     }

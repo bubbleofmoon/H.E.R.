@@ -1520,8 +1520,6 @@ async fn worker(
                     ack: job.ack.clone(),
                     before_turn: Some(before_turn),
                 },
-                #[cfg(test)]
-                cli_provider: None,
             })
             .await;
         match outcome.disposition {

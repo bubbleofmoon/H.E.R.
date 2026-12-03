@@ -139,10 +139,7 @@ fn set(caller: AdminCaller<'_>, body: &str) -> Result<Value, (u16, String)> {
     let value = fields.get("value").ok_or((400, "value is required".to_string()))?;
     let expected_endpoint = match fields.get("expectedEndpoint") {
         None => None,
-        Some(Value::String(exp))
-            if setting == crate::settings::HARNESS_API_KEY.key
-                || setting == crate::settings::CLI_MODEL_API_KEY.key =>
-        {
+        Some(Value::String(exp)) if setting == crate::settings::HARNESS_API_KEY.key => {
             Some(exp.as_str())
         }
         Some(Value::String(_)) => {

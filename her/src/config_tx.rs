@@ -2031,7 +2031,7 @@ mod tests {
             4500
         );
 
-        for secret in ["webSearch.apiKey", "cliModel.apiKey", "security.outboundGuard"] {
+        for secret in ["webSearch.apiKey", "harness.apiKey", "security.outboundGuard"] {
             assert!(setting_is_secret(secret), "{secret}");
             assert_eq!(
                 settings_action("settings-get", &json!({"settingKey": secret}), &cfg, &context)

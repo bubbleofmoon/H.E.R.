@@ -501,7 +501,6 @@ fn settings_console_writer_leaves_endpoint_keys_in_the_store() {
     let credential = "fixture-stored-console-probe";
     for setting in [
         crate::settings::WEB_SEARCH_API_KEY,
-        crate::settings::CLI_MODEL_API_KEY,
         crate::settings::HARNESS_API_KEY,
     ] {
         let (status, reply) = post(&context, "/api/settings/set", json!({"setting": setting.key, "value": credential}));
@@ -516,12 +515,10 @@ fn settings_console_writer_leaves_endpoint_keys_in_the_store() {
     written.unwrap();
     let file = stored_config(&root);
     assert_eq!(file["webSearch"]["apiKey"], "fixture-legacy-console-probe");
-    assert!(file.pointer("/cliModel/apiKey").is_none());
     assert!(file.pointer("/harness/apiKey").is_none());
     assert!(!file.to_string().contains(credential));
     for setting in [
         crate::settings::WEB_SEARCH_API_KEY,
-        crate::settings::CLI_MODEL_API_KEY,
         crate::settings::HARNESS_API_KEY,
     ] {
         assert_eq!(setting_view(&context, setting.key)["isSet"], true, "{}", setting.key);

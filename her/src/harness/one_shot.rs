@@ -86,13 +86,13 @@ pub(crate) trait OneShot: Send + Sync {
 
 /// Centralized output normalization across live `OneShotStep` and test `OneShot` mocks: classifies
 /// whitespace-only responses as `empty-response`, diagnostic/error envelopes via
-/// `backend::plain_output_failure`, and refusal prose (unless carrying a JSON array `[`) as
+/// `model_failure::plain_output_failure`, and refusal prose (unless carrying a JSON array `[`) as
 /// `refusal`.
 pub(crate) fn normalize_response_text(text: &str) -> Result<String, Failure> {
     if text.trim().is_empty() {
         return Err(Failure::new("empty-response", "EMPTY_ANSWER"));
     }
-    if let Some(failure) = crate::backend::plain_output_failure(text) {
+    if let Some(failure) = crate::model_failure::plain_output_failure(text) {
         return Err(failure);
     }
     if !text.contains('[') && Failure::is_refusal(text) {

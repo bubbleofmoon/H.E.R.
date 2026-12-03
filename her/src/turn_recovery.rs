@@ -1521,15 +1521,12 @@ mod tests {
                 control: crate::turn_engine::TurnControl::default_harness(),
                 payload: crate::turn_engine::TurnPayload::Reserved2 {
                     harness_prompt: String::new(),
-                    cli_prompt: String::new(),
-                    cli_prompt_refs: vec![],
                     self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: Some(10),
                     dispatch_wake: None,
                     retries_remaining: None,
                 },
-                cli_provider: None,
             })
             .await;
         let err = outcome.error_message().unwrap_or_default().to_string();

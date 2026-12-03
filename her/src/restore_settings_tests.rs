@@ -914,7 +914,7 @@ fn ticket219_core_pre_credential_restore_preview_warns_about_both_keys() {
     let context = f.context();
     for (setting, key) in [
         (crate::settings::WEB_SEARCH_API_KEY, "fixture-search-preview-key"),
-        (crate::settings::CLI_MODEL_API_KEY, "fixture-cli-preview-key"),
+        (crate::settings::HARNESS_API_KEY, "fixture-cli-preview-key"),
     ] {
         crate::settings::apply(&context, setting.key, &json!(key), "fixture-admin", "console").unwrap();
     }
@@ -939,11 +939,11 @@ fn ticket219_core_pre_credential_restore_preview_warns_about_both_keys() {
 
 #[test]
 fn ticket219_core_full_restore_recovers_the_credential_and_memory_only_keeps_it() {
-    use crate::settings::{CLI_MODEL_API_KEY, secret_value};
+    use crate::settings::{HARNESS_API_KEY, secret_value};
     let f = Fixture::new();
     let context = f.context();
     let store = |key: &str| {
-        crate::settings::apply(&context, CLI_MODEL_API_KEY.key, &json!(key), "fixture-admin", "console").unwrap();
+        crate::settings::apply(&context, HARNESS_API_KEY.key, &json!(key), "fixture-admin", "console").unwrap();
     };
     store("fixture-archived-credential");
     let archive = f.backup();
@@ -954,7 +954,7 @@ fn ticket219_core_full_restore_recovers_the_credential_and_memory_only_keeps_it(
         execute_with(
             &context, &archive, memory_only, plan["confirmation"].as_str().unwrap(), "fixture-admin", &mut FakeControl::default(),
         ).unwrap();
-        assert_eq!(secret_value(&context, &CLI_MODEL_API_KEY, endpoint).unwrap().as_deref(), Some(expected), "restore selected the wrong credential");
+        assert_eq!(secret_value(&context, &HARNESS_API_KEY, endpoint).unwrap().as_deref(), Some(expected), "restore selected the wrong credential");
     }
 }
 
@@ -1354,7 +1354,7 @@ fn ticket443_r3_restore_preview_ignores_credential_bearing_archived_url() {
     .unwrap();
     crate::settings::apply(
         &context,
-        "cliModel.apiKey",
+        "harness.apiKey",
         &json!(db_tok),
         "fixture-admin",
         "console",
@@ -1391,7 +1391,7 @@ fn ticket443_r4_restore_preview_ignores_destination_only_db_secret() {
     crate::settings::reset(&context, "harness.apiBaseUrl", "fixture-admin").unwrap();
     crate::settings::apply(
         &context,
-        "cliModel.apiKey",
+        "harness.apiKey",
         &json!(dest_only_tok),
         "fixture-admin",
         "console",
@@ -1424,7 +1424,7 @@ fn ticket443_r7_restore_preview_suppresses_archived_scrub_hash_after_secret_rota
     .unwrap();
     crate::settings::apply(
         &context,
-        "cliModel.apiKey",
+        "harness.apiKey",
         &json!(leaked_tok),
         "fixture-admin",
         "console",
@@ -1433,7 +1433,7 @@ fn ticket443_r7_restore_preview_suppresses_archived_scrub_hash_after_secret_rota
     // Rotate secret so leaked_tok is no longer in archive_secrets, only its hash in __scrubbed.harness.apiBaseUrl.
     crate::settings::apply(
         &context,
-        "cliModel.apiKey",
+        "harness.apiKey",
         &json!("fixture-r7-rotated-tok"),
         "fixture-admin",
         "console",
@@ -1506,7 +1506,7 @@ fn ticket443_r9_full_restore_roundtrip_and_scrubs_suppressed_archived_config_url
     let f2 = Fixture::new();
     let context2 = f2.context();
     let leaked_tok = "fixture-r9-restore-tok";
-    crate::settings::apply(&context2, "cliModel.apiKey", &json!(leaked_tok), "fixture-admin", "console")
+    crate::settings::apply(&context2, "harness.apiKey", &json!(leaked_tok), "fixture-admin", "console")
         .unwrap();
     let cfg_path2 = f2.0.join("config/config.json");
     let mut cfg2: Value = serde_json::from_slice(&fs::read(&cfg_path2).unwrap()).unwrap();
@@ -1571,7 +1571,7 @@ fn ticket443_r10_full_restore_scrubs_archived_settings_db_and_backup_raw_bytes()
     .unwrap();
     crate::settings::apply(
         &context,
-        "cliModel.apiKey",
+        "harness.apiKey",
         &json!(db_tok),
         "fixture-admin",
         "console",
@@ -1798,7 +1798,7 @@ fn ticket443_r14_malformed_credential_stored_url_suppressed_live_and_in_restore(
         let default_ep = context.dependency_url("model").unwrap().trim_end_matches('/').to_string();
         crate::settings::apply(
             &context,
-            "cliModel.apiKey",
+            "harness.apiKey",
             &json!(tok),
             "fixture-admin",
             "console",
@@ -1831,7 +1831,7 @@ fn ticket443_r14_malformed_credential_stored_url_suppressed_live_and_in_restore(
     // Non-secret malformed value 12345 still fails closed in live resolver and archive preview.
     let f_bad = Fixture::new();
     let ctx_bad = f_bad.context();
-    crate::settings::apply(&ctx_bad, "cliModel.apiKey", &json!(tok), "fixture-admin", "console").unwrap();
+    crate::settings::apply(&ctx_bad, "harness.apiKey", &json!(tok), "fixture-admin", "console").unwrap();
     crate::settings::StoreProbe::at(&f_bad.0).edit(
         "INSERT INTO settings(key, value, revision, updated_ms, updated_by) VALUES('harness.apiBaseUrl', '12345', 1, 1, 'fixture');"
     );

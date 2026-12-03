@@ -182,8 +182,7 @@ pub(super) fn wake_snapshot(context: &RuntimeContext, cfg: &Value, body: &str) -
     Ok(packet)
 }
 
-/// JS buildWakeSnapshotV2 selection, shared with the tool-free CLI renderer.
-/// Computing a packet does not grant tool read receipts; the authenticated route does that.
+#[cfg(test)]
 pub(crate) fn build_wake_snapshot(context: &RuntimeContext, cfg: &Value, key: &str, conv: &Value) -> Option<Value> {
     let conv_typed = Conversation::from_value(conv).unwrap_or_default();
     build_wake_snapshot_conv(context, cfg, key, &conv_typed)
