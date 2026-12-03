@@ -25,7 +25,17 @@ import {
   saveSocialV2Activity,
 } from '../api/run';
 import { EmptyState, SkeletonLines } from '../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader, PageHeader, Switch } from '../components/Primitives';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  PageHeader,
+  Select,
+  Switch,
+  TextInput,
+} from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 
 const MODE_LABELS: Record<string, string> = {
@@ -263,69 +273,74 @@ export const OverviewPage: React.FC = () => {
           )
         }
         actions={
-          <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+          <div className="flex items-center gap-2 text-compact text-fg-muted">
             <span className="inline-flex items-center gap-1 tabular-nums">
-              <Clock className="h-3.5 w-3.5" />
+              <Clock className="h-3.5 w-3.5" aria-hidden={true} />
               上次更新 {lastUpdated}
             </span>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={loading}
-                onClick={() => void refreshAll(false, false)}
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                立即刷新
-              </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={loading}
+              onClick={() => void refreshAll(false, false)}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden={true} />
+              立即刷新
+            </Button>
           </div>
         }
       />
 
       {partialError && (
-        <Card className="px-4 py-2.5 text-xs text-[var(--warn)]">{partialError}</Card>
+        <Callout tone="warn" role="alert" compact>
+          {partialError}
+        </Callout>
       )}
 
       {updateAvailable && (
-        <Card className="flex flex-wrap items-center justify-between gap-2 border-blue-200 bg-[var(--accent-soft)] px-4 py-2.5 text-xs dark:border-blue-900">
-          <div className="font-medium text-[var(--accent)]">
-            检测到可用新版本 {updateAvailable}，可前往运维中心审阅并批准更新。
-          </div>
-          <Button size="sm" variant="primary" onClick={() => navigate('system', 'updates')}>
-            查看更新
-          </Button>
-        </Card>
+        <Callout
+          tone="accent"
+          compact
+          actions={
+            <Button size="sm" variant="primary" onClick={() => navigate('system', 'updates')}>
+              查看更新
+            </Button>
+          }
+        >
+          检测到可用新版本 {updateAvailable}，可前往运维中心审阅并批准更新。
+        </Callout>
       )}
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Card className="p-3.5">
-          <div className="text-[11px] font-medium text-[var(--text-muted)]">桥接与网关</div>
+          <div className="text-micro font-medium text-fg-muted">桥接与网关</div>
           <div className="mt-1.5 flex items-center gap-2">
             <Badge tone={status?.snowluma?.connected ? 'success' : 'warn'}>
               {status?.snowluma?.connected ? 'QQ 网关已连接' : 'QQ 网关未知/断开'}
             </Badge>
           </div>
-          <div className="mt-2 truncate text-[11px] text-[var(--text-secondary)]">
+          <div className="mt-2 truncate text-micro text-fg-secondary">
             {status?.snowluma?.hint ||
               (status?.role ? `当前人设：${status.role}` : '使用默认人设分配')}
           </div>
         </Card>
 
         <Card className="p-3.5">
-          <div className="text-[11px] font-medium text-[var(--text-muted)]">待处理审批与提问</div>
-          <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--text-primary)]">
+          <div className="text-micro font-medium text-fg-muted">待处理审批与提问</div>
+          <div className="mt-1 text-title font-semibold tabular-nums text-fg">
             {pending.length}
           </div>
-          <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
+          <div className="mt-1 text-micro text-fg-secondary">
             {pending.length > 0 ? '需管理员在 QQ 私聊确认/答复' : '当前无阻塞的待办项'}
           </div>
         </Card>
 
         <Card className="p-3.5">
-          <div className="text-[11px] font-medium text-[var(--text-muted)]">近 24 小时花费</div>
-          <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--text-primary)]">
+          <div className="text-micro font-medium text-fg-muted">近 24 小时花费</div>
+          <div className="mt-1 text-title font-semibold tabular-nums text-fg">
             {formatCost(series24h?.symbol || tokenSummary?.symbol, series24h?.totals?.cost)}
           </div>
-          <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+          <div className="mt-1 flex items-center justify-between text-micro text-fg-secondary">
             <span>
               累计总花费：
               {formatCost(tokenSummary?.symbol, tokenSummary?.totals?.cost)}
@@ -333,7 +348,7 @@ export const OverviewPage: React.FC = () => {
             <button
               type="button"
               onClick={() => navigate('models', 'spend')}
-              className="text-[var(--accent)] hover:underline"
+              className="text-accent-fg hover:underline"
             >
               详情
             </button>
@@ -341,17 +356,17 @@ export const OverviewPage: React.FC = () => {
         </Card>
 
         <Card className="p-3.5">
-          <div className="text-[11px] font-medium text-[var(--text-muted)]">活跃会话与恢复</div>
+          <div className="text-micro font-medium text-fg-muted">活跃会话与恢复</div>
           <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-xl font-semibold tabular-nums text-[var(--text-primary)]">
+            <span className="text-title font-semibold tabular-nums text-fg">
               {conversations.length}
             </span>
-            <span className="text-xs text-[var(--text-muted)]">已记录会话</span>
+            <span className="text-compact text-fg-muted">已记录会话</span>
           </div>
-          <div className="mt-1 flex items-center justify-between text-[11px]">
+          <div className="mt-1 flex items-center justify-between text-micro">
             <span
               className={
-                recoveryAlerts > 0 ? 'font-medium text-[var(--warn)]' : 'text-[var(--text-secondary)]'
+                recoveryAlerts > 0 ? 'font-medium text-warn-fg' : 'text-fg-secondary'
               }
             >
               暂停轮次 {pausedTurnCount} · 入站缺口 {unresolvedGapCount}
@@ -359,7 +374,7 @@ export const OverviewPage: React.FC = () => {
             <button
               type="button"
               onClick={() => navigate('conversations')}
-              className="text-[var(--accent)] hover:underline"
+              className="text-accent-fg hover:underline"
             >
               会话台
             </button>
@@ -374,7 +389,7 @@ export const OverviewPage: React.FC = () => {
             subtitle="只读展示 /api/pending 队列：当前后端通过管理员 QQ 私聊接收答复，可在此一键复制指令或答复文本"
             actions={<Badge tone={pending.length > 0 ? 'warn' : 'neutral'}>{pending.length} 项</Badge>}
           />
-          <div className="divide-y divide-[var(--border-hairline)]">
+          <div className="divide-y divide-hairline">
             {loading && status === null && pending.length === 0 ? (
               <div className="p-4">
                 <SkeletonLines lines={3} />
@@ -390,7 +405,7 @@ export const OverviewPage: React.FC = () => {
               pending.map((item, idx) => {
                 const itemKey = `${item.key}-${item.requestId || item.sessionId || idx}`;
                 return (
-                <div key={itemKey} className="space-y-2 p-4 text-xs">
+                <div key={itemKey} className="space-y-2 p-4 text-compact">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge
@@ -406,13 +421,13 @@ export const OverviewPage: React.FC = () => {
                             ? '操作审批'
                             : '等待回答'}
                       </Badge>
-                      <span className="font-mono font-medium text-[var(--text-primary)]">
+                      <span className="font-mono font-medium text-fg">
                         {item.key}
                       </span>
                       {item.toolName && <Badge tone="neutral">{item.toolName}</Badge>}
                       {item.status === 'outcome-unknown' && (
                         <Badge tone="danger">
-                          <AlertTriangle className="h-3 w-3" />
+                          <AlertTriangle className="h-3 w-3" aria-hidden={true} />
                           状态待核实
                         </Badge>
                       )}
@@ -423,40 +438,40 @@ export const OverviewPage: React.FC = () => {
                       onClick={() => inspectConversation(item.key)}
                     >
                       检视会话
-                      <ArrowUpRight className="h-3.5 w-3.5" />
+                      <ArrowUpRight className="h-3.5 w-3.5" aria-hidden={true} />
                     </Button>
                   </div>
 
                   {item.target && (
-                    <div className="text-[var(--text-secondary)]">
+                    <div className="text-fg-secondary">
                       目标会话：<code className="font-mono">{item.target}</code>
                     </div>
                   )}
                   {item.message && (
-                    <div className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-2.5 text-[var(--text-primary)] whitespace-pre-wrap">
+                    <div className="whitespace-pre-wrap rounded-md border border-hairline bg-subtle/50 p-2.5 text-fg">
                       {item.message}
                     </div>
                   )}
 
                   {item.status === 'outcome-unknown' ? (
-                    <div className="rounded border border-rose-300 bg-[var(--danger-soft)]/50 p-2.5 text-[11px] text-[var(--danger)] dark:border-rose-900">
+                    <Callout tone="danger" compact>
                       回执结果不明：请先核对实际执行结果，或点击上方「检视会话」进入恢复与队列重置会话；此时无法直接通过回复批准或拒绝来结算。
-                    </div>
+                    </Callout>
                   ) : (
                     <>
                       {item.questions && item.questions.length > 0 && (
                         <div className="space-y-2">
                           {item.questions.length > 1 && (
-                            <div className="rounded border border-amber-300 bg-[var(--warn-soft)]/40 px-2.5 py-1.5 text-[11px] text-[var(--warn)] dark:border-amber-900">
+                            <Callout tone="warn" compact>
                               多题说明：在 QQ 管理员私聊中回复的一条文本会统一应用于本次请求的全部问题。
-                            </div>
+                            </Callout>
                           )}
                           {item.questions.map((q, qIdx) => (
                             <div
                               key={q.id || qIdx}
-                              className="space-y-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-2.5"
+                              className="space-y-1.5 rounded-md border border-hairline bg-subtle/50 p-2.5"
                             >
-                              <div className="font-medium text-[var(--text-primary)]">{q.question}</div>
+                              <div className="font-medium text-fg">{q.question}</div>
                               {q.options && q.options.length > 0 && (
                                 <div className="flex flex-wrap gap-1.5">
                                   {q.options.map((opt) => (
@@ -466,7 +481,7 @@ export const OverviewPage: React.FC = () => {
                                       variant="secondary"
                                       onClick={() => void copyCommand(opt.label)}
                                     >
-                                      <Copy className="h-3 w-3" />
+                                      <Copy className="h-3 w-3" aria-hidden={true} />
                                       复制答复「{opt.label}」
                                     </Button>
                                   ))}
@@ -480,8 +495,14 @@ export const OverviewPage: React.FC = () => {
                             const isMulti = item.questions.length > 1;
                             return (
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <input
+                                <TextInput
                                   type="text"
+                                  controlSize="sm"
+                                  aria-label={
+                                    isMulti
+                                      ? '输入用于 QQ 私聊回复的全部问题统一文本'
+                                      : '输入要回复给 QQ 的自定义文本'
+                                  }
                                   value={customReply}
                                   onChange={(e) =>
                                     setCustomReplies((prev) => ({
@@ -494,7 +515,7 @@ export const OverviewPage: React.FC = () => {
                                       ? '输入用于 QQ 私聊回复的全部问题统一文本…'
                                       : '输入要回复给 QQ 的自定义文本…'
                                   }
-                                  className="h-7 min-w-[200px] flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                                  className="min-w-[200px] flex-1"
                                 />
                                 <Button
                                   size="sm"
@@ -502,7 +523,7 @@ export const OverviewPage: React.FC = () => {
                                   disabled={!customReply.trim()}
                                   onClick={() => void copyCommand(customReply.trim())}
                                 >
-                                  <Copy className="h-3 w-3" />
+                                  <Copy className="h-3 w-3" aria-hidden={true} />
                                   {isMulti ? '复制统一回复' : '复制回复'}
                                 </Button>
                               </div>
@@ -520,7 +541,7 @@ export const OverviewPage: React.FC = () => {
                                 variant="primary"
                                 onClick={() => void copyCommand(`/approve ${item.requestId}`)}
                               >
-                                <Copy className="h-3 w-3" />
+                                <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制批准指令
                               </Button>
                               <Button
@@ -528,18 +549,18 @@ export const OverviewPage: React.FC = () => {
                                 variant="danger"
                                 onClick={() => void copyCommand(`/deny ${item.requestId}`)}
                               >
-                                <Copy className="h-3 w-3" />
+                                <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制拒绝指令
                               </Button>
                             </>
                           ) : (
                             <>
                               <Button size="sm" variant="primary" onClick={() => void copyCommand('通过')}>
-                                <Copy className="h-3 w-3" />
+                                <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制「通过」
                               </Button>
                               <Button size="sm" variant="danger" onClick={() => void copyCommand('拒绝')}>
-                                <Copy className="h-3 w-3" />
+                                <Copy className="h-3 w-3" aria-hidden={true} />
                                 复制「拒绝」
                               </Button>
                             </>
@@ -557,30 +578,35 @@ export const OverviewPage: React.FC = () => {
 
         <Card>
           <CardHeader title="快捷运行控制" subtitle="即时生效的全局参与开关与模式切换" />
-          <div className="space-y-4 p-4 text-xs">
+          <div className="space-y-4 p-4 text-compact">
             <div className="space-y-2">
-              <label className="block space-y-1">
-                <span className="text-[var(--text-secondary)]">全局参与模式</span>
-                <select
+              <div className="space-y-1">
+                <label htmlFor="overview-global-mode" className="block text-fg-secondary">
+                  全局参与模式
+                </label>
+                <Select
+                  id="overview-global-mode"
                   value={modeDraft}
                   onChange={(e) => {
                     modeTouchedRef.current = true;
                     setModeDraft(e.target.value);
                   }}
-                  className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                 >
                   {Object.entries(MODE_LABELS).map(([val, label]) => (
                     <option key={val} value={val}>
                       {label}
                     </option>
                   ))}
-                </select>
-              </label>
+                </Select>
+              </div>
 
               {modeDraft === 'closed-agent' && (
-                <label className="block space-y-1">
-                  <span className="text-[var(--text-secondary)]">管理员代理预设</span>
-                  <input
+                <div className="space-y-1">
+                  <label htmlFor="overview-closed-agent-preset" className="block text-fg-secondary">
+                    管理员代理预设
+                  </label>
+                  <TextInput
+                    id="overview-closed-agent-preset"
                     type="text"
                     value={presetDraft}
                     onChange={(e) => {
@@ -588,9 +614,8 @@ export const OverviewPage: React.FC = () => {
                       setPresetDraft(e.target.value);
                     }}
                     placeholder="可选预设 ID"
-                    className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                   />
-                </label>
+                </div>
               )}
 
               <Button
@@ -604,11 +629,11 @@ export const OverviewPage: React.FC = () => {
               </Button>
             </div>
 
-            <div className="space-y-2 border-t border-[var(--border-hairline)] pt-3">
+            <div className="space-y-2 border-t border-hairline pt-3">
               <div className="flex items-center justify-between">
                 <div>
-                  <div className="font-medium text-[var(--text-primary)]">全局静默模式</div>
-                  <div className="text-[11px] text-[var(--text-muted)]">关闭主动及被动发送（工具例外除外）</div>
+                  <div className="font-medium text-fg">全局静默模式</div>
+                  <div className="text-micro text-fg-muted">关闭主动及被动发送（工具例外除外）</div>
                 </div>
                 <Switch
                   checked={status?.roleMode === 'silent'}
@@ -621,13 +646,13 @@ export const OverviewPage: React.FC = () => {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
                   {status?.socialV2Paused ? (
-                    <PauseCircle className="h-3.5 w-3.5 text-[var(--warn)]" />
+                    <PauseCircle className="h-3.5 w-3.5 text-warn-fg" aria-hidden={true} />
                   ) : (
-                    <PlayCircle className="h-3.5 w-3.5 text-[var(--success)]" />
+                    <PlayCircle className="h-3.5 w-3.5 text-success-fg" aria-hidden={true} />
                   )}
                   <div>
-                    <div className="font-medium text-[var(--text-primary)]">暂停二代仿真调度</div>
-                    <div className="text-[11px] text-[var(--text-muted)]">仅冻结 reserved2 唤醒与代理派发</div>
+                    <div className="font-medium text-fg">暂停二代仿真调度</div>
+                    <div className="text-micro text-fg-muted">仅冻结 reserved2 唤醒与代理派发</div>
                   </div>
                 </div>
                 <Switch
@@ -646,26 +671,26 @@ export const OverviewPage: React.FC = () => {
         <CardHeader
           title={
             <span className="inline-flex items-center gap-1.5">
-              <Activity className="h-4 w-4 text-[var(--accent)]" />
+              <Activity className="h-4 w-4 text-accent-fg" aria-hidden={true} />
               近期活动日志（最新 100 条）
             </span>
           }
           actions={
-            <span className="text-[11px] tabular-nums text-[var(--text-muted)]">
+            <span className="text-micro tabular-nums text-fg-muted">
               {activityLines.length} 行
             </span>
           }
         />
-        <div className="max-h-72 overflow-y-auto p-3 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+        <div className="max-h-72 overflow-y-auto p-3 font-mono text-micro leading-relaxed text-fg-secondary">
           {loading && status === null && activityLines.length === 0 ? (
             <SkeletonLines lines={3} />
           ) : activityLines.length === 0 ? (
-            <div className="py-4 text-center text-[var(--text-muted)]">暂无活动记录</div>
+            <div className="py-4 text-center text-fg-muted">暂无活动记录</div>
           ) : (
             activityLines.map((line, idx) => (
               <div
                 key={`${idx}-${line.slice(0, 24)}`}
-                className="border-b border-[var(--border-hairline)]/50 py-1 last:border-b-0 break-all"
+                className="break-all border-b border-hairline/50 py-1 last:border-b-0"
               >
                 {line}
               </div>

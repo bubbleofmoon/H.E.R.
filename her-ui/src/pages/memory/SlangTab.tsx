@@ -30,10 +30,21 @@ import {
   saveSlangConfig,
 } from '../../api/her';
 import { EmptyState, SearchInput, SkeletonLines } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader, Switch, Tabs } from '../../components/Primitives';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  IconButton,
+  Select,
+  Switch,
+  Tabs,
+  TextInput,
+} from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
-import { INPUT_CLASS, unicodeScalarLength, utf16Length } from '../../utils/herHelpers';
+import { unicodeScalarLength, utf16Length } from '../../utils/herHelpers';
 
 const STATUS_LABELS: Record<SlangStatus, string> = {
   candidate: '候选词',
@@ -651,40 +662,42 @@ export const SlangTab: React.FC = () => {
           subtitle="审阅群聊中收集到的候选词条；补齐并确认释义后才会带入对话背景。"
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={extractKey}
-                aria-label="选择黑话提取目标会话"
-                onChange={(e) => setExtractKey(e.target.value)}
-                className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs"
-              >
-                <option value="">自动选取可学习会话</option>
-                {conversations.map((c) => (
-                  <option key={c.key} value={c.key}>
-                    {c.name ? `${c.name} (${c.key})` : c.key}
-                  </option>
-                ))}
-              </select>
+              <div className="shrink-0">
+                <Select
+                  controlSize="sm"
+                  value={extractKey}
+                  aria-label="选择黑话提取目标会话"
+                  onChange={(e) => setExtractKey(e.target.value)}
+                >
+                  <option value="">自动选取可学习会话</option>
+                  {conversations.map((c) => (
+                    <option key={c.key} value={c.key}>
+                      {c.name ? `${c.name} (${c.key})` : c.key}
+                    </option>
+                  ))}
+                </Select>
+              </div>
               <Button size="sm" variant="secondary" disabled={busy || !writable} onClick={() => void handleExtractNow()}>
-                <Sparkles className="h-3.5 w-3.5" />
+                <Sparkles className="h-3.5 w-3.5" aria-hidden={true} />
                 立即提取黑话
               </Button>
               <Button size="sm" variant="primary" disabled={!writable} onClick={() => setAddOpen((v) => !v)}>
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="h-3.5 w-3.5" aria-hidden={true} />
                 新增黑话
               </Button>
               <Button size="sm" variant="ghost" disabled={loading} onClick={() => void loadSlang(true)}>
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden={true} />
                 刷新
               </Button>
             </div>
           }
         />
 
-        <div className="space-y-3 p-4 text-xs">
+        <div className="space-y-3 p-4 text-compact">
           {!writable && (
-            <div className="rounded border border-amber-300 bg-[var(--warn-soft)] p-2.5 text-[var(--warn)]">
+            <Callout tone="warn" compact>
               当前黑话存储为只读状态，所有新增、编辑、审批、批量与清空操作已禁用。
-            </div>
+            </Callout>
           )}
 
           <Tabs
@@ -702,65 +715,64 @@ export const SlangTab: React.FC = () => {
           />
 
           {addOpen && (
-            <Card className="bg-[var(--bg-subtle)]/40 p-3">
+            <Card className="bg-subtle/40 p-3">
               <form className="space-y-2" onSubmit={(e) => void handleAdd(e)}>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={50}
                     disabled={!writable || busy}
                     value={newContent}
                     onChange={(e) => setNewContent(e.target.value)}
                     placeholder="词条 (≤ 50 字) *"
-                    className={INPUT_CLASS}
+                    aria-label="新增黑话词条"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={300}
                     disabled={!writable || busy}
                     value={newMeaning}
                     onChange={(e) => setNewMeaning(e.target.value)}
                     placeholder="含义 (≤ 300 字，已确认必填)"
-                    className={INPUT_CLASS}
+                    aria-label="新增黑话含义"
                   />
-                  <select
+                  <Select
                     value={newStatus}
                     disabled={!writable || busy}
                     aria-label="新增黑话初始状态"
                     onChange={(e) => setNewStatus(e.target.value as 'candidate' | 'confirmed')}
-                    className={INPUT_CLASS}
                   >
                     <option value="confirmed">直接设为已确认</option>
                     <option value="candidate">放入候选词</option>
-                  </select>
+                  </Select>
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={300}
                     disabled={!writable || busy}
                     value={newUsage}
                     onChange={(e) => setNewUsage(e.target.value)}
                     placeholder="用法说明（≤ 300 字，可选）"
-                    className={INPUT_CLASS}
+                    aria-label="新增黑话用法说明"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={300}
                     disabled={!writable || busy}
                     value={newExample}
                     onChange={(e) => setNewExample(e.target.value)}
                     placeholder="例句（≤ 300 字，可选）"
-                    className={INPUT_CLASS}
+                    aria-label="新增黑话例句"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={300}
                     disabled={!writable || busy}
                     value={newRisk}
                     onChange={(e) => setNewRisk(e.target.value)}
                     placeholder="语境风险提醒（≤ 300 字，可选）"
-                    className={INPUT_CLASS}
+                    aria-label="新增黑话语境风险提醒"
                   />
                 </div>
                 <div className="flex justify-end gap-2">
@@ -776,13 +788,13 @@ export const SlangTab: React.FC = () => {
           )}
 
           {editing && (
-            <Card className="border-[var(--accent)] bg-[var(--accent-soft)]/25 p-3">
+            <Card className="border-accent-border bg-accent-soft/25 p-3">
               <form className="space-y-2" onSubmit={(e) => void handleSaveEdit(e)}>
-                <div className="font-semibold text-[var(--text-primary)]">
+                <div className="font-semibold text-fg">
                   编辑词条「{editing.content}」（当前状态：{STATUS_LABELS[editing.status]}）
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={50}
                     disabled={!writable || busy}
@@ -791,9 +803,9 @@ export const SlangTab: React.FC = () => {
                       setEditing((prev) => (prev ? { ...prev, content: e.target.value } : prev))
                     }
                     placeholder="词条 (≤ 50 字)"
-                    className={INPUT_CLASS}
+                    aria-label="编辑黑话词条"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={300}
                     disabled={!writable || busy}
@@ -802,9 +814,9 @@ export const SlangTab: React.FC = () => {
                       setEditing((prev) => (prev ? { ...prev, meaning: e.target.value } : prev))
                     }
                     placeholder="含义（≤ 300 字，已确认词条必填）"
-                    className={INPUT_CLASS}
+                    aria-label="编辑黑话含义"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={300}
                     disabled={!writable || busy}
@@ -813,9 +825,9 @@ export const SlangTab: React.FC = () => {
                       setEditing((prev) => (prev ? { ...prev, usage: e.target.value } : prev))
                     }
                     placeholder="用法 (≤ 300 字)"
-                    className={INPUT_CLASS}
+                    aria-label="编辑黑话用法"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={300}
                     disabled={!writable || busy}
@@ -824,9 +836,9 @@ export const SlangTab: React.FC = () => {
                       setEditing((prev) => (prev ? { ...prev, example: e.target.value } : prev))
                     }
                     placeholder="例句 (≤ 300 字)"
-                    className={INPUT_CLASS}
+                    aria-label="编辑黑话例句"
                   />
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={300}
                     disabled={!writable || busy}
@@ -835,7 +847,7 @@ export const SlangTab: React.FC = () => {
                       setEditing((prev) => (prev ? { ...prev, risk: e.target.value } : prev))
                     }
                     placeholder="风险提示 (≤ 300 字)"
-                    className={INPUT_CLASS}
+                    aria-label="编辑黑话风险提示"
                   />
                 </div>
 
@@ -844,13 +856,14 @@ export const SlangTab: React.FC = () => {
                     {editing.sources.map((src, idx) => (
                       <span
                         key={`${src}-${idx}`}
-                        className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px]"
+                        className="inline-flex items-center gap-1 rounded-sm border border-hairline bg-surface pl-2 pr-0.5 py-0.5 text-micro"
                       >
                         <span>{src}</span>
-                        <button
-                          type="button"
+                        <IconButton
+                          size="sm"
+                          variant="ghost"
                           disabled={!writable || busy}
-                          aria-label={`移除来源 ${src}`}
+                          label={`移除来源 ${src}`}
                           onClick={() =>
                             setEditing((prev) =>
                               prev
@@ -858,15 +871,15 @@ export const SlangTab: React.FC = () => {
                                 : prev,
                             )
                           }
-                          className="text-[var(--text-muted)] hover:text-[var(--danger)]"
+                          className="text-fg-muted hover:text-danger-fg"
                         >
-                          <X className="h-3 w-3" />
-                        </button>
+                          <X className="h-3 w-3" aria-hidden={true} />
+                        </IconButton>
                       </span>
                     ))}
                   </div>
                   <div className="flex gap-1.5">
-                    <input
+                    <TextInput
                       type="text"
                       maxLength={300}
                       disabled={!writable || busy || editing.sources.length >= 10}
@@ -884,7 +897,6 @@ export const SlangTab: React.FC = () => {
                       }}
                       placeholder="添加来源说明（最多 10 条，支持逗号）"
                       aria-label="添加黑话来源"
-                      className={INPUT_CLASS}
                     />
                     <Button
                       size="sm"
@@ -928,7 +940,7 @@ export const SlangTab: React.FC = () => {
                     disabled={busy || !writable}
                     onClick={() => void handleBatchResearch()}
                   >
-                    <Sparkles className="h-3.5 w-3.5" />
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden={true} />
                     {selectedVisibleIds.length > 0 ? `研究已选 (${selectedVisibleIds.length})` : '研究全部候选'}
                   </Button>
                   <Button
@@ -937,7 +949,7 @@ export const SlangTab: React.FC = () => {
                     disabled={busy || !writable || selectedVisibleIds.length === 0}
                     onClick={() => void handleBatchConfirm()}
                   >
-                    <Check className="h-3.5 w-3.5" />
+                    <Check className="h-3.5 w-3.5" aria-hidden={true} />
                     批量确认
                   </Button>
                   <Button
@@ -946,7 +958,7 @@ export const SlangTab: React.FC = () => {
                     disabled={busy || !writable || selectedVisibleIds.length === 0}
                     onClick={() => void handleBatchReject()}
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <X className="h-3.5 w-3.5" aria-hidden={true} />
                     批量拒绝
                   </Button>
                 </>
@@ -957,16 +969,16 @@ export const SlangTab: React.FC = () => {
                 disabled={busy || !writable || selectedVisibleIds.length === 0}
                 onClick={handleBatchDelete}
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                <Trash2 className="h-3.5 w-3.5" aria-hidden={true} />
                 批量删除
               </Button>
             </div>
           </div>
 
           {error && (
-            <div className="rounded border border-rose-300 bg-[var(--danger-soft)] p-3 text-[var(--danger)]">
+            <Callout tone="danger" role="alert">
               {error}
-            </div>
+            </Callout>
           )}
 
           {loading && entries.length === 0 ? (
@@ -978,7 +990,7 @@ export const SlangTab: React.FC = () => {
               action={
                 writable ? (
                   <Button size="sm" variant="primary" onClick={() => setAddOpen(true)}>
-                    <Plus className="h-3.5 w-3.5" />
+                    <Plus className="h-3.5 w-3.5" aria-hidden={true} />
                     添加首条词条
                   </Button>
                 ) : undefined
@@ -1002,7 +1014,7 @@ export const SlangTab: React.FC = () => {
                 return (
                   <div
                     key={entry.id}
-                    className="rounded-md border border-[var(--border-hairline)] p-3"
+                    className="rounded-md border border-hairline p-3"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="flex items-start gap-2.5">
@@ -1015,18 +1027,18 @@ export const SlangTab: React.FC = () => {
                         />
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                            <span className="text-body font-semibold text-fg">
                               {entry.content}
                             </span>
                             <Badge tone="neutral">{entry.source}</Badge>
                             <Badge tone="accent">出现 {entry.count}</Badge>
                             {entry.risk && <Badge tone="warn">风险：{entry.risk}</Badge>}
                           </div>
-                          <div className="text-xs text-[var(--text-secondary)]">
+                          <div className="text-compact text-fg-secondary">
                             {entry.meaning || '（待补充含义）'}
                           </div>
                           {(entry.usage || entry.example) && (
-                            <div className="text-[11px] text-[var(--text-muted)]">
+                            <div className="text-micro text-fg-muted">
                               {entry.usage && <span className="mr-3">用法：{entry.usage}</span>}
                               {entry.example && <span>例句：{entry.example}</span>}
                             </div>
@@ -1082,24 +1094,25 @@ export const SlangTab: React.FC = () => {
                             disabled={busy || !writable}
                             onClick={() => void handleRestoreEntry(entry)}
                           >
-                            <RotateCcw className="h-3 w-3" />
+                            <RotateCcw className="h-3 w-3" aria-hidden={true} />
                             恢复为候选
                           </Button>
                         )}
-                        <Button
+                        <IconButton
                           size="sm"
                           variant="ghost"
-                          aria-label={`删除黑话 ${entry.content}`}
+                          label={`删除黑话 ${entry.content}`}
                           disabled={busy || !writable}
                           onClick={() => handleDeleteEntry(entry)}
+                          className="text-danger-fg hover:text-danger-fg"
                         >
-                          <Trash2 className="h-3 w-3 text-[var(--danger)]" />
-                        </Button>
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden={true} />
+                        </IconButton>
                       </div>
                     </div>
 
                     {entry.evidence.length > 0 && (
-                      <div className="mt-2 border-t border-[var(--border-hairline)] pt-1.5">
+                      <div className="mt-2 border-t border-hairline pt-1.5">
                         <button
                           type="button"
                           aria-expanded={evOpen}
@@ -1109,12 +1122,12 @@ export const SlangTab: React.FC = () => {
                               [entry.id]: !prev[entry.id],
                             }))
                           }
-                          className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          className="inline-flex items-center gap-1 text-micro text-fg-muted hover:text-fg"
                         >
                           {evOpen ? (
-                            <ChevronDown className="h-3 w-3" />
+                            <ChevronDown className="h-3 w-3" aria-hidden={true} />
                           ) : (
-                            <ChevronRight className="h-3 w-3" />
+                            <ChevronRight className="h-3 w-3" aria-hidden={true} />
                           )}
                           群聊语境证据 ({entry.evidence.length})
                         </button>
@@ -1123,12 +1136,12 @@ export const SlangTab: React.FC = () => {
                             {entry.evidence.map((ev, idx) => (
                               <div
                                 key={`${entry.id}-${idx}`}
-                                className="rounded bg-[var(--bg-subtle)]/50 px-2.5 py-1 text-[11px]"
+                                className="rounded-sm bg-subtle/50 px-2.5 py-1 text-micro"
                               >
-                                <span className="font-mono text-[var(--text-muted)]">
+                                <span className="font-mono text-fg-muted">
                                   {ev.key} · {ev.sender} · {formatDateTimeMs(ev.time)}：
                                 </span>
-                                <span className="text-[var(--text-primary)]">{ev.text}</span>
+                                <span className="text-fg">{ev.text}</span>
                               </div>
                             ))}
                           </div>
@@ -1149,8 +1162,8 @@ export const SlangTab: React.FC = () => {
             title="黑话学习配置 (/api/slang/config)"
             subtitle="配置自动提取触发门槛、冷却时间、推理阈值与注入上限；仅提交改动字段。"
           />
-          <div className="grid grid-cols-1 gap-3 p-4 text-xs sm:grid-cols-2 lg:grid-cols-3">
-            <div className="flex items-center justify-between rounded border border-[var(--border-hairline)] p-2.5">
+          <div className="grid grid-cols-1 gap-3 p-4 text-compact sm:grid-cols-2 lg:grid-cols-3">
+            <div className="flex items-center justify-between rounded-md border border-hairline p-2.5">
               <span>启用黑话学习</span>
               <Switch
                 checked={configDraft.enabled}
@@ -1162,7 +1175,7 @@ export const SlangTab: React.FC = () => {
               />
             </div>
 
-            <div className="flex items-center justify-between rounded border border-[var(--border-hairline)] p-2.5">
+            <div className="flex items-center justify-between rounded-md border border-hairline p-2.5">
               <span>自动发起候选研究</span>
               <Switch
                 checked={configDraft.autoResearch}
@@ -1174,7 +1187,7 @@ export const SlangTab: React.FC = () => {
               />
             </div>
 
-            <div className="flex items-center justify-between rounded border border-[var(--border-hairline)] p-2.5">
+            <div className="flex items-center justify-between rounded-md border border-hairline p-2.5">
               <span>允许回退内置模型路由</span>
               <Switch
                 checked={configDraft.learnerFallbackHarness}
@@ -1186,9 +1199,12 @@ export const SlangTab: React.FC = () => {
               />
             </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] text-[var(--text-secondary)]">最小提取消息数 (≥ 1)</span>
-              <input
+            <div className="space-y-1">
+              <label htmlFor="slang-extract-min-messages" className="block text-micro text-fg-secondary">
+                最小提取消息数 (≥ 1)
+              </label>
+              <TextInput
+                id="slang-extract-min-messages"
                 type="number"
                 min={1}
                 disabled={!writable}
@@ -1198,13 +1214,16 @@ export const SlangTab: React.FC = () => {
                     prev ? { ...prev, extractMinMessages: Number(e.target.value || 1) } : prev,
                   )
                 }
-                className={INPUT_CLASS}
+                className="tabular-nums"
               />
-            </label>
+            </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] text-[var(--text-secondary)]">提取冷却毫秒 (≥ 0)</span>
-              <input
+            <div className="space-y-1">
+              <label htmlFor="slang-extract-cooldown-ms" className="block text-micro text-fg-secondary">
+                提取冷却毫秒 (≥ 0)
+              </label>
+              <TextInput
+                id="slang-extract-cooldown-ms"
                 type="number"
                 min={0}
                 disabled={!writable}
@@ -1214,13 +1233,16 @@ export const SlangTab: React.FC = () => {
                     prev ? { ...prev, extractCooldownMs: Number(e.target.value || 0) } : prev,
                   )
                 }
-                className={INPUT_CLASS}
+                className="tabular-nums"
               />
-            </label>
+            </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] text-[var(--text-secondary)]">注入提示词条数 (1–30)</span>
-              <input
+            <div className="space-y-1">
+              <label htmlFor="slang-inject-max" className="block text-micro text-fg-secondary">
+                注入提示词条数 (1–30)
+              </label>
+              <TextInput
+                id="slang-inject-max"
                 type="number"
                 min={1}
                 max={30}
@@ -1231,21 +1253,23 @@ export const SlangTab: React.FC = () => {
                     prev ? { ...prev, injectMax: Number(e.target.value || 1) } : prev,
                   )
                 }
-                className={INPUT_CLASS}
+                className="tabular-nums"
               />
-            </label>
+            </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] text-[var(--text-secondary)]">出现次数触发阈值</span>
-              <input
+            <div className="space-y-1">
+              <label htmlFor="slang-thresholds" className="block text-micro text-fg-secondary">
+                出现次数触发阈值
+              </label>
+              <TextInput
+                id="slang-thresholds"
                 type="text"
                 disabled={!writable}
                 value={thresholdsInput}
                 onChange={(e) => setThresholdsInput(e.target.value)}
                 placeholder="2, 4, 8"
-                className={INPUT_CLASS}
               />
-            </label>
+            </div>
           </div>
         </Card>
       )}
@@ -1253,8 +1277,8 @@ export const SlangTab: React.FC = () => {
       <Card danger>
         <CardHeader
           title={
-            <span className="flex items-center gap-2 text-[var(--danger)]">
-              <AlertTriangle className="h-4 w-4" />
+            <span className="flex items-center gap-2 text-danger-fg">
+              <AlertTriangle className="h-4 w-4" aria-hidden={true} />
               <span>危险操作：清空黑话词库</span>
             </span>
           }

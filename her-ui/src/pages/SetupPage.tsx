@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { KeyRound, ShieldCheck } from 'lucide-react';
 import { ApiRequestError, submitFirstRunSetup } from '../api/client';
-import { Button, Card } from '../components/Primitives';
+import { Button, Callout, Card, TextInput } from '../components/Primitives';
 import { useConsole } from '../stores/consoleStore';
 
 export const SetupPage: React.FC = () => {
@@ -53,21 +53,19 @@ export const SetupPage: React.FC = () => {
   };
 
   return (
-    <div className="flex min-h-full items-center justify-center bg-[var(--bg-canvas)] px-4 pb-16">
-      <Card className="w-full max-w-md p-6 shadow-md">
+    <div className="flex min-h-full items-center justify-center bg-canvas px-4 pb-16">
+      <Card className="w-full max-w-md p-6 shadow-floating">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
-            <KeyRound className="h-4 w-4" />
+          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent-soft text-accent-fg">
+            <KeyRound className="h-4 w-4" aria-hidden={true} />
           </div>
           <div>
-            <h1 className="text-[17px] font-semibold text-[var(--text-primary)]">
-              首次设置管理员密码
-            </h1>
-            <p className="text-xs text-[var(--text-muted)]">仅在未设置密码的首次启动时出现</p>
+            <h1 className="text-heading font-semibold text-fg">首次设置管理员密码</h1>
+            <p className="text-compact text-fg-muted">仅在未设置密码的首次启动时出现</p>
           </div>
         </div>
 
-        <div className="mt-4 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 text-xs text-[var(--text-secondary)]">
+        <Callout tone="neutral" className="mt-4">
           {fromConfig ? (
             <>
               请从本机 HER 运行目录下的{' '}
@@ -84,23 +82,23 @@ export const SetupPage: React.FC = () => {
               则以该字段为准），并设置至少 8 位管理员密码。
             </>
           )}
-        </div>
+        </Callout>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-3 text-xs">
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-3 text-compact">
           {errorMessage && (
-            <div className="rounded-md border border-rose-300 bg-[var(--danger-soft)] p-2.5 text-[var(--danger)] dark:border-rose-900">
+            <Callout tone="danger" role="alert" compact>
               {errorMessage}
-            </div>
+            </Callout>
           )}
 
           <div>
             <label
               htmlFor="setup-console-token"
-              className="mb-1 block font-medium text-[var(--text-secondary)]"
+              className="mb-1 block font-medium text-fg-secondary"
             >
               控制台令牌
             </label>
-            <input
+            <TextInput
               id="setup-console-token"
               type="password"
               value={token}
@@ -110,43 +108,40 @@ export const SetupPage: React.FC = () => {
                   ? '请把主配置目录里存放的控制台令牌（consoleToken）粘贴并填入此处…'
                   : `请粘贴并填入 ${tokenFile} 或配置文件里记录的控制台令牌…`
               }
-              className="h-9 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>
           <div>
             <label
               htmlFor="setup-password"
-              className="mb-1 block font-medium text-[var(--text-secondary)]"
+              className="mb-1 block font-medium text-fg-secondary"
             >
               新管理员密码（至少 8 位）
             </label>
-            <input
+            <TextInput
               id="setup-password"
               type="password"
               autoComplete="new-password"
               value={pwd}
               onChange={(e) => setPwd(e.target.value)}
-              className="h-9 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>
           <div>
             <label
               htmlFor="setup-password-confirm"
-              className="mb-1 block font-medium text-[var(--text-secondary)]"
+              className="mb-1 block font-medium text-fg-secondary"
             >
               确认新密码
             </label>
-            <input
+            <TextInput
               id="setup-password-confirm"
               type="password"
               autoComplete="new-password"
               value={pwd2}
               onChange={(e) => setPwd2(e.target.value)}
-              className="h-9 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>
-          <Button type="submit" variant="primary" disabled={submitting} className="h-9 w-full">
-            <ShieldCheck className="h-4 w-4" />
+          <Button type="submit" variant="primary" disabled={submitting} className="w-full">
+            <ShieldCheck className="h-4 w-4" aria-hidden={true} />
             <span>{submitting ? '正在提交…' : '完成设置并进入控制台'}</span>
           </Button>
         </form>

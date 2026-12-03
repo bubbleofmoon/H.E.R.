@@ -29,10 +29,20 @@ import {
   updateRoleInjectLimit,
 } from '../../api/her';
 import { EmptyState, SearchInput, SkeletonLines, SkeletonRows } from '../../components/ConsoleWidgets';
-import { Badge, Button, Card, CardHeader } from '../../components/Primitives';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  CardHeader,
+  IconButton,
+  Select,
+  TextInput,
+  Textarea,
+} from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
-import { INPUT_CLASS, isSingleLineWithin, utf16Length } from '../../utils/herHelpers';
+import { isSingleLineWithin, utf16Length } from '../../utils/herHelpers';
 
 export const PersonaLibraryTab: React.FC = () => {
   const { conversations, setActiveTab, setInspector, openConfirm, pushToast } = useConsole();
@@ -433,27 +443,30 @@ export const PersonaLibraryTab: React.FC = () => {
   return (
     <div className="space-y-4">
       {personaData?.rebriefDue && personaData.rebriefDue.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-[var(--warn-soft)] px-3.5 py-2 text-xs text-[var(--warn)] dark:border-amber-900">
-          <span>
-            以下会话人设或摘要重新简报尚待完成：{personaData.rebriefDue.join('、')}
-          </span>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={busy || loading}
-            onClick={() => void handleSetDefault(personaData.default ?? null, '重试重新简报')}
-          >
-            <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
-            重试重新简报
-          </Button>
-        </div>
+        <Callout
+          tone="warn"
+          compact
+          actions={
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || loading}
+              onClick={() => void handleSetDefault(personaData.default ?? null, '重试重新简报')}
+            >
+              <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} aria-hidden={true} />
+              重试重新简报
+            </Button>
+          }
+        >
+          以下会话人设或摘要重新简报尚待完成：{personaData.rebriefDue.join('、')}
+        </Callout>
       )}
 
       <Card>
         <CardHeader
           title={
             <span className="flex items-center gap-2">
-              <Users className="h-4 w-4 text-[var(--accent)]" />
+              <Users className="h-4 w-4 text-accent-fg" aria-hidden={true} />
               <span>人设库</span>
               {personaData && <Badge tone="neutral">{personaData.personas.length}</Badge>}
             </span>
@@ -467,15 +480,15 @@ export const PersonaLibraryTab: React.FC = () => {
                 disabled={busy || personaData?.importedRolesAt != null}
                 onClick={handleImportRoles}
               >
-                <Download className="h-3.5 w-3.5" />
+                <Download className="h-3.5 w-3.5" aria-hidden={true} />
                 {personaData?.importedRolesAt ? '已导入角色卡' : '从角色卡导入'}
               </Button>
               <Button size="sm" variant="primary" onClick={() => setCreateOpen((v) => !v)}>
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="h-3.5 w-3.5" aria-hidden={true} />
                 新建人设
               </Button>
               <Button size="sm" variant="ghost" disabled={loading} onClick={() => void loadAll()}>
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden={true} />
                 刷新
               </Button>
             </div>
@@ -484,16 +497,16 @@ export const PersonaLibraryTab: React.FC = () => {
 
         <div className="space-y-3 p-4">
           {createOpen && (
-            <Card className="bg-[var(--bg-subtle)]/40 p-3.5">
+            <Card className="bg-subtle/40 p-3.5">
               <form className="space-y-2.5" onSubmit={(e) => void handleCreate(e)}>
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-[var(--text-primary)]">新建人设</span>
+                  <span className="text-compact font-semibold text-fg">新建人设</span>
                   <Button size="sm" variant="ghost" onClick={() => setCreateOpen(false)}>
                     收起
                   </Button>
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
+                  <TextInput
                     type="text"
                     maxLength={40}
                     disabled={busy}
@@ -501,20 +514,18 @@ export const PersonaLibraryTab: React.FC = () => {
                     onChange={(e) => setNewName(e.target.value)}
                     placeholder="人设名称（单行，≤ 40 字符）*"
                     aria-label="新建人设名称"
-                    className={INPUT_CLASS}
                   />
-                  <select
+                  <Select
                     disabled={busy}
                     value={newNeediness}
                     onChange={(e) => setNewNeediness(Number(e.target.value))}
                     aria-label="新建人设粘人度"
-                    className={INPUT_CLASS}
                   >
                     <option value={0}>粘人度 0 · 独立克制</option>
                     <option value={1}>粘人度 1 · 适度回应</option>
                     <option value={2}>粘人度 2 · 较常惦记</option>
                     <option value={3}>粘人度 3 · 高度依赖</option>
-                  </select>
+                  </Select>
                 </div>
 
                 <div className="space-y-1.5">
@@ -522,25 +533,26 @@ export const PersonaLibraryTab: React.FC = () => {
                     {newAliases.map((alias, idx) => (
                       <span
                         key={`${alias}-${idx}`}
-                        className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px]"
+                        className="inline-flex items-center gap-1 rounded-sm border border-hairline bg-surface pl-2 pr-0.5 py-0.5 text-micro"
                       >
                         <span>{alias}</span>
-                        <button
-                          type="button"
+                        <IconButton
+                          size="sm"
+                          variant="ghost"
                           disabled={busy}
-                          aria-label={`移除新建别名 ${alias}`}
+                          label={`移除新建别名 ${alias}`}
                           onClick={() =>
                             setNewAliases((prev) => prev.filter((_, i) => i !== idx))
                           }
-                          className="text-[var(--text-muted)] hover:text-[var(--danger)] disabled:opacity-50"
+                          className="text-fg-muted hover:text-danger-fg"
                         >
-                          <X className="h-3 w-3" />
-                        </button>
+                          <X className="h-3 w-3" aria-hidden={true} />
+                        </IconButton>
                       </span>
                     ))}
                   </div>
                   <div className="flex gap-1.5">
-                    <input
+                    <TextInput
                       type="text"
                       maxLength={40}
                       disabled={busy || newAliases.length >= 10}
@@ -554,7 +566,6 @@ export const PersonaLibraryTab: React.FC = () => {
                       }}
                       placeholder="唤醒别名（最多 10 个，可逐个添加；留空默认使用人设名）"
                       aria-label="添加新建人设别名"
-                      className={INPUT_CLASS}
                     />
                     <Button
                       size="sm"
@@ -567,36 +578,39 @@ export const PersonaLibraryTab: React.FC = () => {
                   </div>
                 </div>
 
-                <textarea
+                <Textarea
                   rows={4}
+                  mono
                   maxLength={20000}
                   disabled={busy}
                   value={newCore}
                   onChange={(e) => setNewCore(e.target.value)}
                   placeholder="人设核心 (core, ≤ 20000 字符) *"
-                  className={`${INPUT_CLASS} font-mono`}
+                  aria-label="人设核心 (core)"
                 />
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <textarea
+                  <Textarea
                     rows={3}
+                    mono
                     maxLength={20000}
                     disabled={busy}
                     value={newCompact}
                     onChange={(e) => setNewCompact(e.target.value)}
                     placeholder="精简人设 (compact, ≤ 20000 字符，可选)"
-                    className={`${INPUT_CLASS} font-mono`}
+                    aria-label="精简人设 (compact)"
                   />
-                  <textarea
+                  <Textarea
                     rows={3}
+                    mono
                     maxLength={20000}
                     disabled={busy}
                     value={newNotes}
                     onChange={(e) => setNewNotes(e.target.value)}
                     placeholder="人设资料 (notes, ≤ 20000 字符，可选)"
-                    className={`${INPUT_CLASS} font-mono`}
+                    aria-label="人设资料 (notes)"
                   />
                 </div>
-                <input
+                <TextInput
                   type="text"
                   maxLength={160}
                   disabled={busy}
@@ -604,7 +618,6 @@ export const PersonaLibraryTab: React.FC = () => {
                   onChange={(e) => setNewFailureLine(e.target.value)}
                   placeholder="终端失败提示语 (failureLine, 单行 ≤ 160 字符，可选)"
                   aria-label="新建人设终端失败提示语"
-                  className={INPUT_CLASS}
                 />
                 <div className="flex justify-end gap-2">
                   <Button size="sm" variant="primary" type="submit" disabled={busy}>
@@ -616,19 +629,19 @@ export const PersonaLibraryTab: React.FC = () => {
           )}
 
           {dupTarget && (
-            <Card className="bg-[var(--bg-subtle)]/40 p-3">
+            <Card className="bg-subtle/40 p-3">
               <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => void handleDuplicate(e)}>
-                <span className="text-xs font-medium text-[var(--text-primary)]">
+                <span className="text-compact font-medium text-fg">
                   复制「{dupTarget.sourceName}」为：
                 </span>
-                <input
+                <TextInput
                   type="text"
                   maxLength={40}
                   value={dupName}
                   onChange={(e) => setDupName(e.target.value)}
                   placeholder="输入新人设名称…"
                   aria-label="输入副本名称"
-                  className={`${INPUT_CLASS} max-w-xs`}
+                  className="max-w-xs"
                 />
                 <Button size="sm" variant="primary" type="submit" disabled={busy}>
                   确认复制
@@ -645,16 +658,16 @@ export const PersonaLibraryTab: React.FC = () => {
               <SearchInput value={search} onChange={setSearch} placeholder="筛选人设名称或 ID…" />
             </div>
             {personaData?.importedRolesAt && (
-              <span className="text-[11px] text-[var(--text-muted)]">
+              <span className="text-micro text-fg-muted">
                 角色卡已导入于 {formatDateTimeMs(personaData.importedRolesAt)}
               </span>
             )}
           </div>
 
           {error && (
-            <div className="rounded-md border border-rose-300 bg-[var(--danger-soft)] p-3 text-xs text-[var(--danger)]">
+            <Callout tone="danger" role="alert">
               {error}
-            </div>
+            </Callout>
           )}
 
           {!loading && (personaData?.personas.length ?? 0) === 0 ? (
@@ -663,7 +676,7 @@ export const PersonaLibraryTab: React.FC = () => {
               description="可点击下方按钮新建人设，或从已有角色卡一次性导入。"
               action={
                 <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
-                  <Plus className="h-3.5 w-3.5" />
+                  <Plus className="h-3.5 w-3.5" aria-hidden={true} />
                   创建首份人设
                 </Button>
               }
@@ -679,9 +692,9 @@ export const PersonaLibraryTab: React.FC = () => {
               }
             />
           ) : (
-            <div className="overflow-x-auto rounded-md border border-[var(--border-hairline)]">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead className="bg-[var(--bg-subtle)] text-[11px] text-[var(--text-muted)]">
+            <div className="overflow-x-auto rounded-md border border-hairline">
+              <table className="w-full border-collapse text-left text-compact">
+                <thead className="border-b border-hairline bg-subtle text-fg-muted">
                   <tr>
                     <th className="px-3 py-2 font-medium">名称</th>
                     <th className="px-3 py-2 font-medium">ID</th>
@@ -691,7 +704,7 @@ export const PersonaLibraryTab: React.FC = () => {
                     <th className="px-3 py-2 text-right font-medium">操作</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[var(--border-hairline)]">
+                <tbody className="divide-y divide-hairline">
                   {loading && (personaData?.personas.length ?? 0) === 0 ? (
                     <SkeletonRows rows={4} cols={6} />
                   ) : (
@@ -709,10 +722,10 @@ export const PersonaLibraryTab: React.FC = () => {
                               setInspector({ kind: 'persona', id: p.id });
                             }
                           }}
-                          className="cursor-pointer hover:bg-[var(--bg-hover)]/60 focus-visible:bg-[var(--bg-hover)]/60"
+                          className="cursor-pointer hover:bg-hover/60 focus-visible:bg-hover/60"
                         >
-                        <td className="px-3 py-2 font-medium text-[var(--text-primary)]">{p.name}</td>
-                        <td className="px-3 py-2 font-mono text-[11px] text-[var(--text-muted)]">
+                        <td className="px-3 py-2 font-medium text-fg">{p.name}</td>
+                        <td className="px-3 py-2 font-mono text-micro text-fg-muted">
                           {p.id}
                         </td>
                         <td className="px-3 py-2">
@@ -722,7 +735,7 @@ export const PersonaLibraryTab: React.FC = () => {
                             <Badge tone="warn">未批准</Badge>
                           )}
                           {p.latestVersion != null && p.latestVersion !== p.activeVersion && (
-                            <span className="ml-1.5 text-[11px] text-[var(--text-muted)]">
+                            <span className="ml-1.5 text-micro text-fg-muted">
                               最新 v{p.latestVersion}
                             </span>
                           )}
@@ -731,7 +744,7 @@ export const PersonaLibraryTab: React.FC = () => {
                           {p.pendingVersions.length > 0 ? (
                             <Badge tone="warn">v{p.pendingVersions.join(', v')}</Badge>
                           ) : (
-                            <span className="text-[var(--text-muted)]">—</span>
+                            <span className="text-fg-muted">—</span>
                           )}
                         </td>
                         <td className="px-3 py-2">
@@ -741,7 +754,7 @@ export const PersonaLibraryTab: React.FC = () => {
                               <Badge tone="neutral">{overrideCount} 个会话</Badge>
                             )}
                             {!isDefault && overrideCount === 0 && (
-                              <span className="text-[var(--text-muted)]">未分配</span>
+                              <span className="text-fg-muted">未分配</span>
                             )}
                           </div>
                         </td>
@@ -757,7 +770,7 @@ export const PersonaLibraryTab: React.FC = () => {
                               disabled={busy || p.activeVersion == null}
                               onClick={() => void handleSetDefault(isDefault ? null : p.id)}
                             >
-                              <Star className="h-3 w-3" />
+                              <Star className="h-3 w-3" aria-hidden={true} />
                               {isDefault ? '取消默认' : '设默认'}
                             </Button>
                             <Button
@@ -769,18 +782,19 @@ export const PersonaLibraryTab: React.FC = () => {
                                 setDupName(`${p.name} 副本`);
                               }}
                             >
-                              <Copy className="h-3 w-3" />
+                              <Copy className="h-3 w-3" aria-hidden={true} />
                               复制
                             </Button>
-                            <Button
+                            <IconButton
                               size="sm"
                               variant="ghost"
-                              aria-label={`删除人设 ${p.name}`}
+                              label={`删除人设 ${p.name}`}
                               disabled={busy}
                               onClick={() => handleDelete(p.id, p.name)}
+                              className="text-danger-fg hover:text-danger-fg"
                             >
-                              <Trash2 className="h-3 w-3 text-[var(--danger)]" />
-                            </Button>
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden={true} />
+                            </IconButton>
                           </div>
                         </td>
                       </tr>
@@ -807,22 +821,24 @@ export const PersonaLibraryTab: React.FC = () => {
                 disabled={wakeLoading || !wakeConv}
                 onClick={() => void loadWakeWords(wakeConv)}
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${wakeLoading ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${wakeLoading ? 'animate-spin' : ''}`} aria-hidden={true} />
                 刷新
               </Button>
             }
           />
-          <div className="space-y-3 p-4 text-xs">
-            <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-secondary)]">目标会话</span>
-              <select
+          <div className="space-y-3 p-4 text-compact">
+            <div className="space-y-1">
+              <label htmlFor="persona-wake-conv" className="block text-micro font-medium text-fg-secondary">
+                目标会话
+              </label>
+              <Select
+                id="persona-wake-conv"
                 value={wakeConv}
                 aria-label="选择查看唤醒词的会话"
                 onChange={(e) => {
                   setWakeData(null);
                   setManualWakeConv(e.target.value);
                 }}
-                className={INPUT_CLASS}
               >
                 {conversationOptions.length === 0 && <option value="">暂无可选会话</option>}
                 {conversationOptions.map((key) => {
@@ -833,27 +849,27 @@ export const PersonaLibraryTab: React.FC = () => {
                     </option>
                   );
                 })}
-              </select>
-            </label>
+              </Select>
+            </div>
 
             {wakeError && (
-              <div className="rounded border border-rose-300 bg-[var(--danger-soft)] p-2.5 text-[11px] text-[var(--danger)]">
+              <Callout tone="danger" role="alert" compact>
                 {wakeError}
-              </div>
+              </Callout>
             )}
 
             {wakeLoading && !wakeMatched && <SkeletonLines lines={3} />}
 
             {wakeMatched && wakeData && (
               <>
-                <div className="grid grid-cols-1 gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 p-2.5">
+                <div className="grid grid-cols-1 gap-2 rounded-md border border-hairline bg-subtle/40 p-2.5">
                   <div>
-                    <span className="text-[11px] text-[var(--text-muted)]">生效唤醒词：</span>
-                    <span className="font-medium text-[var(--text-primary)]">
+                    <span className="text-micro text-fg-muted">生效唤醒词：</span>
+                    <span className="font-medium text-fg">
                       {wakeData.effective.length > 0 ? wakeData.effective.join('、') : '（无）'}
                     </span>
                   </div>
-                  <div className="flex flex-wrap gap-3 text-[11px] text-[var(--text-secondary)]">
+                  <div className="flex flex-wrap gap-3 text-micro text-fg-secondary">
                     <span>人设名：{wakeData.personaNames.join('、') || '—'}</span>
                     <span>自定义词：{wakeData.keywords.join('、') || '—'}</span>
                     <span>已排除：{wakeData.dropNames.join('、') || '—'}</span>
@@ -861,9 +877,9 @@ export const PersonaLibraryTab: React.FC = () => {
                 </div>
 
                 <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium text-[var(--text-secondary)]">变更历史</div>
+                  <div className="text-micro font-medium text-fg-secondary">变更历史</div>
                   {wakeData.log.length === 0 ? (
-                    <div className="text-[11px] text-[var(--text-muted)]">暂无唤醒词变更记录</div>
+                    <div className="text-micro text-fg-muted">暂无唤醒词变更记录</div>
                   ) : (
                     wakeData.log
                       .slice()
@@ -871,17 +887,17 @@ export const PersonaLibraryTab: React.FC = () => {
                       .map((entry) => (
                         <div
                           key={entry.id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border-hairline)] px-2.5 py-1.5"
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline px-2.5 py-1.5"
                         >
-                          <div className="min-w-0 space-y-0.5 text-[11px]">
+                          <div className="min-w-0 space-y-0.5 text-micro">
                             <div className="flex items-center gap-1.5">
                               <span className="font-mono font-semibold">#{entry.id}</span>
                               <Badge tone="neutral">{entry.by}</Badge>
-                              <span className="text-[var(--text-muted)]">
+                              <span className="tabular-nums text-fg-muted">
                                 {formatDateTimeMs(entry.at)}
                               </span>
                             </div>
-                            <div className="text-[var(--text-secondary)]">
+                            <div className="text-fg-secondary">
                               {entry.added.keywords.length > 0 && (
                                 <span className="mr-2">+词: {entry.added.keywords.join(', ')}</span>
                               )}
@@ -905,7 +921,7 @@ export const PersonaLibraryTab: React.FC = () => {
                               disabled={busy || !wakeMatched}
                               onClick={() => handleUndoWakeLog(wakeData.conversation, entry.id)}
                             >
-                              <RotateCcw className="h-3 w-3" />
+                              <RotateCcw className="h-3 w-3" aria-hidden={true} />
                               撤销
                             </Button>
                           )}
@@ -924,31 +940,38 @@ export const PersonaLibraryTab: React.FC = () => {
               title="角色卡注入上限（管理员代理 / 兼容层）"
               subtitle="人设库已统一承担所有版本化编辑与分配；此处仅保留角色文本注入长度限制。"
             />
-            <div className="space-y-3 p-4 text-xs">
+            <div className="space-y-3 p-4 text-compact">
               {rolesError && (
-                <div className="flex items-center justify-between gap-2 rounded border border-rose-300 bg-[var(--danger-soft)] p-2.5 text-[11px] text-[var(--danger)]">
-                  <span>{rolesError}</span>
-                  <Button size="sm" variant="secondary" onClick={() => void loadRolesSummary()}>
-                    重试
-                  </Button>
-                </div>
+                <Callout
+                  tone="danger"
+                  role="alert"
+                  compact
+                  actions={
+                    <Button size="sm" variant="secondary" onClick={() => void loadRolesSummary()}>
+                      重试
+                    </Button>
+                  }
+                >
+                  {rolesError}
+                </Callout>
               )}
 
               <form className="flex flex-wrap items-end gap-2" onSubmit={(e) => void handleSaveInjectLimit(e)}>
-                <label className="flex-1 space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">
+                <div className="flex-1 space-y-1">
+                  <label htmlFor="persona-inject-limit" className="block text-micro text-fg-secondary">
                     最大注入字符数 (1000–20000)
-                  </span>
-                  <input
+                  </label>
+                  <TextInput
+                    id="persona-inject-limit"
                     type="number"
                     min={1000}
                     max={20000}
                     disabled={!rolesData || Boolean(rolesError)}
                     value={injectLimitInput}
                     onChange={(e) => setInjectLimitInput(e.target.value)}
-                    className={INPUT_CLASS}
+                    className="tabular-nums"
                   />
-                </label>
+                </div>
                 <Button
                   size="sm"
                   variant="secondary"
@@ -959,7 +982,7 @@ export const PersonaLibraryTab: React.FC = () => {
                 </Button>
               </form>
               {rolesData && (
-                <div className="text-[11px] text-[var(--text-muted)]">
+                <div className="text-micro text-fg-muted">
                   当前共有 {rolesData.roles.length} 张遗留角色卡文件
                   {rolesData.current ? `，管理员代理模式当前选用「${rolesData.current}」` : ''}。
                 </div>
@@ -971,7 +994,7 @@ export const PersonaLibraryTab: React.FC = () => {
             <CardHeader
               title={
                 <span className="flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                  <Sparkles className="h-4 w-4 text-accent-fg" aria-hidden={true} />
                   <span>人设自改建议与策略</span>
                 </span>
               }
@@ -986,7 +1009,7 @@ export const PersonaLibraryTab: React.FC = () => {
                 </Button>
               }
             />
-            <div className="p-4 text-xs text-[var(--text-muted)]">
+            <div className="p-4 text-compact text-fg-muted">
               每个人设的自改模式（auto / manual）、每周上限、30 天漂移暂停阈值、独立校验记录与一键撤销均可在「自改建议」标签页统一管理。
             </div>
           </Card>
