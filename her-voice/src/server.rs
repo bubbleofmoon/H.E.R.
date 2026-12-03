@@ -542,13 +542,18 @@ fn handle_connection(
     match (method, path) {
         ("GET", "/v1/health") => {
             if engine.is_ready() {
-                let _ = write_json_response(&mut stream, 200, "OK", br#"{"status":"ok"}"#);
+                let _ = write_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    br#"{"ok":true,"ready":true,"status":"ok"}"#,
+                );
             } else {
                 let _ = write_json_response(
                     &mut stream,
                     503,
                     "Service Unavailable",
-                    br#"{"status":"unavailable"}"#,
+                    br#"{"ok":false,"ready":false,"status":"unavailable"}"#,
                 );
             }
         }

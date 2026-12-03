@@ -312,10 +312,14 @@ fn health_endpoint_tracks_engine_readiness_with_content_length() {
         Some(ok.body.len())
     );
     assert_eq!(ok.json()["status"], "ok");
+    assert_eq!(ok.json()["ok"], true);
+    assert_eq!(ok.json()["ready"], true);
 
     engine.set_ready(false);
     let down = send_raw_http(handle.addr(), req);
     assert_eq!(down.status, 503);
+    assert_eq!(down.json()["ok"], false);
+    assert_eq!(down.json()["ready"], false);
     assert_eq!(down.header("connection"), Some("close"));
     assert_eq!(
         down.header("content-length")
