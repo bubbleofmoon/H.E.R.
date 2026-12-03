@@ -3,7 +3,22 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConsoleProvider, useConsole } from '../stores/consoleStore';
-import { ConfirmModal, SettingField, StickySaveBar, Tabs, ToastHost } from './Primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  ConfirmModal,
+  PageHeader,
+  QqLoginBar,
+  ReconnectBanner,
+  SettingField,
+  StickySaveBar,
+  Switch,
+  Tabs,
+  ToastHost,
+} from './Primitives';
+import { EmptyState, KeyValueRow, SearchInput, SegmentedControl, SkeletonLines } from './ConsoleWidgets';
 import type { SettingItemView } from '../api/client';
 
 function mockConsoleFetch() {
@@ -298,7 +313,7 @@ describe('ToastHost', () => {
     expect(host?.className).toContain('bottom-4');
   });
 
-  it('gives danger toasts role="alert" with danger tokens and non-danger toasts role="status"', async () => {
+  it('gives danger toasts role="alert" and non-danger toasts role="status" with semantic icon, message, and dismiss IconButton', async () => {
     await act(async () => {
       render(
         <ConsoleProvider>
@@ -313,14 +328,26 @@ describe('ToastHost', () => {
     });
 
     const infoToast = screen.getByRole('status');
-    expect(infoToast.textContent).toContain('普通消息');
+    expect(infoToast).toHaveTextContent('普通消息');
+    expect(infoToast.querySelector('svg')).not.toBeNull();
+    expect(infoToast.className).not.toContain('var(--');
 
     const dangerToast = screen.getByRole('alert');
-    expect(dangerToast.textContent).toContain('发生错误');
-    expect(dangerToast.className).toContain('border-[var(--danger)]');
-    expect(dangerToast.className).toContain('bg-[var(--danger-soft)]');
-    const icon = dangerToast.querySelector('svg');
-    expect(icon?.getAttribute('class')).toContain('text-[var(--danger)]');
+    expect(dangerToast).toHaveTextContent('发生错误');
+    expect(dangerToast.querySelector('svg')).not.toBeNull();
+    expect(dangerToast.className).toContain('bg-danger-soft');
+    expect(dangerToast.className).toContain('border-danger-border');
+    expect(dangerToast.className).not.toContain('var(--');
+
+    const dismissButtons = screen.getAllByRole('button', { name: '关闭通知' });
+    expect(dismissButtons).toHaveLength(2);
+    for (const btn of dismissButtons) {
+      expect(btn).toHaveAttribute('title', '关闭通知');
+    }
+
+    const host = dangerToast.closest('[aria-live="polite"]');
+    expect(host?.className).toContain('z-toast');
+    expect(host?.className).not.toMatch(/\bz-\d+/);
   });
 
   it('auto-dismisses info/success at 4500ms and warn/danger/undo at 8000ms', async () => {
@@ -677,5 +704,159 @@ describe('SettingField label association, inline validation, and default preview
     );
     expect(screen.queryByText(/默认：/)).toBeNull();
     expect(screen.queryByText(/secret-model/)).toBeNull();
+  });
+});
+
+describe('Semantic design tokens and overlay contracts in Primitives & ConsoleWidgets', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('renders StickySaveBar with z-sticky, bg-overlay, shadow-floating, and div.fixed.bottom-0 hook', async () => {
+    window.history.replaceState(null, '', '/');
+    mockConsoleFetch();
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <StickyBarProbe />
+        </ConsoleProvider>,
+      );
+    });
+    await act(async () => {
+      screen.getByRole('button', { name: 'set-dirty' }).click();
+    });
+    const saveBar = screen.getByText('待保存更改').closest('div.fixed.bottom-0');
+    expect(saveBar).not.toBeNull();
+    expect(saveBar?.className).toContain('z-sticky');
+    expect(saveBar?.className).toContain('bg-overlay');
+    expect(saveBar?.className).toContain('shadow-floating');
+    expect(saveBar?.className).not.toMatch(/\bz-\d+/);
+    expect(saveBar?.className).not.toContain('var(--');
+  });
+
+  it('renders ConfirmModal with z-modal, bg-scrim backdrop, bg-overlay panel, and Callout inline alert', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/');
+    mockConsoleFetch();
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ConfirmProbe
+            onConfirm={async () => {
+              throw new Error('执行失败');
+            }}
+          />
+        </ConsoleProvider>,
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: 'trigger-confirm' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.className).toContain('z-modal');
+    expect(dialog.className).not.toMatch(/\bz-\d+/);
+    const backdrop = screen.getByRole('button', { name: '关闭确认对话框' });
+    expect(backdrop.className).toContain('bg-scrim');
+    expect(backdrop.className).not.toContain('bg-black/');
+
+    await user.click(screen.getByRole('button', { name: '确认执行' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('执行失败');
+    expect(alert.className).toContain('bg-danger-soft');
+    expect(alert.className).toContain('border-danger-border');
+  });
+
+  it('renders Badge, Button, Switch, Card, CardHeader, PageHeader, and ConsoleWidgets without var(-- or focus:outline-none', () => {
+    const { container } = render(
+      <div>
+        <PageHeader title="测试页" description="描述文本" badge={<Badge tone="accent">新</Badge>} />
+        <Card>
+          <CardHeader title="卡片标题" subtitle="副标题" />
+          <div className="space-y-2 p-3">
+            <Button variant="primary" size="sm">主按钮</Button>
+            <Button variant="danger" size="md">危险按钮</Button>
+            <Switch checked={true} onChange={() => {}} label="开关" />
+            <SearchInput value="" onChange={() => {}} placeholder="检索…" />
+            <SegmentedControl
+              value="a"
+              onChange={() => {}}
+              options={[
+                { value: 'a', label: '选项A' },
+                { value: 'b', label: '选项B' },
+              ]}
+            />
+            <KeyValueRow label="键" value="值" />
+            <SkeletonLines lines={2} />
+            <EmptyState title="空状态" description="暂无内容" />
+          </div>
+        </Card>
+      </div>,
+    );
+
+    const html = container.innerHTML;
+    expect(html).not.toContain('var(--');
+    expect(html).not.toContain('focus:outline-none');
+    expect(html).not.toContain('accent-bg');
+    expect(html).not.toContain('text-[10px]');
+
+    const search = screen.getByPlaceholderText('检索…');
+    expect(search.className).toContain('pl-8');
+  });
+
+  it('renders SettingField inputs without focus:outline-none and ReconnectBanner/QqLoginBar with warn tokens', async () => {
+    window.history.replaceState(null, '', '/');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('/api/auth/status')) {
+          return new Response(
+            JSON.stringify({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.startsWith('/api/qq/login')) {
+          return new Response(JSON.stringify({ ok: true, state: 'needs-login', processes: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        throw new TypeError('offline');
+      }),
+    );
+
+    const { container } = render(
+      <div>
+        <SettingField
+          setting={makeSettingItem({ key: 'k.txt', label: '文本字段', kind: { type: 'text' }, value: 'abc' })}
+          draftValue="def"
+          onDraftChange={() => {}}
+        />
+        <SettingField
+          setting={makeSettingItem({
+            key: 'k.sel',
+            label: '选择字段',
+            kind: { type: 'choice', options: ['x', 'y'] },
+            value: 'x',
+          })}
+          onDraftChange={() => {}}
+        />
+      </div>,
+    );
+
+    expect(container.innerHTML).not.toContain('focus:outline-none');
+    expect(container.innerHTML).not.toContain('var(--');
+
+    render(
+      <ConsoleProvider>
+        <ReconnectBanner />
+        <QqLoginBar />
+      </ConsoleProvider>,
+    );
+
+    const qqBtn = await screen.findByRole('button', { name: '打开 QQ 登录窗口' });
+    const qqBar = qqBtn.closest('div');
+    expect(qqBar?.className).toContain('bg-warn-soft');
+    expect(qqBar?.className).toContain('border-warn-border');
+    expect(qqBar?.className).not.toContain('border-amber-');
   });
 });

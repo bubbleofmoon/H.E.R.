@@ -70,4 +70,38 @@ describe('WorkbenchLayout sidebar aria-current', () => {
     expect(legacyBtn).toHaveAttribute('aria-current', 'page');
     expect(conversationsBtn).not.toHaveAttribute('aria-current');
   });
+
+  it('uses z-nav, bg-scrim, shadow-overlay, IconButton controls, and zero legacy tokens or sub-11px text', async () => {
+    stubConsoleFetch();
+    const user = userEvent.setup();
+
+    const { container } = render(
+      <ConsoleProvider>
+        <WorkbenchLayout>
+          <div>内容区</div>
+        </WorkbenchLayout>
+      </ConsoleProvider>,
+    );
+
+    const openMenuBtn = screen.getByRole('button', { name: '打开菜单' });
+    expect(openMenuBtn).toHaveAttribute('title', '打开菜单');
+    expect(screen.getByRole('button', { name: '切换到深色模式' })).toHaveAttribute('title', '切换到深色模式');
+    expect(screen.getByRole('button', { name: '退出登录' })).toHaveAttribute('title', '退出登录');
+
+    await user.click(openMenuBtn);
+
+    const closeButtons = screen.getAllByRole('button', { name: '关闭菜单' });
+    expect(closeButtons.length).toBeGreaterThanOrEqual(2);
+    const backdrop = closeButtons.find((btn) => btn.className.includes('bg-scrim'));
+    expect(backdrop).toBeDefined();
+    const navContainer = backdrop?.parentElement;
+    expect(navContainer?.className).toContain('z-nav');
+    expect(navContainer?.className).not.toMatch(/\bz-\d+/);
+
+    const html = container.innerHTML;
+    expect(html).not.toContain('var(--');
+    expect(html).not.toContain('bg-black/');
+    expect(html).not.toContain('text-[10px]');
+    expect(html).not.toContain('focus:outline-none');
+  });
 });

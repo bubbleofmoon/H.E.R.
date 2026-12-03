@@ -92,4 +92,41 @@ describe('CommandPalette combobox ARIA and active item scrolling', () => {
     expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });
     expect(scrollSpy.mock.instances).toContain(options[0]);
   });
+
+  it('uses z-palette, bg-scrim backdrop, bg-overlay panel without z-10, IconButton close, and zero legacy tokens', async () => {
+    stubConsoleFetch();
+    const user = userEvent.setup();
+
+    const { container } = render(
+      <ConsoleProvider>
+        <CommandPalette />
+      </ConsoleProvider>,
+    );
+
+    await user.keyboard('{Control>}k{/Control}');
+
+    const dialog = await screen.findByRole('dialog', { name: '全局命令搜索' });
+    expect(dialog.className).toContain('z-palette');
+    expect(dialog.className).not.toMatch(/\bz-\d+/);
+
+    const backdrop = screen.getByRole('button', { name: '关闭全局命令搜索' });
+    expect(backdrop.className).toContain('absolute');
+    expect(backdrop.className).toContain('bg-scrim');
+    expect(backdrop.className).not.toContain('bg-black/');
+
+    const closeBtn = screen.getByRole('button', { name: '关闭命令面板' });
+    expect(closeBtn).toHaveAttribute('title', '关闭命令面板');
+
+    const panel = screen.getByRole('combobox').closest('div.relative');
+    expect(panel).not.toBeNull();
+    expect(panel?.className).toContain('bg-overlay');
+    expect(panel?.className).toContain('shadow-overlay');
+    expect(panel?.className).toContain('rounded-xl');
+    expect(panel?.className).not.toMatch(/\bz-\d+/);
+
+    const html = container.innerHTML;
+    expect(html).not.toContain('var(--');
+    expect(html).not.toContain('focus:outline-none');
+    expect(html).not.toContain('text-[13.5px]');
+  });
 });

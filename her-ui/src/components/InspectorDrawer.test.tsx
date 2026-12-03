@@ -429,4 +429,92 @@ describe('InspectorDrawer Ctrl+S save integration', () => {
     expect(alert.textContent).toContain('drawer confirm save 500');
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
+
+  it('uses z-drawer, bg-overlay, shadow-overlay, IconButton close, and zero legacy tokens across drawer inspectors', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        let payload: Record<string, unknown> = { ok: true };
+        if (url === '/api/auth/status') {
+          payload = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
+        } else if (url === '/api/settings') {
+          payload = { ok: true, settings: [] };
+        } else if (url === '/api/socialV2/states') {
+          payload = { ok: true, conversations: [] };
+        } else if (url === '/api/pending') {
+          payload = { ok: true, pending: [] };
+        } else if (url === '/api/qq/login') {
+          payload = { ok: true, state: 'ready' };
+        } else if (url.startsWith('/api/socialV2/state?')) {
+          return new Response(JSON.stringify({ ok: false, error: 'state unavailable' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        } else if (url.startsWith('/api/socialV2/initial-prompt')) {
+          payload = { ok: true, exists: false, text: '', maxChars: 2000, writable: true };
+        } else if (url.startsWith('/api/socialV2/memory?')) {
+          payload = {
+            ok: true,
+            raw: {
+              activeTopics: [{ text: '周末计划' }],
+              pendingThoughts: [],
+              memberImpressions: {},
+            },
+          };
+        } else if (url === '/api/sessions' || url === '/api/socialV2/sessions') {
+          payload = { ok: true, sessions: [] };
+        } else if (url === '/api/turns' || url === '/api/socialV2/turns') {
+          payload = { ok: true, turns: [], paused: [] };
+        } else if (url.includes('gaps')) {
+          payload = { ok: true, gaps: [] };
+        } else if (url.includes('outbox')) {
+          payload = { ok: true, batches: [] };
+        } else if (url.includes('personas')) {
+          payload = { ok: true, personas: [], overrides: {} };
+        } else if (url.includes('models')) {
+          payload = { ok: true, routes: [], conversations: [] };
+        } else if (url.includes('settings')) {
+          payload = { ok: true, conversations: [] };
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    let container!: HTMLElement;
+    await act(async () => {
+      const rendered = render(
+        <ConsoleProvider>
+          <InspectorProbe target={{ kind: 'conversation', id: 'private:100' }} />
+        </ConsoleProvider>,
+      );
+      container = rendered.container;
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'open' }).click();
+    });
+
+    const drawer = await screen.findByRole('complementary', { name: '右侧详情检视抽屉' });
+    expect(drawer.className).toContain('z-drawer');
+    expect(drawer.className).toContain('bg-overlay');
+    expect(drawer.className).toContain('shadow-overlay');
+    expect(drawer.className).not.toMatch(/\bz-\d+/);
+
+    expect(screen.getByRole('button', { name: '关闭抽屉' })).toHaveAttribute('title', '关闭抽屉');
+
+    const loadCallout = await screen.findByRole('status');
+    expect(loadCallout).toHaveTextContent('唤醒状态');
+
+    const editTopicBtn = await screen.findByRole('button', { name: '编辑话题' });
+    expect(editTopicBtn).toHaveAttribute('title', '编辑话题');
+
+    const html = container.innerHTML;
+    expect(html).not.toContain('var(--');
+    expect(html).not.toContain('focus:outline-none');
+    expect(html).not.toContain('border-amber-');
+  });
 });

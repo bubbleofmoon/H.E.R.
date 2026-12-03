@@ -13,7 +13,7 @@ import {
 } from '../utils/herHelpers';
 import { validateSettingDraft } from '../utils/settingValidation';
 import { AuditInspector } from './AuditInspector';
-import { Badge, Button, SettingField } from './Primitives';
+import { Badge, Button, IconButton, SettingField } from './Primitives';
 import { ConversationInspector } from './ConversationInspector';
 import { ErrorBoundary } from './ErrorBoundary';
 import { PersonaInspector } from './PersonaInspector';
@@ -184,60 +184,61 @@ export const InspectorDrawer: React.FC = () => {
   return (
     <aside
       aria-label="右侧详情检视抽屉"
-      className="fixed inset-y-0 right-0 z-40 flex w-full max-w-[440px] flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-2xl"
+      className="fixed inset-y-0 right-0 z-drawer flex w-full max-w-[440px] flex-col border-l border-hairline bg-overlay shadow-overlay"
     >
-      <div className="flex items-start justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-3">
+      <div className="flex items-start justify-between gap-2 border-b border-hairline px-4 py-3">
         <div className="min-w-0">
           {inspector.kind === 'setting' && settingItem ? (
             <>
               <div className="flex items-center gap-2">
-                <h3 className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
+                <h3 className="truncate text-heading font-semibold text-fg">
                   {settingItem.label}
                 </h3>
                 <Badge tone={settingItem.confirm ? 'warn' : 'accent'}>
                   {formatAppliesLabel(settingItem.applies)}
                 </Badge>
               </div>
-              <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+              <div className="mt-0.5 font-mono text-micro text-fg-muted">
                 {settingItem.key}
               </div>
             </>
           ) : inspector.kind === 'conversation' ? (
             <>
-              <h3 className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
+              <h3 className="truncate text-heading font-semibold text-fg">
                 {conversations.find((c) => c.key === inspector.id)?.name || inspector.id}
               </h3>
-              <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+              <div className="mt-0.5 font-mono text-micro text-fg-muted">
                 {inspector.id}
               </div>
             </>
           ) : inspector.kind === 'persona' ? (
             <>
-              <h3 className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
+              <h3 className="truncate text-heading font-semibold text-fg">
                 人设详情
               </h3>
-              <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+              <div className="mt-0.5 font-mono text-micro text-fg-muted">
                 {inspector.id}
               </div>
             </>
           ) : inspector.kind === 'audit' ? (
-            <h3 className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
+            <h3 className="truncate text-heading font-semibold text-fg">
               审计详情 ({inspector.id})
             </h3>
           ) : (
-            <h3 className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
+            <h3 className="truncate text-heading font-semibold text-fg">
               详情检视 ({inspector.key})
             </h3>
           )}
         </div>
-        <button
-          type="button"
+        <IconButton
+          size="sm"
+          variant="ghost"
+          label="关闭抽屉"
           onClick={() => setInspector(null)}
-          aria-label="关闭抽屉"
-          className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+          className="text-fg-muted hover:text-fg"
         >
           <X className="h-4 w-4" />
-        </button>
+        </IconButton>
       </div>
 
       <ErrorBoundary
@@ -255,7 +256,7 @@ export const InspectorDrawer: React.FC = () => {
           <PersonaInspector key={inspector.id} personaId={inspector.id} />
         ) : (
           <>
-            <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
+            <div className="flex-1 space-y-4 overflow-y-auto p-4 text-compact">
               {inspector.kind === 'setting' && settingItem ? (
                 <SettingField
                   setting={settingItem}
@@ -267,16 +268,16 @@ export const InspectorDrawer: React.FC = () => {
               ) : inspector.kind === 'audit' ? (
                 <AuditInspector key={inspector.id} auditId={inspector.id} />
               ) : (
-                <p className="text-[var(--text-muted)]">详情视图将在对应功能切片中接入。</p>
+                <p className="text-fg-muted">详情视图将在对应功能切片中接入。</p>
               )}
             </div>
 
-            <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-4 py-2.5">
+            <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline bg-subtle/60 px-4 py-2.5">
               {inspector.kind === 'setting' &&
               settingItem &&
               settingItem.managedBy !== 'consoleAuth' ? (
                 <>
-                  <span className="text-[11px] text-[var(--text-muted)]">
+                  <span className="text-micro text-fg-muted">
                     {isSettingDirty ? '有未保存的更改' : '与服务端同步'}
                   </span>
                   <div className="flex items-center gap-2">

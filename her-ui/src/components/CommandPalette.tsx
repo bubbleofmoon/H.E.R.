@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { NAV_ITEMS } from '../catalog/navigation';
 import { useConsole } from '../stores/consoleStore';
+import { IconButton } from './Primitives';
 
 interface PaletteItem {
   id: string;
@@ -194,7 +195,7 @@ const CommandPaletteDialog: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
+      className="fixed inset-0 z-palette flex items-start justify-center px-4 pt-[12vh]"
       role="dialog"
       aria-modal="true"
       aria-label="全局命令搜索"
@@ -204,11 +205,11 @@ const CommandPaletteDialog: React.FC = () => {
         tabIndex={-1}
         aria-label="关闭全局命令搜索"
         onClick={() => setPaletteOpen(false)}
-        className="fixed inset-0 bg-black/45"
+        className="absolute inset-0 bg-scrim"
       />
-      <div className="relative z-10 w-full max-w-xl overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl">
-        <div className="flex items-center gap-2.5 border-b border-[var(--border-hairline)] px-3.5 py-2.5">
-          <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+      <div className="relative w-full max-w-xl overflow-hidden rounded-xl border border-strong bg-overlay shadow-overlay">
+        <div className="flex items-center gap-2.5 border-b border-hairline px-3.5 py-2.5">
+          <Search className="h-4 w-4 shrink-0 text-fg-muted" />
           <input
             ref={inputRef}
             type="text"
@@ -238,16 +239,17 @@ const CommandPaletteDialog: React.FC = () => {
               }
             }}
             placeholder="搜索页面、拼音缩写（如 hh / bf）、设置键名（如 sendVoice）或会话…"
-            className="h-7 flex-1 bg-transparent text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            className="h-7 flex-1 rounded-sm bg-transparent px-1 text-body text-fg placeholder:text-fg-muted"
           />
-          <button
-            type="button"
+          <IconButton
+            size="sm"
+            variant="ghost"
+            label="关闭命令面板"
             onClick={() => setPaletteOpen(false)}
-            aria-label="关闭命令面板"
-            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+            className="text-fg-muted hover:text-fg"
           >
             <X className="h-4 w-4" />
-          </button>
+          </IconButton>
         </div>
 
         <div
@@ -264,7 +266,7 @@ const CommandPaletteDialog: React.FC = () => {
                 <div
                   id={groupLabelId}
                   role="presentation"
-                  className="px-2.5 py-1 text-[11px] font-semibold text-[var(--text-muted)]"
+                  className="px-2.5 py-1 text-micro font-semibold text-fg-muted"
                 >
                   {g.category}
                 </div>
@@ -284,11 +286,11 @@ const CommandPaletteDialog: React.FC = () => {
                       onMouseEnter={() => setActiveIndex(flatIdx)}
                       onClick={() => runItem(item)}
                       className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                        isActive ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : 'hover:bg-[var(--bg-subtle)]'
+                        isActive ? 'bg-accent-soft text-accent-fg' : 'hover:bg-subtle'
                       }`}
                     >
                       <div className="flex min-w-0 items-center gap-2.5">
-                        <span className="text-[var(--text-muted)]">
+                        <span className={isActive ? 'text-accent-fg' : 'text-fg-muted'}>
                           {item.category === '会话' ? (
                             <MessageSquare className="h-3.5 w-3.5" />
                           ) : item.category === '实时设置项' ? (
@@ -308,10 +310,10 @@ const CommandPaletteDialog: React.FC = () => {
                           )}
                         </span>
                         <div className="min-w-0">
-                          <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                          <div className="truncate text-body font-medium text-fg">
                             {item.title}
                           </div>
-                          <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                          <div className="truncate font-mono text-micro text-fg-muted">
                             {item.subtitle}
                           </div>
                         </div>
@@ -326,13 +328,13 @@ const CommandPaletteDialog: React.FC = () => {
         </div>
 
         {grouped.length === 0 && (
-          <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+          <div className="py-10 text-center text-compact text-fg-muted">
             没有找到匹配的页面、设置项或会话。试试输入 <code>hh</code>、<code>bf</code> 或{' '}
             <code>sendVoice</code>。
           </div>
         )}
 
-        <div className="flex items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 px-3.5 py-1.5 text-[11px] text-[var(--text-muted)]">
+        <div className="flex items-center justify-between border-t border-hairline bg-subtle/70 px-3.5 py-1.5 text-micro text-fg-muted">
           <span>↑↓ 选择 · Enter 跳转高亮 · Esc 关闭</span>
           <span>支持中文、拼音首字母、完整键名</span>
         </div>
