@@ -305,7 +305,7 @@ pub(super) fn social_v2_reset(context: &RuntimeContext) -> Result<Value, (u16, S
 
 // ── POST /api/socialV2/wake ──────────────────────────────────────────────────────────────────────
 
-pub(super) fn social_v2_wake(
+pub(crate) fn social_v2_wake(
     context: &RuntimeContext,
     cfg: &Value,
     body: &str,

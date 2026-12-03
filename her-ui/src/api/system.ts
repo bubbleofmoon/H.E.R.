@@ -318,16 +318,16 @@ function buildQuery(params: Record<string, string | number | null | undefined>):
 }
 
 export function fetchTasks(): Promise<TasksListResponse> {
-  return apiRequest<TasksListResponse>('/api/tasks', { method: 'GET' });
+  return apiRequest<TasksListResponse>('/api/schedule/tasks', { method: 'GET' });
 }
 
 export function runTaskNow(
   task: string,
   requestId = makeRequestId(`ui-${task}`),
 ): Promise<{ ok: boolean; runId: string; state: TaskState; duplicate?: boolean; run: RunView }> {
-  return apiRequest(`/api/tasks/${encodeURIComponent(task)}/run`, {
+  return apiRequest(`/api/schedule/system:${encodeURIComponent(task)}/run`, {
     method: 'POST',
-    body: { requestId },
+    body: { requestId, confirm: true },
     timeoutMs: SLOW_API_TIMEOUT_MS,
   });
 }
@@ -342,11 +342,11 @@ export function fetchTaskRuns(params?: {
     before: params?.before,
     limit: params?.limit,
   });
-  return apiRequest(`/api/tasks/runs${suffix}`, { method: 'GET' });
+  return apiRequest(`/api/schedule/runs${suffix}`, { method: 'GET' });
 }
 
 export function fetchTaskRun(runId: string): Promise<{ ok: boolean; run: RunView }> {
-  return apiRequest(`/api/tasks/runs/${encodeURIComponent(runId)}`, { method: 'GET' });
+  return apiRequest(`/api/schedule/runs/${encodeURIComponent(runId)}`, { method: 'GET' });
 }
 
 export function fetchTaskRunLog(
@@ -358,7 +358,7 @@ export function fetchTaskRunLog(
     limit: params?.limit,
   });
   return apiRequest<TaskRunLogResponse>(
-    `/api/tasks/runs/${encodeURIComponent(runId)}/log${suffix}`,
+    `/api/schedule/runs/${encodeURIComponent(runId)}/log${suffix}`,
     { method: 'GET' },
   );
 }
@@ -374,7 +374,7 @@ export function setLifecycleState(payload: {
   state?: string;
   record?: DesiredRecord;
 }> {
-  return apiRequest('/api/tasks/lifecycle', { method: 'POST', body: payload });
+  return apiRequest('/api/schedule/lifecycle', { method: 'POST', body: payload });
 }
 
 export function fetchQqLogin(): Promise<QqLoginResponse> {

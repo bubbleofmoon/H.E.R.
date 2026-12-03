@@ -817,19 +817,6 @@ pub(crate) fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
                 .with_body(body_limit),
         );
     }
-    if (method == "GET" && path == "/api/tasks")
-        || (matches!(method, "GET" | "POST") && path.starts_with("/api/tasks/"))
-    {
-        let body_limit = if method == "POST" {
-            BodyLimit::Max1Mb
-        } else {
-            BodyLimit::None
-        };
-        return Some(
-            RoutePolicy::admin("任务接口仅限管理员控制台，不接受 agent 凭据")
-                .with_body(body_limit),
-        );
-    }
     if matches!(method, "GET" | "POST")
         && matches!(
             path.strip_prefix("/api/memory/"),
@@ -2364,7 +2351,7 @@ pub(crate) fn handle_http_request(
             "/api/authorize/read" | "/api/socialV2/wake-snapshot"
         );
     let task_log_read = req.method == "GET"
-        && req.path.starts_with("/api/tasks/runs/")
+        && req.path.starts_with("/api/schedule/runs/")
         && req.path.ends_with("/log");
     let audit = (req.method != "GET"
         && req.path.starts_with("/api/")
@@ -2528,7 +2515,8 @@ mod tests {
         );
         for (method, path) in [
             ("POST", "/api/settings/set"),
-            ("POST", "/api/tasks/backup/run"),
+            ("POST", "/api/schedule/system:backup/run"),
+            ("POST", "/api/schedule/lifecycle"),
             ("POST", "/api/schedule"),
             ("POST", "/api/backups/restore"),
             ("POST", "/api/releases/approve"),
@@ -3013,10 +3001,12 @@ mod tests {
 
         for (method, path) in [
             ("GET", "/tasks"),
-            ("GET", "/api/tasks"),
-            ("POST", "/api/tasks/backup/run"),
             ("GET", "/schedule"),
             ("GET", "/api/schedule"),
+            ("GET", "/api/schedule/tasks"),
+            ("GET", "/api/schedule/runs"),
+            ("POST", "/api/schedule/lifecycle"),
+            ("POST", "/api/schedule/system:backup/run"),
             ("GET", "/settings"),
             ("GET", "/api/settings"),
             ("GET", "/personas"),
@@ -3040,7 +3030,7 @@ mod tests {
             ("GET", "/api/settings", ""),
             ("GET", "/api/personas", ""),
             ("GET", "/api/schedule", ""),
-            ("GET", "/api/tasks", ""),
+            ("GET", "/api/schedule/tasks", ""),
             (
                 "POST",
                 "/api/conversations/scope",
@@ -3083,8 +3073,16 @@ mod tests {
             models_resp.body
         );
 
-        assert!(supports_request(&context, "GET", "/api/tasks"));
+        assert!(!supports_request(&context, "GET", "/api/tasks"));
         assert!(!supports_request(&context, "POST", "/api/tasks"));
+        assert!(!supports_request(&context, "GET", "/api/tasks/runs"));
+        assert!(!supports_request(&context, "POST", "/api/tasks/backup/run"));
+        assert!(!supports_request(&context, "POST", "/api/tasks/lifecycle"));
+        assert!(supports_request(&context, "GET", "/api/schedule/tasks"));
+        assert!(supports_request(&context, "GET", "/api/schedule/runs"));
+        assert!(supports_request(&context, "GET", "/api/schedule/runs/run-1/log"));
+        assert!(supports_request(&context, "POST", "/api/schedule/lifecycle"));
+        assert!(supports_request(&context, "POST", "/api/schedule/system:backup/run"));
         for path in [
             "/inspector",
             "/api/inspector/conversations",

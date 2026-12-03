@@ -45,11 +45,11 @@ with tempfile.TemporaryDirectory(prefix='ticket27-task-redirect-') as tmp:
             except OSError: pass
             assert time.monotonic()<deadline,'fixture console did not start'
             time.sleep(.1)
-        status,body=request('POST','/api/tasks/backup/run',{'requestId':f'redirect-{case}-001'})
+        status,body=request('POST','/api/schedule/system:backup/run',{'confirm':True,'requestId':f'redirect-{case}-001'})
         if status==202:
             run_id=body['runId']; deadline=time.monotonic()+20
             while time.monotonic()<deadline:
-                status,view=request('GET',f'/api/tasks/runs/{run_id}')
+                status,view=request('GET',f'/api/schedule/runs/{run_id}')
                 if status!=200 or view['run']['state'] not in ('queued','running'): break
                 time.sleep(.1)
         assert list(decoy.iterdir())==[marker] and marker.read_text()=='unchanged',f'task store wrote outside the root through {case}'

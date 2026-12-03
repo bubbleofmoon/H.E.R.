@@ -1887,10 +1887,10 @@ fn browser_admin_can_set_backup_destination_and_rotate_token() {
         http_request(
             fixture.port,
             "POST",
-            "/api/tasks/backup/run",
+            "/api/schedule/system:backup/run",
             Some(BROWSER_MACHINE),
             None,
-            Some(&json!({"requestId":"fixture-browser-backup"})),
+            Some(&json!({"confirm":true,"requestId":"fixture-browser-backup"})),
         )
         .unwrap(),
         202,
@@ -1903,7 +1903,7 @@ fn browser_admin_can_set_backup_destination_and_rotate_token() {
             http_request(
                 fixture.port,
                 "GET",
-                &format!("/api/tasks/runs/{id}"),
+                &format!("/api/schedule/runs/{id}"),
                 Some(BROWSER_MACHINE),
                 None,
                 None,
@@ -2586,7 +2586,7 @@ impl<'a> RestartFixture<'a> {
             if let Ok(response) = http_request(
                 self.fixture.port,
                 "GET",
-                "/api/tasks/runs",
+                "/api/schedule/runs",
                 Some(BROWSER_MACHINE),
                 None,
                 None,
@@ -2916,10 +2916,10 @@ fn backup_install_root_destination_defaults_and_relative_paths_stay_outside_runt
             http_request(
                 port,
                 "POST",
-                "/api/tasks/backup/run",
+                "/api/schedule/system:backup/run",
                 Some(token),
                 None,
-                Some(&json!({"requestId":request})),
+                Some(&json!({"confirm":true,"requestId":request})),
             )
             .unwrap(),
             202,
@@ -2931,7 +2931,7 @@ fn backup_install_root_destination_defaults_and_relative_paths_stay_outside_runt
                 http_request(
                     port,
                     "GET",
-                    &format!("/api/tasks/runs/{}", started["runId"].as_str().unwrap()),
+                    &format!("/api/schedule/runs/{}", started["runId"].as_str().unwrap()),
                     Some(token),
                     None,
                     None,
@@ -3200,10 +3200,10 @@ fn backup_console_settings_preserve_raw_config_and_apply_to_the_next_run() {
         http_request(
             port,
             "POST",
-            "/api/tasks/backup/run",
+            "/api/schedule/system:backup/run",
             Some(token),
             None,
-            Some(&json!({"requestId":"backup-settings-api-01"})),
+            Some(&json!({"confirm":true,"requestId":"backup-settings-api-01"})),
         )
         .unwrap(),
         202,
@@ -3215,7 +3215,7 @@ fn backup_console_settings_preserve_raw_config_and_apply_to_the_next_run() {
             http_request(
                 port,
                 "GET",
-                &format!("/api/tasks/runs/{}", started["runId"].as_str().unwrap()),
+                &format!("/api/schedule/runs/{}", started["runId"].as_str().unwrap()),
                 Some(token),
                 None,
                 None,
@@ -3329,10 +3329,10 @@ fn backup_destination_aliases_are_resolved_at_save_and_run_but_load_stays_lexica
         http_request(
             port,
             "POST",
-            "/api/tasks/backup/run",
+            "/api/schedule/system:backup/run",
             Some(token),
             None,
-            Some(&json!({"requestId":"backup-alias-run-01"})),
+            Some(&json!({"confirm":true,"requestId":"backup-alias-run-01"})),
         )
         .unwrap(),
         202,
@@ -3344,7 +3344,7 @@ fn backup_destination_aliases_are_resolved_at_save_and_run_but_load_stays_lexica
             http_request(
                 port,
                 "GET",
-                &format!("/api/tasks/runs/{}", started["runId"].as_str().unwrap()),
+                &format!("/api/schedule/runs/{}", started["runId"].as_str().unwrap()),
                 Some(token),
                 None,
                 None,
@@ -3431,10 +3431,10 @@ fn backup_console_list_reports_archive_time_size_verification_and_failed_attempt
             http_request(
                 port,
                 "POST",
-                "/api/tasks/backup/run",
+                "/api/schedule/system:backup/run",
                 Some(token),
                 None,
-                Some(&json!({"requestId":request})),
+                Some(&json!({"confirm":true,"requestId":request})),
             )
             .unwrap(),
             202,
@@ -3446,7 +3446,7 @@ fn backup_console_list_reports_archive_time_size_verification_and_failed_attempt
                 http_request(
                     port,
                     "GET",
-                    &format!("/api/tasks/runs/{}", started["runId"].as_str().unwrap()),
+                    &format!("/api/schedule/runs/{}", started["runId"].as_str().unwrap()),
                     Some(token),
                     None,
                     None,
@@ -3682,10 +3682,10 @@ fn backup_failures_and_missed_daily_slot_alert_once_across_supervisor_restarts()
             http_request(
                 port,
                 "POST",
-                "/api/tasks/backup/run",
+                "/api/schedule/system:backup/run",
                 Some(token),
                 None,
-                Some(&json!({"requestId":request})),
+                Some(&json!({"confirm":true,"requestId":request})),
             )
             .unwrap(),
             202,
@@ -3697,7 +3697,7 @@ fn backup_failures_and_missed_daily_slot_alert_once_across_supervisor_restarts()
                 http_request(
                     port,
                     "GET",
-                    &format!("/api/tasks/runs/{}", started["runId"].as_str().unwrap()),
+                    &format!("/api/schedule/runs/{}", started["runId"].as_str().unwrap()),
                     Some(token),
                     None,
                     None,
@@ -3853,7 +3853,7 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
     let (port, _) = reserve_distinct_ports();
     let console = ConsoleProcess::start(&root, port, &home);
     let selected_now = expect_json(
-        http_request(port, "GET", "/api/tasks", Some(token), None, None).unwrap(),
+        http_request(port, "GET", "/api/schedule/tasks", Some(token), None, None).unwrap(),
         200,
         "selected backup clock",
     )["now"]
@@ -3875,10 +3875,10 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
             http_request(
                 port,
                 "POST",
-                "/api/tasks/backup/run",
+                "/api/schedule/system:backup/run",
                 Some(token),
                 None,
-                Some(&json!({"requestId":request})),
+                Some(&json!({"confirm":true,"requestId":request})),
             )
             .unwrap(),
             202,
@@ -3891,7 +3891,7 @@ fn backup_job_through_real_console_preserves_selected_wal_contents_settings_and_
                 http_request(
                     port,
                     "GET",
-                    &format!("/api/tasks/runs/{id}"),
+                    &format!("/api/schedule/runs/{id}"),
                     Some(token),
                     None,
                     None,
@@ -4046,10 +4046,10 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
     let (port, _) = reserve_distinct_ports();
     let console = ConsoleProcess::start(&root, port, &legacy);
 
-    let no_token = http_request(port, "GET", "/api/tasks", None, None, None).unwrap();
+    let no_token = http_request(port, "GET", "/api/schedule/tasks", None, None, None).unwrap();
     assert_eq!(no_token.status, 401);
     let tasks = expect_json(
-        http_request(port, "GET", "/api/tasks", Some(token), None, None).unwrap(),
+        http_request(port, "GET", "/api/schedule/tasks", Some(token), None, None).unwrap(),
         200,
         "task list",
     );
@@ -4099,17 +4099,46 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
         200
     );
     assert_eq!(
-        http_request(port, "GET", "/api/tasks", Some(token), Some(agent), None)
-            .unwrap()
-            .status,
+        http_request(
+            port,
+            "GET",
+            "/api/schedule/tasks",
+            Some(token),
+            Some(agent),
+            None
+        )
+        .unwrap()
+        .status,
         403
     );
-    let run = json!({"requestId":"fixture-request-01"});
+    for (method, path, payload) in [
+        ("GET", "/api/tasks", None),
+        ("GET", "/api/tasks/runs", None),
+        (
+            "POST",
+            "/api/tasks/backup/run",
+            Some(json!({"requestId":"fixture-retired"})),
+        ),
+        (
+            "POST",
+            "/api/tasks/lifecycle",
+            Some(json!({"state":"running","confirm":true})),
+        ),
+    ] {
+        assert_eq!(
+            http_request(port, method, path, Some(token), None, payload.as_ref())
+                .unwrap()
+                .status,
+            404,
+            "retired {method} {path} must return 404"
+        );
+    }
+    let run = json!({"confirm":true,"requestId":"fixture-request-01"});
     assert_eq!(
         http_request(
             port,
             "POST",
-            "/api/tasks/not-a-task/run",
+            "/api/schedule/system:not-a-task/run",
             Some(token),
             None,
             Some(&run)
@@ -4122,7 +4151,7 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
         http_request(
             port,
             "POST",
-            "/api/tasks/ab-report/run",
+            "/api/schedule/system:ab-report/run",
             Some(token),
             None,
             Some(&run)
@@ -4135,7 +4164,7 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
         http_request(
             port,
             "POST",
-            "/api/tasks/upstream-check/run",
+            "/api/schedule/system:upstream-check/run",
             Some(token),
             None,
             Some(&run)
@@ -4153,7 +4182,9 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|entry| entry.to_string().contains("/api/tasks/not-a-task/run")));
+        .any(|entry| entry
+            .to_string()
+            .contains("/api/schedule/system:not-a-task/run")));
 
     let config_path = root.join("config/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
@@ -4164,7 +4195,7 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
         http_request(
             port,
             "POST",
-            "/api/tasks/backup/run",
+            "/api/schedule/system:backup/run",
             Some(token),
             None,
             Some(&run)
@@ -4177,7 +4208,7 @@ fn task_page_and_history_are_available_only_to_the_current_administrator() {
         http_request(
             port,
             "GET",
-            "/api/tasks",
+            "/api/schedule/tasks",
             Some("replacement-console-token-abcdefghij"),
             None,
             None,
@@ -4575,7 +4606,7 @@ fn schedule_page_lists_every_entry_type_and_audits_actions() {
         .iter()
         .any(|record| record["id"] == item_id && record["summary"] == "已取消"));
     assert_eq!(
-        http_request(port, "GET", "/api/tasks/runs", Some(token), None, None)
+        http_request(port, "GET", "/api/schedule/runs", Some(token), None, None)
             .unwrap()
             .status,
         200
@@ -4707,7 +4738,7 @@ fn task_lifecycle_actions_require_confirmation_and_are_audited() {
         http_request(
             port,
             "POST",
-            "/api/tasks/lifecycle",
+            "/api/schedule/lifecycle",
             Some(token),
             None,
             Some(&body),
@@ -4722,7 +4753,7 @@ fn task_lifecycle_actions_require_confirmation_and_are_audited() {
     );
     assert_eq!(refused["applied"], false);
     let tasks = expect_json(
-        http_request(port, "GET", "/api/tasks", Some(token), None, None).unwrap(),
+        http_request(port, "GET", "/api/schedule/tasks", Some(token), None, None).unwrap(),
         200,
         "unapplied task state",
     );
@@ -4747,17 +4778,17 @@ fn task_lifecycle_actions_require_confirmation_and_are_audited() {
         String::from_utf8_lossy(&maintenance.stderr)
     );
     let tasks = expect_json(
-        http_request(port, "GET", "/api/tasks", Some(token), None, None).unwrap(),
+        http_request(port, "GET", "/api/schedule/tasks", Some(token), None, None).unwrap(),
         200,
         "task state",
     );
     assert_eq!(tasks["desired"]["state"], "maintenance");
-    let run = json!({"requestId":"fixture-request-02"});
+    let run = json!({"confirm":true,"requestId":"fixture-request-02"});
     assert_eq!(
         http_request(
             port,
             "POST",
-            "/api/tasks/backup/run",
+            "/api/schedule/system:backup/run",
             Some(token),
             None,
             Some(&run)
@@ -4780,7 +4811,7 @@ fn task_lifecycle_actions_require_confirmation_and_are_audited() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|entry| entry["path"] == "/api/tasks/lifecycle")
+            .filter(|entry| entry["path"] == "/api/schedule/lifecycle")
             .count()
             >= 3
     );
@@ -4788,7 +4819,7 @@ fn task_lifecycle_actions_require_confirmation_and_are_audited() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|entry| entry["path"] == "/api/tasks/lifecycle" && entry["status"] == 503));
+        .any(|entry| entry["path"] == "/api/schedule/lifecycle" && entry["status"] == 503));
     drop(console);
 }
 
@@ -4833,18 +4864,18 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
     };
     assert_eq!(
         status(format!(
-            "GET /api/tasks HTTP/1.1\r\nHost: evil.invalid:{port}\r\nConnection: close\r\n\r\n"
+            "GET /api/schedule/tasks HTTP/1.1\r\nHost: evil.invalid:{port}\r\nConnection: close\r\n\r\n"
         )),
         403
     );
-    assert_eq!(status(format!("POST /api/tasks/backup/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 415);
-    assert_eq!(status(format!("POST /api/tasks/backup/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: application/json\r\nOrigin: https://evil.invalid\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 403);
-    let body = json!({"requestId":"fixture-guard-run-01"});
+    assert_eq!(status(format!("POST /api/schedule/system:backup/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 415);
+    assert_eq!(status(format!("POST /api/schedule/system:backup/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Console-Token: {token}\r\nContent-Type: application/json\r\nOrigin: https://evil.invalid\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")), 403);
+    let body = json!({"confirm":true,"requestId":"fixture-guard-run-01"});
     let started = expect_json(
         http_request(
             port,
             "POST",
-            "/api/tasks/backup/run",
+            "/api/schedule/system:backup/run",
             Some(token),
             None,
             Some(&body),
@@ -4860,7 +4891,7 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
             http_request(
                 port,
                 "GET",
-                &format!("/api/tasks/runs/{id}"),
+                &format!("/api/schedule/runs/{id}"),
                 Some(token),
                 None,
                 None,
@@ -4914,7 +4945,7 @@ fn task_front_guards_and_real_child_logs_protect_credentials() {
         http_request(
             port,
             "POST",
-            "/api/tasks/backup/run",
+            "/api/schedule/system:backup/run",
             Some(token),
             None,
             Some(&body),
@@ -4956,12 +4987,12 @@ fn revoked_console_credential_cancels_a_queued_task_before_it_starts() {
         None,
         &[("HER_TEST_TASK_ADMISSION_PAUSE", pause.to_str().unwrap())],
     );
-    let body = json!({"requestId":"fixture-revoked-request"});
+    let body = json!({"confirm":true,"requestId":"fixture-revoked-request"});
     let started = expect_json(
         http_request(
             port,
             "POST",
-            "/api/tasks/backup/run",
+            "/api/schedule/system:backup/run",
             Some(token),
             None,
             Some(&body),
@@ -4979,7 +5010,7 @@ fn revoked_console_credential_cancels_a_queued_task_before_it_starts() {
         let response = http_request(
             port,
             "GET",
-            &format!("/api/tasks/runs/{id}"),
+            &format!("/api/schedule/runs/{id}"),
             Some("fixture-replacement-console-token"),
             None,
             None,
@@ -7499,10 +7530,10 @@ fn backup_restore_preview_requires_admin_and_confirmation_without_stopping_the_c
         http_request(
             port,
             "POST",
-            "/api/tasks/backup/run",
+            "/api/schedule/system:backup/run",
             Some(token),
             None,
-            Some(&json!({"requestId":"restore-fixture-backup"})),
+            Some(&json!({"confirm":true,"requestId":"restore-fixture-backup"})),
         )
         .unwrap(),
         202,
@@ -7514,7 +7545,7 @@ fn backup_restore_preview_requires_admin_and_confirmation_without_stopping_the_c
             http_request(
                 port,
                 "GET",
-                &format!("/api/tasks/runs/{}", started["runId"].as_str().unwrap()),
+                &format!("/api/schedule/runs/{}", started["runId"].as_str().unwrap()),
                 Some(token),
                 None,
                 None,

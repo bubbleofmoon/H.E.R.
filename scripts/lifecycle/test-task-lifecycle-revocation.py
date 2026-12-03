@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-task-revoke-') as tmp:
             result = []
             def submit():
                 try:
-                    result.append(request('POST','/api/tasks/lifecycle','fixture-token',{'state':'stopped','confirm':True}))
+                    result.append(request('POST','/api/schedule/lifecycle','fixture-token',{'state':'stopped','confirm':True}))
                 except Exception as error:
                     result.append(error)
             worker = threading.Thread(target=submit, daemon=True)

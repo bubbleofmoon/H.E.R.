@@ -106,7 +106,7 @@ mod local_time;
 mod schedule;
 mod backup;
 mod restore;
-mod console_tasks;
+mod console_schedule;
 mod console_persona;
 mod console_rules;
 mod console_settings;

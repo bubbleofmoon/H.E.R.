@@ -4027,18 +4027,20 @@ fn handled_rows(rig: &Rig, key: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// Starts the nightly digest through the console's task route: (HTTP status, body).
+/// Starts the nightly digest through the console's schedule task route: (HTTP status, body).
 fn start_digest(rig: &Rig, request: &str) -> (u16, Value) {
     rig.console(
         "POST",
-        "/api/tasks/memory-digest/run",
-        Some(&json!({"requestId": request})),
+        "/api/schedule/system:memory-digest/run",
+        Some(&json!({"confirm": true, "requestId": request})),
     )
 }
 
 /// The state of the task run `id`.
 fn task_state(rig: &Rig, id: &str) -> Value {
-    rig.console("GET", &format!("/api/tasks/runs/{id}"), None).1["run"]["state"].clone()
+    rig.console("GET", &format!("/api/schedule/runs/{id}"), None)
+        .1["run"]["state"]
+        .clone()
 }
 
 #[test]

@@ -19,7 +19,7 @@ export const pages = {
   models: { route: '/models', marker: 'h1', heading: '模型与用量', ready: ['/api/settings/models'] },
   settings: { route: '/settings', marker: 'h1', heading: '全部设置与变更历史', ready: ['/api/settings'] },
   schedule: { route: '/schedule', aliases: ['/tasks'], marker: 'h1', heading: '日程与任务', ready: ['/api/schedule'] },
-  system: { route: '/system', marker: 'h1', heading: '运维与备份', ready: ['/api/tasks', '/api/health'] },
+  system: { route: '/system', marker: 'h1', heading: '运维与备份', ready: ['/api/schedule/tasks', '/api/health'] },
   audit: { route: '/audit', marker: 'h1', heading: '审计与恢复', ready: ['/api/audit/recent'] },
   auth: { route: '/login', marker: 'h1', heading: 'HER 控制台登录', ready: ['/api/auth/status'] },
   security: { route: '/security', marker: 'h1', heading: '权限与安全', ready: ['/api/whitelist', '/api/security'] },
@@ -843,7 +843,7 @@ export const walks = {
       const collapse = page.getByRole('button', { name: '收起日志' }).or(page.getByRole('button', { name: '关闭' })).first();
       if (await collapse.isVisible().catch(() => false)) await collapse.click();
       const row = page.locator('table tbody tr').filter({ hasText: state.schedRunId }).first();
-      await click(page, row.getByRole('button', { name: '查看日志' }), 'GET', `/api/tasks/runs/${state.schedRunId}/log`);
+      await click(page, row.getByRole('button', { name: '查看日志' }), 'GET', `/api/schedule/runs/${state.schedRunId}/log`);
     },
     windows: async ({ page }) => {
       await usable(page.getByText(/旧版 Windows 计划任务处置对照/).first());
@@ -854,10 +854,10 @@ export const walks = {
   system: {
     lifecycle: async ({ page }) => {
       await allowHttpErrors(page, [503], async () => {
-        await clickConfirm(page, page.getByRole('button', { name: '进入维护模式' }), 'POST', '/api/tasks/lifecycle', 503, /确认/);
-        await clickConfirm(page, page.getByRole('button', { name: '请求停止服务' }), 'POST', '/api/tasks/lifecycle', 503, /确认/);
-      }, '/api/tasks/lifecycle');
-      await clickConfirm(page, page.getByRole('button', { name: '恢复正常运行' }), 'POST', '/api/tasks/lifecycle', 200, /确认切换/);
+        await clickConfirm(page, page.getByRole('button', { name: '进入维护模式' }), 'POST', '/api/schedule/lifecycle', 503, /确认/);
+        await clickConfirm(page, page.getByRole('button', { name: '请求停止服务' }), 'POST', '/api/schedule/lifecycle', 503, /确认/);
+      }, '/api/schedule/lifecycle');
+      await clickConfirm(page, page.getByRole('button', { name: '恢复正常运行' }), 'POST', '/api/schedule/lifecycle', 200, /确认切换/);
     },
     'qq-login': async ({ page }) => {
       await click(page, page.getByRole('button', { name: '刷新', exact: true }).first(), 'GET', '/api/qq/login');
@@ -881,7 +881,7 @@ export const walks = {
     },
     'backup-run': async ({ page, state }) => {
       const started = await clickConfirm(page, page.getByRole('button', { name: '立即备份' }),
-        'POST', '/api/tasks/backup/run', 202, /立即备份/);
+        'POST', '/api/schedule/system:backup/run', 202, /立即备份/);
       state.backupRunId = started.runId;
       const previewBtn = page.getByRole('button', { name: '预览还原' }).first();
       const refreshBtn = page.getByRole('button', { name: '刷新', exact: true }).first();

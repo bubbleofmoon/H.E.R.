@@ -41,7 +41,11 @@ class AffectedTargetsTests(unittest.TestCase):
             all_targets = mod.affected_targets([rel], root=ROOT, windows_only=False)
             self.assertIn("chat_mode_e2e", all_targets, rel)
             win_targets = mod.affected_targets([rel], root=ROOT, windows_only=True)
-            self.assertIn("chat_mode_e2e", win_targets, f"windows filter dropped chat_mode_e2e for {rel}")
+            self.assertIn(
+                "session_turn_recovery_e2e",
+                win_targets,
+                f"windows filter dropped session_turn_recovery_e2e for {rel}",
+            )
         sup = mod.affected_targets(["her/src/supervisor_dependencies.rs"], root=ROOT, windows_only=True)
         self.assertIn("supervisor_dependencies", sup)
         deps = mod.affected_targets(["her/src/dependency.rs"], root=ROOT, windows_only=True)

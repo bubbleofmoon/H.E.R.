@@ -75,7 +75,7 @@ int open(const char *path,int flags,...) {
             except OSError: pass
             time.sleep(.05)
         else: raise AssertionError('fixture console did not start')
-        worker=threading.Thread(target=lambda: request('POST','/api/tasks/backup/run',{'requestId':'swap-race-001'}),daemon=True)
+        worker=threading.Thread(target=lambda: request('POST','/api/schedule/system:backup/run',{'confirm':True,'requestId':'swap-race-001'}),daemon=True)
         worker.start(); deadline=time.monotonic()+15
         while not notify.exists() and time.monotonic()<deadline: time.sleep(.01)
         assert notify.exists(),'fixture did not reach the task lock open'

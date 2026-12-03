@@ -31,9 +31,8 @@ mod feedback_routes;
 #[path = "console_voice.rs"]
 mod voice_http;
 #[path = "console_access.rs"]
-mod access;
-#[path = "console_schedule.rs"]
-mod schedule_routes;
+pub(crate) mod access;
+pub(crate) use crate::console_schedule as schedule_routes;
 #[path = "console/inspector.rs"]
 pub(crate) mod inspector;
 #[path = "console_front.rs"]
@@ -101,7 +100,7 @@ use crate::memory_actions::handle as handle_memory_action;
 #[cfg(test)]
 pub(crate) use crate::memory_actions::tool_action as memory_tool_action;
 
-fn selected_config_for_handler(context: &RuntimeContext) -> Result<Value, (u16, String)> {
+pub(crate) fn selected_config_for_handler(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     context
         .load_config()
         .map_err(|_| (503, "runtime config is unavailable".to_string()))
@@ -292,7 +291,7 @@ pub(crate) struct Request {
     #[allow(dead_code)]
     pub(crate) body: String,
     /// The bounded reader stopped after proving this selected POST exceeds its 1 MB cap.
-    body_too_large: bool,
+    pub(crate) body_too_large: bool,
 }
 
 const ROLE_POST_MAX_BODY_BYTES: usize = 1_000_000;
@@ -7889,24 +7888,27 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
     let context = &caller.context;
     let cfg = &caller.config;
     if !front::supports_request(context, &req.method, &req.path) {
-        if matches!(
-            req.path.as_str(),
-            "/api/social"
-                | "/api/social/flush"
-                | "/api/social/state"
-                | "/api/roles"
-                | "/api/roles/content"
-                | "/api/roles/create"
-                | "/api/roles/update"
-                | "/api/roles/rename"
-                | "/api/roles/delete"
-                | "/api/roles/limit"
-                | "/api/role"
-                | "/api/personas/import-roles"
-                | "/api/preset/sim-prompt"
-                | "/api/preset/sim-prompt/backups"
-                | "/api/preset/sim-prompt/restore"
-        ) {
+        if req.path == "/api/tasks"
+            || req.path.starts_with("/api/tasks/")
+            || matches!(
+                req.path.as_str(),
+                "/api/social"
+                    | "/api/social/flush"
+                    | "/api/social/state"
+                    | "/api/roles"
+                    | "/api/roles/content"
+                    | "/api/roles/create"
+                    | "/api/roles/update"
+                    | "/api/roles/rename"
+                    | "/api/roles/delete"
+                    | "/api/roles/limit"
+                    | "/api/role"
+                    | "/api/personas/import-roles"
+                    | "/api/preset/sim-prompt"
+                    | "/api/preset/sim-prompt/backups"
+                    | "/api/preset/sim-prompt/restore"
+            )
+        {
             return (
                 404,
                 "application/json; charset=utf-8".to_string(),
@@ -8135,19 +8137,6 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
     if schedule_routes::is_schedule_path(&req.path) {
         let Some(admin_caller) = caller.admin() else { return admin_required(); };
         return schedule_routes::route(admin_caller, cfg, req);
-    }
-    if req.path == "/api/tasks" || req.path.starts_with("/api/tasks/") {
-        let Some(admin_caller) = caller.admin() else { return admin_required(); };
-        let api = match crate::supervisor::task_api(context, cfg) {
-            Ok(api) => api,
-            Err(error) => return (503, "application/json; charset=utf-8".to_string(), json!({"ok":false,"error":error}).to_string()),
-        };
-        let request = crate::console_tasks::TaskRequest {
-            method: &req.method, path: &req.path, query: &req.query, body: &req.body,
-        };
-        if let Some(response) = crate::console_tasks::route(admin_caller, &api, &request) {
-            return (response.status, response.content_type.to_string(), response.body);
-        }
     }
     let role_management_body = match role_management_dispatch_body(req) {
         Ok(body) => body,
@@ -9769,37 +9758,36 @@ pub(super) mod tests {
 
     #[test]
     fn scheduled_http_run_cannot_start_after_revocation() {
-        for path in ["/api/schedule/system:backup/run", "/api/tasks/backup/run"] {
-            let (root, context, cookie, _, _) = browser_fixture("browser revoked after task claim");
-            let (entered, before_start) = std::sync::mpsc::channel();
-            let (release, revoked) = std::sync::mpsc::channel();
-            let revoked = std::sync::Mutex::new(revoked);
-            crate::supervisor::TASK_ADMISSION_TEST.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
-                let _ = entered.send(());
-                let _ = revoked.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
-            })));
-            let request = browser_request("POST", path, &cookie, Some(json!({"confirm":true,"requestId":"fixture-browser-task"})));
-            let response = browser_reply(&context, &request);
-            assert_eq!(response.status, 202, "{path}: {}", response.body);
-            let receipt: Value = serde_json::from_str(&response.body).unwrap();
-            let run = receipt["runId"].as_str().unwrap();
-            before_start.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-            {
-                let _gate = config_gate(&context).unwrap();
-                crate::console_auth::revoke_browser_sessions(&context).unwrap();
-            }
-            release.send(()).unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let completed = loop {
-                let (_, value) = admin_request(&context, "GET", &format!("/api/tasks/runs/{run}"), None);
-                if value["run"]["endedAt"].is_i64() { break value; }
-                assert!(std::time::Instant::now() < deadline, "task did not reach a terminal receipt: {value}");
-                std::thread::sleep(std::time::Duration::from_millis(15));
-            };
-            assert_eq!(completed["run"]["state"], "cancelled", "revoked HTTP task must be cancelled before running");
-            assert!(completed["run"]["startedAt"].is_null());
-            assert!(!root.0.join("data/backups").exists());
+        let (root, context, cookie, _, _) = browser_fixture("browser revoked after task claim");
+        let (entered, before_start) = std::sync::mpsc::channel();
+        let (release, revoked) = std::sync::mpsc::channel();
+        let revoked = std::sync::Mutex::new(revoked);
+        crate::supervisor::TASK_ADMISSION_TEST.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = revoked.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+        })));
+        let path = "/api/schedule/system:backup/run";
+        let request = browser_request("POST", path, &cookie, Some(json!({"confirm":true,"requestId":"fixture-browser-task"})));
+        let response = browser_reply(&context, &request);
+        assert_eq!(response.status, 202, "{path}: {}", response.body);
+        let receipt: Value = serde_json::from_str(&response.body).unwrap();
+        let run = receipt["runId"].as_str().unwrap();
+        before_start.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        {
+            let _gate = config_gate(&context).unwrap();
+            crate::console_auth::revoke_browser_sessions(&context).unwrap();
         }
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let completed = loop {
+            let (_, value) = admin_request(&context, "GET", &format!("/api/schedule/runs/{run}"), None);
+            if value["run"]["endedAt"].is_i64() { break value; }
+            assert!(std::time::Instant::now() < deadline, "task did not reach a terminal receipt: {value}");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        };
+        assert_eq!(completed["run"]["state"], "cancelled", "revoked HTTP task must be cancelled before running");
+        assert!(completed["run"]["startedAt"].is_null());
+        assert!(!root.0.join("data/backups").exists());
     }
 
     fn cookie_pair(response: &ConsoleResponse) -> String {
@@ -10302,7 +10290,6 @@ pub(super) mod tests {
     }
 
     include!("console_reply_tests.rs");
-    include!("hf119_measure.rs");
     const HF94_T0: i64 = 1_790_000_000_000;
     const HF94_KEY: &str = "group:94001";
 
@@ -18774,9 +18761,14 @@ pub(super) mod tests {
         assert_eq!(status, 503);
         assert!(body.contains("not available in the selected runtime"));
 
-        let mut task_req = req("POST", "/api/tasks/not-a-task/run", Some(&token));
-        task_req.body = json!({"requestId": "fixture-404"}).to_string();
+        let mut task_req = req("POST", "/api/schedule/system:not-a-task/run", Some(&token));
+        task_req.body = json!({"confirm": true, "requestId": "fixture-404"}).to_string();
         let (status, _, _body) = route_test(&task_req, &c, &context);
+        assert_eq!(status, 404);
+
+        let mut retired_req = req("POST", "/api/tasks/not-a-task/run", Some(&token));
+        retired_req.body = json!({"requestId": "fixture-404"}).to_string();
+        let (status, _, _body) = route_test(&retired_req, &c, &context);
         assert_eq!(status, 404);
     }
 
@@ -22271,6 +22263,70 @@ pub(super) mod tests {
             err.contains("reserved") && err.contains("reserved2"),
             "GET /api/status must return migration diagnostic: {resp}"
         );
+    }
+
+    #[test]
+    fn t529_retired_api_tasks_routes_return_404_while_schedule_routes_succeed() {
+        let (_root, context) = fixture_runtime("t529-retired-api-tasks", "fixture-t529-token-12345");
+        let cfg = context.load_config().unwrap();
+
+        for (method, path, payload) in [
+            ("GET", "/api/tasks", None),
+            ("GET", "/api/tasks/runs", None),
+            ("POST", "/api/tasks/backup/run", Some(json!({"requestId": "req-t529-retired-1"}))),
+            ("POST", "/api/tasks/lifecycle", Some(json!({"state": "running", "confirm": true}))),
+        ] {
+            let (st, resp) = admin_request(&context, method, path, payload.as_ref());
+            assert_eq!(st, 404, "{method} {path} must be retired (404), got {st}: {resp}");
+        }
+
+        let token = context.effective_console_token(&cfg);
+        let redirect_req = req("GET", "/tasks", Some(&token));
+        let (st, _, _) = route_test(&redirect_req, &cfg, &context);
+        assert_eq!(st, 302, "GET /tasks SPA redirect must remain 302");
+
+        let (st, tasks) = admin_request(&context, "GET", "/api/schedule/tasks", None);
+        assert_eq!(st, 200, "GET /api/schedule/tasks failed: {tasks}");
+        assert!(tasks["tasks"].is_array(), "missing tasks array: {tasks}");
+
+        let (st, life) = admin_request(
+            &context,
+            "POST",
+            "/api/schedule/lifecycle",
+            Some(&json!({"state": "running", "confirm": true})),
+        );
+        assert_eq!(st, 200, "POST /api/schedule/lifecycle failed: {life}");
+
+        let (st, started) = admin_request(
+            &context,
+            "POST",
+            "/api/schedule/system:backup/run",
+            Some(&json!({"confirm": true, "requestId": "req-t529-sched-01"})),
+        );
+        assert_eq!(st, 202, "POST /api/schedule/system:backup/run failed: {started}");
+        let run_id = started["runId"].as_str().unwrap().to_string();
+
+        let (st, runs) = admin_request(&context, "GET", "/api/schedule/runs", None);
+        assert_eq!(st, 200, "GET /api/schedule/runs failed: {runs}");
+        assert!(
+            runs["runs"].as_array().unwrap().iter().any(|r| r["runId"] == run_id),
+            "runs must list {run_id}: {runs}"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let (st, view) = admin_request(&context, "GET", &format!("/api/schedule/runs/{run_id}"), None);
+            assert_eq!(st, 200, "GET /api/schedule/runs/{run_id} failed: {view}");
+            if !matches!(view["run"]["state"].as_str(), Some("queued" | "running")) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "run {run_id} did not settle: {view}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let (st, log) = admin_request(&context, "GET", &format!("/api/schedule/runs/{run_id}/log"), None);
+        assert_eq!(st, 200, "GET /api/schedule/runs/{run_id}/log failed: {log}");
+        assert_eq!(log["runId"], json!(run_id));
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

@@ -214,7 +214,7 @@ try {
     if (-not $extra.WaitForExit(60000)) { $extra.Kill(); $extra.WaitForExit(); throw 'Extended chains timed out.' }
     if ($extra.ExitCode -ne 0) { throw 'Extended MCP/digest chains failed; inspect chains.err.log.' }
     $headers = @{'x-console-token'='fixture-token-27'}
-    $manual = Invoke-RestMethod -Method Post -Uri ("http://127.0.0.1:$port/api/tasks/watchdog/run") -Headers $headers -ContentType 'application/json' -Body '{"requestId":"release-proof-manual"}'
+    $manual = Invoke-RestMethod -Method Post -Uri ("http://127.0.0.1:$port/api/schedule/system:watchdog/run") -Headers $headers -ContentType 'application/json' -Body '{"confirm":true,"requestId":"release-proof-manual"}'
     Wait-For { @((Invoke-Bridge @('tasks','runs','--runtime-root',$runtime) | ConvertFrom-Json).runs | Where-Object { $_.taskId -eq 'watchdog' -and $_.requestId -eq 'release-proof-manual' -and $_.source -eq 'manual' -and $_.state -eq 'succeeded' }).Count -gt 0 } 'manual watchdog success'
   }
   Start-Sleep -Seconds 3 # allow the supervisor to observe the healthy listener before fault injection

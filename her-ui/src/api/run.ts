@@ -447,9 +447,9 @@ export async function triggerWatchdogTask(): Promise<{
   state?: string;
   duplicate?: boolean;
 }> {
-  return apiRequest('/api/tasks/watchdog/run', {
+  return apiRequest('/api/schedule/system:watchdog/run', {
     method: 'POST',
-    body: { requestId: `ui-watchdog-${Date.now()}` },
+    body: { requestId: `ui-watchdog-${Date.now()}`, confirm: true },
   });
 }
 

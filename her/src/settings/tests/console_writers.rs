@@ -487,7 +487,6 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         ("console_schedule.rs", include_str!("../../console_schedule.rs")),
         ("console_send_guard.rs", include_str!("../../console_send_guard.rs")),
         ("console_settings.rs", include_str!("../../console_settings.rs")),
-        ("console_tasks.rs", include_str!("../../console_tasks.rs")),
         ("console_voice.rs", include_str!("../../console_voice.rs")),
         ("memory_actions.rs", include_str!("../../memory_actions.rs")),
     ] {

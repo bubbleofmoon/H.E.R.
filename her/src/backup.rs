@@ -2816,7 +2816,7 @@ mod tests {
         let start = timestamp("2026-02-01T03:59:00Z");
         let clock = std::sync::Arc::new(crate::dependency::ManualClock::new(start));
         let task_api = || crate::supervisor::task_api_with_clock(&context, &config, clock.clone()).unwrap();
-        let observe = |api: &crate::console_tasks::TasksApi| {
+        let observe = |api: &crate::console_schedule::TasksApi| {
             super::monitor_notices(&context, &config, api.dispatcher.store(), clock.now_ms())
                 .unwrap();
         };

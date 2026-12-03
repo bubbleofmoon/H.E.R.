@@ -2468,14 +2468,6 @@ impl Recorder {
         self.put(json!({"k": "started"}))
     }
 
-    #[cfg(test)]
-    pub(crate) fn started_at(&self, at_ms: i64) -> Result<(), String> {
-        apply_json_record(
-            &self.context,
-            &json!({"k": "started", "turn": self.id, "t": at_ms}),
-        )
-    }
-
     pub(crate) fn set_budget(&self, at: i64, deadline: i64, cap_ms: i64, ceiling: i64) -> Result<(), String> {
         let mut conn = open_write(&self.context)?;
         let tx = conn
