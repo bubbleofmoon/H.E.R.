@@ -85,6 +85,8 @@ export const MemoryMigrationCard: React.FC = () => {
 
   const mountedRef = useRef(true);
   const genRef = useRef(0);
+  const prevRunningRef = useRef(running);
+  const ownedRunRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -123,6 +125,14 @@ export const MemoryMigrationCard: React.FC = () => {
     };
   }, [loadStatus]);
 
+  useEffect(() => {
+    const wasRunning = prevRunningRef.current;
+    prevRunningRef.current = running;
+    if (wasRunning && !running && !ownedRunRef.current) {
+      void loadStatus();
+    }
+  }, [running, loadStatus]);
+
   const handleRun = async () => {
     if (loading || running || !data?.dbExists) return;
     const trimmed = maxStepsInput.trim();
@@ -137,6 +147,7 @@ export const MemoryMigrationCard: React.FC = () => {
     }
 
     const gen = ++genRef.current;
+    ownedRunRef.current = true;
     try {
       const res = await runMemoryMigration(parsedMaxSteps);
       if (!mountedRef.current || gen !== genRef.current) return;
@@ -153,6 +164,8 @@ export const MemoryMigrationCard: React.FC = () => {
     } catch (err) {
       if (!mountedRef.current || gen !== genRef.current) return;
       pushToast(formatErrorMessage(err, '执行记忆迁移失败'), 'danger');
+    } finally {
+      ownedRunRef.current = false;
     }
   };
 

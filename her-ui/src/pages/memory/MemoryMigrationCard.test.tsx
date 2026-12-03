@@ -338,10 +338,15 @@ describe('MemoryMigrationCard', () => {
 
   it('preserves in-flight running lock across unmount and remount', async () => {
     let resolveRun!: (value: Response) => void;
+    let migrationComplete = false;
     stubConsoleFetch((url, method) => {
       if (url === '/api/memory/migration' && method === 'GET') {
         return new Response(
-          JSON.stringify({ ok: true, dbExists: true, status: makeStatus() }),
+          JSON.stringify({
+            ok: true,
+            dbExists: true,
+            status: makeStatus({ complete: migrationComplete }),
+          }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
@@ -383,6 +388,7 @@ describe('MemoryMigrationCard', () => {
     const remountedBusyBtn = await screen.findByRole('button', { name: /迁移执行中/ });
     expect(remountedBusyBtn).toBeDisabled();
 
+    migrationComplete = true;
     resolveRun(
       new Response(
         JSON.stringify({ ok: true, status: makeStatus({ complete: true }) }),
@@ -392,6 +398,7 @@ describe('MemoryMigrationCard', () => {
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '执行记忆迁移' })).toBeEnabled();
+      expect(screen.getByText('已完成')).toBeInTheDocument();
     });
   });
 });
