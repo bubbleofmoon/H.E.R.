@@ -232,7 +232,7 @@ class ParseArgsUnitTests(unittest.TestCase):
         parsed = mod.parse_args(multiline_argv, allow_multiline=True)
         self.assertEqual(
             parsed.fields,
-            (("title", 8, "line1\nline2"), ("label", 10, "lab1\nlab2")),
+            (mod.FieldValue("title", 8, "line1\nline2"), mod.FieldValue("label", 10, "lab1\nlab2")),
         )
         self.assert_refusal(multiline_argv, allow_multiline=False, expected_kind="unsupported-argument", expected_pos=8)
 
@@ -240,7 +240,7 @@ class ParseArgsUnitTests(unittest.TestCase):
             ["--body-file", str(self.body), "issue", "create", "-R", PUBLIC_REPO, "--title", FLAG_SHAPED],
             allow_multiline=False,
         )
-        self.assertEqual(flag_parsed.fields, (("title", 8, FLAG_SHAPED),))
+        self.assertEqual(flag_parsed.fields, (mod.FieldValue("title", 8, FLAG_SHAPED),))
 
     def test_draft_pr_edit_create_and_ascii_digits(self):
         mod = load_guard()

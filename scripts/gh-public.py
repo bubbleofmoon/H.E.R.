@@ -32,6 +32,15 @@ class Refusal(Exception):
 
 
 @dataclass(frozen=True)
+class FieldValue:
+    """Published metadata field (--title or --label) with its argument position and text."""
+
+    kind: str
+    position: int
+    text: str
+
+
+@dataclass(frozen=True)
 class ParsedCall:
     command_word: str
     subcommand: str
@@ -39,7 +48,7 @@ class ParsedCall:
     body: str
     body_position: int
     draft: bool
-    fields: tuple[tuple[str, int, str], ...]
+    fields: tuple[FieldValue, ...]
 
 
 def _resolve_existing_file(path_value: str) -> str:
@@ -74,105 +83,93 @@ def parse_args(argv: Sequence[str], *, allow_multiline: bool) -> ParsedCall:
     repo_seen = 0
     draft_seen = 0
     title_seen = False
-    fields: list[tuple[str, int, str]] = []
+    fields: list[FieldValue] = []
+
+    def record_body(value: str, pos: int) -> None:
+        nonlocal body, body_key, body_position, body_options
+        body_position = pos
+        if value == "-":
+            raise Refusal("body-source", body_position)
+        resolved = _resolve_existing_file(value)
+        if not resolved:
+            raise Refusal("missing-file", body_position)
+        comparable = _comparable_path(resolved)
+        if body is None:
+            body = resolved
+            body_key = comparable
+        elif comparable != body_key:
+            raise Refusal("body-file-mismatch", body_position)
+        body_options += 1
+
+    def record_repo(value: str, pos: int) -> None:
+        nonlocal repo_seen
+        if value != PUBLIC_REPO:
+            raise Refusal("repository-selector", pos)
+        repo_seen += 1
+
+    def record_field(kind: str, value: str, flag_pos: int, value_pos: int) -> None:
+        nonlocal title_seen
+        if not value:
+            raise Refusal("unsupported-argument", value_pos)
+        if kind == "title":
+            if title_seen:
+                raise Refusal("unsupported-argument", flag_pos)
+            title_seen = True
+        if not allow_multiline and ("\n" in value or "\r" in value):
+            raise Refusal("unsupported-argument", value_pos)
+        fields.append(FieldValue(kind=kind, position=value_pos, text=value))
 
     i = 0
     while i < len(argv):
         position = i + 1
         token = argv[i]
-        kind = ""
-        value = ""
-        value_position = position
         next_i = i + 1
 
         if token == "--body-file":
-            kind = "body"
-            value, value_position, next_i = _consume_split_value(argv, i, "missing-body-file", 0)
-            body_position = value_position
+            value, value_pos, next_i = _consume_split_value(argv, i, "missing-body-file", 0)
+            record_body(value, value_pos)
         elif token.startswith("--body-file="):
-            kind = "body"
-            value = token[len("--body-file="):]
-            body_position = position
+            record_body(token[len("--body-file="):], position)
         elif token.startswith("--body-file"):
             raise Refusal("unsupported-argument", position)
         elif token in ("--repo", "-R"):
-            kind = "repo"
-            value, value_position, next_i = _consume_split_value(argv, i, "repository-selector", 0)
+            value, value_pos, next_i = _consume_split_value(argv, i, "repository-selector", 0)
+            record_repo(value, value_pos)
         elif token.startswith("--repo="):
-            kind = "repo"
-            value = token[len("--repo="):]
+            record_repo(token[len("--repo="):], position)
         elif token.startswith("-R="):
-            kind = "repo"
-            value = token[len("-R="):]
+            record_repo(token[len("-R="):], position)
         elif token.startswith("-R") and len(token) > 2:
-            kind = "repo"
-            value = token[2:]
-        elif token == "--title":
-            kind = "title"
-            value, value_position, next_i = _consume_split_value(argv, i, "unsupported-argument")
-        elif token.startswith("--title="):
-            kind = "title"
-            value = token[len("--title="):]
-        elif token == "--label":
-            kind = "label"
-            value, value_position, next_i = _consume_split_value(argv, i, "unsupported-argument")
-        elif token.startswith("--label="):
-            kind = "label"
-            value = token[len("--label="):]
+            record_repo(token[2:], position)
+        elif token in ("--title", "--label"):
+            value, value_pos, next_i = _consume_split_value(argv, i, "unsupported-argument")
+            record_field(token[2:], value, position, value_pos)
+        elif token.startswith(("--title=", "--label=")):
+            flag, _, value = token[2:].partition("=")
+            record_field(flag, value, position, position)
         elif token == "--draft":
-            kind = "draft"
+            draft_seen += 1
+            if draft_seen > 1:
+                raise Refusal("unsupported-argument", position)
         elif token.startswith(("http://", "https://")) or "github.com/" in token:
             if f"github.com/{PUBLIC_REPO}/" in token:
                 raise Refusal("unsupported-argument", position)
             raise Refusal("repository-url", position)
         elif token.startswith("-"):
             raise Refusal("unsupported-argument", position)
-        else:
-            if not command_word:
-                if token not in ("issue", "pr"):
-                    raise Refusal("unsupported-command", position)
-                command_word = token
-            elif not subcommand:
-                if token in ("create", "comment") or (token == "edit" and command_word == "pr"):
-                    subcommand = token
-                else:
-                    raise Refusal("unsupported-command", position)
-            elif not ASCII_DIGITS.fullmatch(token) or number:
-                raise Refusal("unsupported-argument", position)
+        elif not command_word:
+            if token not in ("issue", "pr"):
+                raise Refusal("unsupported-command", position)
+            command_word = token
+        elif not subcommand:
+            if token in ("create", "comment") or (token == "edit" and command_word == "pr"):
+                subcommand = token
             else:
-                number = token
-
-        if kind == "body":
-            if value == "-":
-                raise Refusal("body-source", body_position)
-            resolved = _resolve_existing_file(value)
-            if not resolved:
-                raise Refusal("missing-file", body_position)
-            comparable = _comparable_path(resolved)
-            if body is None:
-                body = resolved
-                body_key = comparable
-            elif comparable != body_key:
-                raise Refusal("body-file-mismatch", body_position)
-            body_options += 1
-        elif kind == "repo":
-            if value != PUBLIC_REPO:
-                raise Refusal("repository-selector", value_position)
-            repo_seen += 1
-        elif kind in ("title", "label"):
-            if not value:
-                raise Refusal("unsupported-argument", value_position)
-            if kind == "title":
-                if title_seen:
-                    raise Refusal("unsupported-argument", position)
-                title_seen = True
-            if not allow_multiline and ("\n" in value or "\r" in value):
-                raise Refusal("unsupported-argument", value_position)
-            fields.append((kind, value_position, value))
-        elif kind == "draft":
-            draft_seen += 1
-            if draft_seen > 1:
-                raise Refusal("unsupported-argument", position)
+                raise Refusal("unsupported-command", position)
+        elif not ASCII_DIGITS.fullmatch(token) or number:
+            raise Refusal("unsupported-argument", position)
+        else:
+            number = token
 
         i = next_i
 
@@ -184,7 +181,7 @@ def parse_args(argv: Sequence[str], *, allow_multiline: bool) -> ParsedCall:
         raise Refusal("repository-selector", 0)
     if draft_seen > 0 and (command_word != "pr" or subcommand != "create"):
         raise Refusal("unsupported-argument", 0)
-    if subcommand == "edit" and any(field_kind == "label" for field_kind, _, _ in fields):
+    if subcommand == "edit" and any(field.kind == "label" for field in fields):
         raise Refusal("unsupported-argument", 0)
     if subcommand in ("comment", "edit") and not number:
         raise Refusal("unsupported-argument", 0)
@@ -298,14 +295,14 @@ def _scan_body_and_fields(parsed: ParsedCall) -> int:
     if body_run.returncode != 0:
         return _print_scan_refusal(body_run.returncode, "body-file", parsed.body_position)
 
-    for field_name, field_pos, field_text in parsed.fields:
+    for field in parsed.fields:
         field_run = subprocess.run(
             [sys.executable, "-I", str(SCAN_SCRIPT), "--stdin"],
-            input=(field_text + "\n").encode("utf-8"),
+            input=(field.text + "\n").encode("utf-8"),
             check=False,
         )
         if field_run.returncode != 0:
-            return _print_scan_refusal(field_run.returncode, field_name, field_pos)
+            return _print_scan_refusal(field_run.returncode, field.kind, field.position)
     return 0
 
 
@@ -329,12 +326,10 @@ def _build_gh_argv(parsed: ParsedCall) -> list[str]:
     argv.extend(["--repo", PUBLIC_REPO, "--body-file", parsed.body])
     if parsed.draft:
         argv.append("--draft")
-    for field_kind, _, field_text in parsed.fields:
-        if field_kind == "title":
-            argv.extend(["--title", field_text])
-    for field_kind, _, field_text in parsed.fields:
-        if field_kind == "label":
-            argv.extend(["--label", field_text])
+    for field_kind in ("title", "label"):
+        for field in parsed.fields:
+            if field.kind == field_kind:
+                argv.extend([f"--{field_kind}", field.text])
     return argv
 
 
@@ -349,15 +344,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         launcher, allow_multiline, user_argv = _decode_launcher_args(raw_argv)
         usage_script = {"sh": "scripts/gh-public.sh", "ps1": "scripts/gh-public.ps1", "py": "scripts/gh-public.py"}[launcher]
         parsed = parse_args(user_argv, allow_multiline=allow_multiline)
-    except (ValueError, UnicodeDecodeError):
-        print("gh-public: refusal=usage argument-position=0", file=sys.stderr)
-        print(
-            f"usage: {usage_script} --body-file <file> issue create|comment / pr create|comment|edit ... -R {PUBLIC_REPO}",
-            file=sys.stderr,
-        )
-        return 2
-    except Refusal as exc:
-        print(f"gh-public: refusal={exc.kind} argument-position={exc.position}", file=sys.stderr)
+    except (ValueError, UnicodeDecodeError, Refusal) as exc:
+        kind = exc.kind if isinstance(exc, Refusal) else "usage"
+        position = exc.position if isinstance(exc, Refusal) else 0
+        print(f"gh-public: refusal={kind} argument-position={position}", file=sys.stderr)
         print(
             f"usage: {usage_script} --body-file <file> issue create|comment / pr create|comment|edit ... -R {PUBLIC_REPO}",
             file=sys.stderr,
