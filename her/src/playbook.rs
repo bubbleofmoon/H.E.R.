@@ -349,10 +349,7 @@ fn valid_digest_override_text(context: &RuntimeContext, text: &str) -> bool {
     }
     let cfg = context.load_config_document().unwrap_or_else(|_| json!({}));
     let secrets = evolution_ledger::collect_secrets(context, &cfg);
-    if secrets.iter().any(|s| !s.is_empty() && text.contains(s.as_str())) {
-        return false;
-    }
-    true
+    !secrets.iter().any(|s| !s.is_empty() && text.contains(s.as_str()))
 }
 
 /// Resolves the active Checking digest system prompt: uses an owner-approved `digest.prompt`
