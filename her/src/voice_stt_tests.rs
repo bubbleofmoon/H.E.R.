@@ -924,3 +924,49 @@ fn preflight_distinguishes_not_applicable_cached_and_pending() {
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn dependencies_json_voice_helper_fallback_drives_for_message() {
+    let engine = fake_engine(Some(ok_reply(r#"{"text":"依赖回退"}"#)));
+    let (root, _context) = runtime("dep-voice-fallback", json!({}));
+    std::fs::write(
+        root.join("config/config.json"),
+        json!({
+            "consoleToken": "synthetic-review-token",
+            "allow": {"groups": [777020], "private": []}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("dependencies.json"),
+        json!({
+            "model": "http://127.0.0.1:1",
+            "onebot": "http://127.0.0.1:1",
+            "voice": engine.origin
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let context = RuntimeContext::from_root(&root).unwrap();
+    crate::settings::apply_conversation(
+        &context,
+        "group:777020",
+        "conversation.voiceTranscription",
+        &json!(true),
+        "administrator",
+        "console",
+    )
+    .unwrap();
+    let cfg = context.load_config().unwrap();
+    let url = "https://voice.fixture.test/dep-voice-fallback";
+    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(5));
+
+    let got = for_message(&context, &cfg, "group:777020", "group:777020|message:1", &record_message(url)).await;
+    let requests = engine.requests.lock().unwrap().len();
+    DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+    std::fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(got, Some(label("依赖回退")));
+    assert_eq!(requests, 1);
+}
