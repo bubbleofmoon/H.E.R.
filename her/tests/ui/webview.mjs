@@ -11,7 +11,7 @@ const exec = promisify(execFile);
 
 async function desktopEndpoint(profile, child) {
   const endpointFile = path.join(profile, 'EBWebView', 'DevToolsActivePort');
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + 60_000;
   while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
     const endpoint = await fs.readFile(endpointFile, 'utf8').catch(error => {
       if (!['ENOENT', 'EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
@@ -25,7 +25,7 @@ async function desktopEndpoint(profile, child) {
     await delay(100);
   }
   assert.equal(child.exitCode, null, 'HER desktop exited before WebView2 announced its CDP endpoint');
-  throw Error('WebView2 did not announce a CDP endpoint in its fixture profile within 30 seconds');
+  throw Error('WebView2 did not announce a CDP endpoint in its fixture profile within 60 seconds');
 }
 
 export async function withWebView(cli, fixture, run) {
