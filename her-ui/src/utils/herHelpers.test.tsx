@@ -6,6 +6,7 @@ import { ConfirmModal, StickySaveBar, ToastHost } from '../components/Primitives
 import { ConsoleProvider } from '../stores/consoleStore';
 import {
   isSettingDraftDirty,
+  localizeSettingItem,
   parseSettingDraftForSave,
   settingValuesEqual,
   useSettingsDrafts,
@@ -39,6 +40,28 @@ describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', 
     expect(parseSettingDraftForSave(endpointItem, 'https://api.example.com/v1')).toBe(
       'https://api.example.com/v1',
     );
+
+    const loopbackItem = makeSetting({ key: 'voiceTranscription.helper', kind: { type: 'loopback origin', maxChars: 2048 } });
+    expect(parseSettingDraftForSave(loopbackItem, '')).toBeNull();
+    expect(parseSettingDraftForSave(loopbackItem, 'http://127.0.0.1:9000')).toBe(
+      'http://127.0.0.1:9000',
+    );
+    expect(isSettingDraftDirty(loopbackItem, '')).toBe(false);
+    expect(
+      isSettingDraftDirty({ ...loopbackItem, value: 'http://127.0.0.1:9000' }, ''),
+    ).toBe(true);
+
+    for (const key of [
+      'voiceTranscription.enabled',
+      'voiceTranscription.helper',
+      'voiceTranscription.maxBytes',
+      'voiceTranscription.maxSeconds',
+      'voiceTranscription.timeoutMs',
+    ]) {
+      const localized = localizeSettingItem(makeSetting({ key, label: 'EN', hint: 'EN hint', kind: { type: 'switch' } }));
+      expect(localized.label).not.toBe('EN');
+      expect(localized.hint).not.toBe('EN hint');
+    }
 
     const idListItem = makeSetting({ key: 'allow.groups', kind: { type: 'id list' } });
     expect(parseSettingDraftForSave(idListItem, '1001, 1002 1003')).toEqual([1001, 1002, 1003]);

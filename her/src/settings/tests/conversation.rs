@@ -621,17 +621,31 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
     let body = conversations_view(&context);
     assert_eq!(
         body["settings"],
-        json!([{
-            "key": ROUTE, "scope": "conversation", "group": "model and cost", "label": "Model route",
-            "hint": crate::settings::CONVERSATION_ROUTE.hint, "applies": "live",
-            "kind": {"type": "route id", "maxChars": 64}, "default": null, "global": "harness.firstRoute",
-        }]),
+        json!([
+            {
+                "key": ROUTE, "scope": "conversation", "group": "model and cost", "label": "Model route",
+                "hint": crate::settings::CONVERSATION_ROUTE.hint, "applies": "live",
+                "kind": {"type": "route id", "maxChars": 64}, "default": null, "global": "harness.firstRoute",
+            },
+            {
+                "key": crate::settings::CONVERSATION_VOICE_TRANSCRIPTION.key,
+                "scope": "conversation",
+                "group": "voice",
+                "label": crate::settings::CONVERSATION_VOICE_TRANSCRIPTION.label,
+                "hint": crate::settings::CONVERSATION_VOICE_TRANSCRIPTION.hint,
+                "applies": "live",
+                "kind": {"type": "switch"},
+                "default": false,
+                "global": crate::settings::VOICE_STT_ENABLED.key,
+            }
+        ]),
         "the list names the conversation scope"
     );
     assert_eq!(
         body["conversations"],
         json!([{"conversation": OWNER_CHAT, "admitted": true, "settings": {
             ROUTE: {"stored": null, "value": null},
+            "conversation.voiceTranscription": {"stored": null, "value": false},
         }}])
     );
     assert!(body["note"].as_str().unwrap().contains("harness"), "the page explains the setting: {body}");
@@ -808,4 +822,75 @@ fn model_route_setting_is_kept_per_conversation_and_a_reset_stores_none_that_an_
     let (newer_root, newer) = settings_fixture("model route newer store");
     StoreProbe::at(&newer_root.0).build("CREATE TABLE later (x INTEGER); PRAGMA user_version=4;");
     assert_eq!(crate::settings::conversation_value(&newer, OWNER_CHAT, ROUTE), None, "a newer store reads as no value");
+}
+
+#[test]
+fn conversation_voice_transcription_inherits_global_resets_to_inherit_and_clears_on_removal() {
+    let (root, context) = access_fixture("conversation voice transcription");
+    let stt_key = crate::settings::CONVERSATION_VOICE_TRANSCRIPTION.key;
+    let global_key = crate::settings::VOICE_STT_ENABLED.key;
+    let set_stt = |conv: &str, value: Value| {
+        post(&context, "/api/settings/conversation/set", json!({"conversation": conv, "setting": stt_key, "value": value}))
+    };
+    let reset_stt = |conv: &str| {
+        post(&context, "/api/settings/conversation/reset", json!({"conversation": conv, "setting": stt_key}))
+    };
+
+    // Unset conversation inherits global switch (default false, then true when global enabled).
+    assert_eq!(
+        conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][stt_key],
+        json!({"stored": null, "value": false})
+    );
+    let (status, body) = post(&context, "/api/settings/set", json!({"setting": global_key, "value": true}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][stt_key],
+        json!({"stored": null, "value": true})
+    );
+
+    // Explicit false overrides global true; reset removes override so it inherits global true again.
+    let (status, body) = set_stt(KEPT_GROUP, json!(false));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][stt_key],
+        json!({"stored": false, "value": false})
+    );
+    assert_eq!(crate::settings::conversation_value(&context, KEPT_GROUP, stt_key), Some(json!(false)));
+
+    let (status, body) = reset_stt(KEPT_GROUP);
+    assert_eq!((status, body["value"].clone(), body["changed"].clone()), (200, Value::Null, json!(true)), "{body}");
+    assert_eq!(
+        conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][stt_key],
+        json!({"stored": null, "value": true})
+    );
+    assert_eq!(crate::settings::conversation_value(&context, KEPT_GROUP, stt_key), None);
+
+    // Second reset while already unset is a no-op.
+    let (status, body) = reset_stt(KEPT_GROUP);
+    assert_eq!((status, body["changed"].clone()), (200, json!(false)), "{body}");
+
+    // Undo after reset restores the previous stored false override.
+    let (entries, _) = history_page(&context, &format!("?conversation={KEPT_GROUP}"));
+    let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
+    assert_eq!((status, body["stored"].clone()), (200, json!(false)), "{body}");
+    assert_eq!(crate::settings::conversation_value(&context, KEPT_GROUP, stt_key), Some(json!(false)));
+
+    // Invalid values are refused.
+    for invalid in [Value::Null, json!("true"), json!(1), json!([])] {
+        let (status, body) = set_stt(KEPT_GROUP, invalid.clone());
+        assert_eq!(status, 400, "{invalid}: {body}");
+        assert_eq!(body["error"], "conversation.voiceTranscription must be true or false");
+    }
+
+    // Removing an admitted conversation clears its conversation.voiceTranscription override.
+    let (status, body) = set_stt(LOST_GROUP, json!(true));
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(
+        &context,
+        "/api/conversations/scope",
+        json!({"conversation": LOST_GROUP, "action": "remove", "confirm": true}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(crate::settings::conversation_value(&context, LOST_GROUP, stt_key), None);
+    let _ = root;
 }
