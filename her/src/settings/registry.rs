@@ -25,7 +25,11 @@ pub(crate) use media::{MEDIA_BYTES, MEDIA_COUNT, MEDIA_PIXELS};
 pub(crate) use stickers::{COLLECT_BYTES, COLLECT_ENABLED, COLLECT_HOUR, COLLECT_MINUTE, COLLECT_REMARK,
     STICKERS_ENABLED, STICKERS_IN_PROMPT, STICKERS_LIST, STICKERS_PROMPT_COUNT, STICKERS_TTL};
 pub(crate) use tools::{tool_enabled, tool_switches};
-pub(crate) use voice::{VOICE_AUTO_READBACK, VOICE_ENABLED, VOICE_MAX_BYTES, VOICE_MAX_HOUR, VOICE_MAX_MINUTE, VOICE_MAX_SECONDS};
+pub(crate) use voice::{
+    CONVERSATION_VOICE_TRANSCRIPTION, VOICE_AUTO_READBACK, VOICE_ENABLED, VOICE_MAX_BYTES,
+    VOICE_MAX_HOUR, VOICE_MAX_MINUTE, VOICE_MAX_SECONDS, VOICE_STT_ENABLED, VOICE_STT_HELPER,
+    VOICE_STT_MAX_BYTES, VOICE_STT_MAX_SECONDS, VOICE_STT_TIMEOUT_MS,
+};
 
 pub(crate) use alerts::{ALERT_HOURLY_CAP, ALERT_KEY_WINDOW, GATEWAY_KIND, GATEWAY_SILENCE_WARN};
 pub(crate) use access::{INTERCEPT_NOTIFY, OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, SECURITY_GROUP};
@@ -93,7 +97,7 @@ pub(super) fn live_batch() -> impl Iterator<Item = &'static Setting> {
 /// Every setting kept per conversation, in the order the per-conversation page lists them. Each falls back to its
 /// global setting (`ConversationSetting::global`), which is in `registry()`.
 pub(crate) fn conversation_registry() -> impl Iterator<Item = &'static ConversationSetting> {
-    model::CONVERSATION.iter()
+    model::CONVERSATION.iter().chain(voice::CONVERSATION.iter())
 }
 
 /// The conversation-scoped setting with key `key`.

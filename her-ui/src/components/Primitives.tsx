@@ -388,6 +388,26 @@ export const SettingField: React.FC<{
             {typeof kind.maxChars === 'number' && <span>最多 {kind.maxChars} 字符</span>}
           </div>
         </div>
+      ) : kind.type === 'loopback origin' ? (
+        <div className="space-y-1">
+          <TextInput
+            id={inputId}
+            type="text"
+            mono
+            disabled={disabled}
+            maxLength={kind.maxChars}
+            invalid={isInvalid}
+            aria-describedby={validationError ? errorId : undefined}
+            value={typeof effective === 'string' ? effective : ''}
+            onChange={(e) => {
+              onDraftChange?.(e.target.value);
+            }}
+            placeholder="http://127.0.0.1:9000（留空则回退至 dependencies.json）"
+          />
+          {typeof kind.maxChars === 'number' && (
+            <div className="text-micro text-fg-muted">最多 {kind.maxChars} 字符</div>
+          )}
+        </div>
       ) : kind.type === 'integer' || kind.type === 'number' || kind.type === 'probability' ? (
         <TextInput
           id={inputId}

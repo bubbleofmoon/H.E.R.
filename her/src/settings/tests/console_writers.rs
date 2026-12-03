@@ -425,6 +425,7 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         json!(["group:1"]),
         json!({"primary": 2_000}),
         json!("https://probe-endpoint.example.test/v1"),
+        json!("http://127.0.0.1:19090"),
     ];
     for setting in crate::settings::registry().filter(|setting| !setting.secret) {
         let (root, context) = settings_fixture("settings direct write refused");

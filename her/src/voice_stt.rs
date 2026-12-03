@@ -1,17 +1,18 @@
-//! Inbound voice transcription (#170): a member's QQ voice record becomes text the model reads, on this host only.
+//! Inbound voice transcription (#170, #252): a member's QQ voice record becomes text the model reads, on this host only.
 //!
-//! A conversation opts in through `voiceTranscription.conversations` in `config.json` (default: none). For such a
-//! conversation, a message whose segment array holds exactly one `record` segment with an http(s) `data.url` is
-//! downloaded through `safe_fetch::fetch_voice` (public pinned addresses, at most two revalidated redirects, the
-//! `maxBytes` cap, SILK v3 magic; the body and header files go to `<data>/voice/transfer` and are removed after each
-//! hop; all hops together end within the download's share of the attempt, `HELPER_RESERVE` before the deadline),
-//! checked as whole SILK v3 framing (every packet holds at least one 20 ms frame, so a packet count above 50 a second
-//! proves a record longer than `maxSeconds` and refuses it) and posted as it is to the local transcription helper at
-//! `voiceTranscription.helper`, which must be a loopback IP origin (`HttpTranscriber::new`). The helper's text is
-//! cleaned (`clean`) and shown as `[语音转文字] <text>` in place of the message's `[语音]` label (`apply`), so it is
-//! stored and filtered by `model_view` like typed text; the activity log keeps `[语音]`. Anything else (not opted in,
-//! no helper, a failure, the deadline, the pause after a helper failure, another transcription running) leaves `[语音]`
-//! and the message goes on.
+//! A conversation opts in through `conversation.voiceTranscription` in the settings store (`true` / `false`),
+//! inheriting global `voiceTranscription.enabled` (default `false`) or legacy `voiceTranscription.conversations` in
+//! `config.json`. For such a conversation, a message whose segment array holds exactly one `record` segment with an
+//! http(s) `data.url` is downloaded through `safe_fetch::fetch_voice` (public pinned addresses, at most two revalidated
+//! redirects, the `maxBytes` cap, SILK v3 magic; the body and header files go to `<data>/voice/transfer` and are removed
+//! after each hop; all hops together end within the download's share of the attempt, `HELPER_RESERVE` before the
+//! deadline), checked as whole SILK v3 framing (every packet holds at least one 20 ms frame, so a packet count above 50
+//! a second proves a record longer than `maxSeconds` and refuses it) and posted as it is to the local transcription
+//! helper at `voiceTranscription.helper` (falling back to `dependencies.json` `"voice"`), which must be a loopback IP
+//! origin (`HttpTranscriber::new`). The helper's text is cleaned (`clean`) and shown as `[语音转文字] <text>` in place
+//! of the message's `[语音]` label (`apply`), so it is stored and filtered by `model_view` like typed text; the activity
+//! log keeps `[语音]`. Anything else (not opted in, no helper, a failure, the deadline, the pause after a helper
+//! failure, another transcription running) leaves `[语音]` and the message goes on.
 //!
 //! Each transcript is kept in `<data>/voice/transcripts.json` under its inbound key for a day, at most `KEEP_MAX`, so
 //! handling the same event again (a replay after a restart) never transcribes it twice. Audio bytes are never logged,
@@ -76,13 +77,11 @@ pub(crate) struct Limits {
     pub(crate) max_seconds: u64,
 }
 
-/// What `voiceTranscription` in `config.json` sets. Every member is optional; without the section nothing is
-/// transcribed.
+/// What `voiceTranscription` in `config.json` / settings store configures. Every member is optional; without opt-in
+/// nothing is transcribed.
 pub(crate) struct Settings {
-    /// `conversations`: the conversation keys (`group:<id>`, `private:<id>`) whose voice is transcribed.
+    /// Legacy `conversations`: the conversation keys (`group:<id>`, `private:<id>`) whose voice is transcribed.
     conversations: Vec<String>,
-    /// `helper`: the helper's origin as written; `HttpTranscriber::new` accepts only a loopback IP origin.
-    helper: Option<String>,
     pub(crate) limits: Limits,
     /// `timeoutMs`: default 8000, clamped to 1000–20000. The whole attempt (download and helper) ends within it.
     pub(crate) timeout: Duration,
@@ -90,30 +89,55 @@ pub(crate) struct Settings {
 
 impl Settings {
     pub(crate) fn from_config(cfg: &Value) -> Self {
-        let section = cfg.get("voiceTranscription");
-        let number = |name: &str, default: u64, low: u64, high: u64| {
-            section.and_then(|s| s.get(name)).and_then(Value::as_u64).map_or(default, |n| n.clamp(low, high))
-        };
-        let conversations = section
-            .and_then(|s| s.get("conversations"))
+        let conversations = cfg
+            .pointer("/voiceTranscription/conversations")
             .and_then(Value::as_array)
             .map(|keys| keys.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
-        let helper = section.and_then(|s| s.get("helper")).and_then(Value::as_str).map(str::to_string);
         Self {
             conversations,
-            helper,
             limits: Limits {
-                max_bytes: number("maxBytes", 1_048_576, 65_536, 4_194_304) as usize,
-                max_seconds: number("maxSeconds", 60, 1, 60),
+                max_bytes: crate::settings::VOICE_STT_MAX_BYTES.integer(cfg) as usize,
+                max_seconds: crate::settings::VOICE_STT_MAX_SECONDS.integer(cfg) as u64,
             },
-            timeout: Duration::from_millis(number("timeoutMs", 8_000, 1_000, 20_000)),
+            timeout: Duration::from_millis(crate::settings::VOICE_STT_TIMEOUT_MS.integer(cfg) as u64),
         }
     }
 
     pub(crate) fn applies_to(&self, key: &str) -> bool {
-        self.conversations.iter().any(|k| k == key)
+        let Some(target) = crate::settings::canonical_conversation(key) else {
+            return false;
+        };
+        self.conversations
+            .iter()
+            .filter_map(|k| crate::settings::canonical_conversation(k))
+            .any(|k| k == target)
     }
+}
+
+/// Whether inbound voice transcription is enabled for `key`: checks per-conversation store override first
+/// (`conversation.voiceTranscription`), then global `voiceTranscription.enabled`, then legacy
+/// `voiceTranscription.conversations` (canonicalized via `canonical_conversation`).
+pub(crate) fn is_opted_in(context: &RuntimeContext, cfg: &Value, key: &str) -> bool {
+    if let Some(Value::Bool(v)) = crate::settings::conversation_value(
+        context,
+        key,
+        crate::settings::CONVERSATION_VOICE_TRANSCRIPTION.key,
+    ) {
+        return v;
+    }
+    if crate::settings::VOICE_STT_ENABLED.switch(cfg) {
+        return true;
+    }
+    Settings::from_config(cfg).applies_to(key)
+}
+
+/// Helper origin: overlaid `voiceTranscription.helper` (if non-empty), else `dependencies.json` `"voice"`.
+fn resolved_helper(context: &RuntimeContext, cfg: &Value) -> Option<String> {
+    crate::settings::VOICE_STT_HELPER
+        .text(cfg)
+        .filter(|origin| !origin.is_empty())
+        .or_else(|| context.dependency_url("voice").map(str::to_string))
 }
 
 /// Why a record has no transcript.
@@ -693,14 +717,14 @@ pub(crate) async fn for_message(
 ) -> Option<String> {
     let root = context.runtime_root().to_path_buf();
     let settings = Settings::from_config(cfg);
-    if !settings.applies_to(key) {
+    if !is_opted_in(context, cfg, key) {
         return None;
     }
     let url = record_url(message)?;
     if let Some(text) = cached(context, inbound_key, crate::parity_clock::now_ms()) {
         return Some(label(&text));
     }
-    let Some(engine) = settings.helper.as_deref().and_then(HttpTranscriber::new) else {
+    let Some(engine) = resolved_helper(context, cfg).as_deref().and_then(HttpTranscriber::new) else {
         settle(context, cfg, Err(Failure::NotConfigured));
         return None;
     };

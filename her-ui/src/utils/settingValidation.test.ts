@@ -295,6 +295,41 @@ describe('validateSettingDraft', () => {
       expect(validateSettingDraft(tzItem, 'Etc/Absent')).not.toBeNull();
     });
   });
+
+  describe('loopback origin', () => {
+    const loopbackItem = makeSetting({
+      key: 'voiceTranscription.helper',
+      kind: { type: 'loopback origin', maxChars: 2048 },
+      default: null,
+    });
+
+    it('accepts unset (null/empty) and bare literal loopback http origins', () => {
+      expect(validateSettingDraft(loopbackItem, null)).toBeNull();
+      expect(validateSettingDraft(loopbackItem, '')).toBeNull();
+      expect(validateSettingDraft(loopbackItem, 'http://127.0.0.1:9000')).toBeNull();
+      expect(validateSettingDraft(loopbackItem, 'http://[::1]:9000')).toBeNull();
+      expect(validateSettingDraft(loopbackItem, 'http://127.8.9.10:8787')).toBeNull();
+    });
+
+    it('rejects hostnames, https, paths, userinfo, query/fragment, missing/zero port, and whitespace', () => {
+      for (const bad of [
+        'http://localhost:9000',
+        'https://127.0.0.1:9000',
+        'http://127.0.0.1:9000/',
+        'http://127.0.0.1:9000/v1',
+        'http://127.0.0.1',
+        'http://127.0.0.1:0',
+        'http://192.168.1.5:9000',
+        'http://user@127.0.0.1:9000',
+        'http://127.0.0.1:9000?a=1',
+        'http://127.0.0.1:9000#frag',
+        ' http://127.0.0.1:9000',
+        '   ',
+      ]) {
+        expect(validateSettingDraft(loopbackItem, bad)).not.toBeNull();
+      }
+    });
+  });
 });
 
 describe('validateAddConversationId', () => {
