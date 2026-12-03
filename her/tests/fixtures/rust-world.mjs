@@ -185,7 +185,7 @@ export async function startRustSide(runRoot, exePath, opts = {}) {
   developmentRoot(path.join(runRoot, 'rust-root'), exePath);
   fs.rmSync(runRoot, { recursive: true, force: true });
   const root = path.join(runRoot, 'rust-root');
-  for (const dir of ['config', 'data']) fs.mkdirSync(path.join(root, dir), { recursive: true });
+  for (const dir of ['config', 'data', 'resources']) fs.mkdirSync(path.join(root, dir), { recursive: true });
   const home = path.join(runRoot, 'rust-home');
   fs.mkdirSync(home, { recursive: true });
   const world = await startFakeWorld({ scenario: scenarioFor(opts) });

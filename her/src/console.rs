@@ -13184,7 +13184,7 @@ pub(super) mod tests {
             b"POST /api/role-mode HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
         );
         rejected(
-            b"POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            b"POST /api/settings/set HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
         );
     }
 

@@ -133,7 +133,7 @@ export async function withFixture(cli, action) {
   try {
     developmentRoot(root, cli);
     for (const dir of [
-      'config', 'data/lifecycle', 'resources/audio',
+      'config', 'data/lifecycle', 'resources/audio', 'user/dsh',
     ]) {
       await fs.mkdir(path.join(root, dir), { recursive: true });
     }
@@ -185,12 +185,12 @@ export async function withFixture(cli, action) {
       format: 1,
       nextId: 3,
       autoPaused: {
-        p2: { paused: true, reason: 'weeklyLimit', detail: 'fixture paused', pausedAt: 1 },
+        p1: { paused: true, reason: 'weeklyLimit', detail: 'fixture paused', pausedAt: 1 },
       },
       suggestions: [
         {
           id: 'ps1',
-          personaId: 'p2',
+          personaId: 'p1',
           personaName: 'Fixture persona v2',
           conversation: GROUP_KEY,
           baseVersion: 2,
@@ -205,7 +205,7 @@ export async function withFixture(cli, action) {
         },
         {
           id: 'ps2',
-          personaId: 'p2',
+          personaId: 'p1',
           personaName: 'Fixture persona v2',
           conversation: GROUP_KEY,
           baseVersion: 2,
