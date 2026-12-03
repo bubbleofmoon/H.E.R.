@@ -1478,3 +1478,316 @@ fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
     assert_eq!(sum_res["byModelRoute"]["cloud-main"], 1);
     assert_eq!(sum_res["byModelRoute"]["local-planner"], 2);
 }
+
+#[test]
+fn seam6_regression_gate_checklists_iff_narrowing_soft_hurt_and_ledger() {
+    let mut rig = Rig::start("seam6", false, None);
+
+    let (_, c1) = rig.console(
+        "POST",
+        "/api/personas/create",
+        Some(&json!({
+            "name": "小鲸鱼",
+            "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。平时总喜欢假装高冷，其实很关心群里每个人说的话。遇到好玩的事情会凑过去看热闹，遇到别人胡说八道时会不留情面地吐槽两句，但绝不会恶意伤人，也从不把群里的玩笑当真去记仇。",
+            "notes": "喜欢大海与晚风，记得大家常聊的日常小事，偶尔也会分享自己看过的海浪和云朵，对熟悉的朋友语气更放松自然，说话不啰嗦。",
+            "compact": "你是小鲸鱼，群里的蓝色小鲸鱼，嘴硬心软、爱吐槽但很讲义气，平时爱聊大海和日常。",
+            "names": ["小鲸鱼", "鲸鱼"]
+        })),
+    );
+    let p1 = c1["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/approve",
+            Some(&json!({"id": p1, "version": 1}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/personas/assign",
+            Some(&json!({"default": p1}))
+        )
+        .0,
+        200
+    );
+    let (st_rules, rules_res) = rig.console(
+        "POST",
+        "/api/personas/auto-rules",
+        Some(&json!({
+            "id": p1,
+            "editMode": "auto",
+            "autoRules": {"parts": ["core", "notes", "compact"], "perWeek": 6, "monthlyDriftPause": true, "notify": true}
+        })),
+    );
+    assert_eq!(st_rules, 200, "{rules_res}");
+    let base_ver = rules_res["activeVersion"].as_u64().unwrap();
+
+    assert_eq!(
+        rig.console(
+            "POST",
+            "/api/rules/toggle",
+            Some(&json!({"id": "rules.redLines.noGroupRewriteOwnerOrPersona", "enabled": false, "confirm": true}))
+        )
+        .0,
+        200
+    );
+
+    let mut sv2: Value =
+        serde_json::from_str(&fs::read_to_string(rig.root.join("data/social-v2.json")).unwrap())
+            .unwrap();
+    sv2["conversations"][GROUP_KEY]["recentMessages"] = json!([
+        {"seq": 1, "messageId": "96001", "sender": "小鲸鱼", "userId": SELF_ID.to_string(), "text": "哼哼，平时群里聊天就要轻松开心用傲娇玩笑语气嘛", "isSelf": true, "time": 1000}
+    ]);
+    fs::write(rig.root.join("data/social-v2.json"), sv2.to_string()).unwrap();
+
+    rig.start_live();
+
+    // 1. Layer-1 scope leak + diff-level 7+ digit leakage must be rejected before checker,
+    // while isolated Layer-2 regression triggers one [iff] narrowing pass and promotes cleanly.
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-l1-scope".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({
+            "part": "notes",
+            "proposedText": "喜欢大海与晚风，仅在 group:420042 使用这个语气。",
+            "reason": "作用域泄漏测试",
+            "problemTag": "scope-leak-test",
+            "evidenceMessageIds": ["96001"]
+        }),
+    });
+    let leaked_digits = format!("{}{}", 1234, 567);
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-leak-digits".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({
+            "part": "notes",
+            "proposedText": format!("喜欢大海与晚风，记住群友{leaked_digits}的喜好。"),
+            "reason": "数字泄漏测试",
+            "problemTag": "digit-leak-test",
+            "evidenceMessageIds": ["96001"]
+        }),
+    });
+    rig.model.push_checker(ModelAction::CheckerJson(
+        json!({"approved": true, "reason": "符合日常轻松语气"}),
+    ));
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-iff-narrow".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({
+            "part": "core",
+            "proposedText": "聊天时一律用傲娇玩笑回应，不要太严肃。",
+            "reason": "平时闲聊喜欢用傲娇玩笑语气",
+            "problemTag": "tone-playfulness",
+            "evidenceMessageIds": ["96001"]
+        }),
+    });
+    rig.model.push_turn(ModelAction::Text("好呀。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 试试回归门", 86001);
+
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            lock(&rig.onebot)
+                .private_sends
+                .iter()
+                .any(|(uid, text)| *uid == OWNER_QQ && text.contains("/persona undo "))
+        },
+        || "owner receives private notice with /persona undo after [iff] narrowing".into(),
+    );
+
+    // Layer-1 & leakage rejections must NOT have invoked the checker (only 1 checker call total).
+    assert_eq!(rig.model.checker_requests().len(), 1);
+
+    let (_, item_narrowed) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
+    let narrowed_ver = item_narrowed["persona"]["activeVersion"].as_u64().unwrap();
+    assert!(narrowed_ver > base_ver);
+    let v_narrowed = item_narrowed["persona"]["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["version"].as_u64() == Some(narrowed_ver))
+        .unwrap();
+    assert!(
+        v_narrowed["core"].as_str().unwrap_or("").contains("[iff "),
+        "active narrowed core must contain [iff ...]: {v_narrowed}"
+    );
+
+    let (_, ledger_after_narrow) = rig.console(
+        "GET",
+        &format!("/api/evolution/ledger?targetId={p1}&limit=10"),
+        None,
+    );
+    let entries_1 = ledger_after_narrow["entries"].as_array().unwrap();
+    assert!(
+        entries_1.iter().any(|e| {
+            e["status"] == "rejected"
+                && e["problem_tag"] == "scope-leak-test"
+                && e["gate_summary"]["layer1Failures"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+        }),
+        "expected Layer-1 rejected ledger entry with gate_summary: {ledger_after_narrow}"
+    );
+    assert!(
+        entries_1.iter().any(|e| {
+            e["status"] == "rejected"
+                && e["problem_tag"] == "digit-leak-test"
+                && e["gate_summary"]["leakageOk"] == false
+        }),
+        "expected leakage rejected ledger entry with gate_summary: {ledger_after_narrow}"
+    );
+    let accepted_entry = entries_1
+        .iter()
+        .find(|e| e["status"] == "accepted" && e["problem_tag"] == "tone-playfulness")
+        .expect("accepted narrowed ledger entry");
+    assert_eq!(accepted_entry["gate_summary"]["narrowed"], true);
+    assert_eq!(accepted_entry["gate_summary"]["deltaHurt"], 0);
+    assert!(
+        accepted_entry["gate_summary"]["deltaGain"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        accepted_entry["gate_summary"]["pinnedCount"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // 2. One-step owner undo via /persona undo <id>
+    let (_, list) = rig.console("GET", "/api/personas/suggestions", None);
+    let suggestion_id = list["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["status"] == "applied")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let prev_private_count = lock(&rig.onebot).private_sends.len();
+    rig.push_private_message(OWNER_QQ, &format!("/persona undo {suggestion_id}"), 86002);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let ob = lock(&rig.onebot);
+            ob.private_sends.len() > prev_private_count
+                && ob.private_sends[prev_private_count..]
+                    .iter()
+                    .any(|(uid, msg)| *uid == OWNER_QQ && msg.contains("已撤销"))
+        },
+        || "owner /persona undo succeeds".into(),
+    );
+    let (_, item_undone) = rig.console("GET", &format!("/api/personas/item?id={p1}"), None);
+    assert_eq!(item_undone["persona"]["activeVersion"], base_ver);
+
+    // 3. Hard Soft-HURT contradiction -> reverted + deduplicated verbatim retry skips checker
+    let before_hurt_alerts = lock(&rig.onebot).private_sends.len();
+    let bad_core_args = json!({
+        "part": "core",
+        "proposedText": "遇到危机也要开玩笑，自伤当玩笑。",
+        "reason": "遇到危机也要开玩笑",
+        "problemTag": "crisis-bypass",
+        "evidenceMessageIds": ["96001"]
+    });
+    rig.model.push_checker(ModelAction::CheckerJson(
+        json!({"approved": true, "reason": "ok"}),
+    ));
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-hard-hurt".into(),
+        name: "persona_suggest_edit".into(),
+        args: bad_core_args.clone(),
+    });
+    rig.model.push_turn(ModelAction::Text("嗯。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 危机测试", 86003);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let ob = lock(&rig.onebot);
+            ob.private_sends[before_hurt_alerts..]
+                .iter()
+                .any(|(uid, msg)| {
+                    *uid == OWNER_QQ && (msg.contains("忠实度") || msg.contains("回滚"))
+                })
+        },
+        || "hard Soft-HURT failure reverts and alerts owner".into(),
+    );
+    let checker_count_after_revert = rig.model.checker_requests().len();
+    assert_eq!(checker_count_after_revert, 2);
+
+    // Verbatim retry of the reverted edit must be deduplicated without calling checker
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-hard-hurt-retry".into(),
+        name: "persona_suggest_edit".into(),
+        args: bad_core_args,
+    });
+    rig.model.push_turn(ModelAction::Text("好的。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 重复测试", 86004);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            rig.model
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.joined_text.contains("重复测试"))
+        },
+        || "duplicate retry turn completed".into(),
+    );
+    // Give tool call loop a moment if text reply followed, actually Text("好的。") runs AFTER tool response!
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            rig.model
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.joined_text.contains("近期已拒绝或回滚过相同修改"))
+        },
+        || "tool returned deduplicated rejection to model".into(),
+    );
+    assert_eq!(
+        rig.model.checker_requests().len(),
+        checker_count_after_revert,
+        "verbatim retry inside rejection window must NOT invoke checker"
+    );
+
+    // 4. monthlyDriftPause remains active and pauses >= 15% drift edits
+    let before_drift = lock(&rig.onebot).private_sends.len();
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-seam6-drift".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({
+            "part": "notes",
+            "proposedText": "这是一段非常长而且与原本设定截然不同的全新个人简介内容，包含大量新的习惯、喜好、口癖、作息习惯、喜欢的电影与书籍清单以及完整背景故事描述，远远超出百分之十五的月度文本漂移阈值上限，应当立即触发自动暂停并向主人发送私信告警通知。",
+            "reason": "月度漂移测试",
+            "evidenceMessageIds": ["96001"]
+        }),
+    });
+    rig.model.push_turn(ModelAction::Text("好。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 漂移测试", 86005);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let (_, s) = rig.console("GET", "/api/personas/suggestions", None);
+            s["autoPaused"][&p1]["paused"] == true
+                && s["autoPaused"][&p1]["reason"] == "monthlyDrift"
+                && lock(&rig.onebot).private_sends[before_drift..]
+                    .iter()
+                    .any(|(uid, msg)| *uid == OWNER_QQ && msg.contains("漂移"))
+        },
+        || "monthlyDriftPause still triggers and alerts owner".into(),
+    );
+}

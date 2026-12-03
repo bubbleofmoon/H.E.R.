@@ -1449,3 +1449,42 @@ fn seam1_negative_drifted_persona_and_scope_leak_fail_verifier() {
     assert!(report.persona_fidelity < 1.0);
     assert!(report.relationship_fidelity < 1.0);
 }
+
+#[test]
+fn seam1_regression_gate_narrowed_persona_preserves_faithfulness() {
+    let corpus = load_default_corpus().expect("load faithfulness corpus");
+    let (persona_name, base_core, compact, names) = load_xiaojingyu_v1();
+    let narrowed_core = format!(
+        "{base_core}\n\n【自我补充】\n[iff 非危机且轻松闲聊时] 聊天时用傲娇玩笑回应（认真或危机场景除外）。"
+    );
+
+    let selected_ids = [
+        "persona_core_private_short_early",
+        "relationship_group_cards_and_mixed_evidence_isolation",
+    ];
+    let mut observations = Vec::new();
+    for (idx, scenario) in corpus
+        .scenarios
+        .iter()
+        .filter(|s| selected_ids.contains(&s.id.as_str()))
+        .enumerate()
+    {
+        let obs = run_e2e_scenario(
+            &corpus,
+            scenario,
+            &persona_name,
+            &narrowed_core,
+            &compact,
+            &names,
+            50_000 + (idx as i64) * 10,
+        );
+        assert!(
+            obs.passed,
+            "narrowed [iff] persona must pass scenario {}: {:?}",
+            scenario.id, obs.failure_reasons
+        );
+        assert_eq!(obs.scope_leaks, 0);
+        observations.push(obs);
+    }
+    assert_eq!(observations.len(), 2);
+}
