@@ -97,7 +97,7 @@ pub(crate) fn identity_core(context: &RuntimeContext, cfg: &Value, key: &str) ->
     }
 }
 
-/// Chat and first-generation prompts: the active persona core; empty in closed-agent.
+/// Chat prompts: the active persona core; empty in closed-agent.
 pub fn identity_hint_v1(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
     identity_core(context, cfg, key).trim_end().to_string()
 }

@@ -98,12 +98,8 @@ impl Active {
         self.control.route()
     }
 
-    fn uses_harness(&self) -> bool {
-        self.control.uses_harness()
-    }
-
-    fn preserve_harness_cap(&self) -> bool {
-        self.control.preserve_harness_cap()
+    fn preserve_harness_cap(&self) {
+        self.control.preserve_harness_cap();
     }
 
     fn admitted_token(&self) -> String {
@@ -359,7 +355,8 @@ impl Hub {
             self.ready.push((key.to_string(), event.reason));
             return;
         }
-        if self.active.get(key).is_some_and(Active::preserve_harness_cap) {
+        if let Some(active) = self.active.get(key) {
+            active.preserve_harness_cap();
             // The worker refuses an expired admission or settles the running harness's cap.
             return;
         }
@@ -927,23 +924,21 @@ impl Hub {
             (events, driver.preempted.take().is_some())
         };
         for event in events { self.route_driver_event(&cfg, &key, event); }
-        let harness = self.active.get(&key).filter(|active| active.uses_harness());
-        if let Some(active) = harness.filter(|_| preempted) {
-            // Invalidate only this turn. Its runner observes the change and remains
-            // attached until any started handler has durably settled.
-            if let Err(error) = active.control.revoke_epoch(&self.context, &key, &active.admitted_token()) {
-                println!("[reserved2] {key} preemption revocation failed: {error}");
-            }
-        } else if preempted {
+        if preempted {
             if let Some(active) = self.active.get(&key) {
-                active.control.cancel("superseded");
-            }
-            match turn_engine::TurnEngine::cancel_with_reason(&self.context, &key, "superseded") {
-                Ok(Some(token)) => {
-                    self.tokens.insert(key.clone(), token);
+                // Invalidate only this turn. Its runner observes the change and remains
+                // attached until any started handler has durably settled.
+                if let Err(error) = active.control.revoke_epoch(&self.context, &key, &active.admitted_token()) {
+                    println!("[reserved2] {key} preemption revocation failed: {error}");
                 }
-                Ok(None) => {}
-                Err(error) => println!("[reserved2] {key} preemption cancellation failed: {error}"),
+            } else {
+                match turn_engine::TurnEngine::cancel_with_reason(&self.context, &key, "superseded") {
+                    Ok(Some(token)) => {
+                        self.tokens.insert(key.clone(), token);
+                    }
+                    Ok(None) => {}
+                    Err(error) => println!("[reserved2] {key} preemption cancellation failed: {error}"),
+                }
             }
         }
 

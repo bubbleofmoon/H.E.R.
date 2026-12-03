@@ -71,7 +71,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
                     type="button"
                     aria-current={active ? 'page' : undefined}
                     onClick={() => navigate(item.id)}
-                    className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-compact transition-colors ${
+                    className={`flex w-full items-center gap-2 rounded-md border border-transparent px-2 py-1.5 text-compact transition-colors ${
                       active
                         ? 'bg-accent-soft font-semibold text-accent-fg'
                         : 'text-fg-secondary hover:bg-hover hover:text-fg'

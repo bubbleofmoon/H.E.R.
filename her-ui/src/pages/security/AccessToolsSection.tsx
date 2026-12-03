@@ -383,7 +383,7 @@ export const AccessToolsSection: React.FC<AccessToolsSectionProps> = ({
           subtitle="立即吊销所有历史浏览器会话并要求重新登录，且不可通过审计撤销"
         />
         <div className="space-y-3 p-4">
-          <Callout tone="danger" role="status" compact>
+          <Callout tone="danger" compact>
             请勿在不具备备用接入手段时误触此按钮；若留空输入框，后端将自动生成高熵新令牌并写入凭据存储。
           </Callout>
 

@@ -12,7 +12,7 @@ const SOURCE_RULES = [
   {
     rule: 'hardcoded-bw',
     pattern:
-      /(?<![a-z0-9-])(?:bg|border|text)-(?:black|white)(?:\/(?:\d+|\[[^\]]+\]))?(?![a-z0-9-])/,
+      /(?<![a-z0-9-])(?:bg|border|text|ring|fill|stroke|divide)-(?:black|white)(?:\/(?:\d+|\[[^\]]+\]))?(?![a-z0-9-])/,
     message: (match) =>
       `Hardcoded black/white utility "${match}" is forbidden; use bg-scrim, bg-surface, or text-fg-* tokens.`,
   },
@@ -42,8 +42,8 @@ const SOURCE_RULES = [
   },
   {
     rule: 'focus-outline-none',
-    pattern: /(?<![a-z0-9-])focus:outline-none(?![a-z0-9-])/,
-    message: () => 'focus:outline-none is forbidden; rely on global :focus-visible styles.',
+    pattern: /(?<![a-z0-9-])(?:(?:focus|focus-visible):)?outline-none(?![a-z0-9-])/,
+    message: (match) => `${match} is forbidden; rely on global :focus-visible styles.`,
   },
 ];
 
@@ -85,7 +85,7 @@ const LEGACY_CSS_VARS = [
 ];
 
 const LEGACY_CSS_VAR_REGEX = new RegExp(
-  `(?<![a-z0-9-])(?:${LEGACY_CSS_VARS.join('|')})\\s*:`,
+  `(?<![a-z0-9-])(?:${LEGACY_CSS_VARS.join('|')})(?=\\s*[:),])`,
 );
 
 const RETIRED_CSS_ALWAYS_REGEX =
@@ -191,7 +191,7 @@ export function checkCssContent(content, filePath) {
 
     const varRegex = new RegExp(LEGACY_CSS_VAR_REGEX.source, 'g');
     for (const hit of lineText.matchAll(varRegex)) {
-      const match = hit[0].replace(/\s*:$/, '');
+      const match = hit[0];
       violations.push({
         file: normalizedPath,
         line,
@@ -234,7 +234,7 @@ export function checkCssContent(content, filePath) {
   return violations;
 }
 
-function collectSourceFiles(srcDir, excludedTestDir) {
+function collectFiles(srcDir, excludedTestDir, matcher) {
   const results = [];
   if (!fs.existsSync(srcDir)) return results;
 
@@ -250,7 +250,7 @@ function collectSourceFiles(srcDir, excludedTestDir) {
         continue;
       }
       if (!entry.isFile()) continue;
-      if (/\.(ts|tsx)$/.test(entry.name) && !/\.test\.(ts|tsx)$/.test(entry.name)) {
+      if (matcher(entry.name)) {
         results.push(fullPath);
       }
     }
@@ -265,16 +265,24 @@ export function checkDesignTokens(rootDir) {
   const srcDir = path.join(rootDir, 'src');
   const excludedTestDir = path.join(srcDir, 'test');
 
-  for (const filePath of collectSourceFiles(srcDir, excludedTestDir)) {
+  for (const filePath of collectFiles(
+    srcDir,
+    excludedTestDir,
+    (name) => /\.(ts|tsx)$/.test(name) && !/\.test\.(ts|tsx)$/.test(name),
+  )) {
     const relPath = path.relative(rootDir, filePath);
     const content = fs.readFileSync(filePath, 'utf8');
     violations.push(...checkSourceContent(content, relPath));
   }
 
-  const indexCssPath = path.join(srcDir, 'index.css');
-  if (fs.existsSync(indexCssPath)) {
-    const content = fs.readFileSync(indexCssPath, 'utf8');
-    violations.push(...checkCssContent(content, 'src/index.css'));
+  for (const cssPath of collectFiles(
+    srcDir,
+    excludedTestDir,
+    (name) => name.endsWith('.css'),
+  )) {
+    const relPath = normalizeDisplayPath(path.relative(rootDir, cssPath));
+    const content = fs.readFileSync(cssPath, 'utf8');
+    violations.push(...checkCssContent(content, relPath));
   }
 
   const indexHtmlPath = path.join(rootDir, 'index.html');

@@ -59,7 +59,7 @@ function parseThemeBlock(css: string, selectorPattern: RegExp): ThemeTokens {
 function relativeLuminance(hex: string): number {
   const channels = [1, 3, 5].map((offset) => {
     const channel = parseInt(hex.slice(offset, offset + 2), 16) / 255;
-    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
   });
   return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
 }
@@ -108,6 +108,12 @@ const DS_CONTRAST_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['--ds-fg-on-accent', '--ds-accent-solid-hover'],
   ['--ds-fg-on-danger', '--ds-danger-solid'],
   ['--ds-fg-on-danger', '--ds-danger-solid-hover'],
+  ['--ds-fg', '--ds-accent-soft'],
+  ['--ds-fg', '--ds-success-soft'],
+  ['--ds-fg', '--ds-warn-soft'],
+  ['--ds-fg', '--ds-danger-soft'],
+  ['--ds-fg-secondary', '--ds-danger-soft'],
+  ['--ds-fg-muted', '--ds-danger-soft'],
 ];
 
 describe('theme WCAG 2.1 AA token contrast', () => {

@@ -101,7 +101,9 @@ fn route_with_api(
         }
     } else if path == "/api/schedule/lifecycle" {
         match method {
-            "POST" => caller.gate().and_then(|_authority| {
+            "POST" => caller.gate().and_then(|authority| {
+                // Verify the config gate first, then drop it before opening TaskStore or waiting on lifecycle.lock.
+                drop(authority);
                 let api = resolve_api(context, cfg, api_override)?;
                 set_lifecycle(&api, &req.body)
             }),

@@ -89,7 +89,7 @@ pub(crate) fn retired_cli_pin(cfg: &Value, conversation: &str) -> Option<String>
         .and_then(|sessions| sessions.get(conversation))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty() && !matches!(*id, "dsh" | "harness"))
     {
         return Some(format!(
             "legacy CLI backend \"{id}\" is retired; remove backends.sessions[\"{conversation}\"] to run on Harness"
@@ -235,19 +235,10 @@ impl TurnControl {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).route = route;
     }
 
-    pub(crate) fn uses_harness(&self) -> bool {
-        let _ = self.route();
-        true
-    }
-
-    pub(crate) fn preserve_harness_cap(&self) -> bool {
+    pub(crate) fn preserve_harness_cap(&self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match state.route {
-            TurnRoute::PendingHarness => {
-                state.route = TurnRoute::ExpiredBeforeAdmission;
-                true
-            }
-            TurnRoute::Harness | TurnRoute::ExpiredBeforeAdmission => true,
+        if matches!(state.route, TurnRoute::PendingHarness) {
+            state.route = TurnRoute::ExpiredBeforeAdmission;
         }
     }
 
@@ -5492,6 +5483,10 @@ mod tests {
                    "backends": {"default": "harness"}}),
             json!({"consoleToken": "fixture-token", "ownerQQ": 8808, "allow": {"groups": [42]},
                    "backends": {"default": "   "}}),
+            json!({"consoleToken": "fixture-token", "ownerQQ": 8808, "allow": {"groups": [42]},
+                   "backends": {"sessions": {"group:42": "harness"}}}),
+            json!({"consoleToken": "fixture-token", "ownerQQ": 8808, "allow": {"groups": [42]},
+                   "backends": {"sessions": {"group:42": "dsh"}}}),
         ] {
             for mode in [Mode::Reserved2, Mode::Chat, Mode::ClosedAgent] {
                 assert_eq!(

@@ -265,28 +265,11 @@ pub(crate) fn acquire_config_gate(context: &RuntimeContext) -> Result<Option<Gat
 // ── JS scalar / key / policy normalization & authority predicates ────────────────────────────────
 
 pub(crate) fn is_js_trim_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0009}'
-            | '\u{000a}'
-            | '\u{000b}'
-            | '\u{000c}'
-            | '\u{000d}'
-            | '\u{0020}'
-            | '\u{00a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-            | '\u{feff}'
-    )
+    crate::text_util::js_is_space(ch)
 }
 
 pub(crate) fn js_trim(value: &str) -> &str {
-    value.trim_matches(is_js_trim_char)
+    crate::text_util::js_trim(value)
 }
 
 pub(crate) fn js_string(value: &Value) -> String {

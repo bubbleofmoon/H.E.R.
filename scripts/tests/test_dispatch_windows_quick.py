@@ -173,6 +173,55 @@ class DispatchWindowsQuickTests(unittest.TestCase):
             rc = mod.dispatch_and_wait(specs, ref="her/demo", runner=runner_wait_fail, sleep=lambda _: None)
         self.assertEqual(rc, 3)
 
+    def test_transient_dispatch_error_retries_with_backoff_and_stops_on_exhaustion(self):
+        mod = load_module()
+        specs = [mod.DispatchSpec("windows", "unit", "win-1")]
+
+        attempts = 0
+        sleeps: list[float] = []
+
+        def flaky_runner(cmd, _cwd):
+            nonlocal attempts
+            if cmd[0] == "gh":
+                attempts += 1
+                if attempts == 1:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stderr='Get "https://api.github.com/repos/example/repo/actions/workflows/quick.yml": net/http: TLS handshake timeout',
+                    )
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="https://github.com/bubbleofmoon/H.E.R./actions/runs/67890\n",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="CI success\n")
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = mod.dispatch_and_wait(specs, ref="her/demo", runner=flaky_runner, sleep=sleeps.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(sleeps, [2.0])
+        self.assertIn("run=67890", out.getvalue())
+
+        exhaust_attempts = 0
+        exhaust_sleeps: list[float] = []
+
+        def always_503(cmd, _cwd):
+            nonlocal exhaust_attempts
+            exhaust_attempts += 1
+            return subprocess.CompletedProcess(cmd, 1, stderr="HTTP 503 Service Unavailable")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = mod.dispatch_and_wait(specs, ref="her/demo", runner=always_503, sleep=exhaust_sleeps.append)
+        self.assertEqual(rc, 1)
+        self.assertEqual(exhaust_attempts, 3)
+        self.assertEqual(exhaust_sleeps, [2.0, 4.0])
+        self.assertIn("failed to dispatch win-1", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1018,10 +1018,16 @@ fn role_management_dispatch_body(req: &Request) -> Result<Option<String>, (u16, 
 /// 文案一旦两份，改一边忘另一边就是必然。
 #[cfg(test)]
 fn handle_prompt(context: &RuntimeContext, cfg: &Value, key: &str) -> Value {
-    handle_prompt_for(context, cfg, key, false)
+    handle_prompt_for(context, cfg, key, false, current_mode_for(context).ok())
 }
 
-fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model: bool) -> Value {
+fn handle_prompt_for(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    for_model: bool,
+    mode: Option<crate::config::Mode>,
+) -> Value {
     let model_view = for_model.then(|| crate::model_view::with_blacklist(context, cfg));
     let doc = ConversationState::for_runtime(context)
         .read_optional_document()
@@ -1050,7 +1056,6 @@ fn handle_prompt_for(context: &RuntimeContext, cfg: &Value, key: &str, for_model
         None => nick,
     };
     let none_if_empty = |text: String| if text.is_empty() { Value::Null } else { json!(text) };
-    let mode = current_mode_for(context).ok();
 
     let wc = conv.wake_config_value();
     let wake_safety = social_state_summary_for_doc(&doc, key, key)
@@ -8386,10 +8391,20 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                     json!({ "ok": false, "error": message }).to_string(),
                 );
             }
+            let mode = match current_mode_for(context) {
+                Ok(mode) => Some(mode),
+                Err((code, message)) => {
+                    return (
+                        code,
+                        "application/json; charset=utf-8".to_string(),
+                        json!({ "ok": false, "error": message }).to_string(),
+                    );
+                }
+            };
             (
                 200,
                 "application/json; charset=utf-8".to_string(),
-                handle_prompt_for(context, cfg, &key, agent_token.is_some()).to_string(),
+                handle_prompt_for(context, cfg, &key, agent_token.is_some(), mode).to_string(),
             )
         }
         ("GET", "/api/socialV2/activity") => match handle_activity(context) {
@@ -22258,6 +22273,17 @@ pub(super) mod tests {
         assert!(
             err.contains("reserved") && err.contains("reserved2"),
             "GET /api/status must return migration diagnostic: {resp}"
+        );
+
+        let (st, resp) = admin_request(&context, "GET", "/api/socialV2/prompt?key=private:7001", None);
+        assert_eq!(
+            st, 500,
+            "GET /api/socialV2/prompt with retired mode.json must fail closed: {resp}"
+        );
+        let err = resp["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("reserved") && err.contains("reserved2"),
+            "GET /api/socialV2/prompt must return migration diagnostic: {resp}"
         );
     }
 

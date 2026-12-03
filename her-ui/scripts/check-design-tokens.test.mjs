@@ -60,13 +60,13 @@ describe('checkSourceContent', () => {
     const bad = [
       '<div className="bg-black/50 text-white" />',
       '<div className="bg-white/80 bg-white border-white/10 border-black" />',
-      '<div className="bg-black/[0.5] bg-white/[0.5]" />',
+      '<div className="bg-black/[0.5] bg-white/[0.5] ring-white fill-black stroke-white/50 divide-black" />',
     ].join('\n');
     const violations = checkSourceContent(bad, 'src/components/Backdrop.tsx');
     const bw = violations.filter((v) => v.rule === 'hardcoded-bw');
-    expect(bw).toHaveLength(8);
+    expect(bw).toHaveLength(12);
     expect(bw.map((v) => v.match)).toEqual(
-      expect.arrayContaining(['bg-black/[0.5]', 'bg-white/[0.5]']),
+      expect.arrayContaining(['bg-black/[0.5]', 'bg-white/[0.5]', 'ring-white', 'fill-black', 'stroke-white/50', 'divide-black']),
     );
   });
 
@@ -105,16 +105,10 @@ describe('checkSourceContent', () => {
     expect(retired.map((v) => v.match)).not.toContain('border-strong');
   });
 
-  it('flags focus:outline-none (focus-outline-none)', () => {
-    const bad = '<button className="focus:outline-none" />';
+  it('flags outline-none, focus:outline-none, and focus-visible:outline-none (focus-outline-none)', () => {
+    const bad = '<button className="focus:outline-none outline-none focus-visible:outline-none" />';
     const violations = checkSourceContent(bad, 'src/components/Button.tsx');
-    expect(violations).toEqual([
-      expect.objectContaining({
-        file: 'src/components/Button.tsx',
-        line: 1,
-        rule: 'focus-outline-none',
-      }),
-    ]);
+    expect(violations.filter((v) => v.rule === 'focus-outline-none')).toHaveLength(3);
   });
 
   it('flags inline style JSX attributes (inline-style)', () => {
@@ -218,14 +212,14 @@ describe('checkCssContent', () => {
       '--danger-soft',
       '--danger-solid',
     ];
-    const badCss = `:root {\n${legacyVars.map((name) => `  ${name}: #000000;`).join('\n')}\n}`;
+    const badCss = `:root {\n${legacyVars.map((name) => `  ${name}: #000000;`).join('\n')}\n}\n.ref { color: var(--bg-canvas); border-color: var(--border-strong, #fff); }`;
     const violations = checkCssContent(badCss, 'src/index.css');
-    expect(violations.filter((v) => v.rule === 'legacy-css-var')).toHaveLength(legacyVars.length);
+    expect(violations.filter((v) => v.rule === 'legacy-css-var')).toHaveLength(legacyVars.length + 2);
   });
 });
 
 describe('checkDesignTokens', () => {
-  it('scans src/**/*.{ts,tsx} (excluding test files), src/index.css, and index.html', () => {
+  it('scans src/**/*.{ts,tsx,css} (excluding test files) and index.html', () => {
     const root = createTempUiRoot();
     fs.mkdirSync(path.join(root, 'src', 'pages'), { recursive: true });
     fs.mkdirSync(path.join(root, 'src', 'test'), { recursive: true });
@@ -259,11 +253,16 @@ describe('checkDesignTokens', () => {
     expect(checkDesignTokens(root)).toEqual({ violations: [] });
 
     fs.writeFileSync(
+      path.join(root, 'src', 'pages', 'extra.css'),
+      '.bad { color: var(--text-primary); }\n',
+      'utf8',
+    );
+    fs.writeFileSync(
       path.join(root, 'index.html'),
       '<!doctype html><html><body style="margin:0" class="selection:bg-blue-600/15"></body></html>\n',
       'utf8',
     );
     const result = checkDesignTokens(root);
-    expect(result.violations.map((v) => v.rule).sort()).toEqual(['inline-style', 'raw-palette']);
+    expect(result.violations.map((v) => v.rule).sort()).toEqual(['inline-style', 'legacy-css-var', 'raw-palette']);
   });
 });

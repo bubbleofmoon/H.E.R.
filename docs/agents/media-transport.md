@@ -34,4 +34,4 @@ Read for model media acquisition, normalization, self-avatar fetch, stickers, vo
 
 ## Crate contracts
 
-Reserved2 auto-replies normalize pre-split; text tools and reserved2 CLI replies share canonical face normalization, repeat/cap admission and durable outbox accounting pre-hold (`docs/agents/prompts-modes.md`). Harness QQ tools share MCP/console handlers and retain uncertain-delivery classification. CLI relay requires authenticated companion console (1s connect+write, 300s held total, no direct fallback); chat confirmation-append failure retains known delivery count, surfaces persistence failure, and stops later parts.
+Reserved2 auto-replies and text tools share canonical face normalization, repeat/cap admission, and durable outbox accounting pre-hold (`docs/agents/prompts-modes.md`). Harness QQ tools share MCP/console handlers and retain uncertain-delivery classification; chat confirmation-append failure retains known delivery count, surfaces persistence failure, and stops later parts.
