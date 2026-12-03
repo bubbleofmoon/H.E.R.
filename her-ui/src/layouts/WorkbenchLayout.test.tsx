@@ -40,7 +40,7 @@ describe('WorkbenchLayout sidebar aria-current', () => {
     window.history.replaceState(null, '', '/');
   });
 
-  it('sets aria-current="page" on the active nav link and updates across navigation including legacy', async () => {
+  it('sets aria-current="page" on the active nav link and updates across navigation', async () => {
     stubConsoleFetch();
     const user = userEvent.setup();
 
@@ -61,14 +61,6 @@ describe('WorkbenchLayout sidebar aria-current', () => {
     await user.click(conversationsBtn);
     expect(conversationsBtn).toHaveAttribute('aria-current', 'page');
     expect(overviewBtn).not.toHaveAttribute('aria-current');
-
-    await user.click(screen.getByRole('button', { name: /旧版/ }));
-    const legacyBtn = screen.getByRole('button', { name: /旧版工具隔离区/ });
-    expect(legacyBtn).not.toHaveAttribute('aria-current');
-
-    await user.click(legacyBtn);
-    expect(legacyBtn).toHaveAttribute('aria-current', 'page');
-    expect(conversationsBtn).not.toHaveAttribute('aria-current');
   });
 
   it('uses z-nav, bg-scrim, shadow-overlay, IconButton controls, and zero legacy tokens or sub-11px text', async () => {

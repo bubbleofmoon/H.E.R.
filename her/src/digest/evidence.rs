@@ -44,8 +44,12 @@ pub(super) struct Batch {
     pub evidence_messages: Vec<EvidenceMessage>,
 }
 
-pub(super) fn space(context: &RuntimeContext) -> &'static str {
-    if crate::social_state::mode(context) == crate::config::Mode::Reserved2 { "msg" } else { "inbound" }
+pub(super) fn space(context: &RuntimeContext) -> Result<&'static str, String> {
+    match crate::social_state::mode_checked(context) {
+        Ok(crate::config::Mode::Reserved2) => Ok("msg"),
+        Ok(_) => Ok("inbound"),
+        Err(error) => Err(error.into_http().1),
+    }
 }
 
 pub(super) fn conversations(context: &RuntimeContext) -> Result<Vec<String>, String> {

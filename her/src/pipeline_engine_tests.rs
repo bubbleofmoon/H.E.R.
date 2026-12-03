@@ -107,7 +107,6 @@ async fn seam_chat_turn_runs_on_the_scripted_adapter() {
                 ack: None,
                 before_turn: None,
             },
-            cli_provider: None,
         })
         .await;
     assert!(outcome.is_completed(), "the chat turn must run on the scripted adapter: {outcome:?}");
@@ -134,39 +133,10 @@ async fn seam_closed_agent_turn_runs_on_the_scripted_adapter() {
                 ack: None,
                 before_turn: None,
             },
-            cli_provider: None,
         })
         .await;
     assert!(outcome.is_completed(), "the closed-agent turn must run on the scripted adapter: {outcome:?}");
     runtime.assert_scripted_turn(&script, "private:8808", "hello seam owner", "scripted");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn seam_reserved_turn_runs_on_the_scripted_adapter() {
-    let runtime = SeamRuntime::new("seam-reserved", "reserved", true, SeamRuntime::scripted_config());
-    let script = crate::turn_engine::Script::answering("[SILENT]");
-    let engine = runtime.scripted(&script);
-    let authority = crate::reserved::authority_for_test(&runtime.context, "group:42").unwrap();
-    let outcome = engine
-        .run(crate::turn_engine::TurnRequest {
-            key: "group:42".into(),
-            reason: "reserved".into(),
-            inbound: vec![],
-            prompt_refs: vec![],
-            cfg: runtime.cfg(),
-            control: crate::turn_engine::TurnControl::default_harness(),
-            payload: crate::turn_engine::TurnPayload::Reserved {
-                prompt: "hello seam reserved".into(),
-                media: vec![],
-                silent: false,
-                authority,
-                retries_remaining: true,
-            },
-            cli_provider: None,
-        })
-        .await;
-    assert!(outcome.is_completed(), "the reserved turn must run on the scripted adapter: {outcome:?}");
-    runtime.assert_scripted_turn(&script, "group:42", "hello seam reserved", "scripted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -184,15 +154,12 @@ async fn seam_reserved2_turn_runs_on_the_scripted_adapter() {
             control: crate::turn_engine::TurnControl::default_harness(),
             payload: crate::turn_engine::TurnPayload::Reserved2 {
                 harness_prompt: "hello seam reserved2".into(),
-                cli_prompt: "cli fixture prompt".into(),
-                cli_prompt_refs: vec![],
                 self_identity: None,
                 dispatch_token: None,
                 dispatch_deadline: None,
                 dispatch_wake: None,
                 retries_remaining: None,
             },
-            cli_provider: None,
         })
         .await;
     assert!(
@@ -206,7 +173,7 @@ async fn seam_reserved2_turn_runs_on_the_scripted_adapter() {
 }
 
 #[tokio::test]
-async fn ticket159_reserved2_uses_the_cli_pin_added_while_waiting_for_admission() {
+async fn ticket159_reserved2_fails_closed_on_cli_pin_added_while_waiting_for_admission() {
     cli_pin_added_at_admission(false).await;
 }
 
@@ -235,15 +202,12 @@ async fn cli_pin_added_at_admission(expire: bool) {
         control: control.clone(),
         payload: crate::turn_engine::TurnPayload::Reserved2 {
             harness_prompt: "unused DSH wake".into(),
-            cli_prompt: "fixture CLI wake".into(),
-            cli_prompt_refs: vec![],
             self_identity: None,
             dispatch_token: Some(token),
             dispatch_deadline: expire.then_some(deadline),
             dispatch_wake: None,
             retries_remaining: None,
         },
-        cli_provider: None,
     });
     tokio::pin!(wake);
     tokio::select! { biased;
@@ -261,9 +225,7 @@ async fn cli_pin_added_at_admission(expire: bool) {
     drop(gate);
 
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), &mut wake).await.unwrap();
-    let trials = std::fs::read_to_string(runtime.root.join("data/logs/opencode-trial.jsonl")).unwrap_or_default();
     if expire {
-        assert!(trials.is_empty(), "an expired admission must not start the pinned CLI");
         assert!(matches!(outcome.disposition, crate::turn_engine::TurnDisposition::ExpiredBeforeAdmission), "{outcome:?}");
         assert!(control.route() == crate::turn_engine::TurnRoute::ExpiredBeforeAdmission);
         assert!(runtime.turns().is_empty());
@@ -272,11 +234,17 @@ async fn cli_pin_added_at_admission(expire: bool) {
         drop(gate);
         return;
     }
-    assert!(trials.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .any(|row| row["key"] == key && row["backend"] == "missing-fixture-cli"),
-        "the wake must dispatch the CLI pin selected after the gate opens: {outcome:?}");
-    assert!(!outcome.is_completed(), "the fixture's CLI backend does not exist: {outcome:?}");
-    assert!(control.route() == crate::turn_engine::TurnRoute::Cli, "hub settlement must use the admitted CLI route");
+    assert!(
+        matches!(
+            outcome.disposition,
+            crate::turn_engine::TurnDisposition::Failed {
+                attribution: crate::turn_engine::FailureAttribution::BridgeFailure { ref message },
+                unsubmitted: true,
+                ..
+            } if message.contains("retired") && message.contains("missing-fixture-cli")
+        ),
+        "late CLI pin must fail closed without falling back to Harness: {outcome:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -335,7 +303,6 @@ async fn seam_harness_turn_builds_and_runs_without_a_dsh_credential() {
                 ack: None,
                 before_turn: None,
             },
-            cli_provider: None,
         })
         .await;
     let request = server.join().unwrap();
@@ -465,7 +432,6 @@ async fn ticket164_harness_chat_turn_sends_the_acquired_image_with_the_voice_lab
                 ack: None,
                 before_turn: None,
             },
-            cli_provider: None,
         })
         .await;
     let request = server.join().unwrap();

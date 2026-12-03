@@ -1,24 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  ChevronDown,
-  ChevronRight,
-  Eye,
-  FileText,
-  RefreshCw,
-  RotateCcw,
-} from 'lucide-react';
-import {
-  SimPromptBackupItem,
-  SimPromptPreset,
-  SimPromptResponse,
-  SocialV2PromptPreview,
-  fetchSimPrompt,
-  fetchSimPromptBackups,
-  fetchSocialV2Prompt,
-  restoreSimPrompt,
-  saveSimPrompt,
-} from '../../api/her';
+import { ChevronDown, ChevronRight, Eye, RefreshCw } from 'lucide-react';
+import { SocialV2PromptPreview, fetchSocialV2Prompt } from '../../api/her';
 import {
   Badge,
   Button,
@@ -27,33 +9,13 @@ import {
   CardHeader,
   Select,
   SettingField,
-  Textarea,
 } from '../../components/Primitives';
 import { useConsole } from '../../stores/consoleStore';
-import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
-import {
-  unicodeScalarLength,
-  useSettingsDrafts,
-  utf8ByteLength,
-} from '../../utils/herHelpers';
-
-const MAX_PROMPT_BYTES = 128 * 1024;
+import { formatErrorMessage } from '../../utils/format';
+import { useSettingsDrafts } from '../../utils/herHelpers';
 
 export const SimPromptTab: React.FC = () => {
-  const { settings, conversations, globalMode, openConfirm, pushToast, setDirtyEntry } =
-    useConsole();
-
-  const [preset, setPreset] = useState<SimPromptPreset>('qq-chat-v2');
-  const [loadedPreset, setLoadedPreset] = useState<SimPromptPreset | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const [promptData, setPromptData] = useState<SimPromptResponse | null>(null);
-  const [savedContent, setSavedContent] = useState('');
-  const [draftContent, setDraftContent] = useState('');
-  const [backups, setBackups] = useState<SimPromptBackupItem[]>([]);
-  const [backupsError, setBackupsError] = useState<string | null>(null);
+  const { settings, conversations, globalMode } = useConsole();
 
   // Effective prompt preview
   const [manualPreviewKey, setManualPreviewKey] = useState('');
@@ -68,23 +30,14 @@ export const SimPromptTab: React.FC = () => {
   });
 
   const mountedRef = useRef(true);
-  const activePresetRef = useRef<SimPromptPreset>('qq-chat-v2');
-  const loadGenRef = useRef(0);
-  const backupGenRef = useRef(0);
   const previewGenRef = useRef(0);
-  const savingAllRef = useRef(false);
-
-  useEffect(() => {
-    activePresetRef.current = preset;
-  }, [preset]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      setDirtyEntry(null);
     };
-  }, [setDirtyEntry]);
+  }, []);
 
   const promptSettings = useMemo(
     () => settings.filter((s) => s.group === 'prompt text' || s.key.startsWith('prompt.')),
@@ -93,88 +46,9 @@ export const SimPromptTab: React.FC = () => {
 
   const {
     drafts: settingDrafts,
-    dirtyKeys: dirtySettingKeys,
-    hasValidationErrors: hasSettingValidationErrors,
     setDraft: setSettingDraft,
-    discardAll: discardSettings,
-    saveAll: saveSettings,
     handleReset: handleResetPromptSetting,
-  } = useSettingsDrafts(promptSettings, '模式/行为提示词', { manageDirtyBar: false });
-
-  const promptAligned = loadedPreset === preset && promptData !== null;
-  const isPromptDirty = promptAligned && draftContent !== savedContent;
-
-  const charCount = useMemo(() => unicodeScalarLength(draftContent.trim()), [draftContent]);
-  const byteCount = useMemo(
-    () => utf8ByteLength(draftContent.replace(/\r\n/g, '\n').replace(/\n+$/, '')),
-    [draftContent],
-  );
-
-  const loadBackups = useCallback(async (targetPreset: SimPromptPreset) => {
-    const gen = ++backupGenRef.current;
-    setBackupsError(null);
-    try {
-      const bakRes = await fetchSimPromptBackups(targetPreset);
-      if (!mountedRef.current || gen !== backupGenRef.current || activePresetRef.current !== targetPreset) {
-        return;
-      }
-      setBackups(bakRes.backups ?? []);
-    } catch (err) {
-      if (!mountedRef.current || gen !== backupGenRef.current || activePresetRef.current !== targetPreset) {
-        return;
-      }
-      setBackups([]);
-      setBackupsError(formatErrorMessage(err, '读取提示词备份列表失败'));
-    }
-  }, []);
-
-  const loadPreset = useCallback(
-    async (targetPreset: SimPromptPreset) => {
-      const gen = ++loadGenRef.current;
-      backupGenRef.current += 1;
-      setLoading(true);
-      setError(null);
-      setLoadedPreset(null);
-      setPromptData(null);
-      setSavedContent('');
-      setDraftContent('');
-      setBackups([]);
-      setBackupsError(null);
-      try {
-        const res = await fetchSimPrompt(targetPreset);
-        if (!mountedRef.current || gen !== loadGenRef.current || activePresetRef.current !== targetPreset) {
-          return;
-        }
-        setPromptData(res);
-        setLoadedPreset(targetPreset);
-        setSavedContent(res.content);
-        setDraftContent(res.content);
-      } catch (err) {
-        if (!mountedRef.current || gen !== loadGenRef.current || activePresetRef.current !== targetPreset) {
-          return;
-        }
-        setError(formatErrorMessage(err, '加载仿真提示词失败'));
-      } finally {
-        if (mountedRef.current && gen === loadGenRef.current) {
-          setLoading(false);
-        }
-      }
-      void loadBackups(targetPreset);
-    },
-    [loadBackups],
-  );
-
-  useEffect(() => {
-    let cancelled = false;
-    void Promise.resolve().then(() => {
-      if (!cancelled) {
-        void loadPreset(preset);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [preset, loadPreset]);
+  } = useSettingsDrafts(promptSettings, '模式/行为提示词');
 
   const loadPreview = useCallback(async (key: string) => {
     const trimmed = key.trim();
@@ -206,7 +80,7 @@ export const SimPromptTab: React.FC = () => {
     const isOwnerPrivate = Boolean(ownerStr && previewData.key === `private:${ownerStr}`);
 
     let settingKey: string | null = null;
-    if (globalMode === 'chat' || globalMode === 'reserved') {
+    if (globalMode === 'chat') {
       settingKey = isOwnerPrivate ? 'prompt.mode.ownerPrivate' : 'prompt.mode.chat';
     } else if (globalMode === 'reserved2' || globalMode === 'simulation') {
       settingKey = isOwnerPrivate ? 'prompt.mode.reserved2Owner' : 'prompt.mode.reserved2';
@@ -233,304 +107,12 @@ export const SimPromptTab: React.FC = () => {
     };
   }, [previewData, settings, globalMode, settingDrafts]);
 
-  const handleSaveAll = useCallback(async () => {
-    if (savingAllRef.current) return;
-    if (isPromptDirty) {
-      if (!promptAligned) {
-        pushToast('当前预设尚未加载完成，请稍后再保存', 'warn');
-        return;
-      }
-      if (!draftContent.trim()) {
-        pushToast('请填写预设正文', 'warn');
-        return;
-      }
-      if (byteCount > MAX_PROMPT_BYTES) {
-        pushToast('仿真提示词 UTF-8 体积不能超过 128 KiB', 'warn');
-        return;
-      }
-    }
-
-    savingAllRef.current = true;
-    setBusy(true);
-    try {
-      if (isPromptDirty) {
-        const targetPreset = preset;
-        const submittedContent = draftContent;
-        const res = await saveSimPrompt(targetPreset, submittedContent);
-        if (!mountedRef.current) return;
-        if (activePresetRef.current === targetPreset) {
-          setSavedContent(submittedContent);
-        }
-        pushToast(
-          res.unchanged
-            ? '仿真提示词与服务端一致'
-            : res.requiresRestart
-              ? '仿真提示词已保存并生成备份（需重启相关后端生效）'
-              : '仿真提示词已保存',
-          'success',
-        );
-        if (activePresetRef.current === targetPreset) {
-          await loadPreset(targetPreset);
-        }
-      }
-      if (dirtySettingKeys.length > 0) {
-        if (hasSettingValidationErrors) {
-          pushToast('存在无效的模式/行为提示词设置草稿，请修正后再保存', 'warn');
-          return;
-        }
-        await saveSettings();
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        pushToast(formatErrorMessage(err, '保存仿真提示词失败'), 'danger');
-      }
-    } finally {
-      savingAllRef.current = false;
-      if (mountedRef.current) setBusy(false);
-    }
-  }, [
-    isPromptDirty,
-    promptAligned,
-    byteCount,
-    preset,
-    draftContent,
-    loadPreset,
-    dirtySettingKeys.length,
-    hasSettingValidationErrors,
-    saveSettings,
-    pushToast,
-  ]);
-
-  const handleDiscardAll = useCallback(() => {
-    setDraftContent(savedContent);
-    discardSettings();
-  }, [savedContent, discardSettings]);
-
-  const totalDirtyCount = (isPromptDirty ? 1 : 0) + dirtySettingKeys.length;
-
-  useEffect(() => {
-    if (totalDirtyCount > 0) {
-      setDirtyEntry({
-        count: totalDirtyCount,
-        label: `仿真提示词与规则文本有 ${totalDirtyCount} 项未保存更改`,
-        hasValidationErrors: hasSettingValidationErrors,
-        onSave: handleSaveAll,
-        onDiscard: handleDiscardAll,
-      });
-    } else {
-      setDirtyEntry(null);
-    }
-  }, [totalDirtyCount, hasSettingValidationErrors, setDirtyEntry, handleSaveAll, handleDiscardAll]);
-
-  const handleSwitchPreset = (nextPreset: SimPromptPreset) => {
-    if (nextPreset === preset) return;
-    if (isPromptDirty) {
-      openConfirm({
-        title: '切换预设将丢失当前未保存修改？',
-        description: '当前预设编辑器有尚未保存的改动，切换预设会丢弃这些改动。',
-        confirmLabel: '放弃并切换',
-        danger: true,
-        onConfirm: () => {
-          activePresetRef.current = nextPreset;
-          setPreset(nextPreset);
-        },
-      });
-      return;
-    }
-    activePresetRef.current = nextPreset;
-    setPreset(nextPreset);
-  };
-
-  const handleRefreshPreset = () => {
-    if (isPromptDirty) {
-      openConfirm({
-        title: '放弃未保存修改并重新加载预设？',
-        description: '刷新将从服务端重新读取预设正文并覆盖当前未保存编辑。',
-        confirmLabel: '刷新并覆盖',
-        danger: true,
-        onConfirm: () => void loadPreset(preset),
-      });
-      return;
-    }
-    void loadPreset(preset);
-  };
-
-  const handleRestoreBackup = (file: string) => {
-    if (!promptAligned) return;
-    const targetPreset = preset;
-    openConfirm({
-      title: `确认从备份还原「${targetPreset}」？`,
-      description: isPromptDirty
-        ? `将先备份当前文件再从 ${file} 还原，并通过预设格式校验；同时会丢弃当前编辑器中尚未保存的修改。`
-        : `将先备份当前文件再从 ${file} 还原，并通过预设格式校验。`,
-      confirmLabel: '确认还原',
-      danger: true,
-      onConfirm: async () => {
-        setBusy(true);
-        try {
-          const res = await restoreSimPrompt(targetPreset, file);
-          if (!mountedRef.current) return;
-          pushToast(`已从 ${res.restoredFrom} 还原提示词`, 'success');
-          if (activePresetRef.current === targetPreset) {
-            await loadPreset(targetPreset);
-          }
-        } catch (err) {
-          pushToast(formatErrorMessage(err, '还原备份失败'), 'danger');
-        } finally {
-          if (mountedRef.current) setBusy(false);
-        }
-      },
-    });
-  };
-
   const toggleSection = (sec: string) => {
     setOpenSections((prev) => ({ ...prev, [sec]: !prev[sec] }));
   };
 
   return (
     <div className="space-y-4">
-      <Card>
-        <CardHeader
-          title={
-            <span className="flex items-center gap-2">
-              <FileText className="h-4 w-4 text-accent-fg" aria-hidden={true} />
-              <span>仿真预设提示词</span>
-              {promptAligned && promptData?.status && (
-                <Badge tone={promptData.status.installed ? 'success' : 'warn'}>
-                  {promptData.status.installed ? '已安装' : '未安装'}
-                </Badge>
-              )}
-            </span>
-          }
-          subtitle="在此修改并回写仿真配置档案内的核心提示正文；落盘前将自动核验非空、大小上限与 YAML 结构。"
-          actions={
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="shrink-0">
-                <Select
-                  controlSize="sm"
-                  value={preset}
-                  aria-label="选择仿真预设"
-                  onChange={(e) => handleSwitchPreset(e.target.value as SimPromptPreset)}
-                >
-                  <option value="qq-chat-v2">二代仿真 (qq-chat-v2)</option>
-                  <option value="qq-chat">一代仿真 (qq-chat)</option>
-                </Select>
-              </div>
-              <Button size="sm" variant="ghost" disabled={loading} onClick={handleRefreshPreset}>
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden={true} />
-                刷新
-              </Button>
-            </div>
-          }
-        />
-
-        <div className="space-y-3 p-4 text-compact">
-          {error && (
-            <Callout
-              tone="danger"
-              role="alert"
-              actions={
-                <Button size="sm" variant="secondary" onClick={() => void loadPreset(preset)}>
-                  重试
-                </Button>
-              }
-            >
-              {error}
-            </Callout>
-          )}
-
-          {loading && !promptAligned && (
-            <div className="text-fg-muted">正在加载 {preset} 预设提示词…</div>
-          )}
-
-          {promptAligned && promptData && (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-micro text-fg-muted">
-                <span className="font-mono">{promptData.status.sourceFile}</span>
-                <span className="tabular-nums">
-                  有效字符 {charCount} · {(byteCount / 1024).toFixed(1)} / 128 KB
-                </span>
-              </div>
-
-              {promptData.warnings.length > 0 && (
-                <Callout tone="warn" compact>
-                  {promptData.warnings.join('；')}
-                </Callout>
-              )}
-
-              <Textarea
-                rows={14}
-                mono
-                value={draftContent}
-                onChange={(e) => setDraftContent(e.target.value)}
-                disabled={busy || !promptAligned}
-                aria-label="仿真预设提示词正文"
-                className="leading-relaxed"
-              />
-            </>
-          )}
-        </div>
-      </Card>
-
-      {promptAligned && (
-        <Card danger>
-          <CardHeader
-            title={
-              <span className="flex items-center gap-2 text-danger-fg">
-                <AlertTriangle className="h-4 w-4" aria-hidden={true} />
-                <span>危险操作：从备份还原仿真提示词（最多保留 10 份）</span>
-              </span>
-            }
-            subtitle="还原会先备份当前磁盘文件并用所选备份覆盖预设正文，同时丢弃尚未保存的编辑草稿。"
-          />
-          <div className="space-y-2 p-4 text-compact">
-            {backupsError ? (
-              <Callout
-                tone="danger"
-                role="alert"
-                compact
-                actions={
-                  <Button size="sm" variant="secondary" onClick={() => void loadBackups(preset)}>
-                    重试
-                  </Button>
-                }
-              >
-                {backupsError}
-              </Callout>
-            ) : backups.length === 0 ? (
-              <div className="text-micro text-fg-muted">暂无提示词备份</div>
-            ) : (
-              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                {backups.map((bak) => (
-                  <div
-                    key={bak.file}
-                    className="flex items-center justify-between gap-2 rounded-md border border-danger-border bg-surface px-2.5 py-1.5"
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate font-mono text-micro text-fg">
-                        {bak.file}
-                      </div>
-                      <div className="text-micro tabular-nums text-fg-muted">
-                        {formatDateTimeMs(bak.mtime)}
-                      </div>
-                    </div>
-                    <Button
-                      size="sm"
-                      variant="danger"
-                      disabled={busy || !promptAligned}
-                      onClick={() => handleRestoreBackup(bak.file)}
-                    >
-                      <RotateCcw className="h-3 w-3" aria-hidden={true} />
-                      还原
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </Card>
-      )}
-
       <Card>
         <CardHeader
           title="模式提示词与行为规则文本 (/api/settings)"
@@ -611,7 +193,6 @@ export const SimPromptTab: React.FC = () => {
                 <Badge tone="accent">{previewData.key}</Badge>
                 <Badge tone="neutral">模式 {globalMode}</Badge>
                 <span>时间：{previewData.time}</span>
-                <span>角色：{previewData.role?.name || '（默认）'}</span>
                 <span>未读 {previewData.unreadCount} · 近期 {previewData.recentCount}</span>
                 <span>已启用工具 {previewData.enabledTools.length} 个</span>
               </div>

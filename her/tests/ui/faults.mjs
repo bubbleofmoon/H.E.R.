@@ -102,7 +102,7 @@ export async function runFaultSuite({
                 contentType: 'application/json',
                 body: JSON.stringify({
                   ok: true,
-                  mode: 'reserved',
+                  mode: 'closed-agent',
                   role: null,
                   roleMode: 'active',
                   socialV2Paused: true,

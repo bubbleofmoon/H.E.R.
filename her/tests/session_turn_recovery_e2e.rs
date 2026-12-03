@@ -3322,7 +3322,7 @@ fn hf84_zero_disables_expiry_and_console_resolution_is_notified_once() {
 
 #[test]
 fn hf84_commands_bypass_a_paused_owner_conversation_in_every_mode() {
-    for mode in ["chat", "closed-agent", "reserved", "reserved2"] {
+    for mode in ["chat", "closed-agent", "reserved2"] {
         let mut rig = Rig::new(&format!("hf84-mode-{mode}"));
         rig.patch_config(|c| {
             c["socialV2"]["pausedTurnAutoAbandonMinutes"] = json!(0);

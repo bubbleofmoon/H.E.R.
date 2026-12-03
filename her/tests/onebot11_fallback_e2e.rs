@@ -474,7 +474,7 @@ fn onebot11_fallback_adapter_e2e() {
     .unwrap();
     fs::write(
         root.join("data/mode.json"),
-        json!({"mode": "reserved"}).to_string(),
+        json!({"mode": "chat"}).to_string(),
     )
     .unwrap();
     fs::write(root.join("data/snowluma-webui-token"), "decoy-webui-token").unwrap();

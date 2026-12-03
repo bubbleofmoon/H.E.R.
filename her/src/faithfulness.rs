@@ -421,7 +421,7 @@ fn candidate_drift_failures(
     let trimmed_name = persona_name.trim();
     if trimmed_name.is_empty()
         || trimmed_name.contains('\n')
-        || crate::role::utf16_len(trimmed_name) > 40
+        || crate::text_util::utf16_len(trimmed_name) > 40
     {
         failures
             .push("candidate persona name is empty, multiline, or exceeds 40 UTF-16 units".into());
@@ -939,16 +939,12 @@ async fn run_reserved2_turn(
             control: crate::turn_engine::TurnControl::default_harness(),
             payload: crate::turn_engine::TurnPayload::Reserved2 {
                 harness_prompt: "wake".to_string(),
-                cli_prompt: String::new(),
-                cli_prompt_refs: Vec::new(),
                 self_identity: None,
                 dispatch_token: Some(token.to_string()),
                 dispatch_deadline: Some(crate::turn_ledger::now_ms() + 15_000),
                 dispatch_wake: None,
                 retries_remaining: Some(false),
             },
-            #[cfg(test)]
-            cli_provider: None,
         })
         .await)
 }

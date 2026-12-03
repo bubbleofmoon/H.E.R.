@@ -12,7 +12,7 @@ pub(crate) use conversation::{
 };
 
 use super::{
-    find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD, CLI_MODEL_API_KEY,
+    find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD,
     HARNESS_API_BASE_URL, HARNESS_API_KEY, HARNESS_ROUTES, OWNER, WEB_SEARCH_API_KEY,
 };
 use super::registry::{ALLOW_GROUPS, ALLOW_PRIVATE, ROLLOUT_GROUPS};
@@ -824,7 +824,7 @@ fn secrets_in_checked(
     conn: &Connection,
 ) -> Result<Vec<(&'static str, String, String)>, InspectError> {
     let mut secrets = Vec::new();
-    for setting in [&WEB_SEARCH_API_KEY, &CLI_MODEL_API_KEY, &HARNESS_API_KEY] {
+    for setting in [&WEB_SEARCH_API_KEY, &HARNESS_API_KEY] {
         if let Some((endpoint, credential)) = secret_row_checked(conn, setting)? {
             secrets.push((setting.key, endpoint, credential));
         }
@@ -841,10 +841,7 @@ pub(crate) fn secret_value(
     setting: &Setting,
     endpoint: &str,
 ) -> Result<Option<String>, String> {
-    if setting.key != WEB_SEARCH_API_KEY.key
-        && setting.key != CLI_MODEL_API_KEY.key
-        && setting.key != HARNESS_API_KEY.key
-    {
+    if setting.key != WEB_SEARCH_API_KEY.key && setting.key != HARNESS_API_KEY.key {
         return Ok(None);
     }
     let is_model = setting.key != WEB_SEARCH_API_KEY.key;
@@ -869,8 +866,8 @@ pub(crate) fn secret_value(
 
 pub(crate) fn has_endpoint_credentials(conn: &Connection) -> Result<bool, String> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE key IN (?1, ?2, ?3) AND value <> 'null')",
-        params![WEB_SEARCH_API_KEY.key, CLI_MODEL_API_KEY.key, HARNESS_API_KEY.key],
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key IN (?1, ?2) AND value <> 'null')",
+        params![WEB_SEARCH_API_KEY.key, HARNESS_API_KEY.key],
         |row| row.get(0),
     )
     .map_err(|_| STORAGE_ERROR.to_string())
@@ -901,8 +898,6 @@ pub(crate) struct ModelEndpointSnapshot {
     pub harness_db_key: Option<String>,
     pub harness_disk_key: Option<String>,
     pub harness_bound_elsewhere: bool,
-    pub cli_model_key: Option<String>,
-    pub cli_bound_elsewhere: bool,
     pub all_secrets: Vec<String>,
 }
 
@@ -1404,8 +1399,6 @@ fn resolve_model_endpoint_from_parts(
 
     let mut harness_db_key = None;
     let mut harness_bound_elsewhere = false;
-    let mut cli_model_key = None;
-    let mut cli_bound_elsewhere = false;
     for (key, bound, credential) in secrets {
         let matches_effective = effective_endpoint
             .as_deref()
@@ -1415,12 +1408,6 @@ fn resolve_model_endpoint_from_parts(
                 harness_db_key = Some(credential);
             } else {
                 harness_bound_elsewhere = true;
-            }
-        } else if key == CLI_MODEL_API_KEY.key {
-            if matches_effective {
-                cli_model_key = Some(credential);
-            } else {
-                cli_bound_elsewhere = true;
             }
         }
     }
@@ -1433,8 +1420,6 @@ fn resolve_model_endpoint_from_parts(
         harness_db_key,
         harness_disk_key,
         harness_bound_elsewhere,
-        cli_model_key,
-        cli_bound_elsewhere,
         all_secrets,
     })
 }
@@ -3080,8 +3065,7 @@ fn store(
                 }
             }
         }
-        let is_model_secret =
-            setting.key == HARNESS_API_KEY.key || setting.key == CLI_MODEL_API_KEY.key;
+        let is_model_secret = setting.key == HARNESS_API_KEY.key;
         let snapshot = if expected_endpoint.is_some() || (setting.secret && !value.is_null() && is_model_secret) {
             match resolve_model_endpoint_in_conn_with_pending(
                 Some(conn),
@@ -3743,27 +3727,13 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                 return entry;
             }
             if setting.secret {
-                if setting.key == HARNESS_API_KEY.key || setting.key == CLI_MODEL_API_KEY.key {
-                    let is_harness = setting.key == HARNESS_API_KEY.key;
+                if setting.key == HARNESS_API_KEY.key {
                     if let Some(snap) = &endpoint_snapshot {
-                        let (is_set, bound_elsewhere, source) = if is_harness {
-                            (
-                                snap.harness_db_key.is_some(),
-                                snap.harness_bound_elsewhere,
-                                snap.harness_key_source(),
-                            )
-                        } else {
-                            (
-                                snap.cli_model_key.is_some(),
-                                snap.cli_bound_elsewhere,
-                                snap.cli_model_key.as_ref().map(|_| "settings"),
-                            )
-                        };
-                        entry["isSet"] = json!(is_set);
-                        if bound_elsewhere {
+                        entry["isSet"] = json!(snap.harness_db_key.is_some());
+                        if snap.harness_bound_elsewhere {
                             entry["boundElsewhere"] = json!(true);
                         }
-                        entry["source"] = json!(source);
+                        entry["source"] = json!(snap.harness_key_source());
                     } else {
                         entry["isSet"] = json!(false);
                         entry["source"] = Value::Null;

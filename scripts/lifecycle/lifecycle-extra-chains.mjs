@@ -118,9 +118,9 @@ try {
     throw Error('digest fixture timeout');
   };
   await waitFor(() => consoleRequest('GET', '/api/health').catch(() => null));
-  const started = await consoleRequest('POST', '/api/tasks/memory-digest/run', { requestId: 'release-digest-001' });
+  const started = await consoleRequest('POST', '/api/schedule/system:memory-digest/run', { confirm: true, requestId: 'release-digest-001' });
   const completed = await waitFor(async () => {
-    const { run } = await consoleRequest('GET', `/api/tasks/runs/${started.runId}`);
+    const { run } = await consoleRequest('GET', `/api/schedule/runs/${started.runId}`);
     return ['queued', 'running'].includes(run.state) ? null : run;
   });
   assert.equal(completed.state, 'succeeded'); assert.equal(completed.pid, null);

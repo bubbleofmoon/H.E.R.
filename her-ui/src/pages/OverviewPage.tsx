@@ -41,7 +41,6 @@ import { useConsole } from '../stores/consoleStore';
 const MODE_LABELS: Record<string, string> = {
   reserved2: '二代仿真 (reserved2)',
   chat: '普通聊天 (chat)',
-  reserved: '一代仿真 (reserved)',
   'closed-agent': '管理员代理 (closed-agent)',
 };
 

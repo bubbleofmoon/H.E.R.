@@ -551,26 +551,6 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
     ),
     // Remaining SessionKey routes.
     (
-        "GET",
-        "/api/social",
-        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
-    ),
-    (
-        "POST",
-        "/api/social",
-        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
-    ),
-    (
-        "POST",
-        "/api/social/state",
-        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
-    ),
-    (
-        "POST",
-        "/api/social/flush",
-        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
-    ),
-    (
         "POST",
         "/api/socialV2/send-voice",
         RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
@@ -665,37 +645,7 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
         "/api/slang/extract",
         RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
     ),
-    // Role management POST routes (1 MB bounded JSON).
-    (
-        "POST",
-        "/api/roles/create",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
-    (
-        "POST",
-        "/api/roles/update",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
-    (
-        "POST",
-        "/api/roles/rename",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
-    (
-        "POST",
-        "/api/roles/delete",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
-    (
-        "POST",
-        "/api/roles/limit",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
-    (
-        "POST",
-        "/api/role",
-        RoutePolicy::console_or_agent(KeyPreflight::None).with_body(BodyLimit::Max1Mb),
-    ),
+    // Role-mode POST route (1 MB bounded JSON).
     (
         "POST",
         "/api/role-mode",
@@ -740,36 +690,6 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
     (
         "POST",
         "/api/audit/undo",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "GET",
-        "/api/roles",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "GET",
-        "/api/roles/content",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "GET",
-        "/api/preset/sim-prompt",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "GET",
-        "/api/preset/sim-prompt/backups",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "POST",
-        "/api/preset/sim-prompt",
-        RoutePolicy::console_or_agent(KeyPreflight::None),
-    ),
-    (
-        "POST",
-        "/api/preset/sim-prompt/restore",
         RoutePolicy::console_or_agent(KeyPreflight::None),
     ),
     (
@@ -873,9 +793,7 @@ pub(crate) fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
                 .with_body(body_limit),
         );
     }
-    if matches!(method, "GET" | "POST")
-        && (path == "/api/personas" || path.starts_with("/api/personas/"))
-    {
+    if crate::console_persona::is_route_for(method, path) {
         let body_limit = if method == "POST" {
             BodyLimit::Max1Mb
         } else {
@@ -896,19 +814,6 @@ pub(crate) fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         };
         return Some(
             RoutePolicy::admin("日程接口仅限管理员控制台，不接受 agent 凭据")
-                .with_body(body_limit),
-        );
-    }
-    if (method == "GET" && path == "/api/tasks")
-        || (matches!(method, "GET" | "POST") && path.starts_with("/api/tasks/"))
-    {
-        let body_limit = if method == "POST" {
-            BodyLimit::Max1Mb
-        } else {
-            BodyLimit::None
-        };
-        return Some(
-            RoutePolicy::admin("任务接口仅限管理员控制台，不接受 agent 凭据")
                 .with_body(body_limit),
         );
     }
@@ -2129,7 +2034,7 @@ pub(crate) fn enforce_key_preflight(
     if has_credential {
         if let Some(key) = request_session_key(req) {
             let closed_owner_reset = preflight == KeyPreflight::SessionKeyOrClosedOwnerReset
-                && crate::social_state::mode(context) == crate::config::Mode::ClosedAgent
+                && crate::social_state::mode_checked(context) == Ok(crate::config::Mode::ClosedAgent)
                 && crate::chat::is_owner_key(cfg, &key);
             if !crate::social_state::key_in_allowlist(cfg, &key) && !closed_owner_reset {
                 return Some((
@@ -2446,7 +2351,7 @@ pub(crate) fn handle_http_request(
             "/api/authorize/read" | "/api/socialV2/wake-snapshot"
         );
     let task_log_read = req.method == "GET"
-        && req.path.starts_with("/api/tasks/runs/")
+        && req.path.starts_with("/api/schedule/runs/")
         && req.path.ends_with("/log");
     let audit = (req.method != "GET"
         && req.path.starts_with("/api/")
@@ -2610,7 +2515,8 @@ mod tests {
         );
         for (method, path) in [
             ("POST", "/api/settings/set"),
-            ("POST", "/api/tasks/backup/run"),
+            ("POST", "/api/schedule/system:backup/run"),
+            ("POST", "/api/schedule/lifecycle"),
             ("POST", "/api/schedule"),
             ("POST", "/api/backups/restore"),
             ("POST", "/api/releases/approve"),
@@ -2620,7 +2526,7 @@ mod tests {
             ("POST", "/api/restart"),
             ("POST", "/api/tokens/reset"),
             ("POST", "/api/auth/login"),
-            ("POST", "/api/roles/create"),
+            ("POST", "/api/role-mode"),
             ("POST", "/api/socialV2/send-message"),
         ] {
             assert!(
@@ -2629,7 +2535,7 @@ mod tests {
             );
         }
         assert!(!is_bounded_json_request("GET", "/api/settings"));
-        assert!(!is_bounded_json_request("POST", "/api/social"));
+        assert!(!is_bounded_json_request("POST", "/api/socialV2/config"));
     }
 
     #[test]
@@ -2817,33 +2723,31 @@ mod tests {
             "role-management-http-allowlist",
             "fixture-front-token",
         );
-        for path in [
-            "/api/roles/update",
-            "/api/roles/rename",
-            "/api/roles/delete",
-            "/api/roles/limit",
-            "/api/role",
-            "/api/role-mode",
-        ] {
-            assert!(
-                supports_request(&context, "POST", path),
-                "expected POST {path}"
-            );
-        }
+        assert!(
+            supports_request(&context, "POST", "/api/role-mode"),
+            "expected POST /api/role-mode"
+        );
         for (method, path) in [
-            ("GET", "/api/roles/update"),
+            ("GET", "/api/roles"),
+            ("GET", "/api/roles/content"),
+            ("POST", "/api/roles/create"),
+            ("POST", "/api/roles/update"),
             ("PUT", "/api/roles/update"),
-            ("GET", "/api/roles/rename"),
-            ("POST", "/api/roles/rename/"),
-            ("POST", "/api/roles/delete/extra"),
-            ("GET", "/api/roles/limit"),
-            ("POST", "/api/role/"),
+            ("POST", "/api/roles/rename"),
+            ("POST", "/api/roles/delete"),
+            ("POST", "/api/roles/limit"),
+            ("POST", "/api/role"),
+            ("POST", "/api/personas/import-roles"),
+            ("GET", "/api/preset/sim-prompt"),
+            ("GET", "/api/preset/sim-prompt/backups"),
+            ("POST", "/api/preset/sim-prompt"),
+            ("POST", "/api/preset/sim-prompt/restore"),
             ("GET", "/api/role-mode"),
             ("POST", "/api/role-mode/extra"),
         ] {
             assert!(
                 !supports_request(&context, method, path),
-                "unexpectedly opened {method} {path}"
+                "retired or invalid route unexpectedly opened {method} {path}"
             );
         }
     }
@@ -3097,10 +3001,12 @@ mod tests {
 
         for (method, path) in [
             ("GET", "/tasks"),
-            ("GET", "/api/tasks"),
-            ("POST", "/api/tasks/backup/run"),
             ("GET", "/schedule"),
             ("GET", "/api/schedule"),
+            ("GET", "/api/schedule/tasks"),
+            ("GET", "/api/schedule/runs"),
+            ("POST", "/api/schedule/lifecycle"),
+            ("POST", "/api/schedule/system:backup/run"),
             ("GET", "/settings"),
             ("GET", "/api/settings"),
             ("GET", "/personas"),
@@ -3124,7 +3030,7 @@ mod tests {
             ("GET", "/api/settings", ""),
             ("GET", "/api/personas", ""),
             ("GET", "/api/schedule", ""),
-            ("GET", "/api/tasks", ""),
+            ("GET", "/api/schedule/tasks", ""),
             (
                 "POST",
                 "/api/conversations/scope",
@@ -3167,8 +3073,16 @@ mod tests {
             models_resp.body
         );
 
-        assert!(supports_request(&context, "GET", "/api/tasks"));
+        assert!(!supports_request(&context, "GET", "/api/tasks"));
         assert!(!supports_request(&context, "POST", "/api/tasks"));
+        assert!(!supports_request(&context, "GET", "/api/tasks/runs"));
+        assert!(!supports_request(&context, "POST", "/api/tasks/backup/run"));
+        assert!(!supports_request(&context, "POST", "/api/tasks/lifecycle"));
+        assert!(supports_request(&context, "GET", "/api/schedule/tasks"));
+        assert!(supports_request(&context, "GET", "/api/schedule/runs"));
+        assert!(supports_request(&context, "GET", "/api/schedule/runs/run-1/log"));
+        assert!(supports_request(&context, "POST", "/api/schedule/lifecycle"));
+        assert!(supports_request(&context, "POST", "/api/schedule/system:backup/run"));
         for path in [
             "/inspector",
             "/api/inspector/conversations",

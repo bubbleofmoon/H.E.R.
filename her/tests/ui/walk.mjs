@@ -19,9 +19,8 @@ export const pages = {
   models: { route: '/models', marker: 'h1', heading: '模型与用量', ready: ['/api/settings/models'] },
   settings: { route: '/settings', marker: 'h1', heading: '全部设置与变更历史', ready: ['/api/settings'] },
   schedule: { route: '/schedule', aliases: ['/tasks'], marker: 'h1', heading: '日程与任务', ready: ['/api/schedule'] },
-  system: { route: '/system', marker: 'h1', heading: '运维与备份', ready: ['/api/tasks', '/api/health'] },
+  system: { route: '/system', marker: 'h1', heading: '运维与备份', ready: ['/api/schedule/tasks', '/api/health'] },
   audit: { route: '/audit', marker: 'h1', heading: '审计与恢复', ready: ['/api/audit/recent'] },
-  legacy: { route: '/legacy', marker: 'h1', heading: '旧版工具隔离区', ready: ['/api/social'] },
   auth: { route: '/login', marker: 'h1', heading: 'HER 控制台登录', ready: ['/api/auth/status'] },
   security: { route: '/security', marker: 'h1', heading: '权限与安全', ready: ['/api/whitelist', '/api/security'] },
 };
@@ -343,8 +342,6 @@ export const walks = {
       await usable(page.getByRole('button', { name: '新建人设', exact: true }));
       await usable(page.getByText('暂无人设').first());
     },
-    import: ({ page }) => clickConfirm(page, page.getByRole('button', { name: /从角色卡导入|已导入角色卡/ }),
-      'POST', '/api/personas/import-roles', 200, /开始导入/),
     create: async ({ page, state }) => {
       await page.getByRole('button', { name: '新建人设', exact: true }).click();
       await page.getByPlaceholder('人设名称（单行，≤ 40 字符）*').fill('Fixture persona');
@@ -426,11 +423,6 @@ export const walks = {
       await drawer.getByRole('button', { name: '关闭抽屉' }).click();
       await drawer.waitFor({ state: 'hidden', timeout: 5000 });
     },
-    'inject-limit': async ({ page }) => {
-      const card = page.locator('section').filter({ hasText: '注入上限' }).first();
-      await card.locator('input[type="number"]').fill('6000');
-      await click(page, card.getByRole('button', { name: '保存上限' }), 'POST', '/api/roles/limit');
-    },
     'wake-load': async ({ page }) => {
       await page.getByLabel('选择查看唤醒词的会话').selectOption(GROUP_KEY);
       await click(page, page.getByRole('button', { name: '刷新唤醒词记录' }).or(
@@ -466,24 +458,8 @@ export const walks = {
       const btn = page.getByRole('button', { name: '拒绝', exact: true }).first();
       await clickConfirm(page, btn, 'POST', '/api/personas/suggestions/reject', 200, /确认拒绝/);
     },
-    'sim-prompt-show': async ({ page }) => {
-      await switchTab(page, '仿真提示词');
-      await usable(page.getByLabel('仿真预设提示词正文'));
-    },
-    'sim-prompt-save': async ({ page }) => {
-      const box = page.getByLabel('仿真预设提示词正文');
-      const current = await box.inputValue();
-      await box.fill(`${current}\n# fixture check line`);
-      await click(page, page.getByRole('button', { name: '保存', exact: true }).last(), 'POST', '/api/preset/sim-prompt');
-    },
-    'sim-prompt-backups': async ({ page }) => {
-      await usable(page.getByRole('button', { name: '还原' }).first());
-    },
-    'sim-prompt-restore': async ({ page }) => {
-      await clickConfirm(page, page.getByRole('button', { name: '还原' }).first(),
-        'POST', '/api/preset/sim-prompt/restore', 200, /还原|确认/);
-    },
     'effective-prompt': async ({ page }) => {
+      await switchTab(page, '仿真提示词');
       await page.getByLabel('选择提示词预览会话').selectOption(GROUP_KEY);
       await click(page, page.getByRole('button', { name: '加载预览' }), 'GET', '/api/socialV2/prompt');
     },
@@ -867,7 +843,7 @@ export const walks = {
       const collapse = page.getByRole('button', { name: '收起日志' }).or(page.getByRole('button', { name: '关闭' })).first();
       if (await collapse.isVisible().catch(() => false)) await collapse.click();
       const row = page.locator('table tbody tr').filter({ hasText: state.schedRunId }).first();
-      await click(page, row.getByRole('button', { name: '查看日志' }), 'GET', `/api/tasks/runs/${state.schedRunId}/log`);
+      await click(page, row.getByRole('button', { name: '查看日志' }), 'GET', `/api/schedule/runs/${state.schedRunId}/log`);
     },
     windows: async ({ page }) => {
       await usable(page.getByText(/旧版 Windows 计划任务处置对照/).first());
@@ -878,10 +854,10 @@ export const walks = {
   system: {
     lifecycle: async ({ page }) => {
       await allowHttpErrors(page, [503], async () => {
-        await clickConfirm(page, page.getByRole('button', { name: '进入维护模式' }), 'POST', '/api/tasks/lifecycle', 503, /确认/);
-        await clickConfirm(page, page.getByRole('button', { name: '请求停止服务' }), 'POST', '/api/tasks/lifecycle', 503, /确认/);
-      }, '/api/tasks/lifecycle');
-      await clickConfirm(page, page.getByRole('button', { name: '恢复正常运行' }), 'POST', '/api/tasks/lifecycle', 200, /确认切换/);
+        await clickConfirm(page, page.getByRole('button', { name: '进入维护模式' }), 'POST', '/api/schedule/lifecycle', 503, /确认/);
+        await clickConfirm(page, page.getByRole('button', { name: '请求停止服务' }), 'POST', '/api/schedule/lifecycle', 503, /确认/);
+      }, '/api/schedule/lifecycle');
+      await clickConfirm(page, page.getByRole('button', { name: '恢复正常运行' }), 'POST', '/api/schedule/lifecycle', 200, /确认切换/);
     },
     'qq-login': async ({ page }) => {
       await click(page, page.getByRole('button', { name: '刷新', exact: true }).first(), 'GET', '/api/qq/login');
@@ -905,7 +881,7 @@ export const walks = {
     },
     'backup-run': async ({ page, state }) => {
       const started = await clickConfirm(page, page.getByRole('button', { name: '立即备份' }),
-        'POST', '/api/tasks/backup/run', 202, /立即备份/);
+        'POST', '/api/schedule/system:backup/run', 202, /立即备份/);
       state.backupRunId = started.runId;
       const previewBtn = page.getByRole('button', { name: '预览还原' }).first();
       const refreshBtn = page.getByRole('button', { name: '刷新', exact: true }).first();
@@ -1010,41 +986,6 @@ export const walks = {
       assert.equal(rec.ok, true);
       await usable(page.getByText(/依赖与恢复运行记录/).first());
       await usable(page.getByText('Fixture recovery entry').first());
-    },
-  },
-
-  legacy: {
-    'v1-timeout': async ({ page }) => {
-      await page.getByRole('switch', { name: '启用活跃持续上限' }).click();
-      await click(page, page.getByRole('button', { name: '保存参数' }), 'POST', '/api/social');
-    },
-    'v1-burst': async ({ page }) => {
-      await page.getByRole('switch', { name: '启用分条发送' }).click();
-      await click(page, page.getByRole('button', { name: '保存参数' }), 'POST', '/api/social');
-    },
-    'v1-topic': async ({ page }) => {
-      await page.getByRole('switch', { name: '启用主动开话题' }).click();
-      await click(page, page.getByRole('button', { name: '保存参数' }), 'POST', '/api/social');
-    },
-    'v1-flush': ({ page }) =>
-      click(page, page.getByRole('button', { name: '刷新全部待处理队列' }), 'POST', '/api/social/flush'),
-    'v1-phase': async ({ page }) => {
-      const row = page.locator('table tbody tr').filter({ hasText: GROUP_KEY }).first();
-      await usable(row);
-      const toIdle = await click(page, row.getByRole('button', { name: '切换为空闲' }),
-        'POST', '/api/social/state', 200, true, req => {
-          const body = req.postDataJSON();
-          assert.equal(body.key, GROUP_KEY);
-          assert.equal(body.phase, 'idle');
-        });
-      assert.equal(toIdle.phase, 'idle');
-      const toActive = await click(page, row.getByRole('button', { name: '切换为活跃' }),
-        'POST', '/api/social/state', 200, true, req => {
-          const body = req.postDataJSON();
-          assert.equal(body.key, GROUP_KEY);
-          assert.equal(body.phase, 'active');
-        });
-      assert.equal(toActive.phase, 'active');
     },
   },
 

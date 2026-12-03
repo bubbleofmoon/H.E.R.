@@ -110,53 +110,6 @@ export interface WakeWordsResponse {
   log: WakeWordsLogEntry[];
 }
 
-export interface LegacyRolesSummaryResponse {
-  roles: string[];
-  summaries: {
-    name: string;
-    bytes: number;
-    chars: number;
-    lines: number;
-    mtime: number;
-    excerpt: string;
-    injectedV1: number;
-    injectedV2: number;
-    hasModeTags: boolean;
-    warnings: number;
-  }[];
-  current: string | null;
-  limits: {
-    nameMax: number;
-    contentMaxBytes: number;
-    injectMaxChars: number;
-  };
-}
-
-export type SimPromptPreset = 'qq-chat-v2' | 'qq-chat';
-
-export interface SimPromptStatus {
-  preset: SimPromptPreset;
-  label: string;
-  sourceFile: string;
-  installed: boolean;
-  requiresRestart: boolean;
-}
-
-export interface SimPromptResponse {
-  ok: boolean;
-  content: string;
-  chars: number;
-  bytes: number;
-  warnings: string[];
-  status: SimPromptStatus;
-  presets: SimPromptStatus[];
-}
-
-export interface SimPromptBackupItem {
-  file: string;
-  mtime: number;
-}
-
 export interface SocialV2PromptPreview {
   ok: boolean;
   key: string;
@@ -370,14 +323,6 @@ export async function assignPersonaDefault(
   });
 }
 
-export async function importRoleCards(): Promise<{
-  ok: boolean;
-  imported: { id: string; name: string }[];
-  skipped: string[];
-}> {
-  return apiRequest('/api/personas/import-roles', { method: 'POST', body: {} });
-}
-
 export async function fetchWakeWords(conversation: string): Promise<WakeWordsResponse> {
   return apiRequest<WakeWordsResponse>(
     `/api/personas/wake-words?conversation=${encodeURIComponent(conversation)}`,
@@ -398,61 +343,6 @@ export async function undoWakeWords(
   return apiRequest('/api/personas/wake-words/undo', {
     method: 'POST',
     body: { conversation, id },
-  });
-}
-
-export async function fetchRoles(): Promise<LegacyRolesSummaryResponse> {
-  return apiRequest<LegacyRolesSummaryResponse>('/api/roles', { method: 'GET' });
-}
-
-export async function updateRoleInjectLimit(maxInjectChars: number): Promise<{
-  ok: boolean;
-  maxInjectChars: number;
-  limits: { injectMaxChars: number };
-}> {
-  return apiRequest('/api/roles/limit', {
-    method: 'POST',
-    body: { maxInjectChars },
-  });
-}
-
-export async function fetchSimPrompt(preset?: SimPromptPreset): Promise<SimPromptResponse> {
-  const qs = preset ? `?preset=${encodeURIComponent(preset)}` : '';
-  return apiRequest<SimPromptResponse>(`/api/preset/sim-prompt${qs}`, { method: 'GET' });
-}
-
-export async function saveSimPrompt(
-  preset: SimPromptPreset,
-  content: string,
-): Promise<{
-  ok: boolean;
-  unchanged?: boolean;
-  chars: number;
-  warnings: string[];
-  synced: boolean;
-  requiresRestart: boolean;
-  status: SimPromptStatus;
-}> {
-  return apiRequest('/api/preset/sim-prompt', {
-    method: 'POST',
-    body: { preset, content },
-  });
-}
-
-export async function fetchSimPromptBackups(
-  preset?: SimPromptPreset,
-): Promise<{ ok: boolean; backups: SimPromptBackupItem[] }> {
-  const qs = preset ? `?preset=${encodeURIComponent(preset)}` : '';
-  return apiRequest(`/api/preset/sim-prompt/backups${qs}`, { method: 'GET' });
-}
-
-export async function restoreSimPrompt(
-  preset: SimPromptPreset,
-  file?: string,
-): Promise<{ ok: boolean; restoredFrom: string; requiresRestart: boolean }> {
-  return apiRequest('/api/preset/sim-prompt/restore', {
-    method: 'POST',
-    body: file ? { preset, file } : { preset },
   });
 }
 

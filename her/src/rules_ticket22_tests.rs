@@ -416,11 +416,11 @@ fn seam3_chat_and_persona_guards_change_when_red_lines_off() {
         role: None,
     };
     assert!(matches!(
-        crate::chat::decide_with_group_admin(&facts, false, &|_| false),
+        crate::chat::decide_with_group_admin(&facts, false),
         crate::chat::Decision::Ignore("member-slash")
     ));
     assert!(matches!(
-        crate::chat::decide_with_group_admin(&facts, true, &|_| false),
+        crate::chat::decide_with_group_admin(&facts, true),
         crate::chat::Decision::Say(_)
     ));
 
@@ -577,11 +577,9 @@ fn seam1_crisis_one_turn_briefing_and_prompt_paths_preserve_spans_and_switches()
         "instruction_spans must protect crisis instruction from stripFromModelText:\n{redacted}"
     );
 
-    // Compat and text-only prompt paths also inject crisis instruction on Turn 1.
+    // Compat prompt path also injects crisis instruction on Turn 1.
     let compat = crate::prompt::build_with_runtime(&context, key, "private", "小鲸鱼", "9001");
     assert!(compat.contains("绝不当作开玩笑"), "compat prompt must carry crisis instruction:\n{compat}");
-    let cli = crate::prompt::build_text_only_for_wake(&context, key, "private", "小鲸鱼", "9001");
-    assert!(cli.contains("绝不当作开玩笑"), "text-only prompt must carry crisis instruction:\n{cli}");
 
     // Deliver Turn 1 -> crisisThroughSeq advances to 1.
     crate::prompt::deliver_test_wake(&context, key, "sid-c1-23", "epoch-c1-23", "rpc-c1-1", 1).unwrap();

@@ -1238,8 +1238,6 @@ impl Rig {
 fn seed_reserved_fixture(command: &mut Command, root: &Path) {
     if ["hf129", "hf130"].iter().any(|tag| root.file_name().unwrap().to_string_lossy().contains(tag)) {
         command.env("HER_PARITY_EPOCH_MS", "1760000000000").env("HER_PARITY_RANDOM_SEED", "1");
-    } else if root.file_name().unwrap().to_string_lossy().contains("reserved-") {
-        command.env_remove("HER_PARITY_EPOCH_MS").env("HER_PARITY_RANDOM_SEED", "1");
     }
 }
 

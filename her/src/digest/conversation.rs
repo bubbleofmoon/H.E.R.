@@ -91,7 +91,7 @@ impl<'a> Digest<'a> {
     /// Conversations in digest order: never digested first, then the longest since its last digest; ties by key.
     pub(crate) fn conversations(&self) -> Result<Vec<String>, DigestError> {
         let keys = evidence::conversations(self.context).map_err(|_| DigestError::Evidence)?;
-        let space = evidence::space(self.context);
+        let space = evidence::space(self.context).map_err(|_| DigestError::Evidence)?;
         let mut ordered = Vec::with_capacity(keys.len());
         for key in keys {
             let cursor = self
@@ -111,7 +111,7 @@ impl<'a> Digest<'a> {
     pub(crate) fn run_conversation(&self, key: &str, limits: &Limits, hold: &dyn Hold) -> Result<Outcome, DigestError> {
         if hold.held() { return Err(DigestError::Cancelled); }
         let reader = self.store.for_reader(key);
-        let space = evidence::space(self.context);
+        let space = evidence::space(self.context).map_err(|_| DigestError::Evidence)?;
         let mut cursor: DigestCursor = reader.digest_cursor(space).map_err(|_| DigestError::Storage)?.unwrap_or_default();
         let now = crate::social_state::now_ms();
         let last = cursor.digested_at.max(cursor.failed_at);
@@ -889,7 +889,7 @@ fn parse_event_items(values: &[Value]) -> Vec<ParsedEvent> {
 fn parse_output(answer: &str) -> Result<ParsedOutput, DigestError> {
     let text = answer.trim();
     if text.is_empty() { return Err(DigestError::Output("empty")); }
-    if crate::model_failure::Failure::is_refusal(text) || crate::backend::plain_output_failure(text).is_some()
+    if crate::model_failure::Failure::is_refusal(text) || crate::model_failure::plain_output_failure(text).is_some()
         || text.to_ascii_lowercase().starts_with("model/backend ") {
         return Err(DigestError::Output("refusal-or-error"));
     }

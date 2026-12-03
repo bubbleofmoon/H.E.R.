@@ -2821,31 +2821,31 @@
       "reason": "Repeated-digit synthetic denied session identifier"
     },
     {
-      "path": "her/src/console_tasks.rs",
+      "path": "her/src/console_schedule.rs",
       "value": "1-2-3-4-5-6-7-8-9",
       "line_sha256": "2033-2954-deeb-4d4c-37c4-7847-6035-de92-92e2-d91b-e9a4-e2f6-eb96-b7c7-4758-a4a3",
       "reason": "Synthetic ordered-digit log redaction probe; long digit runs exercise masking"
     },
     {
-      "path": "her/src/console_tasks.rs",
+      "path": "her/src/console_schedule.rs",
       "value": "9-8-7-6-5-4-3-2-1",
       "line_sha256": "70c6-fbe3-e3e3-ae8b-bc3c-48b0-d3a2-42ea-15e4-cf44-3f22-18fc-c78f-fa1d-77be-4453",
       "reason": "Synthetic ordered-digit log redaction probe; long digit runs exercise masking"
     },
     {
-      "path": "her/src/console_tasks.rs",
+      "path": "her/src/console_schedule.rs",
       "value": "1-2-3-4-5-6-7-8-9",
       "line_sha256": "92a1-96cb-2db2-0216-f706-8965-ab20-af92-1dc3-eb73-eb4a-4f92-cf00-0080-6e53-178e",
       "reason": "Synthetic ordered-digit log redaction probe; long digit runs exercise masking"
     },
     {
-      "path": "her/src/console_tasks.rs",
+      "path": "her/src/console_schedule.rs",
       "value": "9-8-7-6-5-4-3-2-1",
       "line_sha256": "92a1-96cb-2db2-0216-f706-8965-ab20-af92-1dc3-eb73-eb4a-4f92-cf00-0080-6e53-178e",
       "reason": "Synthetic ordered-digit log redaction probe; long digit runs exercise masking"
     },
     {
-      "path": "her/src/console_tasks.rs",
+      "path": "her/src/console_schedule.rs",
       "value": "1-2-3-4-5-6-7",
       "line_sha256": "3cfa-a356-e138-fe99-20c9-875f-28ed-fc96-26ca-ef17-fc63-5708-072c-1728-571f-bafe",
       "reason": "Synthetic ordered-digit log redaction probe; long digit runs exercise masking"
@@ -2975,12 +2975,6 @@
       "value": "0-2-2-0-0-0-0-0",
       "line_sha256": "966c-6943-3daa-ab26-9c06-98fd-9dcd-f026-f73c-6ff0-ef16-ddbe-66de-6919-31ea-b577",
       "reason": "Windows directory and reparse-point open flags"
-    },
-    {
-      "path": "her/src/hf119_measure.rs",
-      "value": "3-0-0-0-0-0-0",
-      "line_sha256": "4d7c-1158-7deb-6662-6fc9-da35-dd5b-1229-cf15-c660-8e47-d19b-9b8c-a9e6-a962-7454",
-      "reason": "Duration in milliseconds"
     },
     {
       "path": "her/src/initial_prompts.rs",

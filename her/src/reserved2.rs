@@ -1,6 +1,6 @@
 //! Live selected-runtime owner of the existing wake driver. Turns run independently of ingress.
 use crate::{
-    chat, inbound, inbound_text, pipeline,
+    chat, inbound, inbound_text,
     runtime::{RuntimeArea, RuntimeContext},
     session, social_state, turn_engine, wake_sm,
 };
@@ -958,7 +958,9 @@ impl Hub {
         // An unreadable ledger cannot prove that an attached turn ended.
         let Ok(turns) = crate::turn_ledger::read_turns(&self.context) else { return Ok(()) };
         let mut running = HashMap::new();
-        if social_state::mode(&self.context) == crate::config::Mode::Reserved2 && !doc.paused() {
+        if social_state::mode_checked(&self.context) == Ok(crate::config::Mode::Reserved2)
+            && !doc.paused()
+        {
             for turn in turns.iter().filter(|t| t.reattaching && t.state.is_open()) {
                 let conv = doc.conversation(&turn.key);
                 let token = conv.as_ref().and_then(|c| c.token()).unwrap_or("");
@@ -1030,7 +1032,8 @@ impl Hub {
         self.drain_rollback_pending();
         self.drain_rearm_pending(&cfg);
         let mut state = self.state()?;
-        let suspended = social_state::mode(&self.context) != crate::config::Mode::Reserved2
+        let suspended = social_state::mode_checked(&self.context)
+            != Ok(crate::config::Mode::Reserved2)
             || state["paused"] == true
             || !crate::config::social_v2_enabled(&cfg);
         #[cfg(test)]
@@ -1065,7 +1068,7 @@ impl Hub {
                 &json!({"ts":now,"key":key,"reason":"settings-invalidated","predicate":predicate}),
             )?;
         }
-        if social_state::mode(&self.context) == crate::config::Mode::Reserved2
+        if social_state::mode_checked(&self.context) == Ok(crate::config::Mode::Reserved2)
             && state["paused"] != true
             && crate::config::social_v2_enabled(&cfg)
         {
@@ -1173,7 +1176,6 @@ impl Hub {
                 Ok(ended) => ended,
                 Err(error) => return Err(error.to_string()),
             };
-            let uses_cli = route == turn_engine::TurnRoute::Cli || outcome.adapter == "cli";
             println!("[reserved2] {key} turn ended: {:?}", outcome.disposition);
             // TurnEngine already wrote the turn-error line and notified the administrator when ending in a model error.
             let model_error = outcome.is_model_error();
@@ -1202,7 +1204,7 @@ impl Hub {
                 }
                 println!("[reserved2] observation budget ended; keeping wake config");
             }
-            if completed_in_scope && !uses_cli {
+            if completed_in_scope {
                 if let Ok(turns) = crate::turn_ledger::read_turns(&self.context) {
                     let epoch = crate::send_outbox::token_epoch(&admitted_token);
                     if let Some(turn) = turns.iter().rev().find(|t| t.key == key && t.begun_at >= active.at
@@ -1320,7 +1322,6 @@ impl Hub {
                             && turn.epochs.contains(&crate::send_outbox::token_epoch(&admitted_token)))
                         .and_then(|turn| turn.started_at);
                     let store = wake_sm::RuntimeWakeStore::new(&self.context);
-                    let suppress_reminder = !is_ok && uses_cli;
                     let rand = ((now.unsigned_abs() ^ (now.unsigned_abs() >> 17)) % 1_000_000) as f64 / 1_000_000.0;
                     let outcome = wake_sm::complete_turn(
                         &store,
@@ -1330,11 +1331,9 @@ impl Hub {
                         started,
                         crate::parity_clock::now_ms() as i64,
                         rand,
-                        suppress_reminder,
+                        false,
                     )?;
-                    // A failed text-only CLI cannot configure its wake through MCP. Its failed
-                    // ledger/input is settled: a closing reminder must not replay that prompt.
-                    if outcome.remind && !suppress_reminder {
+                    if outcome.remind {
                         self.ready.push((key.clone(), "wakeReminder".into()));
                     }
                 }
@@ -1689,14 +1688,7 @@ impl Hub {
             }
             let token = dispatch_token.clone();
             let wake_claim = json!({"wakeConfig":previous["wakeConfig"],"lastWakeReason":previous["lastWakeReason"]});
-            let queued_route = if !turn_engine::stored_harness_override(&context, &key)
-                && pipeline::pinned_cli_backend(&cfg2, &key).is_some()
-            {
-                turn_engine::TurnRoute::Cli
-            } else {
-                turn_engine::TurnRoute::PendingHarness
-            };
-            let control = turn_engine::TurnControl::new(queued_route);
+            let control = turn_engine::TurnControl::default_harness();
             let control_shared = control.clone();
             let retries_remaining = self.failures.get(&key).copied().unwrap_or_default() < MAX_WAKE_RETRIES;
             let self_identity = (nick.to_string(), self_id.to_string());
@@ -1710,7 +1702,7 @@ impl Hub {
                             unsubmitted: true,
                             owner_interaction_closed: false,
                         },
-                        adapter: if queued_route == turn_engine::TurnRoute::Cli { "cli" } else { "harness" },
+                        adapter: "harness",
                         turn_id: None,
                         admitted_token: None,
                         end_kind: None,
@@ -1727,16 +1719,12 @@ impl Hub {
                             control: control_shared,
                             payload: turn_engine::TurnPayload::Reserved2 {
                                 harness_prompt: String::new(),
-                                cli_prompt: String::new(),
-                                cli_prompt_refs: Vec::new(),
                                 self_identity: Some(self_identity),
                                 dispatch_token: Some(dispatch_token),
                                 dispatch_deadline: Some(now.saturating_add(hard_cap_ms)),
                                 dispatch_wake: (reason2 != "wakeReminder").then_some((now, wake_claim)),
                                 retries_remaining: Some(retries_remaining),
                             },
-                            #[cfg(test)]
-                            cli_provider: None,
                         };
                         engine.run(request).await
                     }
@@ -2095,7 +2083,7 @@ mod tests {
             hub.active.insert(key.into(), Active {
                 task:tokio::spawn(async move { let _ = finished.await; turn_engine::TurnOutcome::test_cancelled("回合已取消") }),inbound:vec![],reason:"atMention".into(),
                 previous:state["conversations"][key].clone(),at:now-cap-14,token:"test-token".into(),
-                mode_stamp:hub.mode_stamp.clone(),control: turn_engine::TurnControl::new(turn_engine::TurnRoute::Cli),
+                mode_stamp:hub.mode_stamp.clone(),control: turn_engine::TurnControl::default_harness(),
             });
             let result = if ingress {
                 let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
@@ -2106,10 +2094,21 @@ mod tests {
             result.unwrap();
             let timeouts = hub.ready.iter().filter(|(_,r)| r == "turnTimeout").count();
             let pending = hub.drivers[key].sched.pending.len();
-            let token = social_state::token(&hub.context,key).unwrap().unwrap();
-            let adopted_token = hub.tokens[key].clone();
-            // The next tick must preserve the driver and awaited ingress after our own rotation.
+            assert_eq!(hub.active[key].route(), turn_engine::TurnRoute::ExpiredBeforeAdmission);
+            assert!(hub.drivers[key].sched.turn_started_at.is_none());
+            // Harness keeps cap rotation inside TurnEngine; simulate TurnEngine revoking the expired epoch.
+            let rotated = turn_engine::TurnEngine::cancel_reserved2_cap(
+                &hub.context,
+                key,
+                Some(("test-token", &hub.active[key].control)),
+            )
+            .unwrap()
+            .unwrap();
+            // The next tick must preserve the driver and awaited ingress after rotation.
             hub.tick("bot",9001).await.unwrap();
+            let token = social_state::token(&hub.context,key).unwrap().unwrap();
+            assert_eq!(token, rotated);
+            let adopted_token = hub.tokens[key].clone();
             let retained = hub.drivers.contains_key(key) && hub.awaiting.contains_key(key);
             finish_turn.send(()).unwrap();
             while !hub.active[key].task.is_finished() { tokio::task::yield_now().await; }
@@ -2211,15 +2210,12 @@ mod tests {
             control: control_shared,
             payload: turn_engine::TurnPayload::Reserved2 {
                 harness_prompt: "cap fixture wake".into(),
-                cli_prompt: String::new(),
-                cli_prompt_refs: vec![],
                 self_identity: None,
                 dispatch_token: Some(token.clone()),
                 dispatch_deadline: Some(now - 1),
                 dispatch_wake: None,
                 retries_remaining: None,
             },
-            cli_provider: None,
         };
         let task = tokio::spawn(async move { engine.run(request).await });
         let abort = task.abort_handle();
@@ -4252,15 +4248,12 @@ mod tests {
                     control: turn_engine::TurnControl::default_harness(),
                     payload: turn_engine::TurnPayload::Reserved2 {
                         harness_prompt: "timeout".into(),
-                        cli_prompt: String::new(),
-                        cli_prompt_refs: vec![],
                         self_identity: None,
                         dispatch_token: Some(tok2.clone()),
                         dispatch_deadline: Some(now2 - 1),
                         dispatch_wake: Some((now2, prev2)),
                         retries_remaining: None,
                     },
-                    cli_provider: None,
                 })
                 .await;
             assert!(!res_no_route.is_completed());
@@ -4314,15 +4307,12 @@ mod tests {
                     control: turn_engine::TurnControl::default_harness(),
                     payload: turn_engine::TurnPayload::Reserved2 {
                         harness_prompt: "timeout".into(),
-                        cli_prompt: String::new(),
-                        cli_prompt_refs: vec![],
                         self_identity: None,
                         dispatch_token: Some(tok_held),
                         dispatch_deadline: Some(now_held - 1),
                         dispatch_wake: Some((now_held, prev_held)),
                         retries_remaining: None,
                     },
-                    cli_provider: None,
                 })
                 .await;
             assert!(!res_held.is_completed());
@@ -4856,73 +4846,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ticket159_reserved2_cap_revokes_an_unmapped_waiting_wake() {
-        let fixture = queued_hub("harness-cap-unmapped").await;
-        let _root = CleanupRoot(fixture.0.clone());
-        let (_, mut hub) = fixture;
-        let key = "group:420042";
-        let cfg = hub.context.load_config().unwrap();
-        let now = crate::now_ms() as i64;
-        let cap = hub.drivers[key].sched.cfg.turn_hard_cap_ms;
-        let token = social_state::token(&hub.context, key).unwrap().unwrap();
-        let gate = crate::turn_engine::turn_gate(&hub.context, key).await.unwrap();
-        let engine = turn_engine::TurnEngine::new(&hub.context, &cfg, true).unwrap();
-        let control = turn_engine::TurnControl::new(turn_engine::TurnRoute::Cli);
-        let previous = hub.state().unwrap()["conversations"][key].clone();
-        hub.active.insert(key.into(), Active {
-            task: tokio::spawn(std::future::pending::<turn_engine::TurnOutcome>()),
-            inbound: vec![], reason: "atMention".into(), previous,
-            at: now - cap, token: token.clone(), mode_stamp: hub.mode_stamp.clone(),
-            control: control.clone(),
-        });
-        let request = turn_engine::TurnRequest {
-            key: key.into(),
-            reason: "atMention".into(),
-            inbound: vec![],
-            prompt_refs: vec![],
-            cfg: cfg.clone(),
-            control,
-            payload: turn_engine::TurnPayload::Reserved2 {
-                harness_prompt: "first harness wake".into(),
-                cli_prompt: "unused CLI wake".into(),
-                cli_prompt_refs: vec![],
-                self_identity: None,
-                dispatch_token: Some(token.clone()),
-                dispatch_deadline: None,
-                dispatch_wake: None,
-                retries_remaining: None,
-            },
-            cli_provider: None,
-        };
-        let wake = engine.run(request);
-        tokio::pin!(wake);
-        tokio::select! { biased;
-            result = &mut wake => {
-                hub.active.remove(key).unwrap().task.abort();
-                panic!("the wake passed its held admission gate: {result:?}");
-            }
-            _ = std::future::ready(()) => {}
-        }
-        hub.route_driver_event(&cfg, key, session::WakeEvent { reason: "turnTimeout".into(), at_ms: now });
-        let active = hub.active.remove(key).unwrap();
-        active.task.abort();
-        let _ = active.task.await;
-        drop(gate);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), &mut wake).await.unwrap();
-
-        assert_eq!(result.error_message(), Some(STALE_WAKE),
-            "the cap must invalidate an unmapped wake before the gate opens");
-        let current = social_state::token(&hub.context, key).unwrap().unwrap();
-        assert_ne!(current, token);
-        assert_eq!(hub.tokens.get(key), Some(&current));
-        assert!(crate::turn_ledger::read_turns(&hub.context).unwrap().is_empty());
-    }
-
-    #[tokio::test]
     async fn ticket159_reserved2_keeps_the_cap_when_a_waiting_wake_gains_a_cli_pin() {
         let fixture = queued_hub("harness-cap-before-cli-admission").await;
         let _root = CleanupRoot(fixture.0.clone());
-        let (root, mut hub) = fixture;
+        let (_root_dir, mut hub) = fixture;
         let key = "group:420042";
         let mut cfg = hub.context.load_config().unwrap();
         cfg["engineDefault"] = json!("harness");
@@ -4955,12 +4882,6 @@ mod tests {
         }
         hub.tick("bot", 9001).await.unwrap();
 
-        let trials = std::fs::read_to_string(root.join("data/logs/opencode-trial.jsonl")).unwrap_or_default();
-        assert!(
-            !trials.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .any(|row| row["key"] == key && row["backend"] == "missing-fixture-cli"),
-            "the expired wake must not dispatch the CLI pin added while it waited for admission"
-        );
         assert!(!crate::turn_ledger::read_turns(&hub.context).unwrap().iter()
             .any(|t| t.key == key));
         assert!(!hub.retries.contains_key(key));
@@ -4992,15 +4913,15 @@ mod tests {
                 task:tokio::spawn(async { std::future::pending::<()>().await; turn_engine::TurnOutcome::test_cancelled("cancelled") }),
                 inbound:vec![],reason:"atMention".into(),previous:state["conversations"][key].clone(),
                 at:now-started_ago,token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
-                control: turn_engine::TurnControl::new(turn_engine::TurnRoute::Cli),
+                control: turn_engine::TurnControl::default_harness(),
             });
             let result = hub.tick("bot",9001).await;
-            let token = social_state::token(&hub.context, key).unwrap().unwrap();
+            let cap_fired = hub.drivers[key].sched.turn_started_at.is_none();
             for active in hub.active.values() { active.task.abort(); }
             drop(hub);
             std::fs::remove_dir_all(root).unwrap();
             result.unwrap();
-            assert_eq!(token != "test-token", rotated, "{label}: token={token}");
+            assert_eq!(cap_fired, rotated, "{label}: cap_fired={cap_fired}");
         }
     }
 
@@ -5142,11 +5063,11 @@ mod tests {
             task:tokio::spawn(async move { let _ = released.await; turn_engine::TurnOutcome::test_ok(1) }),
             inbound:vec![],reason:"atMention".into(),previous:previous.clone(),at:now,
             token:"test-token".into(),mode_stamp:hub.mode_stamp.clone(),
-            control: turn_engine::TurnControl::new(turn_engine::TurnRoute::Cli),
+            control: turn_engine::TurnControl::default_harness(),
         });
         hub.drivers.get_mut(key).unwrap().sched.prompt_running = true;
         let frame = json!({"post_type":"message","message_type":"group","group_id":420042,"user_id":1001,
-            "message_id":129501,"message":[{"type":"at","data":{"qq":"9001"}},{"type":"text","data":{"text":"urgent during CLI turn"}}]});
+            "message_id":129501,"message":[{"type":"at","data":{"qq":"9001"}},{"type":"text","data":{"text":"urgent during turn"}}]});
         let event = serde_json::from_value(frame.clone()).unwrap();
         hub.handle(&event,&frame.to_string(),false,9001,"bot",&HashMap::new()).await.unwrap();
         release.send(()).unwrap();
@@ -5155,11 +5076,10 @@ mod tests {
         let mut followup = hub.active.remove(key).expect("the base queue must dispatch one followup");
         assert_eq!(followup.inbound.len(),1);
         assert!(followup.inbound[0].ends_with("message:129501"));
-        // Test the scheduler completion boundary: isolated CLI processes cannot run on Linux.
         followup.task.abort();
         let _ = (&mut followup.task).await;
         followup.task = tokio::spawn(async { turn_engine::TurnOutcome::test_ok(1) });
-        followup.control.set_route(turn_engine::TurnRoute::Cli);
+        followup.control.set_route(turn_engine::TurnRoute::Harness);
         while !followup.task.is_finished() { tokio::task::yield_now().await; }
         hub.active.insert(key.into(),followup);
         hub.tick("bot",9001).await.unwrap();
@@ -5243,7 +5163,7 @@ mod tests {
             let _ = (&mut active.task).await;
             // Finish the queued follow-up at the scheduler seam; no external backend is used.
             active.task = tokio::spawn(async { turn_engine::TurnOutcome::test_ok(1) });
-            active.control.set_route(turn_engine::TurnRoute::Cli);
+            active.control.set_route(turn_engine::TurnRoute::Harness);
             while !active.task.is_finished() { tokio::task::yield_now().await; }
         }
         if let Some(active) = followup { hub.active.insert(key.into(),active); }

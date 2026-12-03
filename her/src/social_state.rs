@@ -23,7 +23,7 @@ pub(crate) const END_TURN: &str =
     "end this turn now: produce your final answer and make no further tool calls";
 pub(crate) const PENDING_REVOCATIONS: &str = "access-revocations-pending.json";
 
-const LIVE_RESTART_REASON: &str = "the live process serves the --live-groups list it was started with; the supervisor's watchdog restarts it with rollout.rustGroups on its next run (every two minutes), or run the watchdog task now (Schedule page, POST /api/tasks/watchdog/run)";
+const LIVE_RESTART_REASON: &str = "the live process serves the --live-groups list it was started with; the supervisor's watchdog restarts it with rollout.rustGroups on its next run (every two minutes), or run the watchdog task now (Schedule page, POST /api/schedule/system:watchdog/run)";
 const ADMIN_WAKE_QUEUE: usize = 20;
 
 /// Domain error returned by social-state operations.
@@ -622,7 +622,7 @@ pub(crate) fn reserved2_menu_tool(cfg: &Value, key: Option<&str>, name: &str) ->
     }
 }
 
-pub(crate) fn social_v1_number(value: &Value) -> f64 {
+pub(crate) fn js_number_coercion(value: &Value) -> f64 {
     match value {
         Value::Null => 0.0,
         Value::Bool(value) => {
@@ -674,28 +674,14 @@ pub(crate) fn social_v1_number(value: &Value) -> f64 {
     }
 }
 
-pub(crate) fn social_v1_spread(value: Option<&Value>) -> serde_json::Map<String, Value> {
-    match value {
-        Some(Value::Object(values)) => values.clone(),
-        Some(Value::Array(values)) => values
-            .iter()
-            .enumerate()
-            .map(|(index, value)| (index.to_string(), value.clone()))
-            .collect(),
-        Some(Value::String(value)) => value
-            .chars()
-            .enumerate()
-            .map(|(index, value)| (index.to_string(), json!(value.to_string())))
-            .collect(),
-        _ => serde_json::Map::new(),
-    }
-}
-
 // ── Mode & role-state authority ──────────────────────────────────────────────────────────────────
 
-/// Active mode (`Mode::Chat`, `Mode::Reserved`, `Mode::Reserved2`, `Mode::ClosedAgent`), defaulting to `Mode::Reserved2` when unreadable.
-pub(crate) fn mode(context: &RuntimeContext) -> Mode {
-    mode_checked(context).unwrap_or_default()
+/// Raw `data/mode.json` snapshot text (empty string when absent).
+pub(crate) fn mode_stamp(context: &RuntimeContext) -> Result<String, String> {
+    context
+        .read_optional_text(RuntimeArea::Data, "mode.json")
+        .map_err(|e| e.to_string())
+        .map(|s| s.unwrap_or_default())
 }
 
 /// Validate the JSON text of a runtime's `mode.json` snapshot.
@@ -708,7 +694,22 @@ pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<Mode, SocialError>
     let Some(object) = value.as_object() else {
         return Err(SocialError::Storage("runtime mode is invalid".to_string()));
     };
+    if let Some(convs) = object.get("conversations").and_then(Value::as_object) {
+        for entry in convs.values() {
+            let entry_mode = entry
+                .as_str()
+                .or_else(|| entry.get("mode").and_then(Value::as_str));
+            if entry_mode.is_some_and(crate::mode::is_retired_reserved) {
+                return Err(SocialError::Storage(
+                    crate::mode::RETIRED_RESERVED_MESSAGE.to_string(),
+                ));
+            }
+        }
+    }
     match object.get("mode") {
+        Some(Value::String(raw)) if crate::mode::is_retired_reserved(raw) => Err(
+            SocialError::Storage(crate::mode::RETIRED_RESERVED_MESSAGE.to_string()),
+        ),
         Some(Value::String(raw)) => Mode::parse(raw)
             .ok_or_else(|| SocialError::Storage("runtime mode is invalid".to_string())),
         None => Ok(Mode::Reserved2),
@@ -716,7 +717,8 @@ pub(crate) fn validate_mode_text(raw: Option<&str>) -> Result<Mode, SocialError>
     }
 }
 
-/// Active mode, failing explicitly when the selected runtime's `mode.json` is unreadable or invalid.
+/// Active mode, failing explicitly when the selected runtime's `mode.json` is unreadable, invalid,
+/// or specifies retired `"reserved"`.
 pub(crate) fn mode_checked(context: &RuntimeContext) -> Result<Mode, SocialError> {
     let text = context
         .read_optional_text_for_wait(
@@ -748,9 +750,15 @@ pub(crate) fn set_mode_with(
     preset: Option<&Value>,
     stopper: &dyn SessionStopper,
 ) -> Result<Value, SocialError> {
+    if crate::mode::is_retired_reserved(raw_mode) {
+        return Err(SocialError::BadInput(
+            "一代仿真模式 \"reserved\" 已停用并移除，请迁移至 \"reserved2\" 或 \"chat\""
+                .to_string(),
+        ));
+    }
     let Some(mode) = Mode::parse(raw_mode.trim()) else {
         return Err(SocialError::BadInput(
-            "无效的运行模式：mode 仅允许设为 chat、reserved、reserved2 或 closed-agent 之一（若传入 simulation 则等效于二代模式）"
+            "无效的运行模式：mode 仅允许设为 chat、reserved2 或 closed-agent 之一（若传入 simulation 则等效于二代模式）"
                 .to_string(),
         ));
     };
@@ -819,9 +827,6 @@ pub(crate) fn set_mode_isolated_locked(
         journal
             .mark_handled(&keys, now_ms())
             .map_err(SocialError::Unavailable)?;
-        if existing_mode == Some(Mode::Reserved) && mode != Mode::Reserved {
-            crate::reserved::retire_mode_state(context).map_err(SocialError::Unavailable)?;
-        }
     }
     let mut retired = Vec::new();
     if changed {
@@ -1802,7 +1807,7 @@ fn reset_selected_session_record(
                 .unwrap_or(Value::Null);
             if let Some(expected) = guard {
                 let cfg = context.load_config().map_err(|e| (503, e.to_string()))?;
-                if mode(context) != Mode::Reserved2
+                if mode_checked(context).map_err(|e| e.into_http())? != Mode::Reserved2
                     || doc.paused()
                     || !inbound_admitted(&cfg, key)
                     || !crate::config::social_v2_enabled(&cfg)
@@ -1838,7 +1843,6 @@ fn reset_selected_session_record(
                 return Ok(None);
             }
             crate::turn_ledger::record_reset(context, key).map_err(|e| (503, e))?;
-            crate::reserved::reset_conversation(context, key).map_err(|e| (503, e))?;
             if !partial_rotation {
                 if let Some(old) = old {
                     if !crate::session_map::retire_if(context, key, old).map_err(|e| (503, e))? {
@@ -2247,10 +2251,6 @@ fn candidate_keys(
     match ConversationState::for_runtime(context).read_document() {
         Ok(doc) => keys.extend(doc.conversation_keys()),
         Err((_, error)) => failures.push(format!("读取会话状态失败：{error}")),
-    }
-    match crate::reserved::known_keys(context) {
-        Ok(known) => keys.extend(known),
-        Err(error) => failures.push(format!("读取第一代会话状态失败：{error}")),
     }
     match crate::turn_ledger::read_turns(context) {
         Ok(turns) => {
@@ -2663,12 +2663,13 @@ pub(crate) fn begin_access_change(
     after: &Value,
     why: &str,
 ) -> Result<Option<String>, SocialError> {
+    let current_mode = mode_checked(context)?;
     let mut pending = pending_revocations(context).map_err(SocialError::Unavailable)?;
     let id = crate::turn_ledger::mint_id("revoke-");
     pending.push(json!({
         "id": id,
         "why": why,
-        "mode": mode(context),
+        "mode": current_mode,
         "before": access_policy(before),
         "after": access_policy(after),
         "at": now_ms(),
@@ -2732,7 +2733,10 @@ pub(crate) fn finish_access_change_with(
             hook(context.config_file());
         }
     }
-    let current_mode = mode(context);
+    let current_mode = match mode_checked(context) {
+        Ok(mode) => mode,
+        Err(error) => return (Vec::new(), vec![error.into_http().1]),
+    };
     let (revoked, mut failures) = reconcile_policies(
         context,
         &ReconcileRequest {
@@ -2780,10 +2784,29 @@ fn finish_pending_revocations_locked(
     for entry in &pending {
         let id = entry["id"].as_str().unwrap_or_default();
         let why = entry["why"].as_str().unwrap_or("access-revoked").to_string();
-        let entry_mode = entry["mode"]
-            .as_str()
-            .and_then(Mode::parse)
-            .unwrap_or_else(|| mode(context));
+        let entry_mode = match entry["mode"].as_str() {
+            Some(raw) if crate::mode::is_retired_reserved(raw) => {
+                failures.push(crate::mode::RETIRED_RESERVED_MESSAGE.to_string());
+                continue;
+            }
+            Some(raw) => match Mode::parse(raw) {
+                Some(parsed) => parsed,
+                None => match mode_checked(context) {
+                    Ok(current) => current,
+                    Err(error) => {
+                        failures.push(error.into_http().1);
+                        continue;
+                    }
+                },
+            },
+            None => match mode_checked(context) {
+                Ok(current) => current,
+                Err(error) => {
+                    failures.push(error.into_http().1);
+                    continue;
+                }
+            },
+        };
         let targets = entry_targets(entry);
         let (keys, entry_failures) = reconcile_policies(
             context,
@@ -3264,7 +3287,6 @@ mod tests {
         });
         rx.recv().unwrap();
         assert_eq!(mode_checked(&context).unwrap(), Mode::Chat);
-        assert_eq!(mode(&context), Mode::Chat);
         join.join().unwrap();
 
         // Mandatory whole-file lock (ERROR_LOCK_VIOLATION, os=33) held for 650 ms.
@@ -3791,6 +3813,50 @@ mod tests {
         assert!(
             !access_allowed(&json!({}), Mode::ClosedAgent, "private:"),
             "missing ownerQQ must never admit private: in closed-agent"
+        );
+    }
+
+    #[test]
+    fn t526_retired_reserved_mode_fails_closed_with_migration_diagnostic() {
+        for (label, doc) in [
+            ("global reserved", r#"{"mode":"reserved"}"#),
+            (
+                "per-conversation reserved string",
+                r#"{"mode":"reserved2","conversations":{"group:42":"reserved"}}"#,
+            ),
+            (
+                "per-conversation reserved object",
+                r#"{"mode":"reserved2","conversations":{"group:42":{"mode":"reserved"}}}"#,
+            ),
+        ] {
+            let err = validate_mode_text(Some(doc)).expect_err(label);
+            assert_eq!(err.http_status(), 500, "{label}: {err:?}");
+            assert!(
+                err.message().contains("reserved") && err.message().contains("reserved2"),
+                "{label} must explain migration to reserved2/chat: {}",
+                err.message()
+            );
+        }
+
+        let root = TestDir::new("retired-reserved-mode");
+        let context = test_context(&root, json!({}));
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        let err = set_mode_with(&context, "reserved", None, &*FakeStopper::new(true)).unwrap_err();
+        assert_eq!(err.http_status(), 400);
+        assert!(
+            err.message().contains("reserved") && err.message().contains("reserved2"),
+            "POST /api/mode refusal must explain migration: {}",
+            err.message()
+        );
+        assert_eq!(mode_checked(&context).unwrap(), Mode::Reserved2);
+
+        std::fs::write(root.0.join("data/mode.json"), r#"{"mode":"reserved"}"#).unwrap();
+        let err = mode_checked(&context).unwrap_err();
+        assert_eq!(err.http_status(), 500);
+        assert!(
+            err.message().contains("reserved") && err.message().contains("reserved2"),
+            "mode_checked must fail closed with migration diagnostic: {}",
+            err.message()
         );
     }
 

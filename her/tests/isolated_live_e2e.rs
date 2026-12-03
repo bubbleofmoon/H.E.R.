@@ -173,10 +173,21 @@ fn accept_with_deadline(listener: &TcpListener, deadline: Instant) -> Result<Tcp
     }
 }
 
+fn send_http_sse(stream: &mut TcpStream, body: &str) -> Result<(), String> {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .map_err(|error| format!("write fake SSE response: {error}"))
+}
+
 fn serve_model(listener: TcpListener, stop: Arc<AtomicBool>) -> Result<HttpObservation, String> {
     let deadline = Instant::now() + FAKE_TURN_TIMEOUT;
     let mut first = None;
-    // Keep serving until candidate shutdown, including an already queued wake reminder.
+    let mut count = 0usize;
+    // Keep serving until candidate shutdown, including tool continuation and any wake reminder.
     while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
         let mut stream =
             match accept_with_deadline(&listener, Instant::now() + Duration::from_millis(100)) {
@@ -186,7 +197,20 @@ fn serve_model(listener: TcpListener, stop: Arc<AtomicBool>) -> Result<HttpObser
             };
         let (request_line, headers, raw_body) = read_http_request(&mut stream)?;
         let body = response_text(&raw_body)?;
-        send_http_json(&mut stream, "200 OK", &json!({"text": MODEL_REPLY}))?;
+        let sse = if count == 0 {
+            let args =
+                json!({"key": "group:420042", "token": "", "messages": [MODEL_REPLY]}).to_string();
+            let c1 = json!({"id":"live-1","object":"chat.completion.chunk","model":"fake-live-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"live-send-1","type":"function","function":{"name":"qq_send_message","arguments":""}}]},"finish_reason":null}]});
+            let c2 = json!({"id":"live-1","object":"chat.completion.chunk","model":"fake-live-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":args}}]},"finish_reason":null}]});
+            let c3 = json!({"id":"live-1","object":"chat.completion.chunk","model":"fake-live-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+            format!("data: {c1}\n\ndata: {c2}\n\ndata: {c3}\n\ndata: [DONE]\n\n")
+        } else {
+            let c1 = json!({"id":"live-2","object":"chat.completion.chunk","model":"fake-live-model","choices":[{"index":0,"delta":{"role":"assistant","content":"[SILENT]"},"finish_reason":null}]});
+            let c2 = json!({"id":"live-2","object":"chat.completion.chunk","model":"fake-live-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+            format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+        };
+        send_http_sse(&mut stream, &sse)?;
+        count += 1;
         if first.is_none() {
             first = Some(HttpObservation {
                 request_line,
@@ -389,15 +413,7 @@ fn selected_runtime_fixture(root: &Path, dependencies: &Value) {
                 "send":{"maxMessageChars":800,"gapBaseMs":0,"gapPerCharMs":0,"maxGapMs":0}
             },
             "slang":{"enabled":true,"extractMinMessages":1000},
-            "backends":{
-                "sessions":{"group:420042":"ticket04-live-cli"},
-                "list":[{
-                    "id":"ticket04-live-cli",
-                    "kind":"cli",
-                    "cmd":"powershell.exe",
-                    "args":["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File","model-fixture.ps1"]
-                }]
-            }
+            "harness":{"model":"fake-live-model","summaries":false}
         })
         .to_string(),
     )
@@ -424,72 +440,6 @@ fn selected_runtime_fixture(root: &Path, dependencies: &Value) {
     .expect("write selected persona library");
     fs::write(root.join("dependencies.json"), dependencies.to_string())
         .expect("write selected loopback dependencies");
-
-    let model_script = r#"
-$ErrorActionPreference = 'Stop'
-# .NET Framework file APIs need the ordinary form of the canonical Rust path.
-$fixtureRoot = $env:HER_RUNTIME_ROOT
-if ($fixtureRoot.StartsWith('\\?\UNC\')) { $fixtureRoot = '\\' + $fixtureRoot.Substring(8) }
-elseif ($fixtureRoot.StartsWith('\\?\')) { $fixtureRoot = $fixtureRoot.Substring(4) }
-$fixtureLog = [IO.Path]::Combine($fixtureRoot, 'data', 'logs', 'model-fixture.log')
-[IO.File]::WriteAllText($fixtureLog, "started`n")
-$utf8 = [Text.UTF8Encoding]::new($false)
-[Console]::OutputEncoding = $utf8
-$stdin = [IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8)
-$prompt = $stdin.ReadToEnd()
-$stdin.Dispose()
-[IO.File]::AppendAllText($fixtureLog, "stdin-read`n")
-# A fresh selected home has no module-analysis cache. Do not discover the CI
-# host's installed modules just to find the two JSON cmdlets this fake needs.
-$PSModuleAutoLoadingPreference = 'None'
-Import-Module ([IO.Path]::Combine($PSHOME, 'Modules', 'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Utility.psd1'))
-[IO.File]::AppendAllText($fixtureLog, "utility-imported`n")
-$probe = @{
-  prompt = $prompt
-  modelBase = $env:ANTHROPIC_BASE_URL
-  apiKey = $env:OPENCODE_GO_API_KEY
-  sessionKey = $env:QQ_SESSION_KEY
-  sessionToken = $env:QQ_SESSION_TOKEN
-  home = $env:HOME
-  userProfile = $env:USERPROFILE
-  dshHome = $env:DSH_HOME
-  dshCredentials = $env:DSH_CREDENTIALS
-  appData = $env:APPDATA
-  localAppData = $env:LOCALAPPDATA
-  xdgConfig = $env:XDG_CONFIG_HOME
-  xdgCache = $env:XDG_CACHE_HOME
-  xdgData = $env:XDG_DATA_HOME
-  temp = $env:TEMP
-  tmp = $env:TMP
-  runtimeRoot = $env:HER_RUNTIME_ROOT
-  cwd = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path
-  ambientSentinel = [Environment]::GetEnvironmentVariable('TICKET04_AMBIENT_SENTINEL')
-}
-$endpoint = ($env:ANTHROPIC_BASE_URL).TrimEnd('/') + '/ticket04/generate'
-$request = [Net.HttpWebRequest]::Create($endpoint)
-$request.Proxy = $null
-$request.KeepAlive = $false
-$request.Timeout = 5000
-$request.ReadWriteTimeout = 5000
-$request.Method = 'POST'
-$request.ContentType = 'application/json'
-$request.Headers.Add('X-API-Key', $env:OPENCODE_GO_API_KEY)
-$body = [Text.Encoding]::UTF8.GetBytes(($probe | ConvertTo-Json -Compress -Depth 5))
-[IO.File]::AppendAllText($fixtureLog, "request-ready`n")
-$request.ContentLength = $body.Length
-$stream = $request.GetRequestStream()
-$stream.Write($body, 0, $body.Length)
-$stream.Close()
-$response = $request.GetResponse()
-$reader = [IO.StreamReader]::new($response.GetResponseStream())
-$result = $reader.ReadToEnd() | ConvertFrom-Json
-$reader.Close()
-$response.Close()
-[Console]::Out.Write([string]$result.text)
-[IO.File]::AppendAllText($fixtureLog, "completed`n")
-"#;
-    fs::write(root.join("resources/model-fixture.ps1"), model_script)
-        .expect("write selected model CLI fixture");
 }
 
 fn spawn_candidate_with_ambient(root: &Path, console_port: u16, ambient: &Path) -> Child {
@@ -900,25 +850,11 @@ fn normalize_path(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn assert_runtime_path(value: &Value, field: &str, expected: &Path) {
-    let actual = value
-        .get(field)
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| panic!("model child did not report {field}: {value}"));
-    assert_eq!(
-        normalize_path(actual),
-        normalize_path(&expected.to_string_lossy()),
-        "model child {field} was not from the selected runtime"
-    );
-}
-
-// Windows only: the subject is the isolated CLI backend, whose process-tree containment exists only
-// as the Windows job-object path (`backend.rs` `run_isolated_cli`: `cfg(windows)`; other platforms
-// answer "isolated CLI process-tree containment is unsupported on this platform"), and the model
-// fixture is a PowerShell script run through `powershell.exe`.
+// Windows only: the subject runs the full Windows `--live` gateway + Harness round-trip against
+// selected loopback HTTP/WebSocket endpoints while verifying a second ambient runtime stays untouched.
 #[cfg(windows)]
 #[test]
-fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_endpoints() {
+fn isolated_live_harness_routes_selected_ws_prompt_model_and_onebot_through_fake_endpoints() {
     let root = TempRoot::new();
     let ambient_root = TempRoot::new();
     let (model_listener, model_url) = bind_http();
@@ -1003,7 +939,7 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
         .as_millis() as i64;
     let (_console, console_port) = CompanionConsole::start(root.path(), ambient_root.path(), epoch);
     let provision = (|| -> std::io::Result<()> {
-        let body = json!({"setting": "cliModel.apiKey", "value": MODEL_KEY}).to_string();
+        let body = json!({"setting": "harness.apiKey", "value": MODEL_KEY}).to_string();
         let mut settings = TcpStream::connect(("127.0.0.1", console_port))?;
         settings.set_read_timeout(Some(Duration::from_secs(10)))?;
         write!(settings, "POST /api/settings/set HTTP/1.1\r\nHost: 127.0.0.1:{console_port}\r\nContent-Type: application/json\r\nx-console-token: ticket04-console-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
@@ -1043,8 +979,6 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
     let mut selected_log_files = [
         "data/logs/rbridge-live.jsonl",
         "data/logs/rbridge-live-wakes.jsonl",
-        "data/logs/opencode-trial.jsonl",
-        "data/logs/model-fixture.log",
         "data/rust-heartbeat-live.json",
         "data/slang-windows.json",
         "data/sessions.json",
@@ -1104,27 +1038,28 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
     );
     assert_eq!(ws.login_action.as_deref(), Some("get_login_info"));
 
-    let model = model_result.expect("the selected CLI backend must call the selected fake model");
-    assert!(model.request_line.starts_with("POST /ticket04/generate "));
-    assert!(model
-        .headers
-        .to_ascii_lowercase()
-        .contains(&format!("x-api-key: {MODEL_KEY}")));
-    assert_eq!(model.body["modelBase"], model_url);
-    assert_eq!(model.body["apiKey"], MODEL_KEY);
-    assert_eq!(model.body["sessionKey"], "group:420042");
-    assert_eq!(model.body["sessionToken"], SESSION_TOKEN);
-    let received_prompt = model.body["prompt"].as_str().unwrap_or_else(|| {
-        panic!(
-            "fake model received no text prompt; request body={}",
-            model.body
-        )
-    });
-    model_copy::assert_snapshot(received_prompt);
+    let model = model_result.expect("the selected Harness must call the selected fake model");
     assert!(
-        received_prompt.contains("不要调用工具"),
-        "the CLI instruction must survive: {received_prompt}"
+        model.request_line.starts_with("POST /v1/chat/completions "),
+        "unexpected fake model request line: {}",
+        model.request_line
     );
+    assert!(
+        model
+            .headers
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {MODEL_KEY}")),
+        "selected Harness did not send settings.db harness.apiKey: {}",
+        model.headers
+    );
+    let received_prompt = model.body["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("fake model received no messages; body={}", model.body))
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    model_copy::assert_snapshot(&received_prompt);
     let stored: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert!(stored["conversations"]["group:420042"]["recentMessages"]
         .as_array()
@@ -1142,12 +1077,12 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
         received_prompt
             .split("【本次消息快照】\n")
             .nth(1)
-            .expect("CLI model must receive the selected wake snapshot")
+            .expect("Harness model must receive the selected wake snapshot")
             .lines()
             .next()
             .unwrap(),
     )
-    .expect("CLI wake snapshot JSON");
+    .expect("Harness wake snapshot JSON");
     assert_eq!(snapshot["messages"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["messages"][0]["userId"], "8808");
     assert!(snapshot["messages"][0]["text"]
@@ -1157,26 +1092,6 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
     assert_eq!(snapshot["includedUnreadCount"], 1);
     assert_eq!(snapshot["readThroughSeq"], snapshot["messages"][0]["seq"]);
     assert_eq!(snapshot["partial"], false);
-    assert_eq!(model.body["ambientSentinel"], Value::Null);
-
-    let profile = root.path().join("data/cli-profile");
-    assert_runtime_path(&model.body, "home", &profile);
-    assert_runtime_path(&model.body, "userProfile", &profile);
-    assert_eq!(model.body["dshHome"], Value::Null);
-    assert_eq!(model.body["dshCredentials"], Value::Null);
-    assert_runtime_path(&model.body, "appData", &profile.join("AppData/Roaming"));
-    assert_runtime_path(&model.body, "localAppData", &profile.join("AppData/Local"));
-    assert_runtime_path(&model.body, "xdgConfig", &profile.join(".config"));
-    assert_runtime_path(&model.body, "xdgCache", &profile.join(".cache"));
-    assert_runtime_path(&model.body, "xdgData", &profile.join(".local/share"));
-    assert_runtime_path(&model.body, "temp", &root.path().join("data/tmp"));
-    assert_runtime_path(&model.body, "tmp", &root.path().join("data/tmp"));
-    assert_runtime_path(&model.body, "cwd", &root.path().join("resources"));
-    assert_eq!(
-        normalize_path(model.body["runtimeRoot"].as_str().unwrap()),
-        normalize_path(&root.path().to_string_lossy())
-    );
-    assert!(model.body["cwd"].as_str().unwrap().contains("中文 root"));
 
     let sent_requests = onebot_observations.lock().unwrap();
     assert!(
@@ -1221,7 +1136,6 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
     for relative in [
         "data/logs/rbridge-live.jsonl",
         "data/logs/rbridge-live-wakes.jsonl",
-        "data/logs/opencode-trial.jsonl",
     ] {
         let path = root.path().join(relative);
         assert!(
@@ -1243,16 +1157,6 @@ fn isolated_live_cli_routes_selected_ws_prompt_model_and_onebot_through_fake_end
             .ok()
             .is_some_and(|row| row["key"] == "group:420042")
     }));
-    let trial: Value = serde_json::from_str(
-        fs::read_to_string(root.path().join("data/logs/opencode-trial.jsonl"))
-            .expect("selected backend trial log")
-            .lines()
-            .last()
-            .expect("one CLI backend result"),
-    )
-    .expect("backend trial JSON");
-    assert_eq!(trial["backend"], "ticket04-live-cli");
-    assert_eq!(trial["ok"], true);
     assert!(root.path().join("data/agents").is_dir());
     let learning: Value = serde_json::from_slice(
         &fs::read(root.path().join("data/slang-windows.json"))

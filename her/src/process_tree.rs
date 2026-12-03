@@ -4,20 +4,24 @@
 //! Unix process group (`process_group(0)`), terminates the full tree on stop/exit/drop, and
 //! confirms all members have exited within a bounded grace period.
 
-#[cfg(all(test, windows))]
-use std::process::Child;
-use std::process::{ChildStdin, Command, ExitStatus};
+#[cfg(test)]
+use std::process::{Command, ExitStatus};
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 const CLEANUP_GRACE: Duration = Duration::from_millis(1_500);
+#[cfg(test)]
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
+#[cfg(test)]
 pub(crate) enum SpawnError {
     Deadline(String),
     Failed(String),
 }
 
+#[cfg(test)]
 impl SpawnError {
     fn operation(deadline: Instant, stage: &str, error: impl std::fmt::Display) -> Self {
         let message = format!("{stage}: {error}");
@@ -29,10 +33,12 @@ impl SpawnError {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ProcessTree {
     inner: os::Tree,
 }
 
+#[cfg(test)]
 impl ProcessTree {
     /// Start a background child process tree with an overall setup timeout.
     #[cfg(test)]
@@ -51,15 +57,6 @@ impl ProcessTree {
         deadline: Instant,
     ) -> Result<Self, SpawnError> {
         os::Tree::spawn_with_deadline(command, deadline).map(|inner| Self { inner })
-    }
-
-    #[cfg(all(test, windows))]
-    pub(crate) fn child_mut(&mut self) -> &mut Child {
-        self.inner.child_mut()
-    }
-
-    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.inner.child_mut().stdin.take()
     }
 
     #[cfg(test)]
@@ -85,21 +82,12 @@ impl ProcessTree {
     }
 
     #[cfg(all(test, windows))]
-    pub(crate) fn spawn_unassigned_for_test(command: Command) -> Result<Self, String> {
-        os::Tree::spawn_unassigned_for_test(command).map(|inner| Self { inner })
-    }
-
-    #[cfg(all(test, windows))]
-    pub(crate) fn inject_wait_observation_error_for_test(&mut self) {
-        self.inner.inject_wait_observation_error_for_test();
-    }
-
-    #[cfg(all(test, windows))]
     pub(crate) fn job_accounting_for_test(&self) -> Result<(u32, Vec<u32>), String> {
         self.inner.job_accounting_for_test()
     }
 }
 
+#[cfg(test)]
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         if self.inner.is_finished() {
@@ -119,18 +107,26 @@ pub(crate) fn process_group_alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 mod os {
+    #[cfg(test)]
     use super::{CLEANUP_GRACE, POLL_INTERVAL, SpawnError};
+    #[cfg(test)]
     use std::os::windows::io::AsRawHandle;
+    #[cfg(test)]
     use std::os::windows::process::CommandExt;
+    #[cfg(test)]
     use std::process::{Child, Command, ExitStatus};
+    #[cfg(test)]
     use std::time::Instant;
+    #[cfg(test)]
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE,
         WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
+    #[cfg(test)]
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
+    #[cfg(test)]
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, QueryInformationJobObject,
         SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -138,21 +134,27 @@ mod os {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectBasicAccountingInformation,
         JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
     };
+    #[cfg(test)]
     use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenThread, ResumeThread, WaitForSingleObject, CREATE_SUSPENDED,
         THREAD_SUSPEND_RESUME,
     };
 
+    #[cfg(test)]
     const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+    #[cfg(test)]
     const ERROR_NO_MORE_FILES: u32 = 18;
+    #[cfg(test)]
     const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 
     pub(super) fn process_group_alive(_pid: u32) -> bool {
         false
     }
 
+    #[cfg(test)]
     pub(super) struct OwnedHandle(HANDLE);
 
+    #[cfg(test)]
     impl OwnedHandle {
         fn close(&mut self) {
             if !self.0.is_null() && self.0 as isize != -1 {
@@ -165,14 +167,17 @@ mod os {
         }
     }
 
+    #[cfg(test)]
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
             self.close();
         }
     }
 
+    #[cfg(test)]
     struct JobObject(OwnedHandle);
 
+    #[cfg(test)]
     pub(super) fn wait_stopped_until(
         processes: &[OwnedHandle],
         deadline: Instant,
@@ -205,6 +210,7 @@ mod os {
         }
     }
 
+    #[cfg(test)]
     impl JobObject {
         fn new() -> Result<Self, String> {
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -346,6 +352,7 @@ mod os {
         }
     }
 
+    #[cfg(test)]
     fn open_primary_thread(process_id: u32) -> Result<OwnedHandle, String> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snapshot.is_null() || snapshot as isize == -1 {
@@ -396,16 +403,16 @@ mod os {
         Ok(OwnedHandle(thread))
     }
 
+    #[cfg(test)]
     pub(super) struct Tree {
         child: Child,
         job: JobObject,
         assigned: bool,
         root_reaped: bool,
         finished: bool,
-        #[cfg(test)]
-        fail_next_wait_observation: bool,
     }
 
+    #[cfg(test)]
     impl Tree {
         pub(super) fn spawn_with_deadline(
             mut command: Command,
@@ -431,8 +438,6 @@ mod os {
                 assigned: false,
                 root_reaped: false,
                 finished: false,
-                #[cfg(test)]
-                fail_next_wait_observation: false,
             };
             let setup = (|| {
                 if Instant::now() >= deadline {
@@ -500,10 +505,6 @@ mod os {
             Ok(tree)
         }
 
-        pub(super) fn child_mut(&mut self) -> &mut Child {
-            &mut self.child
-        }
-
         #[cfg(test)]
         pub(super) fn id(&self) -> u32 {
             self.child.id()
@@ -514,11 +515,6 @@ mod os {
         }
 
         pub(super) fn try_wait_root(&mut self) -> Result<Option<ExitStatus>, String> {
-            #[cfg(test)]
-            if self.fail_next_wait_observation {
-                self.fail_next_wait_observation = false;
-                return Err("injected one-shot root wait observation error".into());
-            }
             match self.child.try_wait() {
                 Ok(Some(status)) => {
                     self.root_reaped = true;
@@ -542,13 +538,7 @@ mod os {
                 assigned: false,
                 root_reaped: false,
                 finished: false,
-                fail_next_wait_observation: false,
             })
-        }
-
-        #[cfg(test)]
-        pub(super) fn inject_wait_observation_error_for_test(&mut self) {
-            self.fail_next_wait_observation = true;
         }
 
         #[cfg(test)]
@@ -771,10 +761,14 @@ mod os {
 
 #[cfg(unix)]
 mod os {
+    #[cfg(test)]
     use super::{CLEANUP_GRACE, POLL_INTERVAL, SpawnError};
     use std::io;
+    #[cfg(test)]
     use std::os::unix::process::CommandExt;
+    #[cfg(test)]
     use std::process::{Child, Command, ExitStatus};
+    #[cfg(test)]
     use std::time::Instant;
 
     pub(super) fn process_group_alive(pid: u32) -> bool {
@@ -839,6 +833,7 @@ mod os {
         io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
 
+    #[cfg(test)]
     pub(super) struct Tree {
         child: Child,
         pgid: i32,
@@ -846,6 +841,7 @@ mod os {
         finished: bool,
     }
 
+    #[cfg(test)]
     impl Tree {
         pub(super) fn spawn_with_deadline(
             mut command: Command,
@@ -886,10 +882,6 @@ mod os {
                 )));
             }
             Ok(tree)
-        }
-
-        pub(super) fn child_mut(&mut self) -> &mut Child {
-            &mut self.child
         }
 
         #[cfg(test)]

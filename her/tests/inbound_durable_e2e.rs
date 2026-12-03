@@ -35,6 +35,16 @@ fn now_ms() -> i64 {
 type TempRoot = support::RuntimeRoot;
 
 fn write_fixture(root: &Path, ws_url: &str, onebot_url: &str, owner: Option<i64>) {
+    write_fixture_with_model(root, ws_url, onebot_url, "http://127.0.0.1:9", owner);
+}
+
+fn write_fixture_with_model(
+    root: &Path,
+    ws_url: &str,
+    onebot_url: &str,
+    model_url: &str,
+    owner: Option<i64>,
+) {
     fs::write(
         root.join("config/config.json"),
         json!({
@@ -43,25 +53,22 @@ fn write_fixture(root: &Path, ws_url: &str, onebot_url: &str, owner: Option<i64>
             "allow": {"groups": [GROUP_ID], "private": []},
             "snowluma": {"accessToken": ONEBOT_TOKEN, "httpUrl": "http://127.0.0.1:9", "wsUrl": "ws://127.0.0.1:9"},
             "socialV2": {
-                "wake": {"batchWindowMs": 1000},
+                "wake": {"batchWindowMs": 1000, "maxWakeConfigReminders": 1},
                 // Keep saved work queued beyond the old redelivery + fixed-sleep bound.
                 "reply": {"wakeQuietMs": 6000, "quietMedianMs": 10000, "quietMinMs": 4000, "quietMaxMs": 25000},
                 "send": {"maxMessageChars": 800, "gapBaseMs": 0, "gapPerCharMs": 0, "maxGapMs": 0}
             },
             "slang": {"enabled": false},
-            "backends": {
-                "sessions": {"group:420042": "ticket07-cli"},
-                "list": [{
-                    "id": "ticket07-cli",
-                    "env":{"OPENAI_API_KEY":"fixture-local-cli-key"}, "kind":"cli",
-                    "cmd": "cmd.exe",
-                    "args": ["/c", "exit", "1"]
-                }]
+            "harness": {
+                "model": "ticket07-model",
+                "apiBaseUrl": model_url
             }
         })
         .to_string(),
     )
     .expect("write selected config");
+    fs::write(root.join("config/harness-api-key"), "fixture-harness-key")
+        .expect("write harness api key");
     fs::write(
         root.join("data/social-v2.json"),
         json!({
@@ -76,7 +83,7 @@ fn write_fixture(root: &Path, ws_url: &str, onebot_url: &str, owner: Option<i64>
         .to_string(),
     )
     .expect("write selected social state");
-    crate::support::write_dependencies(root, "http://127.0.0.1:9", onebot_url, Some(ws_url));
+    crate::support::write_dependencies(root, model_url, onebot_url, Some(ws_url));
 }
 
 /// 假网关 WebSocket 的脚本步骤。每个连接按顺序执行一组步骤，最后关闭连接以触发 her 重连。
@@ -500,6 +507,22 @@ fn serve_onebot(listener: TcpListener, gateway: Arc<Mutex<FakeGateway>>) {
     }
 }
 
+fn serve_failing_model(listener: TcpListener) {
+    loop {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let Some(_) = read_http_request(&mut stream) else {
+            continue;
+        };
+        write_http_json(
+            &mut stream,
+            "500 Internal Server Error",
+            &json!({"error": {"code": "ticket07_fail", "message": "synthetic backend error"}}),
+        );
+    }
+}
+
 fn console_get(port: u16, path: &str) -> Option<Value> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
@@ -715,7 +738,12 @@ fn start_with_config(
         "http://127.0.0.1:{}",
         onebot_listener.local_addr().expect("http address").port()
     );
-    write_fixture(root, &ws_url, &onebot_url, owner);
+    let model_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake model HTTP");
+    let model_url = format!(
+        "http://127.0.0.1:{}",
+        model_listener.local_addr().expect("model address").port()
+    );
+    write_fixture_with_model(root, &ws_url, &onebot_url, &model_url, owner);
     let path = root.join("config/config.json");
     let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     cfg["allow"]["private"] = json!(privates);
@@ -727,6 +755,7 @@ fn start_with_config(
         let root = root.to_path_buf();
         thread::spawn(move || serve_ws(ws_listener, scripts, gateway, root));
     }
+    thread::spawn(move || serve_failing_model(model_listener));
     {
         let gateway = gateway.clone();
         thread::spawn(move || serve_onebot(onebot_listener, gateway));
@@ -799,30 +828,53 @@ fn duplicate_live_event_is_saved_once_and_processed_once() {
             .all(|p| !p.contains("send") || p == "/send_private_msg"),
         "only the backend-failure owner alert may be sent: {paths:?}"
     );
-    assert_eq!(
-        sends.len(),
-        1,
-        "a duplicate event must not duplicate the owner alert"
-    );
-    assert_eq!(sends[0].0, "/send_private_msg");
-    assert_eq!(sends[0].1["user_id"], json!(8808));
-    let segments = sends[0].1["message"].as_array().expect("message segments");
-    assert_eq!(
-        segments.len(),
-        1,
-        "the owner alert contains only one text segment"
-    );
-    assert_eq!(segments[0]["type"], "text");
-    let alert = segments[0]["data"]["text"].as_str().expect("text alert");
     assert!(
-        alert.contains("[group:420042]")
-            && alert.contains("backend=ticket07-cli")
-            && alert.contains("class=backend"),
-        "{alert}"
+        !sends.is_empty() && sends.len() <= 2,
+        "a duplicate event must not duplicate owner alerts: {sends:?}"
     );
+    let mut alerts = Vec::with_capacity(sends.len());
+    for (send_path, payload) in &sends {
+        assert_eq!(send_path, "/send_private_msg");
+        assert_eq!(payload["user_id"], json!(8808));
+        let segments = payload["message"].as_array().expect("message segments");
+        assert_eq!(
+            segments.len(),
+            1,
+            "the owner alert contains only one text segment"
+        );
+        assert_eq!(segments[0]["type"], "text");
+        let alert = segments[0]["data"]["text"].as_str().expect("text alert");
+        assert!(
+            !alert.contains("duplicate probe"),
+            "chat text must not appear in the owner alert"
+        );
+        alerts.push(alert);
+    }
+    let backend_alerts: Vec<_> = alerts
+        .iter()
+        .filter(|alert| {
+            alert.contains("[group:420042]")
+                && alert.contains("backend=harness")
+                && alert.contains("class=backend")
+        })
+        .collect();
+    assert_eq!(
+        backend_alerts.len(),
+        1,
+        "a duplicate event must produce exactly one backend-failure owner alert: {alerts:?}"
+    );
+    let exhausted_alerts: Vec<_> = alerts
+        .iter()
+        .filter(|alert| alert.contains("所有回复线路都失败了"))
+        .collect();
     assert!(
-        !alert.contains("duplicate probe"),
-        "chat text must not appear in the owner alert"
+        exhausted_alerts.len() <= 1,
+        "a duplicate event must not duplicate the route-exhausted alert: {alerts:?}"
+    );
+    assert_eq!(
+        backend_alerts.len() + exhausted_alerts.len(),
+        alerts.len(),
+        "unexpected owner alert content: {alerts:?}"
     );
 }
 

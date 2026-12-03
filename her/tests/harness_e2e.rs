@@ -3097,21 +3097,29 @@ fn tool_preview_of_a_long_qq_read_keeps_its_refusal_references() {
 // Isolated CLI containment is Windows-only; the portable exit-code test covers its decoder here.
 #[cfg(windows)]
 #[test]
-fn nonzero_cli_private_output_stays_out_of_trial_logs_errors_and_owner_alerts() {
-    // The pinned CLI route is a reserved2 route (docs/agents/dependency-recovery.md); chat mode ignores the pin.
-    for mode in ["reserved2"] {
+fn active_cli_pin_fails_closed_without_harness_fallback_and_dormant_dsh_uses_harness() {
+    for mode in ["reserved2", "chat"] {
+        let model = FakeModel::script(vec![ModelReply::Text("unexpected harness reply".into())]);
         let mut rig = Rig::new(
-            &format!("cli-private-output-{mode}"),
+            &format!("cli-pin-fail-closed-{mode}"),
             Seed {
                 mode,
-                config: json!({"backends":{"sessions":{GROUP_KEY:"private-output-cli"},"list":[{
-                    "id":"private-output-cli","env":{"OPENAI_API_KEY":"fixture-local-cli-key"},"kind":"cli","cmd":"powershell.exe",
-                    "args":["-NoProfile","-NonInteractive","-Command",
-                        "$null = [Console]::In.ReadToEnd(); [IO.File]::WriteAllText((Join-Path $env:HER_RUNTIME_ROOT 'data/cli-private-probe.txt'), '7'); [Console]::Out.WriteLine('CHAT_SECRET synthetic-nickname token-fixture'); [Console]::Error.WriteLine('CHAT_SECRET synthetic-nickname token-fixture'); exit 7"]
-                }]}}),
+                config: json!({
+                    "harness": {"model": "fake-chat"},
+                    "backends": {"sessions": {GROUP_KEY: "retired-cli"}}
+                }),
                 ..Seed::default()
             },
         );
+        fs::write(
+            rig.root.join("config/harness-api-key"),
+            "synthetic-model-key-67",
+        )
+        .unwrap();
+        let deps_path = rig.root.join("dependencies.json");
+        let mut deps: Value = serde_json::from_slice(&fs::read(&deps_path).unwrap()).unwrap();
+        deps["model"] = json!(model.base);
+        fs::write(deps_path, deps.to_string()).unwrap();
         rig.start();
         rig.push(group_event(
             81806,
@@ -3120,52 +3128,38 @@ fn nonzero_cli_private_output_stays_out_of_trial_logs_errors_and_owner_alerts() 
             "",
             vec![text_seg("hello CLI")],
         ));
-        assert!(wait_for(LONG, || rig
-            .ledger()
-            .iter()
-            .any(|r| r["k"] == "ended" && r["outcome"] == "failed")));
-        assert_eq!(
-            fs::read_to_string(rig.root.join("data/cli-private-probe.txt")).unwrap(),
-            "7",
-            "the synthetic CLI must actually execute before privacy is checked"
+        assert!(
+            wait_for(LONG, || {
+                fs::read_to_string(rig.root.join("candidate-out.log"))
+                    .unwrap_or_default()
+                    .contains("retired")
+            }),
+            "{mode}: candidate-out.log did not record retired CLI diagnostic"
         );
-        let alerts = rig.wait_texts(OWNER_KEY, 1);
-        let trials = rig.data_lines("logs/opencode-trial.jsonl");
-        assert_eq!(trials.len(), 1, "{mode}");
-        assert_eq!(trials[0]["ok"], false);
-        assert!(alerts[0].contains("backend=private-output-cli"));
-        for private in ["CHAT_SECRET", "synthetic-nickname", "token-fixture"] {
-            assert!(
-                !trials[0].to_string().contains(private),
-                "{mode}: {trials:?}"
-            );
-            assert!(!alerts[0].contains(private), "{mode}: {alerts:?}");
-            assert!(!serde_json::to_string(&rig.ledger())
-                .unwrap()
-                .contains(private));
-            assert!(!fs::read_to_string(rig.root.join("candidate-err.log"))
-                .unwrap_or_default()
-                .contains(private));
-        }
+        assert!(
+            lock(&model.requests).is_empty(),
+            "{mode}: failed-closed CLI pin must never contact Harness model endpoint"
+        );
+        assert!(
+            rig.ledger().is_empty(),
+            "{mode}: no turn may begin on Harness"
+        );
         assert!(rig.texts_to(GROUP_KEY).iter().all(|s| s == ACK));
     }
-}
 
-#[cfg(windows)]
-#[test]
-fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_harness() {
-    let model = FakeModel::script(vec![ModelReply::Text("harness chat reply".into())]);
+    let model = FakeModel::script(vec![ModelReply::Text("harness dormant reply".into())]);
     let mut rig = Rig::new(
-        "cli-pin-ignored-chat",
+        "dormant-dsh-uses-harness",
         Seed {
             mode: "chat",
             config: json!({
                 "harness": {"model": "fake-chat"},
-                "backends":{"sessions":{GROUP_KEY:"private-output-cli"},"list":[{
-                "id":"private-output-cli","env":{"OPENAI_API_KEY":"fixture-local-cli-key"}, "kind":"cli","cmd":"powershell.exe",
-                "args":["-NoProfile","-NonInteractive","-Command",
-                    "$null = [Console]::In.ReadToEnd(); [IO.File]::WriteAllText((Join-Path $env:HER_RUNTIME_ROOT 'data/cli-private-probe.txt'), '7'); [Console]::Out.WriteLine('CHAT_SECRET synthetic-nickname token-fixture'); [Console]::Error.WriteLine('CHAT_SECRET synthetic-nickname token-fixture'); exit 7"]
-            }]}}),
+                "backends": {
+                    "default": "dsh",
+                    "mcpRustBridge": true,
+                    "list": [{"id": "dsh-unused", "kind": "cli", "cmd": "nonexistent-cli"}]
+                }
+            }),
             ..Seed::default()
         },
     );
@@ -3180,11 +3174,11 @@ fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_harness() {
     fs::write(deps_path, deps.to_string()).unwrap();
     rig.start();
     rig.push(group_event(
-        81806,
+        81807,
         1001,
         "tester",
         "",
-        vec![text_seg("hello CLI")],
+        vec![text_seg("hello dormant dsh")],
     ));
     assert!(wait_for(LONG, || rig
         .ledger()
@@ -3194,19 +3188,14 @@ fn chat_mode_ignores_a_pinned_cli_backend_and_answers_through_harness() {
         rig.ledger()
             .iter()
             .any(|r| r["k"] == "begun" && r["backend"] == "harness"),
-        "chat mode must run the turn on harness: {:?}",
+        "dormant backends.default=dsh must run on harness: {:?}",
         rig.ledger()
     );
     assert!(
-        !rig.root.join("data/cli-private-probe.txt").exists(),
-        "chat mode must not start the pinned CLI"
-    );
-    assert!(rig.data_lines("logs/opencode-trial.jsonl").is_empty());
-    assert!(
         rig.texts_to(GROUP_KEY)
             .iter()
-            .any(|t| t == "harness chat reply"),
-        "harness must answer the chat turn"
+            .any(|t| t == "harness dormant reply"),
+        "harness must answer when backends.default=dsh is dormant"
     );
 }
 
@@ -4038,18 +4027,20 @@ fn handled_rows(rig: &Rig, key: &str) -> i64 {
     .unwrap_or(0)
 }
 
-/// Starts the nightly digest through the console's task route: (HTTP status, body).
+/// Starts the nightly digest through the console's schedule task route: (HTTP status, body).
 fn start_digest(rig: &Rig, request: &str) -> (u16, Value) {
     rig.console(
         "POST",
-        "/api/tasks/memory-digest/run",
-        Some(&json!({"requestId": request})),
+        "/api/schedule/system:memory-digest/run",
+        Some(&json!({"confirm": true, "requestId": request})),
     )
 }
 
 /// The state of the task run `id`.
 fn task_state(rig: &Rig, id: &str) -> Value {
-    rig.console("GET", &format!("/api/tasks/runs/{id}"), None).1["run"]["state"].clone()
+    rig.console("GET", &format!("/api/schedule/runs/{id}"), None)
+        .1["run"]["state"]
+        .clone()
 }
 
 #[test]
@@ -5740,297 +5731,5 @@ fn ticket159_reserved2_thinking_begins_after_checkpoint_preparation() {
             .filter(|r| r["turn"] == id && r["k"] == "started")
             .count(),
         1
-    );
-}
-
-fn reserved_v1_fixture(name: &str, model: &FakeModel) -> Rig {
-    let config = json!({
-        "ackMessage": "",
-        "harness": {"model": "fake-chat", "summaries": false},
-        "social": {
-            "triggerProbability": 0, "proactiveEnabled": false, "activeDurationEnabled": false,
-            "activeCheckMinMs": 0, "activeCheckMaxMs": 0, "activeReplyDelayMinMs": 0,
-            "activeReplyDelayMaxMs": 0, "idleWindowMs": 120000, "idleRetryProbability": 0,
-            "skipProbability": 0, "longGapProbability": 0, "burstIntervalMinMs": 1,
-            "burstIntervalMaxMs": 1
-        }
-    });
-    let mut rig = Rig::new(
-        name,
-        Seed {
-            mode: "reserved",
-            config,
-            ..Seed::default()
-        },
-    );
-    fs::write(
-        rig.root.join("config/harness-api-key"),
-        "synthetic-model-key-172",
-    )
-    .unwrap();
-    let path = rig.root.join("dependencies.json");
-    let mut deps: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    deps["model"] = json!(&model.base);
-    fs::write(path, deps.to_string()).unwrap();
-    rig.console.kill().unwrap();
-    rig.console.wait().unwrap();
-    rig.console = spawn_console(&rig.root, rig.console_port);
-    console_fixture::wait_for_console(
-        &mut rig.console,
-        &mut rig.console_port,
-        &rig.root,
-        CONSOLE_TOKEN,
-        Duration::from_secs(20),
-        |port| spawn_console(&rig.root, port),
-    );
-    rig
-}
-
-#[test]
-fn ticket172_reserved_harness_parity_burst_silence_flush_and_mode_prompt() {
-    let model = FakeModel::start(vec![
-        "第一句 hello world 第二句",
-        "[SILENT]",
-        "flush silent summary",
-        "owner private ok",
-    ]);
-    let mut rig = reserved_v1_fixture("t172-resv1-harness", &model);
-    let cfg_path = rig.root.join("config/config.json");
-    let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
-    cfg["socialV2"]["context"]["stripFromModelText"] = json!(["SECRET172"]);
-    fs::write(&cfg_path, cfg.to_string()).unwrap();
-    fs::write(
-        rig.root.join("data/personas.json"),
-        json!({
-            "format": 1, "nextId": 2, "default": "p1", "overrides": {},
-            "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
-                {"version": 1, "approved": true, "name": "Fixture172", "core": "PERSONA_CORE_172 SECRET172"}
-            ]}}
-        }).to_string(),
-    ).unwrap();
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/settings/set",
-            Some(&json!({"setting":"prompt.mode.chat","value":"CHAT_MODE_PROMPT_172"}))
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/settings/set",
-            Some(&json!({"setting":"prompt.mode.ownerPrivate","value":"OWNER_MODE_PROMPT_172"}))
-        )
-        .0,
-        200
-    );
-    rig.start();
-
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "watching-only172 SECRET172",
-    );
-    assert!(wait_for(LONG, || rig.console("GET", "/api/social", None).1
-        ["pendingSummaries"][GROUP_KEY]
-        == 1));
-    assert!(rig.texts_to(GROUP_KEY).is_empty());
-
-    says(&rig, GROUP_KEY, 1001, "tester", "@9001 #SPLIT15# SECRET172");
-    assert_eq!(
-        rig.wait_texts(GROUP_KEY, 3),
-        ["第一句", "hello world", "第二句"]
-    );
-    assert!(wait_for(LONG, || rig
-        .data_lines("send-outbox.jsonl")
-        .iter()
-        .filter(|r| r["k"] == "confirmed")
-        .count()
-        == 3));
-
-    says(&rig, GROUP_KEY, 1001, "tester", "#SILENT#");
-    assert!(
-        wait_for(LONG, || lock(&model.requests).len() >= 2),
-        "silent turn never reached fake model"
-    );
-    thread::sleep(Duration::from_millis(600));
-    assert_eq!(
-        rig.texts_to(GROUP_KEY).len(),
-        3,
-        "silent marker must not be sent"
-    );
-
-    assert_eq!(
-        rig.console(
-            "POST",
-            "/api/social/flush",
-            Some(&json!({"key": GROUP_KEY}))
-        ),
-        (200, json!({"ok": true}))
-    );
-    assert!(wait_for(LONG, || rig.console("GET", "/api/social", None).1
-        ["pendingSummaries"]
-        == json!({})));
-    thread::sleep(Duration::from_millis(600));
-    assert_eq!(
-        rig.texts_to(GROUP_KEY).len(),
-        3,
-        "summary flush must remain silent"
-    );
-
-    let last_ai = rig.data_json("social-v1.json")["conversations"][GROUP_KEY]["lastAiReplyAt"]
-        .as_i64()
-        .unwrap_or(0);
-    assert!(
-        last_ai > 0,
-        "harness: lastAiReplyAt must advance after burst"
-    );
-
-    says(&rig, OWNER_KEY, OWNER, "owner", "owner-check172");
-    assert_eq!(rig.wait_texts(OWNER_KEY, 1), ["owner private ok"]);
-
-    let requests = lock(&model.requests);
-    assert_eq!(
-        requests.len(),
-        4,
-        "expected 4 harness model requests: {requests:?}"
-    );
-    let sys0 = requests[0]["messages"][0]["content"].as_str().unwrap_or("");
-    assert!(
-        sys0.contains("CHAT_MODE_PROMPT_172"),
-        "group system prompt must carry prompt.mode.chat: {sys0}"
-    );
-    let tools0 = requests[0]["tools"].as_array().unwrap();
-    assert!(tools0
-        .iter()
-        .any(|t| t["function"]["name"] == "memory_index"));
-    assert!(!tools0
-        .iter()
-        .any(|t| t["function"]["name"] == "qq_send_group_message"));
-    assert!(!tools0.iter().any(|t| t["function"]["name"] == "memory_acl"));
-
-    let user0 = requests[0]["messages"]
-        .as_array()
-        .and_then(|a| a.last())
-        .unwrap()["content"]
-        .as_str()
-        .unwrap_or("");
-    assert!(
-        user0.contains("PERSONA_CORE_172 SECRET172"),
-        "role_prefix must not be stripped: {user0}"
-    );
-    assert!(
-        user0.contains("watching-only172 【已隐藏】"),
-        "recent body must strip SECRET172: {user0}"
-    );
-    assert!(
-        !user0.contains("#SPLIT15# SECRET172"),
-        "current body must strip SECRET172: {user0}"
-    );
-
-    let sys3 = requests[3]["messages"][0]["content"].as_str().unwrap_or("");
-    assert!(
-        sys3.contains("OWNER_MODE_PROMPT_172"),
-        "owner system prompt must carry prompt.mode.ownerPrivate: {sys3}"
-    );
-    let tools3 = requests[3]["tools"].as_array().unwrap();
-    assert!(tools3.iter().any(|t| t["function"]["name"] == "memory_acl"));
-    assert!(tools3
-        .iter()
-        .any(|t| t["function"]["name"] == "settings_get"));
-    drop(requests);
-
-    let ledger = rig.ledger();
-    assert!(ledger
-        .iter()
-        .any(|r| r["k"] == "begun" && r["backend"] == "harness" && r["reason"] == "reserved"));
-    assert!(ledger.iter().any(|r| r["k"] == "begun"
-        && r["backend"] == "harness"
-        && r["reason"] == "reserved-summary"));
-}
-
-#[test]
-fn ticket172_r2_mode_exit_waits_for_live_reserved_harness_turn_and_keeps_next_chat_clean() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let entered = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(AtomicBool::new(false));
-    let model = FakeModel::script(vec![
-        ModelReply::Text("held reserved answer".into()),
-        ModelReply::Text("chat after exit".into()),
-    ]);
-    let mut rig = reserved_v1_fixture("t172-r2-mode-exit", &model);
-    let entered_hook = entered.clone();
-    let release_hook = release.clone();
-    lock(&rig.gateway).before_send = Some(Arc::new(move |body| {
-        let text: String = body["message"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s["data"]["text"].as_str())
-            .collect();
-        if text == "held reserved answer" {
-            entered_hook.store(true, Ordering::SeqCst);
-            while !release_hook.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }));
-    rig.start();
-
-    says(&rig, GROUP_KEY, 1001, "tester", "@9001 hold reserved turn");
-    assert!(
-        wait_for(LONG, || entered.load(Ordering::SeqCst)),
-        "live reserved turn never reached held gateway send"
-    );
-    assert!(
-        wait_for(LONG, || rig.ledger().iter().any(|r| r["k"] == "begun"
-            && r["backend"] == "harness"
-            && r["reason"] == "reserved")),
-        "missing open harness reserved turn"
-    );
-
-    let (status, _) = rig.console("POST", "/api/mode", Some(&json!({"mode": "chat"})));
-    assert_eq!(status, 200);
-    // Live bridge ticks reserved Hub::sync_mode() every 500ms; wait > 2 ticks while the harness turn is still open.
-    thread::sleep(Duration::from_millis(1200));
-    assert!(
-        !rig.ledger()
-            .iter()
-            .any(|r| r["k"] == "ended" && r["reason"] == "reserved mode retired"),
-        "mode exit must not write a premature ended record while harness turn is still running"
-    );
-
-    release.store(true, Ordering::SeqCst);
-    assert!(
-        wait_for(LONG, || rig.ledger().iter().any(|r| r["k"] == "ended")),
-        "held reserved turn did not finish after release"
-    );
-
-    says(
-        &rig,
-        GROUP_KEY,
-        1001,
-        "tester",
-        "@9001 reply cleanly after exit",
-    );
-    assert!(
-        wait_for(LONG, || rig
-            .texts_to(GROUP_KEY)
-            .iter()
-            .any(|t| t == "chat after exit")),
-        "next chat turn failed to complete cleanly: {:?}",
-        rig.ledger()
-    );
-    assert!(
-        !rig.ledger().iter().any(|r| r["detail"]
-            .as_str()
-            .unwrap_or("")
-            .contains("unfinished turn")),
-        "SQLite conversations.db must never be left wedged: {:?}",
-        rig.ledger()
     );
 }

@@ -1824,7 +1824,7 @@ mod tests {
             fs::write(root.join("config/config.json"), br#"{"consoleToken":"fixture","backup":{},"rustGroups":["fixture"],"mcpRustBridge":true}"#).unwrap();
             fs::write(root.join("dependencies.json"), br#"{"dsh":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1","model":"http://127.0.0.1:1"}"#).unwrap();
             fs::write(root.join("data/social-v2.json"), "{}").unwrap();
-            fs::write(root.join("resources/roles/test.md"), "old role").unwrap();
+            fs::write(root.join("resources/docs/test.md"), "old doc").unwrap();
             let db = rusqlite::Connection::open(root.join("data/memory.db")).unwrap();
             db.execute_batch(
                 "CREATE TABLE probe(value TEXT); INSERT INTO probe VALUES('old memory');",
@@ -1866,7 +1866,8 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v == "resources/roles/test.md"));
+            .any(|v| v == "resources/docs/test.md"));
+        assert!(location("roles/legacy.md").is_ok(), "historic backup archives with roles/ stay readable");
         assert_eq!(
             preview(&f.context(), &archive, true).unwrap()["replaces"],
             json!(["data/memory.db"])
@@ -2146,9 +2147,9 @@ mod tests {
             .unwrap()
             .execute("UPDATE probe SET value='current memory'", [])
             .unwrap();
-        fs::write(f.0.join("resources/roles/test.md"), "current role").unwrap();
+        fs::write(f.0.join("resources/docs/test.md"), "current doc").unwrap();
         fs::write(f.0.join("data/probe.json"), br#"{"value":"current"}"#).unwrap();
-        fs::write(f.0.join("resources/roles/new.md"), "new role").unwrap();
+        fs::write(f.0.join("resources/docs/new.md"), "new doc").unwrap();
         let mut cfg: Value =
             serde_json::from_slice(&fs::read(f.0.join("config/config.json")).unwrap()).unwrap();
         cfg["currentOnly"] = json!(true);
@@ -2212,14 +2213,14 @@ mod tests {
             assert_eq!(control.stops, 1);
             assert!(control.alerts.is_empty());
             assert_eq!(
-                fs::read_to_string(f.0.join("resources/roles/test.md")).unwrap(),
+                fs::read_to_string(f.0.join("resources/docs/test.md")).unwrap(),
                 if memory_only {
-                    "current role"
+                    "current doc"
                 } else {
-                    "old role"
+                    "old doc"
                 }
             );
-            assert_eq!(f.0.join("resources/roles/new.md").exists(), memory_only);
+            assert_eq!(f.0.join("resources/docs/new.md").exists(), memory_only);
             let state: Value =
                 serde_json::from_slice(&fs::read(f.0.join("data/probe.json")).unwrap()).unwrap();
             assert_eq!(
@@ -2300,10 +2301,10 @@ mod tests {
                 current_config
             );
             assert_eq!(
-                fs::read_to_string(f.0.join("resources/roles/test.md")).unwrap(),
-                "current role"
+                fs::read_to_string(f.0.join("resources/docs/test.md")).unwrap(),
+                "current doc"
             );
-            assert!(f.0.join("resources/roles/new.md").exists());
+            assert!(f.0.join("resources/docs/new.md").exists());
             assert_eq!(
                 fs::read_to_string(f.0.join("data/probe.json")).unwrap(),
                 r#"{"value":"current"}"#

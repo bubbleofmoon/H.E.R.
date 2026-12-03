@@ -189,10 +189,8 @@ pub(crate) fn discovered_tools(
     use crate::config::Mode;
     use crate::harness::profile::Profile;
 
-    let mode = match mode {
-        Some(Mode::Reserved) => Mode::Chat,
-        Some(mode) => mode,
-        None => return Vec::new(),
+    let Some(mode) = mode else {
+        return Vec::new();
     };
     let profile = if let Some(key) = key {
         if !crate::social_state::access_allowed(cfg, mode, key) {
@@ -207,7 +205,7 @@ pub(crate) fn discovered_tools(
             Mode::ClosedAgent if has_owner => Some(Profile::ClosedAgent),
             Mode::Reserved2 if has_owner => Some(Profile::Reserved2Owner),
             Mode::Reserved2 => Some(Profile::Reserved2),
-            Mode::Reserved | Mode::ClosedAgent => None,
+            Mode::ClosedAgent => None,
         }
     };
     let Some(profile) = profile else {

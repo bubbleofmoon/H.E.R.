@@ -498,7 +498,7 @@ fn ticket24_generated_console_token_lives_only_in_the_hardened_token_file() {
     }
     assert_eq!(request_with_token(&context, &token, "GET", "/api/whitelist").0, 200, "the console authenticates with the file token");
     // An ordinary configuration change afterwards keeps "" in config.json.
-    let (status, reply) = request_with_token(&context, &token, "POST", "/api/social");
+    let (status, reply) = request_with_token(&context, &token, "POST", "/api/socialV2/config");
     assert_eq!(status, 200, "{reply}");
     assert_eq!(raw_config(&root)["consoleToken"], "", "a later config write put the generated token into config.json");
     assert!(!std::fs::read_to_string(root.0.join("config/config.json")).unwrap().contains(&token));
@@ -598,9 +598,8 @@ fn ticket24_fix2_a_generated_token_stays_out_of_config_settings_and_audit() {
     assert_eq!(status, 200, "{reply}");
     let generated = reply["token"].as_str().unwrap().to_string();
     let writes = [
-        ("/api/social", json!({"triggerProbability": 0.25})),
         ("/api/socialV2/config", json!({"send": {"maxSendPerMinute": 7}})),
-        ("/api/roles/limit", json!({"maxInjectChars": 5000})),
+        ("/api/role-mode", json!({"mode": "active"})),
         ("/api/slang/config", json!({"injectMax": 5})),
         ("/api/security", json!({"interceptNotify": false, "confirm": true})),
         ("/api/whitelist", json!({"allow": {"groups": [420042, 420043]}, "confirm": true})),
@@ -644,8 +643,7 @@ fn ticket24_fix2_every_config_writer_waits_for_the_gate_and_rereads_inside_it() 
     type Call = Box<dyn FnOnce(RuntimeContext) -> (u16, Value) + Send>;
     let post = |path: &'static str, body: Value| -> Call { Box::new(move |c: RuntimeContext| admin_request(&c, "POST", path, Some(&body))) };
     let writers: Vec<(&str, Call, fn(&Value) -> bool)> = vec![
-        ("roles-limit", post("/api/roles/limit", json!({"maxInjectChars": 5001})), |c| c["role"]["maxInjectChars"] == 5001),
-        ("social-v1", post("/api/social", json!({"triggerProbability": 0.25})), |c| c["social"]["triggerProbability"].as_f64() == Some(0.25)),
+        ("slang-config", post("/api/slang/config", json!({"injectMax": 7})), |c| c["slang"]["injectMax"] == 7),
         ("socialV2-config", post("/api/socialV2/config", json!({"send": {"maxSendPerMinute": 9}})), |c| c["socialV2"]["send"]["maxSendPerMinute"] == 9),
     ];
     for (name, call, landed) in writers {

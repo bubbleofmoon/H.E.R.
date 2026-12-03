@@ -6,15 +6,6 @@ use std::path::PathBuf;
 
 use crate::runtime::{RuntimeArea, RuntimeContext};
 
-/// The explicit per-conversation CLI route, using the same rules as turn dispatch.
-pub(crate) fn pinned_cli_backend<'a>(cfg: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    cfg.pointer("/backends/sessions")
-        .and_then(|sessions| sessions.get(key))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-}
-
 /// 一个 QQ 会话在 DSH 侧的映射。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionRef {
@@ -317,11 +308,9 @@ pub fn patch_token_line(prompt: &str, token: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    include!("pipeline_cli_relay_tests.rs");
     include!("pipeline_engine_tests.rs");
     use super::*;
     use serde_json::{json, Value};
-    use std::sync::{atomic::Ordering, Arc, Mutex};
 
     #[test]
     fn hotfix128_wrapped_fix1_structured_strings_are_masked_before_serialization() {
@@ -464,51 +453,6 @@ mod tests {
         (root, context)
     }
 
-    fn cli_recall_fixture(tag: &str) -> (PathBuf, RuntimeContext, crate::memory::MemoryStore) {
-        let (root, context) = isolated_fixture(tag);
-        let cfg = context.load_config().unwrap();
-        let store = crate::memory::open_store(&context, &cfg).unwrap();
-        store
-            .for_reader("group:42")
-            .write(&crate::memory::NewMemory {
-                owner_type: "session",
-                scope: Some("group"),
-                kind: "fact",
-                subject: None,
-                content: "recalled fixture memory",
-                tags: None,
-                source: "fixture",
-                importance: 0.5,
-            })
-            .unwrap();
-        (root, context, store)
-    }
-
-    fn recall_hits_of(store: &crate::memory::MemoryStore) -> i64 {
-        crate::memory::recall(
-            &store.for_reader("group:42"),
-            "recalled fixture memory",
-            None,
-            5,
-            &[],
-        )
-        .unwrap()
-        .iter()
-        .map(|h| h.hits)
-        .sum()
-    }
-
-    #[test]
-    fn a_cli_fallback_that_fails_delivers_nothing_and_counts_no_recall_hit() {
-        let (root, context, store) = cli_recall_fixture("cli-recall-failed");
-        let cfg = json!({"backends":{"list":[{"id":"fixture-cli","kind":"cli","cmd":"definitely-not-a-real-command-xyz"}]}});
-        assert!(crate::backend::cli_fallback_by_id_with_runtime(&context, &cfg, "fixture-cli", "group:42", "prompt", 5).is_err());
-        assert!(crate::backend::cli_fallback_by_id_with_runtime(&context, &json!({}), "fixture-cli", "group:42", "prompt", 5).is_err());
-        assert_eq!(recall_hits_of(&store), 0);
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn hf136_fix1_intent_write_failure_still_stops_and_revokes() {
         let root = fake_runtime_root("hf136-fix1-intent-failure");
@@ -559,15 +503,12 @@ mod tests {
                 control: control.clone(),
                 payload: crate::turn_engine::TurnPayload::Reserved2 {
                     harness_prompt: "hi".into(),
-                    cli_prompt: String::new(),
-                    cli_prompt_refs: vec![],
                     self_identity: None,
                     dispatch_token: Some(before.clone()),
                     dispatch_deadline: None,
                     dispatch_wake: None,
                     retries_remaining: None,
                 },
-                cli_provider: None,
             })
             .await;
         let after = crate::social_state::token(&context, key).unwrap().unwrap();

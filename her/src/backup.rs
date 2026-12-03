@@ -1408,7 +1408,7 @@ pub(crate) fn runtime_inventory(
         }
         Ok(())
     }
-    for (name, recursive) in [("roles", false), ("patches", true), ("docs", true)] {
+    for (name, recursive) in [("patches", true), ("docs", true)] {
         tree(context, name, recursive, &mut files, check)?;
     }
     let readme = context.resolve_path(
@@ -2476,7 +2476,6 @@ mod tests {
                 "manifest.json",
                 "memory.db",
                 "patches/nested/fix.txt",
-                "roles/main.md",
                 "state/social-v2.json",
                 "说明.md"
             ]
@@ -2817,7 +2816,7 @@ mod tests {
         let start = timestamp("2026-02-01T03:59:00Z");
         let clock = std::sync::Arc::new(crate::dependency::ManualClock::new(start));
         let task_api = || crate::supervisor::task_api_with_clock(&context, &config, clock.clone()).unwrap();
-        let observe = |api: &crate::console_tasks::TasksApi| {
+        let observe = |api: &crate::console_schedule::TasksApi| {
             super::monitor_notices(&context, &config, api.dispatcher.store(), clock.now_ms())
                 .unwrap();
         };

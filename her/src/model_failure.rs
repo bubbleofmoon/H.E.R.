@@ -194,44 +194,108 @@ impl Failure {
     }
 }
 
-/// Resolve only configured identity fields; no command lines, environment, prompt or error text.
-pub fn cli_identity(cfg: &Value, id: &str) -> (String, String) {
-    let list = cfg
-        .pointer("/backends/list")
-        .or_else(|| cfg.get("backends"))
-        .and_then(Value::as_array);
-    let item = list.and_then(|items| items.iter().find(|v| v["id"] == id));
-    let field = |name| {
-        item.and_then(|v| v.get(name))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
-    let mut model = field("model");
-    if model.is_empty() {
-        if let Some(args) = item.and_then(|v| v["args"].as_array()) {
-            for (i, arg) in args.iter().enumerate() {
-                if matches!(arg.as_str(), Some("--model" | "-m")) {
-                    model = args.get(i + 1).and_then(Value::as_str).unwrap_or("").into();
-                } else if let Some(value) = arg.as_str().and_then(|s| s.strip_prefix("--model=")) {
-                    model = value.into();
-                }
-            }
-        }
+/// Parse a structured JSON error/refusal envelope returned by an OpenAI-compatible or Gemini-like endpoint.
+pub(crate) fn json_output_failure(value: &Value) -> Option<Failure> {
+    let error = value
+        .get("error")
+        .filter(|v| !v.is_null() && **v != Value::Bool(false));
+    let status = value["status"]
+        .as_u64()
+        .filter(|status| (400..600).contains(status));
+    if let Some(status @ (408 | 429 | 500..=599)) = status {
+        return Some(classify_json_error(&status.to_string(), ""));
     }
-    let provider = field("provider");
-    (
-        if provider.is_empty() {
-            "unspecified".into()
-        } else {
-            provider
-        },
-        if model.is_empty() {
-            "unspecified".into()
-        } else {
-            model
-        },
-    )
+    if value["type"] == "refusal" {
+        return Some(Failure::new("refusal", "MODEL_REFUSAL"));
+    }
+    let error_result = status.is_some()
+        || error.is_some()
+        || value["is_error"] == true
+        || value["isError"] == true
+        || value["type"] == "error"
+        || value["status"] == "error"
+        || value["ok"] == false
+        || value["success"] == false
+        || value["errorMessage"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        || value["subtype"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("error"));
+    if error_result {
+        let code = error
+            .and_then(|error| {
+                ["code", "type", "status"]
+                    .into_iter()
+                    .find_map(|name| error_code(&error[name]))
+            })
+            .or_else(|| error_code(&value["code"]))
+            .or_else(|| status.map(|status| status.to_string()))
+            .unwrap_or_default();
+        let message = error
+            .and_then(|error| error["message"].as_str().or_else(|| error.as_str()))
+            .or_else(|| value["errorMessage"].as_str())
+            .or_else(|| value["message"].as_str())
+            .unwrap_or_default();
+        return Some(classify_json_error(&code, message));
+    }
+    let choice = &value["choices"][0];
+    let candidates = value["candidates"].as_array();
+    if value["stop_reason"] == "refusal"
+        || is_refusal_field(&value["refusal"])
+        || is_refusal_field(&choice["message"]["refusal"])
+        || choice["finish_reason"] == "content_filter"
+        || value
+            .pointer("/promptFeedback/blockReason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !matches!(reason, "" | "BLOCK_REASON_UNSPECIFIED"))
+        || candidates.is_some_and(Vec::is_empty)
+        || matches!(
+            value["candidates"][0]["finishReason"].as_str(),
+            Some("SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "RECITATION")
+        )
+    {
+        return Some(Failure::new("refusal", "MODEL_REFUSAL"));
+    }
+    None
+}
+
+fn error_code(value: &Value) -> Option<String> {
+    match value {
+        Value::String(code) if !code.is_empty() => Some(code.clone()),
+        Value::Number(code) => Some(code.to_string()),
+        _ => None,
+    }
+}
+
+fn is_refusal_field(value: &Value) -> bool {
+    *value == true || value.as_str().is_some_and(|text| !text.trim().is_empty())
+}
+
+fn classify_json_error(code: &str, message: &str) -> Failure {
+    match code.parse::<u16>() {
+        Ok(408) => Failure::new("timeout", code),
+        Ok(500..=599) => Failure::new("backend", code),
+        _ => Failure::classify(code, message),
+    }
+}
+
+/// Detect empty answers or leading diagnostic/refusal banners in plain model text output.
+pub(crate) fn plain_output_failure(answer: &str) -> Option<Failure> {
+    if answer.trim().is_empty() {
+        return Some(Failure::new("empty-response", "EMPTY_ANSWER"));
+    }
+    static DIAGNOSTIC: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let diagnostic = DIAGNOSTIC.get_or_init(|| {
+        regex::Regex::new(
+            r"(?im)^\s*(?:traceback \(most recent call last\):|[a-z_][a-z0-9_.]*(?:error|exception):|exception:|error:|api error:|fatal:|\[error\]|http(?:/\d(?:\.\d)?)?\s+[45]\d{2}\b|(?:<!doctype html|<html|<head|<body)\b|thread '[^']*' panicked|the prompt could not be submitted|the prompt was blocked|i cannot assist with|i can't assist with)"
+        )
+        .ok()
+    });
+    diagnostic
+        .as_ref()
+        .is_some_and(|re| re.is_match(answer))
+        .then(|| Failure::classify("", answer))
 }
 
 pub fn notify(
@@ -458,5 +522,28 @@ mod tests {
             unsafe_code.summary(),
             "model/backend backend (BACKEND_ERROR)"
         );
+    }
+
+    #[test]
+    fn json_and_plain_output_failure_classifiers_handle_refusals_and_prose() {
+        assert_eq!(plain_output_failure("   ").unwrap().code, "EMPTY_ANSWER");
+        assert_eq!(
+            plain_output_failure("I cannot assist with that.").unwrap().class,
+            "refusal"
+        );
+        assert!(plain_output_failure("ordinary safety reply").is_none());
+        assert_eq!(
+            json_output_failure(&json!({"error": {"code": 429, "message": "rate"}}))
+                .unwrap()
+                .class,
+            "quota"
+        );
+        assert_eq!(
+            json_output_failure(&json!({"choices": [{"finish_reason": "content_filter"}]}))
+                .unwrap()
+                .class,
+            "refusal"
+        );
+        assert!(json_output_failure(&json!({"choices": [{"finish_reason": "stop"}]})).is_none());
     }
 }

@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-stop-review-') as tmp:
     def web_stop():
         conn=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
         try:
-            conn.request('POST','/api/tasks/lifecycle',json.dumps({'state':'stopped','confirm':True}),
+            conn.request('POST','/api/schedule/lifecycle',json.dumps({'state':'stopped','confirm':True}),
                          {'x-console-token':'fixture-token','Content-Type':'application/json','Origin':f'http://127.0.0.1:{port}'})
             response=conn.getresponse()
             return response.status,json.loads(response.read())

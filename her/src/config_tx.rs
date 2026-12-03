@@ -2031,7 +2031,7 @@ mod tests {
             4500
         );
 
-        for secret in ["webSearch.apiKey", "cliModel.apiKey", "security.outboundGuard"] {
+        for secret in ["webSearch.apiKey", "harness.apiKey", "security.outboundGuard"] {
             assert!(setting_is_secret(secret), "{secret}");
             assert_eq!(
                 settings_action("settings-get", &json!({"settingKey": secret}), &cfg, &context)
@@ -2110,7 +2110,7 @@ mod tests {
             "id": "tx-1",
             "ts": 1000,
             "method": "POST",
-            "path": "/api/social",
+            "path": "/api/socialV2/config",
             "status": 200,
             "files": [{
                 "file": "config/config.json",

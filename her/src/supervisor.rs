@@ -335,7 +335,7 @@ thread_local! {
 }
 
 /// Construct the same fixed registry and store for the supervisor and the authenticated console.
-pub fn task_api(context: &RuntimeContext, cfg: &Value) -> Result<crate::console_tasks::TasksApi, String> {
+pub fn task_api(context: &RuntimeContext, cfg: &Value) -> Result<crate::console_schedule::TasksApi, String> {
     task_api_with_clock(context, cfg, Arc::new(SystemClock))
 }
 
@@ -343,7 +343,7 @@ pub(crate) fn task_api_with_clock(
     context: &RuntimeContext,
     cfg: &Value,
     clock: Arc<dyn Clock>,
-) -> Result<crate::console_tasks::TasksApi, String> {
+) -> Result<crate::console_schedule::TasksApi, String> {
     let root = context.runtime_root().to_path_buf();
     let store_dir = context.resolve_path(RuntimeArea::Data, "tasks", PathIntent::CreateDirectory)
         .map_err(str::to_string)?;
@@ -419,7 +419,7 @@ pub(crate) fn task_api_with_clock(
     let mut scheduler = Scheduler::new(|def| enabled_in(context, cfg, def), crate::local_time::configured_zone(cfg), clock.now_ms());
     scheduler.refresh_schedules(cfg, clock.now_ms());
     let scheduler = Arc::new(Mutex::new(scheduler));
-    Ok(crate::console_tasks::TasksApi { dispatcher, scheduler, desired: DesiredStore::new(context.data_dir().join("lifecycle")) })
+    Ok(crate::console_schedule::TasksApi { dispatcher, scheduler, desired: DesiredStore::new(context.data_dir().join("lifecycle")) })
 }
 
 fn owner_gate(context: &RuntimeContext, name: &str) -> Result<OwnerGate, String> {

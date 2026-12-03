@@ -462,10 +462,9 @@ fn decide_evidence(turn: &Turn, sends: &SendState, validity: Result<(), String>)
 fn validity(context: &RuntimeContext, cfg: &Value, turn: &Turn) -> Result<(), String> {
     let admitted = if turn.reserved2 || turn.wake_claim.is_some() {
         crate::social_state::inbound_admitted(cfg, &turn.key)
-    } else if turn.reason.starts_with("reserved") {
-        crate::chat::allowed_key(cfg, &turn.key)
     } else {
-        crate::chat::allowed_in_mode(cfg, crate::social_state::mode(context), &turn.key)
+        let mode = crate::social_state::mode_checked(context).map_err(String::from)?;
+        crate::chat::allowed_in_mode(cfg, mode, &turn.key)
     };
     if !admitted {
         return Err("会话已不在允许范围内".to_string());
@@ -523,9 +522,12 @@ fn hand_back(journal: &Journal, keys: &[String]) {
 }
 
 fn allowed(context: &RuntimeContext, cfg: &Value, event: &Replayable) -> bool {
-    match crate::social_state::mode(context) {
-        crate::config::Mode::Reserved2 => crate::social_state::inbound_admitted(cfg, &event.conversation),
-        mode => crate::chat::allowed_in_mode(cfg, mode, &event.conversation),
+    match crate::social_state::mode_checked(context) {
+        Ok(crate::config::Mode::Reserved2) => {
+            crate::social_state::inbound_admitted(cfg, &event.conversation)
+        }
+        Ok(mode) => crate::chat::allowed_in_mode(cfg, mode, &event.conversation),
+        Err(_) => false,
     }
 }
 
@@ -1084,38 +1086,6 @@ impl Pass<'_> {
             if turn.state == State::Resolved && !turn.resolution_applied {
                 continue;
             }
-            if !turn.reserved2
-                && turn.reason.starts_with("reserved")
-                && turn.state == State::Failed
-                && (turn.attempts.is_empty() || turn.notes.iter().any(|n| n["verdict"] == "unsubmitted"))
-            {
-                // The live reserved driver owns its delayed retries. Leave processing input
-                // recoverable until it settles the job; only a restart interrupts that input.
-                let keys: Vec<String> = turn.inbound.iter()
-                    .filter(|key| {
-                        journal.stage_of(key).ok().flatten().as_deref() == Some("interrupted")
-                            && turns.iter().rev().find(|t| t.inbound.contains(key)).map(|t| &t.id)
-                                == Some(&turn.id)
-                    })
-                    .cloned()
-                    .collect();
-                if keys.is_empty() {
-                    continue;
-                }
-                if crate::social_state::mode(self.context) == crate::config::Mode::Reserved
-                    && validity(self.context, self.cfg, turn).is_ok()
-                {
-                    if Recorder::attach(self.context, &turn.id, &turn.key)
-                        .verified("resume", "reserved pre-submit failure interrupted during retry delay")
-                        .is_ok()
-                    {
-                        hand_back(journal, &keys);
-                    }
-                } else {
-                    settle(journal, &keys, "handled");
-                }
-                continue;
-            }
             if turn.backend == "harness" && turn.state == State::Abandoned && !abandoned_closed.contains(&turn.id) {
                 match close_interrupted_harness(
                     self.context,
@@ -1551,15 +1521,12 @@ mod tests {
                 control: crate::turn_engine::TurnControl::default_harness(),
                 payload: crate::turn_engine::TurnPayload::Reserved2 {
                     harness_prompt: String::new(),
-                    cli_prompt: String::new(),
-                    cli_prompt_refs: vec![],
                     self_identity: None,
                     dispatch_token: None,
                     dispatch_deadline: Some(10),
                     dispatch_wake: None,
                     retries_remaining: None,
                 },
-                cli_provider: None,
             })
             .await;
         let err = outcome.error_message().unwrap_or_default().to_string();
@@ -3791,37 +3758,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ticket172_reserved_and_reserved_summary_pre_submit_failures_resume_without_altering_reserved2() {
-        for reason in ["reserved", "reserved-summary"] {
-            let fx = setup_submitted_harness_turn(&format!("her-172-{reason}-"), "reserved", false, None, true);
-            {
-                let conn = rusqlite::Connection::open(fx.context.runtime_root().join("data/conversations.db")).unwrap();
-                conn.execute("UPDATE turn_ledger_turns SET reason=?1 WHERE id=?2", rusqlite::params![reason, fx.turn_id]).unwrap();
-            }
-            let rec = Recorder::attach(&fx.context, &fx.turn_id, "group:1");
-            rec.verified("unsubmitted", "reserved retry is safe").unwrap();
-            rec.end("failed", "route unconfigured").unwrap();
-
-            let turns = turn_ledger::read_turns(&fx.context).unwrap();
-            Pass { context: &fx.context, cfg: &fx.cfg }.finished(&fx.journal, &turns);
-            assert_eq!(fx.journal.stage_of(&fx.input).unwrap().as_deref(), Some("received"), "{reason}: interrupted event must resume");
-            let queued = take_resumable();
-            assert!(queued.iter().any(|ev| ev.event_key == fx.input), "{reason}: event must be handed back for replay");
-        }
-
-        // An open interrupted Gen-1 `reserved` harness turn pauses as `harness-interrupted`, never #297 auto-reconciled.
-        let fx_open = setup_submitted_harness_turn("her-172-open-", "reserved", false, None, false);
-        let journal = Journal::open(&fx_open.context).unwrap();
-        let turns = turn_ledger::read_turns(&fx_open.context).unwrap();
-        let turn = turns.iter().find(|t| t.id == fx_open.turn_id).unwrap();
-        Pass { context: &fx_open.context, cfg: &fx_open.cfg }.reconcile(&journal, turn, &turns, &Ok(vec![])).await;
-        let paused = turn_ledger::read_turn(&fx_open.context, &fx_open.turn_id).unwrap().unwrap();
-        assert_eq!(paused.state, State::Paused);
-        assert_eq!(paused.pause_reason, "harness-interrupted");
-    }
-
-    #[tokio::test]
-    async fn ticket172_r2_allow_all_when_empty_recovers_reserved_and_refuses_deny_and_reserved2() {
+    async fn ticket172_allow_all_when_empty_recovers_chat_and_refuses_reserved2() {
         let mut allow_empty_cfg = json!({
             "consoleToken": "synthetic-review-token-172",
             "allow": {"groups": []},
@@ -3829,39 +3766,31 @@ mod tests {
             "deny": {"groups": [99]},
             "harness": {"model": "fake-chat"}
         });
-        for reason in ["reserved", "reserved-summary"] {
-            let fx = setup_submitted_harness_turn(&format!("her-172-r2-{reason}-"), "reserved", false, None, true);
-            std::fs::write(fx.context.runtime_root().join("config/config.json"), allow_empty_cfg.to_string()).unwrap();
-            {
-                let conn = rusqlite::Connection::open(fx.context.runtime_root().join("data/conversations.db")).unwrap();
-                conn.execute("UPDATE turn_ledger_turns SET reason=?1 WHERE id=?2", rusqlite::params![reason, fx.turn_id]).unwrap();
-            }
-            let rec = Recorder::attach(&fx.context, &fx.turn_id, "group:1");
-            rec.verified("unsubmitted", "reserved retry is safe").unwrap();
-            rec.end("failed", "route unconfigured").unwrap();
+        // An open interrupted `chat` harness turn pauses as `harness-interrupted`, never #297 auto-reconciled.
+        let fx_open = setup_submitted_harness_turn("her-172-open-", "chat", false, None, false);
+        let journal = Journal::open(&fx_open.context).unwrap();
+        let turns = turn_ledger::read_turns(&fx_open.context).unwrap();
+        let turn = turns.iter().find(|t| t.id == fx_open.turn_id).unwrap();
+        Pass { context: &fx_open.context, cfg: &fx_open.cfg }.reconcile(&journal, turn, &turns, &Ok(vec![])).await;
+        let paused = turn_ledger::read_turn(&fx_open.context, &fx_open.turn_id).unwrap().unwrap();
+        assert_eq!(paused.state, State::Paused);
+        assert_eq!(paused.pause_reason, "harness-interrupted");
 
-            let turns = turn_ledger::read_turns(&fx.context).unwrap();
-            Pass { context: &fx.context, cfg: &allow_empty_cfg }.finished(&fx.journal, &turns);
-            assert_eq!(
-                fx.journal.stage_of(&fx.input).unwrap().as_deref(),
-                Some("received"),
-                "{reason}: allowAllWhenEmpty must recover Gen-1 reserved event"
-            );
-            assert!(take_resumable().iter().any(|ev| ev.event_key == fx.input));
-
-            // Orphan event in allowAllWhenEmpty reserved mode must also recover; denied group:99 must settle handled.
-            let orphan_ok = format!("group:43|message:501-{reason}");
-            let orphan_deny = format!("group:99|message:502-{reason}");
-            for (k, conv) in [(&orphan_ok, "group:43"), (&orphan_deny, "group:99")] {
-                fx.journal.record_received(k, conv, "{}", 2).unwrap();
-                fx.journal.mark_processing(std::slice::from_ref(k), 3).unwrap();
-            }
-            fx.journal.recover_interrupted(now()).unwrap();
-            Pass { context: &fx.context, cfg: &allow_empty_cfg }.orphans(&fx.journal, &turns);
-            assert_eq!(fx.journal.stage_of(&orphan_ok).unwrap().as_deref(), Some("received"));
-            assert_eq!(fx.journal.stage_of(&orphan_deny).unwrap().as_deref(), Some("handled"));
-            let _ = take_resumable();
+        // Orphan event in allowAllWhenEmpty chat mode must recover; denied group:99 must settle handled.
+        let fx_chat = setup_submitted_harness_turn("her-172-r2-chat-", "chat", false, None, true);
+        std::fs::write(fx_chat.context.runtime_root().join("config/config.json"), allow_empty_cfg.to_string()).unwrap();
+        let orphan_ok = "group:43|message:501-chat";
+        let orphan_deny = "group:99|message:502-chat";
+        for (k, conv) in [(orphan_ok, "group:43"), (orphan_deny, "group:99")] {
+            fx_chat.journal.record_received(k, conv, "{}", 2).unwrap();
+            fx_chat.journal.mark_processing(&[k.to_string()], 3).unwrap();
         }
+        fx_chat.journal.recover_interrupted(now()).unwrap();
+        let chat_turns = turn_ledger::read_turns(&fx_chat.context).unwrap();
+        Pass { context: &fx_chat.context, cfg: &allow_empty_cfg }.orphans(&fx_chat.journal, &chat_turns);
+        assert_eq!(fx_chat.journal.stage_of(orphan_ok).unwrap().as_deref(), Some("received"));
+        assert_eq!(fx_chat.journal.stage_of(orphan_deny).unwrap().as_deref(), Some("handled"));
+        let _ = take_resumable();
 
         // reserved2 must still refuse allowAllWhenEmpty: true.
         let fx2 = setup_submitted_harness_turn("her-172-r2-res2-", "reserved2", true, None, true);

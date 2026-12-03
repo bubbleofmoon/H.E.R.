@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix='ticket27-restart-') as tmp:
         new = wait_for(lambda: (pid if (pid := request('GET','/api/health')[1]['pid']) != old else None), 'console was not restarted')
         assert new != old
         def completed_history():
-            history = request('GET','/api/tasks/runs')[1]
+            history = request('GET','/api/schedule/runs')[1]
             return history if any(r['taskId']=='console-restart' and r['state']=='succeeded' for r in history['runs']) else None
         history = wait_for(completed_history, 'restart has no successful run record')
         assert any(r['taskId']=='console-restart' and r['source']=='manual' for r in history['runs'])

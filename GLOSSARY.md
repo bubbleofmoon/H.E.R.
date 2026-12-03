@@ -19,9 +19,6 @@ The participation mode that provides ordinary chat in allowed group and private 
 **Admin agent (管理员代理, `closed-agent`)**:
 The participation mode for the administrator's private session. The Admin agent can pause a tool call to ask the owner a question or request approval of a specific group send.
 
-**First-generation simulation (一代仿真, `reserved`)**:
-The first-generation participation mode that imitates a group member through participation states such as watching, active, probing and leaving.
-
 **Second-generation simulation (二代仿真, `reserved2`)**:
 The second-generation participation mode in which the agent itself reads messages, speaks, waits, and sets wake-ups or lurks. The turn engine runs the model and tools within the same wake and reply timing rules.
 

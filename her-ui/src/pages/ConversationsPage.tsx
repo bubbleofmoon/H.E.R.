@@ -44,7 +44,6 @@ const SCOPE_EVENT = 'her-scope-updated';
 const PARTICIPATE_MODE_SHORT: Record<string, string> = {
   reserved2: '二代仿真',
   chat: '普通聊天',
-  reserved: '一代仿真',
   'closed-agent': '管理员代理',
 };
 
@@ -322,7 +321,7 @@ export const ConversationsPage: React.FC = () => {
     openConfirm({
       title: '立即运行监督进程重载实时范围？',
       description:
-        '将触发监督进程 watchdog 任务（POST /api/tasks/watchdog/run），按最新允许范围重启实时服务进程；正在进行的回合会先安全收尾。',
+        '将触发监督进程 watchdog 任务（POST /api/schedule/system:watchdog/run），按最新允许范围重启实时服务进程；正在进行的回合会先安全收尾。',
       confirmLabel: '立即运行监督进程应用',
       danger: true,
       onConfirm: async () => {

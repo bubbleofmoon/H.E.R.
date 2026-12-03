@@ -30,71 +30,6 @@ pub(crate) fn read_data_json(context: &RuntimeContext, relative: &str) -> Option
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
 }
 
-pub fn role_for_session_with_runtime(context: &RuntimeContext, key: &str) -> Option<String> {
-    // Role cards are retired in companion modes; identity comes from the persona library there.
-    if crate::persona::applies(context) {
-        return None;
-    }
-    let map = read_data_json(context, "role-map.json").unwrap_or_else(|| serde_json::json!({}));
-
-    if let Some(sessions) = map.get("sessions").and_then(|s| s.as_object()) {
-        if let Some(v) = sessions.get(key) {
-            match v {
-                Value::Null => return None,
-                Value::String(s) if s.is_empty() => return None,
-                Value::String(s) => return Some(s.clone()),
-                _ => {} // Ignore unexpected types and continue fallback.
-            }
-        }
-    }
-
-    if let Some(groups) = map.get("roleGroups").and_then(|g| g.as_array()) {
-        let wanted = key.trim_matches(crate::role::js_is_space);
-        for g in groups {
-            let hit = g
-                .get("sessions")
-                .and_then(|s| s.as_array())
-                .map(|a| {
-                    a.iter().any(|x| match x {
-                        Value::String(s) => s.trim_matches(crate::role::js_is_space) == wanted,
-                        Value::Number(n) => n.to_string() == wanted,
-                        _ => false,
-                    })
-                })
-                .unwrap_or(false);
-            if !hit {
-                continue;
-            }
-            match g.get("role") {
-                Some(Value::Null) => return None,
-                Some(Value::String(s)) if s.is_empty() => return None,
-                Some(Value::String(s)) => return Some(s.clone()),
-                _ => break,
-            }
-        }
-    }
-
-    // JS: a string default wins ("" means no role); an explicit null means no role.
-    match map.get("default") {
-        Some(Value::String(s)) if s.is_empty() => return None,
-        Some(Value::String(s)) => return Some(s.clone()),
-        Some(Value::Null) => return None,
-        _ => {}
-    }
-
-    read_data_json(context, "current-role.json")
-        .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(|s| s.to_string()))
-        .filter(|s| !s.is_empty())
-}
-
-/// 角色行（对应 JS 的 roleLine）。没配角色卡时返回空串。
-pub fn role_line_with_runtime(context: &RuntimeContext, key: &str) -> String {
-    match role_for_session_with_runtime(context, key) {
-        Some(name) => format!("【当前角色】{name}（如需查阅当前启用的完整角色卡正文内容，请调用提示词查询接口 qq_get_prompt 读取）\n\n"),
-        None => String::new(),
-    }
-}
-
 /// Resolved persona identity block for a conversation against its Identity layer budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResolvedIdentity {
@@ -162,62 +97,13 @@ pub(crate) fn identity_core(context: &RuntimeContext, cfg: &Value, key: &str) ->
     }
 }
 
-/// Chat and first-generation prompts: the persona core, else the role card (closed-agent).
+/// Chat and first-generation prompts: the active persona core; empty in closed-agent.
 pub fn identity_hint_v1(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
-    let core = identity_core(context, cfg, key);
-    if core.is_empty() { role_hint_v1(context, cfg, key) } else { core.trim_end().to_string() }
-}
-
-/// JS `roleRawContent(key)`: the role card file of the session's role, or an empty string.
-/// The name is sanitized again at read time (the state files are hand-editable) and must stay
-/// inside the roles directory.
-pub fn role_raw_content(context: &RuntimeContext, key: &str) -> String {
-    let Some(name) = role_for_session_with_runtime(context, key) else { return String::new() };
-    let safe = crate::role::sanitize_name(&name);
-    if safe.is_empty() || safe.contains("..") {
-        return String::new();
-    }
-    context
-        .read_text(RuntimeArea::Resources, &format!("roles/{safe}.md"))
-        .unwrap_or_default()
+    identity_core(context, cfg, key).trim_end().to_string()
 }
 
 pub(crate) fn role_inject_limit(cfg: &Value) -> usize {
-    crate::role::apply_inject_limit(cfg.get("role").and_then(|r| r.get("maxInjectChars")))
-}
-
-/// JS `roleHintForMode(mode, key)`: keep the sections of this mode, then cut to the limit.
-fn role_hint_for_mode(context: &RuntimeContext, cfg: &Value, key: &str, mode: &str) -> String {
-    let selected = crate::role::select_role_text(&role_raw_content(context, key), mode);
-    if selected.is_empty() {
-        return String::new();
-    }
-    let limit = role_inject_limit(cfg);
-    if crate::role::utf16_len(&selected) > limit {
-        crate::social_mem::truncate_text(&selected, limit as i64)
-    } else {
-        selected
-    }
-}
-
-/// JS `currentRoleHint(key)` (first-generation card text).
-pub fn role_hint_v1(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
-    role_hint_for_mode(context, cfg, key, crate::role::MODE_V1)
-}
-
-/// JS `currentRoleHintV2(key)`: the second-generation card text filtered by explicit mode sections.
-pub fn role_hint_v2(context: &RuntimeContext, cfg: &Value, key: &str) -> String {
-    v2_card_lines(&role_hint_for_mode(context, cfg, key, crate::role::MODE_V2))
-}
-
-/// The reserved2 view of a whole role card, uncut; persona import stores it as the core.
-pub(crate) fn role_card_v2_text(card: &str) -> String {
-    v2_card_lines(&crate::role::select_role_text(card, crate::role::MODE_V2))
-}
-
-/// Preserves explicit mode-filtered persona prose verbatim without substring line deletion or space rewriting.
-fn v2_card_lines(raw: &str) -> String {
-    raw.to_string()
+    crate::text_util::apply_inject_limit(cfg.get("role").and_then(|r| r.get("maxInjectChars")))
 }
 
 /// Operator-configured initial prompt, injected only on the first bootstrap wake so it is not repeated every turn.
@@ -416,13 +302,17 @@ fn hf119_reply_prompt_leaves_timing_to_the_bridge() {
     let line = reply_line(&serde_json::json!({}), &serde_json::json!({}));
     assert!(!line.contains("qq_wait_for_messages"), "reply timing must be enforced in code: {line}");
     assert!(line.contains("桥接") && line.contains("自动") && line.contains("newMessages"), "{line}");
-    let yaml = include_str!("../tests/fixtures/qq-chat-v2-reply-timing.yml");
-    let preset = crate::preset_prompt::extract_prefix(yaml).expect("fixture contains a persona prefix");
-    assert!(
-        preset.starts_with("【纸灯值班手册】\n准备好回复就调用发送工具，首条消息也一样。"),
-        "wrong preset prefix for the reply-timing check"
-    );
-    assert!(!preset.contains("purpose=\"reply\""), "preset still instructs a first-reply wait");
+    assert!(!line.contains("purpose=\"reply\""), "reply line must not instruct a first-reply wait");
+    for default_text in [
+        crate::prompt_text::GROUP_CONDUCT,
+        crate::prompt_text::REPEAT,
+        crate::prompt_text::NO_MODE_PROMPT,
+    ] {
+        assert!(
+            !default_text.contains("purpose=\"reply\""),
+            "live prompt defaults must not instruct a first-reply wait: {default_text}"
+        );
+    }
 }
 
 fn question_line(cfg: &Value) -> String {
@@ -1393,9 +1283,6 @@ pub fn build_reminder_with_runtime(
     let pre_sleep_ms = crate::wake::required_pre_sleep_ms(&cfg, key);
 
     let mut out = String::new();
-    // 角色行必须在最前（JS 的 roleLine）：有角色卡的会话，提醒里也得先报身份，
-    // 否则模型可能在"没有角色"的语境下收尾。之前漏了这一段。
-    out.push_str(&role_line_with_runtime(context, key));
     out.push_str(&identity_line(&crate::model_view::strip_from_model_text(self_name, &cfg), self_qq));
     out.push_str(&token_line(token));
     out.push_str("【提醒】本轮对话还没执行收尾动作。离开前务必借助 qq_set_wake_config 设妥下一次唤醒方案（定时休眠、被艾特、称呼、触发词、直问、随机概率或特定成员等），或者提交本轮已阅览妥当的本地进度序号标记已读，避免会话陷入无法再被唤起的「永眠」状态。");
@@ -1510,7 +1397,6 @@ fn build_inner_with_refs(
     let token = conv.token().unwrap_or("");
 
     let mut out = String::new();
-    out.push_str(&role_line_with_runtime(context, key));
     out.push_str(&identity_core(context, &cfg, key));
     if crate::persona::applies(context) {
         out.push_str(&crate::rules::boundary_core_block(&cfg));
@@ -1572,191 +1458,6 @@ fn build_inner_with_refs(
 }
 
 #[cfg(test)]
-/// Self-contained prompt builder for CLI/text-only backends without MCP tool calls.
-/// Inlines recent context, status, and identity so the model outputs only the final message text
-/// for Rust to deliver directly.
-pub fn build_text_only_with_runtime(
-    context: &RuntimeContext,
-    key: &str,
-    recent: &[String],
-    self_name: &str,
-    self_qq: &str,
-) -> String {
-    match build_text_only_inner(context, key, recent, self_name, self_qq, "", false) {
-        Ok((prompt, _)) => prompt,
-        Err(_) => String::new(),
-    }
-}
-
-/// Ticket 33: the pinned-CLI prompt for one wake. A `reminder:<id>` wake carries the reminder content and asks for it
-/// to be said, since the CLI has no tools and its one reply is the delivery; other reasons get the plain prompt.
-#[cfg(test)]
-pub fn build_text_only_for_wake(context: &RuntimeContext, key: &str, reason: &str, self_name: &str, self_qq: &str) -> String {
-    match build_text_only_inner(context, key, &[], self_name, self_qq, reason, false) {
-        Ok((prompt, _)) => prompt,
-        Err(_) => String::new(),
-    }
-}
-
-/// Checked variant for reserved2 pinned-CLI wakes: fails with `BriefingError::IdentityUnavailable`
-/// when an assigned persona's core cannot fit or load and no approved compact form exists.
-pub(crate) fn try_build_text_only_for_wake_with_refs(
-    context: &RuntimeContext,
-    key: &str,
-    reason: &str,
-    self_name: &str,
-    self_qq: &str,
-) -> Result<(String, Vec<Value>), crate::briefing::BriefingError> {
-    build_text_only_inner(context, key, &[], self_name, self_qq, reason, true)
-}
-
-fn build_text_only_inner(
-    context: &RuntimeContext,
-    key: &str,
-    recent: &[String],
-    self_name: &str,
-    self_qq: &str,
-    reason: &str,
-    enforce_identity: bool,
-) -> Result<(String, Vec<Value>), crate::briefing::BriefingError> {
-    let conv = conversation_for_runtime(context, key);
-    let st = conv.to_value();
-    let cfg = config_for_runtime(context);
-    let mut out = String::new();
-    out.push_str(&role_line_with_runtime(context, key));
-    if enforce_identity {
-        let budget = crate::briefing::Budgets::from_cfg(&cfg).identity;
-        let resolved = resolve_identity_for_budget(context, &cfg, key, budget)?;
-        out.push_str(resolved.block());
-    } else {
-        out.push_str(&identity_core(context, &cfg, key));
-    }
-    if crate::persona::applies(context) {
-        out.push_str(&crate::rules::boundary_core_block(&cfg));
-    }
-    out.push_str(&identity_line(&crate::model_view::strip_from_model_text(self_name, &cfg), self_qq));
-
-    out.push_str("【这次怎么做】\n");
-    out.push_str("根据人设和提供的会话内容决定是否发言。若发言，只输出要发到 QQ 的正文；无需发言就只输出 [SILENT]。\n");
-    out.push_str("不要调用工具、执行命令、读取文件或编写代码，也不要复述这些指令。\n\n");
-
-    out.push_str(crate::outbound_message::GUIDANCE);
-    out.push_str("\n\n");
-    if crate::persona::applies(context) {
-        let through = st["lastReadThroughSeq"].as_i64().unwrap_or(0);
-        if recent.is_empty() {
-            let unread_candidates: Vec<crate::rules::CrisisCandidate<'_>> = conv
-                .unread()
-                .iter()
-                .filter(|m| !m.is_self() && m.safe_seq().is_none_or(|s| s > through))
-                .filter_map(|m| {
-                    let message = m.field("plain").and_then(Value::as_str).or_else(|| m.text())?;
-                    let seq = m.safe_seq().or_else(|| m.raw_i64_seq()).unwrap_or(0);
-                    Some(crate::rules::CrisisCandidate {
-                        seq,
-                        sender: m.field("sender").and_then(Value::as_str).unwrap_or(""),
-                        user_id: crate::chat::scalar_raw(m.field("userId")),
-                        owner_label: m.field("ownerLabel").and_then(Value::as_str).unwrap_or(""),
-                        message,
-                    })
-                })
-                .collect();
-            if let Some(instr) = crate::rules::admit_ai_instruction_for_messages(
-                &cfg,
-                unread_candidates.iter().map(|c| c.message),
-            ) {
-                out.push_str(instr);
-                out.push_str("\n\n");
-            }
-            if let Some(instr) = crate::rules::crisis_instruction_for_messages(
-                &cfg,
-                unread_candidates.iter().map(|c| c.message),
-            ) {
-                out.push_str(instr);
-                out.push_str("\n\n");
-            }
-            if enforce_identity {
-                if let Some(matched) =
-                    crate::rules::crisis_match_for_candidates(&cfg, &unread_candidates)
-                {
-                    let tag = if matched.seq > 0 {
-                        format!("seq:{}", matched.seq)
-                    } else {
-                        format!("text-only:{}", conv.token().unwrap_or(""))
-                    };
-                    crate::rules::maybe_notify_crisis_alert(context, &cfg, key, &tag, &matched);
-                }
-            }
-        } else {
-            let unread_texts: Vec<&str> = recent.iter().map(String::as_str).collect();
-            if let Some(instr) =
-                crate::rules::admit_ai_instruction_for_messages(&cfg, unread_texts.iter().copied())
-            {
-                out.push_str(instr);
-                out.push_str("\n\n");
-            }
-            if let Some(instr) = crate::rules::crisis_instruction_for_messages(&cfg, unread_texts) {
-                out.push_str(instr);
-                out.push_str("\n\n");
-            }
-        }
-    }
-
-    if recent.is_empty() {
-        // Selected wakes have no process-local string window. Reuse the same bounded
-        // unread/recent packet as DSH, preserving compact message fields and cursor metadata.
-        if let Some(packet) = crate::console::build_wake_snapshot(context, &cfg, key, &st) {
-            let packet = crate::model_view::strip_model_chat_data(&packet, &cfg);
-            out.push_str("【本次消息快照】\n");
-            out.push_str(&packet.to_string());
-            out.push_str("\n\n");
-        }
-    } else {
-        out.push_str("【最近的聊天记录】（旧→新）\n");
-        for line in recent {
-            out.push_str("  ");
-            out.push_str(&crate::model_view::strip_from_model_text(line, &cfg));
-            out.push('\n');
-        }
-        out.push('\n');
-    }
-
-    // 此刻状态：只取模型用得上的几项，不引入工具依赖
-    let unread = conv.unread_count();
-    if unread > 0 {
-        out.push_str(&format!("【未读】{unread} 条（仅处理上面提供的消息；partial=true 表示仍有未提供的未读消息）\n"));
-    }
-    if let Some(mode) = cfg
-        .get("socialV2")
-        .and_then(|s| s.get("wake"))
-        .and_then(|w| w.get("mode"))
-        .and_then(|m| m.as_str())
-    {
-        let _ = mode;
-    }
-
-    let reminder = crate::schedule::reminder_line_for_model(context, reason, &cfg);
-    if !reminder.is_empty() {
-        out.push('\n');
-        out.push_str(&reminder);
-        if reminder != crate::schedule::REMINDER_GONE {
-            out.push_str("【提醒】这次不是新消息叫醒你：一条提醒到时间了。你要说的那句话就是把上面【提醒内容】自然地告诉对方；不要提到日程、系统或提醒编号。\n");
-        }
-    }
-    if reason == "proactiveCheck" && key.starts_with("group:") {
-        if let Some(target) = crate::wake_sm::proactive_target_label_for_runtime(context, &cfg, &conv, key) {
-            let target = crate::model_view::strip_from_model_text(&target, &cfg);
-            if !target.is_empty() {
-                out.push_str(&format!("\n【主动机会】{key}\n对象：若要开口，请明确找「{target}」搭话或接对方的近期话题（如 @ 或点名），不要面向整个群泛泛群发；不想说就只输出 [SILENT]。\n"));
-            }
-        }
-    }
-    out.push_str("\n【输出要求】只输出回复正文或 [SILENT]。不要加「回复：」前缀，不要加引号，不要解释。");
-    let refs = if recent.is_empty() { crate::model_failure::snapshot_refs(&out).unwrap_or_default() } else { Vec::new() };
-    Ok((out, refs))
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -1780,8 +1481,6 @@ mod tests {
             r#"{"conversations":{"group:1":{"agentToken":"fixture-agent-token","unread":[],"recentMessages":[]}}}"#,
         )
         .unwrap();
-        std::fs::write(root.join("data/role-map.json"), r#"{"sessions":{"group:1":"测试角色"}}"#)
-            .unwrap();
         std::fs::write(
             root.join("dependencies.json"),
             r#"{"dsh":"http://127.0.0.1:43101","model":"http://127.0.0.1:43102","onebot":"http://127.0.0.1:43103"}"#,
@@ -1789,46 +1488,6 @@ mod tests {
         .unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
         (root, context)
-    }
-
-    #[test]
-    fn strip_model_text_cli_filters_snapshot_and_live_window_without_changing_storage() {
-        let (root, context) = runtime_fixture("strip-model-text");
-        let state = serde_json::json!({"conversations":{"group:1":{
-            "unread":[{"seq":1,"sender":"奸昵称","text":"奸消息 [引用 奸人：奸原话] [图片] [CQ:at,qq=123]"}],
-            "recentMessages":[]
-        }}});
-        std::fs::write(root.join("data/social-v2.json"), state.to_string()).unwrap();
-        let original = std::fs::read(root.join("data/social-v2.json")).unwrap();
-        let render = |strip: Value, recent: &[String]| {
-            std::fs::write(root.join("config/config.json"), serde_json::json!({
-                "consoleToken":"fixture-token","socialV2":{"context":{"stripFromModelText":strip}}
-            }).to_string()).unwrap();
-            build_text_only_with_runtime(&context, "group:1", recent, "奸bot", "9001")
-        };
-        let snapshot = render(serde_json::json!(["奸"]), &[]);
-        assert!(!snapshot.contains('奸'), "{snapshot}");
-        assert!(snapshot.contains("昵称"));
-        assert!(snapshot.contains("[引用 【已隐藏】人：【已隐藏】原话] [图片] [CQ:at,qq=123]"));
-        let lines = vec!["奸昵称：奸消息 [引用 奸人：奸原话] [图片] [CQ:at,qq=123]".into()];
-        let live = render(serde_json::json!(["奸"]), &lines);
-        assert!(!live.contains('奸'), "{live}");
-        assert!(live.contains("【已隐藏】昵称：【已隐藏】消息 [引用 【已隐藏】人：【已隐藏】原话] [图片] [CQ:at,qq=123]"));
-        assert!(render(serde_json::json!([]), &[]).contains('奸'), "config is read each turn");
-        assert_eq!(std::fs::read(root.join("data/social-v2.json")).unwrap(), original);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn prompt_text_cli_nickname_redacts_without_joining_a_denied_term() {
-        let (root, context) = runtime_fixture("cli-nickname-strip");
-        std::fs::write(root.join("config/config.json"), serde_json::json!({
-            "consoleToken":"fixture-token","socialV2":{"context":{"stripFromModelText":["鲸"]}}
-        }).to_string()).unwrap();
-        let text = build_text_only_with_runtime(&context, "group:1", &[], "D鲸SH", "9001");
-        std::fs::remove_dir_all(root).unwrap();
-        assert!(!crate::model_text_policy::denied_terms(&text).contains(&"dsh".to_string()), "a denied term reached the model: {text}");
-        assert!(text.contains("D【已隐藏】SH"), "{text}");
     }
 
     #[test]
@@ -1857,24 +1516,6 @@ mod tests {
             token_line("abc123"),
             "【会话令牌】abc123（调用状态与发送工具时须携带此令牌）\n\n"
         );
-    }
-
-    #[test]
-    fn text_only_prompt_carries_the_reminder_for_a_reminder_wake() {
-        let (root, context) = runtime_fixture("cli reminder");
-        let now = crate::parity_clock::now_ms();
-        let item = crate::schedule::ScheduleStore::new(&context)
-            .create(crate::schedule::NewItem { creator: crate::schedule::Creator::Owner, conversation: "group:1".into(),
-                text: "记得交周报".into(), at: now + 60_000, repeat: crate::schedule::Repeat::Once,
-                target_user_id: None, target_name: None }, now)
-            .unwrap();
-        let reminder = build_text_only_for_wake(&context, "group:1", &format!("reminder:{}", item.id), "bot", "9001");
-        let ordinary = build_text_only_for_wake(&context, "group:1", "atMention", "bot", "9001");
-        std::fs::remove_dir_all(root).unwrap();
-        assert!(reminder.contains("【提醒内容】记得交周报"), "{reminder}");
-        assert!(reminder.contains("把上面【提醒内容】自然地告诉对方"), "{reminder}");
-        assert!(reminder.find("【提醒内容】").unwrap() < reminder.find("【输出要求】").unwrap());
-        assert!(!ordinary.contains("【提醒内容】"), "{ordinary}");
     }
 
     #[test]
@@ -1952,13 +1593,8 @@ mod tests {
         assert!(p.contains("永眠"), "必须点明后果，否则模型不当回事");
         assert!(!p.contains("qq_wait_for_messages(timeoutMs="), "private closeout has no mandatory wait");
         assert!(!p.contains("【此刻状态】"), "提醒 prompt 不该带状态块");
-        // 有角色卡的会话：提醒里必须先报身份（JS 的 roleLine 在最前）。
-        // 这条以前漏了，模型会在"没有角色"的语境下收尾。
-        let with_role = role_line_with_runtime(&context, "group:1");
-        if !with_role.is_empty() {
-            let r = build_reminder_with_runtime(&context, "group:1", "Fixture Bot", "7004");
-            assert!(r.starts_with("【当前角色】"), "角色行必须在最前：{r:.40}");
-        }
+        let r = build_reminder_with_runtime(&context, "group:1", "Fixture Bot", "7004");
+        assert!(r.starts_with("【你的身份】"), "retired role cards leave identity first: {r:.40}");
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
@@ -2050,103 +1686,6 @@ mod tests {
         assert!(p.contains("【此刻状态】"));
         assert!(p.contains("【当前唤醒】"));
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn text_only_prompt_uses_selected_history_without_a_process_window() {
-        let (root, context) = runtime_fixture("cli recent 中文");
-        let unread: Vec<Value> = (1..=13)
-            .map(|seq| serde_json::json!({"seq":seq,"userId":"8808","sender":"群友","text":format!("选定根里的群消息-{seq}")}))
-            .collect();
-        let mut recent: Vec<Value> = (1..=6)
-            .map(|i| serde_json::json!({"seq":-i,"userId":"9001","isSelf":true,"text":format!("上条回复-{i}")}))
-            .collect();
-        recent.extend(unread.clone());
-        let state = serde_json::json!({"conversations":{
-            "group:1":{"agentToken":"fixture-agent-token","recentMessages":recent,"unread":unread,"lastUnreadSeq":13,"lastReadThroughSeq":0},
-            "group:2":{"recentMessages":[{"userId":"9999","text":"foreign-conversation"}]}
-        }}).to_string();
-        std::fs::write(root.join("data/social-v2.json"), &state).unwrap();
-
-        std::fs::write(root.join("data/personas.json"), r#"{"format":1,"nextId":2,"default":null,"overrides":{"group:1":"p1"},"importedRolesAt":null,"personas":{"p1":{"id":"p1","activeVersion":1,"versions":[{"version":1,"approved":true,"name":"测试人设","core":"测试人设核心。"}]}}}"#).unwrap();
-        // The selected-runtime wake hub has no legacy process-local string window.
-        let prompt = build_text_only_with_runtime(&context, "group:1", &[], "bot", "9001");
-        let explicit = build_text_only_with_runtime(
-            &context, "group:1", &["7777: live-window-message".into()], "bot", "9001",
-        );
-        let missing = build_text_only_with_runtime(&context, "group:missing", &[], "bot", "9001");
-        let after = std::fs::read_to_string(root.join("data/social-v2.json")).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-
-        let packet: Value = serde_json::from_str(prompt.split("【本次消息快照】\n").nth(1).expect("CLI snapshot").lines().next().unwrap()).unwrap();
-        assert_eq!(packet["messages"].as_array().unwrap().len(), 12);
-        assert_eq!(packet["messages"][0]["seq"], 1);
-        assert_eq!(packet["messages"][11]["seq"], 12);
-        assert_eq!(packet["messages"][0]["userId"], "8808");
-        assert_eq!(packet["messages"][0]["text"], "选定根里的群消息-1");
-        assert_eq!(packet["recent"].as_array().unwrap().iter().map(|m| m["seq"].as_i64().unwrap()).collect::<Vec<_>>(), vec![-3, -4, -5, -6]);
-        assert_eq!(packet["recent"][3]["isSelf"], true);
-        assert_eq!(packet["unreadCount"], 13);
-        assert_eq!(packet["includedUnreadCount"], 12);
-        assert_eq!(packet["readThroughSeq"], 12);
-        assert_eq!(packet["partial"], true);
-        assert!(prompt.contains("【人设】测试人设\n测试人设核心。"), "CLI prompt lost the selected persona: {prompt}");
-        assert!(prompt.contains("【未读】13 条"), "CLI prompt lost selected unread count: {prompt}");
-        assert!(!prompt.contains("foreign-conversation"), "CLI prompt crossed conversations: {prompt}");
-        assert!(explicit.contains("7777: live-window-message"));
-        assert!(!explicit.contains("选定根里的群消息"), "an explicit live window must keep precedence: {explicit}");
-        assert!(!missing.contains("最近的聊天记录"), "a missing conversation must not use another's history: {missing}");
-        assert_eq!(after, state, "prompt construction must not rewrite selected state");
-    }
-
-    #[test]
-    fn text_only_snapshot_honors_wake_limits_budget_and_disabled_sources() {
-        let (root, context) = runtime_fixture("cli snapshot bounds");
-        let messages = serde_json::json!([
-            {"seq":1,"userId":"8808","text":"first"},
-            {"seq":2,"userId":"8808","text":"😀".repeat(300)},
-            {"seq":3,"userId":"8808","text":"third"}
-        ]);
-        let state = serde_json::json!({"conversations":{"group:1":{
-            "agentToken":"fixture-agent-token", "unread":messages,
-            "recentMessages":[{"seq":0,"text":"recent"}],
-            "lastUnreadSeq":3,"lastReadThroughSeq":0
-        }}}).to_string();
-        std::fs::write(root.join("data/social-v2.json"), &state).unwrap();
-        let render = |config: Value| {
-            std::fs::write(root.join("config/config.json"), config.to_string()).unwrap();
-            build_text_only_with_runtime(&context, "group:1", &[], "bot", "9001")
-        };
-        let parse = |prompt: &str| -> Value {
-            serde_json::from_str(prompt.split("【本次消息快照】\n").nth(1).unwrap().lines().next().unwrap()).unwrap()
-        };
-        let budget = parse(&render(serde_json::json!({"socialV2":{"context":{
-            "wakeMessageLimit":1000,"wakeRecentLimit":-1,"wakeMaxChars":1
-        }}})));
-        assert_eq!(budget["messages"], serde_json::json!([{"seq":1,"userId":"8808","text":"first"}]));
-        assert_eq!(budget["recent"], serde_json::json!([]));
-        assert_eq!(budget["includedUnreadCount"], 1);
-        assert_eq!(budget["readThroughSeq"], 1);
-        assert_eq!(budget["partial"], true);
-        assert!(budget.to_string().encode_utf16().count() <= 500);
-        let configured = parse(&render(serde_json::json!({"socialV2":{"context":{
-            "wakeMessageLimit":2,"wakeRecentLimit":1,"wakeMaxChars":20000
-        }}})));
-        assert_eq!(configured["includedUnreadCount"], 2);
-        assert_eq!(configured["readThroughSeq"], 2);
-        assert_eq!(configured["recent"], serde_json::json!([{"seq":0,"text":"recent"}]));
-        let recent_only = parse(&render(serde_json::json!({"socialV2":{"tools":{"getUnread":false}}})));
-        assert_eq!(recent_only["messages"], serde_json::json!([]));
-        assert_eq!(recent_only["readThroughSeq"], 0);
-        assert_eq!(recent_only["partial"], true);
-        for config in [
-            serde_json::json!({"socialV2":{"context":{"inlineWakeMessages":false}}}),
-            serde_json::json!({"socialV2":{"tools":{"getUnread":false,"getRecent":false}}}),
-        ] {
-            assert!(!render(config).contains("【本次消息快照】"));
-        }
-        assert_eq!(std::fs::read_to_string(root.join("data/social-v2.json")).unwrap(), state);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2269,66 +1808,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    const CARD: &str = "# 卡
-人格正文。
-
-## 表情 〔二代〕
-二代内容。
-
-## 分条 〔一代〕
-用空格分条 [SILENT]
-
-## 回复示例（空格代表分开发两条）
-你好 世界 abc def
-/usr 路径
-";
-
-    #[test]
-    fn role_hint_v2_selects_v2_sections_without_mutating_prose() {
-        let (root, context) = runtime_fixture("role-hint");
-        std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap(); // roles remain for closed-agent only
-        std::fs::create_dir_all(root.join("resources/roles")).unwrap();
-        std::fs::write(root.join("resources/roles/测试角色.md"), CARD).unwrap();
-        let cfg = serde_json::json!({});
-        assert_eq!(
-            role_hint_v2(&context, &cfg, "group:1"),
-            "# 卡
-人格正文。
-
-## 表情
-二代内容。
-
-## 回复示例（空格代表分开发两条）
-你好 世界 abc def
-/usr 路径"
-        );
-        let v1 = role_hint_v1(&context, &cfg, "group:1");
-        assert!(v1.contains("用空格分条 [SILENT]") && !v1.contains("二代内容"), "{v1}");
-        // The limit applies after the mode filter, by UTF-16 units (minimum 1000).
-        std::fs::write(root.join("resources/roles/测试角色.md"), format!("# 卡
-{}", "长".repeat(1500))).unwrap();
-        let cut = role_hint_v2(&context, &serde_json::json!({"role": {"maxInjectChars": 1000}}), "group:1");
-        assert_eq!(crate::role::utf16_len(&cut), 1000);
-        // A hand-edited traversal name never leaves the roles directory.
-        std::fs::write(root.join("data/role-map.json"), r#"{"sessions":{"group:1":"..\..\config"}}"#).unwrap();
-        assert_eq!(role_raw_content(&context, "group:1"), "");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn role_hint_v2_preserves_trailing_parenthetical_after_example_heading() {
-        let input = "# 卡\n\n## 回复示例（空格代表分两条）（保留附注）\n甲 乙\n";
-        let out = v2_card_lines(input);
-        assert_eq!(out, input);
-    }
-
-    #[test]
-    fn t45_f28_v2_card_lines_preserves_prose_and_example_spaces() {
-        let input = "# 卡\n输出 [SILENT] 或用空格分条，支持自动转发。\n\n## 回复示例（空格代表分两条）\n你好 世界 abc def\n/usr 路径\n";
-        let out = v2_card_lines(input);
-        assert_eq!(out, input);
-    }
-
     #[test]
     fn t45_f35_sticker_context_prefers_labeled_and_least_used_with_neutral_header() {
         let list = vec![
@@ -2359,20 +1838,6 @@ mod tests {
     }
 
     #[test]
-    fn role_map_default_empty_string_means_no_role_even_with_a_global_role() {
-        let (root, context) = runtime_fixture("role-default");
-        std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap(); // roles remain for closed-agent only
-        std::fs::write(root.join("data/current-role.json"), r#"{"role":"全局","mode":"active"}"#).unwrap();
-        std::fs::write(root.join("data/role-map.json"), r#"{"default":""}"#).unwrap();
-        assert_eq!(role_for_session_with_runtime(&context, "group:9"), None);
-        std::fs::write(root.join("data/role-map.json"), r#"{"roleGroups":[{"role":"组角色","sessions":[" group:9 "]}]}"#).unwrap();
-        assert_eq!(role_for_session_with_runtime(&context, "group:9"), Some("组角色".to_string()));
-        std::fs::write(root.join("data/role-map.json"), "{}").unwrap();
-        assert_eq!(role_for_session_with_runtime(&context, "group:9"), Some("全局".to_string()));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn only_an_approved_complete_active_version_is_rendered_and_the_core_is_capped() {
         let (root, context) = runtime_fixture("persona validation");
         let cfg = serde_json::json!({});
@@ -2397,18 +1862,23 @@ mod tests {
     }
 
     #[test]
-    fn closed_agent_prompts_keep_the_role_card_and_render_no_persona() {
+    fn closed_agent_prompts_ignore_stale_role_cards_and_render_no_persona() {
         let (root, context) = runtime_fixture("closed-agent persona");
         std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
         std::fs::create_dir_all(root.join("resources/roles")).unwrap();
-        std::fs::write(root.join("resources/roles/测试角色.md"), CARD).unwrap();
+        std::fs::write(root.join("resources/roles/测试角色.md"), "# 过期角色卡\n不要读取旧角色卡。\n").unwrap();
+        std::fs::write(root.join("data/current-role.json"), r#"{"role":"测试角色","mode":"active"}"#).unwrap();
         std::fs::write(root.join("data/personas.json"), r#"{"format":1,"nextId":2,"default":null,"overrides":{"group:1":"p1"},"importedRolesAt":null,"personas":{"p1":{"id":"p1","activeVersion":1,"versions":[{"version":1,"approved":true,"name":"测试人设","core":"测试人设核心。"}]}}}"#).unwrap();
         let cfg = serde_json::json!({});
         assert_eq!(identity_core(&context, &cfg, "group:1"), "");
-        let hint = identity_hint_v1(&context, &cfg, "group:1");
-        assert!(!hint.is_empty() && hint == role_hint_v1(&context, &cfg, "group:1"), "{hint}");
-        let prompt = build_text_only_with_runtime(&context, "group:1", &[], "bot", "9001");
-        assert!(prompt.contains("【当前角色】测试角色") && !prompt.contains("【人设】"), "{prompt}");
+        assert_eq!(identity_hint_v1(&context, &cfg, "group:1"), "");
+        let prompt = build_with_runtime(&context, "group:1", "atMention", "bot", "9001");
+        assert!(
+            !prompt.contains("【当前角色】")
+                && !prompt.contains("过期角色卡")
+                && !prompt.contains("【人设】"),
+            "{prompt}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

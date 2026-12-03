@@ -24,7 +24,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::backend;
 use crate::runtime::{RuntimeArea, RuntimeContext};
 use crate::slang;
 
@@ -1511,50 +1510,15 @@ fn ask_model(
     let backend_id = learner_backend(cfg);
     let mut errors: Vec<String> = Vec::new();
     if backend_id != "harness" {
-        let mut cli_refusal = false;
-        match backend::cli_fallback_by_id_with_runtime(
-            context,
-            cfg,
-            backend_id,
-            key,
-            prompt,
-            timeout_s,
-        ) {
-            Ok((id, text)) if !text.trim().is_empty() => return Ok((id, text)),
-            Ok((id, _)) => errors.push(format!("{id} 返回空内容")),
-            Err(e) => {
-                let failure = crate::model_failure::Failure::classify("", &e);
-                cli_refusal = failure.class == "refusal";
-                let (provider, model) = crate::model_failure::cli_identity(cfg, backend_id);
-                crate::model_failure::record_refusal(
-                    context,
-                    key,
-                    backend_id,
-                    &provider,
-                    &model,
-                    &failure,
-                    Default::default(),
-                );
-                crate::model_failure::notify(
-                    context,
-                    cfg,
-                    key,
-                    backend_id,
-                    &provider,
-                    &model,
-                    &failure,
-                );
-                errors.push(format!("{backend_id}: {e}"));
-            }
-        }
+        errors.push(format!("{backend_id}: legacy CLI backend is retired"));
         if !learner_fallback_harness(cfg) {
             return Err(AskError {
-                is_refusal: cli_refusal,
+                is_refusal: false,
                 summary: errors.join("；"),
             });
         }
         crate::safe_println!(
-            "[slang] 学习后端 {backend_id} 失败，按 slang.learnerFallbackHarness 回落默认模型路由"
+            "[slang] 学习后端 {backend_id} 已停用，按 slang.learnerFallbackHarness 回落默认模型路由"
         );
     }
     match route_extract(context, cfg, key, prompt, timeout_s) {
@@ -2852,7 +2816,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn isolated_auto_extraction_uses_selected_cli_window_and_slang_store() {
+    fn isolated_auto_extraction_uses_selected_harness_route_and_slang_store() {
+        use std::io::{Read, Write};
         let mut probes = AutoLearningDependencyProbes::bind();
         let (_selected_guard, selected_context) =
             auto_learning_fixture_root("selected 中文 space", &probes);
@@ -2862,102 +2827,105 @@ mod tests {
         let key = "group:ticket04-learning";
         let inbound_text = "1 selected-learning-marker 奸消息 [引用 奸人：奸原话] [图片] [CQ:at,qq=123]";
 
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let model_endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let captured_prompt = Arc::new(Mutex::new(String::new()));
+        let captured_ref = captured_prompt.clone();
+        let stop_srv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop_srv.clone();
+        let model_srv = std::thread::spawn(move || {
+            let mut stream = loop {
+                if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("model listener failed: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            let body_start = loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF reading model request");
+                bytes.extend_from_slice(&buf[..n]);
+                if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&bytes[..pos]).to_ascii_lowercase();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                        .unwrap_or(0);
+                    let start = pos + 4;
+                    while bytes.len() < start + content_len {
+                        let m = stream.read(&mut buf).unwrap();
+                        assert!(m > 0, "unexpected EOF reading model request body");
+                        bytes.extend_from_slice(&buf[..m]);
+                    }
+                    break start;
+                }
+            };
+            let req: Value = serde_json::from_slice(&bytes[body_start..]).unwrap();
+            let prompt = req["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_string();
+            *captured_ref.lock().unwrap() = prompt;
+            let answer = r#"[{"content":"ticket04-learning-term","meaning":"synthetic meaning","source_id":12}]"#;
+            let body = json!({
+                "id": "slang-extract-1",
+                "object": "chat.completion",
+                "model": "fake-slang-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+
         let config = json!({
             "consoleToken":"ticket04-synthetic-console",
             "socialV2":{"context":{"stripFromModelText":["奸"]}},
+            "harness":{"model":"fake-slang-model"},
             "slang":{
                 "enabled":true,
                 "extractMinMessages":1,
                 "extractCooldownMs":0,
-                "learnerBackend":"ticket04-learning-cli"
-            },
-            "backends":{
-                "list":[{
-                    "id":"ticket04-learning-cli",
-                    "kind":"cli",
-                    "cmd":"powershell.exe",
-                    "args":[
-                        "-NoLogo","-NoProfile","-NonInteractive","-File","learn-fixture.ps1",
-                        selected_root.to_string_lossy().into_owned()
-                    ]
-                }]
+                "learnerBackend":"harness"
             }
         });
         std::fs::write(selected_root.join("config/config.json"), config.to_string()).unwrap();
+        std::fs::write(
+            selected_root.join("dependencies.json"),
+            json!({
+                "model": model_endpoint,
+                "onebot": probes.onebot.endpoint
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let selected_context = RuntimeContext::from_root(&selected_root).unwrap();
         crate::settings::apply(
             &selected_context,
-            crate::settings::CLI_MODEL_API_KEY.key,
-            &json!("fixture-slang-cli-credential"),
+            crate::settings::HARNESS_API_KEY.key,
+            &json!("fixture-slang-harness-credential"),
             "fixture",
             "console",
         )
         .unwrap();
         std::fs::write(selected_root.join("config/model-text-blacklist.json"), r#"{"strip":["1"]}"#).unwrap();
-        selected_context
-            .write_atomic(
-                RuntimeArea::DshUser,
-                ".credentials.yaml",
-                b"secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
-            )
-            .unwrap();
-        let script = r#"param([string]$ExpectedRoot)
-$ErrorActionPreference = 'Stop'
-$utf8 = [Text.UTF8Encoding]::new($false)
-[Console]::InputEncoding = $utf8
-[Console]::OutputEncoding = $utf8
-$reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8)
-$prompt = $reader.ReadToEnd()
-$reader.Dispose()
-if (-not $prompt.Contains('selected-learning-marker')) { exit 31 }
-if ($prompt.Contains('decoy-learning-marker')) { exit 32 }
-$runtimeRoot = [string]$env:HER_RUNTIME_ROOT
-$homeRoot = [string]$env:HOME
-$currentDirectory = [IO.Directory]::GetCurrentDirectory()
-if ([string]::IsNullOrWhiteSpace($ExpectedRoot)) {
-  [Console]::Error.WriteLine('ticket04 expected synthetic runtime root argument is empty')
-  exit 38
-}
-function Normalize-TestPath([string]$Value) {
-  $full = [IO.Path]::GetFullPath($Value).Replace('/', '\')
-  if ($full.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
-    $full = '\\' + $full.Substring(8)
-  } elseif ($full.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
-    $full = $full.Substring(4)
-  }
-  return $full.TrimEnd('\')
-}
-$expectedRootFull = [IO.Path]::GetFullPath($ExpectedRoot)
-$expectedResources = [IO.Path]::Combine($expectedRootFull, 'resources')
-$environmentObservation = "HER_RUNTIME_ROOT=$runtimeRoot`nHOME=$homeRoot`nCWD=$currentDirectory`n"
-if (-not [string]::Equals((Normalize-TestPath $currentDirectory), (Normalize-TestPath $expectedResources), [StringComparison]::OrdinalIgnoreCase)) {
-  [Console]::Error.WriteLine("ticket04 selected cwd mismatch: $environmentObservation expected=$expectedResources")
-  exit 33
-}
-[IO.File]::WriteAllText([IO.Path]::Combine($expectedResources, 'auto-learning-environment.txt'), $environmentObservation, $utf8)
-if ([string]::IsNullOrWhiteSpace($runtimeRoot)) {
-  [Console]::Error.WriteLine("ticket04 selected runtime root is empty: $environmentObservation")
-  exit 34
-}
-if ([string]::IsNullOrWhiteSpace($homeRoot)) {
-  [Console]::Error.WriteLine("ticket04 selected HOME is empty: $environmentObservation")
-  exit 35
-}
-$runtimeRootFull = [IO.Path]::GetFullPath($runtimeRoot)
-$expectedCliHome = [IO.Path]::Combine($expectedRootFull, 'data', 'cli-profile')
-if (-not [string]::Equals((Normalize-TestPath $runtimeRootFull), (Normalize-TestPath $expectedRootFull), [StringComparison]::OrdinalIgnoreCase)) {
-  [Console]::Error.WriteLine("ticket04 selected runtime root mismatch: $environmentObservation expected=$expectedRootFull")
-  exit 36
-}
-if (-not [string]::Equals((Normalize-TestPath $homeRoot), (Normalize-TestPath $expectedCliHome), [StringComparison]::OrdinalIgnoreCase)) {
-  [Console]::Error.WriteLine("ticket04 selected HOME mismatch: $environmentObservation expected=$expectedCliHome")
-  exit 37
-}
-$promptPath = [IO.Path]::Combine($runtimeRootFull, 'data', 'auto-learning-prompt.txt')
-[IO.File]::WriteAllText($promptPath, $prompt, $utf8)
-if ($prompt -notmatch '<message source_id="([0-9]+)" speaker="[^"]*selected-sender">') { exit 39 }
-[Console]::Out.Write('[{"content":"ticket04-learning-term","meaning":"synthetic meaning","source_id":' + $Matches[1] + '}]')
-"#;
-        std::fs::write(selected_root.join("resources/learn-fixture.ps1"), script).unwrap();
 
         let decoy_window = br#"{"windows":{"group:ticket04-learning":[{"sender":"decoy","text":"decoy-learning-marker","time":1}]},"consumedAt":{}}"#;
         let decoy_slang =
@@ -2999,55 +2967,15 @@ if ($prompt -notmatch '<message source_id="([0-9]+)" speaker="[^"]*selected-send
             .build()
             .unwrap();
         runtime.block_on(learning.run_auto(cfg, key.to_string()));
-        let environment_observation = selected_context
-            .read_text(RuntimeArea::Resources, "auto-learning-environment.txt")
-            .unwrap_or_else(|error| {
-                panic!(
-                    "fake CLI did not record its selected environment: {error}"
-                )
-            });
-        let observed_value = |name: &str| {
-            environment_observation
-                .lines()
-                .find_map(|line| line.strip_prefix(&format!("{name}=")))
-                .unwrap_or("")
-        };
-        let canonical_observed_path = |name: &str| {
-            let value = observed_value(name);
-            assert!(
-                !value.is_empty(),
-                "fake CLI selected environment value {name} is empty; observed={environment_observation:?}"
-            );
-            std::fs::canonicalize(value).unwrap_or_else(|error| {
-                panic!(
-                    "fake CLI selected environment value {name} is not an accessible path: {error}; observed={environment_observation:?}"
-                )
-            })
-        };
-        assert_eq!(
-            canonical_observed_path("HER_RUNTIME_ROOT"),
-            std::fs::canonicalize(&selected_root).unwrap(),
-            "fake CLI must receive the canonical selected runtime root; observed={environment_observation:?}"
-        );
-        assert_eq!(
-            canonical_observed_path("HOME"),
-            std::fs::canonicalize(selected_root.join("data/cli-profile")).unwrap(),
-            "fake CLI must receive the selected CLI profile as HOME; observed={environment_observation:?}"
-        );
-        assert_eq!(
-            canonical_observed_path("CWD"),
-            std::fs::canonicalize(selected_root.join("resources")).unwrap(),
-            "fake CLI must run from the selected resources directory; observed={environment_observation:?}"
-        );
+        stop_srv.store(true, std::sync::atomic::Ordering::Release);
+        model_srv.join().unwrap();
         probes.assert_unused();
 
-        let captured_prompt = selected_context
-            .read_text(RuntimeArea::Data, "auto-learning-prompt.txt")
-            .unwrap();
+        let captured_prompt = captured_prompt.lock().unwrap().clone();
         assert!(captured_prompt.contains("selected-learning-marker 【已隐藏】消息 [引用 【已隐藏】人：【已隐藏】原话] [图片] [CQ:at,qq=123]"));
         assert!(captured_prompt.contains("<message source_id=\"12\" speaker=\"【已隐藏】selected-sender\">【已隐藏】 selected-learning-marker"), "source IDs are transport metadata: {captured_prompt}");
         assert!(!captured_prompt.contains(">1 selected-learning-marker"));
-        assert!(!captured_prompt.contains('奸'), "{captured_prompt}");
+        assert!(!captured_prompt.contains("奸"), "{captured_prompt}");
         assert!(!captured_prompt.contains("decoy-learning-marker"));
         let selected_entries: Value = serde_json::from_str(
             &selected_context
@@ -3058,7 +2986,6 @@ if ($prompt -notmatch '<message source_id="([0-9]+)" speaker="[^"]*selected-send
         let entries = selected_entries.as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["content"], "ticket04-learning-term");
-        // Frozen JS extraction ignores guesses; research supplies explanations later.
         assert_eq!(entries[0]["meaning"], "");
         assert_eq!(entries[0]["evidence"][0]["key"], key);
         assert_eq!(entries[0]["evidence"][0]["text"], inbound_text);
@@ -3077,15 +3004,6 @@ if ($prompt -notmatch '<message source_id="([0-9]+)" speaker="[^"]*selected-send
         }
         assert_eq!(selected_window["consumedAt"][key], inbound_time);
         assert!(!selected_root.join("data/slang-session.json").exists());
-        if selected_root.join("data/logs").exists() {
-            assert_eq!(
-                std::fs::read_dir(selected_root.join("data/logs"))
-                    .unwrap()
-                    .count(),
-                0,
-                "successful fake CLI captures must be cleaned"
-            );
-        }
         for (relative, bytes) in decoy_before {
             assert_eq!(
                 std::fs::read(decoy_root.join(relative)).unwrap(),
@@ -3098,6 +3016,23 @@ if ($prompt -notmatch '<message source_id="([0-9]+)" speaker="[^"]*selected-send
         drop(learning);
         drop(decoy_context);
         drop(decoy_guard);
+    }
+
+    #[test]
+    fn retired_cli_learner_backend_fails_closed_unless_fallback_enabled() {
+        let (root, context) = runtime_fixture("retired-cli-learner");
+        let cfg = json!({
+            "consoleToken": "fixture-token",
+            "slang": {
+                "enabled": true,
+                "learnerBackend": "legacy-cli",
+                "learnerFallbackHarness": false
+            }
+        });
+        let err = ask_model(&context, &cfg, "group:1", "extract", 5).unwrap_err();
+        assert!(err.summary.contains("retired"), "expected retirement diagnostic, got {err:?}");
+        assert!(!err.is_refusal);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

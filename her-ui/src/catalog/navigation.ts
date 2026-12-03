@@ -1,4 +1,4 @@
-export type NavGroupId = 'run' | 'her' | 'config' | 'system' | 'security' | 'legacy';
+export type NavGroupId = 'run' | 'her' | 'config' | 'system' | 'security';
 
 export type PageId =
   | 'overview'
@@ -13,7 +13,6 @@ export type PageId =
   | 'system'
   | 'security'
   | 'audit'
-  | 'legacy'
   | 'login'
   | 'setup';
 
@@ -43,7 +42,7 @@ export interface NavItem {
   tabs?: NavTab[];
 }
 
-export const NAV_GROUPS: { id: Exclude<NavGroupId, 'legacy'>; label: string }[] = [
+export const NAV_GROUPS: { id: NavGroupId; label: string }[] = [
   { id: 'run', label: '运行' },
   { id: 'her', label: 'HER' },
   { id: 'config', label: '配置' },
@@ -219,17 +218,6 @@ export const NAV_ITEMS: NavItem[] = [
       { id: 'audit-log', label: '审计历史', pinyin: 'sjls' },
       { id: 'recovery', label: '恢复队列', pinyin: 'hfdl' },
     ],
-  },
-  {
-    id: 'legacy',
-    label: '旧版',
-    shortLabel: '旧版兼容',
-    path: '/legacy',
-    pinyin: 'jb',
-    groupId: 'legacy',
-    groupLabel: '旧版',
-    sliceTicket: '#361',
-    description: '一代仿真（reserved）兼容工具（将在 #78 完成迁移后整体移除）。',
   },
 ];
 

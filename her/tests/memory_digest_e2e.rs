@@ -237,8 +237,8 @@ impl Rig {
         let (code, start) = self
             .http(
                 "POST",
-                &format!("/api/tasks/{task}/run"),
-                Some(json!({"requestId":key})),
+                &format!("/api/schedule/system:{task}/run"),
+                Some(json!({"confirm":true,"requestId":key})),
             )
             .unwrap();
         assert_eq!(code, 202, "{start}");
@@ -248,7 +248,7 @@ impl Rig {
         let deadline = Instant::now() + budget;
         loop {
             let (_, result) = self
-                .http("GET", &format!("/api/tasks/runs/{id}"), None)
+                .http("GET", &format!("/api/schedule/runs/{id}"), None)
                 .unwrap();
             if !matches!(result["run"]["state"].as_str(), Some("queued" | "running")) {
                 return result["run"].clone();
@@ -300,7 +300,7 @@ impl Drop for Rig {
 fn meta_lines(rig: &Rig, run: &Value) -> Vec<String> {
     let id = run["runId"].as_str().unwrap();
     let (_, log) = rig
-        .http("GET", &format!("/api/tasks/runs/{id}/log"), None)
+        .http("GET", &format!("/api/schedule/runs/{id}/log"), None)
         .unwrap();
     log["lines"]
         .as_array()
@@ -316,7 +316,7 @@ fn leaks(rig: &Rig, run: &Value, needle: &str) -> bool {
     let raw =
         std::fs::read_to_string(rig.root.join(format!("data/tasks/logs/{id}.jsonl"))).unwrap();
     let (_, log) = rig
-        .http("GET", &format!("/api/tasks/runs/{id}/log"), None)
+        .http("GET", &format!("/api/schedule/runs/{id}/log"), None)
         .unwrap();
     raw.contains(needle) || log.to_string().contains(needle) || run.to_string().contains(needle)
 }
@@ -500,8 +500,8 @@ fn a_stopped_runtime_refuses_digest_admission_with_409() {
     let (code, body) = rig
         .http(
             "POST",
-            "/api/tasks/memory-digest/run",
-            Some(json!({"requestId":"digest-stopped"})),
+            "/api/schedule/system:memory-digest/run",
+            Some(json!({"confirm":true,"requestId":"digest-stopped"})),
         )
         .unwrap();
     assert_eq!(code, 409, "{body}");

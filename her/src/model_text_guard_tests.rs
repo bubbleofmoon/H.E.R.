@@ -272,8 +272,6 @@ fn no_model_visible_text_names_a_harness_the_model_its_maker_the_install_layout_
         surfaces.push((format!("compatibility render {reason}"), crate::prompt::build_with_runtime(&context, key, reason, "小鲸鱼", "9001")));
     }
     surfaces.push(("wake reminder".into(), crate::prompt::build_reminder_with_runtime(&context, key, "小鲸鱼", "9001")));
-    surfaces.push(("text-only render".into(), crate::prompt::build_text_only_with_runtime(&context, key, &[], "小鲸鱼", "9001")));
-    surfaces.push(("text-only reminder render".into(), crate::prompt::build_text_only_for_wake(&context, key, "reminder:rem-none", "小鲸鱼", "9001")));
 
     // Tool definitions: every QQ, memory and settings tool, and the auxiliary servers' tools.
     surfaces.push(("tool list".into(), crate::mcp::tool_list(&cfg).to_string()));

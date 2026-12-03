@@ -172,7 +172,7 @@ fn parse_names_patch(text: &str) -> Result<Vec<String>, Failure> {
         let trimmed = name.trim();
         if trimmed.is_empty()
             || trimmed.contains('\n')
-            || crate::role::utf16_len(trimmed) > 40
+            || crate::text_util::utf16_len(trimmed) > 40
         {
             return Err(fail(400, "each name must be a single line of at most 40 characters"));
         }
@@ -222,7 +222,7 @@ pub(crate) fn validate_and_build_patch(
     check_candidate_safety(context, &normalized)?;
     match part_trimmed {
         "notes" => {
-            if crate::role::utf16_len(&normalized) > 20_000 {
+            if crate::text_util::utf16_len(&normalized) > 20_000 {
                 return Err(fail(400, "notes is too long"));
             }
             Ok(("notes".to_string(), json!({ "notes": normalized })))
@@ -275,7 +275,7 @@ pub(crate) fn validate_and_build_patch(
                     ),
                 ));
             }
-            if crate::role::utf16_len(&merged_core) > 20_000 {
+            if crate::text_util::utf16_len(&merged_core) > 20_000 {
                 return Err(fail(400, "core is too long"));
             }
             Ok(("core".to_string(), json!({ "core": merged_core })))

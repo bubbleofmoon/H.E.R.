@@ -1,7 +1,7 @@
 //! Persona library: `<data>/personas.json` is owned here and nowhere else (storage, numbered
 //! versions, approval and assignment). Contract: `docs/agents/prompts-modes.md` (Personas).
 
-use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
+use crate::runtime::{RuntimeArea, RuntimeContext};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
@@ -188,7 +188,7 @@ fn text(value: &Value, field: &str, required: bool) -> Result<String, Failure> {
     if required && normalized.is_empty() {
         return Err(fail(400, &format!("{field} is required")));
     }
-    if crate::role::utf16_len(&normalized) > TEXT_MAX {
+    if crate::text_util::utf16_len(&normalized) > TEXT_MAX {
         return Err(fail(400, &format!("{field} is too long")));
     }
     Ok(normalized)
@@ -196,7 +196,7 @@ fn text(value: &Value, field: &str, required: bool) -> Result<String, Failure> {
 
 fn short_name(value: &Value, field: &str) -> Result<String, Failure> {
     let name = text(value, field, true)?;
-    if name.contains('\n') || crate::role::utf16_len(&name) > NAME_MAX {
+    if name.contains('\n') || crate::text_util::utf16_len(&name) > NAME_MAX {
         return Err(fail(400, &format!("{field} must be one line of at most 40 characters")));
     }
     Ok(name)
@@ -244,7 +244,7 @@ fn literal_failure_line(value: &Value) -> Result<Option<&str>, Failure> {
         return Ok(None);
     }
     if line.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        || crate::role::utf16_len(line) > FAILURE_LINE_MAX
+        || crate::text_util::utf16_len(line) > FAILURE_LINE_MAX
     {
         return Err(fail(400, "failureLine must be one line of at most 160 UTF-16 units"));
     }
@@ -633,61 +633,6 @@ fn apply_assignment(doc: &mut Value, target: Option<&str>, wanted: Option<&str>)
     Ok(())
 }
 
-/// Imports `resources/roles/*.md` as approved personas, each core being the card's reserved2 view (as the old v2 hint, uncut). The one run counts only when at least one card was imported.
-pub fn import_roles(context: &RuntimeContext, authority: Authority<'_>) -> Result<Value, Failure> {
-    let cards = role_cards(context)?;
-    mutate(context, authority, |doc| {
-        if !doc["importedRolesAt"].is_null() {
-            return Err(fail(409, "role cards were already imported"));
-        }
-        let mut imported = Vec::new();
-        let mut skipped = Vec::new();
-        for (name, content) in &cards {
-            let core = crate::prompt::role_card_v2_text(content);
-            let built = build(&Value::Null, &json!({"name": name, "core": core, "names": [name]}), 1, "import");
-            let mut next = match built {
-                Ok(next) if !name_taken(doc, name, None) => next,
-                _ => {
-                    skipped.push(name.clone());
-                    continue;
-                }
-            };
-            next["approved"] = json!(true);
-            next["approvedAt"] = json!(now());
-            let id = next_id(doc);
-            doc["personas"][id.as_str()] = json!({"id": id.clone(), "activeVersion": 1, "versions": [next]});
-            imported.push(json!({"id": id, "name": name}));
-        }
-        if !imported.is_empty() {
-            doc["importedRolesAt"] = json!(now());
-        }
-        Ok(json!({"ok": true, "imported": imported, "skipped": skipped}))
-    })
-}
-
-fn role_cards(context: &RuntimeContext) -> Result<Vec<(String, String)>, Failure> {
-    if !context.resources_dir().join("roles").is_dir() {
-        return Ok(Vec::new());
-    }
-    let unavailable = || fail(503, "role cards are unavailable");
-    let dir = context.resolve_path(RuntimeArea::Resources, "roles", PathIntent::ReadDirectory).map_err(|_| unavailable())?;
-    let mut cards = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|_| unavailable())? {
-        let path = entry.map_err(|_| unavailable())?.path();
-        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
-        }
-        let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
-        if name.is_empty() || name == "README" || crate::role::sanitize_name(&name) != name {
-            continue;
-        }
-        let content = context.read_text(RuntimeArea::Resources, &format!("roles/{name}.md")).map_err(|_| unavailable())?;
-        cards.push((name, content));
-    }
-    cards.sort_by(|a, b| crate::role::compare_names(&a.0, &b.0));
-    Ok(cards)
-}
-
 fn effective_id(doc: &Value, key: &str) -> Option<String> {
     doc["overrides"].get(key).and_then(Value::as_str).or_else(|| doc["default"].as_str()).map(str::to_string)
 }
@@ -711,9 +656,9 @@ pub(crate) fn failure_line(context: &RuntimeContext, key: &str) -> Option<String
     literal_failure_line(&version["failureLine"]).ok().flatten().map(str::to_owned)
 }
 
-/// Companion modes (chat, reserved, reserved2) use personas; closed-agent keeps role cards.
+/// Companion modes (`chat`, `reserved2`) use personas; `closed-agent` uses `prompt.mode.closedAgent`.
 pub(crate) fn applies(context: &RuntimeContext) -> bool {
-    crate::social_state::mode(context).is_companion()
+    crate::social_state::mode_checked(context).is_ok_and(|mode| mode.is_companion())
 }
 
 /// Active approved persona details for `key`.
@@ -1225,19 +1170,6 @@ mod tests {
         assert_eq!(numbers.len(), 50);
         assert_eq!(item["persona"]["activeVersion"], 2);
         assert_eq!((numbers[0], numbers[1], numbers[2], numbers[49]), (1, 2, 15, 62), "the oldest drafts went first: {numbers:?}");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn a_role_import_that_imports_nothing_can_run_again() {
-        let (root, context) = fixture("import");
-        assert_eq!(super::import_roles(&context, open()).unwrap()["imported"], json!([]));
-        assert!(super::load(&context).unwrap()["importedRolesAt"].is_null(), "nothing imported, so the one run is not used");
-        std::fs::create_dir_all(root.join("resources/roles")).unwrap();
-        std::fs::write(root.join("resources/roles/会计.md"), "你是会计助手，只讲数字。\n").unwrap();
-        assert_eq!(super::import_roles(&context, open()).unwrap()["imported"].as_array().map(Vec::len), Some(1));
-        assert!(super::load(&context).unwrap()["importedRolesAt"].is_number());
-        assert_eq!(super::import_roles(&context, open()).unwrap_err().0, 409);
         let _ = std::fs::remove_dir_all(root);
     }
 

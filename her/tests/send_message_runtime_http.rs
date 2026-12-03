@@ -831,7 +831,7 @@ fn send_message_keeps_two_selected_roots_and_complete_success_contract() {
 
     let b_state_before_mode: Value =
         serde_json::from_slice(&fs::read(root_b.join("data/social-v2.json")).unwrap()).unwrap();
-    fs::write(root_b.join("data/mode.json"), r#"{"mode":"reserved"}"#)
+    fs::write(root_b.join("data/mode.json"), r#"{"mode":"chat"}"#)
         .expect("change only synthetic root B's selected mode");
     let wrong_mode_b = send_message(
         &console_b,
@@ -971,7 +971,7 @@ fn send_message_keeps_two_selected_roots_and_complete_success_contract() {
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(root_b.join("data/mode.json")).unwrap()).unwrap()
             ["mode"],
-        "reserved"
+        "chat"
     );
 }
 
@@ -1027,7 +1027,7 @@ fn send_message_rejects_bad_auth_mode_allow_and_disabled_tool_without_onebot_cal
         denied_key.body
     );
 
-    fs::write(root.join("data/mode.json"), r#"{"mode":"reserved"}"#)
+    fs::write(root.join("data/mode.json"), r#"{"mode":"chat"}"#)
         .expect("change only the synthetic selected mode");
     let wrong_mode = send_message(&console, CONSOLE_A, AGENT_A, payload.clone());
     assert_eq!(

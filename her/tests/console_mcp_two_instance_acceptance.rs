@@ -826,26 +826,25 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         assert!(!by_provider.to_string().contains(foreign));
     }
 
-    // 8. Role resources stay in each root.
+    // 8. Role-mode state stays in each root, while retired role-card routes return 404.
+    call(
+        &a,
+        "POST",
+        "/api/role-mode",
+        false,
+        Some(&json!({ "mode": "silent" })),
+        200,
+    );
+    let status_b = call(&b, "GET", "/api/status", false, None, 200);
+    assert_eq!(status_b["roleMode"], "active");
     call(
         &a,
         "POST",
         "/api/roles/create",
         false,
         Some(&json!({ "name": "AlphaRole", "content": "alpha role body" })),
-        200,
+        404,
     );
-    let roles_b = call(&b, "GET", "/api/roles", false, None, 200);
-    assert!(!roles_b.to_string().contains("AlphaRole"));
-    let role_a = call(
-        &a,
-        "GET",
-        "/api/roles/content?name=AlphaRole",
-        false,
-        None,
-        200,
-    );
-    assert!(role_a.to_string().contains("alpha role body"));
 
     // 9. Credentials never cross roots, and admin reset stays scoped to its own root.
     let (cross_console, _) = http(
@@ -959,8 +958,14 @@ fn two_isolated_console_and_mcp_instances_interleave_without_crossing_roots() {
         vec!["alpha-acl-target"]
     );
     assert!(acl_read_ids(&b.root.join("data/memory.db")).is_empty());
-    assert!(a.root.join("resources/roles/AlphaRole.md").is_file());
-    assert!(!b.root.join("resources/roles/AlphaRole.md").exists());
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &fs::read_to_string(a.root.join("data/current-role.json")).unwrap()
+        )
+        .unwrap()["mode"],
+        "silent"
+    );
+    assert!(!b.root.join("data/current-role.json").exists());
     assert_eq!(
         snapshot_tree(&ambient),
         ambient_before,

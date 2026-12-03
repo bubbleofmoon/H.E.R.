@@ -1595,7 +1595,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
             let calls: Vec<_> = content.tool_calls().into_iter().cloned().collect();
             let text = content.joined_texts().unwrap_or_default();
             if calls.is_empty() {
-                if let Some(failure) = crate::backend::plain_output_failure(&text) {
+                if let Some(failure) = crate::model_failure::plain_output_failure(&text) {
                     return missed_step(
                         failure.class,
                         failure.summary(),
@@ -1984,7 +1984,7 @@ fn mask_json_strings(value: Value, tokens: &[String]) -> Value {
 }
 
 /// Apply final-copy session-token masking and `model_view` filtering AFTER `budget::fit`
-/// (`preview_tool_results` / `off_menu_as_text`), preserving `reserved` `role_prefix`.
+/// (`preview_tool_results` / `off_menu_as_text`).
 fn finalize_model_messages(
     context: &RuntimeContext,
     messages: Vec<ChatMessage>,
