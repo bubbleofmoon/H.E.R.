@@ -985,24 +985,28 @@ export const walks = {
       await page.locator('input[type="number"]').first().fill('5');
       await click(page, page.getByRole('button', { name: '保存备份设置' }), 'POST', '/api/backups/settings');
     },
-    'backup-run': async ({ page, state }) => {
+    'backup-run': async ({ page, api, state }) => {
+      const before = await api('/api/backups');
+      const beforeCount = Array.isArray(before.backups) ? before.backups.length : 0;
       const started = await clickConfirm(page, page.getByRole('button', { name: '立即备份' }),
         'POST', '/api/schedule/system:backup/run', 202, /立即备份/);
       state.backupRunId = started.runId;
       const previewBtn = page.getByRole('button', { name: '预览还原' }).first();
       const refreshBtn = page.getByRole('button', { name: '刷新', exact: true }).first();
       const deadline = Date.now() + 20_000;
-      while (!(await previewBtn.isVisible().catch(() => false))) {
-        if (Date.now() > deadline) break;
-        await Promise.all([
+      while (Date.now() < deadline) {
+        const [res] = await Promise.all([
           page.waitForResponse(
-            res => responseMatches(res, 'GET', '/api/backups'),
+            r => responseMatches(r, 'GET', '/api/backups'),
             { timeout: 2000 },
-          ).catch(() => {}),
+          ).catch(() => null),
           refreshBtn.click().catch(() => {}),
         ]);
-        const visible = await previewBtn.waitFor({ state: 'visible', timeout: 400 }).then(() => true, () => false);
-        if (visible) break;
+        const data = res ? await res.json().catch(() => null) : null;
+        if (Array.isArray(data?.backups) && data.backups.length > beforeCount
+          && await previewBtn.isVisible().catch(() => false)) {
+          break;
+        }
       }
       await usable(previewBtn);
     },
@@ -1015,8 +1019,18 @@ export const walks = {
     },
     'backup-preview': async ({ page, state }) => {
       const row = page.locator('table tbody tr').filter({ has: page.getByRole('button', { name: '预览还原' }) }).first();
-      state.archiveName = (await row.locator('td').first().textContent())?.trim();
-      await click(page, row.getByRole('button', { name: '预览还原' }), 'POST', '/api/backups/restore/preview');
+      await click(
+        page,
+        row.getByRole('button', { name: '预览还原' }),
+        'POST',
+        '/api/backups/restore/preview',
+        200,
+        true,
+        req => {
+          state.archiveName = req.postDataJSON().archive;
+        },
+      );
+      assert(state.archiveName, 'Expected archive name in restore preview request');
     },
     'backup-restore': async ({ page, backupDir, state }) => {
       const archive = path.join(backupDir, state.archiveName);
