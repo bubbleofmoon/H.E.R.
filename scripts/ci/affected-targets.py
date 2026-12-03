@@ -257,7 +257,7 @@ def affected_targets(
     return sorted(selected)
 
 
-def _changed_files_from_git(root: Path, base: str) -> list[str]:
+def changed_files_from_git(root: Path, base: str) -> list[str]:
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     mb = subprocess.run(
         ["git", "merge-base", base, "HEAD"],
@@ -311,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-targets must be >= 1")
 
     root = args.root.resolve()
-    paths = list(args.paths) if args.paths else _changed_files_from_git(root, args.base)
+    paths = list(args.paths) if args.paths else changed_files_from_git(root, args.base)
     targets = affected_targets(paths, root=root, windows_only=args.windows_only)
     if args.batch_minutes is not None:
         batches = pack_batches(targets, max_minutes=args.batch_minutes, max_targets=args.max_targets)

@@ -97,6 +97,27 @@ class SummarizeFailedRunTests(unittest.TestCase):
         )
         self.assertEqual(bad.returncode, 2)
 
+    def test_words_starting_with_fi_do_not_drop_panics_while_shell_if_fi_stripped(self):
+        mod = load_module()
+        log_text = "\n".join(
+            [
+                "tests\tUNKNOWN STEP\t2026-12-02T18:43:49.100Z   if [ -z \"$X\" ]; then",
+                "tests\tUNKNOWN STEP\t2026-12-02T18:43:49.101Z   fi",
+                "tests\tUNKNOWN STEP\t2026-12-02T18:43:49.102Z thread 'case' panicked at src/x.rs:10:5:",
+                "tests\tUNKNOWN STEP\t2026-12-02T18:43:49.103Z fixture setup mismatch",
+                "tests\tUNKNOWN STEP\t2026-12-02T18:43:49.104Z file must exist",
+                "tests\tUNKNOWN STEP\t2026-12-02T18:43:49.105Z field mismatch",
+                "tests\tUNKNOWN STEP\t2026-12-02T18:43:49.106Z finished before ready",
+                "tests\tUNKNOWN STEP\t2026-12-02T18:43:49.107Z   left: 1",
+                "tests\tUNKNOWN STEP\t2026-12-02T18:43:49.108Z  right: 2",
+            ]
+        )
+        summary = mod.summarize_log(log_text, max_lines=50)
+        for kept in ("fixture setup mismatch", "file must exist", "field mismatch", "finished before ready", "left: 1", "right: 2"):
+            self.assertIn(kept, summary)
+        self.assertNotIn("if [", summary)
+        self.assertFalse(any(ln.strip() == "fi" for ln in summary.splitlines()))
+
 
 if __name__ == "__main__":
     unittest.main()
