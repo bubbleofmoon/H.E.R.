@@ -23,7 +23,6 @@ import {
   Button,
   Callout,
   Card,
-  IconButton,
   Select,
   Switch,
   Tabs,
@@ -569,21 +568,21 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                     className="inline-flex items-center gap-1 rounded-sm border border-hairline bg-subtle px-2 py-0.5 text-micro"
                   >
                     <span>{alias}</span>
-                    <IconButton
-                      size="sm"
-                      variant="ghost"
+                    <button
+                      type="button"
                       disabled={busy}
-                      label={`移除别名 ${alias}`}
+                      aria-label={`移除别名 ${alias}`}
+                      title={`移除别名 ${alias}`}
                       onClick={() =>
                         updateDraft((prev) => ({
                           ...prev,
                           names: prev.names.filter((_, i) => i !== idx),
                         }))
                       }
-                      className="h-5 w-5 text-fg-muted hover:text-danger-fg"
+                      className="inline-flex h-5 w-5 items-center justify-center rounded-sm text-fg-muted transition-colors hover:bg-hover hover:text-danger-fg disabled:pointer-events-none disabled:opacity-50"
                     >
                       <X className="h-3 w-3" />
-                    </IconButton>
+                    </button>
                   </span>
                 ))}
               </div>

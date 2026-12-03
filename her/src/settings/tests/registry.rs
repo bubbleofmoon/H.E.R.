@@ -38,13 +38,13 @@ fn settings_registry_is_complete_and_agrees_with_its_reader() {
 
 #[test]
 fn no_registry_setting_is_cached_on_the_config_stamp() {
-    // `RuntimeContext::config_stamp` sees only the stored file. Values cached on it alone: `reserved.rs` (`social`),
+    // `RuntimeContext::config_stamp` sees only the stored file. Values cached on it alone:
     // `console_access.rs` (`allowAllWhenEmpty`; its allow, deny and owner view is keyed on the store's mark too, #154)
     // and `history_log.rs` (`history`).
     let registry: Vec<_> = crate::settings::registry().collect();
     assert!(!registry.is_empty(), "the registry has settings");
     for setting in registry {
-        for cached in ["/social", "/allowAllWhenEmpty", "/history"] {
+        for cached in ["/allowAllWhenEmpty", "/history"] {
             assert!(
                 setting.pointer != cached && !setting.pointer.starts_with(&format!("{cached}/")),
                 "{} is cached on the config stamp ({cached}); key that cache on the store too",

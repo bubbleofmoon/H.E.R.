@@ -97,6 +97,9 @@ class AffectedTargetsTests(unittest.TestCase):
         )
         self.assertIn("console_runtime_routes", mod.affected_targets(["her/src/memory_actions.rs"], root=ROOT))
         self.assertIn("health_check", mod.affected_targets(["her/src/restore.rs"], root=ROOT))
+        for src in ("her/src/turn_engine.rs", "her/src/reserved2.rs", "her/src/model_failure.rs"):
+            self.assertIn("inbound_durable_e2e", mod.affected_targets([src], root=ROOT), src)
+        self.assertIn("dependency_recovery_e2e", mod.affected_targets(["her/src/model_failure.rs"], root=ROOT))
 
     def test_onebot_health_and_tool_rules_and_direct_tests_survive_windows_filter(self):
         mod = load_module()

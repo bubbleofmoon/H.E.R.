@@ -573,6 +573,20 @@ export async function runFaultSuite({
           assert.equal(modalHit.inPalette, false, 'elementFromPoint at ConfirmModal center hit CommandPalette');
           assert.equal(modalHit.inDrawer, false, 'elementFromPoint at ConfirmModal center hit drawer');
 
+          const drawerBox = await drawer.boundingBox();
+          assert(drawerBox, 'Missing boundingBox for InspectorDrawer');
+          const drawerHit = await page.evaluate(({ x, y }) => {
+            const hit = document.elementFromPoint(x, y);
+            const modalEl = document.querySelector('[role="dialog"]:not([aria-label="全局命令搜索"])');
+            const drawerEl = document.querySelector('aside[aria-label="右侧详情检视抽屉"]');
+            return {
+              inModal: Boolean(hit && modalEl && modalEl.contains(hit)),
+              inDrawer: Boolean(hit && drawerEl && drawerEl.contains(hit)),
+            };
+          }, { x: drawerBox.x + drawerBox.width / 2, y: drawerBox.y + drawerBox.height / 2 });
+          assert.equal(drawerHit.inModal, true, 'elementFromPoint inside InspectorDrawer was not intercepted by ConfirmModal backdrop/dialog');
+          assert.equal(drawerHit.inDrawer, false, 'elementFromPoint inside InspectorDrawer hit drawer instead of ConfirmModal');
+
           await modalDialog.getByRole('button', { name: '取消' }).click();
           await modalDialog.waitFor({ state: 'hidden', timeout: 5000 });
           await page.keyboard.press('Escape');
@@ -604,10 +618,9 @@ export async function runFaultSuite({
             assert(state, `Missing activeElement for ${label}`);
             assert.equal(state.focusVisible, true, `Expected :focus-visible on ${label}`);
             const hasOutline = state.outlineStyle !== 'none' && state.outlineWidth >= 2;
-            const hasShadow = state.boxShadow && state.boxShadow !== 'none';
             assert(
-              hasOutline || hasShadow,
-              `Expected visible focus indicator on ${label}, got outline=${state.outlineStyle} ${state.outlineWidth}px, boxShadow=${state.boxShadow}`,
+              hasOutline,
+              `Expected visible :focus-visible outline on ${label}, got outline=${state.outlineStyle} ${state.outlineWidth}px`,
             );
           };
 

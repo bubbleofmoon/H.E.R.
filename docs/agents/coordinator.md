@@ -9,7 +9,7 @@ Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 core
 3. Gate every diff with two-axis `code-review` (Standards against `CODING_STANDARDS.md` + Spec/Rust-contract in fresh independent subagents), and use the `second-opinion` skill for risk-area plans/PRs, architecture forks, or hard bugs.
 4. For `her-ui/` edits, run `npm --prefix her-ui run typecheck`, `npm --prefix her-ui run build` (persist `ui-build.log`), inline-style `git grep`, `python scripts/check-repo.py --eol-base origin/main`, and `python scripts/scan-public.py --root .`.
 5. Merge `origin/main` (`python -I scripts/merge-check.py` with no flags during an active `MERGE_HEAD` merge; `--ours`/`--theirs`/`--base` only post-merge), push cleanly, open PR via `scripts/gh-public.ps1` from the branch worktree (no `--base`/`--head`), and wait via `scripts/ci-wait.py`.
-6. Run required native/elevated checks via `scripts/cargo-slot.ps1`, and dispatch Windows `quick.yml` batches pre-merge via `python -I scripts/ci/dispatch-windows-quick.py --ref <branch>` (which runs `scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 18 --max-targets 7`) whenever a PR edits `#[cfg(windows)]` code, subprocess/CLI spawn fixtures, wake/settings defaults, or poll-timing tests.
+6. Run required native/elevated checks via `scripts/cargo-slot.ps1`, and dispatch Windows `quick.yml` batches pre-merge via `python -I scripts/ci/dispatch-windows-quick.py --ref <branch> [--include-console-ui]` (which runs `scripts/ci/affected-targets.py --base origin/main --windows-only --batch-minutes 18 --max-targets 7`) whenever a PR edits `#[cfg(windows)]` code, subprocess/CLI spawn fixtures, wake/settings defaults, or poll-timing tests.
 7. Merge on green gates, remove both `C:/her-wt/<n>` and `C:/her-targets/<n>`, close the issue, and verify the `main` push `checks.yml` run via `scripts/ci-wait.py --workflow checks.yml --event push --sha <merge sha>`.
 
 ## Review and planning gates
@@ -25,7 +25,7 @@ Binding for the single Windows Antigravity coordinator (`C:/her`, 48 GB, 10 core
 
 ## Native checks
 
-Hosted CI runs Linux/Windows compile/lint/fmt/test shards. Run native checks locally only for Windows-specific gates (`HER-Elevated-Test`, scheduler/ACL, release proofs, production-move rehearsals) via `C:/her/scripts/cargo-slot.ps1 -WorkTree <worktree>` (`docs/agents/rust-validation.md`). Never create/delete slot locks manually.
+Hosted CI runs Linux/Windows compile/lint/fmt/test shards. Run native checks locally only for Windows-specific gates (`HER-Elevated-Test`, scheduler/ACL, release proofs, production-move rehearsals) via `C:/her/scripts/cargo-slot.ps1 <ticket> <worktree> <evidence-dir> <run-name> "<cargo>"` (`docs/agents/rust-validation.md`). Never create/delete slot locks manually.
 
 ## GitHub API budget
 

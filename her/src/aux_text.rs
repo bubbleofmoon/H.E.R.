@@ -5,15 +5,11 @@ use serde_json::Value;
 
 /// JS `\s` / `String.prototype.trim` white space (WhiteSpace and LineTerminator), which differs from Unicode White_Space.
 pub(crate) fn is_js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
-            | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}'
-    )
+    crate::text_util::js_is_space(c)
 }
 
 pub(crate) fn js_trim(text: &str) -> &str {
-    text.trim_matches(is_js_space)
+    crate::text_util::js_trim(text)
 }
 
 /// `text.replace(/\s+/g, ' ')`.
@@ -37,16 +33,7 @@ pub(crate) fn collapse_js_space(text: &str) -> String {
 /// `text.slice(0, units)` counted in UTF-16 code units. A surrogate pair cut in half cannot be held by a Rust
 /// `String`; the whole pair is dropped (documented deviation, only the last character of an over-long text).
 pub(crate) fn slice_utf16(text: &str, units: usize) -> String {
-    let mut used = 0usize;
-    let mut out = String::new();
-    for c in text.chars() {
-        used += c.len_utf16();
-        if used > units {
-            break;
-        }
-        out.push(c);
-    }
-    out
+    crate::text_util::utf16_take(text, units)
 }
 
 /// `[\u0000-\u001f\u007f]` replaced by a space, then `\s+` collapsed, trimmed and cut to 120 UTF-16 units; CQ codes

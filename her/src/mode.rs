@@ -42,7 +42,7 @@ impl Mode {
         }
     }
 
-    /// Whether this mode is a companion mode (uses personas rather than closed-agent role cards).
+    /// Whether this mode is a companion mode (uses personas rather than `prompt.mode.closedAgent`).
     pub const fn is_companion(self) -> bool {
         !matches!(self, Self::ClosedAgent)
     }

@@ -41,14 +41,17 @@ const selectAccessibleNameRule = {
   meta: {
     type: 'problem',
     docs: {
-      description: 'Require every <select> element to have an accessible name.',
+      description: 'Require every <select> or <Select> element to have an accessible name.',
     },
     schema: [],
   },
   create(context) {
     return {
       JSXOpeningElement(node) {
-        if (node.name?.type !== 'JSXIdentifier' || node.name.name !== 'select') {
+        if (
+          node.name?.type !== 'JSXIdentifier'
+          || (node.name.name !== 'select' && node.name.name !== 'Select')
+        ) {
           return;
         }
         const hasLabelAttr = node.attributes.some(
@@ -64,7 +67,7 @@ const selectAccessibleNameRule = {
         context.report({
           node,
           message:
-            '<select> must have an accessible name via aria-label, aria-labelledby, id linked to <label htmlFor>, or enclosing <label>.',
+            '<select>/<Select> must have an accessible name via aria-label, aria-labelledby, id linked to <label htmlFor>, or enclosing <label>.',
         });
       },
     };

@@ -34,8 +34,30 @@ def _load_ci_suite():
 
 DEFAULT_REPO = _load_ci_suite().DEFAULT_REPO
 MAX_TIMEOUT = 86400
+MAX_DISPATCH_ATTEMPTS = 3
 RUN_URL_RE = re.compile(r"/actions/runs/([0-9]+)")
 VALID_LABEL_RE = re.compile(r"[A-Za-z0-9._:/-]{1,64}")
+_TRANSIENT_DISPATCH_MARKERS: tuple[str, ...] = (
+    "tls handshake timeout",
+    "unexpected eof",
+    "connection reset",
+    "connection aborted",
+    "remote disconnected",
+    "temporary failure",
+    "timed out",
+    "timeout",
+    "service unavailable",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+)
+
+
+def _is_transient_dispatch_error(output: str) -> bool:
+    """Return True when a failed `gh workflow run` call reflects a transient transport/5xx error."""
+    lowered = output.lower()
+    return any(marker in lowered for marker in _TRANSIENT_DISPATCH_MARKERS)
 
 
 @dataclass(frozen=True)
@@ -146,14 +168,26 @@ def dispatch_and_wait(
         ]
         done = runner(cmd, root)
         combined = f"{done.stdout or ''}\n{done.stderr or ''}".strip()
+        attempt = 1
+        while done.returncode != 0 and attempt < MAX_DISPATCH_ATTEMPTS and _is_transient_dispatch_error(combined):
+            delay = 2.0 * (2 ** (attempt - 1))
+            print(
+                f"transient error dispatching {spec.label} (attempt {attempt}/{MAX_DISPATCH_ATTEMPTS}); retrying in {delay:.0f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep(delay)
+            done = runner(cmd, root)
+            combined = f"{done.stdout or ''}\n{done.stderr or ''}".strip()
+            attempt += 1
         if done.returncode != 0:
-            print(f"failed to dispatch {spec.label} ({spec.target}): {combined}", file=sys.stderr)
+            print(f"failed to dispatch {spec.label} ({spec.target}): {combined}", file=sys.stderr, flush=True)
             return 1
         run_id = parse_run_id(combined)
         if not run_id:
-            print(f"dispatch {spec.label} succeeded without a run URL: {combined}", file=sys.stderr)
+            print(f"dispatch {spec.label} succeeded without a run URL: {combined}", file=sys.stderr, flush=True)
             return 1
-        print(f"dispatched {spec.label} os={spec.os_name} run={run_id} target={spec.target}")
+        print(f"dispatched {spec.label} os={spec.os_name} run={run_id} target={spec.target}", flush=True)
         run_ids.append(run_id)
 
     if not wait:

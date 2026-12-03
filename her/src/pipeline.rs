@@ -245,7 +245,7 @@ pub(crate) fn append_runtime_log(context: &RuntimeContext, relative: &str, line:
     context.append_bytes(RuntimeArea::Logs, relative, &bytes)
 }
 
-/// Chat/first-generation collector budget (`socialV2.turnTimeoutSecs`, default 180).
+/// Chat collector budget (`socialV2.turnTimeoutSecs`, default 180).
 pub(crate) fn turn_timeout_secs(cfg: &serde_json::Value) -> u64 {
     cfg.pointer("/socialV2/turnTimeoutSecs")
         .and_then(|v| v.as_u64())
