@@ -37,6 +37,7 @@ FAST_TEST_SUITES: tuple[str, ...] = (
     "test_ci_suite.py",
     "test_codex_task.py",
     "test_dispatch_windows_quick.py",
+    "test_gh_public_py.py",
     "test_install_cargo_audit.py",
     "test_install_gitleaks.py",
     "test_lifecycle_layout.py",

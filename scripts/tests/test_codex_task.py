@@ -322,6 +322,22 @@ class ShReceipts(Receipts, unittest.TestCase):
                               text=True, timeout=120)
 
 
+def assert_writable_cleanup_refused(test_case, runner):
+    """Run writable sandboxes against an outside-root path and assert the cleanup log refuses deletion."""
+    for sandbox in ('workspace-write', 'bypass'):
+        with test_case.subTest(sandbox=sandbox):
+            out = Path(tempfile.mkdtemp(prefix='codex-task-cleanup-refuse-'))
+            test_case.addCleanup(shutil.rmtree, out, ignore_errors=True)
+            victim = out / 'keep.txt'
+            victim.write_text('keep\n', encoding='utf-8')
+            log_path = runner(out, victim, sandbox)
+            test_case.assertTrue(victim.is_file(), f'{sandbox} run deleted the listed outside file')
+            test_case.assertTrue(log_path.is_file(), f'{sandbox} run did not process the cleanup list')
+            log_text = log_path.read_text(encoding='utf-8')
+            test_case.assertIn('refused', log_text)
+            test_case.assertIn(str(victim), log_text)
+
+
 @unittest.skipUnless(POSIX and PWSH, 'needs pwsh on a POSIX host')
 class Ps1Receipts(Receipts, unittest.TestCase):
     def test_read_only_ignores_cleanup_list(self):
@@ -338,6 +354,16 @@ class Ps1Receipts(Receipts, unittest.TestCase):
         self.assertTrue(victim.is_file(), 'read-only run deleted the listed file')
         # On POSIX the Windows cleanup roots reject the path, but processing it still writes a log.
         self.assertFalse((out / 'case.cleanup.log').exists(), 'read-only run processed the cleanup list')
+
+    def test_writable_sandboxes_process_cleanup_list(self):
+        def run_case(out, victim, sandbox):
+            prompt, work, env = prepare(out, 'report')
+            (out / 'case.cleanup.txt').write_text(f'{victim}\n', encoding='utf-8')
+            done = self.launch_sandbox(out, prompt, work, env, sandbox)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return out / 'case.cleanup.log'
+
+        assert_writable_cleanup_refused(self, run_case)
 
     def launch(self, mode, out):
         prompt, work, env = prepare(out, mode)
@@ -408,7 +434,7 @@ class WinPs1CleanupTests(unittest.TestCase):
         self.addCleanup(rmdir_reparse, junction)
         return target_dir, sub, junction, canary
 
-    def run_cleanup(self, out, entries):
+    def run_cleanup(self, out, entries, sandbox='workspace-write'):
         prompt, work, env = prepare(out, 'report')
         env.update(install_windows_noop_codex(out))
         (out / 'case.cleanup.txt').write_text('\n'.join(map(str, entries)) + '\n', encoding='utf-8')
@@ -427,7 +453,7 @@ class WinPs1CleanupTests(unittest.TestCase):
                 '-PromptFile',
                 str(prompt),
                 '-Sandbox',
-                'workspace-write',
+                sandbox,
                 '-TimeoutMinutes',
                 '1',
             ],
@@ -437,6 +463,17 @@ class WinPs1CleanupTests(unittest.TestCase):
             timeout=120,
         )
         return out / 'case.cleanup.log'
+
+    def test_read_only_skips_cleanup_and_bypass_processes_cleanup_list(self):
+        out_ro = Path(tempfile.mkdtemp(prefix='codex-task-win-ro-'))
+        self.addCleanup(shutil.rmtree, out_ro, ignore_errors=True)
+        victim_ro = out_ro / 'keep.txt'
+        victim_ro.write_text('keep\n', encoding='utf-8')
+        ro_log = self.run_cleanup(out_ro, [victim_ro], sandbox='read-only')
+        self.assertTrue(victim_ro.is_file(), 'read-only run deleted listed file')
+        self.assertFalse(ro_log.exists(), 'read-only run processed cleanup list')
+
+        assert_writable_cleanup_refused(self, lambda out, victim, sandbox: self.run_cleanup(out, [victim], sandbox=sandbox))
 
     def test_workspace_write_cleanup_refuses_descendant_ntfs_junction_and_preserves_outside_canary(self):
         out = Path(tempfile.mkdtemp(prefix='codex-task-win-test-'))

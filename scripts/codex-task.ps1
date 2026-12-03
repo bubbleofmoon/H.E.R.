@@ -41,8 +41,9 @@ $codexArgs += '-'
 $quoted = $codexArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
 
 # Workers cannot delete their own temporary folders (Codex's approval review refuses it), so they list them, one
-# absolute path per line, in <Name>.cleanup.txt next to the prompt; after the run this deletes each listed path that
-# lies strictly inside C:\her-orch or C:\her-targets and records what it did in <Name>.cleanup.log.
+# absolute path per line, in <Name>.cleanup.txt next to the prompt; skipped in read-only runs, and after a writable
+# run this deletes each listed path that lies strictly inside C:\her-orch or C:\her-targets and records what it did
+# in <Name>.cleanup.log.
 function Invoke-Cleanup {
   if ($Sandbox -eq 'read-only') { return }
   $list = Join-Path $outDir "$Name.cleanup.txt"
