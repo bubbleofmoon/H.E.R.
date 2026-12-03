@@ -7253,6 +7253,1248 @@
       "value": "3-3-0-1-8-1-2-5-5-5-6-2",
       "line_sha256": "7876-6572-b82b-de6b-d70c-1915-075a-ae21-fe49-c492-1597-3d03-0399-c950-5867-fc8b",
       "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-2-0-1-1-9-5-7-9",
+      "line_sha256": "981d-2ddd-91f2-12a6-3ce0-070e-2110-d5e9-d0c3-ee9f-f7bf-2a4e-a22d-f78c-5802-6cc0",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-6-2-5-0-6-2-5-2-6-6",
+      "line_sha256": "981d-2ddd-91f2-12a6-3ce0-070e-2110-d5e9-d0c3-ee9f-f7bf-2a4e-a22d-f78c-5802-6cc0",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "6-8-9-8-3-4-0",
+      "line_sha256": "981d-2ddd-91f2-12a6-3ce0-070e-2110-d5e9-d0c3-ee9f-f7bf-2a4e-a22d-f78c-5802-6cc0",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-7-8-0-9-5-7",
+      "line_sha256": "56f6-91fd-b266-3577-9663-c2b0-68e2-a9d1-e502-1088-897b-6939-39c5-9ec8-8cb6-6f8a",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-2-3-0-3-7-5-0-8-0-9",
+      "line_sha256": "f8db-d24b-55a3-7b74-03ae-1c7d-092c-0a7c-564f-11f8-d4e6-f877-1554-dac8-316d-5e26",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-6-9-8-8-2-8-8-7-3",
+      "line_sha256": "9869-0c69-312d-b7e3-c287-29c9-a41c-76ae-6628-cb41-f869-a965-f4c0-1ac1-04fa-3c58",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-8-4-9-6-0-9-5-6-2-8",
+      "line_sha256": "9869-0c69-312d-b7e3-c287-29c9-a41c-76ae-6628-cb41-f869-a965-f4c0-1ac1-04fa-3c58",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-1-4-1-8-7-4",
+      "line_sha256": "1832-5f5b-4b78-f4c2-a3c0-de89-38da-5166-860a-baaf-0c1a-76fd-07d5-cafc-adf5-58ea",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "9-6-3-8-8-2-4-0",
+      "line_sha256": "1832-5f5b-4b78-f4c2-a3c0-de89-38da-5166-860a-baaf-0c1a-76fd-07d5-cafc-adf5-58ea",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "7-6-4-8-1-7-5",
+      "line_sha256": "009f-133f-66ff-b4f2-053c-1063-3e2a-eee0-e193-25f9-6ae5-af7a-92a8-0ed6-a8cc-29a4",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "9-1-8-2-7-0-6-9-9-1-0-2",
+      "line_sha256": "009f-133f-66ff-b4f2-053c-1063-3e2a-eee0-e193-25f9-6ae5-af7a-92a8-0ed6-a8cc-29a4",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-8-5-8-3-5-6",
+      "line_sha256": "b962-c817-b3d3-a2d0-6ae6-7ad8-665d-23ed-ec7a-e8cb-5352-8362-53fe-00a2-85b9-695c",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-9-9-6-8-9-3-2-3",
+      "line_sha256": "7b9f-46f0-035b-4f5e-7dff-20b2-1b49-a550-9d94-2631-0525-4050-d052-b396-286d-611f",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-5-5-4-2-2-0-4-1",
+      "line_sha256": "7b9f-46f0-035b-4f5e-7dff-20b2-1b49-a550-9d94-2631-0525-4050-d052-b396-286d-611f",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-8-7-9-8-4-2-4-0",
+      "line_sha256": "d4e6-0f0a-907a-cc94-0c6d-6655-894c-d196-70bb-8f31-3d29-3dcf-5729-7ff5-b782-f61c",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-9-1-6-8-9-8-5-9-3-9-2",
+      "line_sha256": "40d9-b2e9-580d-c11f-f3bc-5bdd-97eb-6523-1274-7b77-ceee-c74b-054b-70c8-1f71-d745",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-9-8-1-2-1-2-1",
+      "line_sha256": "40d9-b2e9-580d-c11f-f3bc-5bdd-97eb-6523-1274-7b77-ceee-c74b-054b-70c8-1f71-d745",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "7-8-5-9-0-6-0",
+      "line_sha256": "1503-a608-5f36-9c91-ffb4-8761-f8ae-5ffc-8d1a-7242-083b-0649-e026-782c-f29d-4339",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-7-9-2-1-0-8-9",
+      "line_sha256": "81eb-fd0e-2edf-63f4-2d61-f5c2-4b7f-3b11-330f-7df2-81b3-0f84-fe27-1eea-1bee-d8b4",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-1-8-3-8-7-4-2-5",
+      "line_sha256": "aad3-257e-c54a-b93a-3097-cc64-c0b3-cec1-72d7-7708-84d6-15ad-533c-ed36-1ce6-781b",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-4-1-7-5-3-0",
+      "line_sha256": "389c-016c-ed73-04e5-c746-76cb-b79b-8d78-9790-635d-7b49-a3cd-e533-297a-c598-43d4",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-1-0-8-6-3-9-9",
+      "line_sha256": "5341-a6ad-f20d-4688-c829-9748-64c0-15b5-d724-6e6c-b427-5f65-e6e0-c729-10ee-2013",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "9-7-1-1-3-4-4",
+      "line_sha256": "5341-a6ad-f20d-4688-c829-9748-64c0-15b5-d724-6e6c-b427-5f65-e6e0-c729-10ee-2013",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "5-8-4-1-9-3-7-9-4-0-7-8-1-8-6-6",
+      "line_sha256": "1470-ab18-e477-4a83-baa3-9ff7-0a67-0313-0d68-436f-d1fb-4ea3-c380-78d2-24a8-c355",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-2-7-0-9-1-4-4-0-8-7-9",
+      "line_sha256": "1470-ab18-e477-4a83-baa3-9ff7-0a67-0313-0d68-436f-d1fb-4ea3-c380-78d2-24a8-c355",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "9-9-9-4-9-8-3",
+      "line_sha256": "1470-ab18-e477-4a83-baa3-9ff7-0a67-0313-0d68-436f-d1fb-4ea3-c380-78d2-24a8-c355",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "6-4-7-9-9-9-5-4",
+      "line_sha256": "1ada-e151-e22a-67b2-7a5d-16c1-5a77-89ff-1016-2c7b-669c-1037-db61-06de-76db-dbf3",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-1-5-2-8-8-5-1",
+      "line_sha256": "46bd-fb68-0d58-c637-2917-0c4c-a4c7-6285-bb3b-24a6-0120-38d5-eeb7-760b-bd43-816c",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-9-0-2-1-9-0",
+      "line_sha256": "ffdc-9a1d-028c-dd9f-d521-1cd0-762a-c424-3e0b-f96b-a99c-a1c9-222a-123e-27d9-2aaa",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-5-0-8-3-9-4-5",
+      "line_sha256": "e563-f730-4311-51e3-73e9-ffdc-7067-3d98-4088-3328-96b0-f463-7fd0-712f-c316-12ed",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-3-0-5-4-9-4-3-5-0",
+      "line_sha256": "e563-f730-4311-51e3-73e9-ffdc-7067-3d98-4088-3328-96b0-f463-7fd0-712f-c316-12ed",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-9-2-8-3-2-6",
+      "line_sha256": "c480-188d-ec68-6c73-6bdc-f6c8-fd67-9a3c-11bd-d832-d808-9c72-31e0-2a5f-26ed-a3c1",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-2-1-1-7-9-5",
+      "line_sha256": "0f40-d26e-6770-c87a-01e9-dc56-959e-5d79-070a-bc0f-900b-123e-d99b-8ced-2493-6f15",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-6-7-4-8-2-1",
+      "line_sha256": "93ec-6b0a-8ffe-26ae-1568-c92c-aab5-6eac-1353-eff4-2ee3-93be-f356-47dc-d874-5765",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-7-4-5-2-4-6-9-7",
+      "line_sha256": "964a-03eb-0843-71cf-1039-d897-e8ab-8274-fbd4-b58e-0469-3035-3fab-e9b9-7a05-0806",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "5-2-2-2-7-6-1-3-8-8-5-2",
+      "line_sha256": "58b5-6a37-e195-f861-1f84-acc1-bdea-749e-a51e-90a0-c709-b12c-1161-7268-4ab6-07b4",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "9-0-4-1-0-6-0-9-9",
+      "line_sha256": "58b5-6a37-e195-f861-1f84-acc1-bdea-749e-a51e-90a0-c709-b12c-1161-7268-4ab6-07b4",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-0-4-2-8-4-7-8",
+      "line_sha256": "3c12-e0a2-6e4a-c4c6-a949-31c9-1da8-1e7f-6a47-ac82-4f7a-2ca8-237d-2abb-700d-e3dd",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-3-0-5-0-9-9-1",
+      "line_sha256": "3641-04e3-d324-603a-91c2-18e0-58f1-9d35-9191-6ba9-0cdb-8dca-0ac7-01ad-4e0e-2814",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-6-3-2-7-1-2-2",
+      "line_sha256": "0f4f-8522-68c5-93f9-73db-91f1-301e-d38b-28b3-f97c-ce45-51e9-6602-240d-b342-63c6",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-8-2-0-0-4-6-5",
+      "line_sha256": "702e-4f13-1813-f6e8-d6e2-d54b-a349-64cc-8d59-60fe-45b0-0290-2696-a6d5-789a-99d8",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "5-0-1-6-1-3-8-8-3-5-0",
+      "line_sha256": "e99b-c4dd-b0a1-95c4-2c6e-fc7a-6ade-eccd-c410-a5a6-3661-1353-46be-8483-2387-4caa",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-1-3-0-9-9-3-1-5-6-3-6",
+      "line_sha256": "f14c-6736-4d47-b66a-cb24-55d3-71d4-ed65-de56-83a7-f9f9-c0cb-df64-c8c0-cee7-d2b5",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-3-7-9-4-6-8-5-1-4",
+      "line_sha256": "f14c-6736-4d47-b66a-cb24-55d3-71d4-ed65-de56-83a7-f9f9-c0cb-df64-c8c0-cee7-d2b5",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-3-8-9-8-9-9-4",
+      "line_sha256": "6db9-0b0b-899c-59da-75a1-66cd-379b-a571-6d03-60e0-cd1b-72ef-3ecc-fb4e-690b-58c9",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "7-0-5-1-6-4-2-6-2-9",
+      "line_sha256": "8992-b6f7-b8b0-b28b-63fd-084b-5f61-423c-ac54-1e2a-42b0-5e0e-d4b8-af1e-adb3-d9f4",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-2-7-7-6-0-7",
+      "line_sha256": "1375-3df8-bd8e-d958-f653-cbaa-656d-428e-a941-1fdb-1975-fd8c-888c-d200-2293-7246",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-8-9-4-5-7-6-5-1-8-8",
+      "line_sha256": "1375-3df8-bd8e-d958-f653-cbaa-656d-428e-a941-1fdb-1975-fd8c-888c-d200-2293-7246",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-1-9-4-3-1-2",
+      "line_sha256": "f38a-05d9-60d0-52cc-2538-0b03-2147-52d4-8576-1b65-c624-b4bf-cd08-1028-0ca6-13ff",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-1-5-4-0-9-8",
+      "line_sha256": "044c-a531-7fec-719e-6d11-d6eb-7172-de12-ed61-54c8-dbbc-22d2-15eb-8852-f92b-1d2c",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-5-1-0-5-8-4",
+      "line_sha256": "044c-a531-7fec-719e-6d11-d6eb-7172-de12-ed61-54c8-dbbc-22d2-15eb-8852-f92b-1d2c",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "6-0-5-3-6-5-8-0",
+      "line_sha256": "5406-ab0c-a327-5f01-3995-3b28-3291-9535-5cc0-b35b-1419-e3ea-74da-4ce4-1790-6361",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "9-8-5-7-2-6-1-0-4-7-3-0",
+      "line_sha256": "5406-ab0c-a327-5f01-3995-3b28-3291-9535-5cc0-b35b-1419-e3ea-74da-4ce4-1790-6361",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-4-9-0-4-2-8",
+      "line_sha256": "5406-ab0c-a327-5f01-3995-3b28-3291-9535-5cc0-b35b-1419-e3ea-74da-4ce4-1790-6361",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-1-4-4-9-4-1",
+      "line_sha256": "59f7-04b3-78e8-cce2-3bd4-9d92-e961-7da9-eac6-63b6-07b1-a608-3ba9-77ed-3f84-3b56",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-7-4-5-2-7-6-9",
+      "line_sha256": "59f7-04b3-78e8-cce2-3bd4-9d92-e961-7da9-eac6-63b6-07b1-a608-3ba9-77ed-3f84-3b56",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-0-9-8-7-2-9-0",
+      "line_sha256": "db3c-28a6-0489-c087-4e6d-f509-5a87-d6de-f59f-e0a8-4794-cf66-3384-0a05-6280-f2a0",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "7-3-9-8-4-5-3-7",
+      "line_sha256": "abf0-3d7c-355d-df63-fc83-a6be-09f1-c2b0-9392-1ac6-f307-9388-e8c5-95df-300e-d377",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "5-6-7-7-1-3-4-3-7-1-2",
+      "line_sha256": "43a8-72af-6caa-9502-8820-f1e9-53b0-2966-a3bc-99a9-646f-b371-8bbc-baa2-801c-b056",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "5-6-1-5-0-9-2",
+      "line_sha256": "43a8-72af-6caa-9502-8820-f1e9-53b0-2966-a3bc-99a9-646f-b371-8bbc-baa2-801c-b056",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-5-1-9-2-2-3-2",
+      "line_sha256": "8f36-1a41-08d5-6998-a90f-fe4d-19cb-4775-075e-38e0-10f5-3476-8d80-5140-5035-7cbd",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "6-8-4-1-2-3-1-3-7-6",
+      "line_sha256": "8f36-1a41-08d5-6998-a90f-fe4d-19cb-4775-075e-38e0-10f5-3476-8d80-5140-5035-7cbd",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-7-9-2-1-8-5-7-0-6",
+      "line_sha256": "9fc1-cb0b-fe1d-0a0a-8592-6186-face-12ad-c093-6d5d-4407-83b2-cef4-87e7-15d3-161c",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-5-9-1-7-1-9-3",
+      "line_sha256": "b55f-c41b-999b-a674-84d3-bca4-24b3-d929-a997-36cd-8255-de05-c27e-3613-b89d-f8a3",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-1-8-0-0-5-4-8",
+      "line_sha256": "a992-6f3e-1b95-bce4-f33d-37d6-04cc-87f4-5f5b-5fbe-94b0-478e-3a6e-35b8-e2fe-400b",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-9-7-5-6-6-6-7-2-3",
+      "line_sha256": "8d43-d8f9-0c70-6b67-bf2d-a1da-ce6d-85b9-fa4e-a043-a333-846e-5d62-7983-e1e4-5807",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-3-5-2-4-9-8",
+      "line_sha256": "6f15-f7e5-c960-38a0-004d-b5f0-0e38-9be5-319c-7c7c-49e7-3f2e-67d6-e77e-b857-4845",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "5-2-9-4-1-5-3",
+      "line_sha256": "388b-7511-b011-41cd-2320-7ff3-103d-f0ac-de15-8c40-70bb-bae9-0f46-51b3-4b48-78f7",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "6-9-2-2-0-0-3",
+      "line_sha256": "91cd-0a9b-3edd-adde-112b-896b-e7fc-fa9b-f57e-68df-eb4e-bb14-250d-c41a-19c5-2fbe",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "9-7-2-0-0-6-9-3-7-0-8-5-2",
+      "line_sha256": "63ba-fd9f-42a8-0a92-a1a4-7f24-65d6-3a41-c8c6-9a8f-75f0-15b3-97a2-4926-ecbe-e6bd",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-1-4-8-5-9-0",
+      "line_sha256": "a351-1dda-e7b5-2584-c1f0-205f-644d-cd53-e33f-4664-9727-0ef0-ce9d-d563-1465-3a54",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-3-0-9-3-4-8",
+      "line_sha256": "e616-081b-344e-72b4-4176-b46a-f3db-b8ad-b815-5320-f76e-87d6-e611-ee61-0e96-5121",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-5-2-6-4-0-7-4",
+      "line_sha256": "1c6b-c3b6-ea52-d1d9-b9fd-7ca8-0618-30e7-fb00-05b8-b3aa-3e88-2dec-6a41-3f8c-5ba4",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-9-9-3-5-9-4-7-2",
+      "line_sha256": "a71c-7d4c-c26f-169e-011c-ed46-97d5-fe2c-4a49-98e2-be81-b2d8-5f91-32c7-d9f2-a16b",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "5-8-7-9-1-8-1",
+      "line_sha256": "bc2b-b464-1620-bef9-a05e-e76a-fdd3-45cf-9cf6-48c4-eb32-794a-1450-6ab0-7c44-e09a",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "7-4-7-1-1-4-0-8-9",
+      "line_sha256": "bc2b-b464-1620-bef9-a05e-e76a-fdd3-45cf-9cf6-48c4-eb32-794a-1450-6ab0-7c44-e09a",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-1-2-0-0-4-4-8-2-4",
+      "line_sha256": "5710-70c2-412a-8fee-9f48-83f6-d0b6-a04d-5396-8119-800b-81d0-a1dd-5470-2ca6-7d0b",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-6-8-5-8-5-2-7",
+      "line_sha256": "5710-70c2-412a-8fee-9f48-83f6-d0b6-a04d-5396-8119-800b-81d0-a1dd-5470-2ca6-7d0b",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-2-4-4-5-4-2-5-3-5",
+      "line_sha256": "cdbe-e832-a073-2fe5-b1ad-be72-fed7-7de0-20bb-1bf3-0eb1-7c96-fc99-4c08-b94c-335d",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-3-1-0-2-2-3-9-0-7",
+      "line_sha256": "cdbe-e832-a073-2fe5-b1ad-be72-fed7-7de0-20bb-1bf3-0eb1-7c96-fc99-4c08-b94c-335d",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-1-9-3-2-8-4-7",
+      "line_sha256": "cdbe-e832-a073-2fe5-b1ad-be72-fed7-7de0-20bb-1bf3-0eb1-7c96-fc99-4c08-b94c-335d",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "7-8-1-0-5-9-6",
+      "line_sha256": "7473-8eda-ec1f-d1dc-76e6-2d58-a46e-544d-9278-6a20-2cc9-a3f6-0e64-95f9-9902-c2e7",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-8-6-5-2-3-5-8",
+      "line_sha256": "eece-ba14-314f-fc7b-2d33-a2d4-f63a-c122-c69f-850d-be56-45fd-0937-b5aa-e21c-f312",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-8-6-2-0-9-1",
+      "line_sha256": "78c6-bbff-0ecf-7e07-ac90-6847-91aa-6632-c90e-d3aa-e4c0-d117-4f04-5abc-312a-f122",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-9-4-4-3-0-3-6-4-9-0",
+      "line_sha256": "e586-c950-981f-302d-431b-ffff-182e-f069-af62-32c4-c97c-7024-b6d8-4def-e97f-932c",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "1-9-8-7-8-3-8",
+      "line_sha256": "e2d3-1219-4d55-ae85-2aca-e269-2a93-c19b-4369-0654-bdbf-553d-e534-6e77-527d-e19e",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-5-2-5-7-8-2-5-8",
+      "line_sha256": "d9e3-d541-96d4-f615-9e32-aeae-a75b-49db-eb1b-185b-67fe-98d4-6e02-9b33-1a7b-c54e",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-7-9-2-2-6-1",
+      "line_sha256": "7dd7-68f8-e255-f12d-10f6-3cdd-07dd-2598-66b4-3b6c-b27e-6b0c-8667-1b8c-035f-b2ec",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-7-9-7-9-8-0-1",
+      "line_sha256": "7dd7-68f8-e255-f12d-10f6-3cdd-07dd-2598-66b4-3b6c-b27e-6b0c-8667-1b8c-035f-b2ec",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-1-4-7-4-4-5",
+      "line_sha256": "d731-f642-d322-70b4-cc28-590f-5735-7ca0-d99f-7d87-35c9-8297-e361-4cbe-de73-b471",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-2-4-7-2-7-4-2-8",
+      "line_sha256": "e048-8856-315a-b4a5-dfe2-57f4-98fd-5815-1327-72c7-4801-b36d-f688-729f-405a-0ba6",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "6-0-8-2-3-5-6-6-0",
+      "line_sha256": "35bb-d618-8d67-56c1-87dd-290e-8bab-467f-b9b5-c79f-bd7a-9cb5-6bae-4797-8fe4-63f2",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-6-3-3-1-5-6-2-6",
+      "line_sha256": "35bb-d618-8d67-56c1-87dd-290e-8bab-467f-b9b5-c79f-bd7a-9cb5-6bae-4797-8fe4-63f2",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-2-5-2-8-6-9-8-0",
+      "line_sha256": "bcb1-aa6f-a2ad-b468-ad91-9d7a-7612-c098-0fab-e8ba-9ff2-7b47-4b65-f6f1-57be-01d7",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-6-7-2-7-8-4-5-3",
+      "line_sha256": "bcb1-aa6f-a2ad-b468-ad91-9d7a-7612-c098-0fab-e8ba-9ff2-7b47-4b65-f6f1-57be-01d7",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "5-8-3-4-4-7-5-0",
+      "line_sha256": "e2e0-8c67-0027-611d-c026-53b8-ca78-6299-e4c9-b888-2272-cf27-55d3-33a5-efa1-bea2",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-7-9-8-7-2-5-0-1-6",
+      "line_sha256": "e362-9e5f-bca5-a095-08c8-4ef2-110a-d6fd-4d54-73cb-45a3-6cf6-e7ec-21ae-7e92-9308",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-8-0-5-2-2-2",
+      "line_sha256": "de39-9e36-3378-16ad-ae7f-ac0c-e618-ddee-32b2-d9d9-11e4-8bc7-c342-39a1-cfbb-7cdc",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-7-8-9-2-0-1-4-2-5",
+      "line_sha256": "2fda-0716-a40a-13e8-9523-8725-b725-123b-6ab4-5e58-c76a-a432-49a3-df00-5374-ad8a",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "6-1-7-6-6-1-4-5-0-7-7",
+      "line_sha256": "679e-0749-0acf-217c-79e3-be98-911e-5ead-3798-f301-851b-9b68-828e-7415-80fe-efcf",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-6-2-2-1-8-0",
+      "line_sha256": "cb73-7fe6-2092-e038-5e7c-cb0f-0bd8-0f82-baf3-8a28-ce21-c53c-4c8c-491a-d23e-6032",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "7-8-0-3-1-5-0-0-0-7-8-7-9-5-4-8",
+      "line_sha256": "b49c-8292-cc37-1eb2-1d42-82b7-14a2-f666-e8ae-1b1c-d46b-50cd-717f-47ed-2299-7611",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "7-8-1-3-9-4-0-1-4",
+      "line_sha256": "aebc-a5e8-b9ac-eac8-9244-4f77-d67b-039d-c537-11d7-d936-065b-2c94-fca4-6bdb-2bc3",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-0-3-0-2-2-8-0-9",
+      "line_sha256": "a057-fc36-7e59-e111-9843-1f0d-9f9e-49e8-c0dc-f40f-08a2-3abd-291d-1c66-d812-227b",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-1-7-4-1-2-6-7-9-6-8-1-3-9-6",
+      "line_sha256": "311a-1e9a-4d3f-668f-5c69-219c-e39f-4bc3-d84d-fa7c-fad5-dd0f-a42b-ce0a-610d-ab1b",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "3-4-4-1-0-8-7-2",
+      "line_sha256": "311a-1e9a-4d3f-668f-5c69-219c-e39f-4bc3-d84d-fa7c-fad5-dd0f-a42b-ce0a-610d-ab1b",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "6-4-6-2-0-4-7-4-7",
+      "line_sha256": "8e12-1090-9fe3-0a5f-3053-cb3a-a4d0-5319-e95f-86d3-cd24-4e58-f29e-8aae-7855-7068",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "7-4-6-5-6-7-2",
+      "line_sha256": "13cc-e64f-8820-afcb-7fdb-0d8a-9d64-2ad4-18d3-9cf5-572d-da82-3481-1da2-d2de-a04f",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "5-8-9-2-6-7-9",
+      "line_sha256": "13cc-e64f-8820-afcb-7fdb-0d8a-9d64-2ad4-18d3-9cf5-572d-da82-3481-1da2-d2de-a04f",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "5-7-1-5-9-8-6-6-7",
+      "line_sha256": "04d3-5772-9164-9dda-8fb2-4bd3-0353-6995-b976-c96d-dc4d-7815-c264-a836-17ec-888a",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-8-2-2-3-3-4-0",
+      "line_sha256": "62ed-537c-ba85-d264-0dfe-6d3e-4cb8-3618-2d9d-68dd-89c2-ceae-4f02-fd68-313f-b174",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "2-7-8-2-2-0-3-0",
+      "line_sha256": "1760-ed8b-88ee-2449-2408-e3c9-91ab-eba3-da4f-4a8b-e902-0c5f-2880-7a18-894a-a891",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "6-8-7-5-2-6-9-0",
+      "line_sha256": "1760-ed8b-88ee-2449-2408-e3c9-91ab-eba3-da4f-4a8b-e902-0c5f-2880-7a18-894a-a891",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-9-9-3-3-5-6",
+      "line_sha256": "9c58-257c-2c99-3b7d-00ee-853e-5ebb-e31b-44b8-33b1-5973-8a16-d482-887a-f9a6-e45a",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-9-5-9-4-6-6",
+      "line_sha256": "50ab-d309-ec47-d4cf-59e7-2323-8da8-95ee-6859-c631-e042-2f3c-354d-f368-cf0b-dea1",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "4-3-1-7-0-0-5-9",
+      "line_sha256": "26dd-fbc1-cc45-250d-049a-6f9c-6095-8749-3fb0-142d-773b-82fb-9ff6-cf40-4b02-b138",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-1-6-2-9-7-9",
+      "line_sha256": "7182-6efe-3760-05bd-b40d-1acf-a9f0-93fe-7e23-56ae-353c-08d8-23ad-e146-f2c5-8ccb",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "7-6-9-1-8-9-9-5",
+      "line_sha256": "c5a0-c923-cb43-a059-1898-b257-0bfa-0050-40ff-90e6-c5b0-8722-34b1-06a3-e6cb-c4e2",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "0-2-1-1-3-7-4-4-9-7-7-1-4-9-3",
+      "line_sha256": "c5a0-c923-cb43-a059-1898-b257-0bfa-0050-40ff-90e6-c5b0-8722-34b1-06a3-e6cb-c4e2",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "6-1-4-4-7-3-0",
+      "line_sha256": "3c9c-c243-0c7c-e3e5-fd61-ea48-768c-a1c1-25f0-81a3-4de4-fcf3-90e1-9d96-fa84-ed49",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-3-3-1-9-3-4-5",
+      "line_sha256": "3c9c-c243-0c7c-e3e5-fd61-ea48-768c-a1c1-25f0-81a3-4de4-fcf3-90e1-9d96-fa84-ed49",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/Cargo.lock",
+      "value": "8-9-6-4-1-4-0-0-6-4",
+      "line_sha256": "84a3-3ef1-357c-3349-6da5-7e76-98a1-7494-24e5-f7c4-e2f5-2b0d-6920-8d66-b101-7903",
+      "reason": "Cargo.lock package checksum"
+    },
+    {
+      "path": "her-voice/vendor/silk/interface/SKP_Silk_typedef.h",
+      "value": "8-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0",
+      "line_sha256": "cadf-e316-7499-3bcf-746d-652f-dda2-7ec5-fd63-990b-ed2d-52bd-22d7-cfc7-6f58-4b70",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/interface/SKP_Silk_typedef.h",
+      "value": "2-1-4-7-4-8-3-6-4-7",
+      "line_sha256": "1864-0d0c-7c7f-fc54-203a-b4a6-5793-6ce1-c1cd-5d2f-4e9d-d3ba-b0ae-93a0-5448-9cb3",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/interface/SKP_Silk_typedef.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "31b4-7ccd-93ee-fcba-ca74-a42d-3c74-e52a-2a90-72ec-013e-c5cd-8bee-5bb8-170b-748b",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/interface/SKP_Silk_typedef.h",
+      "value": "2-1-4-7-4-8-3-6-4-8",
+      "line_sha256": "31b4-7ccd-93ee-fcba-ca74-a42d-3c74-e52a-2a90-72ec-013e-c5cd-8bee-5bb8-170b-748b",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/interface/SKP_Silk_typedef.h",
+      "value": "4-2-9-4-9-6-7-2-9-5",
+      "line_sha256": "ec86-9b84-28a8-f7f1-8c8c-0bbb-2e2d-637f-6f16-330f-7114-0b4e-3661-4b7b-83a4-32b9",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/interface/SKP_Silk_typedef.h",
+      "value": "0-0-0-0-0-0-0-0",
+      "line_sha256": "3f49-91e0-d1bd-fe62-0825-4ac0-2162-6cd6-5b36-f157-cf59-e788-1c15-4813-3895-f157",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_ana_filt_bank_1_arm.S",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "bc29-f381-2fad-f817-a7d6-8507-3aa9-7523-b134-ce50-0700-780f-db74-a789-7d20-4dd4",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_array_maxabs.c",
+      "value": "1-0-7-3-6-7-6-2-8-9",
+      "line_sha256": "d8ee-0f70-5f71-8cd2-ade5-8688-d814-c564-119a-5a8c-e507-72bb-85a8-e759-bac9-e9a1",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_array_maxabs_arm.S",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "fb6c-0e9d-c9b5-73b0-966d-ddc0-0a43-5340-9ee4-b03a-4138-5512-9395-38bd-004a-398c",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_clz_arm.S",
+      "value": "0-0-0-0-0-0-0",
+      "line_sha256": "63ae-65bb-24e0-fd67-0923-51bd-5153-ee4c-92e6-61ad-039e-f9a8-bb53-689f-1a97-58be",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_CNG.c",
+      "value": "3-1-7-6-5-7-6",
+      "line_sha256": "f234-aff5-3889-b3f6-a464-5be4-3ed9-8375-eb77-6c1d-b4d9-789b-76d8-6c97-737f-07ae",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_define.h",
+      "value": "3-0-0-0-0-0-0-0",
+      "line_sha256": "c148-fb6d-dc8c-a04c-f6e4-5c9b-6515-e1ba-d415-2b09-e889-1fa3-c126-e6f0-0c77-6cc2",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_define.h",
+      "value": "3-0-0-0-0-0-0-0",
+      "line_sha256": "2e63-04dd-794d-3273-7c75-fcb4-79ba-252d-5f78-9534-52cf-31a8-919a-4635-7e7a-6a8e",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_HP_variable_cutoff_FIX.c",
+      "value": "1-4-1-5-9-2-6-5-3-5-9",
+      "line_sha256": "a17a-871d-2998-4fba-73c2-0356-2977-191b-18bb-ba69-d2b1-c5ca-695f-8eba-2a61-20c1",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_HP_variable_cutoff_FIX.c",
+      "value": "1-4-1-5-9-2-6-5-3-5-9",
+      "line_sha256": "67af-8c83-f3cd-4f4a-5fdd-8b93-1596-62a5-f864-0c3f-be28-699d-efe1-c0dc-0d5c-2da2",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_HP_variable_cutoff_FIX.c",
+      "value": "2-5-5-3-4-7-7-7-9",
+      "line_sha256": "7630-1322-98a3-ecc3-2cfb-b862-298d-7c58-9b97-cf40-548c-ac1a-8d08-1681-a76b-0e47",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_HP_variable_cutoff_FIX.c",
+      "value": "2-6-6-6-9-0-8-7-2",
+      "line_sha256": "ed5d-b196-498a-4b40-0c8a-a320-2954-d180-ec93-05fa-3bb7-36af-aa99-2275-e9c8-9fa7",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_Inlines.h",
+      "value": "1-0-7-3-7-3-5-4-0-0",
+      "line_sha256": "5586-ec36-b7c0-d2d8-41e2-61f4-e425-a42e-59dd-4860-5bf1-0f11-6711-a834-f134-9147",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_Inlines.h",
+      "value": "8-2-7-7-8-9-3-2",
+      "line_sha256": "02e0-8fbd-53d8-b9d7-b5ce-4424-78e0-10a2-f90f-960a-3194-df00-5fe0-e7f0-afb0-139b",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_Inlines.h",
+      "value": "1-0-5-9-5-7-7",
+      "line_sha256": "6ae3-becc-1548-5fbf-1fdd-2595-8285-ddc9-9d7a-b889-cbb8-d05b-a81e-4019-dd43-9a4b",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "4c18-a2a9-d3ed-0656-b031-c32a-c0b7-d4cb-ee0c-cb17-8866-f13c-8b8d-9175-85f8-d204",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "cae0-70eb-a6c7-9b03-477b-2bec-b9ed-c6c5-d236-ba2e-15f1-8cd4-11b9-0626-559d-385e",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "a466-bcc2-f7a3-c430-c751-81d7-e3cf-08bf-3568-0b40-d018-6071-f279-2c0d-ad8a-8b6d",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "4735-5f1e-2358-257a-7e94-486b-6ffd-97ac-0d10-f657-4735-503c-59b5-3864-72e6-574d",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "9717-e59f-02d7-a293-c295-bf5a-8db3-d2f0-7770-b136-eb93-53ee-c44d-a1ca-77a0-b575",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "0af5-666b-2370-b8e8-ed86-0ea5-21ec-cfd5-5f0b-78af-f125-c4b9-cc0d-2a9a-944c-2507",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros_arm.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "e797-0b72-1398-fd12-cf8a-70b9-a12e-b79a-47ea-9e15-1caa-25ff-79b1-1664-f87c-3578",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros_arm.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "3025-1072-39d5-ede5-732a-d8c3-4266-4678-8dc1-5b1f-2664-211c-0d0f-af2c-c0aa-b46f",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros_arm.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "6c89-6142-678a-77d3-238c-3c89-de7d-8619-71d7-09e9-9542-625b-d683-d899-ba2c-fe34",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros_arm.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "e949-c746-f893-8a90-f5fd-81e8-67ce-186b-b71b-433d-1e71-e5e4-fdf1-77ba-eaf0-fc7d",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros_arm.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "cee7-1659-a5c2-69a7-f9b1-97e8-30cd-f159-c54e-835d-135f-22ea-70a9-1b21-4522-e7fa",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_macros_arm.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "a961-27d2-4002-41ae-4aa2-3aac-a330-5d2e-dec2-f26b-b38d-65c5-074a-b049-849b-c790",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_process_NLSFs_FIX.c",
+      "value": "1-6-7-7-6-9-6",
+      "line_sha256": "6ad8-4c44-bc39-9510-a375-4e0a-c45c-7f9e-06cc-4718-f7b5-4fc2-9d55-b213-ab42-11c1",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_range_coder.c",
+      "value": "0-0-8-0-0-0-0-0",
+      "line_sha256": "1cb5-16db-10ea-3a57-6503-f072-f2cf-7dbb-e191-ec17-ccf6-ae0e-37c9-4b65-71e5-3b1f",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_range_coder.c",
+      "value": "0-1-0-0-0-0-0-0",
+      "line_sha256": "132b-80b8-cdbd-c81a-b23f-e792-3388-c8d3-3a33-2b09-6a01-cfd3-7736-ce64-afad-3b89",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler.c",
+      "value": "1-2-3-4-5-6-7-8-9",
+      "line_sha256": "d841-e4ca-12a7-0e84-2c0b-c00f-a8be-ed68-c8ba-e82b-43b4-102e-cc44-8e7a-3851-6cf7",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler.c",
+      "value": "1-2-3-4-5-6-7-8-9",
+      "line_sha256": "e0d5-8a51-3462-6638-0ede-7e75-47dc-a477-3cef-c6f0-a04f-de8a-78a0-3d65-2d71-37d5",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_down2_arm.S",
+      "value": "2-6-0-0-0-0-0-0",
+      "line_sha256": "958f-ffc0-2a4e-6c6f-1128-e2e6-2993-96f2-a9c4-80ac-93ad-9948-75cb-37fa-d9fa-62b4",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_down2_arm.S",
+      "value": "4-0-0-0-0-0-0",
+      "line_sha256": "b589-0779-7351-1fdd-f7d9-c3b1-2305-f4ba-ed37-d5d5-b4dc-d922-069d-8151-43f6-b91c",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_down2_arm.S",
+      "value": "4-0-0-0-0-0-0",
+      "line_sha256": "7e79-a0e7-d457-919a-6d26-9772-cb9f-9fb4-57d1-c742-f7d4-f9df-2144-1d2e-d5f5-eaf2",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_down2_arm.S",
+      "value": "4-0-0-0-0-0-0",
+      "line_sha256": "aec7-8d4e-d70a-d861-32ea-91cd-9e56-3dad-8451-1fe3-7a9a-f7de-2672-2f6a-e5d6-501d",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_down2_arm.S",
+      "value": "4-0-0-0-0-0-0",
+      "line_sha256": "cda8-3f13-3767-28a3-e988-d559-3cd8-95d8-9d13-3317-6359-ba34-1237-fa78-4ea4-3ab8",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_private_IIR_FIR_arm.S",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "ea5a-8692-b5fa-b6d2-a473-240f-8588-727f-f988-aab1-83fc-7dc9-2a5b-28f4-6724-7fe8",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_private_IIR_FIR_arm.S",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "c5e5-b166-d996-6db7-4b61-39d2-94a5-c265-691e-44f3-056e-87ff-7562-0d5d-fa81-8007",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_private_up2_HQ_arm.S",
+      "value": "1-0-0-0-0-0-0",
+      "line_sha256": "dd83-5090-78e9-e39b-a653-1b89-21ad-4c3c-88ae-8228-f00f-6f8d-f01b-a0df-295b-ade2",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_private_up2_HQ_arm.S",
+      "value": "1-0-0-0-0-0-0",
+      "line_sha256": "51ee-d449-c69d-982c-2777-ea84-25e9-0276-d702-f184-fb51-e1a9-1a92-d0dc-17be-9649",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_private_up2_HQ_arm.S",
+      "value": "1-0-0-0-0-0-0",
+      "line_sha256": "ef4c-3b5d-b230-5790-336c-dda6-2be4-fbc2-367d-5813-0d71-38b0-a8a7-decb-8290-2dfe",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_private_up2_HQ_arm.S",
+      "value": "1-0-0-0-0-0-0",
+      "line_sha256": "780f-4328-b234-27cd-cae3-36a1-64ac-5104-9688-56b0-f9b8-9b01-7872-292a-6c53-e308",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_up2_arm.S",
+      "value": "2-0-0-0-0-0-0",
+      "line_sha256": "caa8-e49d-8299-7866-2393-3b92-fcdc-ea2b-a7b5-d42b-0151-3797-8717-eaaa-a5e1-e67e",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_up2_arm.S",
+      "value": "2-0-0-0-0-0-0",
+      "line_sha256": "f5a4-78b6-e34a-90ab-d70f-0975-558e-8da6-6341-7ca2-4197-fb3e-20af-371f-3311-13c4",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_up2_arm.S",
+      "value": "2-0-0-0-0-0-0",
+      "line_sha256": "4671-1a57-5627-4743-6656-8e13-94c3-b8db-5719-9044-b9fe-1610-3637-fd10-71cb-7f03",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_up2_arm.S",
+      "value": "2-0-0-0-0-0-0",
+      "line_sha256": "0a0a-d4f7-0512-aee1-e222-5841-0575-71b5-3d8c-6df4-b5e9-0cc3-3021-d240-0203-2ec5",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_up2_arm.S",
+      "value": "2-0-0-0-0-0-0",
+      "line_sha256": "0b21-5755-cee2-ade7-0d49-b236-d80a-4b72-13e0-9afc-ef82-6cf9-bf10-1da5-c100-9bd7",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_up2_arm.S",
+      "value": "2-0-0-0-0-0-0",
+      "line_sha256": "d493-afbb-ee08-28f8-96d8-ce89-48a2-4691-8a3d-b5ee-b782-e8ae-fd35-e9c4-caa4-df48",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_up2_arm.S",
+      "value": "2-0-0-0-0-0-0",
+      "line_sha256": "5781-fc92-10f5-5768-f9e7-174d-0e04-2f39-6276-048d-737e-9c60-e5b1-f88c-221a-97bb",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_resampler_up2_arm.S",
+      "value": "2-0-0-0-0-0-0",
+      "line_sha256": "0ca7-8888-0172-a2bc-410e-6120-6d21-f829-feff-2681-76aa-7af5-7057-9d23-060a-2022",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_schur64_arm.S",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "89cf-c0d2-e50f-95f9-38c6-6fcf-1686-4d1f-3d90-9692-9b47-07a6-92ab-c4ba-23b4-0fef",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_SigProc_FIX.h",
+      "value": "8-0-0-0-0-0-0-0",
+      "line_sha256": "1a2f-d622-c747-717b-9dd2-7094-2439-76dc-038f-6f33-8556-afe3-a1eb-06cb-7bc1-59ba",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_SigProc_FIX.h",
+      "value": "9-0-7-6-3-3-5-1-5",
+      "line_sha256": "c592-5b1d-103a-d2a1-1070-a95c-64a8-a003-fd04-560f-e50f-8b0b-2cf3-581a-0c80-3f8b",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_SigProc_FIX.h",
+      "value": "1-9-6-3-1-4-1-6-5",
+      "line_sha256": "c592-5b1d-103a-d2a1-1070-a95c-64a8-a003-fd04-560f-e50f-8b0b-2cf3-581a-0c80-3f8b",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_sum_sqr_shift.c",
+      "value": "0-0-0-0-0-0-0",
+      "line_sha256": "af47-f649-ffef-9dd0-0dec-3a47-faff-d6b3-c046-35d2-a151-1ea6-16d8-21a5-aeea-f927",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_sum_sqr_shift_arm.S",
+      "value": "0-0-0-0-0-0-0",
+      "line_sha256": "5ac8-853f-3306-36db-c82f-5519-3c71-83c5-9811-d308-6b28-bea9-c91a-21d1-dd7f-75f2",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "2-5-0-7-6-7-1-1-4",
+      "line_sha256": "5d37-64ea-8044-486a-832a-6c4f-eedc-1b0b-3ef5-1e14-367b-520f-4511-b51f-eddb-74df",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "5-0-1-5-3-4-0-3-8",
+      "line_sha256": "5d37-64ea-8044-486a-832a-6c4f-eedc-1b0b-3ef5-1e14-367b-520f-4511-b51f-eddb-74df",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "2-0-9-8-6-7-3-8-1",
+      "line_sha256": "69e2-8951-23ff-b932-a3dd-a6cc-ace6-864a-3ead-0574-a925-cb2b-9861-9a61-dffb-e875",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "4-1-9-7-3-2-0-5-7",
+      "line_sha256": "69e2-8951-23ff-b932-a3dd-a6cc-ace6-864a-3ead-0574-a925-cb2b-9861-9a61-dffb-e875",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "1-7-0-9-8-7-8-4-6",
+      "line_sha256": "4db9-0f98-4992-7aa0-6db2-0853-5e59-6af5-103a-96e9-1d71-2bc3-e5d2-b191-792e-e5f2",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "3-4-1-9-6-7-8-5-3",
+      "line_sha256": "4db9-0f98-4992-7aa0-6db2-0853-5e59-6af5-103a-96e9-1d71-2bc3-e5d2-b191-792e-e5f2",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "1-3-1-5-3-1-4-8-2",
+      "line_sha256": "8a95-0056-52d6-dd9f-da17-017e-2ec0-fb97-6fcc-ee3a-e09d-8e76-d6cc-b316-5341-bcc4",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "2-6-3-0-4-6-9-0-5",
+      "line_sha256": "8a95-0056-52d6-dd9f-da17-017e-2ec0-fb97-6fcc-ee3a-e09d-8e76-d6cc-b316-5341-bcc4",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "8-9-3-0-6-6-5-8",
+      "line_sha256": "d938-4dea-8b95-2116-d93d-f0b4-fb1b-c9cc-766f-488b-d827-d02c-a3ea-00e8-8526-6c32",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "1-7-8-5-8-4-2-8-2",
+      "line_sha256": "d938-4dea-8b95-2116-d93d-f0b4-fb1b-c9cc-766f-488b-d827-d02c-a3ea-00e8-8526-6c32",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "5-0-6-3-9-3-4-1-4",
+      "line_sha256": "9347-c531-0aaa-73e8-326c-3572-f8f8-fa30-5deb-cf18-d5b0-e4e5-81dc-0b09-bc31-0b17",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "2-3-9-8-5-4-3-7-9",
+      "line_sha256": "9347-c531-0aaa-73e8-326c-3572-f8f8-fa30-5deb-cf18-d5b0-e4e5-81dc-0b09-bc31-0b17",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "4-1-1-0-6-7-9-3-5",
+      "line_sha256": "113a-22ed-b6ae-5e98-c45c-0744-8204-63cb-d5f7-17cf-5608-854e-8bd8-8986-50ba-3d96",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "1-6-9-6-8-3-9-9-6",
+      "line_sha256": "113a-22ed-b6ae-5e98-c45c-0744-8204-63cb-d5f7-17cf-5608-854e-8bd8-8986-50ba-3d96",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "3-0-6-7-3-3-5-3-0",
+      "line_sha256": "0f6e-1df8-1f71-f7ce-2ea6-29e0-25c8-4505-bfc0-e7ac-8846-a198-2bf7-7f3c-2613-31f6",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "1-1-6-6-9-4-2-5-3",
+      "line_sha256": "0f6e-1df8-1f71-f7ce-2ea6-29e0-25c8-4505-bfc0-e7ac-8846-a198-2bf7-7f3c-2613-31f6",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "1-8-5-8-0-7-0-8-4",
+      "line_sha256": "0d45-622d-0204-d0f1-dc9f-3714-b1e6-2dd7-f835-3f85-697a-f4a3-44a5-7179-da8b-3e27",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "7-7-9-5-9-3-9-5",
+      "line_sha256": "0d45-622d-0204-d0f1-dc9f-3714-b1e6-2dd7-f835-3f85-697a-f4a3-44a5-7179-da8b-3e27",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "3-5-4-9-7-1-9-7",
+      "line_sha256": "e953-45e1-d80b-6a72-be33-03ac-4191-3e6c-4f62-b4b5-4a9a-59a0-c3ed-2622-0730-3aa7",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "her-voice/vendor/silk/src/SKP_Silk_tables_other.c",
+      "value": "5-7-4-0-1-0-9-8",
+      "line_sha256": "e953-45e1-d80b-6a72-be33-03ac-4191-3e6c-4f62-b4b5-4a9a-59a0-c3ed-2622-0730-3aa7",
+      "reason": "Vendored Skype SILK SDK fixed-point codec constant or lookup table entry"
+    },
+    {
+      "path": "scripts/voice/install-voice-helper.ps1",
+      "value": "6-7-3-0-9-9-9-1",
+      "line_sha256": "1245-9bdb-2a89-b61e-b87f-15db-a0d6-de54-b85d-34f6-b612-1d0d-5f5d-c1ff-ad7e-ddbb",
+      "reason": "Pinned FunASR SenseVoice MIT LICENSE file SHA-256 checksum"
+    },
+    {
+      "path": "scripts/voice/install-voice-helper.ps1",
+      "value": "9-2-8-6-6-8-3-5",
+      "line_sha256": "1245-9bdb-2a89-b61e-b87f-15db-a0d6-de54-b85d-34f6-b612-1d0d-5f5d-c1ff-ad7e-ddbb",
+      "reason": "Pinned FunASR SenseVoice MIT LICENSE file SHA-256 checksum"
+    },
+    {
+      "path": "scripts/voice/install-voice-helper.ps1",
+      "value": "1-0-8-7-4-9-6",
+      "line_sha256": "aab6-ea47-264a-6c14-1e78-c246-9266-ce3c-e5ea-3d71-cea0-4399-48e7-127b-d849-d96c",
+      "reason": "Pinned Silero VAD ONNX release asset SHA-256 checksum"
     }
   ],
   "path_exceptions": [

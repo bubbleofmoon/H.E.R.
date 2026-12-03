@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-ALWAYS_VALID_NON_INTEGRATION = ("unit", "herupdate", "memory_library")
+ALWAYS_VALID_NON_INTEGRATION = ("unit", "herupdate", "memory_library", "voice_helper")
 
 # Ordered exact/directory rules mapping changed paths under the repo root to run-tests.py targets.
 _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -168,6 +168,9 @@ def _match_path(rel: str, root: Path) -> tuple[set[str], set[str]]:
 
     if rel.startswith("her-memory/") and rel.endswith((".rs", "Cargo.toml", "Cargo.lock")):
         return {"memory_library", "mcp_core_e2e", "memory_digest_e2e", "memory_migration_e2e"}, direct_tests
+
+    if rel.startswith("her-voice/") and rel.endswith((".rs", ".c", ".h", "Cargo.toml", "Cargo.lock")):
+        return {"voice_helper"}, direct_tests
 
     for prefix, mapped in _PATH_RULES:
         if prefix.endswith("/") and rel.startswith(prefix):

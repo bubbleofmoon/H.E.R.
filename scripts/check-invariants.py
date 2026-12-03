@@ -22,7 +22,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-RUST_SCAN_ROOTS = ("her/src", "her-memory/src")
+RUST_SCAN_ROOTS = ("her/src", "her-memory/src", "her-voice/src")
 RATCHET_REL = "scripts/invariants-ratchet.json"
 RATCHET_METRICS = ("unwrap", "expect", "undocumented_unsafe")
 SAFETY_LOOKBACK_LINES = 5

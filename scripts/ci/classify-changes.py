@@ -20,6 +20,9 @@ CODE_PATH_PREFIXES = (
     "her/tests/",
     "her-memory/src/",
     "her-memory/tests/",
+    "her-voice/src/",
+    "her-voice/tests/",
+    "her-voice/vendor/",
     "her-ui/",
 )
 

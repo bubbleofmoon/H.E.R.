@@ -70,6 +70,7 @@ commands = [
     ('unit', 'test --locked --features parity-clock --bin her -- --test-threads=1'),
     ('herupdate', 'test --locked --features parity-clock --bin herupdate -- --test-threads=1'),
     ('memory_library', 'test --locked --lib --bins -- --test-threads=1'),
+    ('voice_helper', 'test --locked --all-targets -- --test-threads=1'),
 ]
 for path in sorted((root / 'her/tests').glob('*.rs')):
     # Cargo skips a test target whose required-features are absent, and a skip is not a pass:
@@ -105,7 +106,7 @@ passed_by_target = {}
 for name, command in commands:
     python_target = name == 'scripts'
     print(f'RUN {name}: ' + ('python ' if python_target else 'cargo ') + command, flush=True)
-    crate = 'her-memory' if name == 'memory_library' else 'her'
+    crate = 'her-memory' if name == 'memory_library' else ('her-voice' if name == 'voice_helper' else 'her')
     if args.slot_ticket:
         slot_command = command
         if args.slot_worktree or crate != 'her':

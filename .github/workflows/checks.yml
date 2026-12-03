@@ -110,6 +110,10 @@ jobs:
             echo "::error::cargo-audit failed for her-memory/Cargo.lock"
             status=1
           fi
+          if ! "$CARGO_AUDIT" audit --file her-voice/Cargo.lock; then
+            echo "::error::cargo-audit failed for her-voice/Cargo.lock"
+            status=1
+          fi
           exit "$status"
   ui-build:
     name: ui-build (ubuntu-24.04)
@@ -228,9 +232,10 @@ jobs:
               status=1
             fi
           }
-          # Features match the test commands in scripts/ci/run-tests.py; her-memory is its own crate.
+          # Features match the test commands in scripts/ci/run-tests.py; her-memory and her-voice are standalone crates.
           lint_crate her --features parity-clock,release-test-keys
           lint_crate her-memory
+          lint_crate her-voice
           exit "$status"
   # Linux test shards run on every pull request and every push to main.
   tests:
