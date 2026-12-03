@@ -388,6 +388,17 @@ fn helper_failures_are_classified_and_bounded_by_the_deadline() {
         Err(Failure::InvalidReply),
         "only a Content-Length body"
     );
+    let chunked_json = r#"{"text":"你好"}"#;
+    let chunked_valid = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        chunked_json.len(),
+        chunked_json
+    );
+    assert_eq!(
+        ask(chunked_valid.into_bytes()),
+        Err(Failure::InvalidReply),
+        "Transfer-Encoding: chunked must be rejected even for valid JSON"
+    );
     let fits = format!(r#"{{"text":"{}"}}"#, "a".repeat(REPLY_MAX_BYTES - 11));
     assert_eq!(fits.len(), REPLY_MAX_BYTES);
     assert_eq!(ask(ok_reply(&fits)), Ok("a".repeat(REPLY_MAX_BYTES - 11)), "an answer of exactly 16 KiB is read");
@@ -869,6 +880,47 @@ fn is_opted_in_precedence_and_legacy_canonicalization() {
     let cfg = context.load_config().unwrap();
     assert!(is_opted_in(&context, &cfg, "group:702"));
     assert!(!is_opted_in(&context, &cfg, "group:703"));
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn preflight_distinguishes_not_applicable_cached_and_pending() {
+    let (root, context) = runtime(
+        "preflight",
+        json!({"conversations": ["group:701"], "timeoutMs": 3200}),
+    );
+    let cfg = context.load_config().unwrap();
+    let url = "https://voice.fixture.test/preflight";
+    let msg = record_message(url);
+
+    // Non-opted-in conversation -> NotApplicable.
+    assert_eq!(
+        preflight(&context, &cfg, "group:702", "group:702|message:1", &msg),
+        Preflight::NotApplicable
+    );
+    // Opted-in but non-record message -> NotApplicable.
+    assert_eq!(
+        preflight(
+            &context,
+            &cfg,
+            "group:701",
+            "group:701|message:1",
+            &json!([{"type": "text", "data": {"text": "hi"}}]),
+        ),
+        Preflight::NotApplicable
+    );
+    // Opted-in, eligible record, uncached -> Pending with clamped timeout.
+    assert_eq!(
+        preflight(&context, &cfg, "group:701", "group:701|message:2", &msg),
+        Preflight::Pending { timeout: Duration::from_millis(3200) }
+    );
+    // Cached transcript -> Cached(label) without hitting helper.
+    remember(&context, "group:701|message:2", "缓存好了", crate::parity_clock::now_ms()).unwrap();
+    assert_eq!(
+        preflight(&context, &cfg, "group:701", "group:701|message:2", &msg),
+        Preflight::Cached(label("缓存好了"))
+    );
 
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -68,7 +68,7 @@ impl Default for Triggers {
     }
 }
 
-#[derive(Deserialize, Debug, Default)]
+#[derive(Deserialize, Debug, Default, Clone)]
 pub(crate) struct Event {
     #[serde(default)]
     pub(crate) post_type: String,
@@ -919,6 +919,14 @@ impl SimulationBridge {
         Ok(())
     }
 
+    async fn stt_ready(&self) {
+        if self.hub.has_stt_holds() {
+            self.hub.stt_notified().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_event(
         &mut self,
@@ -1418,6 +1426,10 @@ pub(crate) async fn run(
                         Some(m) => m,
                         None => break,
                     },
+                    _ = simulation.stt_ready() => {
+                        simulation.tick(&self_nick, self_id).await?;
+                        continue;
+                    }
                     _ = ticker.tick() => {
                         if self_id > 0 && last_mute_recheck.elapsed() >= group_mute::RECHECK_EVERY {
                             last_mute_recheck = std::time::Instant::now();

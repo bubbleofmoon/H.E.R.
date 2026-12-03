@@ -1487,6 +1487,130 @@ pub(crate) fn record_reserved2_incoming(
         .map_err(SocialError::from_http)
 }
 
+/// Patch an already-recorded reserved2 voice message (`seq` + `inboundKey`) with its transcript
+/// label in `recentMessages` and `unread` under `social-v2.lock`, without touching `qq-activity.log`.
+pub(crate) fn patch_reserved2_incoming_transcript(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    seq: i64,
+    inbound_key: &str,
+    expected_token: Option<&str>,
+    transcript_label: &str,
+    set_for_you_name: bool,
+) -> Result<bool, SocialError> {
+    let cap = crate::inbound_text::full_text_cap(cfg);
+    let patched = ConversationState::for_runtime(context)
+        .update_existing(key, |conv| {
+            if expected_token.is_some_and(|tok| conv.token().unwrap_or("") != tok) {
+                return Ok(false);
+            }
+            let has_voice = |text: Option<&str>, plain: Option<&str>| {
+                text.is_some_and(|s| s.contains("[语音]")) || plain.is_some_and(|s| s.contains("[语音]"))
+            };
+            let mut patched = false;
+            let mut updated_for_you = false;
+            let mut computed: Option<(String, String, String, Option<usize>)> = None;
+
+            if let Some(mut recent) = conv.field("recentMessages").and_then(Value::as_array).cloned() {
+                if let Some(m) = recent
+                    .iter_mut()
+                    .find(|m| m["seq"].as_i64() == Some(seq) && m["inboundKey"].as_str() == Some(inbound_key))
+                {
+                    if m.get("voiceTranscribed").and_then(Value::as_bool) == Some(true) {
+                        return Ok(false);
+                    }
+                    let base_text = m
+                        .get("fullText")
+                        .and_then(Value::as_str)
+                        .or_else(|| m.get("text").and_then(Value::as_str));
+                    let base_plain = m.get("plain").and_then(Value::as_str);
+                    if has_voice(base_text, base_plain) {
+                        let patched_text = crate::voice_stt::apply(base_text.unwrap_or(""), transcript_label);
+                        let patched_plain = crate::voice_stt::apply(base_plain.unwrap_or(""), transcript_label);
+                        let (stored_text, stored_plain, stored_tail) =
+                            crate::inbound_text::stored_texts(&patched_text, &patched_plain);
+                        let full = crate::inbound_text::stored_full_text(&patched_text, cap);
+                        m["text"] = json!(stored_text);
+                        m["plain"] = json!(stored_plain);
+                        m["tail"] = json!(stored_tail);
+                        m["voiceTranscribed"] = json!(true);
+                        let full_chars = if let Some((full_text, chars)) = full {
+                            m["fullText"] = json!(full_text);
+                            m["textChars"] = json!(chars);
+                            m["textTruncated"] = json!(true);
+                            Some(chars)
+                        } else {
+                            if let Some(obj) = m.as_object_mut() {
+                                obj.remove("fullText");
+                                obj.remove("textChars");
+                                obj.remove("textTruncated");
+                            }
+                            None
+                        };
+                        if set_for_you_name && m["forYou"] != true {
+                            m["forYou"] = json!(true);
+                            m["forYouReason"] = json!(crate::question::FOR_YOU_NAME);
+                            updated_for_you = true;
+                        }
+                        computed = Some((stored_text, stored_plain, stored_tail, full_chars));
+                        conv.set_field("recentMessages", Value::Array(recent));
+                        patched = true;
+                    }
+                }
+            }
+
+            let unread_idx = conv.unread().iter().position(|u| {
+                u.raw_i64_seq() == Some(seq) && u.field("inboundKey").and_then(Value::as_str) == Some(inbound_key)
+            });
+            if let Some(idx) = unread_idx {
+                let u_ref = &conv.unread()[idx];
+                if u_ref.field("voiceTranscribed").and_then(Value::as_bool) != Some(true) {
+                    let u_text = u_ref.text();
+                    let u_plain = u_ref.field("plain").and_then(Value::as_str);
+                    let fallback = if computed.is_none() && has_voice(u_text, u_plain) {
+                        let patched_text = crate::voice_stt::apply(u_text.unwrap_or(""), transcript_label);
+                        let patched_plain = crate::voice_stt::apply(u_plain.unwrap_or(""), transcript_label);
+                        let (stored_text, stored_plain, stored_tail) =
+                            crate::inbound_text::stored_texts(&patched_text, &patched_plain);
+                        let chars = crate::inbound_text::stored_full_text(&patched_text, cap).map(|(_, c)| c);
+                        Some((stored_text, stored_plain, stored_tail, chars))
+                    } else {
+                        None
+                    };
+                    if let Some((stored_text, stored_plain, stored_tail, full_chars)) = computed.or(fallback) {
+                        let u = &mut conv.unread_mut()[idx];
+                        u.set_field("text", json!(stored_text));
+                        u.set_field("plain", json!(stored_plain));
+                        u.set_field("tail", json!(stored_tail));
+                        u.set_field("voiceTranscribed", json!(true));
+                        if let Some(chars) = full_chars {
+                            u.set_field("textChars", json!(chars));
+                            u.set_field("textTruncated", json!(true));
+                        } else {
+                            u.remove_field("textChars");
+                            u.remove_field("textTruncated");
+                        }
+                        if set_for_you_name && u.field("forYou").and_then(Value::as_bool) != Some(true) {
+                            u.set_field("forYou", json!(true));
+                            u.set_field("forYouReason", json!(crate::question::FOR_YOU_NAME));
+                            updated_for_you = true;
+                        }
+                        patched = true;
+                    }
+                }
+            }
+
+            if updated_for_you && !key.starts_with("private:") {
+                conv.wake_lifecycle_mut().set_unanswered_reach_outs(0);
+                conv.wake_lifecycle_mut().set_last_reach_out_target(None);
+            }
+            Ok(patched)
+        })
+        .map_err(SocialError::from_http)?;
+    Ok(patched.unwrap_or(false))
+}
+
 pub(crate) const WAKE_ACCESS_REFUSED: &str = crate::wake_sm::WAKE_ACCESS_REFUSED;
 pub(crate) const WAKE_SUSPENDED: &str = crate::wake_sm::WAKE_SUSPENDED;
 pub(crate) const WAKE_TIMEOUT_STALE: &str = crate::wake_sm::WAKE_TIMEOUT_STALE;
@@ -3944,5 +4068,109 @@ mod tests {
         let priv_conv = ConversationState::for_runtime(&ctx).read("private:7001").unwrap().unwrap();
         assert_eq!(priv_conv.unanswered_reach_outs(), 0);
         assert_eq!(priv_conv.last_reach_out_target(), None);
+    }
+
+    #[test]
+    fn patch_reserved2_incoming_transcript_updates_recent_and_unread_without_activity_log() {
+        let root = TestDir::new("patch-transcript");
+        let ctx = test_context(&root, json!({}));
+        let cfg = json!({"socialV2": {"context": {"fullTextMaxChars": 4000}}});
+        let key = "group:8801";
+        let inbound_key = "group:8801|message:55";
+        let token = ConversationState::for_runtime(&ctx)
+            .update_or_init(key, |conv| {
+                conv.set_unanswered_reach_outs(1);
+                conv.set_last_reach_out_target(Some("9999".to_string()));
+                Ok(conv.ensure_token())
+            })
+            .unwrap();
+        let seq = record_reserved2_incoming(
+            &ctx,
+            &cfg,
+            key,
+            inbound_key,
+            json!({
+                "messageId": "55",
+                "sender": "阿明",
+                "userId": "1001",
+                "text": "[引用 小明：[语音]] [语音]",
+                "plain": "[语音]",
+                "tail": "[语音]",
+                "isSelf": false,
+                "time": 1000,
+                "forYou": false,
+                "forYouReason": crate::question::NOT_FOR_YOU,
+            }),
+        )
+        .unwrap();
+
+        // Wrong token must refuse without modifying stored state.
+        let wrong = patch_reserved2_incoming_transcript(
+            &ctx,
+            &cfg,
+            key,
+            seq,
+            inbound_key,
+            Some("wrong-token"),
+            "[语音转文字] 不会写入",
+            true,
+        )
+        .unwrap();
+        assert!(!wrong);
+
+        // Long transcript (> 200 UTF-16 units) sets fullText/textChars/textTruncated on recentMessages,
+        // keeps unread without fullText, updates forYou/forYouReason, and never writes qq-activity.log.
+        let long_body = "测试语音".repeat(60); // 240 chars > 200
+        let heard = crate::voice_stt::label(&long_body);
+        let patched = patch_reserved2_incoming_transcript(
+            &ctx,
+            &cfg,
+            key,
+            seq,
+            inbound_key,
+            Some(&token),
+            &heard,
+            true,
+        )
+        .unwrap();
+        assert!(patched, "matching seq/inboundKey/[语音] must patch");
+
+        let conv = ConversationState::for_runtime(&ctx).read(key).unwrap().unwrap();
+        let recent = conv
+            .field("recentMessages")
+            .and_then(Value::as_array)
+            .and_then(|a| a.last())
+            .unwrap();
+        let expected_full = format!("[引用 小明：[语音]] {heard}");
+        assert_eq!(recent["fullText"], json!(expected_full));
+        assert_eq!(recent["textChars"], json!(expected_full.encode_utf16().count()));
+        assert_eq!(recent["textTruncated"], json!(true));
+        assert_eq!(recent["text"].as_str().unwrap().encode_utf16().count(), 200);
+        assert_eq!(recent["plain"].as_str().unwrap().encode_utf16().count(), 200);
+        assert_eq!(recent["forYou"], json!(true));
+        assert_eq!(recent["forYouReason"], json!(crate::question::FOR_YOU_NAME));
+
+        let unread = conv.unread().last().unwrap();
+        assert!(unread.field("fullText").is_none(), "unread must not carry fullText");
+        assert_eq!(unread.field("textTruncated"), Some(&json!(true)));
+        assert_eq!(unread.field("textChars"), Some(&json!(expected_full.encode_utf16().count())));
+        assert_eq!(unread.field("forYou"), Some(&json!(true)));
+        assert_eq!(unread.field("forYouReason"), Some(&json!(crate::question::FOR_YOU_NAME)));
+        assert_eq!(conv.unanswered_reach_outs(), 0);
+        assert!(!root.0.join("data/qq-activity.log").exists(), "patching must not touch qq-activity.log");
+
+        // Second patch on same seq is a no-op because [语音] was already replaced.
+        let second = patch_reserved2_incoming_transcript(
+            &ctx,
+            &cfg,
+            key,
+            seq,
+            inbound_key,
+            Some(&token),
+            "[语音转文字] 重复",
+            false,
+        )
+        .unwrap();
+        assert!(!second);
     }
 }

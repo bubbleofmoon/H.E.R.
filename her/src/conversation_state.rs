@@ -247,6 +247,14 @@ impl UnreadMessage {
         self.fields.get(name)
     }
 
+    pub(crate) fn set_field(&mut self, name: &str, value: Value) {
+        self.fields.insert(name.to_string(), value);
+    }
+
+    pub(crate) fn remove_field(&mut self, name: &str) {
+        self.fields.remove(name);
+    }
+
     pub(crate) fn remove_full_text(&mut self) {
         self.fields.remove("fullText");
     }
