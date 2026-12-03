@@ -3,12 +3,12 @@
     "overview": 4,
     "conversations": 17,
     "persona": 20,
-    "memory": 30,
+    "memory": 34,
     "rules": 3,
     "behavior": 11,
     "models": 11,
     "settings": 4,
-    "schedule": 10,
+    "schedule": 12,
     "system": 16,
     "security": 11,
     "audit": 8,
@@ -334,6 +334,25 @@
         "memory.archive"
       ]
     },
+    "memory-migration-status": {
+      "label": "查看记忆迁移状态",
+      "area": "memory",
+      "section": "memory",
+      "sources": [
+        "memory.migration-status"
+      ],
+      "readOnlySources": [
+        "memory.migration-status"
+      ]
+    },
+    "memory-migration-run": {
+      "label": "执行记忆迁移",
+      "area": "memory",
+      "section": "memory",
+      "sources": [
+        "memory.migration-run"
+      ]
+    },
     "people-cards-list": {
       "label": "人物印象卡列表",
       "area": "memory",
@@ -354,6 +373,22 @@
       ],
       "readOnlySources": [
         "memory.people-cards-detail"
+      ]
+    },
+    "people-cards-approve": {
+      "label": "审批待审人物印象卡",
+      "area": "memory",
+      "section": "people",
+      "sources": [
+        "memory.people-cards-approve"
+      ]
+    },
+    "people-cards-correct": {
+      "label": "管理员事实纠正人物印象卡",
+      "area": "memory",
+      "section": "people",
+      "sources": [
+        "memory.people-cards-correct"
       ]
     },
     "slang-tabs": {
@@ -807,6 +842,22 @@
       "section": "upcoming",
       "sources": [
         "schedule.reminder-history"
+      ]
+    },
+    "reminder-approval-approve": {
+      "label": "批准群聊提醒请求",
+      "area": "schedule",
+      "section": "upcoming",
+      "sources": [
+        "schedule.reminder-approval-approve"
+      ]
+    },
+    "reminder-approval-deny": {
+      "label": "拒绝群聊提醒请求",
+      "area": "schedule",
+      "section": "upcoming",
+      "sources": [
+        "schedule.reminder-approval-deny"
       ]
     },
     "lifecycle": {
