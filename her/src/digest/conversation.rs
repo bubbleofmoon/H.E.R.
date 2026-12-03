@@ -1,5 +1,10 @@
 //! One digest run over one conversation's new evidence.
 use super::evidence;
+use super::hygiene::{
+    self, conv_scope_kind, ParsedCard, ParsedCardEvidence, ParsedCardNote, ParsedEvent,
+    ParsedMemory,
+};
+use crate::conversation_state::ConversationState;
 use crate::harness::one_shot::OneShot;
 use crate::memory::{
     CardEvidenceInput, DigestCardWrite, DigestCursor, EventSourceLink, MemoryStore, NewDatedEvent,
@@ -11,7 +16,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The one digest prompt (system message); the conversation evidence follows as the user message.
-pub(crate) const PROMPT: &str = "你在整理自己对这个会话里的人和事的记忆。下面是这个会话自上次整理以来的新消息（#序号 发言人：内容；“我”是你自己说过的话），后面可能附有当前人物印象参考。用你自己的判断，挑出以后和他们相处还会用得上的东西：这个人是谁、他在意什么、约定和承诺、发生过的事。你写下的都是你的推断，不是原话。输出 JSON：如果只需记录一般记忆，输出数组 [{\"subject\":\"人名或话题名\",\"content\":\"一句话，200 字以内\"}]（最多 8 项，没有就输出 []）；如果要更新人物印象卡或记录带日期的重要共同经历事件，输出对象 {\"memories\":[...],\"cards\":[{\"personId\":\"对方ID或称呼\",\"summary\":\"简短分条总结\",\"evidence\":[{\"seq\":消息序号,\"quote\":\"引用的消息原话片段\"}],\"notes\":[{\"subject\":\"细节主题\",\"content\":\"补充细节\"}]}],\"events\":[{\"occurredAt\":\"YYYY-MM-DD\",\"participants\":[\"参与者\"],\"summary\":\"事件摘要\",\"sourceSeqs\":[消息序号],\"quote\":\"原话片段\"}]}。每条印象卡结论都必须引用真实消息序号与原话片段，不要编造；没有值得记的就输出 []。不要输出其他内容。";
+pub(crate) const PROMPT: &str = "你在整理自己对这个会话里的人和事的记忆。下面是这个会话自上次整理以来的新消息（#序号 发言人：内容；“我”是你自己说过的话），后面可能附有当前人物印象参考。用你自己的判断，挑出以后和他们相处还会用得上的东西：这个人是谁、他在意什么、约定和承诺、发生过的事。你写下的都是你的推断，不是原话，也不能覆盖或修改管理员事实。输出 JSON：如果只需记录一般记忆，输出数组 [{\"subject\":\"人名或话题名\",\"content\":\"一句话，200 字以内\",\"seq\":消息序号,\"quote\":\"引用的消息原话片段\",\"scope\":\"可选适用范围或[iff 条件]\",\"supersedes\":\"可选被替代的旧推断\"}]（最多 8 项，没有就输出 []）；如果要更新人物印象卡或记录带日期的重要共同经历事件，输出对象 {\"memories\":[...],\"cards\":[{\"personId\":\"对方ID或称呼\",\"summary\":\"简短分条总结\",\"evidence\":[{\"seq\":消息序号,\"quote\":\"引用的消息原话片段\"}],\"supersedes\":[\"可选被替代的旧推断行\"],\"notes\":[{\"subject\":\"细节主题\",\"content\":\"补充细节\"}]}],\"events\":[{\"occurredAt\":\"YYYY-MM-DD\",\"participants\":[\"参与者\"],\"summary\":\"事件摘要\",\"sourceSeqs\":[消息序号],\"quote\":\"原话片段\"}]}。每条记忆、印象卡结论和事件都必须引用真实消息序号与原话片段，不要编造，不要混入其他会话的内容；如新消息替代了旧推断，请填写 supersedes 并只保留更新后的结论，不要把相互矛盾的旧推断和新推断并列写出；没有值得记的就输出 []。不要输出其他内容。";
 
 const MAX_ITEMS: usize = 8;
 const MAX_CONTENT_CHARS: usize = 200;
@@ -167,18 +172,30 @@ impl<'a> Digest<'a> {
             }
         };
         let source = format!("digest:{key}:{space}:{}-{}", batch.first, batch.through);
-        let mut owned_notes: Vec<(Option<String>, String, Option<&'static str>)> = parsed
+        let existing_memories = reader
+            .active_memories_for_hygiene()
+            .map_err(|_| DigestError::Storage)?;
+        let verified_memories = hygiene::verify_memories(
+            self.context,
+            self.cfg,
+            key,
+            &batch.evidence_messages,
+            &existing_memories,
+            &parsed.memories,
+        );
+        let mut owned_notes: Vec<(Option<String>, String, Option<&'static str>)> = verified_memories
             .memories
             .into_iter()
-            .map(|(subject, content)| (subject, content, None))
+            .map(|m| (m.subject, m.content, m.kind))
             .collect();
         let card_plans = self.build_card_plans(key, &batch.evidence_messages, &verified_cards, &parsed.cards, &mut owned_notes)?;
         let event_plans = self.build_event_plans(key, &batch.evidence_messages, &parsed.events, now);
+        let conv_scope = conv_scope_kind(key);
         let memories: Vec<NewMemory<'_>> = owned_notes
             .iter()
             .map(|(subject, content, kind)| NewMemory {
                 owner_type: "session",
-                scope: None,
+                scope: Some(conv_scope),
                 kind: kind.unwrap_or("inference"),
                 subject: subject.as_deref(),
                 content,
@@ -214,8 +231,8 @@ impl<'a> Digest<'a> {
             })
             .collect();
         if hold.held() { return Err(DigestError::Cancelled); }
-        match reader
-            .write_digest_with_cards_and_events(
+        let outcome = match reader
+            .write_digest_with_hygiene(
                 space,
                 cursor.through,
                 batch.through,
@@ -223,12 +240,17 @@ impl<'a> Digest<'a> {
                 &memories,
                 &card_writes,
                 &event_writes,
+                &verified_memories.superseded,
             )
             .map_err(|_| DigestError::Storage)?
         {
-            Some(written) => Ok(Outcome::Written { through: batch.through, memories: written.len() }),
-            None => Ok(Outcome::Quiet),
-        }
+            Some(written) => Outcome::Written { through: batch.through, memories: written.len() },
+            None => return Ok(Outcome::Quiet),
+        };
+        // CRITICAL LOCK ORDER: memory.db write tx is committed and dropped before acquiring
+        // locks/social-v2.lock to consolidate promoted memberImpressions.
+        self.consolidate_member_impressions(key, &reader, &batch.evidence_messages)?;
+        Ok(outcome)
     }
 }
 
@@ -256,21 +278,6 @@ struct CardWritePlan {
     clear_active: bool,
 }
 
-struct ParsedCard {
-    person_id: String,
-    summary: String,
-    evidence: Vec<(i64, String)>,
-    notes: Vec<(Option<String>, String)>,
-}
-
-struct ParsedEvent {
-    occurred_at: String,
-    participants: Vec<String>,
-    summary: String,
-    source_seqs: Vec<i64>,
-    quote: Option<String>,
-}
-
 struct EventWritePlan {
     occurred_at: String,
     participants: Vec<String>,
@@ -279,7 +286,7 @@ struct EventWritePlan {
 }
 
 struct ParsedOutput {
-    memories: Vec<(Option<String>, String)>,
+    memories: Vec<ParsedMemory>,
     cards: Vec<ParsedCard>,
     events: Vec<ParsedEvent>,
 }
@@ -409,7 +416,7 @@ impl Digest<'_> {
         parsed_cards: &[ParsedCard],
         notes_out: &mut Vec<(Option<String>, String, Option<&'static str>)>,
     ) -> Result<Vec<CardWritePlan>, DigestError> {
-        let conv_scope = if key.starts_with("private:") { "private" } else { "group" };
+        let conv_scope = conv_scope_kind(key);
         let is_owner_private = crate::config::owner_id(self.cfg)
             .is_some_and(|id| id.matches_conversation(key));
         let manual_private = is_owner_private
@@ -420,108 +427,90 @@ impl Digest<'_> {
         let mut touched_people = HashSet::new();
 
         for card in parsed_cards {
+            if !hygiene::validate_scope_marker(key, conv_scope, card.scope.as_deref(), None) {
+                continue;
+            }
             let person_id = batch_messages
                 .iter()
                 .find(|m| m.speaker == card.person_id || m.person_id == card.person_id)
                 .map(|m| m.person_id.clone())
                 .unwrap_or_else(|| card.person_id.clone());
-            if !touched_people.insert(person_id.clone()) {
+            if touched_people.contains(&person_id) {
                 continue;
             }
             let existing = verified_cards.iter().find(|vc| vc.card.card.person_id == person_id);
-            let mut evidence_out: Vec<CardEvidenceInput> = Vec::new();
-            let mut seen_quotes = HashSet::new();
+            let existing_owner_facts = existing.map(|vc| vc.owner_facts.as_slice()).unwrap_or(&[]);
+            let existing_verified_inf = existing
+                .map(|vc| vc.verified_inference.as_slice())
+                .unwrap_or(&[]);
 
-            if let Some(vc) = existing {
-                for fact in &vc.owner_facts {
-                    let q = fact.quote.trim().to_string();
-                    if !q.is_empty() && seen_quotes.insert((None, q.clone(), true)) {
-                        evidence_out.push(CardEvidenceInput {
-                            conversation: fact.conversation.clone(),
-                            scope: fact.scope.clone(),
-                            message_seq: fact.message_seq,
-                            quote: q,
-                            owner_fact: true,
-                        });
-                    }
-                }
-            }
+            let verified_ev = hygiene::verify_card_evidence(
+                self.context,
+                self.cfg,
+                key,
+                conv_scope,
+                batch_messages,
+                existing_owner_facts,
+                existing_verified_inf,
+                &card.evidence,
+            );
 
-            for (seq, quote) in &card.evidence {
-                let q_trimmed = quote.trim();
-                if q_trimmed.is_empty() {
-                    continue;
-                }
-                let matched_raw = batch_messages
-                    .iter()
-                    .find(|m| m.seq == *seq)
-                    .map(|m| m.raw_text.clone())
-                    .or_else(|| {
-                        existing.and_then(|vc| {
-                            vc.verified_inference
-                                .iter()
-                                .find(|e| e.message_seq == Some(*seq))
-                                .map(|e| e.quote.clone())
-                        })
-                    })
-                    .or_else(|| match evidence::lookup_message_text(self.context, self.cfg, key, *seq) {
-                        Ok(evidence::MessageLookup::Found(t)) => Some(t),
-                        _ => None,
-                    });
-                let Some(raw) = matched_raw else {
-                    continue;
-                };
-                if !raw.contains(q_trimmed) {
-                    continue;
-                }
-                if seen_quotes.insert((Some(*seq), q_trimmed.to_string(), false)) {
-                    evidence_out.push(CardEvidenceInput {
-                        conversation: key.to_string(),
-                        scope: conv_scope.to_string(),
-                        message_seq: Some(*seq),
-                        quote: q_trimmed.to_string(),
-                        owner_fact: false,
-                    });
-                }
-            }
-
-            if evidence_out.is_empty() {
+            // Criterion 1: do not let carried owner_facts disguise an ungrounded card update.
+            if verified_ev.new_inference_count == 0 {
                 continue;
             }
+            touched_people.insert(person_id.clone());
 
-            let owner_fact_lines: Vec<String> = existing
-                .map(|vc| {
-                    vc.owner_facts
-                        .iter()
-                        .map(|f| f.quote.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let owner_fact_lines: Vec<String> = existing_owner_facts
+                .iter()
+                .map(|f| f.quote.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
             let unsupported_quotes: Vec<String> = existing
                 .map(|vc| vc.unsupported_quotes.clone())
                 .unwrap_or_default();
 
-            let inference_lines: Vec<String> = card
-                .summary
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .filter(|l| !owner_fact_lines.iter().any(|f| f == l))
-                .filter(|l| !unsupported_quotes.iter().any(|uq| !uq.trim().is_empty() && l.contains(uq.trim())))
-                .map(str::to_string)
-                .collect();
+            let inference_lines = hygiene::filter_card_inference_lines(
+                key,
+                conv_scope,
+                card.scope.as_deref(),
+                &card.summary,
+                &owner_fact_lines,
+                &unsupported_quotes,
+                &card.supersedes,
+            );
 
             let (summary, overflow_lines) = cap_card_summary(&owner_fact_lines, &inference_lines, max_card_tokens);
             for line in overflow_lines {
                 notes_out.push((Some(person_id.clone()), line, Some("impression")));
             }
-            for (subj, content) in &card.notes {
-                notes_out.push((subj.clone().or_else(|| Some(person_id.clone())), content.clone(), Some("impression")));
+            for note in &card.notes {
+                if let Some(verified_note) = hygiene::verify_card_note(
+                    self.context,
+                    self.cfg,
+                    key,
+                    conv_scope,
+                    batch_messages,
+                    note,
+                ) {
+                    notes_out.push((
+                        verified_note.subject.or_else(|| Some(person_id.clone())),
+                        verified_note.content,
+                        verified_note.kind,
+                    ));
+                }
             }
 
-            let superseded_ids = existing.map(|vc| vc.unsupported_ids.clone()).unwrap_or_default();
-            let provenance = if evidence_out.iter().all(|e| e.owner_fact) {
+            let unsupported_ids = existing.map(|vc| vc.unsupported_ids.as_slice()).unwrap_or(&[]);
+            let superseded_ids = hygiene::collect_superseded_card_evidence_ids(
+                unsupported_ids,
+                existing_verified_inf,
+                &inference_lines,
+                &verified_ev.evidence,
+                &card.supersedes,
+                manual_private,
+            );
+            let provenance = if verified_ev.evidence.iter().all(|e| e.owner_fact) {
                 "owner_fact"
             } else {
                 "inference"
@@ -531,7 +520,7 @@ impl Digest<'_> {
                 summary,
                 provenance: provenance.to_string(),
                 pending: manual_private,
-                evidence: evidence_out,
+                evidence: verified_ev.evidence,
                 superseded_ids,
                 clear_active: false,
             });
@@ -615,74 +604,11 @@ impl Digest<'_> {
     ) -> Vec<EventWritePlan> {
         let mut plans = Vec::new();
         for ev in parsed_events {
-            let mut sources: Vec<EventSourceLink> = Vec::new();
-            let mut seen_seqs = HashSet::new();
-            let mut matched_times = Vec::new();
-            let mut matched_people = Vec::new();
-            let quote_trimmed = ev.quote.as_deref().map(str::trim).filter(|q| !q.is_empty());
-
-            for &seq in &ev.source_seqs {
-                if !seen_seqs.insert(seq) {
-                    continue;
-                }
-                if let Some(msg) = batch_messages.iter().find(|m| m.seq == seq) {
-                    if let Some(t) = msg.time_ms {
-                        matched_times.push(t);
-                    }
-                    if !matched_people.contains(&msg.person_id) {
-                        matched_people.push(msg.person_id.clone());
-                    }
-                    let verified_quote = quote_trimmed
-                        .filter(|q| msg.raw_text.contains(q))
-                        .map(str::to_string);
-                    sources.push(EventSourceLink {
-                        conversation: key.to_string(),
-                        message_seq: Some(seq),
-                        message_id: msg.message_id.clone(),
-                        quote: verified_quote,
-                    });
-                } else if let Ok(evidence::MessageLookup::Found(text)) =
-                    evidence::lookup_message_text(self.context, self.cfg, key, seq)
-                {
-                    let verified_quote = quote_trimmed
-                        .filter(|q| text.contains(q))
-                        .map(str::to_string);
-                    sources.push(EventSourceLink {
-                        conversation: key.to_string(),
-                        message_seq: Some(seq),
-                        message_id: None,
-                        quote: verified_quote,
-                    });
-                }
-            }
-
-            if sources.is_empty() {
-                if let Some(q) = quote_trimmed {
-                    if let Some(msg) = batch_messages.iter().find(|m| m.raw_text.contains(q)) {
-                        if let Some(t) = msg.time_ms {
-                            matched_times.push(t);
-                        }
-                        if !matched_people.contains(&msg.person_id) {
-                            matched_people.push(msg.person_id.clone());
-                        }
-                        sources.push(EventSourceLink {
-                            conversation: key.to_string(),
-                            message_seq: Some(msg.seq),
-                            message_id: msg.message_id.clone(),
-                            quote: Some(q.to_string()),
-                        });
-                    }
-                }
-            }
-
-            if sources.is_empty() {
-                sources.push(EventSourceLink {
-                    conversation: key.to_string(),
-                    message_seq: batch_messages.first().map(|m| m.seq),
-                    message_id: None,
-                    quote: None,
-                });
-            }
+            let Some((sources, matched_times, matched_people, summary)) =
+                hygiene::verify_event_sources(self.context, self.cfg, key, batch_messages, ev)
+            else {
+                continue;
+            };
 
             let occurred_at = if ev.occurred_at.is_empty() {
                 let fallback_ms = matched_times
@@ -704,11 +630,98 @@ impl Digest<'_> {
             plans.push(EventWritePlan {
                 occurred_at,
                 participants,
-                summary: ev.summary.clone(),
+                summary,
                 sources,
             });
         }
         plans
+    }
+
+    /// Fold/prune short-term `memberImpressions` in `social-v2.json` for members that now have an
+    /// active versioned `impression_card` in `memory.db`, preserving `activeTopics` and
+    /// `pendingThoughts` intact. Must only run after `memory.db` write tx has committed & dropped.
+    fn consolidate_member_impressions(
+        &self,
+        key: &str,
+        reader: &her_memory::Reader<'_>,
+        batch_messages: &[evidence::EvidenceMessage],
+    ) -> Result<(), DigestError> {
+        let visible = reader.visible_cards().map_err(|_| DigestError::Storage)?;
+        let promoted_ids: HashSet<String> = visible
+            .into_iter()
+            .filter(|vc| vc.card.scope == key && vc.version.status == "active")
+            .map(|vc| vc.card.person_id)
+            .collect();
+        if promoted_ids.is_empty() {
+            return Ok(());
+        }
+        let state = ConversationState::for_runtime(self.context);
+        let Ok(Some(preview)) = state.read(key) else {
+            return Ok(());
+        };
+        if preview.impressions().is_empty() {
+            return Ok(());
+        }
+        let mut batch_aliases: HashSet<String> = HashSet::new();
+        for m in batch_messages {
+            if promoted_ids.contains(&m.person_id) {
+                batch_aliases.insert(m.speaker.clone());
+            }
+        }
+        let _ = state
+            .update_existing(key, |conv| {
+                if conv.impressions().is_empty() {
+                    return Ok(());
+                }
+                let mut aliases = batch_aliases.clone();
+                if let Some(recent) = conv.field("recentMessages").and_then(Value::as_array) {
+                    for msg in recent {
+                        let uid = msg
+                            .get("userId")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .map(str::to_string)
+                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            })
+                            .unwrap_or_default();
+                        if !uid.is_empty() && promoted_ids.contains(&uid) {
+                            if let Some(sender) = msg
+                                .get("sender")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                aliases.insert(sender.to_string());
+                            }
+                        }
+                    }
+                }
+                for msg in conv.unread() {
+                    if let Some(uid) = msg.user_id_scalar() {
+                        if promoted_ids.contains(&uid) {
+                            if let Some(sender) = msg.sender().map(str::trim).filter(|s| !s.is_empty()) {
+                                aliases.insert(sender.to_string());
+                            }
+                        }
+                    }
+                }
+                let to_remove: Vec<String> = conv
+                    .impressions()
+                    .keys()
+                    .filter(|k| promoted_ids.contains(*k) || aliases.contains(*k))
+                    .cloned()
+                    .collect();
+                if !to_remove.is_empty() {
+                    let impressions = conv.impressions_mut();
+                    for k in to_remove {
+                        impressions.shift_remove(&k);
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|_| DigestError::Storage)?;
+        Ok(())
     }
 }
 
@@ -736,7 +749,78 @@ fn max_input_chars(cfg: &Value) -> usize {
     crate::settings::DIGEST_MAX_INPUT_CHARS.integer(cfg) as usize
 }
 
-fn parse_memory_items(values: &[Value]) -> Vec<(Option<String>, String)> {
+fn parse_string_list(value: Option<&Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        }
+        Value::Number(n) => vec![n.to_string()],
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| item.as_i64().map(|n| n.to_string()))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_seq_list(value: &Value) -> Vec<i64> {
+    let mut seqs: Vec<i64> = value
+        .get("sourceSeqs")
+        .or_else(|| value.get("source_seqs"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .filter(|seq| *seq > 0)
+        .collect();
+    for field in ["seq", "sourceSeq", "source_seq"] {
+        if let Some(seq) = value.get(field).and_then(Value::as_i64).filter(|s| *s > 0) {
+            if !seqs.contains(&seq) {
+                seqs.push(seq);
+            }
+        }
+    }
+    if let Some(arr) = value.get("evidence").and_then(Value::as_array) {
+        for ev in arr {
+            if let Some(seq) = ev.get("seq").and_then(Value::as_i64).filter(|s| *s > 0) {
+                if !seqs.contains(&seq) {
+                    seqs.push(seq);
+                }
+            }
+        }
+    }
+    seqs
+}
+
+fn parse_optional_str(value: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = value
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn parse_memory_items(values: &[Value]) -> Vec<ParsedMemory> {
     values
         .iter()
         .filter_map(|value| {
@@ -756,7 +840,56 @@ fn parse_memory_items(values: &[Value]) -> Vec<(Option<String>, String)> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.chars().take(MAX_SUBJECT_CHARS).collect());
-            Some((subject, content))
+            let source_seqs = parse_seq_list(value);
+            let quote = parse_optional_str(value, &["quote"]).or_else(|| {
+                value
+                    .get("evidence")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|ev| parse_optional_str(ev, &["quote"]))
+            });
+            let scope = parse_optional_str(value, &["scope", "conversation"]);
+            let supersedes = parse_string_list(value.get("supersedes").or_else(|| value.get("replaces")));
+            Some(ParsedMemory {
+                subject,
+                content,
+                source_seqs,
+                quote,
+                scope,
+                supersedes,
+            })
+        })
+        .take(MAX_ITEMS)
+        .collect()
+}
+
+fn parse_card_notes(values: &[Value]) -> Vec<ParsedCardNote> {
+    values
+        .iter()
+        .filter_map(|value| {
+            let content: String = value
+                .get("content")?
+                .as_str()?
+                .trim()
+                .chars()
+                .take(MAX_CONTENT_CHARS)
+                .collect();
+            if content.is_empty() {
+                return None;
+            }
+            let subject = value
+                .get("subject")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(MAX_SUBJECT_CHARS).collect());
+            Some(ParsedCardNote {
+                subject,
+                content,
+                source_seqs: parse_seq_list(value),
+                quote: parse_optional_str(value, &["quote"]),
+                scope: parse_optional_str(value, &["scope", "conversation"]),
+            })
         })
         .take(MAX_ITEMS)
         .collect()
@@ -793,19 +926,28 @@ fn parse_card_items(values: &[Value]) -> Vec<ParsedCard> {
                 .filter_map(|ev| {
                     let seq = ev.get("seq").and_then(Value::as_i64)?;
                     let quote = ev.get("quote").and_then(Value::as_str)?.trim().to_string();
-                    (!quote.is_empty()).then_some((seq, quote))
+                    (!quote.is_empty()).then(|| ParsedCardEvidence {
+                        seq,
+                        quote,
+                        scope: parse_optional_str(ev, &["scope"]),
+                        conversation: parse_optional_str(ev, &["conversation"]),
+                    })
                 })
                 .collect();
             let notes = value
                 .get("notes")
                 .and_then(Value::as_array)
-                .map(|arr| parse_memory_items(arr))
+                .map(|arr| parse_card_notes(arr))
                 .unwrap_or_default();
+            let supersedes = parse_string_list(value.get("supersedes").or_else(|| value.get("replaces")));
+            let scope = parse_optional_str(value, &["scope", "conversation"]);
             Some(ParsedCard {
                 person_id,
                 summary,
                 evidence,
                 notes,
+                supersedes,
+                scope,
             })
         })
         .take(MAX_ITEMS)
@@ -853,32 +995,16 @@ fn parse_event_items(values: &[Value]) -> Vec<ParsedEvent> {
                     }
                 }
             }
-            let mut source_seqs: Vec<i64> = value
-                .get("sourceSeqs")
-                .or_else(|| value.get("source_seqs"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_i64)
-                .filter(|seq| *seq > 0)
-                .collect();
-            if let Some(seq) = value.get("seq").and_then(Value::as_i64).filter(|s| *s > 0) {
-                if !source_seqs.contains(&seq) {
-                    source_seqs.push(seq);
-                }
-            }
-            let quote = value
-                .get("quote")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let source_seqs = parse_seq_list(value);
+            let quote = parse_optional_str(value, &["quote"]);
+            let scope = parse_optional_str(value, &["scope", "conversation"]);
             Some(ParsedEvent {
                 occurred_at,
                 participants,
                 summary,
                 source_seqs,
                 quote,
+                scope,
             })
         })
         .take(MAX_ITEMS)

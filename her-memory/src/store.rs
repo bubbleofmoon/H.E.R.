@@ -180,6 +180,24 @@ pub struct NewDatedEvent<'a> {
     pub source_kind: &'a str,
 }
 
+/// Active memory entry summary returned to digest write-path hygiene for Fact preservation
+/// and stale-Inference supersession checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMemoryRecord {
+    pub id: i64,
+    pub kind: String,
+    pub subject: Option<String>,
+    pub content: String,
+    pub is_fact: bool,
+}
+
+/// Request to archive/supersede an existing non-Fact memory inside a digest transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DigestMemorySupersession {
+    pub old_memory_id: i64,
+    pub replacement_memory_index: Option<usize>,
+}
+
 /// A memory a conversation writes; its owner is always the reader's conversation.
 pub struct NewMemory<'a> {
     pub owner_type: &'a str,
@@ -764,6 +782,78 @@ impl Reader<'_> {
         cards: &[DigestCardWrite<'_>],
         events: &[NewDatedEvent<'_>],
     ) -> rusqlite::Result<Option<Vec<UpsertOutcome>>> {
+        self.write_digest_with_hygiene(
+            space,
+            expected,
+            through,
+            replies,
+            memories,
+            cards,
+            events,
+            &[],
+        )
+    }
+
+    /// List active (non-archived) memories in this conversation for digest hygiene verification.
+    pub fn active_memories_for_hygiene(&self) -> rusqlite::Result<Vec<ActiveMemoryRecord>> {
+        if self.has_provenance {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id, m.kind, m.subject, m.content, p.message_id, p.attributed_to
+                 FROM memory m
+                 LEFT JOIN memory_provenance p ON p.memory_id = m.id
+                 WHERE m.owner_id = ?1 AND m.owner_type = 'session' AND m.archived = 0
+                 ORDER BY m.id ASC",
+            )?;
+            let rows = stmt.query_map([&self.key], |r| {
+                let kind: String = r.get(1)?;
+                let message_id: Option<String> = r.get(4)?;
+                let attributed_to: Option<String> = r.get(5)?;
+                let is_fact = kind == "fact" || (message_id.is_some() && attributed_to.is_none());
+                Ok(ActiveMemoryRecord {
+                    id: r.get(0)?,
+                    kind,
+                    subject: r.get(2)?,
+                    content: r.get(3)?,
+                    is_fact,
+                })
+            })?;
+            rows.collect()
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, kind, subject, content
+                 FROM memory
+                 WHERE owner_id = ?1 AND owner_type = 'session' AND archived = 0
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([&self.key], |r| {
+                let kind: String = r.get(1)?;
+                let is_fact = kind == "fact";
+                Ok(ActiveMemoryRecord {
+                    id: r.get(0)?,
+                    kind,
+                    subject: r.get(2)?,
+                    content: r.get(3)?,
+                    is_fact,
+                })
+            })?;
+            rows.collect()
+        }
+    }
+
+    /// Atomically write a digest's memories, impression card updates, dated events, stale-inference
+    /// supersessions, and cursor advance in one transaction. Never archives or supersedes `Fact` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_digest_with_hygiene(
+        &self,
+        space: &str,
+        expected: i64,
+        through: i64,
+        replies: (i64, i64),
+        memories: &[NewMemory<'_>],
+        cards: &[DigestCardWrite<'_>],
+        events: &[NewDatedEvent<'_>],
+        superseded_memories: &[DigestMemorySupersession],
+    ) -> rusqlite::Result<Option<Vec<UpsertOutcome>>> {
         super::atomic(self.conn, |conn| {
             use rusqlite::OptionalExtension;
             let current: Option<i64> = conn
@@ -779,6 +869,60 @@ impl Reader<'_> {
             let mut written = Vec::with_capacity(memories.len());
             for memory in memories {
                 written.push(self.write(memory)?);
+            }
+            for sup in superseded_memories {
+                let row: Option<(bool, String, Option<String>, Option<String>)> =
+                    if self.has_provenance {
+                        conn.query_row(
+                            "SELECT m.archived, m.kind, p.message_id, p.attributed_to
+                         FROM memory m
+                         LEFT JOIN memory_provenance p ON p.memory_id = m.id
+                         WHERE m.id = ?1 AND m.owner_id = ?2 AND m.owner_type = 'session'",
+                            params![sup.old_memory_id, self.key],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()?
+                    } else {
+                        conn.query_row(
+                            "SELECT archived, kind FROM memory
+                         WHERE id = ?1 AND owner_id = ?2 AND owner_type = 'session'",
+                            params![sup.old_memory_id, self.key],
+                            |r| Ok((r.get(0)?, r.get(1)?, None, None)),
+                        )
+                        .optional()?
+                    };
+                let Some((archived, kind, message_id, attributed_to)) = row else {
+                    continue;
+                };
+                let is_fact = kind == "fact" || (message_id.is_some() && attributed_to.is_none());
+                if archived || is_fact {
+                    continue;
+                }
+                let replacement_id = sup
+                    .replacement_memory_index
+                    .and_then(|idx| written.get(idx))
+                    .map(|u| u.id)
+                    .filter(|&id| id != sup.old_memory_id);
+                conn.execute(
+                    "UPDATE memory SET archived = 1 WHERE id = ?1",
+                    [sup.old_memory_id],
+                )?;
+                if self.has_provenance {
+                    if let Some(rep_id) = replacement_id {
+                        conn.execute(
+                            "INSERT INTO memory_provenance(memory_id, superseded_by) VALUES(?1, ?2)
+                             ON CONFLICT(memory_id) DO UPDATE SET superseded_by = excluded.superseded_by",
+                            params![sup.old_memory_id, rep_id],
+                        )?;
+                    }
+                }
+                super::audit(
+                    conn,
+                    &self.key,
+                    "digest-supersede",
+                    Some(sup.old_memory_id),
+                    None,
+                )?;
             }
             for card in cards {
                 write_card_version_tx(conn, card)?;

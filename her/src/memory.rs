@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 pub use her_memory::{
-    index_hint, search_error_message, CardEvidenceInput, DigestCardWrite, DigestCursor,
-    EventSourceLink, ForgetError, Hit, ImpressionCardEvidence, MemoryMigrator, MemoryStore,
-    MigrationPhaseState, MigrationStatus, NewDatedEvent, NewMemory, PersonCardDetail, StepOutcome,
-    VerifiedMessage, VisibleCard,
+    index_hint, search_error_message, ActiveMemoryRecord, CardEvidenceInput, DigestCardWrite,
+    DigestCursor, DigestMemorySupersession, EventSourceLink, ForgetError, Hit,
+    ImpressionCardEvidence, MemoryMigrator, MemoryStore, MigrationPhaseState, MigrationStatus,
+    NewDatedEvent, NewMemory, PersonCardDetail, StepOutcome, VerifiedMessage, VisibleCard,
 };
 #[cfg(test)]
 pub use her_memory::{list_acl_json, segment, write_memory, MemoryInput};
