@@ -274,7 +274,7 @@ export async function withFixture(cli, action) {
         );
       `);
       memory.prepare(
-        "INSERT INTO impression_cards (id, person_id, scope, active_version, pending_version, updated_at) VALUES (1, '5001', ?, 1, NULL, 1000)",
+        "INSERT INTO impression_cards (id, person_id, scope, active_version, pending_version, updated_at) VALUES (1, '5001', ?, 1, 2, 2000)",
       ).run(GROUP_KEY);
       memory.prepare(
         "INSERT INTO impression_card_versions (id, card_id, version, summary, provenance, status, created_at, source_run) VALUES (1, 1, 1, 'Fixture seeded impression card', 'inference', 'active', 1000, 'digest:fixture')",
@@ -282,9 +282,51 @@ export async function withFixture(cli, action) {
       memory.prepare(
         "INSERT INTO impression_card_evidence (id, card_version_id, conversation, scope, message_seq, quote, owner_fact, superseded_by, created_at) VALUES (1, 1, ?, 'group', 1, 'Fixture seeded quote', 0, NULL, 1000)",
       ).run(GROUP_KEY);
+      memory.prepare(
+        "INSERT INTO impression_card_versions (id, card_id, version, summary, provenance, status, created_at, source_run) VALUES (2, 1, 2, 'Fixture pending impression update', 'inference', 'pending', 2000, 'digest:fixture-pending')",
+      ).run();
+      memory.prepare(
+        "INSERT INTO impression_card_evidence (id, card_version_id, conversation, scope, message_seq, quote, owner_fact, superseded_by, created_at) VALUES (2, 2, ?, 'group', 2, 'Fixture pending quote', 0, NULL, 2000)",
+      ).run(GROUP_KEY);
+      memory.prepare(
+        "INSERT INTO impression_cards (id, person_id, scope, active_version, pending_version, updated_at) VALUES (2, '5002', ?, 1, 2, 2000)",
+      ).run(GROUP_KEY);
+      memory.prepare(
+        "INSERT INTO impression_card_versions (id, card_id, version, summary, provenance, status, created_at, source_run) VALUES (3, 2, 1, 'Fixture seeded card two', 'inference', 'active', 1000, 'digest:fixture')",
+      ).run();
+      memory.prepare(
+        "INSERT INTO impression_card_versions (id, card_id, version, summary, provenance, status, created_at, source_run) VALUES (4, 2, 2, 'Fixture rejected impression update', 'inference', 'pending', 2000, 'digest:fixture-reject')",
+      ).run();
     } finally {
       memory.close();
     }
+    await write('data/schedule.json', {
+      version: 1,
+      items: [],
+      systemPaused: [],
+      timerCancels: [],
+      history: [],
+      pendingApprovals: [
+        {
+          id: 'appr-fixture-approve',
+          kind: 'create',
+          conversation: GROUP_KEY,
+          text: 'Fixture group approval approve',
+          at: Date.now() + 3600_000,
+          repeat: { kind: 'once' },
+          createdAt: 1000,
+        },
+        {
+          id: 'appr-fixture-deny',
+          kind: 'create',
+          conversation: GROUP_KEY,
+          text: 'Fixture group approval deny',
+          at: Date.now() + 7200_000,
+          repeat: { kind: 'once' },
+          createdAt: 1001,
+        },
+      ],
+    });
     const inboundDb = new DatabaseSync(path.join(root, 'data/inbound.db'));
     try {
       inboundDb.exec(`

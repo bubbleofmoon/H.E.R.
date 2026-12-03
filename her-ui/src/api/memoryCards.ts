@@ -96,3 +96,43 @@ export async function correctPersonCard(payload: {
     body: payload,
   });
 }
+
+export interface MigrationPhaseState {
+  key: string;
+  status: string;
+  lastId: number;
+  backupPath: string | null;
+  updatedAt: number;
+}
+
+export interface MigrationStatus {
+  complete: boolean;
+  backupPath: string | null;
+  provenance: MigrationPhaseState;
+  embeddings: MigrationPhaseState;
+  initialCards: MigrationPhaseState;
+}
+
+export interface MemoryMigrationStatusResponse {
+  ok: boolean;
+  dbExists: boolean;
+  status: MigrationStatus;
+}
+
+export interface MemoryMigrationRunResponse {
+  ok: boolean;
+  status: MigrationStatus;
+}
+
+export async function fetchMemoryMigration(): Promise<MemoryMigrationStatusResponse> {
+  return apiRequest('/api/memory/migration', { method: 'GET' });
+}
+
+export async function runMemoryMigration(
+  maxSteps?: number,
+): Promise<MemoryMigrationRunResponse> {
+  return apiRequest('/api/memory/migration/run', {
+    method: 'POST',
+    body: maxSteps !== undefined ? { maxSteps } : {},
+  });
+}

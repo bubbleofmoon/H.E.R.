@@ -695,6 +695,11 @@ mod tests {
             }
         }
         let root = gap_root("uncertain-127");
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"consoleToken":"fixture-token-abcdefghij","ownerQQ":127}"#,
+        )
+        .unwrap();
         eprintln!("uncertain notice fixture: {}", root.display());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         std::fs::write(root.join("dependencies.json"), json!({
