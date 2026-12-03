@@ -30,6 +30,7 @@ mod persona;
 mod persona_command;
 mod persona_suggestions;
 mod evolution_ledger;
+mod regression_gate;
 mod faithfulness_eval;
 mod faithfulness;
 mod wake_words;

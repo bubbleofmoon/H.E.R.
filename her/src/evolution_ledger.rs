@@ -422,7 +422,6 @@ pub(crate) fn record_entry(
     })
 }
 
-#[allow(dead_code)]
 pub(crate) fn is_recently_rejected(
     context: &RuntimeContext,
     target_id: &str,
@@ -627,7 +626,7 @@ fn collect_config_secrets_walk(path: &str, value: &Value, out: &mut Vec<String>)
     }
 }
 
-fn collect_secrets(context: &RuntimeContext, cfg: &Value) -> Vec<String> {
+pub(crate) fn collect_secrets(context: &RuntimeContext, cfg: &Value) -> Vec<String> {
     let mut secrets = crate::settings::stored_secrets(context).unwrap_or_default();
     secrets.extend(crate::settings::harness_credential(context));
     collect_config_secrets_walk("", cfg, &mut secrets);
