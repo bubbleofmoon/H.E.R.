@@ -241,8 +241,10 @@ pub(crate) fn apply_conversation(
     store(context, setting, conversation, value, actor, source)
 }
 
-/// Stores the global setting's default for `conversation` (source `reset`): the conversation then has its own value,
-/// equal to the default, whatever the global setting holds. A stored default already changes nothing.
+/// Resets `conversation`'s value of `key` (source `reset`): when the global setting has a `null` default (such as
+/// `conversation.route`), stores `null` so the conversation has its own unset choice; when the global setting has a
+/// non-null default (such as `conversation.voiceTranscription`), removes the stored override row so the conversation
+/// inherits the global setting.
 pub(crate) fn reset_conversation(
     context: &RuntimeContext,
     conversation: &str,
@@ -250,7 +252,19 @@ pub(crate) fn reset_conversation(
     actor: &str,
 ) -> Result<Applied, (u16, String)> {
     let setting = conversation_setting(context, conversation, key)?;
-    store(context, setting, conversation, setting.global.default_value(), actor, "reset")
+    let default = setting.global.default_value();
+    if default.is_null() {
+        return store(context, setting, conversation, default, actor, "reset");
+    }
+    let (applied, mirror_error) = write_store_with(context, false, &[], true, |conn, _| {
+        let old = stored_row(conn, conversation, setting.key)?;
+        if old.is_none() {
+            return Ok(Applied { value: Value::Null, revision: 0, changed: false, mirror_error: None });
+        }
+        let revision = record_change(conn, setting, conversation, old, None, actor, "reset")?;
+        Ok(Applied { value: Value::Null, revision, changed: true, mirror_error: None })
+    })?;
+    Ok(Applied { mirror_error, ..applied })
 }
 
 /// Writes one valid value for one conversation with its audit row (`apply_conversation`, `reset_conversation`).

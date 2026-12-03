@@ -635,9 +635,14 @@ export async function fetchModelRoutes(): Promise<ModelRoutesResponse> {
   return apiRequest<ModelRoutesResponse>('/api/settings/models', { method: 'GET' });
 }
 
+export type ConversationSettingKey =
+  | 'conversation.route'
+  | 'conversation.voiceTranscription'
+  | 'conversation.voiceTts';
+
 export async function setConversationSetting(
   conversation: string,
-  setting: 'conversation.route',
+  setting: ConversationSettingKey,
   value: unknown,
 ): Promise<{ ok: boolean; mirrorError?: string }> {
   return apiRequest('/api/settings/conversation/set', {
@@ -648,7 +653,7 @@ export async function setConversationSetting(
 
 export async function resetConversationSetting(
   conversation: string,
-  setting: 'conversation.route',
+  setting: ConversationSettingKey,
 ): Promise<{ ok: boolean; mirrorError?: string }> {
   return apiRequest('/api/settings/conversation/reset', {
     method: 'POST',

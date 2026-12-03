@@ -181,7 +181,18 @@ pub fn tool_list(cfg: &Value) -> Value {
 
 /// The model-visible snowluma-safe tools for the selected mode. DSH's shared server can
 /// serve several conversations, so without a bound key it offers the mode's union.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn discovered_tools(
+    cfg: &Value,
+    mode: Option<crate::config::Mode>,
+    key: Option<&str>,
+) -> Vec<Value> {
+    discovered_tools_for_runtime(None, cfg, mode, key)
+}
+
+/// Runtime-aware `discovered_tools` resolving per-conversation store overrides (such as `conversation.voiceTts`).
+pub(crate) fn discovered_tools_for_runtime(
+    context: Option<&RuntimeContext>,
     cfg: &Value,
     mode: Option<crate::config::Mode>,
     key: Option<&str>,
@@ -219,7 +230,7 @@ pub(crate) fn discovered_tools(
             let name = tool["name"].as_str().unwrap_or_default();
             // The Admin agent's approved group send belongs to the harness interaction handler.
             !(mode == Mode::ClosedAgent && name == "qq_send_group_message")
-                && profile.allows_tool(cfg, key, name)
+                && profile.allows_tool_for_runtime(context, cfg, key, name)
         })
         .cloned()
         .collect()
@@ -706,7 +717,7 @@ pub fn serve(context: &RuntimeContext) -> std::io::Result<()> {
         };
         let mode = crate::social_state::mode_checked(&discovery_context).ok();
         let key = key.trim();
-        discovered_tools(&cfg, mode, (!key.is_empty()).then_some(key))
+        discovered_tools_for_runtime(Some(&discovery_context), &cfg, mode, (!key.is_empty()).then_some(key))
     });
     let context = context.clone();
     let dispatch: ToolDispatch = Arc::new(move |name, arguments| {
@@ -832,8 +843,8 @@ mod tests {
             .count();
         let qq = names.iter().filter(|n| n.starts_with("qq_")).count();
         assert_eq!(mem, 7, "memory 系列应有 7 个工具");
-        assert_eq!(qq, 38, "qq_* 应有 38 个工具（JS 全部注册）");
-        assert_eq!(tools.len(), 45, "合计 45 个");
+        assert_eq!(qq, 39, "qq_* 应有 39 个工具（全部注册）");
+        assert_eq!(tools.len(), 46, "合计 46 个");
     }
 
     #[test]

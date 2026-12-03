@@ -388,6 +388,17 @@ fn helper_failures_are_classified_and_bounded_by_the_deadline() {
         Err(Failure::InvalidReply),
         "only a Content-Length body"
     );
+    let chunked_json = r#"{"text":"你好"}"#;
+    let chunked_valid = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        chunked_json.len(),
+        chunked_json
+    );
+    assert_eq!(
+        ask(chunked_valid.into_bytes()),
+        Err(Failure::InvalidReply),
+        "Transfer-Encoding: chunked must be rejected even for valid JSON"
+    );
     let fits = format!(r#"{{"text":"{}"}}"#, "a".repeat(REPLY_MAX_BYTES - 11));
     assert_eq!(fits.len(), REPLY_MAX_BYTES);
     assert_eq!(ask(ok_reply(&fits)), Ok("a".repeat(REPLY_MAX_BYTES - 11)), "an answer of exactly 16 KiB is read");
@@ -711,4 +722,251 @@ async fn a_failed_download_keeps_the_label_and_is_no_helper_outage() {
     assert!(told.is_empty(), "a download failure is not a helper outage: {told:?}");
     assert_eq!(cool_until, None, "and pauses nothing");
     assert!(leaked.is_empty(), "the record's address is never written: {leaked:?}");
+}
+
+#[tokio::test]
+async fn settings_store_opt_in_and_loopback_helper_drive_for_message() {
+    let engine = fake_engine(Some(ok_reply(r#"{"text":"设置生效"}"#)));
+    let (root, _context) = runtime("settings-opt-in", json!({}));
+    std::fs::write(
+        root.join("config/config.json"),
+        json!({
+            "consoleToken": "synthetic-review-token",
+            "allow": {"groups": [777010, 777011], "private": []}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let context = RuntimeContext::from_root(&root).unwrap();
+
+    // Global helper + global enable + per-conversation opt-in/opt-out through the settings store.
+    crate::settings::apply(
+        &context,
+        "voiceTranscription.helper",
+        &json!(engine.origin),
+        "administrator",
+        "console",
+    )
+    .expect("voiceTranscription.helper must be registered");
+    crate::settings::apply(
+        &context,
+        "voiceTranscription.enabled",
+        &json!(true),
+        "administrator",
+        "console",
+    )
+    .expect("voiceTranscription.enabled must be registered");
+    crate::settings::apply_conversation(
+        &context,
+        "group:777011",
+        "conversation.voiceTranscription",
+        &json!(false),
+        "administrator",
+        "console",
+    )
+    .expect("conversation.voiceTranscription must be registered");
+
+    let cfg = context.load_config().unwrap();
+    let url = "https://voice.fixture.test/settings-opt-in";
+    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(5));
+
+    let inherited_on =
+        for_message(&context, &cfg, "group:777010", "group:777010|message:1", &record_message(url))
+            .await;
+    let overridden_off =
+        for_message(&context, &cfg, "group:777011", "group:777011|message:1", &record_message(url))
+            .await;
+    let requests = engine.requests.lock().unwrap().len();
+
+    // Clearing helper via empty string canonicalizes to unset (null) identically to missing/null.
+    let cleared = crate::settings::apply(
+        &context,
+        "voiceTranscription.helper",
+        &json!(""),
+        "administrator",
+        "console",
+    )
+    .unwrap();
+    let cleared_again = crate::settings::apply(
+        &context,
+        "voiceTranscription.helper",
+        &Value::Null,
+        "administrator",
+        "console",
+    )
+    .unwrap();
+
+    // Resetting conversation.voiceTranscription clears override so conversation inherits global again.
+    crate::settings::reset_conversation(
+        &context,
+        "group:777011",
+        "conversation.voiceTranscription",
+        "administrator",
+    )
+    .unwrap();
+    let inherited_after_reset = crate::settings::conversation_value(
+        &context,
+        "group:777011",
+        "conversation.voiceTranscription",
+    );
+
+    DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+    std::fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(inherited_on, Some(label("设置生效")));
+    assert_eq!(overridden_off, None);
+    assert_eq!(requests, 1);
+    assert_eq!(cleared.value, Value::Null);
+    assert!(!cleared_again.changed);
+    assert_eq!(inherited_after_reset, None);
+}
+
+#[test]
+fn is_opted_in_precedence_and_legacy_canonicalization() {
+    let (root, _context) = runtime("opt-in-precedence", json!({}));
+    std::fs::write(
+        root.join("config/config.json"),
+        json!({
+            "consoleToken": "synthetic-review-token",
+            "allow": {"groups": [701, 702, 703], "private": []},
+            "voiceTranscription": {"conversations": [" group:00703 "]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let context = RuntimeContext::from_root(&root).unwrap();
+
+    // Global off: legacy canonicalized list opts in group:703 (even with leading zeros in key), others off.
+    let cfg = context.load_config().unwrap();
+    assert!(!is_opted_in(&context, &cfg, "group:701"));
+    assert!(is_opted_in(&context, &cfg, "group:703"));
+    assert!(is_opted_in(&context, &cfg, "group:00703"));
+    assert!(!is_opted_in(&context, &cfg, "not-a-key"));
+
+    // Explicit per-conversation true opts in even while global is off; explicit false blocks legacy list.
+    crate::settings::apply_conversation(
+        &context,
+        "group:701",
+        "conversation.voiceTranscription",
+        &json!(true),
+        "administrator",
+        "console",
+    )
+    .unwrap();
+    crate::settings::apply_conversation(
+        &context,
+        "group:703",
+        "conversation.voiceTranscription",
+        &json!(false),
+        "administrator",
+        "console",
+    )
+    .unwrap();
+    let cfg = context.load_config().unwrap();
+    assert!(is_opted_in(&context, &cfg, "group:701"));
+    assert!(is_opted_in(&context, &cfg, "group:0701"));
+    assert!(!is_opted_in(&context, &cfg, "group:703"));
+    assert!(!is_opted_in(&context, &cfg, "group:702"));
+
+    // Global enabled turns on conversations without explicit false.
+    crate::settings::apply(
+        &context,
+        "voiceTranscription.enabled",
+        &json!(true),
+        "administrator",
+        "console",
+    )
+    .unwrap();
+    let cfg = context.load_config().unwrap();
+    assert!(is_opted_in(&context, &cfg, "group:702"));
+    assert!(!is_opted_in(&context, &cfg, "group:703"));
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn preflight_distinguishes_not_applicable_cached_and_pending() {
+    let (root, context) = runtime(
+        "preflight",
+        json!({"conversations": ["group:701"], "timeoutMs": 3200}),
+    );
+    let cfg = context.load_config().unwrap();
+    let url = "https://voice.fixture.test/preflight";
+    let msg = record_message(url);
+
+    // Non-opted-in conversation -> NotApplicable.
+    assert_eq!(
+        preflight(&context, &cfg, "group:702", "group:702|message:1", &msg),
+        Preflight::NotApplicable
+    );
+    // Opted-in but non-record message -> NotApplicable.
+    assert_eq!(
+        preflight(
+            &context,
+            &cfg,
+            "group:701",
+            "group:701|message:1",
+            &json!([{"type": "text", "data": {"text": "hi"}}]),
+        ),
+        Preflight::NotApplicable
+    );
+    // Opted-in, eligible record, uncached -> Pending with clamped timeout.
+    assert_eq!(
+        preflight(&context, &cfg, "group:701", "group:701|message:2", &msg),
+        Preflight::Pending { timeout: Duration::from_millis(3200) }
+    );
+    // Cached transcript -> Cached(label) without hitting helper.
+    remember(&context, "group:701|message:2", "缓存好了", crate::parity_clock::now_ms()).unwrap();
+    assert_eq!(
+        preflight(&context, &cfg, "group:701", "group:701|message:2", &msg),
+        Preflight::Cached(label("缓存好了"))
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn dependencies_json_voice_helper_fallback_drives_for_message() {
+    let engine = fake_engine(Some(ok_reply(r#"{"text":"依赖回退"}"#)));
+    let (root, _context) = runtime("dep-voice-fallback", json!({}));
+    std::fs::write(
+        root.join("config/config.json"),
+        json!({
+            "consoleToken": "synthetic-review-token",
+            "allow": {"groups": [777020], "private": []}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("dependencies.json"),
+        json!({
+            "model": "http://127.0.0.1:1",
+            "onebot": "http://127.0.0.1:1",
+            "voice": engine.origin
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let context = RuntimeContext::from_root(&root).unwrap();
+    crate::settings::apply_conversation(
+        &context,
+        "group:777020",
+        "conversation.voiceTranscription",
+        &json!(true),
+        "administrator",
+        "console",
+    )
+    .unwrap();
+    let cfg = context.load_config().unwrap();
+    let url = "https://voice.fixture.test/dep-voice-fallback";
+    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(5));
+
+    let got = for_message(&context, &cfg, "group:777020", "group:777020|message:1", &record_message(url)).await;
+    let requests = engine.requests.lock().unwrap().len();
+    DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+    std::fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(got, Some(label("依赖回退")));
+    assert_eq!(requests, 1);
 }

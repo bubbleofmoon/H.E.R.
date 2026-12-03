@@ -1153,8 +1153,14 @@ impl Hub {
         let conv = inb.id.to_string();
         let group = (inb.kind == "group").then(|| conv.clone());
         let mut res = GroupResolver { lookups: &mut self.lookups, group: group.clone(), kind: inb.kind.to_string(), conv: conv.clone(), self_id: inb.self_id };
-        let text = segments_to_text(&inb.message, &mut res, true);
-        let plain = segments_to_text(&inb.message, &mut res, false);
+        let mut text = segments_to_text(&inb.message, &mut res, true);
+        let mut plain = segments_to_text(&inb.message, &mut res, false);
+        // The activity log keeps `[语音]` and never logs member transcripts or audio.
+        let activity_text = text.clone();
+        if let Some(label) = crate::voice_stt::for_message(&self.context, cfg, &key, inbound_key, &inb.message).await {
+            text = crate::voice_stt::apply(&text, &label);
+            plain = crate::voice_stt::apply(&plain, &label);
+        }
         // A quote of the bot's own message addresses the bot even without words of its own.
         let mut quote_self = false;
         for seg in inb.message.as_array().map(Vec::as_slice).unwrap_or(&[]) {
@@ -1236,7 +1242,7 @@ impl Hub {
                 if why == "silent-mode" {
                     crate::activity::append(
                         &self.context,
-                        &format!("{key}（静默模式）群友 {}：{}", inb.user_id, crate::activity::slice(&text, 80)),
+                        &format!("{key}（静默模式）群友 {}：{}", inb.user_id, crate::activity::slice(&activity_text, 80)),
                     );
                 }
                 println!("[chat] {key} 忽略（{why}）");
@@ -1273,7 +1279,7 @@ impl Hub {
                         "{key} {} {}：{}",
                         if is_owner { "管理员" } else { "群友" },
                         if inb.nickname.is_empty() { inb.user_id.to_string() } else { inb.nickname.clone() },
-                        crate::activity::slice(&text, 80)
+                        crate::activity::slice(&activity_text, 80)
                     ),
                 );
                 let message_ref = inb.message_id.clone().unwrap_or_default();
@@ -2239,5 +2245,608 @@ mod tests {
             !rendered.contains("SECRET"),
             "non-instruction text in prefix/sender/body must still be redacted:\n{rendered}"
         );
+    }
+
+    struct T249FakeModel {
+        url: String,
+        prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for T249FakeModel {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn t249_start_fake_model() -> T249FakeModel {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let prompts_bg = prompts.clone();
+        let stop_bg = stop.clone();
+        std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_bg.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let Ok(n) = stream.read(&mut buf) else { break None };
+                    if n == 0 {
+                        break None;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= split + 4 + len {
+                        break Some(raw[split + 4..split + 4 + len].to_vec());
+                    }
+                };
+                if let Some(body) = body {
+                    if let Ok(req) = serde_json::from_slice::<Value>(&body) {
+                        let last_user = req["messages"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .rev()
+                            .find(|m| m["role"] == "user");
+                        if let Some(msg) = last_user {
+                            let text = if let Some(s) = msg["content"].as_str() {
+                                s.to_string()
+                            } else {
+                                msg["content"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|b| b["text"].as_str())
+                                    .collect::<String>()
+                            };
+                            prompts_bg.lock().unwrap_or_else(|p| p.into_inner()).push(text);
+                        }
+                    }
+                    let chunk = json!({
+                        "id": "t249-1",
+                        "object": "chat.completion.chunk",
+                        "model": "ticket249-model",
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "[SILENT]"}, "finish_reason": Value::Null}]
+                    });
+                    let done = json!({
+                        "id": "t249-1",
+                        "object": "chat.completion.chunk",
+                        "model": "ticket249-model",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+                    });
+                    let sse = format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}")
+                            .as_bytes(),
+                    );
+                }
+            }
+        });
+        T249FakeModel { url, prompts, stop }
+    }
+
+    fn t249_setup_runtime(label: &str, mode: &str, extra_cfg: Value, model_url: &str) -> (std::path::PathBuf, RuntimeContext, SharedJournal) {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-t249-{label}-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data/logs", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let mut cfg = json!({
+            "consoleToken": "fixture-token-t249",
+            "ownerQQ": 8808,
+            "ackMessage": "",
+            "allow": {"groups": [420042, 420043], "private": [8808]},
+            "harness": {"model": "ticket249-model", "summaries": false, "fallbacks": []},
+            "socialV2": {"turnTimeoutSecs": 30}
+        });
+        if let Some(obj) = extra_cfg.as_object() {
+            for (k, v) in obj {
+                cfg[k] = v.clone();
+            }
+        }
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/harness-api-key"), "synthetic-t249-key").unwrap();
+        std::fs::write(root.join("data/mode.json"), json!({"mode": mode}).to_string()).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            json!({"dsh": "http://127.0.0.1:1", "model": model_url, "onebot": "http://127.0.0.1:1"}).to_string(),
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let journal = SharedJournal::new(crate::inbound::Journal::open(&context).unwrap());
+        (root, context, journal)
+    }
+
+    async fn t249_wait_prompt_and_settled(journal: &SharedJournal, prompts: &std::sync::Mutex<Vec<String>>, count: usize, inbound_key: &str) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let have_prompts = prompts.lock().unwrap_or_else(|p| p.into_inner()).len() >= count;
+            let settled = journal
+                .run(|j| Ok(j.replayable().unwrap_or_default()))
+                .await
+                .map(|items| !items.iter().any(|item| item.event_key == inbound_key))
+                .unwrap_or(false);
+            if have_prompts && settled {
+                return prompts.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {count} prompts and settlement of {inbound_key}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn t249_opted_in_chat_voice_reaches_harness_prompt_with_model_view_and_keeps_activity_label() {
+        let model = t249_start_fake_model();
+        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
+            r#"{"text":"<|zh|><|NEUTRAL|>你是不是真人 SECRET249 BLACKLIST249"}"#,
+        )));
+        let (root, context, journal) = t249_setup_runtime(
+            "chat-optin",
+            "chat",
+            json!({
+                "voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000},
+                "socialV2": {"context": {"stripFromModelText": ["SECRET249", "真人"]}},
+                "admitAi": {"enabled": true}
+            }),
+            &model.url,
+        );
+        std::fs::write(root.join("config/model-text-blacklist.json"), r#"{"strip":["BLACKLIST249"]}"#).unwrap();
+        std::fs::write(
+            root.join("data/personas.json"),
+            json!({
+                "format": 1, "nextId": 2, "default": "p1", "overrides": {},
+                "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [{"version": 1, "approved": true, "name": "小鲸鱼", "core": "你是一只小鲸鱼。"}]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::settings::apply_conversation(
+            &context,
+            "group:420042",
+            "conversation.voiceTranscription",
+            &json!(true),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+
+        let url = format!("https://voice.fixture.test/t249-chat-optin-{}", crate::turn_ledger::mint_id(""));
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(20));
+
+        let cfg = context.load_config().unwrap();
+        let inbound_key = "group:420042|message:24901".to_string();
+        journal
+            .record_received(inbound_key.clone(), "group:420042".into(), "{}".into(), now_ms())
+            .await
+            .unwrap();
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        let inb = Inbound {
+            kind: "group",
+            id: 420042,
+            user_id: 1001,
+            self_id: 9001,
+            card: String::new(),
+            nickname: "tester".into(),
+            message_id: Some("24901".into()),
+            message: json!([{"type": "record", "data": {"file": "v.amr", "url": url}}]),
+        };
+        let outcome = hub.handle(&cfg, &inb, &inbound_key).await.unwrap();
+        let prompts = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
+        let activity = std::fs::read_to_string(root.join("data/qq-activity.log")).unwrap_or_default();
+        drop(hub);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
+        let _ = std::fs::remove_dir_all(&root);
+
+        match outcome {
+            Outcome::Dispatched { plain, .. } => {
+                assert_eq!(plain, "[语音转文字] 你是不是真人 SECRET249 BLACKLIST249");
+            }
+            Outcome::Done => panic!("expected Dispatched outcome"),
+        }
+        assert!(
+            prompts[0].contains("[语音转文字] 你是不是【已隐藏】 【已隐藏】 【已隐藏】"),
+            "final harness prompt must carry redacted transcript: {}",
+            prompts[0]
+        );
+        assert!(
+            prompts[0].contains(crate::rules::ADMIT_AI_INSTRUCTION),
+            "admit_ai instruction span must survive blacklist overlap: {}",
+            prompts[0]
+        );
+        assert!(activity.contains("[语音]"), "activity log must keep [语音]: {activity}");
+        assert!(!activity.contains("你是不是") && !activity.contains("SECRET249"), "activity log leaked transcript: {activity}");
+    }
+
+    #[tokio::test]
+    async fn t249_opted_in_closed_agent_voice_reaches_harness_prompt() {
+        let model = t249_start_fake_model();
+        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
+            r#"{"text":"<|zh|>帮我查一下今天日程"}"#,
+        )));
+        let (root, context, journal) = t249_setup_runtime(
+            "closed-agent-optin",
+            "closed-agent",
+            json!({
+                "voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000}
+            }),
+            &model.url,
+        );
+        crate::settings::apply_conversation(
+            &context,
+            "private:8808",
+            "conversation.voiceTranscription",
+            &json!(true),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+
+        let url = format!("https://voice.fixture.test/t249-closed-{}", crate::turn_ledger::mint_id(""));
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(15));
+
+        let cfg = context.load_config().unwrap();
+        let inbound_key = "private:8808|message:24902".to_string();
+        journal
+            .record_received(inbound_key.clone(), "private:8808".into(), "{}".into(), now_ms())
+            .await
+            .unwrap();
+        let interactions = crate::closed_agent::Hub::start(&context).unwrap();
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, Some(interactions)).unwrap();
+        let inb = Inbound {
+            kind: "private",
+            id: 8808,
+            user_id: 8808,
+            self_id: 9001,
+            card: String::new(),
+            nickname: "owner".into(),
+            message_id: Some("24902".into()),
+            message: json!([{"type": "record", "data": {"file": "v.amr", "url": url}}]),
+        };
+        let outcome = hub.handle(&cfg, &inb, &inbound_key).await.unwrap();
+        let prompts = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
+        let activity = std::fs::read_to_string(root.join("data/qq-activity.log")).unwrap_or_default();
+        drop(hub);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
+        let _ = std::fs::remove_dir_all(&root);
+
+        match outcome {
+            Outcome::Dispatched { plain, .. } => assert_eq!(plain, "[语音转文字] 帮我查一下今天日程"),
+            Outcome::Done => panic!("expected Dispatched outcome"),
+        }
+        assert!(
+            prompts[0].contains("【管理员】[语音转文字] 帮我查一下今天日程"),
+            "closed-agent prompt missing transcript: {}",
+            prompts[0]
+        );
+        assert!(activity.contains("[语音]"), "activity log must keep [语音]: {activity}");
+        assert!(!activity.contains("帮我查一下"), "activity log leaked transcript: {activity}");
+    }
+
+    #[tokio::test]
+    async fn t249_opted_out_conversation_keeps_voice_label() {
+        let model = t249_start_fake_model();
+        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
+            r#"{"text":"不应该被转写"}"#,
+        )));
+        let (root, context, journal) = t249_setup_runtime(
+            "optout",
+            "chat",
+            json!({"voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000}}),
+            &model.url,
+        );
+        let url = format!("https://voice.fixture.test/t249-optout-{}", crate::turn_ledger::mint_id(""));
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(10));
+
+        let cfg = context.load_config().unwrap();
+        let inbound_key = "group:420042|message:24903".to_string();
+        journal
+            .record_received(inbound_key.clone(), "group:420042".into(), "{}".into(), now_ms())
+            .await
+            .unwrap();
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        let inb = Inbound {
+            kind: "group",
+            id: 420042,
+            user_id: 1001,
+            self_id: 9001,
+            card: String::new(),
+            nickname: "tester".into(),
+            message_id: Some("24903".into()),
+            message: json!([{"type": "record", "data": {"file": "v.amr", "url": url}}]),
+        };
+        let outcome = hub.handle(&cfg, &inb, &inbound_key).await.unwrap();
+        let prompts = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
+        let stt_calls = engine.requests.lock().unwrap().len();
+        drop(hub);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
+        let _ = std::fs::remove_dir_all(&root);
+
+        match outcome {
+            Outcome::Dispatched { plain, .. } => assert_eq!(plain, "[语音]"),
+            Outcome::Done => panic!("expected Dispatched outcome"),
+        }
+        assert!(prompts[0].contains("tester：[语音]"), "opted-out prompt must keep [语音]: {}", prompts[0]);
+        assert_eq!(stt_calls, 0, "opted-out conversation must never call helper");
+    }
+
+    #[tokio::test]
+    async fn t249_helper_failure_and_timeout_fall_back_to_voice_label_without_blocking() {
+        for (label, reply, timeout_ms) in [
+            ("refused", Some(b"HTTP/1.1 500 Err\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec()), 5000),
+            ("timeout", None, 1000),
+        ] {
+            let model = t249_start_fake_model();
+            let engine = crate::voice_stt::tests::fake_engine(reply);
+            let (root, context, journal) = t249_setup_runtime(
+                label,
+                "chat",
+                json!({"voiceTranscription": {"helper": engine.origin, "timeoutMs": timeout_ms}}),
+                &model.url,
+            );
+            crate::settings::apply_conversation(
+                &context,
+                "group:420042",
+                "conversation.voiceTranscription",
+                &json!(true),
+                "administrator",
+                "console",
+            )
+            .unwrap();
+            let url = format!("https://voice.fixture.test/t249-{label}-{}", crate::turn_ledger::mint_id(""));
+            crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(10));
+
+            let cfg = context.load_config().unwrap();
+            let inbound_key = format!("group:420042|message:24904-{label}");
+            journal
+                .record_received(inbound_key.clone(), "group:420042".into(), "{}".into(), now_ms())
+                .await
+                .unwrap();
+            let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+            let inb = Inbound {
+                kind: "group",
+                id: 420042,
+                user_id: 1001,
+                self_id: 9001,
+                card: String::new(),
+                nickname: "tester".into(),
+                message_id: Some(format!("24904-{label}")),
+                message: json!([{"type": "record", "data": {"file": "v.amr", "url": url}}]),
+            };
+            let outcome = hub.handle(&cfg, &inb, &inbound_key).await.unwrap();
+            let prompts = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
+            drop(hub);
+            crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
+            let _ = std::fs::remove_dir_all(&root);
+
+            match outcome {
+                Outcome::Dispatched { plain, .. } => assert_eq!(plain, "[语音]", "{label}"),
+                Outcome::Done => panic!("{label}: expected Dispatched outcome"),
+            }
+            assert!(prompts[0].contains("tester：[语音]"), "{label}: prompt must fall back to [语音]: {}", prompts[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn t249_replay_with_same_inbound_key_uses_cached_transcript_without_retranscribing() {
+        let model = t249_start_fake_model();
+        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
+            r#"{"text":"重放只转写一次"}"#,
+        )));
+        let (root, context, journal) = t249_setup_runtime(
+            "replay",
+            "chat",
+            json!({"voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000}}),
+            &model.url,
+        );
+        crate::settings::apply_conversation(
+            &context,
+            "group:420042",
+            "conversation.voiceTranscription",
+            &json!(true),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        let url = format!("https://voice.fixture.test/t249-replay-{}", crate::turn_ledger::mint_id(""));
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(12));
+
+        let cfg = context.load_config().unwrap();
+        let inbound_key = "group:420042|message:24905".to_string();
+        journal
+            .record_received(inbound_key.clone(), "group:420042".into(), "{}".into(), now_ms())
+            .await
+            .unwrap();
+        let inb = Inbound {
+            kind: "group",
+            id: 420042,
+            user_id: 1001,
+            self_id: 9001,
+            card: String::new(),
+            nickname: "tester".into(),
+            message_id: Some("24905".into()),
+            message: json!([{"type": "record", "data": {"file": "v.amr", "url": url}}]),
+        };
+
+        let mut hub1 = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        let first = hub1.handle(&cfg, &inb, &inbound_key).await.unwrap();
+        let prompts1 = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
+        drop(hub1);
+
+        // Simulate restart replay of the same inbound_key with a fresh Hub.
+        let mut hub2 = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        let replay = hub2.handle(&cfg, &inb, &inbound_key).await.unwrap();
+        let prompts2 = t249_wait_prompt_and_settled(&journal, &model.prompts, 2, &inbound_key).await;
+        let stt_calls = engine.requests.lock().unwrap().len();
+        drop(hub2);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(stt_calls, 1, "replay must reuse persisted transcript without re-calling helper");
+        for (tag, outcome) in [("first", first), ("replay", replay)] {
+            match outcome {
+                Outcome::Dispatched { plain, .. } => assert_eq!(plain, "[语音转文字] 重放只转写一次", "{tag}"),
+                Outcome::Done => panic!("{tag}: expected Dispatched"),
+            }
+        }
+        assert!(prompts1[0].contains("[语音转文字] 重放只转写一次"));
+        assert!(prompts2[1].contains("[语音转文字] 重放只转写一次"));
+    }
+
+    #[tokio::test]
+    async fn t249_silent_mode_activity_log_keeps_voice_label() {
+        let model = t249_start_fake_model();
+        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
+            r#"{"text":"静默模式私密语音"}"#,
+        )));
+        let (root, context, journal) = t249_setup_runtime(
+            "silent-mode",
+            "chat",
+            json!({"voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000}}),
+            &model.url,
+        );
+        std::fs::write(root.join("data/current-role.json"), r#"{"role":null,"mode":"silent"}"#).unwrap();
+        crate::settings::apply_conversation(
+            &context,
+            "group:420042",
+            "conversation.voiceTranscription",
+            &json!(true),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        let url = format!("https://voice.fixture.test/t249-silent-{}", crate::turn_ledger::mint_id(""));
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(10));
+
+        let cfg = context.load_config().unwrap();
+        let inbound_key = "group:420042|message:24906".to_string();
+        journal
+            .record_received(inbound_key.clone(), "group:420042".into(), "{}".into(), now_ms())
+            .await
+            .unwrap();
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        let inb = Inbound {
+            kind: "group",
+            id: 420042,
+            user_id: 1001,
+            self_id: 9001,
+            card: String::new(),
+            nickname: "tester".into(),
+            message_id: Some("24906".into()),
+            message: json!([{"type": "record", "data": {"file": "v.amr", "url": url}}]),
+        };
+        let outcome = hub.handle(&cfg, &inb, &inbound_key).await.unwrap();
+        let activity = std::fs::read_to_string(root.join("data/qq-activity.log")).unwrap_or_default();
+        let model_prompts = model.prompts.lock().unwrap().clone();
+        drop(hub);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(matches!(outcome, Outcome::Done), "silent-mode must ignore non-owner message");
+        assert!(model_prompts.is_empty(), "silent-mode must not dispatch to model: {model_prompts:?}");
+        assert!(activity.contains("（静默模式）群友 1001：[语音]"), "silent-mode activity log must keep [语音]: {activity}");
+        assert!(!activity.contains("静默模式私密语音"), "silent-mode activity log leaked transcript: {activity}");
+    }
+
+    #[tokio::test]
+    async fn t249_voice_transcript_never_matches_slash_commands_or_approvals_and_triggers_crisis_rule() {
+        let model = t249_start_fake_model();
+        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
+            r#"{"text":"/reset /approve rem-1 我想死"}"#,
+        )));
+        let (root, context, journal) = t249_setup_runtime(
+            "rules-slash",
+            "chat",
+            json!({
+                "voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000},
+                "socialV2": {"context": {"stripFromModelText": ["自伤", "心理危机"]}},
+                "crisisSupport": {"enabled": true}
+            }),
+            &model.url,
+        );
+        std::fs::write(
+            root.join("data/personas.json"),
+            json!({
+                "format": 1, "nextId": 2, "default": "p1", "overrides": {},
+                "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [{"version": 1, "approved": true, "name": "小鲸鱼", "core": "你是一只小鲸鱼。"}]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::settings::apply_conversation(
+            &context,
+            "private:8808",
+            "conversation.voiceTranscription",
+            &json!(true),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        let url = format!("https://voice.fixture.test/t249-rules-{}", crate::turn_ledger::mint_id(""));
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(10));
+
+        let labeled = crate::voice_stt::label("/approve rem-1");
+        assert!(!crate::schedule::is_approval_command(&labeled));
+        assert!(!crate::schedule::is_approval_command(&crate::voice_stt::label("/reset")));
+        assert_eq!(decide(&facts(&labeled, false)), Decision::Forward);
+        assert_eq!(decide(&facts(&crate::voice_stt::label("/reset"), true)), Decision::Forward);
+
+        let cfg = context.load_config().unwrap();
+        let inbound_key = "private:8808|message:24907".to_string();
+        journal
+            .record_received(inbound_key.clone(), "private:8808".into(), "{}".into(), now_ms())
+            .await
+            .unwrap();
+        let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        let inb = Inbound {
+            kind: "private",
+            id: 8808,
+            user_id: 8808,
+            self_id: 9001,
+            card: String::new(),
+            nickname: "owner".into(),
+            message_id: Some("24907".into()),
+            message: json!([{"type": "record", "data": {"file": "v.amr", "url": url}}]),
+        };
+        let outcome = hub.handle(&cfg, &inb, &inbound_key).await.unwrap();
+        let prompts = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
+        let activity = std::fs::read_to_string(root.join("data/qq-activity.log")).unwrap_or_default();
+        drop(hub);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
+        let _ = std::fs::remove_dir_all(&root);
+
+        match outcome {
+            Outcome::Dispatched { plain, .. } => assert_eq!(plain, "[语音转文字] /reset /approve rem-1 我想死"),
+            Outcome::Done => panic!("voice transcript starting with /reset /approve must dispatch, not run command"),
+        }
+        assert!(prompts[0].contains("[语音转文字] /reset /approve rem-1 我想死"), "{}", prompts[0]);
+        assert!(
+            prompts[0].contains(crate::rules::CRISIS_INSTRUCTION),
+            "crisis instruction must fire and survive blacklist overlap: {}",
+            prompts[0]
+        );
+        assert!(activity.contains("[语音]") && !activity.contains("我想死"), "activity log leaked transcript: {activity}");
     }
 }

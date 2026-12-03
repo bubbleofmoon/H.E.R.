@@ -1,17 +1,18 @@
-//! Inbound voice transcription (#170): a member's QQ voice record becomes text the model reads, on this host only.
+//! Inbound voice transcription (#170, #252): a member's QQ voice record becomes text the model reads, on this host only.
 //!
-//! A conversation opts in through `voiceTranscription.conversations` in `config.json` (default: none). For such a
-//! conversation, a message whose segment array holds exactly one `record` segment with an http(s) `data.url` is
-//! downloaded through `safe_fetch::fetch_voice` (public pinned addresses, at most two revalidated redirects, the
-//! `maxBytes` cap, SILK v3 magic; the body and header files go to `<data>/voice/transfer` and are removed after each
-//! hop; all hops together end within the download's share of the attempt, `HELPER_RESERVE` before the deadline),
-//! checked as whole SILK v3 framing (every packet holds at least one 20 ms frame, so a packet count above 50 a second
-//! proves a record longer than `maxSeconds` and refuses it) and posted as it is to the local transcription helper at
-//! `voiceTranscription.helper`, which must be a loopback IP origin (`HttpTranscriber::new`). The helper's text is
-//! cleaned (`clean`) and shown as `[语音转文字] <text>` in place of the message's `[语音]` label (`apply`), so it is
-//! stored and filtered by `model_view` like typed text; the activity log keeps `[语音]`. Anything else (not opted in,
-//! no helper, a failure, the deadline, the pause after a helper failure, another transcription running) leaves `[语音]`
-//! and the message goes on.
+//! A conversation opts in through `conversation.voiceTranscription` in the settings store (`true` / `false`),
+//! inheriting global `voiceTranscription.enabled` (default `false`) or legacy `voiceTranscription.conversations` in
+//! `config.json`. For such a conversation, a message whose segment array holds exactly one `record` segment with an
+//! http(s) `data.url` is downloaded through `safe_fetch::fetch_voice` (public pinned addresses, at most two revalidated
+//! redirects, the `maxBytes` cap, SILK v3 magic; the body and header files go to `<data>/voice/transfer` and are removed
+//! after each hop; all hops together end within the download's share of the attempt, `HELPER_RESERVE` before the
+//! deadline), checked as whole SILK v3 framing (every packet holds at least one 20 ms frame, so a packet count above 50
+//! a second proves a record longer than `maxSeconds` and refuses it) and posted as it is to the local transcription
+//! helper at `voiceTranscription.helper` (falling back to `dependencies.json` `"voice"`), which must be a loopback IP
+//! origin (`HttpTranscriber::new`). The helper's text is cleaned (`clean`) and shown as `[语音转文字] <text>` in place
+//! of the message's `[语音]` label (`apply`), so it is stored and filtered by `model_view` like typed text; the activity
+//! log keeps `[语音]`. Anything else (not opted in, no helper, a failure, the deadline, the pause after a helper
+//! failure, another transcription running) leaves `[语音]` and the message goes on.
 //!
 //! Each transcript is kept in `<data>/voice/transcripts.json` under its inbound key for a day, at most `KEEP_MAX`, so
 //! handling the same event again (a replay after a restart) never transcribes it twice. Audio bytes are never logged,
@@ -38,12 +39,10 @@ const PATH: &str = "/v1/transcribe";
 pub(crate) const MAX_TRANSCRIPT_CHARS: usize = 600;
 /// Most bytes of the helper's JSON answer.
 const REPLY_MAX_BYTES: usize = 16 * 1024;
-/// Most bytes of the helper's response head.
-const HEAD_MAX_BYTES: usize = 8 * 1024;
 /// After a helper failure or a missed deadline, no transcription starts for this long.
 const COOL: Duration = Duration::from_secs(60);
 /// How much longer than `timeoutMs` the caller waits for a transcription that overran its own deadline.
-const GRACE: Duration = Duration::from_millis(500);
+pub(crate) const GRACE: Duration = Duration::from_millis(500);
 /// The kept transcripts (data area; not top level, so state backups never take it).
 const STORE: &str = "voice/transcripts.json";
 /// Serializes the writes of `STORE`. Never replaced or unlinked.
@@ -64,8 +63,6 @@ const HELPER_RESERVE: Duration = Duration::from_secs(3);
 /// The helper is asked only when at least this much time is left; with less, a silent helper proves nothing and the
 /// attempt ends as `Failure::Deadline`.
 const HELPER_FLOOR: Duration = Duration::from_millis(250);
-/// The most bytes one write to the helper carries; the write timeout is reset to the time left before each.
-const WRITE_CHUNK: usize = 16 * 1024;
 
 /// The size and length limits of one record.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,13 +73,11 @@ pub(crate) struct Limits {
     pub(crate) max_seconds: u64,
 }
 
-/// What `voiceTranscription` in `config.json` sets. Every member is optional; without the section nothing is
-/// transcribed.
+/// What `voiceTranscription` in `config.json` / settings store configures. Every member is optional; without opt-in
+/// nothing is transcribed.
 pub(crate) struct Settings {
-    /// `conversations`: the conversation keys (`group:<id>`, `private:<id>`) whose voice is transcribed.
+    /// Legacy `conversations`: the conversation keys (`group:<id>`, `private:<id>`) whose voice is transcribed.
     conversations: Vec<String>,
-    /// `helper`: the helper's origin as written; `HttpTranscriber::new` accepts only a loopback IP origin.
-    helper: Option<String>,
     pub(crate) limits: Limits,
     /// `timeoutMs`: default 8000, clamped to 1000–20000. The whole attempt (download and helper) ends within it.
     pub(crate) timeout: Duration,
@@ -90,30 +85,55 @@ pub(crate) struct Settings {
 
 impl Settings {
     pub(crate) fn from_config(cfg: &Value) -> Self {
-        let section = cfg.get("voiceTranscription");
-        let number = |name: &str, default: u64, low: u64, high: u64| {
-            section.and_then(|s| s.get(name)).and_then(Value::as_u64).map_or(default, |n| n.clamp(low, high))
-        };
-        let conversations = section
-            .and_then(|s| s.get("conversations"))
+        let conversations = cfg
+            .pointer("/voiceTranscription/conversations")
             .and_then(Value::as_array)
             .map(|keys| keys.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
-        let helper = section.and_then(|s| s.get("helper")).and_then(Value::as_str).map(str::to_string);
         Self {
             conversations,
-            helper,
             limits: Limits {
-                max_bytes: number("maxBytes", 1_048_576, 65_536, 4_194_304) as usize,
-                max_seconds: number("maxSeconds", 60, 1, 60),
+                max_bytes: crate::settings::VOICE_STT_MAX_BYTES.integer(cfg) as usize,
+                max_seconds: crate::settings::VOICE_STT_MAX_SECONDS.integer(cfg) as u64,
             },
-            timeout: Duration::from_millis(number("timeoutMs", 8_000, 1_000, 20_000)),
+            timeout: Duration::from_millis(crate::settings::VOICE_STT_TIMEOUT_MS.integer(cfg) as u64),
         }
     }
 
     pub(crate) fn applies_to(&self, key: &str) -> bool {
-        self.conversations.iter().any(|k| k == key)
+        let Some(target) = crate::settings::canonical_conversation(key) else {
+            return false;
+        };
+        self.conversations
+            .iter()
+            .filter_map(|k| crate::settings::canonical_conversation(k))
+            .any(|k| k == target)
     }
+}
+
+/// Whether inbound voice transcription is enabled for `key`: checks per-conversation store override first
+/// (`conversation.voiceTranscription`), then global `voiceTranscription.enabled`, then legacy
+/// `voiceTranscription.conversations` (canonicalized via `canonical_conversation`).
+pub(crate) fn is_opted_in(context: &RuntimeContext, cfg: &Value, key: &str) -> bool {
+    if let Some(Value::Bool(v)) = crate::settings::conversation_value(
+        context,
+        key,
+        crate::settings::CONVERSATION_VOICE_TRANSCRIPTION.key,
+    ) {
+        return v;
+    }
+    if crate::settings::VOICE_STT_ENABLED.switch(cfg) {
+        return true;
+    }
+    Settings::from_config(cfg).applies_to(key)
+}
+
+/// Helper origin: overlaid `voiceTranscription.helper` (if non-empty), else `dependencies.json` `"voice"`.
+fn resolved_helper(context: &RuntimeContext, cfg: &Value) -> Option<String> {
+    crate::settings::VOICE_STT_HELPER
+        .text(cfg)
+        .filter(|origin| !origin.is_empty())
+        .or_else(|| context.dependency_url("voice").map(str::to_string))
 }
 
 /// Why a record has no transcript.
@@ -200,8 +220,7 @@ pub(crate) trait Transcriber {
 /// `200` with a `Content-Length` JSON object (at most `REPLY_MAX_BYTES`) whose string `text` is the transcript. Other
 /// members are ignored.
 pub(crate) struct HttpTranscriber {
-    address: std::net::SocketAddr,
-    authority: String,
+    url: String,
 }
 
 impl HttpTranscriber {
@@ -212,117 +231,100 @@ impl HttpTranscriber {
             return None;
         }
         let authority = origin.strip_prefix("http://")?;
-        let address: std::net::SocketAddr = authority.parse().ok()?;
-        Some(Self { address, authority: authority.to_string() })
+        let _: std::net::SocketAddr = authority.parse().ok()?;
+        Some(Self { url: format!("{origin}{PATH}") })
     }
 }
 
 impl Transcriber for HttpTranscriber {
     fn transcribe(&self, audio: &[u8], deadline: Instant) -> Result<String, Failure> {
         use std::io::Read;
-        let left = || remaining(deadline).ok_or(Failure::TimedOut);
-        let mut stream = std::net::TcpStream::connect_timeout(&self.address, left()?).map_err(io_failure)?;
-        let head = format!(
-            "POST {PATH} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.authority,
-            audio.len()
-        );
-        write_bounded(&mut stream, head.as_bytes(), deadline)?;
-        write_bounded(&mut stream, audio, deadline)?;
-        // Every read gets only the time left, so a peer that dribbles bytes cannot extend the deadline.
-        let mut response = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while !reply_complete(&response) {
-            stream.set_read_timeout(Some(left()?)).map_err(|_| Failure::Unreachable)?;
-            let read = stream.read(&mut chunk).map_err(io_failure)?;
-            if read == 0 {
-                break;
-            }
-            response.extend_from_slice(&chunk[..read]);
-            if response.len() > HEAD_MAX_BYTES + REPLY_MAX_BYTES {
-                return Err(Failure::InvalidReply);
-            }
-        }
-        parse_reply(&response)
-    }
-}
-
-/// Write all of `bytes` before `deadline`: in chunks of at most `WRITE_CHUNK`, each with the write timeout set to the
-/// time left, so a helper that reads slowly cannot extend the deadline by taking a little at a time. Spent time is
-/// `TimedOut`.
-fn write_bounded(stream: &mut std::net::TcpStream, bytes: &[u8], deadline: Instant) -> Result<(), Failure> {
-    use std::io::Write;
-    let mut sent = 0;
-    while sent < bytes.len() {
         let left = remaining(deadline).ok_or(Failure::TimedOut)?;
-        stream.set_write_timeout(Some(left)).map_err(|_| Failure::Unreachable)?;
-        let end = bytes.len().min(sent + WRITE_CHUNK);
-        match stream.write(&bytes[sent..end]) {
-            Ok(0) => return Err(Failure::Unreachable),
-            Ok(written) => sent += written,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(io_failure(error)),
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .http1_only()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .connect_timeout(left)
+            .timeout(left)
+            .build()
+            .map_err(|_| Failure::Unreachable)?;
+        let mut resp = client
+            .post(&self.url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(audio.to_vec())
+            .timeout(left)
+            .send()
+            .map_err(reqwest_failure)?;
+        if resp.status() != reqwest::StatusCode::OK {
+            return Err(Failure::Refused);
         }
+        if resp.headers().contains_key(reqwest::header::TRANSFER_ENCODING) {
+            return Err(Failure::InvalidReply);
+        }
+        let length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|len| *len <= REPLY_MAX_BYTES)
+            .ok_or(Failure::InvalidReply)?;
+        let mut body = Vec::with_capacity(length);
+        let mut chunk = [0u8; 4096];
+        while body.len() < length {
+            if remaining(deadline).is_none() {
+                return Err(Failure::TimedOut);
+            }
+            match resp.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    body.extend_from_slice(&chunk[..n]);
+                    if body.len() > REPLY_MAX_BYTES {
+                        return Err(Failure::InvalidReply);
+                    }
+                }
+                Err(error) => return Err(read_failure(error)),
+            }
+        }
+        if body.len() != length {
+            return Err(Failure::InvalidReply);
+        }
+        let value: Value = serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)?;
+        value.get("text").and_then(Value::as_str).map(str::to_string).ok_or(Failure::InvalidReply)
     }
-    Ok(())
 }
 
-/// A socket error as a failure: a timeout (Unix `WouldBlock`, Windows `TimedOut`) is `TimedOut`, anything else
-/// `Unreachable`.
-fn io_failure(error: std::io::Error) -> Failure {
-    match error.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Failure::TimedOut,
-        _ => Failure::Unreachable,
+fn reqwest_failure(error: reqwest::Error) -> Failure {
+    if error.is_timeout() {
+        Failure::TimedOut
+    } else if error.is_redirect() {
+        Failure::Refused
+    } else if error.is_decode() {
+        Failure::InvalidReply
+    } else {
+        Failure::Unreachable
+    }
+}
+
+fn read_failure(error: std::io::Error) -> Failure {
+    if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        || error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
+    {
+        Failure::TimedOut
+    } else {
+        Failure::InvalidReply
     }
 }
 
 /// The time left before `deadline`, `None` once it has passed.
 fn remaining(deadline: Instant) -> Option<Duration> {
     deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
-}
-
-fn head_end(response: &[u8]) -> Option<usize> {
-    response.windows(4).position(|window| window == b"\r\n\r\n")
-}
-
-/// Whether `response` holds a whole head and the `Content-Length` body it announces.
-fn reply_complete(response: &[u8]) -> bool {
-    let Some(end) = head_end(response) else { return false };
-    let head = String::from_utf8_lossy(&response[..end]);
-    let length = head.split("\r\n").skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim().eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok()).flatten()
-    });
-    length.is_some_and(|length| response.len() >= end + 4 + length)
-}
-
-/// The helper's answer: `HTTP/1.x 200`, a `Content-Length` of at most `REPLY_MAX_BYTES` (no transfer encoding) and a
-/// JSON object whose `text` is a string.
-fn parse_reply(response: &[u8]) -> Result<String, Failure> {
-    let end = head_end(response).ok_or(Failure::InvalidReply)?;
-    let head = std::str::from_utf8(&response[..end]).map_err(|_| Failure::InvalidReply)?;
-    let mut lines = head.split("\r\n");
-    let mut status = lines.next().unwrap_or("").split_whitespace();
-    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
-        return Err(Failure::InvalidReply);
-    }
-    if status.next() != Some("200") {
-        return Err(Failure::Refused);
-    }
-    let mut length = None;
-    for line in lines {
-        let (name, value) = line.split_once(':').ok_or(Failure::InvalidReply)?;
-        if name.trim().eq_ignore_ascii_case("transfer-encoding") {
-            return Err(Failure::InvalidReply);
-        }
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            length = Some(value.trim().parse::<usize>().map_err(|_| Failure::InvalidReply)?);
-        }
-    }
-    let length = length.filter(|length| *length <= REPLY_MAX_BYTES).ok_or(Failure::InvalidReply)?;
-    let body = response.get(end + 4..end + 4 + length).ok_or(Failure::InvalidReply)?;
-    let value: Value = serde_json::from_slice(body).map_err(|_| Failure::InvalidReply)?;
-    value.get("text").and_then(Value::as_str).map(str::to_string).ok_or(Failure::InvalidReply)
 }
 
 /// The `data.url` of the message's voice record, when the message is a segment array holding exactly one `record`
@@ -680,6 +682,35 @@ fn settle(context: &RuntimeContext, cfg: &Value, outcome: Result<(), Failure>) {
     }
 }
 
+/// Result of synchronous preflight before deciding whether to offload transcription off the hub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Preflight {
+    NotApplicable,
+    Cached(String),
+    Pending { timeout: Duration },
+}
+
+/// Synchronous preflight before deciding whether to offload transcription off the hub:
+/// `NotApplicable` for non-opted-in conversations or non-voice messages, `Cached(label)` for a
+/// valid stored transcript, and `Pending { timeout }` when the record needs transcription.
+pub(crate) fn preflight(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    inbound_key: &str,
+    message: &Value,
+) -> Preflight {
+    if !is_opted_in(context, cfg, key) || record_url(message).is_none() {
+        return Preflight::NotApplicable;
+    }
+    if let Some(text) = cached(context, inbound_key, crate::parity_clock::now_ms()) {
+        return Preflight::Cached(label(&text));
+    }
+    Preflight::Pending {
+        timeout: Settings::from_config(cfg).timeout,
+    }
+}
+
 /// `[语音转文字] <transcript>` for `message`'s voice record, or `None` to keep `[语音]`: the conversation `key` is not
 /// opted in, the message is not one voice record, or the transcription failed, was skipped or missed its deadline.
 /// A transcript kept for `inbound_key` is used without asking the helper. Waits at most `timeoutMs` plus `GRACE`; the
@@ -693,14 +724,14 @@ pub(crate) async fn for_message(
 ) -> Option<String> {
     let root = context.runtime_root().to_path_buf();
     let settings = Settings::from_config(cfg);
-    if !settings.applies_to(key) {
+    if !is_opted_in(context, cfg, key) {
         return None;
     }
     let url = record_url(message)?;
     if let Some(text) = cached(context, inbound_key, crate::parity_clock::now_ms()) {
         return Some(label(&text));
     }
-    let Some(engine) = settings.helper.as_deref().and_then(HttpTranscriber::new) else {
+    let Some(engine) = resolved_helper(context, cfg).as_deref().and_then(HttpTranscriber::new) else {
         settle(context, cfg, Err(Failure::NotConfigured));
         return None;
     };

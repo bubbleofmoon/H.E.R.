@@ -540,6 +540,7 @@ describe('SettingField label association, inline validation, and default preview
       makeSettingItem({ key: 'k.routes', label: '路由链项', kind: { type: 'route list' }, value: [] }),
       makeSettingItem({ key: 'k.pw', label: '密钥项', kind: { type: 'password' } }),
       makeSettingItem({ key: 'k.ep', label: '端点项', kind: { type: 'model endpoint' }, value: null }),
+      makeSettingItem({ key: 'k.loopback', label: '回环来源项', kind: { type: 'loopback origin', maxChars: 2048 }, value: null }),
       makeSettingItem({ key: 'k.int', label: '整数项', kind: { type: 'integer', min: 1, max: 64 }, value: 8 }),
       makeSettingItem({
         key: 'k.choice',
@@ -643,6 +644,26 @@ describe('SettingField label association, inline validation, and default preview
     fireEvent.change(epInput, { target: { value: 'http://example.com/v1' } });
     expect(epInput).toHaveAttribute('aria-invalid', 'true');
     expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    // Loopback origin check (shared across STT and TTS endpoints)
+    const loopbackSetting = makeSettingItem({
+      key: 'socialV2.voice.tts.endpoint',
+      label: '本地语音合成服务地址',
+      kind: { type: 'loopback origin', maxChars: 2048 },
+      value: null,
+      default: null,
+    });
+    rerender(<StatefulSettingField setting={loopbackSetting} />);
+    const loopbackInput = screen.getByLabelText('本地语音合成服务地址') as HTMLInputElement;
+    expect(loopbackInput.placeholder).toBe('http://127.0.0.1:9000');
+    fireEvent.change(loopbackInput, { target: { value: 'http://localhost:9000' } });
+    expect(loopbackInput).toHaveAttribute('aria-invalid', 'true');
+    const loopbackAlert = screen.getByRole('alert');
+    expect(loopbackAlert.textContent).toContain('本地服务地址');
+    expect(loopbackAlert.textContent).not.toContain('转写');
+    fireEvent.change(loopbackInput, { target: { value: 'http://127.0.0.1:9000' } });
+    expect(loopbackInput).not.toHaveAttribute('aria-invalid');
+    expect(screen.queryByRole('alert')).toBeNull();
 
     // Conversation list check
     const convSetting = makeSettingItem({

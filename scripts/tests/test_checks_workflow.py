@@ -98,6 +98,9 @@ class PathClassification(unittest.TestCase):
             "her/tests/fixtures/release-signing/README.md",
             "her-memory/src/lib.md",
             "her-memory/tests/README.md",
+            "her-voice/src/lib.md",
+            "her-voice/tests/README.md",
+            "her-voice/vendor/silk/README.md",
             "her-ui/README.md",
             "her\\src\\lib.md",
             ".github/workflows/checks.yml",
@@ -276,6 +279,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertNotIn("set +e", lint)
         self.assertIn("cargo fmt --all --check", lint)
         self.assertIn("cargo clippy --workspace --all-targets", lint)
+        self.assertIn("lint_crate her-voice", lint)
         self.assertIn("-- -D warnings", lint)
 
         for job in ("tests", "tests-windows"):
@@ -330,6 +334,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn('python -I scripts/ci/install-cargo-audit.py "$RUNNER_TEMP/her-cargo-audit"', audit_step)
         self.assertIn("audit --file her/Cargo.lock", audit_step)
         self.assertIn("audit --file her-memory/Cargo.lock", audit_step)
+        self.assertIn("audit --file her-voice/Cargo.lock", audit_step)
         self.assertNotIn("--deny", audit_step)
         self.assertNotIn("--config", audit_step)
 

@@ -557,6 +557,11 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
     ),
     (
         "POST",
+        "/api/socialV2/say-voice",
+        RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
+    ),
+    (
+        "POST",
         "/api/voice/send",
         RoutePolicy::console_or_agent(KeyPreflight::SessionKey),
     ),
@@ -2618,6 +2623,7 @@ mod tests {
         ));
         for path in [
             "/api/socialV2/send-voice",
+            "/api/socialV2/say-voice",
             "/api/voice/send",
             "/api/send/voice",
         ] {

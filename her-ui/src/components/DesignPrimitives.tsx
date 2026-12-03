@@ -27,7 +27,7 @@ function fieldSurfaceClasses(
     ? 'border-danger-fg focus-visible:border-danger-fg focus-visible:ring-2 focus-visible:ring-danger-fg/25'
     : 'border-strong focus-visible:border-accent-fg focus-visible:ring-2 focus-visible:ring-accent-fg/25';
   const fontClass = mono ? 'font-mono ' : '';
-  return `w-full rounded-md border bg-surface ${textSizeClass} text-fg placeholder:text-fg-muted shadow-control transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${fontClass}${borderAndFocus}`;
+  return `w-full rounded-md border bg-surface ${textSizeClass} text-fg placeholder:text-fg-muted shadow-control transition-[color,background-color,border-color] disabled:cursor-not-allowed disabled:opacity-50 ${fontClass}${borderAndFocus}`;
 }
 
 const CALLOUT_TONES: Record<

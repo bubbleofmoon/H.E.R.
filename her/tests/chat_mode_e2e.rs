@@ -2784,3 +2784,383 @@ fn hf123_fake_model_old_send_wait_mark_read_loop_ends_within_four_calls() {
     );
     assert_eq!(rig.gateway_calls("send_group_msg"), 1);
 }
+
+fn t249_silk_bytes(packets: usize) -> Vec<u8> {
+    let mut bytes = vec![0x02];
+    bytes.extend_from_slice(b"#!SILK_V3");
+    for index in 0..packets {
+        bytes.extend_from_slice(&3i16.to_le_bytes());
+        bytes.extend_from_slice(&[0xA5, (index % 251) as u8, 0x5A]);
+    }
+    bytes
+}
+
+#[cfg(unix)]
+fn install_t249_fake_curl(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin_dir = root.join("fake-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(root.join("voice-fixture.silk"), t249_silk_bytes(20)).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncat >/dev/null\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\ncat \"{}\"\n",
+        root.join("voice-fixture.silk").display()
+    );
+    let exe = bin_dir.join("curl");
+    fs::write(&exe, script).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    exe
+}
+
+#[cfg(windows)]
+fn install_t249_fake_curl(root: &Path) -> PathBuf {
+    let bin_dir = root.join("fake-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let silk_path = root.join("voice-fixture.silk");
+    fs::write(&silk_path, t249_silk_bytes(20)).unwrap();
+    let source = bin_dir.join("curl.cs");
+    let escaped_silk = silk_path.display().to_string().replace('\\', "\\\\");
+    fs::write(
+        &source,
+        format!(
+            r#"using System; using System.IO;
+class Curl {{ static int Main(string[] args) {{
+  Console.In.ReadToEnd();
+  byte[] head = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\n\r\n");
+  byte[] body = File.ReadAllBytes("{escaped_silk}");
+  using (var stdout = Console.OpenStandardOutput()) {{
+    stdout.Write(head, 0, head.Length);
+    stdout.Write(body, 0, body.Length);
+  }}
+  return 0;
+}} }}"#
+        ),
+    )
+    .unwrap();
+    let compiler = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows root"))
+        .join("Microsoft.NET/Framework64/v4.0.30319/csc.exe");
+    let mut command = Command::new(compiler);
+    command
+        .current_dir(&bin_dir)
+        .args(["/nologo", "/target:exe", "/out:curl.exe", "curl.cs"]);
+    hide_window(&mut command);
+    let output = command.output().expect("compile fake curl");
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    bin_dir.join("curl.exe")
+}
+
+struct T249FakeStt {
+    origin: String,
+    calls: Arc<AtomicUsize>,
+    fail: Arc<AtomicBool>,
+    reply_text: Arc<Mutex<String>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for T249FakeStt {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn start_t249_stt(initial_text: &str) -> T249FakeStt {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind stt");
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fail = Arc::new(AtomicBool::new(false));
+    let reply_text = Arc::new(Mutex::new(initial_text.to_string()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (calls_bg, fail_bg, text_bg, stop_bg) = (
+        calls.clone(),
+        fail.clone(),
+        reply_text.clone(),
+        stop.clone(),
+    );
+    thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_bg.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            if read_request(&mut stream).is_some() {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                if fail_bg.load(Ordering::SeqCst) {
+                    let body = "error";
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let body = json!({"text": lock(&text_bg).clone()}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        }
+    });
+    T249FakeStt {
+        origin,
+        calls,
+        fail,
+        reply_text,
+        stop,
+    }
+}
+
+fn start_t249_candidate(rig: &mut Rig, fake_curl: &Path) {
+    let log = |name: &str| {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(rig.root.join(name))
+            .unwrap()
+    };
+    let out_before = fs::read_to_string(rig.root.join("candidate-out.log"))
+        .unwrap_or_default()
+        .matches("connected")
+        .count();
+    let ambient = rig.root.join("ambient");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_her"));
+    command
+        .arg("--runtime-root")
+        .arg(&rig.root)
+        .arg("--live")
+        .arg("--live-groups")
+        .arg(LIVE_GROUPS)
+        .arg("--console-port")
+        .arg(rig.console_port.to_string())
+        .env_remove("HER_RUNTIME_ROOT")
+        .env("TZ", "UTC")
+        .env("HOME", &ambient)
+        .env("USERPROFILE", &ambient)
+        .env("APPDATA", ambient.join("Roaming"))
+        .env("LOCALAPPDATA", ambient.join("Local"))
+        .env("HER_TEST_FAKE_CURL", fake_curl)
+        .stdout(Stdio::from(log("candidate-out.log")))
+        .stderr(Stdio::from(log("candidate-err.log")));
+    seed_reserved_fixture(&mut command, &rig.root);
+    hide_window(&mut command);
+    rig.candidate = Some(command.spawn().expect("spawn candidate"));
+    assert!(
+        wait_for(LONG, || {
+            fs::read_to_string(rig.root.join("candidate-out.log"))
+                .unwrap_or_default()
+                .matches("connected")
+                .count()
+                > out_before
+        }),
+        "bridge never connected"
+    );
+}
+
+fn voice_seg(url: &str) -> Value {
+    json!({"type": "record", "data": {"file": "v.amr", "url": url}})
+}
+
+#[test]
+fn t249_e2e_chat_and_closed_agent_voice_transcription_opt_in_opt_out_and_silent_activity() {
+    let stt = start_t249_stt("<|zh|>你好世界 SECRET249E2E");
+    let mut rig = Rig::new(
+        "t249-e2e-modes",
+        Seed {
+            config: json!({
+                "allow": {"groups": [GROUP_ID, 420043], "private": [OWNER, STRANGER]},
+                "voiceTranscription": {"helper": stt.origin, "timeoutMs": 5000},
+                "socialV2": {"context": {"stripFromModelText": ["SECRET249E2E"]}}
+            }),
+            ..Seed::default()
+        },
+    );
+    let fake_curl = install_t249_fake_curl(&rig.root);
+    start_t249_candidate(&mut rig, &fake_curl);
+
+    // Opt in group:420042 via settings store; leave group:420043 opted out.
+    let (status, body) = rig.console(
+        "POST",
+        "/api/settings/conversation/set",
+        Some(&json!({"conversation": GROUP_KEY, "setting": "conversation.voiceTranscription", "value": true})),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    rig.push(group_event(
+        24910,
+        1001,
+        "tester",
+        "",
+        vec![voice_seg("http://8.8.8.8/v-24910.amr")],
+    ));
+    rig.wait_texts(GROUP_KEY, 2);
+    let prompts = rig.wait_prompts(1);
+    assert_eq!(
+        body_of(&prompts[0].text),
+        "tester：[语音转文字] 你好世界 【已隐藏】",
+        "opted-in chat mode voice must reach harness prompt filtered by model_view"
+    );
+    let activity = fs::read_to_string(rig.root.join("data/qq-activity.log")).unwrap_or_default();
+    assert!(
+        activity.contains("[语音]") && !activity.contains("你好世界"),
+        "{activity}"
+    );
+
+    // Opted-out conversation keeps [语音] and never calls the helper.
+    rig.push(json!({
+        "time": now_ms() / 1000, "self_id": SELF_ID, "post_type": "message", "message_type": "group",
+        "sub_type": "normal", "message_id": 24911, "group_id": 420043, "user_id": 1001,
+        "sender": {"user_id": 1001, "nickname": "tester", "card": ""},
+        "message": [voice_seg("http://8.8.8.8/v-24911.amr")], "raw_message": "x", "font": 0
+    }));
+    let prompts = rig.wait_prompts(2);
+    assert_eq!(body_of(&prompts[1].text), "tester：[语音]");
+    assert_eq!(stt.calls.load(Ordering::SeqCst), 1);
+
+    // Silent-mode member voice logs [语音] in qq-activity.log without leaking transcript.
+    says(&rig, OWNER_KEY, OWNER, "owner", "/silent");
+    rig.wait_texts(OWNER_KEY, 1);
+    *lock(&stt.reply_text) = "静默模式秘密内容".to_string();
+    rig.push(group_event(
+        24912,
+        1001,
+        "tester",
+        "",
+        vec![voice_seg("http://8.8.8.8/v-24912.amr")],
+    ));
+    assert!(wait_for(LONG, || {
+        fs::read_to_string(rig.root.join("data/qq-activity.log"))
+            .unwrap_or_default()
+            .contains("（静默模式）群友 1001：[语音]")
+    }));
+    let activity = fs::read_to_string(rig.root.join("data/qq-activity.log")).unwrap_or_default();
+    assert!(!activity.contains("静默模式秘密内容"), "{activity}");
+
+    // Switch to closed-agent, opt in owner private chat, verify voice transcript reaches prompt.
+    let (status, body) = rig.console("POST", "/api/mode", Some(&json!({"mode": "closed-agent"})));
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = rig.console(
+        "POST",
+        "/api/settings/conversation/set",
+        Some(&json!({"conversation": OWNER_KEY, "setting": "conversation.voiceTranscription", "value": true})),
+    );
+    assert_eq!(status, 200, "{body}");
+    *lock(&stt.reply_text) = "私聊语音日程".to_string();
+    rig.push(private_event(
+        24913,
+        OWNER,
+        "owner",
+        vec![voice_seg("http://8.8.8.8/v-24913.amr")],
+    ));
+    rig.wait_texts(OWNER_KEY, 3);
+    let prompts = rig.wait_prompts(3);
+    assert_eq!(
+        body_of(&prompts[2].text),
+        "【管理员】[语音转文字] 私聊语音日程",
+        "opted-in closed-agent voice must reach harness prompt"
+    );
+}
+
+#[test]
+fn t249_e2e_voice_helper_failure_falls_back_and_replay_uses_persisted_transcript() {
+    let stt = start_t249_stt("第一条可重放语音");
+    let mut rig = Rig::new(
+        "t249-e2e-replay",
+        Seed {
+            config: json!({
+                "voiceTranscription": {"helper": stt.origin, "timeoutMs": 5000}
+            }),
+            ..Seed::default()
+        },
+    );
+    let fake_curl = install_t249_fake_curl(&rig.root);
+    start_t249_candidate(&mut rig, &fake_curl);
+
+    let (status, body) = rig.console(
+        "POST",
+        "/api/settings/conversation/set",
+        Some(&json!({"conversation": GROUP_KEY, "setting": "conversation.voiceTranscription", "value": true})),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // First voice message transcribes, settles, and persists in data/voice/transcripts.json.
+    rig.push(group_event(
+        24920,
+        1001,
+        "tester",
+        "",
+        vec![voice_seg("http://8.8.8.8/v-24920.amr")],
+    ));
+    rig.wait_texts(GROUP_KEY, 2);
+    let prompts = rig.wait_prompts(1);
+    assert_eq!(
+        body_of(&prompts[0].text),
+        "tester：[语音转文字] 第一条可重放语音"
+    );
+    assert_eq!(stt.calls.load(Ordering::SeqCst), 1);
+
+    // Next message with failing helper falls back cleanly to [语音] without blocking the turn.
+    stt.fail.store(true, Ordering::SeqCst);
+    rig.push(group_event(
+        24921,
+        1001,
+        "tester",
+        "",
+        vec![voice_seg("http://8.8.8.8/v-24921.amr")],
+    ));
+    rig.wait_texts(GROUP_KEY, 4);
+    let prompts = rig.wait_prompts(2);
+    assert_eq!(body_of(&prompts[1].text), "tester：[语音]");
+    assert_eq!(stt.calls.load(Ordering::SeqCst), 2);
+    assert!(wait_for(LONG, || {
+        let Ok(db) = rusqlite::Connection::open_with_flags(
+            rig.root.join("data/inbound.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return false;
+        };
+        db.query_row(
+            "SELECT stage FROM inbound_events WHERE event_key = ?1",
+            [format!("{GROUP_KEY}|message:24920")],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .as_deref()
+            == Some("handled")
+    }));
+
+    // Stop candidate, mark 24920 back to `received` to simulate a pre-settlement restart replay,
+    // keep helper failing, and restart candidate: replay must use transcripts.json without calling helper.
+    if let Some(mut c) = rig.candidate.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    {
+        let db = rusqlite::Connection::open(rig.root.join("data/inbound.db")).unwrap();
+        let changed = db
+            .execute(
+                "UPDATE inbound_events SET stage = 'received' WHERE event_key = ?1",
+                [format!("{GROUP_KEY}|message:24920")],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    start_t249_candidate(&mut rig, &fake_curl);
+    rig.wait_texts(GROUP_KEY, 6);
+    let prompts = rig.wait_prompts(3);
+    assert_eq!(
+        body_of(&prompts[2].text),
+        "tester：[语音转文字] 第一条可重放语音",
+        "replayed voice event must use cached transcript"
+    );
+    assert_eq!(
+        stt.calls.load(Ordering::SeqCst),
+        2,
+        "replay must not re-call the STT helper"
+    );
+}

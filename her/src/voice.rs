@@ -424,13 +424,13 @@ fn number_of(value: Option<&Value>) -> f64 {
 }
 
 /// `probeAudio`: ffprobe's JSON goes through a temporary file (restricted sandboxes forbid pipes).
-pub fn probe_audio(file: &Path, ffprobe: &str, tmp_dir: Option<&Path>) -> Result<ProbeOk, String> {
+fn probe_audio_inner(file: &Path, ffprobe: &str, tmp_dir: Option<&Path>) -> Result<ProbeOk, (bool, String)> {
     let mut dirs: Vec<PathBuf> = tmp_dir.map(Path::to_path_buf).into_iter().collect();
     dirs.push(std::env::temp_dir().join("voice-probe"));
     let dir = dirs
         .into_iter()
         .find(|d| std::fs::create_dir_all(d).is_ok() && std::fs::metadata(d).map(|m| !m.permissions().readonly()).unwrap_or(false))
-        .ok_or_else(|| "找不到可写入 ffprobe 输出的临时目录".to_string())?;
+        .ok_or_else(|| (false, "找不到可写入 ffprobe 输出的临时目录".to_string()))?;
     let out_file = dir.join(format!("p-{}.json", unique_suffix()));
     let args: Vec<String> = [
         "-v", "error", "-show_entries", "format=duration,format_name", "-show_entries",
@@ -442,28 +442,28 @@ pub fn probe_audio(file: &Path, ffprobe: &str, tmp_dir: Option<&Path>) -> Result
     .collect();
     let result = (|| {
         let code = match run_tool(ffprobe, &args, PROBE_TIMEOUT) {
-            Run::SpawnFailed(error) => return Err(format!("ffprobe 不可用：{}", io_reason(ffprobe, &error))),
-            Run::TimedOut => return Err("ffprobe 超时".to_string()),
+            Run::SpawnFailed(error) => return Err((true, format!("ffprobe 不可用：{}", io_reason(ffprobe, &error)))),
+            Run::TimedOut => return Err((false, "ffprobe 超时".to_string())),
             Run::Exit(code) => code.map(|c| c.to_string()).unwrap_or_else(|| "null".into()),
         };
         if code != "0" {
-            return Err(format!("ffprobe 执行失败（退出码 {code}）"));
+            return Err((false, format!("ffprobe 执行失败（退出码 {code}）")));
         }
         let raw = std::fs::read_to_string(&out_file)
-            .map_err(|error| format!("ffprobe 未生成输出文件（退出码 {code}，{error}）"))?;
+            .map_err(|error| (false, format!("ffprobe 未生成输出文件（退出码 {code}，{error}）")))?;
         if raw.trim().is_empty() {
-            return Err(format!("ffprobe 结果为空（退出码 {code}）"));
+            return Err((false, format!("ffprobe 结果为空（退出码 {code}）")));
         }
-        let json: Value = serde_json::from_str(&raw).map_err(|error| format!("ffprobe 输出解析失败：{error}"))?;
+        let json: Value = serde_json::from_str(&raw).map_err(|error| (false, format!("ffprobe 输出解析失败：{error}")))?;
         let duration = json.pointer("/format/duration").filter(|v| !v.is_null())
-            .ok_or_else(|| "ffprobe 缺少时长元数据（format.duration）".to_string())?;
+            .ok_or_else(|| (false, "ffprobe 缺少时长元数据（format.duration）".to_string()))?;
         let duration = match duration {
             Value::Number(n) => n.as_f64(),
             Value::String(s) => s.trim().parse::<f64>().ok(),
             _ => None,
         }
         .filter(|n| n.is_finite() && *n > 0.0)
-        .ok_or_else(|| "ffprobe 时长元数据无效（需为有限正数）".to_string())?;
+        .ok_or_else(|| (false, "ffprobe 时长元数据无效（需为有限正数）".to_string()))?;
         let audio = json
             .get("streams")
             .and_then(Value::as_array)
@@ -478,6 +478,98 @@ pub fn probe_audio(file: &Path, ffprobe: &str, tmp_dir: Option<&Path>) -> Result
     })();
     let _ = std::fs::remove_file(&out_file);
     result
+}
+
+/// Pure-Rust PCM WAV duration probe used only when `ffprobe` cannot be spawned.
+pub fn probe_wav_pcm(file: &Path) -> Option<ProbeOk> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut input = std::fs::File::open(file).ok()?;
+    let file_len = input.metadata().ok()?.len();
+    if file_len < 12 {
+        return None;
+    }
+    let mut riff = [0u8; 12];
+    input.read_exact(&mut riff).ok()?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return None;
+    }
+    let riff_size = u32::from_le_bytes([riff[4], riff[5], riff[6], riff[7]]) as u64;
+    if riff_size < 4 {
+        return None;
+    }
+    let riff_end = 8u64.checked_add(riff_size)?;
+    if riff_end > file_len {
+        return None;
+    }
+    let mut pos = 12u64;
+    let mut fmt: Option<(u16, u32, u32, u16)> = None;
+    let mut data_bytes: Option<u64> = None;
+    while pos + 8 <= riff_end {
+        let mut header = [0u8; 8];
+        input.read_exact(&mut header).ok()?;
+        let chunk_id = [header[0], header[1], header[2], header[3]];
+        let chunk_size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as u64;
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(chunk_size)?;
+        if data_end > riff_end {
+            return None;
+        }
+        if &chunk_id == b"fmt " {
+            if fmt.is_some() || chunk_size < 16 {
+                return None;
+            }
+            let mut body = [0u8; 16];
+            input.read_exact(&mut body).ok()?;
+            let audio_format = u16::from_le_bytes([body[0], body[1]]);
+            let channels = u16::from_le_bytes([body[2], body[3]]);
+            let sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            let byte_rate = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
+            let bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
+            if audio_format != 1 || !(1..=8).contains(&channels) || sample_rate == 0 || byte_rate == 0 {
+                return None;
+            }
+            fmt = Some((channels, sample_rate, byte_rate, bits_per_sample));
+            if chunk_size > 16 {
+                input.seek(SeekFrom::Start(data_end)).ok()?;
+            }
+        } else if &chunk_id == b"data" {
+            if data_bytes.is_some() {
+                return None;
+            }
+            data_bytes = Some(chunk_size);
+            input.seek(SeekFrom::Start(data_end)).ok()?;
+        } else {
+            input.seek(SeekFrom::Start(data_end)).ok()?;
+        }
+        let pad = chunk_size % 2;
+        let next = data_end.checked_add(pad)?;
+        if next > riff_end {
+            break;
+        }
+        if pad == 1 {
+            input.seek(SeekFrom::Start(next)).ok()?;
+        }
+        pos = next;
+    }
+    let (channels, sample_rate, byte_rate, bits_per_sample) = fmt?;
+    let data_len = data_bytes.filter(|&n| n > 0)?;
+    let duration = data_len as f64 / byte_rate as f64;
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let codec = match bits_per_sample {
+        8 => "pcm_u8",
+        16 => "pcm_s16le",
+        24 => "pcm_s24le",
+        32 => "pcm_s32le",
+        _ => "pcm",
+    };
+    Some(ProbeOk {
+        duration,
+        codec: codec.into(),
+        sample_rate: sample_rate as f64,
+        channels: channels as f64,
+    })
 }
 
 pub fn ffprobe_path() -> String {
@@ -560,10 +652,15 @@ pub fn inspect_audio(file: &Path, max_bytes: u64, max_seconds: f64, ffprobe: &st
     }
     let lower_ext = extname(&name).to_lowercase();
     let is_silk = lower_ext == ".silk" || lower_ext == ".slk";
+    let is_wav = lower_ext == ".wav";
     let probe = if is_silk {
         probe_silk(file)
     } else {
-        probe_audio(file, ffprobe, None)
+        match probe_audio_inner(file, ffprobe, None) {
+            Ok(probe) => Ok(probe),
+            Err((true, reason)) if is_wav => probe_wav_pcm(file).ok_or(reason),
+            Err((_, reason)) => Err(reason),
+        }
     };
     let probe = match probe {
         Ok(probe) => probe,
@@ -961,5 +1058,87 @@ mod tests {
         let mut names: Vec<&str> = expected.iter().rev().copied().collect();
         names.sort_by(|a, b| compare_names(a, b));
         assert_eq!(names, expected);
+    }
+
+    fn pcm_wav(sample_rate: u32, channels: u16, bits_per_sample: u16, audio_format: u16, data_bytes: usize, extra_junk: bool) -> Vec<u8> {
+        let byte_rate = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
+        let block_align = channels * (bits_per_sample / 8);
+        let junk_len = if extra_junk { 6usize } else { 0usize };
+        let junk_chunk = if extra_junk { 8 + junk_len } else { 0 };
+        let riff_size = 4 + junk_chunk + 24 + 8 + data_bytes;
+        let mut out = Vec::with_capacity(8 + riff_size);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(riff_size as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        if extra_junk {
+            out.extend_from_slice(b"JUNK");
+            out.extend_from_slice(&(junk_len as u32).to_le_bytes());
+            out.extend_from_slice(&[0u8; 6]);
+        }
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&audio_format.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+        out.resize(out.len() + data_bytes, 0);
+        out
+    }
+
+    #[test]
+    fn wav_pcm_fallback_proves_duration_only_when_ffprobe_cannot_spawn() {
+        let dir = crate::install_root::development_root(std::env::temp_dir().join(format!("voice-wav-{}", unique_suffix())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_wav = dir.join("ok.wav");
+        // 16 kHz, 1 channel, 16-bit PCM => 32000 bytes/sec => 16000 bytes = 0.5 s
+        std::fs::write(&valid_wav, pcm_wav(16_000, 1, 16, 1, 16_000, true)).unwrap();
+
+        let info = inspect_audio(&valid_wav, 1_000_000, 60.0, "missing-ffprobe-binary-193");
+        assert!(info.ok, "valid PCM .wav should inspect ok when ffprobe cannot spawn: {:?}", info.error);
+        assert_eq!(info.duration, Some(0.5));
+        assert_eq!(info.sample_rate, 16_000.0);
+        assert_eq!(info.channels, 1.0);
+        assert_eq!(info.codec, "pcm_s16le");
+
+        // Duration limit still enforced on WAV fallback.
+        let too_long = inspect_audio(&valid_wav, 1_000_000, 0.25, "missing-ffprobe-binary-193");
+        assert!(!too_long.ok);
+        assert!(too_long.error.as_deref().unwrap_or("").contains("超过上限"));
+
+        // Non-PCM (IEEE float = 3), zero-data, invalid header, and non-.wav extensions fail closed.
+        let float_wav = dir.join("float.wav");
+        std::fs::write(&float_wav, pcm_wav(16_000, 1, 32, 3, 16_000, false)).unwrap();
+        assert!(probe_wav_pcm(&float_wav).is_none());
+        assert!(!inspect_audio(&float_wav, 1_000_000, 60.0, "missing-ffprobe-binary-193").ok);
+
+        let empty_data_wav = dir.join("empty-data.wav");
+        std::fs::write(&empty_data_wav, pcm_wav(16_000, 1, 16, 1, 0, false)).unwrap();
+        assert!(probe_wav_pcm(&empty_data_wav).is_none());
+        assert!(!inspect_audio(&empty_data_wav, 1_000_000, 60.0, "missing-ffprobe-binary-193").ok);
+
+        let corrupt_wav = dir.join("corrupt.wav");
+        std::fs::write(&corrupt_wav, b"RIFF\x10\x00\x00\x00WAVEfmt ").unwrap();
+        assert!(probe_wav_pcm(&corrupt_wav).is_none());
+        assert!(!inspect_audio(&corrupt_wav, 1_000_000, 60.0, "missing-ffprobe-binary-193").ok);
+
+        let disguised_mp3 = dir.join("wav-bytes.mp3");
+        std::fs::write(&disguised_mp3, pcm_wav(16_000, 1, 16, 1, 16_000, false)).unwrap();
+        assert!(!inspect_audio(&disguised_mp3, 1_000_000, 60.0, "missing-ffprobe-binary-193").ok);
+
+        // When a binary DOES spawn and exits non-zero (not SpawnFailed), never fall back.
+        let mut cmd_probe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        if let Some(stripped) = cmd_probe.strip_prefix(r"\\?\") {
+            cmd_probe = stripped.to_string();
+        }
+        // Running a non-existent sub-test / unknown flag on the test binary returns non-zero exit (not SpawnFailed).
+        let spawned_fail = inspect_audio(&valid_wav, 1_000_000, 60.0, &cmd_probe);
+        assert!(!spawned_fail.ok, "non-zero ffprobe exit must not fall back to probe_wav_pcm");
+        assert!(spawned_fail.error.as_deref().unwrap_or("").contains("ffprobe 执行失败"), "{:?}", spawned_fail.error);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

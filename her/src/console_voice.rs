@@ -11,9 +11,13 @@
 use super::*;
 use crate::settings::{
     VOICE_AUTO_READBACK, VOICE_ENABLED, VOICE_MAX_BYTES, VOICE_MAX_HOUR, VOICE_MAX_MINUTE, VOICE_MAX_SECONDS,
+    VOICE_TTS_ENDPOINT, VOICE_TTS_MAX_CHARS, VOICE_TTS_PROMPT_LANG, VOICE_TTS_PROMPT_TEXT,
+    VOICE_TTS_REF_AUDIO, VOICE_TTS_TEXT_LANG, VOICE_TTS_TIMEOUT_MS,
 };
 use crate::voice::{self, AudioOptions, Loudness};
+use crate::voice_tts::{GptSoVitsClient, SynthesizeRequest, Synthesizer, TempWav, TtsFailure};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const OPERATOR_SCOPE: &str = "operator:cli";
 const NOT_FROM_LIBRARY: &str = "此处谢绝远端网址或编码串输入，仅受理本地语音曲库里的文件名";
@@ -768,51 +772,84 @@ pub(super) fn operator_send(
     (200, out)
 }
 
-/// `POST /api/socialV2/send-voice` (AI channel: reserved2, agent token, its own conversation only).
-pub(super) fn ai_send(context: &RuntimeContext, cfg: &Value, headers: &HashMap<String, String>, body: &str) -> (u16, Value) {
-    let b = parse_body(body);
+struct AiVoiceAdmission {
+    key: String,
+    storage_key: String,
+    kind: String,
+    id_s: String,
+    token: String,
+    vc: VoiceCfg,
+}
+
+fn admit_ai_voice(
+    context: &RuntimeContext,
+    cfg: &Value,
+    headers: &HashMap<String, String>,
+    b: &Value,
+) -> Result<AiVoiceAdmission, (u16, Value)> {
     let token = {
         let from_body = b.get("token").filter(|v| !v.is_null()).map(social_policy_js_string);
         from_body.or_else(|| headers.get("x-agent-token").cloned()).unwrap_or_default().trim().to_string()
     };
-    let key = first_member(&b, &["key", "target"]).trim().to_string();
+    let key = first_member(b, &["key", "target"]).trim().to_string();
     let vc = voice_cfg(cfg);
     if !vc.enabled {
-        return err(403, "语音功能已关闭");
+        return Err(err(403, "语音功能已关闭"));
     }
     if key.is_empty() {
-        return err(400, "请求体缺少会话标识（须按群组或私聊规范写明）");
+        return Err(err(400, "请求体缺少会话标识（须按群组或私聊规范写明）"));
     }
     match current_mode_for(context) {
         Ok(crate::config::Mode::Reserved2) => {}
-        Ok(_) => return err(403, "仅在 reserved2 模式下开放此端点"),
-        Err((status, message)) => return err(status, message),
+        Ok(_) => return Err(err(403, "仅在 reserved2 模式下开放此端点")),
+        Err((status, message)) => return Err(err(status, message)),
     }
     if token.is_empty() {
-        return err(403, "处于二代仿真态调用该动作时，必须附带对应会话口令");
+        return Err(err(403, "处于二代仿真态调用该动作时，必须附带对应会话口令"));
     }
     match agent_token_ok_for(context, &key, &token) {
         Ok(true) => {}
-        Ok(false) => return err(403, "agent token 无效"),
-        Err((status, message)) => return err(status, message),
+        Ok(false) => return Err(err(403, "agent token 无效")),
+        Err((status, message)) => return Err(err(status, message)),
     }
     if !send_voice_tool_enabled(cfg) {
-        return err(403, "工具未启用：qq_send_voice");
+        return Err(err(403, "工具未启用：qq_send_voice"));
     }
     if !social_v2_projection_session_allowed(cfg, &key) {
-        return err(403, "目标会话未被当前运行模式放行");
+        return Err(err(403, "目标会话未被当前运行模式放行"));
     }
     match silent_blocks_send(context, cfg, &key) {
         Ok(false) => {}
-        Ok(true) => return err(403, "当前处于静默状态，暂停对外发送"),
-        Err((status, message)) => return err(status, message),
+        Ok(true) => return Err(err(403, "当前处于静默状态，暂停对外发送")),
+        Err((status, message)) => return Err(err(status, message)),
     }
     let Some((kind, id_s, id)) = agent::parse_key(&key) else {
-        return err(400, "会话标识格式有误，群聊需写 group:<群ID>，单聊需写 private:<账号>");
+        return Err(err(400, "会话标识格式有误，群聊需写 group:<群ID>，单聊需写 private:<账号>"));
     };
     if id <= 0 || !agent::mode_allowed(cfg, crate::config::Mode::Reserved2, &key) {
-        return err(403, "目标会话未被当前运行模式放行");
+        return Err(err(403, "目标会话未被当前运行模式放行"));
     }
+    let storage_key = match canonical_v2_key(&key) {
+        Some(k) => k,
+        None => return Err(err(400, format!("无效的会话 key：{key}"))),
+    };
+    Ok(AiVoiceAdmission {
+        kind: kind.to_string(),
+        id_s: id_s.to_string(),
+        key,
+        storage_key,
+        token,
+        vc,
+    })
+}
+
+/// `POST /api/socialV2/send-voice` (AI channel: reserved2, agent token, its own conversation only).
+pub(super) fn ai_send(context: &RuntimeContext, cfg: &Value, headers: &HashMap<String, String>, body: &str) -> (u16, Value) {
+    let b = parse_body(body);
+    let AiVoiceAdmission { key, storage_key, kind, id_s, token, vc } = match admit_ai_voice(context, cfg, headers, &b) {
+        Ok(admitted) => admitted,
+        Err(reply) => return reply,
+    };
     let lib = match open_library(context, &vc) {
         Ok(lib) => lib,
         Err((status, message)) => return err(status, message),
@@ -847,16 +884,12 @@ pub(super) fn ai_send(context: &RuntimeContext, cfg: &Value, headers: &HashMap<S
             return err(500, message);
         }
     }
-    let storage_key = match canonical_v2_key(&key) {
-        Some(k) => k,
-        None => return err(400, format!("无效的会话 key：{key}")),
-    };
     let epoch = crate::send_outbox::token_epoch(&token);
     if let Err((status, error)) = mute_send_denial(context, cfg, &storage_key, &token) {
         return err(status, error);
     }
     let args = SendArgs {
-        key: &storage_key, kind, id_s, file: &file, audio, guard: Some((&epoch, GuardPolicy::Reserved2)), epoch: epoch.clone(),
+        key: &storage_key, kind: &kind, id_s: &id_s, file: &file, audio, guard: Some((&epoch, GuardPolicy::Reserved2)), epoch: epoch.clone(),
         budget_scope: scope, budget_at: None,
     };
     let sent = match send_voice_core(context, cfg, &vc, &args) {
@@ -890,4 +923,811 @@ pub(super) fn ai_send(context: &RuntimeContext, cfg: &Value, headers: &HashMap<S
             "warnings": sent.info.warnings,
         }),
     )
+}
+
+fn has_link_component(base: &Path, rel: &str) -> bool {
+    let mut cur = base.to_path_buf();
+    for part in rel.replace('\\', "/").split('/').filter(|s| !s.is_empty()) {
+        cur.push(part);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|meta| crate::guarded_file::is_link(&meta)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves `socialV2.voice.tts.refAudioPath` strictly inside the selected voice library or `resources/`.
+fn resolve_tts_ref_audio(lib: &Library, context: &RuntimeContext, raw_ref: &str) -> Result<String, TtsFailure> {
+    let raw = raw_ref.trim();
+    if raw.is_empty() {
+        return Err(TtsFailure::RefAudioMissing);
+    }
+    let lower = raw.to_lowercase();
+    if lower.starts_with("base64://")
+        || lower.starts_with("data:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || raw.starts_with('~')
+        || Path::new(raw).has_root()
+        || raw.contains('\0')
+        || raw.replace('\\', "/").split('/').any(|part| part == "..")
+        || Path::new(raw).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::ParentDir
+            )
+        })
+    {
+        return Err(TtsFailure::RefAudioInvalid);
+    }
+    if let Some(path) = lib.join_existing(context, raw) {
+        return voice::plain_path(&path).map_err(|_| TtsFailure::RefAudioInvalid);
+    }
+    let rel = raw.replace('\\', "/");
+    let rel = rel.trim_start_matches('/');
+    if let Ok(path) = context.resolve_path(RuntimeArea::Resources, rel, crate::runtime::PathIntent::ReadFile) {
+        return voice::plain_path(&path).map_err(|_| TtsFailure::RefAudioInvalid);
+    }
+    if has_link_component(&lib.root, rel) || has_link_component(&lib.cwd, rel) {
+        return Err(TtsFailure::RefAudioInvalid);
+    }
+    Err(TtsFailure::RefAudioMissing)
+}
+
+fn tts_fallback_to_text(
+    context: &RuntimeContext,
+    cfg: &Value,
+    admitted: &AiVoiceAdmission,
+    canonical_text: &str,
+    body: &Value,
+    failure: TtsFailure,
+) -> (u16, Value) {
+    crate::voice_tts::record_event(context, failure.outcome(), failure.log_reason());
+    let messages = match agent::prepare_text_batch(cfg, vec![canonical_text.to_string()], "say-voice-fallback") {
+        Ok(messages) => messages,
+        Err((status, msg)) => return err(status, msg),
+    };
+    let call = agent::SendCall {
+        key: &admitted.storage_key,
+        kind: &admitted.kind,
+        id_s: &admitted.id_s,
+        token: &admitted.token,
+        messages,
+        reply_ref: String::new(),
+        at_user: None,
+        gap_mode: "auto",
+        body,
+        flavor: agent::SendFlavor::Message,
+        policy: GuardPolicy::Reserved2,
+        resolved_quote: None,
+    };
+    match agent::execute_send(context, cfg, &call) {
+        Ok((200, mut out)) => {
+            out["ok"] = json!(true);
+            out["fallback"] = json!("text");
+            out["reason"] = json!(failure.symbol());
+            out["key"] = json!(admitted.key);
+            (200, out)
+        }
+        Ok((status, out)) => (status, out),
+        Err((status, msg)) => err(status, msg),
+    }
+}
+
+/// `POST /api/socialV2/say-voice` (AI channel: reserved2, agent token, per-conversation TTS opt-in).
+pub(super) fn ai_say_voice(
+    context: &RuntimeContext,
+    cfg: &Value,
+    headers: &HashMap<String, String>,
+    body: &str,
+) -> (u16, Value) {
+    ai_say_voice_with_synthesizer(context, cfg, headers, body, None)
+}
+
+pub(super) fn ai_say_voice_with_synthesizer(
+    context: &RuntimeContext,
+    cfg: &Value,
+    headers: &HashMap<String, String>,
+    body: &str,
+    synthesizer: Option<&dyn Synthesizer>,
+) -> (u16, Value) {
+    let b = parse_body(body);
+    let admitted = match admit_ai_voice(context, cfg, headers, &b) {
+        Ok(admitted) => admitted,
+        Err(reply) => return reply,
+    };
+    if !crate::voice_tts::is_opted_in(context, cfg, &admitted.storage_key) {
+        return err(403, "当前会话未开启语音合成");
+    }
+    if let Err((status, error)) = mute_send_denial(context, cfg, &admitted.storage_key, &admitted.token) {
+        return err(status, error);
+    }
+    let raw_text = js_member(&b, "text");
+    let canonical_text = crate::outbound_message::normalize(&raw_text);
+    if canonical_text.is_empty() {
+        return err(400, "发送内容不能为空");
+    }
+    if should_audit_key(context, cfg, &admitted.storage_key) {
+        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, &canonical_text, &known_tokens(context)) {
+            crate::safe_println!("[voice-tts] 拦截语音合成发送 ({})：{why}", admitted.storage_key);
+            return err(403, "内容触及敏感词限制，已拦截该次发送");
+        }
+    }
+    let scope = budget_scope(context, &admitted.key);
+    let now = now_ms();
+    if let Err(message) = voice::budget_check(&scope, now, admitted.vc.max_per_minute, admitted.vc.max_per_hour) {
+        return err(500, message);
+    }
+
+    let max_chars = VOICE_TTS_MAX_CHARS.integer(cfg) as usize;
+    if canonical_text.chars().count() > max_chars {
+        return tts_fallback_to_text(context, cfg, &admitted, &canonical_text, &b, TtsFailure::TextTooLong);
+    }
+
+    let lib = match open_library(context, &admitted.vc) {
+        Ok(lib) => lib,
+        Err((status, message)) => return err(status, message),
+    };
+    let ref_raw = VOICE_TTS_REF_AUDIO.text(cfg).unwrap_or_default();
+    let ref_audio_path = match resolve_tts_ref_audio(&lib, context, &ref_raw) {
+        Ok(path) => path,
+        Err(failure) => return tts_fallback_to_text(context, cfg, &admitted, &canonical_text, &b, failure),
+    };
+
+    let client_storage;
+    let synth: &dyn Synthesizer = match synthesizer {
+        Some(custom) => custom,
+        None => {
+            let endpoint = VOICE_TTS_ENDPOINT.text(cfg).unwrap_or_default();
+            let Some(client) = GptSoVitsClient::new(endpoint.trim(), admitted.vc.max_bytes as usize) else {
+                return tts_fallback_to_text(context, cfg, &admitted, &canonical_text, &b, TtsFailure::NotConfigured);
+            };
+            client_storage = client;
+            &client_storage
+        }
+    };
+
+    let req = SynthesizeRequest {
+        text: canonical_text.clone(),
+        text_lang: VOICE_TTS_TEXT_LANG.text(cfg).unwrap_or_else(|| "auto".to_string()),
+        ref_audio_path,
+        prompt_text: VOICE_TTS_PROMPT_TEXT.text(cfg).unwrap_or_default(),
+        prompt_lang: VOICE_TTS_PROMPT_LANG.text(cfg).unwrap_or_else(|| "zh".to_string()),
+    };
+    let timeout_ms = VOICE_TTS_TIMEOUT_MS.integer(cfg) as u64;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let wav_bytes = match synth.synthesize(&req, deadline) {
+        Ok(bytes) => bytes,
+        Err(failure) => return tts_fallback_to_text(context, cfg, &admitted, &canonical_text, &b, failure),
+    };
+    if wav_bytes.len() > admitted.vc.max_bytes as usize {
+        return tts_fallback_to_text(context, cfg, &admitted, &canonical_text, &b, TtsFailure::TooLarge);
+    }
+
+    let temp_wav = match TempWav::create(context, &wav_bytes) {
+        Ok(temp) => temp,
+        Err(failure) => return tts_fallback_to_text(context, cfg, &admitted, &canonical_text, &b, failure),
+    };
+    let probe = voice::inspect_audio(
+        temp_wav.path(),
+        admitted.vc.max_bytes as u64,
+        admitted.vc.max_seconds,
+        &voice::ffprobe_path(),
+    );
+    if !probe.ok {
+        let failure = if probe.size.is_some_and(|s| s > admitted.vc.max_bytes as u64) {
+            TtsFailure::TooLarge
+        } else if probe.duration.is_some_and(|d| d > admitted.vc.max_seconds) {
+            TtsFailure::TooLong
+        } else {
+            TtsFailure::InvalidAudio
+        };
+        drop(temp_wav);
+        return tts_fallback_to_text(context, cfg, &admitted, &canonical_text, &b, failure);
+    }
+
+    let epoch = crate::send_outbox::token_epoch(&admitted.token);
+    let audio = audio_options(&admitted.vc, None, false, None);
+    let args = SendArgs {
+        key: &admitted.storage_key,
+        kind: &admitted.kind,
+        id_s: &admitted.id_s,
+        file: temp_wav.path(),
+        audio,
+        guard: Some((&epoch, GuardPolicy::Reserved2)),
+        epoch: epoch.clone(),
+        budget_scope: scope,
+        budget_at: None,
+    };
+    let send_result = send_voice_core(context, cfg, &admitted.vc, &args);
+    drop(temp_wav);
+
+    let sent = match send_result {
+        Ok(sent) => sent,
+        Err(Failure::Refused(message)) => return Failure::Refused(message).reply(),
+        Err(Failure::Outcome { outcome: "unknown", message, batch_id }) => {
+            return Failure::Outcome { outcome: "unknown", message, batch_id }.reply();
+        }
+        Err(Failure::Plain(_)) | Err(Failure::Outcome { .. }) => {
+            return tts_fallback_to_text(context, cfg, &admitted, &canonical_text, &b, TtsFailure::SendFailed);
+        }
+    };
+
+    let label: String = crate::social_mem::truncate_text(&format!("[语音] {canonical_text}"), 100);
+    crate::safe_println!(
+        "[voice-tts] 会话 {} 已顺利合成并递出语音条 ({})，回执消息序号={}",
+        admitted.key,
+        sent.detail,
+        sent.message_id.map(|id| id.to_string()).unwrap_or_else(|| "?".into())
+    );
+    if let Err((_, message)) = record_voice_sent(context, &admitted.storage_key, &sent, &label) {
+        return err(
+            500,
+            format!(
+                "语音已送出（id={}），可本地聊天纪录写回受阻：{message}",
+                sent.message_id.map(|id| id.to_string()).unwrap_or_else(|| "?".into())
+            ),
+        );
+    }
+    crate::voice_tts::record_event(context, crate::run_record::Outcome::Ok, "synthesized and sent");
+    let readback = if b.get("readback") == Some(&json!(true)) {
+        fetch_transcription(cfg, context, sent.message_id)
+    } else {
+        None
+    };
+    let want_verify = b.get("verify") == Some(&json!(true))
+        || (b.get("verify") != Some(&json!(false)) && admitted.vc.auto_readback);
+    let verified = want_verify && verify_voice_message(cfg, context, sent.message_id).is_some();
+    (
+        200,
+        json!({
+            "ok": true,
+            "key": admitted.key,
+            "messageId": sent.message_id.map(Value::from).unwrap_or(Value::Null),
+            "detail": sent.detail,
+            "audioProcessing": sent.audio_processing,
+            "verified": verified,
+            "readback": readback.map(Value::from).unwrap_or(Value::Null),
+            "warnings": sent.info.warnings,
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::console::tests::fixture_runtime;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    fn pcm_wav(half_secs: usize) -> Vec<u8> {
+        let data_bytes = 16_000 * half_secs;
+        let riff_size = 36 + data_bytes;
+        let mut out = Vec::with_capacity(8 + riff_size);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(riff_size as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&16_000u32.to_le_bytes());
+        out.extend_from_slice(&32_000u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+        out.resize(out.len() + data_bytes, 0);
+        out
+    }
+
+    #[derive(Clone, Copy)]
+    enum OneBotReply {
+        Ok(i64),
+        Fail(i64),
+        Muted,
+        Drop,
+    }
+
+    struct ScriptedOneBot {
+        url: String,
+        seen: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        stop: std::sync::mpsc::Sender<()>,
+    }
+
+    impl ScriptedOneBot {
+        fn start(script: Vec<OneBotReply>) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_bg = seen.clone();
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let mut idx = 0usize;
+                loop {
+                    if !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                        break;
+                    }
+                    let Ok((stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut raw_body = vec![0u8; len];
+                    let _ = reader.read_exact(&mut raw_body);
+                    let json_body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+                    seen_bg.lock().unwrap().push((path.clone(), json_body.clone()));
+                    let action = if path == "/get_msg_history" || path == "/get_group_msg_history" || path == "/get_friend_msg_history" {
+                        OneBotReply::Ok(0)
+                    } else if script.len() == 1 && matches!(script[0], OneBotReply::Muted) && json_body["group_id"].is_null() {
+                        // Ignore owner admin-alert private messages when testing group mute refusal.
+                        OneBotReply::Ok(900)
+                    } else {
+                        let r = script.get(idx).copied().unwrap_or(OneBotReply::Ok(777));
+                        idx += 1;
+                        r
+                    };
+                    let reply = match action {
+                        OneBotReply::Ok(_) if path.contains("history") => {
+                            json!({ "status": "ok", "retcode": 0, "data": { "messages": [] } })
+                        }
+                        OneBotReply::Ok(id) => {
+                            json!({ "status": "ok", "retcode": 0, "data": { "message_id": id } })
+                        }
+                        OneBotReply::Fail(code) => {
+                            json!({ "status": "failed", "retcode": code, "wording": "fixture fail" })
+                        }
+                        OneBotReply::Muted => {
+                            json!({ "status": "failed", "retcode": 100, "message": "sendMsg failed: result=120", "wording": "muted" })
+                        }
+                        OneBotReply::Drop => {
+                            drop(reader);
+                            continue;
+                        }
+                    };
+                    let body = reply.to_string();
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = reader.get_mut().write_all(wire.as_bytes());
+                }
+            });
+            Self { url, seen, stop }
+        }
+    }
+
+    impl Drop for ScriptedOneBot {
+        fn drop(&mut self) {
+            let _ = self.stop.send(());
+        }
+    }
+
+    struct FakeSynth {
+        calls: AtomicUsize,
+        result: Result<Vec<u8>, TtsFailure>,
+    }
+
+    impl FakeSynth {
+        fn ok(bytes: Vec<u8>) -> Self {
+            Self { calls: AtomicUsize::new(0), result: Ok(bytes) }
+        }
+        fn err(failure: TtsFailure) -> Self {
+            Self { calls: AtomicUsize::new(0), result: Err(failure) }
+        }
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Synthesizer for FakeSynth {
+        fn synthesize(&self, _req: &SynthesizeRequest, _deadline: Instant) -> Result<Vec<u8>, TtsFailure> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.result.clone()
+        }
+    }
+
+    fn setup_say_voice_fixture(
+        label: &str,
+        onebot_url: &str,
+        token: &str,
+        conv_tts: Option<bool>,
+        global_tts: bool,
+    ) -> (crate::runtime::tests::FixtureRoot, RuntimeContext, Value) {
+        let (root, _) = fixture_runtime(label, "fixture-console-token");
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap()).unwrap();
+        cfg["allow"] = json!({ "groups": ["9100"], "private": ["7001"] });
+        cfg["snowluma"] = json!({ "httpUrl": onebot_url, "accessToken": "fixture-onebot-token" });
+        cfg["socialV2"] = json!({
+            "tools": { "sendMessage": true, "sendVoice": true },
+            "send": { "maxSendPerMinute": 0, "maxSendPerHour": 0, "firstGapEnabled": false },
+            "voice": {
+                "enabled": true,
+                "dir": "voices",
+                "maxSeconds": 2,
+                "maxBytes": 65_536,
+                "maxPerMinute": 10,
+                "maxPerHour": 20,
+                "autoReadback": false,
+                "tts": {
+                    "enabled": global_tts,
+                    "endpoint": "http://127.0.0.1:9880",
+                    "refAudioPath": "ref.wav",
+                    "maxChars": 20,
+                    "timeoutMs": 5000
+                }
+            }
+        });
+        std::fs::write(root.0.join("config/config.json"), serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let mut deps: Value = serde_json::from_slice(&std::fs::read(root.0.join("dependencies.json")).unwrap()).unwrap();
+        deps["onebot"] = json!(onebot_url);
+        std::fs::write(root.0.join("dependencies.json"), serde_json::to_vec(&deps).unwrap()).unwrap();
+        std::fs::write(root.0.join("data/mode.json"), br#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::create_dir_all(root.0.join("resources/voices")).unwrap();
+        std::fs::write(root.0.join("resources/voices/ref.wav"), pcm_wav(1)).unwrap();
+
+        let conv = json!({
+            "agentToken": token,
+            "unread": [{ "seq": 1, "content": "hi" }],
+            "modelSeenSeqs": [],
+            "lastUnreadSeq": 1,
+            "sendTimes": [],
+        });
+        let state = json!({
+            "paused": false,
+            "conversations": {
+                "group:9100": conv.clone(),
+                "private:7001": conv,
+            }
+        });
+        std::fs::write(root.0.join("data/social-v2.json"), serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        if let Some(flag) = conv_tts {
+            set_conv_tts(&context, "private:7001", json!(flag));
+            set_conv_tts(&context, "group:9100", json!(flag));
+        }
+        let loaded_cfg = context.load_config().unwrap();
+        (root, context, loaded_cfg)
+    }
+
+    fn set_conv_tts(context: &RuntimeContext, key: &str, value: Value) {
+        let (status, body) = admin_request(
+            context,
+            "POST",
+            "/api/settings/conversation/set",
+            Some(&json!({
+                "conversation": key,
+                "setting": crate::settings::CONVERSATION_VOICE_TTS.key,
+                "value": value,
+            })),
+        );
+        assert_eq!(status, 200, "set_conv_tts failed: {body}");
+    }
+
+    fn say_headers(token: &str) -> HashMap<String, String> {
+        HashMap::from([("x-agent-token".to_string(), token.to_string())])
+    }
+
+    fn set_setting(context: &RuntimeContext, key: &str, value: Value) -> Value {
+        let (status, body) = admin_request(
+            context,
+            "POST",
+            "/api/settings/set",
+            Some(&json!({ "setting": key, "value": value })),
+        );
+        assert_eq!(status, 200, "set_setting {key} failed: {body}");
+        context.load_config().unwrap()
+    }
+
+    #[test]
+    fn say_voice_rejects_guards_opt_in_mute_budget_and_secrets_without_fallback() {
+        let bot = ScriptedOneBot::start(vec![OneBotReply::Muted]);
+        let token = "fixture-say-voice-guard-agent";
+        let (root, context, mut cfg) = setup_say_voice_fixture("say-voice-guards", &bot.url, token, Some(true), false);
+        let synth = FakeSynth::ok(pcm_wav(1));
+        let headers = say_headers(token);
+        let payload = json!({"key": "private:7001", "text": "hello"}).to_string();
+
+        // Wrong mode -> 403
+        std::fs::write(root.0.join("data/mode.json"), br#"{"mode":"closed-agent"}"#).unwrap();
+        let (status, _) = ai_say_voice_with_synthesizer(&context, &cfg, &headers, &payload, Some(&synth));
+        assert_eq!(status, 403);
+        std::fs::write(root.0.join("data/mode.json"), br#"{"mode":"reserved2"}"#).unwrap();
+
+        // Wrong token -> 403
+        let (status, _) = ai_say_voice_with_synthesizer(&context, &cfg, &say_headers("wrong-token"), &payload, Some(&synth));
+        assert_eq!(status, 403);
+
+        // Outbound secret leak -> 403, never synthesizes, never sends text
+        let secret_payload = json!({"key": "private:7001", "text": format!("leak {token}")}).to_string();
+        let (status, _) = ai_say_voice_with_synthesizer(&context, &cfg, &headers, &secret_payload, Some(&synth));
+        assert_eq!(status, 403);
+        assert_eq!(synth.call_count(), 0);
+
+        // Per-conversation false overrides global true -> 403
+        cfg = set_setting(&context, crate::settings::VOICE_TTS_ENABLED.key, json!(true));
+        set_conv_tts(&context, "private:7001", json!(false));
+        let (status, _) = ai_say_voice_with_synthesizer(&context, &cfg, &headers, &payload, Some(&synth));
+        assert_eq!(status, 403);
+
+        // Re-enable conversation opt-in, test silent mode block (non-owner group) -> 403
+        set_conv_tts(&context, "private:7001", json!(true));
+        crate::social_state::write_role_state(&context, None, "silent").unwrap();
+        let group_payload = json!({"key": "group:9100", "text": "hello"}).to_string();
+        let (status, _) = ai_say_voice_with_synthesizer(&context, &cfg, &headers, &group_payload, Some(&synth));
+        assert_eq!(status, 403);
+        crate::social_state::write_role_state(&context, None, "normal").unwrap();
+
+        // Active group mute -> 403, zero fallback, zero OneBot calls
+        crate::group_mute::record(
+            &context,
+            &cfg,
+            "group:9100",
+            crate::group_mute::Change::Banned(now_ms() + 60_000),
+            None,
+        );
+        let (status, _) = ai_say_voice_with_synthesizer(&context, &cfg, &headers, &group_payload, Some(&synth));
+        assert_eq!(status, 403);
+        crate::group_mute::record(&context, &cfg, "group:9100", crate::group_mute::Change::Lifted, None);
+
+        // sendVoice disabled -> 403
+        let cfg3 = set_setting(&context, "socialV2.tools.sendVoice", json!(false));
+        let (status, _) = ai_say_voice_with_synthesizer(&context, &cfg3, &headers, &payload, Some(&synth));
+        assert_eq!(status, 403);
+        set_setting(&context, "socialV2.tools.sendVoice", json!(true));
+
+        // voice.enabled false -> 403
+        let cfg4 = set_setting(&context, crate::settings::VOICE_ENABLED.key, json!(false));
+        let (status, _) = ai_say_voice_with_synthesizer(&context, &cfg4, &headers, &payload, Some(&synth));
+        assert_eq!(status, 403);
+        set_setting(&context, crate::settings::VOICE_ENABLED.key, json!(true));
+
+        // Voice rate budget exhausted -> 500, no synth, no text fallback
+        let scope = budget_scope(&context, "private:7001");
+        voice::budget_commit(&scope, now_ms());
+        let cfg5 = set_setting(&context, crate::settings::VOICE_MAX_MINUTE.key, json!(1));
+        let (status, _) = ai_say_voice_with_synthesizer(&context, &cfg5, &headers, &payload, Some(&synth));
+        assert_eq!(status, 500);
+
+        assert_eq!(synth.call_count(), 0);
+        assert!(
+            !bot.seen.lock().unwrap().iter().any(|(p, _)| p == "/send_group_msg"),
+            "no group voice/text send may reach OneBot before gateway mute test"
+        );
+
+        // Gateway mute refusal (result=120) -> 403 Failure::Refused, NEVER falls back to text
+        let (status, _) = ai_say_voice_with_synthesizer(&context, &cfg5, &headers, &group_payload, Some(&synth));
+        assert_eq!(status, 403);
+        let group_reqs: Vec<_> = bot
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == "/send_group_msg")
+            .cloned()
+            .collect();
+        assert_eq!(group_reqs.len(), 1);
+    }
+
+    #[test]
+    fn say_voice_fallbacks_and_unknown_do_not_double_send() {
+        let bot = ScriptedOneBot::start(vec![
+            OneBotReply::Ok(101),  // A: text_too_long fallback
+            OneBotReply::Ok(102),  // B: ref_audio_invalid fallback
+            OneBotReply::Ok(103),  // C: ref_audio_missing fallback
+            OneBotReply::Ok(104),  // D: refused fallback
+            OneBotReply::Ok(105),  // E: too_large fallback
+            OneBotReply::Ok(106),  // F: invalid_audio fallback
+            OneBotReply::Ok(107),  // G: too_long fallback
+            OneBotReply::Fail(1404), // H1: voice send definite failure (NotCommitted)
+            OneBotReply::Ok(108),   // H2: fallback text succeeds
+            OneBotReply::Drop,      // I: voice send drops -> unknown -> NO fallback!
+        ]);
+        let token = "fixture-say-voice-fb-agent";
+        let (root, context, mut cfg) = setup_say_voice_fixture("say-voice-fb", &bot.url, token, Some(true), false);
+        let headers = say_headers(token);
+
+        // A: text_too_long (> maxChars=20)
+        let synth_ok = FakeSynth::ok(pcm_wav(1));
+        let long_text = "一二三四五六七八九十十一十二十三十四十五十六十七十八十九二十一";
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg,
+            &headers,
+            &json!({"key": "private:7001", "text": long_text}).to_string(),
+            Some(&synth_ok),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["fallback"], "text");
+        assert_eq!(body["reason"], "text_too_long");
+        assert_eq!(synth_ok.call_count(), 0);
+
+        // B: refAudioPath traversal
+        let cfg_b = set_setting(&context, crate::settings::VOICE_TTS_REF_AUDIO.key, json!("../outside.wav"));
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg_b,
+            &headers,
+            &json!({"key": "private:7001", "text": "短句B"}).to_string(),
+            Some(&synth_ok),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["fallback"], "text");
+        assert_eq!(body["reason"], "ref_audio_invalid");
+
+        // C: refAudioPath missing
+        let cfg_c = set_setting(&context, crate::settings::VOICE_TTS_REF_AUDIO.key, json!("missing.wav"));
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg_c,
+            &headers,
+            &json!({"key": "private:7001", "text": "短句C"}).to_string(),
+            Some(&synth_ok),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["fallback"], "text");
+        assert_eq!(body["reason"], "ref_audio_missing");
+
+        // Restore valid ref.wav for D..I
+        cfg = set_setting(&context, crate::settings::VOICE_TTS_REF_AUDIO.key, json!("ref.wav"));
+
+        // D: Synthesizer failure
+        let synth_err = FakeSynth::err(TtsFailure::Refused);
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg,
+            &headers,
+            &json!({"key": "private:7001", "text": "短句D"}).to_string(),
+            Some(&synth_err),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["fallback"], "text");
+        assert_eq!(body["reason"], "refused");
+
+        // E: Synthesizer output exceeds maxBytes (65_536)
+        let synth_big = FakeSynth::ok(pcm_wav(5)); // ~80KB
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg,
+            &headers,
+            &json!({"key": "private:7001", "text": "短句E"}).to_string(),
+            Some(&synth_big),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["fallback"], "text");
+        assert_eq!(body["reason"], "too_large");
+
+        // F: Invalid audio bytes
+        let synth_bad = FakeSynth::ok(b"not-a-valid-wav".to_vec());
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg,
+            &headers,
+            &json!({"key": "private:7001", "text": "短句F"}).to_string(),
+            Some(&synth_bad),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["fallback"], "text");
+        assert_eq!(body["reason"], "invalid_audio");
+
+        // G: Too long (> maxSeconds=2; raise maxBytes so duration check fires)
+        let cfg_g = set_setting(&context, crate::settings::VOICE_MAX_BYTES.key, json!(500_000));
+        let synth_long = FakeSynth::ok(pcm_wav(8)); // 4.0s > 2s
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg_g,
+            &headers,
+            &json!({"key": "private:7001", "text": "短句G"}).to_string(),
+            Some(&synth_long),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["fallback"], "text");
+        assert_eq!(body["reason"], "too_long");
+
+        // H: Valid synth -> OneBot definite NotCommitted -> fallback text succeeds
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg_g,
+            &headers,
+            &json!({"key": "private:7001", "text": "短句H"}).to_string(),
+            Some(&synth_ok),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["fallback"], "text");
+        assert_eq!(body["reason"], "send_failed");
+
+        // I: Valid synth -> OneBot drops connection -> Outcome::Unknown -> 500, NEVER fallback text
+        let count_before = bot.seen.lock().unwrap().len();
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg_g,
+            &headers,
+            &json!({"key": "private:7001", "text": "短句I"}).to_string(),
+            Some(&synth_ok),
+        );
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(body["outcome"], "unknown");
+        let after: Vec<_> = bot.seen.lock().unwrap().drain(count_before..).collect();
+        assert!(
+            !after.iter().any(|(_, b)| {
+                b["message"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|s| s["type"] == "text"))
+            }),
+            "unknown delivery must never double-send text: {after:?}"
+        );
+
+        let tts_tmp = root.0.join("data/voice/tts-tmp");
+        let leftovers: Vec<_> = std::fs::read_dir(&tts_tmp).into_iter().flatten().flatten().collect();
+        assert!(leftovers.is_empty(), "tts-tmp must be clean: {leftovers:?}");
+    }
+
+    #[test]
+    fn say_voice_tool_advertisement_follows_effective_per_conversation_tts_opt_in() {
+        let bot = ScriptedOneBot::start(vec![]);
+        let token = "fixture-say-voice-adv-agent";
+        let (_root, context, cfg) = setup_say_voice_fixture("say-voice-adv", &bot.url, token, None, false);
+
+        // Global false, conversation unset -> hidden in MCP and handle_prompt enabledTools
+        let mcp_off = crate::mcp::discovered_tools_for_runtime(
+            Some(&context),
+            &cfg,
+            Some(crate::config::Mode::Reserved2),
+            Some("private:7001"),
+        );
+        assert!(!mcp_off.iter().any(|t| t["name"] == "qq_say_voice"));
+        let prompt_off = handle_prompt(&context, &cfg, "private:7001");
+        assert!(!prompt_off["enabledTools"].as_array().unwrap().iter().any(|t| t == "qq_say_voice"));
+
+        // Per-conversation true (global still false) -> advertised!
+        set_conv_tts(&context, "private:7001", json!(true));
+        let mcp_on = crate::mcp::discovered_tools_for_runtime(
+            Some(&context),
+            &cfg,
+            Some(crate::config::Mode::Reserved2),
+            Some("private:7001"),
+        );
+        assert!(mcp_on.iter().any(|t| t["name"] == "qq_say_voice"));
+        let prompt_on = handle_prompt(&context, &cfg, "private:7001");
+        assert!(prompt_on["enabledTools"].as_array().unwrap().iter().any(|t| t == "qq_say_voice"));
+
+        // Global true + per-conversation false -> hidden!
+        let cfg2 = set_setting(&context, crate::settings::VOICE_TTS_ENABLED.key, json!(true));
+        set_conv_tts(&context, "private:7001", json!(false));
+        let mcp_override_off = crate::mcp::discovered_tools_for_runtime(
+            Some(&context),
+            &cfg2,
+            Some(crate::config::Mode::Reserved2),
+            Some("private:7001"),
+        );
+        assert!(!mcp_override_off.iter().any(|t| t["name"] == "qq_say_voice"));
+    }
 }

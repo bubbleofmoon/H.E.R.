@@ -1070,7 +1070,7 @@ fn handle_prompt_for(
     } else {
         crate::prompt::sticker_parts_with_runtime(context, cfg)
     };
-    let enabled_tools: Vec<Value> = crate::mcp::discovered_tools(cfg, mode, Some(key))
+    let enabled_tools: Vec<Value> = crate::mcp::discovered_tools_for_runtime(Some(context), cfg, mode, Some(key))
         .into_iter()
         .map(|mut tool| tool["name"].take())
         .collect();
@@ -8981,6 +8981,10 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
         }
         ("POST", "/api/socialV2/send-voice") => {
             let (code, body) = voice_http::ai_send(context, cfg, &req.headers, &req.body);
+            (code, "application/json; charset=utf-8".to_string(), body.to_string())
+        }
+        ("POST", "/api/socialV2/say-voice") => {
+            let (code, body) = voice_http::ai_say_voice(context, cfg, &req.headers, &req.body);
             (code, "application/json; charset=utf-8".to_string(), body.to_string())
         }
         ("POST", "/api/socialV2/send-message") => {

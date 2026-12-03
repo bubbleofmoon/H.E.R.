@@ -61,6 +61,7 @@ class AffectedTargetsTests(unittest.TestCase):
         mem = mod.affected_targets(["her-memory/src/lib.rs"], root=ROOT)
         self.assertIn("memory_library", mem)
         self.assertIn("mcp_core_e2e", mem)
+        self.assertEqual(mod.affected_targets(["her-voice/src/silk.rs"], root=ROOT), ["voice_helper"])
 
     def test_docs_and_dotfiles_preserve_path_and_map_empty(self):
         mod = load_module()

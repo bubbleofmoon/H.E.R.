@@ -311,11 +311,37 @@ export const walks = {
       await routeSelect.locator('option[value="second"]').waitFor({ state: 'attached', timeout: 8000 });
       assert.equal(await routeSelect.locator('option[value="second"]').count(), 1);
       assert.equal(await routeSelect.inputValue(), '');
+      const voiceSelect = drawer.getByLabel('单会话语音转文字');
+      await usable(voiceSelect);
+      assert.equal(await voiceSelect.inputValue(), '');
+      const ttsSelect = drawer.getByLabel('单会话语音合成');
+      await usable(ttsSelect);
+      assert.equal(await ttsSelect.inputValue(), '');
     },
     'settings-set': async ({ page }) => {
       const drawer = inspectorDrawer(page);
       await drawer.getByLabel('单会话模型路由').selectOption('second');
       await click(page, drawer.getByRole('button', { name: '保存', exact: true }), 'POST', '/api/settings/conversation/set');
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
+      await drawer.getByLabel('单会话语音转文字').selectOption('true');
+      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
+        'POST', '/api/settings/conversation/set', 200, true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.conversation, GROUP_KEY);
+          assert.equal(body.setting, 'conversation.voiceTranscription');
+          assert.equal(body.value, true);
+        });
+      await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
+      await drawer.getByLabel('单会话语音合成').selectOption('true');
+      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
+        'POST', '/api/settings/conversation/set', 200, true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.conversation, GROUP_KEY);
+          assert.equal(body.setting, 'conversation.voiceTts');
+          assert.equal(body.value, true);
+        });
       await drawer.getByText('有未保存的更改').waitFor({ state: 'hidden', timeout: 5000 });
     },
     'settings-reset': async ({ page }) => {
@@ -333,6 +359,26 @@ export const walks = {
           assert.equal(body.setting, 'conversation.route');
         });
       await page.waitForFunction(el => el.value === '', await routeSelect.elementHandle());
+      const voiceSelect = drawer.getByLabel('单会话语音转文字');
+      await voiceSelect.selectOption('');
+      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
+        'POST', '/api/settings/conversation/reset', 200, true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.conversation, GROUP_KEY);
+          assert.equal(body.setting, 'conversation.voiceTranscription');
+        });
+      await page.waitForFunction(el => el.value === '', await voiceSelect.elementHandle());
+      const ttsSelect = drawer.getByLabel('单会话语音合成');
+      await ttsSelect.selectOption('');
+      await click(page, drawer.getByRole('button', { name: '保存', exact: true }),
+        'POST', '/api/settings/conversation/reset', 200, true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.conversation, GROUP_KEY);
+          assert.equal(body.setting, 'conversation.voiceTts');
+        });
+      await page.waitForFunction(el => el.value === '', await ttsSelect.elementHandle());
     },
   },
 

@@ -295,6 +295,51 @@ describe('validateSettingDraft', () => {
       expect(validateSettingDraft(tzItem, 'Etc/Absent')).not.toBeNull();
     });
   });
+
+  describe('loopback origin', () => {
+    const loopbackItem = makeSetting({
+      key: 'voiceTranscription.helper',
+      kind: { type: 'loopback origin', maxChars: 2048 },
+      default: null,
+    });
+
+    it('accepts unset (null/empty) and bare literal loopback http origins', () => {
+      expect(validateSettingDraft(loopbackItem, null)).toBeNull();
+      expect(validateSettingDraft(loopbackItem, '')).toBeNull();
+      expect(validateSettingDraft(loopbackItem, 'http://127.0.0.1:9000')).toBeNull();
+      expect(validateSettingDraft(loopbackItem, 'http://[::1]:9000')).toBeNull();
+      expect(validateSettingDraft(loopbackItem, 'http://127.8.9.10:8787')).toBeNull();
+    });
+
+    it('rejects hostnames, https, paths, userinfo, query/fragment, missing/zero port, and whitespace', () => {
+      for (const bad of [
+        'http://localhost:9000',
+        'https://127.0.0.1:9000',
+        'http://127.0.0.1:9000/',
+        'http://127.0.0.1:9000/v1',
+        'http://127.0.0.1',
+        'http://127.0.0.1:0',
+        'http://192.168.1.5:9000',
+        'http://user@127.0.0.1:9000',
+        'http://127.0.0.1:9000?a=1',
+        'http://127.0.0.1:9000#frag',
+        ' http://127.0.0.1:9000',
+        '   ',
+      ]) {
+        const err = validateSettingDraft(loopbackItem, bad);
+        expect(err).not.toBeNull();
+        expect(err).not.toContain('转写');
+      }
+      const ttsItem = makeSetting({
+        key: 'socialV2.voice.tts.endpoint',
+        kind: { type: 'loopback origin', maxChars: 2048 },
+        default: null,
+      });
+      const ttsErr = validateSettingDraft(ttsItem, 'http://192.168.1.5:9880');
+      expect(ttsErr).toContain('本地服务地址');
+      expect(ttsErr).not.toContain('转写');
+    });
+  });
 });
 
 describe('validateAddConversationId', () => {

@@ -57,6 +57,58 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
     label: '对话模型接口 API 密钥（harness.apiKey）',
     hint: '仅写凭据（8–4096 字节可打印 ASCII，不含空格），与当前生效的模型接口地址绑定；当使用 dependencies.json 默认地址且未在设置库保存时，回退读取 config/harness-api-key。更改模型接口地址后需重新输入。',
   },
+  'voiceTranscription.enabled': {
+    label: '全局入站语音转文字（voiceTranscription.enabled）',
+    hint: '默认对所有未单独覆盖的二代仿真会话启用本地入站 QQ 语音转文字（默认关闭）。',
+  },
+  'voiceTranscription.helper': {
+    label: '本地语音转写服务地址（voiceTranscription.helper）',
+    hint: '本地语音转写助手的回环 HTTP 来源（http://<回环 IP>:<端口>，不含路径与参数）；留空或重置时回退至 dependencies.json 中的 voice 地址。',
+  },
+  'voiceTranscription.maxBytes': {
+    label: '入站语音最大下载字节数（voiceTranscription.maxBytes）',
+    hint: '允许下载进行转写的入站 QQ 语音文件体积上限（64 KiB–4 MiB，默认 1 MiB）。',
+  },
+  'voiceTranscription.maxSeconds': {
+    label: '入站语音最长秒数（voiceTranscription.maxSeconds）',
+    hint: '允许转写的入站 SILK 语音最长时长上限（1–60 秒，默认 60 秒）。',
+  },
+  'voiceTranscription.timeoutMs': {
+    label: '入站语音转写超时（voiceTranscription.timeoutMs）',
+    hint: '单条语音下载与本地转写的总超时毫秒数上限（1000–20000 毫秒，默认 8000 毫秒）。',
+  },
+  'socialV2.voice.tts.enabled': {
+    label: '全局语音合成开关（socialV2.voice.tts.enabled）',
+    hint: '默认对所有未单独覆盖的二代仿真会话开启本地语音合成（默认关闭）。',
+  },
+  'socialV2.voice.tts.endpoint': {
+    label: '本地语音合成服务地址（socialV2.voice.tts.endpoint）',
+    hint: '本地 GPT-SoVITS 服务的回环 HTTP 来源（如 http://127.0.0.1:9880，仅限本机回环 IP）。',
+  },
+  'socialV2.voice.tts.maxChars': {
+    label: '语音合成最大字数（socialV2.voice.tts.maxChars）',
+    hint: '单条合成语音允许的最大字符数上限（10–500，默认 200）；超出时自动退回文本发送。',
+  },
+  'socialV2.voice.tts.timeoutMs': {
+    label: '语音合成超时（socialV2.voice.tts.timeoutMs）',
+    hint: '单次本地语音合成请求的总超时毫秒数上限（2000–60000 毫秒，默认 30000 毫秒）。',
+  },
+  'socialV2.voice.tts.refAudioPath': {
+    label: '合成参考音频路径（socialV2.voice.tts.refAudioPath）',
+    hint: '位于当前运行时语音库或 resources 目录内的参考音频相对路径（禁止越界路径）。',
+  },
+  'socialV2.voice.tts.promptText': {
+    label: '参考音频提示文本（socialV2.voice.tts.promptText）',
+    hint: '与参考音频对应的文字内容，供本地语音合成引擎对齐音色与断句。',
+  },
+  'socialV2.voice.tts.promptLang': {
+    label: '参考音频语种（socialV2.voice.tts.promptLang）',
+    hint: '参考音频提示文本的语言代码（zh / en / ja / yue / ko，默认 zh）。',
+  },
+  'socialV2.voice.tts.textLang': {
+    label: '合成文本目标语种（socialV2.voice.tts.textLang）',
+    hint: '待合成语音正文的目标语言代码（auto / zh / en / ja / yue / ko，默认 auto）。',
+  },
 };
 
 export function localizeSettingItem(item: SettingItemView): SettingItemView {
@@ -87,6 +139,9 @@ export function parseSettingDraftForSave(item: SettingItemView | undefined, rawV
   if (!item) return rawValue;
   if (item.kind.type === 'model endpoint' || item.key === MODEL_ENDPOINT_KEY) {
     return normalizeEndpointDraftValue(item, rawValue);
+  }
+  if (item.kind.type === 'loopback origin' && typeof rawValue === 'string' && rawValue === '') {
+    return null;
   }
   if (
     (item.kind.type === 'integer' ||

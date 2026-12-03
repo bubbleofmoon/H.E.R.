@@ -30,6 +30,7 @@ import { useConsole } from '../../stores/consoleStore';
 import { formatDateTimeMs, formatErrorMessage } from '../../utils/format';
 import {
   handleInteractiveRowKeyDown,
+  localizeSettingItem,
   unicodeScalarLength,
   useSettingsDrafts,
   utf16Length,
@@ -145,12 +146,14 @@ export const MediaVoiceTab: React.FC = () => {
 
   const mediaSettings = useMemo(
     () =>
-      settings.filter(
-        (s) =>
-          s.group === 'stickers' ||
-          s.group === 'voice' ||
-          s.key === 'socialV2.tools.sendVoice',
-      ),
+      settings
+        .filter(
+          (s) =>
+            s.group === 'stickers' ||
+            s.group === 'voice' ||
+            s.key === 'socialV2.tools.sendVoice',
+        )
+        .map(localizeSettingItem),
     [settings],
   );
 

@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-ALWAYS_VALID_NON_INTEGRATION = ("unit", "herupdate", "memory_library")
+ALWAYS_VALID_NON_INTEGRATION = ("unit", "herupdate", "memory_library", "voice_helper")
 
 # Ordered exact/directory rules mapping changed paths under the repo root to run-tests.py targets.
 _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -78,6 +78,7 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/supervisor.rs", ("unit", "supervisor_dependencies", "lifecycle_cli", "health_check")),
     ("her/src/supervisor_dependencies.rs", ("unit", "supervisor_dependencies", "dependency_versions")),
     ("her/src/supervisor_relay.rs", ("unit", "supervisor_dependencies", "lifecycle_cli", "isolated_live_e2e")),
+    ("her/src/supervisor_voice.rs", ("unit", "supervisor_dependencies", "lifecycle_cli", "health_check")),
     ("her/src/lifecycle.rs", ("unit", "lifecycle_cli", "install_root", "release_install", "health_check")),
     ("her/src/lifecycle_cli.rs", ("unit", "lifecycle_cli", "her_binaries", "retired_cli")),
     ("her/src/health_check.rs", ("unit", "health_check", "onebot11_fallback_e2e", "dependency_versions")),
@@ -168,6 +169,9 @@ def _match_path(rel: str, root: Path) -> tuple[set[str], set[str]]:
 
     if rel.startswith("her-memory/") and rel.endswith((".rs", "Cargo.toml", "Cargo.lock")):
         return {"memory_library", "mcp_core_e2e", "memory_digest_e2e", "memory_migration_e2e"}, direct_tests
+
+    if rel.startswith("her-voice/") and rel.endswith((".rs", ".c", ".h", "Cargo.toml", "Cargo.lock")):
+        return {"voice_helper"}, direct_tests
 
     for prefix, mapped in _PATH_RULES:
         if prefix.endswith("/") and rel.startswith(prefix):

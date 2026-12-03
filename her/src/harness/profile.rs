@@ -122,6 +122,7 @@ const RESERVED2: &[&str] = &[
     "qq_collect_sticker",
     "qq_send_voice",
     "qq_list_voices",
+    "qq_say_voice",
     "qq_get_self_image",
     "qq_sticker_note",
     "qq_set_sticker_remark",
@@ -173,6 +174,7 @@ const RESERVED2_OWNER: &[&str] = &[
     "qq_collect_sticker",
     "qq_send_voice",
     "qq_list_voices",
+    "qq_say_voice",
     "qq_get_self_image",
     "qq_sticker_note",
     "qq_set_sticker_remark",
@@ -233,8 +235,14 @@ impl Profile {
         }
     }
 
-    /// Shared profile and live capability rules for discovered tools.
-    pub(crate) fn allows_tool(self, cfg: &Value, conversation: Option<&str>, name: &str) -> bool {
+    /// Runtime-aware tool check that resolves per-conversation store overrides (such as `conversation.voiceTts`).
+    pub(crate) fn allows_tool_for_runtime(
+        self,
+        context: Option<&crate::runtime::RuntimeContext>,
+        cfg: &Value,
+        conversation: Option<&str>,
+        name: &str,
+    ) -> bool {
         if crate::rules::no_act_as_owner_enabled(cfg) && crate::rules::is_act_as_owner_tool(name) {
             return false;
         }
@@ -244,7 +252,7 @@ impl Profile {
             && matches!(name, "memory_acl" | "settings_get" | "settings_set");
         (self.menu().contains(&name) || group_admin_unlocked)
             && (!matches!(self, Self::Reserved2 | Self::Reserved2Owner)
-                || crate::social_state::reserved2_menu_tool(cfg, conversation, name))
+                || crate::social_state::reserved2_menu_tool_for_runtime(context, cfg, conversation, name))
             && match name {
                 "qq_send_private_message" => crate::settings::tool_enabled(cfg, "sendPrivate"),
                 "qq_send_group_message" => crate::settings::tool_enabled(cfg, "sendGroup"),

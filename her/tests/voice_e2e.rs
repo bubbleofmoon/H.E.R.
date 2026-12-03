@@ -2241,7 +2241,8 @@ fn config_view_reports_the_merged_voice_defaults_so_the_console_never_shows_voic
     assert_eq!(
         b["config"]["voice"],
         json!({"enabled": true, "dir": "audio", "maxSeconds": 60, "maxBytes": 20971520, "maxPerMinute": 5, "maxPerHour": 10,
-               "allowAbsolutePath": false, "defaultVolume": 1, "loudness": "normal", "ffmpegPath": "", "autoReadback": true})
+               "allowAbsolutePath": false, "defaultVolume": 1, "loudness": "normal", "ffmpegPath": "", "autoReadback": true,
+               "tts": {"enabled": false, "endpoint": null, "maxChars": 200, "timeoutMs": 30000, "refAudioPath": "", "promptText": "", "promptLang": "zh", "textLang": "auto"}})
     );
     assert_eq!(
         b["config"]["tools"]["sendVoice"], false,
@@ -2252,4 +2253,140 @@ fn config_view_reports_the_merged_voice_defaults_so_the_console_never_shows_voic
     let console2 = Console::start(&fx2);
     let (_, b) = console2.operator("GET", "/api/socialV2/config", Value::Null);
     assert_eq!(b["config"]["tools"]["sendVoice"], true);
+}
+
+fn tts_pcm_wav(half_secs: usize) -> Vec<u8> {
+    let data_bytes = 16_000 * half_secs;
+    let riff_size = 36 + data_bytes;
+    let mut out = Vec::with_capacity(8 + riff_size);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(riff_size as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&16_000u32.to_le_bytes());
+    out.extend_from_slice(&32_000u32.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    out.resize(out.len() + data_bytes, 0);
+    out
+}
+
+fn start_fake_tts_http(mode: Arc<std::sync::Mutex<&'static str>>, wav: Vec<u8>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let current = *mode.lock().unwrap();
+            match current {
+                "ok" => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wav.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&wav);
+                }
+                "500" => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Err\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno",
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+    origin
+}
+
+#[test]
+fn say_voice_e2e_synthesizes_sends_and_falls_back_cleanly_to_text() {
+    let bot = FakeOneBot::start();
+    let tts_mode = Arc::new(std::sync::Mutex::new("ok"));
+    let tts_origin = start_fake_tts_http(tts_mode.clone(), tts_pcm_wav(1));
+    let mut fx = fixture(
+        "say-voice-e2e",
+        &bot.url,
+        Options {
+            voice: json!({
+                "enabled": true,
+                "dir": "audio",
+                "tts": {
+                    "enabled": true,
+                    "endpoint": tts_origin,
+                    "refAudioPath": "ref.wav",
+                    "promptText": "你好",
+                    "promptLang": "zh",
+                    "textLang": "auto",
+                    "maxChars": 20,
+                    "timeoutMs": 5000
+                }
+            }),
+            ..Options::default()
+        },
+    );
+    fx.audio("ref.wav", &tts_pcm_wav(1));
+    // Verify pure-Rust PCM WAV fallback works even when ffprobe is missing.
+    fx.ffprobe = fx.tools.join("missing-ffprobe");
+    let console = Console::start(&fx);
+
+    // 1. Happy path: synthesizes WAV -> inspects via probe_wav_pcm -> sends OneBot record -> cleans tts-tmp.
+    let (status, body) = console.agent(
+        "POST",
+        "/api/socialV2/say-voice",
+        json!({"key": "group:111", "text": "今天天气不错", "token": AGENT}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(body.get("fallback").is_none(), "{body}");
+    assert!(bot.requests("send_group_msg").iter().any(|r| {
+        r["message"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|seg| seg["type"] == "record"))
+    }));
+    let tts_tmp = fx.root.join("data/voice/tts-tmp");
+    let leftovers: Vec<_> = fs::read_dir(&tts_tmp)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp wav must be removed after send: {leftovers:?}"
+    );
+
+    // 2. Synthesis 500 -> clean fallback to recorded text send + Component::Tts record.
+    *tts_mode.lock().unwrap() = "500";
+    let (status, body) = console.agent(
+        "POST",
+        "/api/socialV2/say-voice",
+        json!({"key": "group:111", "text": "合成失败改发文字", "token": AGENT}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["fallback"], "text");
+    assert_eq!(body["reason"], "refused");
+    assert!(bot.requests("send_group_msg").iter().any(|r| {
+        r["message"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|seg| seg["type"] == "text" && seg["data"]["text"] == "合成失败改发文字")
+        })
+    }));
+    let (rec_status, rec_body) =
+        console.operator("GET", "/api/recovery-record?component=tts", Value::Null);
+    assert_eq!(rec_status, 200, "{rec_body}");
+    assert!(
+        rec_body["records"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{rec_body}"
+    );
 }

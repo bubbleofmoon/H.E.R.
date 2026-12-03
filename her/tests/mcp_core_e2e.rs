@@ -161,7 +161,7 @@ fn hf119_direct_send_filters_quoted_model_copy_and_keeps_outgoing_original() {
 }
 
 /// The real `tools/list` of the frozen JS server (`mcp-snowluma-safe.js`) with every switch on, in registration order.
-const JS_TOOL_NAMES: [&str; 38] = [
+const JS_TOOL_NAMES: [&str; 39] = [
     "qq_status",
     "qq_list_groups",
     "qq_get_group_members",
@@ -196,6 +196,7 @@ const JS_TOOL_NAMES: [&str; 38] = [
     "qq_collect_sticker",
     "qq_send_voice",
     "qq_list_voices",
+    "qq_say_voice",
     "qq_get_self_image",
     "qq_sticker_note",
     "qq_set_sticker_remark",
@@ -1999,6 +2000,7 @@ fn discovery_and_prompt_follow_mode_and_capabilities() {
         for (name, enabled) in [
             ("qq_send_voice", with_voice),
             ("qq_list_voices", with_voice),
+            ("qq_say_voice", false),
             ("qq_list_stickers", with_stickers),
             ("qq_set_sticker_remark", with_remark),
             ("qq_send_group_message", with_group_send),
@@ -2018,7 +2020,7 @@ fn tool_registry_is_the_js_registration_in_order_and_follows_the_config_switches
         "registry",
         json!({
             "sticker": {"enabled": true},
-            "voice": {"enabled": true},
+            "voice": {"enabled": true, "tts": {"enabled": true}},
             "tools": {"sendVoice": true, "setStickerRemark": true}
         }),
     );

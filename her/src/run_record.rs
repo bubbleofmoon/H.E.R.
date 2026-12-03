@@ -54,6 +54,8 @@ pub enum Component {
     Process,
     /// Inbound voice transcription (`voice_stt`).
     Stt,
+    /// Local text-to-speech synthesis (`voice_tts`).
+    Tts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

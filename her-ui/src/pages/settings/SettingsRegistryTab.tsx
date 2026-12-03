@@ -25,7 +25,7 @@ const GROUP_LABELS: Record<string, string> = {
   'endpoint credentials': '外部端点凭据',
   'console authentication': '控制台鉴权',
   tools: '工具开关',
-  voice: '语音合成',
+  voice: '语音合成与转写',
   stickers: '表情包',
   media: '媒体与图片',
   alerts: '告警与通知',
@@ -204,7 +204,7 @@ export const SettingsRegistryTab: React.FC = () => {
                       rowRefs.current[item.key] = el;
                     }}
                     data-setting-key={item.key}
-                    className={`rounded-md border border-hairline bg-subtle/35 p-3 ${
+                    className={`min-w-0 rounded-md border border-hairline bg-subtle/35 p-3 ${
                       isHighlighted ? 'row-flash ring-2 ring-accent-fg' : ''
                     }`}
                   >

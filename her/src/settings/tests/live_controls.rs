@@ -207,3 +207,120 @@ fn voice_number_rejects_null_bool_empty_and_non_finite_values() {
         .collect();
     assert!(warnings.is_empty(), "invalid inputs must not emit duration warnings: {warnings:?}");
 }
+
+#[test]
+fn voice_transcription_global_settings_validate_clamp_and_canonicalize_empty_helper() {
+    let (root, context) = settings_fixture("voice stt global settings");
+    // Missing, null, and "" helper are canonicalized identically.
+    assert_eq!(crate::settings::VOICE_STT_HELPER.read(&context.load_config().unwrap()), Value::Null);
+    write_config(&root, |cfg| {
+        cfg["voiceTranscription"] = json!({"helper": "", "maxBytes": 10, "maxSeconds": 120, "timeoutMs": 500});
+    });
+    let loaded = context.load_config().unwrap();
+    assert_eq!(loaded["voiceTranscription"]["enabled"], json!(false));
+    assert_eq!(loaded["voiceTranscription"]["helper"], Value::Null);
+    assert_eq!(loaded["voiceTranscription"]["maxBytes"], json!(65_536));
+    assert_eq!(loaded["voiceTranscription"]["maxSeconds"], json!(60));
+    assert_eq!(loaded["voiceTranscription"]["timeoutMs"], json!(1_000));
+
+    // Setting empty string or null stores null; setting valid loopback origin stores it.
+    let (status, body) = post(&context, "/api/settings/set", json!({"setting": "voiceTranscription.helper", "value": "http://127.0.0.1:9000"}));
+    assert_eq!((status, body["value"].clone()), (200, json!("http://127.0.0.1:9000")), "{body}");
+    assert_eq!(stored_config(&root)["voiceTranscription"]["helper"], json!("http://127.0.0.1:9000"));
+
+    let (status, body) = post(&context, "/api/settings/set", json!({"setting": "voiceTranscription.helper", "value": ""}));
+    assert_eq!((status, body["value"].clone(), body["changed"].clone()), (200, Value::Null, json!(true)), "{body}");
+    let (status, body) = post(&context, "/api/settings/set", json!({"setting": "voiceTranscription.helper", "value": Value::Null}));
+    assert_eq!((status, body["value"].clone(), body["changed"].clone()), (200, Value::Null, json!(false)), "{body}");
+
+    // Refused helper values leave the store unchanged.
+    for invalid in ["http://localhost:9000", "https://127.0.0.1:9000", "http://127.0.0.1:9000/v1", "http://127.0.0.1", "   "] {
+        let (status, body) = post(&context, "/api/settings/set", json!({"setting": "voiceTranscription.helper", "value": invalid}));
+        assert_eq!(status, 400, "{invalid}: {body}");
+    }
+    assert_eq!(setting_view(&context, "voiceTranscription.helper")["stored"], Value::Null);
+
+    // Numeric bounds at edges.
+    for (key, min, max) in [
+        ("voiceTranscription.maxBytes", 65_536, 4_194_304),
+        ("voiceTranscription.maxSeconds", 1, 60),
+        ("voiceTranscription.timeoutMs", 1_000, 20_000),
+    ] {
+        assert_eq!(post(&context, "/api/settings/set", json!({"setting": key, "value": min - 1})).0, 400);
+        assert_eq!(post(&context, "/api/settings/set", json!({"setting": key, "value": min})).0, 200);
+        assert_eq!(post(&context, "/api/settings/set", json!({"setting": key, "value": max + 1})).0, 400);
+        assert_eq!(post(&context, "/api/settings/set", json!({"setting": key, "value": max})).0, 200);
+    }
+}
+
+#[test]
+fn voice_tts_settings_validate_clamp_and_enforce_loopback_endpoint() {
+    let (root, context) = settings_fixture("voice tts global settings");
+    for key in [
+        "socialV2.voice.tts.enabled",
+        "socialV2.voice.tts.endpoint",
+        "socialV2.voice.tts.maxChars",
+        "socialV2.voice.tts.timeoutMs",
+        "socialV2.voice.tts.refAudioPath",
+        "socialV2.voice.tts.promptText",
+        "socialV2.voice.tts.promptLang",
+        "socialV2.voice.tts.textLang",
+    ] {
+        let setting = crate::settings::find(key).unwrap_or_else(|| panic!("{key} must be registered"));
+        assert_eq!(setting.group, "voice", "{key}");
+        assert_eq!(setting.applies, "live", "{key}");
+        assert!(!setting.chat, "{key}");
+        assert!(!setting.secret, "{key}");
+    }
+
+    write_config(&root, |cfg| {
+        cfg["socialV2"] = json!({
+            "voice": {
+                "tts": {
+                    "endpoint": "",
+                    "maxChars": 5,
+                    "timeoutMs": 500,
+                    "promptLang": "invalid",
+                    "textLang": "invalid"
+                }
+            }
+        });
+    });
+    let loaded = context.load_config().unwrap();
+    assert_eq!(loaded["socialV2"]["voice"]["tts"]["enabled"], json!(false));
+    assert_eq!(loaded["socialV2"]["voice"]["tts"]["endpoint"], Value::Null);
+    assert_eq!(loaded["socialV2"]["voice"]["tts"]["maxChars"], json!(10));
+    assert_eq!(loaded["socialV2"]["voice"]["tts"]["timeoutMs"], json!(2_000));
+    assert_eq!(loaded["socialV2"]["voice"]["tts"]["promptLang"], json!("zh"));
+    assert_eq!(loaded["socialV2"]["voice"]["tts"]["textLang"], json!("auto"));
+
+    // Valid loopback endpoint stores; hostname/cloud/path/non-loopback are refused.
+    let (status, body) = post(&context, "/api/settings/set", json!({"setting": "socialV2.voice.tts.endpoint", "value": "http://127.0.0.1:9880"}));
+    assert_eq!((status, body["value"].clone()), (200, json!("http://127.0.0.1:9880")), "{body}");
+    for invalid in ["http://localhost:9880", "https://127.0.0.1:9880", "http://127.0.0.1:9880/tts", "http://192.168.1.10:9880", "http://127.0.0.1"] {
+        let (status, body) = post(&context, "/api/settings/set", json!({"setting": "socialV2.voice.tts.endpoint", "value": invalid}));
+        assert_eq!(status, 400, "{invalid}: {body}");
+    }
+
+    // Numeric bounds at edges.
+    for (key, min, max) in [
+        ("socialV2.voice.tts.maxChars", 10, 500),
+        ("socialV2.voice.tts.timeoutMs", 2_000, 60_000),
+    ] {
+        assert_eq!(post(&context, "/api/settings/set", json!({"setting": key, "value": min - 1})).0, 400);
+        assert_eq!(post(&context, "/api/settings/set", json!({"setting": key, "value": min})).0, 200);
+        assert_eq!(post(&context, "/api/settings/set", json!({"setting": key, "value": max + 1})).0, 400);
+        assert_eq!(post(&context, "/api/settings/set", json!({"setting": key, "value": max})).0, 200);
+    }
+
+    // Choices & text fields.
+    for (key, valid, invalid) in [
+        ("socialV2.voice.tts.promptLang", "ja", "auto"),
+        ("socialV2.voice.tts.textLang", "yue", "fr"),
+    ] {
+        assert_eq!(post(&context, "/api/settings/set", json!({"setting": key, "value": valid})).0, 200);
+        assert_eq!(post(&context, "/api/settings/set", json!({"setting": key, "value": invalid})).0, 400);
+    }
+    assert_eq!(post(&context, "/api/settings/set", json!({"setting": "socialV2.voice.tts.refAudioPath", "value": "ref.wav"})).0, 200);
+    assert_eq!(post(&context, "/api/settings/set", json!({"setting": "socialV2.voice.tts.promptText", "value": "你好世界"})).0, 200);
+}

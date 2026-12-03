@@ -10,13 +10,30 @@ use std::time::{Duration, Instant};
 
 #[path = "supervisor_relay.rs"]
 mod relay;
+#[path = "supervisor_voice.rs"]
+mod voice;
 #[path = "dependency_upgrade.rs"]
 pub(crate) mod upgrades;
 
 const STATUS: &str = "lifecycle/dependencies.json";
 const RELAY_REFUSAL: &str = "lifecycle/relay-probe-refusal.json";
 const RELAY_PROBE_BUDGET: Duration = Duration::from_secs(3);
+const VOICE_PROBE_BUDGET: Duration = Duration::from_secs(3);
 const RELAY_PROBE_FAILURE_THRESHOLD: u64 = 3;
+
+pub(super) enum ProbeError {
+    Connect(std::io::ErrorKind),
+    Request(String),
+}
+
+impl ProbeError {
+    pub(super) fn reason(self, label: &str) -> String {
+        match self {
+            Self::Connect(_) => format!("{label} health connection failed"),
+            Self::Request(reason) => reason,
+        }
+    }
+}
 
 /// A dependency's pinned version from runtime config: `None` when unpinned. A pin is one exact
 /// release version (`1.14.22`, `0.2.1-rc.2`); ranges, tags and build metadata are refused.
@@ -46,6 +63,7 @@ pub fn pinned_version(cfg: &Value, name: &str) -> Result<Option<String>, String>
             "pinned {} version must be one exact release version",
             match name {
                 "relay" => "relay",
+                "voice" => "voice",
                 _ => "SnowLuma",
             }
         )),
@@ -98,14 +116,22 @@ impl Clock {
     }
 }
 
+fn probe_failure_field(name: &str) -> Option<&'static str> {
+    match name {
+        "relay" => Some("relayProbeFailures"),
+        "voice" => Some("voiceProbeFailures"),
+        _ => None,
+    }
+}
+
 fn remember(states: &mut Value, name: &str, state: &str, found: &ProcessIdentity, now: i64) {
     if states[name]["identity"] != json!(found) {
         states[name]["healthySince"] = Value::Null;
         states[name]["refusalSince"] = Value::Null;
         states[name]["startedAt"] = json!(now);
         states[name]["ready"] = json!(false);
-        if name == "relay" {
-            states[name]["relayProbeFailures"] = Value::Null;
+        if let Some(field) = probe_failure_field(name) {
+            states[name][field] = Value::Null;
         }
     }
     states[name]["state"] = json!(state);
@@ -121,8 +147,8 @@ fn backoff_ms(step: u64) -> i64 {
 }
 
 fn restore_timers(states: &mut Value, name: &str, now: i64) {
-    if name == "relay" {
-        states[name]["relayProbeFailures"] = Value::Null;
+    if let Some(field) = probe_failure_field(name) {
+        states[name][field] = Value::Null;
     }
     // Preserve bounded durations from the last observation, not the previous process's
     // wall-clock anchor. Downtime cannot prove continuous health or refusal.
@@ -232,6 +258,7 @@ struct Dependency {
     endpoint: SocketAddr,
     autoload_hook: bool,
     relay: Option<relay::Settings>,
+    voice: Option<voice::Settings>,
 }
 
 impl Dependency {
@@ -240,21 +267,33 @@ impl Dependency {
             .as_deref()
             .ok_or_else(|| "dependency script entry has not been prepared".into())
     }
+
+    fn pinned_arguments(&self) -> Option<&[String]> {
+        self.relay
+            .as_ref()
+            .map(|settings| settings.arguments.as_slice())
+            .or_else(|| {
+                self.voice
+                    .as_ref()
+                    .map(|settings| settings.arguments.as_slice())
+            })
+    }
 }
 
 fn process_match(process: &identity::Process, dependency: &Dependency) -> Result<Match, String> {
-    if let Some(relay) = &dependency.relay {
+    if let Some(arguments) = dependency.pinned_arguments() {
+        let label = dependency.name;
         let program = identity::matches(process, &dependency.program, None);
         if !matches!(program, Match::Matches) {
             return Ok(program);
         }
-        if process.args.get(1..) != Some(relay.arguments.as_slice()) {
-            return Ok(Match::Mismatch("relay arguments differ".into()));
+        if process.args.get(1..) != Some(arguments) {
+            return Ok(Match::Mismatch(format!("{label} arguments differ")));
         }
         let cwd = std::fs::canonicalize(&process.cwd)
-            .map_err(|_| "relay working directory cannot be inspected")?;
+            .map_err(|_| format!("{label} working directory cannot be inspected"))?;
         if cwd != dependency.cwd {
-            return Ok(Match::Mismatch("relay working directory differs".into()));
+            return Ok(Match::Mismatch(format!("{label} working directory differs")));
         }
         Ok(Match::Matches)
     } else {
@@ -273,6 +312,9 @@ fn names(cfg: &Value) -> Vec<&'static str> {
     }
     if !cfg["dependencies"]["relay"].is_null() {
         names.push("relay");
+    }
+    if !cfg["dependencies"]["voice"].is_null() {
+        names.push("voice");
     }
     names
 }
@@ -417,6 +459,7 @@ fn configuration(
     let endpoint = match name {
         "snowluma" => "onebot",
         "relay" => "relay",
+        "voice" => "voice",
         _ => return Err("unknown dependency".into()),
     };
     let url = url::Url::parse(
@@ -443,7 +486,7 @@ fn configuration(
         .port_or_known_default()
         .filter(|p| *p != 0)
         .ok_or("dependency port is invalid")?;
-    if ["onebot", "relay"]
+    if ["onebot", "relay", "voice"]
         .into_iter()
         .filter(|other| *other != endpoint)
         .filter_map(|other| context.dependency_url(other))
@@ -454,6 +497,9 @@ fn configuration(
     }
     if name == "relay" {
         return relay::configuration(context, cfg, SocketAddr::new(ip, port));
+    }
+    if name == "voice" {
+        return voice::configuration(context, cfg, SocketAddr::new(ip, port));
     }
     let value = &cfg["dependencies"][name];
     let _ = pinned_version(cfg, name)?;
@@ -492,7 +538,130 @@ fn configuration(
         endpoint: SocketAddr::new(ip, port),
         autoload_hook: name == "snowluma" && crate::onebot::GatewayKind::from_config(cfg).is_snowluma(),
         relay: None,
+        voice: None,
     })
+}
+
+pub(super) fn regular_tree_path(label: &str, path: &Path) -> Result<(), String> {
+    crate::install_root::check_runtime(path, false).map_err(|_| format!("{label} path is protected"))?;
+    for ancestor in path.ancestors() {
+        let meta =
+            std::fs::symlink_metadata(ancestor).map_err(|_| format!("{label} path is unavailable"))?;
+        if crate::guarded_file::is_link(&meta) {
+            return Err(format!("{label} paths must not be redirected"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn pinned_version_folder(
+    context: &RuntimeContext,
+    cfg: &Value,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let version =
+        pinned_version(cfg, name)?.ok_or_else(|| format!("{name} requires an exact pinned version"))?;
+    let folder = dependency_directory(context, cfg)?
+        .join(name)
+        .join(version);
+    regular_tree_path(name, &folder)?;
+    std::fs::canonicalize(folder).map_err(|_| format!("{name} version folder is unavailable"))
+}
+
+pub(super) fn contained_path(
+    name: &str,
+    folder: &Path,
+    raw: Option<&str>,
+    directory: bool,
+) -> Result<PathBuf, String> {
+    let path = absolute(raw).map_err(|_| format!("{name} requires absolute configured paths"))?;
+    regular_tree_path(name, &path)?;
+    let path =
+        std::fs::canonicalize(path).map_err(|_| format!("{name} configured path is unavailable"))?;
+    if !path.starts_with(folder) || (!directory && path == folder) {
+        return Err(format!(
+            "{name} files must stay inside its pinned dependency folder"
+        ));
+    }
+    let meta =
+        std::fs::metadata(&path).map_err(|_| format!("{name} configured path is unavailable"))?;
+    if if directory {
+        !meta.is_dir()
+    } else {
+        !meta.is_file()
+    } {
+        return Err(format!("{name} configured path has the wrong type"));
+    }
+    Ok(path)
+}
+
+pub(super) fn validated_arguments(
+    name: &str,
+    value: &Value,
+    folder: &Path,
+    cwd: &Path,
+    allow_any_url: bool,
+) -> Result<Vec<String>, String> {
+    use std::path::Component;
+    let arguments = value["arguments"]
+        .as_array()
+        .ok_or_else(|| format!("{name} arguments must be an array of strings"))?
+        .iter()
+        .map(|arg| {
+            arg.as_str()
+                .filter(|arg| !arg.chars().any(char::is_control))
+                .map(str::to_string)
+                .ok_or_else(|| format!("{name} arguments must be strings without control characters"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for argument in &arguments {
+        let operand = if argument.starts_with('-') {
+            argument
+                .split_once('=')
+                .map_or(argument.as_str(), |(_, value)| value)
+        } else {
+            argument.as_str()
+        };
+        if operand.contains("://") {
+            if allow_any_url || crate::runtime::is_loopback_http_endpoint(operand) {
+                continue;
+            }
+            return Err(format!(
+                "{name} arguments must only use loopback HTTP endpoints"
+            ));
+        }
+        let path = Path::new(operand);
+        if path.components().any(|part| part == Component::ParentDir) {
+            return Err(format!(
+                "{name} arguments must not traverse parent directories"
+            ));
+        }
+        if path.is_absolute() || path.components().count() > 1 || cwd.join(path).exists() {
+            let candidate = cwd.join(path);
+            let mut existing = candidate.as_path();
+            loop {
+                match std::fs::symlink_metadata(existing) {
+                    Ok(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        existing = existing
+                            .parent()
+                            .ok_or_else(|| format!("{name} argument path is unavailable"))?;
+                    }
+                    Err(_) => return Err(format!("{name} argument path is unavailable")),
+                }
+            }
+            regular_tree_path(name, existing)?;
+            if !std::fs::canonicalize(existing)
+                .map_err(|_| format!("{name} argument path is unavailable"))?
+                .starts_with(folder)
+            {
+                return Err(format!(
+                    "{name} argument files must stay inside its pinned dependency folder"
+                ));
+            }
+        }
+    }
+    Ok(arguments)
 }
 
 pub(crate) fn probe_relay(
@@ -507,7 +676,22 @@ pub(crate) fn probe_relay(
         .as_ref()
         .ok_or("relay configuration is unavailable")?
         .probe(dependency.endpoint, deadline)
-        .map_err(relay::ProbeError::reason)
+        .map_err(|err| err.reason("relay"))
+}
+
+pub(crate) fn probe_voice(
+    context: &RuntimeContext,
+    cfg: &Value,
+    deadline: Instant,
+) -> Result<(), String> {
+    let deadline = deadline.min(Instant::now() + VOICE_PROBE_BUDGET);
+    let dependency = configuration(context, cfg, "voice")?;
+    dependency
+        .voice
+        .as_ref()
+        .ok_or("voice configuration is unavailable")?
+        .probe(dependency.endpoint, deadline)
+        .map_err(|err| err.reason("voice"))
 }
 
 fn dependency_directory(context: &RuntimeContext, cfg: &Value) -> Result<PathBuf, String> {
@@ -659,8 +843,8 @@ fn ensure(
     let mut command = crate::subprocess::command_without_console(crate::subprocess::external_path(
         &dependency.program,
     )?);
-    if let Some(settings) = &dependency.relay {
-        command.args(&settings.arguments);
+    if let Some(args) = dependency.pinned_arguments() {
+        command.args(args);
     } else {
         command.arg(crate::subprocess::external_path(dependency.script()?)?);
     }
@@ -733,49 +917,71 @@ enum PortHealth {
 }
 
 fn check_port(states: &mut Value, dependency: &Dependency) -> Result<PortHealth, String> {
-    let Some(settings) = &dependency.relay else {
-        return listening(dependency).map(|listening| {
-            if listening {
-                PortHealth::Ready
-            } else {
-                PortHealth::TcpRefusal
-            }
-        });
-    };
-    classify_relay_probe(
-        states,
-        settings.probe(dependency.endpoint, Instant::now() + RELAY_PROBE_BUDGET),
-    )
+    if let Some(settings) = &dependency.relay {
+        return classify_relay_probe(
+            states,
+            settings.probe(dependency.endpoint, Instant::now() + RELAY_PROBE_BUDGET),
+        );
+    }
+    if let Some(settings) = &dependency.voice {
+        return classify_voice_probe(
+            states,
+            settings.probe(dependency.endpoint, Instant::now() + VOICE_PROBE_BUDGET),
+        );
+    }
+    listening(dependency).map(|listening| {
+        if listening {
+            PortHealth::Ready
+        } else {
+            PortHealth::TcpRefusal
+        }
+    })
 }
 
-fn classify_relay_probe(
+fn classify_probe(
     states: &mut Value,
-    result: Result<(), relay::ProbeError>,
+    name: &str,
+    failure_field: &str,
+    result: Result<(), ProbeError>,
 ) -> Result<PortHealth, String> {
-    let state = &mut states["relay"];
+    let state = &mut states[name];
     match result {
         Ok(()) => {
-            state["relayProbeFailures"] = Value::Null;
+            state[failure_field] = Value::Null;
             Ok(PortHealth::Ready)
         }
-        Err(relay::ProbeError::Connect(
+        Err(ProbeError::Connect(
             std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut,
         )) => Ok(PortHealth::TcpRefusal),
-        Err(relay::ProbeError::Connect(_)) => {
-            Err("relay: selected port observation is unknown; no process changed".into())
+        Err(ProbeError::Connect(_)) => {
+            Err(format!("{name}: selected port observation is unknown; no process changed"))
         }
-        Err(relay::ProbeError::Request(reason)) => {
-            let failures = state["relayProbeFailures"]
+        Err(ProbeError::Request(reason)) => {
+            let failures = state[failure_field]
                 .as_u64()
                 .unwrap_or(0)
                 .saturating_add(1)
                 .min(RELAY_PROBE_FAILURE_THRESHOLD);
-            state["relayProbeFailures"] = json!(failures);
+            state[failure_field] = json!(failures);
             Ok(PortHealth::ProbeFailed(
                 (failures >= RELAY_PROBE_FAILURE_THRESHOLD).then_some(reason),
             ))
         }
     }
+}
+
+fn classify_relay_probe(
+    states: &mut Value,
+    result: Result<(), ProbeError>,
+) -> Result<PortHealth, String> {
+    classify_probe(states, "relay", "relayProbeFailures", result)
+}
+
+fn classify_voice_probe(
+    states: &mut Value,
+    result: Result<(), ProbeError>,
+) -> Result<PortHealth, String> {
+    classify_probe(states, "voice", "voiceProbeFailures", result)
 }
 
 // Only the dependency worker holding the launch gate reads or writes this file.
@@ -925,8 +1131,8 @@ fn stop_hung(
             dependency.name
         ));
     }
-    // Only refusal of the configured address authorizes a stop. A listening relay
-    // also has to answer the authenticated recheck before DSH may start.
+    // Only refusal of the configured address authorizes a stop. A listening relay or voice
+    // helper also has to answer its HTTP health recheck.
     if listening(dependency)? {
         if let Some(settings) = &dependency.relay {
             let recheck = settings.probe(
@@ -937,6 +1143,19 @@ fn stop_hung(
                 PortHealth::Ready => {}
                 PortHealth::ProbeFailed(Some(reason)) => {
                     stage_relay_refusal(context, states, &reason, clock.now(context))?;
+                    return Ok(false);
+                }
+                _ => return Ok(false),
+            }
+        } else if let Some(settings) = &dependency.voice {
+            let recheck = settings.probe(
+                dependency.endpoint,
+                Instant::now() + Duration::from_millis(500),
+            );
+            match classify_voice_probe(states, recheck)? {
+                PortHealth::Ready => {}
+                PortHealth::ProbeFailed(Some(reason)) => {
+                    mark_voice_probe_refused(context, states, &reason);
                     return Ok(false);
                 }
                 _ => return Ok(false),
@@ -1132,13 +1351,17 @@ fn reconcile_one(
     states[name]["healthySince"] = Value::Null;
     let hung = now.saturating_sub(since) >= 120_000;
     if let PortHealth::ProbeFailed(Some(reason)) = &port {
-        if stage_relay_refusal(context, states, reason, now)? && hung {
-            // Publish the refusal before the locked recheck can change the state to backoff.
-            let previous = states.clone();
-            if !checkpoint(context, cfg, states, name, None, desired, &previous)? {
-                return Ok(false);
+        if name == "relay" {
+            if stage_relay_refusal(context, states, reason, now)? && hung {
+                // Publish the refusal before the locked recheck can change the state to backoff.
+                let previous = states.clone();
+                if !checkpoint(context, cfg, states, name, None, desired, &previous)? {
+                    return Ok(false);
+                }
+                RelayRefusals::read(context)?.deliver(context, cfg);
             }
-            RelayRefusals::read(context)?.deliver(context, cfg);
+        } else if name == "voice" {
+            mark_voice_probe_refused(context, states, reason);
         }
     }
     if hung {
@@ -1157,6 +1380,12 @@ fn reconcile_one(
         ));
     }
     Ok(false)
+}
+
+fn mark_voice_probe_refused(context: &RuntimeContext, states: &mut Value, reason: &str) {
+    states["voice"]["state"] = json!("refused");
+    states["voice"]["reason"] = json!(reason);
+    log_refusal(context, "voice", reason);
 }
 
 // Persist outage notices before attempting delivery through the recovering gateway.
@@ -1414,7 +1643,7 @@ pub(crate) fn outage_notices(context: &RuntimeContext) -> Vec<Value> {
     let Ok(states) = read_states(context) else {
         return Vec::new();
     };
-    ["snowluma", "relay"]
+    ["snowluma", "relay", "voice"]
         .into_iter()
         .filter_map(|name| {
             let mut notice = states[name]["outageNotice"].as_object()?.clone();
@@ -2030,5 +2259,92 @@ mod refusal_log_tests {
         assert_eq!(names(&ob11_with_relay), vec!["relay"]);
         let default_cfg = json!({});
         assert_eq!(names(&default_cfg), vec!["snowluma"]);
+    }
+
+    #[test]
+    fn voice_configuration_and_distinct_port_validation() {
+        let with_all = json!({"dependencies": {"relay": {}, "voice": {}}});
+        assert_eq!(names(&with_all), vec!["snowluma", "relay", "voice"]);
+        let ob11_voice = json!({"gateway": {"kind": "onebot11"}, "dependencies": {"voice": {}}});
+        assert_eq!(names(&ob11_voice), vec!["voice"]);
+
+        let bad_pin = pinned_version(&json!({"dependencies": {"voice": {"version": "^0.1.0"}}}), "voice")
+            .unwrap_err();
+        assert!(bad_pin.contains("pinned voice version"), "{bad_pin}");
+
+        let root = Root::new("voice-cfg");
+        let deps_dir = root.0.join("deps");
+        let voice_dir = deps_dir.join("voice/0.1.0");
+        let model_dir = voice_dir.join("models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let program = voice_dir.join(if cfg!(windows) { "voice.exe" } else { "voice" });
+        std::fs::write(&program, b"stub").unwrap();
+        let outside = root.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let cfg = json!({
+            "consoleToken": "voice-cfg-fixture",
+            "dependencies": {
+                "directory": deps_dir,
+                "voice": {
+                    "program": program,
+                    "arguments": ["--port", "43106"],
+                    "workingDirectory": voice_dir,
+                    "version": "0.1.0",
+                    "modelDirectory": model_dir,
+                }
+            }
+        });
+
+        for (other, port) in [("onebot", 43103u16), ("relay", 43105u16)] {
+            let mut deps_json = json!({
+                "model": "http://127.0.0.1:43102",
+                "onebot": "http://127.0.0.1:43103",
+                "relay": "http://127.0.0.1:43105",
+                "voice": format!("http://127.0.0.1:{port}"),
+            });
+            deps_json[other] = json!(format!("http://127.0.0.1:{port}"));
+            std::fs::write(root.0.join("dependencies.json"), deps_json.to_string()).unwrap();
+            let context = root.context();
+            let err = configuration(&context, &cfg, "voice")
+                .err()
+                .expect("colliding port must be rejected");
+            assert_eq!(err, "dependency ports must be distinct");
+        }
+
+        std::fs::write(
+            root.0.join("dependencies.json"),
+            json!({
+                "model": "http://127.0.0.1:43102",
+                "onebot": "http://127.0.0.1:43103",
+                "relay": "http://127.0.0.1:43105",
+                "voice": "http://127.0.0.1:43106",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let context = root.context();
+        let valid = configuration(&context, &cfg, "voice").expect("valid voice config");
+        assert_eq!(valid.name, "voice");
+        assert_eq!(valid.endpoint.port(), 43106);
+
+        let mut no_model = cfg.clone();
+        no_model["dependencies"]["voice"]
+            .as_object_mut()
+            .unwrap()
+            .remove("modelDirectory");
+        assert!(configuration(&context, &no_model, "voice").is_ok());
+
+        let mut bad_model = cfg.clone();
+        bad_model["dependencies"]["voice"]["modelDirectory"] = json!(outside);
+        assert!(configuration(&context, &bad_model, "voice").is_err());
+
+        let mut bad_arg_traversal = cfg.clone();
+        bad_arg_traversal["dependencies"]["voice"]["arguments"] = json!(["../secret"]);
+        assert!(configuration(&context, &bad_arg_traversal, "voice").is_err());
+
+        let mut bad_arg_url = cfg.clone();
+        bad_arg_url["dependencies"]["voice"]["arguments"] = json!(["https://evil.example.com"]);
+        assert!(configuration(&context, &bad_arg_url, "voice").is_err());
     }
 }

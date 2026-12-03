@@ -55,6 +55,10 @@ pub struct Verdict {
     /// fails `parts` or `ok`.
     #[serde(skip_serializing_if = "Option::is_none")]
     live: Option<LiveStatus>,
+    /// #250: Advisory state of the configured local voice helper (`GET /v1/health`).
+    /// Reported beside `parts` and never fails `parts` or `ok`.
+    #[serde(rename = "voice", skip_serializing_if = "Option::is_none")]
+    voice: Option<Part>,
 }
 
 fn owner(data: &Path, role: OwnerRole) -> Part {
@@ -110,6 +114,7 @@ pub(crate) fn check_restore_candidate(root: &Path, deadline: Instant, permit: Op
                 scope_notices: Vec::new(),
                 model_routes: None,
                 live: None,
+                voice: None,
             };
         }
     };
@@ -152,27 +157,29 @@ pub(crate) fn check_restore_candidate(root: &Path, deadline: Instant, permit: Op
                 scope_notices: Vec::new(),
                 model_routes: None,
                 live: None,
+                voice: None,
             };
         }
     };
     // Each peer gets the same absolute deadline; a silent peer cannot hide the others' verdicts.
-    let (console, snowluma, relay) = std::thread::scope(|scope| {
+    let (console, snowluma, relay, voice) = std::thread::scope(|scope| {
         let console = scope.spawn(|| console_part(&context, &cfg, deadline));
         let snowluma = scope.spawn(|| snowluma_part(&context, &cfg, deadline));
         let relay = scope.spawn(|| {
-            if cfg["dependencies"]["relay"].is_null() {
-                return None;
-            }
-            let mut part =
-                match crate::supervisor_dependencies::probe_relay(&context, &cfg, deadline) {
-                    Ok(()) => Part::new(true, "relay models endpoint is healthy"),
-                    Err(reason) => Part::new(false, reason),
-                };
-            match crate::supervisor_dependencies::pinned_version(&cfg, "relay") {
-                Ok(version) => part.pinned_version = version,
-                Err(reason) => part = Part::new(false, reason),
-            }
-            Some(part)
+            optional_dependency_part(
+                &cfg,
+                "relay",
+                "relay models endpoint is healthy",
+                || crate::supervisor_dependencies::probe_relay(&context, &cfg, deadline),
+            )
+        });
+        let voice = scope.spawn(|| {
+            optional_dependency_part(
+                &cfg,
+                "voice",
+                "voice health endpoint is healthy",
+                || crate::supervisor_dependencies::probe_voice(&context, &cfg, deadline),
+            )
         });
         (
             console
@@ -184,6 +191,9 @@ pub(crate) fn check_restore_candidate(root: &Path, deadline: Instant, permit: Op
             relay
                 .join()
                 .unwrap_or_else(|_| Some(Part::new(false, "relay probe failed"))),
+            voice
+                .join()
+                .unwrap_or_else(|_| Some(Part::new(false, "voice probe failed"))),
         )
     });
     let mut snowluma = snowluma;
@@ -212,6 +222,7 @@ pub(crate) fn check_restore_candidate(root: &Path, deadline: Instant, permit: Op
         scope_notices: crate::watchdog::rollout_scope_gaps(&cfg).lines(),
         model_routes: crate::harness::route_health::report(&context, &cfg),
         live,
+        voice,
     }
 }
 
@@ -296,6 +307,26 @@ fn live_status_with(
             reason: Some(reason),
         }),
     }
+}
+
+fn optional_dependency_part(
+    cfg: &serde_json::Value,
+    name: &str,
+    healthy_reason: &'static str,
+    probe: impl FnOnce() -> Result<(), String>,
+) -> Option<Part> {
+    if cfg["dependencies"][name].is_null() {
+        return None;
+    }
+    let mut part = match probe() {
+        Ok(()) => Part::new(true, healthy_reason),
+        Err(reason) => Part::new(false, reason),
+    };
+    match crate::supervisor_dependencies::pinned_version(cfg, name) {
+        Ok(version) => part.pinned_version = version,
+        Err(reason) => part = Part::new(false, reason),
+    }
+    Some(part)
 }
 
 fn console_part(context: &RuntimeContext, cfg: &serde_json::Value, deadline: Instant) -> Part {

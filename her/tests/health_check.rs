@@ -1655,3 +1655,72 @@ fn supervisor_starts_live_bridge_before_gateway_without_kill_and_connects_when_g
         "{ready_verdict}"
     );
 }
+
+#[test]
+fn voice_helper_health_is_reported_beside_parts_and_never_fails_ok() {
+    let mut rig = Rig::new();
+    let voice_dir = rig.fixture.0.join("deps/voice/0.1.0");
+    std::fs::create_dir_all(&voice_dir).unwrap();
+    let voice_prog = voice_dir.join(if cfg!(windows) { "voice.exe" } else { "voice" });
+    std::fs::write(&voice_prog, b"stub").unwrap();
+
+    let voice_server = Server::new(
+        "/v1/health",
+        Reply::Json(200, json!({"ok": true, "ready": true})),
+    );
+    let deps_path = rig.fixture.0.join("dependencies.json");
+    let mut deps: Value = serde_json::from_slice(&std::fs::read(&deps_path).unwrap()).unwrap();
+    deps["voice"] = json!(voice_server.url());
+    std::fs::write(&deps_path, deps.to_string()).unwrap();
+
+    rig.config["dependencies"] = json!({
+        "directory": rig.fixture.0.join("deps"),
+        "voice": {
+            "program": voice_prog,
+            "arguments": [],
+            "workingDirectory": voice_dir,
+            "version": "0.1.0"
+        }
+    });
+    rig.save_config();
+
+    let (code, pass_verdict) = rig.fixture.check(&[]);
+    assert_eq!(code, 0, "{pass_verdict}");
+    assert_eq!(pass_verdict["ok"], true, "{pass_verdict}");
+    assert!(
+        pass_verdict["parts"].get("voice").is_none(),
+        "voice must never be inserted into parts: {pass_verdict}"
+    );
+    assert_eq!(pass_verdict["voice"]["verdict"], "pass", "{pass_verdict}");
+    assert_eq!(
+        pass_verdict["voice"]["pinnedVersion"], "0.1.0",
+        "{pass_verdict}"
+    );
+
+    voice_server.set(Reply::Json(200, json!({"ok": true, "ready": false})));
+    let (code, not_ready_verdict) = rig.fixture.check(&[]);
+    assert_eq!(code, 0, "{not_ready_verdict}");
+    assert_eq!(not_ready_verdict["ok"], true, "{not_ready_verdict}");
+    assert!(not_ready_verdict["parts"].get("voice").is_none());
+    assert_eq!(
+        not_ready_verdict["voice"]["verdict"], "fail",
+        "{not_ready_verdict}"
+    );
+
+    voice_server.set(Reply::Json(503, json!({"ok": false})));
+    let (code, refused_verdict) = rig.fixture.check(&[]);
+    assert_eq!(code, 0, "{refused_verdict}");
+    assert_eq!(refused_verdict["ok"], true, "{refused_verdict}");
+    assert!(refused_verdict["parts"].get("voice").is_none());
+    assert_eq!(
+        refused_verdict["voice"]["verdict"], "fail",
+        "{refused_verdict}"
+    );
+
+    drop(voice_server);
+    let (code, down_verdict) = rig.fixture.check(&[]);
+    assert_eq!(code, 0, "{down_verdict}");
+    assert_eq!(down_verdict["ok"], true, "{down_verdict}");
+    assert!(down_verdict["parts"].get("voice").is_none());
+    assert_eq!(down_verdict["voice"]["verdict"], "fail", "{down_verdict}");
+}

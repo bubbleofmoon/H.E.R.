@@ -23,6 +23,7 @@ const RECOVERY_COMPONENTS = [
   { value: 'snowluma', label: 'snowluma' },
   { value: 'process', label: 'process' },
   { value: 'stt', label: 'stt' },
+  { value: 'tts', label: 'tts' },
 ];
 
 const RECOVERY_OUTCOMES = [
