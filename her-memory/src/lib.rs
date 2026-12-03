@@ -694,14 +694,19 @@ fn recall_is_identifier(term: &str) -> bool {
 /// `covered` is the number of distinct message characters the shared terms cover (知道 and 道了
 /// cover three, not four). A single shared term is judged by its own length, never by how often
 /// the message repeats it.
-fn recall_qualifies(shared: &[&String], covered: usize) -> bool {
+fn recall_qualifies(
+    shared: &[&String],
+    covered: usize,
+    min_shared_chars: usize,
+    long_term_chars: usize,
+) -> bool {
     match shared {
         [] => false,
         [one] => {
             recall_is_identifier(one)
-                || one.chars().filter(|c| recall_counts(*c)).count() >= RECALL_LONG_TERM_CHARS
+                || one.chars().filter(|c| recall_counts(*c)).count() >= long_term_chars
         }
-        _ => covered >= RECALL_MIN_SHARED_CHARS,
+        _ => covered >= min_shared_chars,
     }
 }
 
@@ -764,6 +769,48 @@ fn recall_match_expression(terms: &[String]) -> String {
         .join(" OR ")
 }
 
+/// Parameterization seam for `Dream-RSI` offline recall threshold sweeps.
+/// `Default` matches the frozen runtime constants verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallConfig {
+    pub max_distance: f64,
+    pub rank_offset: f64,
+    pub min_shared_chars: usize,
+    pub long_term_chars: usize,
+    pub fusion_depth: usize,
+    pub max_items: usize,
+    pub sparse_shared_weight: f64,
+    pub sparse_bm25_weight: f64,
+    pub sparse_pinned_boost: f64,
+    pub sparse_importance_boost: f64,
+    pub sparse_recency_boost: f64,
+    pub sparse_hits_boost: f64,
+    /// Optional fixed clock (epoch ms) for deterministic offline `Dream-RSI` replay.
+    #[serde(default)]
+    pub reference_now_ms: Option<i64>,
+}
+
+impl Default for RecallConfig {
+    fn default() -> Self {
+        Self {
+            max_distance: dense::MAX_DISTANCE,
+            rank_offset: 60.0,
+            min_shared_chars: RECALL_MIN_SHARED_CHARS,
+            long_term_chars: RECALL_LONG_TERM_CHARS,
+            fusion_depth: FUSION_DEPTH,
+            max_items: RECALL_MAX_ITEMS,
+            sparse_shared_weight: 0.5,
+            sparse_bm25_weight: 0.5,
+            sparse_pinned_boost: 0.02,
+            sparse_importance_boost: 0.015,
+            sparse_recency_boost: 0.01,
+            sparse_hits_boost: 0.005,
+            reference_now_ms: None,
+        }
+    }
+}
+
 /// Automatic recall fuses applicable local semantic and sparse ranks. Both channels
 /// filter by reader scope and the ids already held by this session generation.
 /// Hits are not counted here: the caller counts the items it actually delivered with `record_hits`.
@@ -774,9 +821,28 @@ pub fn recall(
     limit: usize,
     exclude: &[i64],
 ) -> rusqlite::Result<Vec<Hit>> {
-    let limit = limit.min(RECALL_MAX_ITEMS);
+    recall_with_config(
+        reader,
+        text,
+        semantic,
+        limit,
+        exclude,
+        &RecallConfig::default(),
+    )
+}
+
+/// Parameterized recall used by offline `Dream-RSI` threshold sweeps.
+pub fn recall_with_config(
+    reader: &Reader<'_>,
+    text: &str,
+    semantic: Option<SemanticQuery<'_>>,
+    limit: usize,
+    exclude: &[i64],
+    config: &RecallConfig,
+) -> rusqlite::Result<Vec<Hit>> {
+    let limit = limit.min(config.max_items);
     // A message under four letters, digits or Han characters is too short to say what it is about.
-    if limit == 0 || text.chars().filter(|c| recall_counts(*c)).count() < RECALL_MIN_SHARED_CHARS {
+    if limit == 0 || text.chars().filter(|c| recall_counts(*c)).count() < config.min_shared_chars {
         return Ok(Vec::new());
     }
     let excluded = if exclude.is_empty() {
@@ -787,14 +853,22 @@ pub fn recall(
     };
 
     let dense = semantic
-        .and_then(|query| dense::rank(query, reader, &excluded, FUSION_DEPTH))
+        .and_then(|query| {
+            dense::rank_with_ceiling(
+                query,
+                reader,
+                &excluded,
+                config.fusion_depth,
+                config.max_distance,
+            )
+        })
         .unwrap_or_default();
     let sparse_depth = if dense.is_empty() {
         limit
     } else {
-        FUSION_DEPTH
+        config.fusion_depth
     };
-    let sparse = match sparse_recall(reader, text, &excluded, sparse_depth) {
+    let sparse = match sparse_recall_with_config(reader, text, &excluded, sparse_depth, config) {
         Ok(hits) => hits,
         Err(error) if dense.is_empty() => return Err(error),
         Err(error) => {
@@ -808,18 +882,32 @@ pub fn recall(
     let mut hits = if dense.is_empty() {
         sparse
     } else {
-        fuse_recall(sparse, dense, limit)
+        fuse_recall_with_offset(sparse, dense, limit, config.rank_offset)
     };
     reader.attach_provenance(&mut hits)?;
     Ok(hits)
 }
 
+#[cfg(test)]
 fn fuse_recall(sparse: Vec<Hit>, dense: Vec<Hit>, limit: usize) -> Vec<Hit> {
-    const RANK_OFFSET: f64 = 60.0;
+    fuse_recall_with_offset(sparse, dense, limit, 60.0)
+}
+
+fn fuse_recall_with_offset(
+    sparse: Vec<Hit>,
+    dense: Vec<Hit>,
+    limit: usize,
+    rank_offset: f64,
+) -> Vec<Hit> {
+    let offset = if rank_offset.is_finite() && rank_offset >= 0.0 {
+        rank_offset
+    } else {
+        60.0
+    };
     let mut fused = std::collections::HashMap::<i64, Hit>::new();
     for ranking in [sparse, dense] {
         for (position, mut hit) in ranking.into_iter().enumerate() {
-            hit.score = 1.0 / (RANK_OFFSET + 1.0 + position as f64);
+            hit.score = 1.0 / (offset + 1.0 + position as f64);
             fused
                 .entry(hit.id)
                 .and_modify(|existing| existing.score += hit.score)
@@ -832,11 +920,22 @@ fn fuse_recall(sparse: Vec<Hit>, dense: Vec<Hit>, limit: usize) -> Vec<Hit> {
     hits
 }
 
+#[cfg(test)]
 fn sparse_recall(
     reader: &Reader<'_>,
     text: &str,
     excluded: &str,
     limit: usize,
+) -> rusqlite::Result<Vec<Hit>> {
+    sparse_recall_with_config(reader, text, excluded, limit, &RecallConfig::default())
+}
+
+fn sparse_recall_with_config(
+    reader: &Reader<'_>,
+    text: &str,
+    excluded: &str,
+    limit: usize,
+    config: &RecallConfig,
 ) -> rusqlite::Result<Vec<Hit>> {
     let (conn, reader_key, is_owner) = (reader.conn, reader.key.as_str(), reader.is_owner);
     let spans = recall_term_spans(text);
@@ -857,7 +956,7 @@ fn sparse_recall(
     let expression = recall_match_expression(&terms);
     let mut stmt = conn.prepare(&sql)?;
 
-    let now = now_ms();
+    let now = config.reference_now_ms.unwrap_or_else(now_ms);
     let mut scored: Vec<Hit> = Vec::new();
     let mut offset = 0usize;
     while offset < RECALL_MAX_CANDIDATES && scored.len() < limit {
@@ -890,18 +989,23 @@ fn sparse_recall(
                 .flat_map(|(_, positions)| positions.iter().copied())
                 .collect();
             let shared_chars = covered.len();
-            if !recall_qualifies(&shared, shared_chars) {
+            if !recall_qualifies(
+                &shared,
+                shared_chars,
+                config.min_shared_chars,
+                config.long_term_chars,
+            ) {
                 continue;
             }
             let (rank, pinned, importance, hits, created_at) = (row.6, row.7, row.8, row.9, row.10);
             let age_days = ((now - created_at) as f64 / 86_400_000.0).max(0.0);
-            // Relevance spans most of [0, 1); the boosts add at most 0.05 in total.
-            let relevance =
-                0.5 * (shared_chars as f64 / 12.0).tanh() + 0.5 * (-rank).max(0.0).tanh();
-            let boost = 0.02 * if pinned != 0 { 1.0 } else { 0.0 }
-                + 0.015 * importance.clamp(0.0, 1.0)
-                + 0.01 * (-age_days / 30.0).exp()
-                + 0.005 * ((hits as f64) / 5.0).tanh();
+            // Relevance spans most of [0, 1); the boosts add at most 0.05 in total under default weights.
+            let relevance = config.sparse_shared_weight * (shared_chars as f64 / 12.0).tanh()
+                + config.sparse_bm25_weight * (-rank).max(0.0).tanh();
+            let boost = config.sparse_pinned_boost * if pinned != 0 { 1.0 } else { 0.0 }
+                + config.sparse_importance_boost * importance.clamp(0.0, 1.0)
+                + config.sparse_recency_boost * (-age_days / 30.0).exp()
+                + config.sparse_hits_boost * ((hits as f64) / 5.0).tanh();
             scored.push(hit_from_row(row, relevance + boost));
         }
         if last_page {
@@ -2200,5 +2304,142 @@ mod tests {
             "SELECT id, conversation, scope, occurred_at, saved_at, participants_json, summary, sources_json, provenance, source_kind, superseded_by, created_at FROM dated_events",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn recall_with_config_applies_custom_thresholds_and_ceiling() {
+        struct DummyResources(std::path::PathBuf);
+        impl ModelResources for DummyResources {
+            fn resources_dir(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn read_model_file(&self, _relative: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn model_file_stamp(&self, _relative: &str) -> Option<FileStamp> {
+                None
+            }
+        }
+        let store = MemoryStore::open_prepared(
+            Connection::open_in_memory().unwrap(),
+            Some("private:7001".to_string()),
+        )
+        .unwrap();
+        let reader = store.for_reader("private:7001");
+        for (idx, text) in ["咖啡烘焙笔记一", "咖啡烘焙笔记二", "咖啡烘焙笔记三"]
+            .iter()
+            .enumerate()
+        {
+            reader
+                .write_message(
+                    VerifiedMessage {
+                        id: &format!("m-sparse-{idx}"),
+                        text,
+                        author_id: "7001",
+                        position: (10 + idx as i64, 0),
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+        }
+        // Dense hit with cosine distance ~0.29 (1 - cos(theta) = 1 - 0.7071 = 0.2929),
+        // which exceeds default MAX_DISTANCE (0.22) but passes ceiling 0.35.
+        reader
+            .write_message(
+                VerifiedMessage {
+                    id: "m-dense-1",
+                    text: "纯语义召回记忆样本",
+                    author_id: "7001",
+                    position: (20, 0),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let model = DenseModel::with_loader(|_| {
+            Some(Box::new(|texts: &[String]| {
+                Some(
+                    texts
+                        .iter()
+                        .map(|t| {
+                            let mut v = vec![0.0f32; 512];
+                            if t.contains("纯语义") {
+                                v[0] = std::f32::consts::FRAC_1_SQRT_2;
+                                v[1] = std::f32::consts::FRAC_1_SQRT_2;
+                            } else if t.contains("完全无关查询") {
+                                v[0] = 1.0;
+                            } else {
+                                v[2] = 1.0;
+                            }
+                            v
+                        })
+                        .collect(),
+                )
+            }))
+        });
+        let resources = std::sync::Arc::new(DummyResources(std::path::PathBuf::from("dummy")));
+        let default_hits = super::recall(
+            &reader,
+            "完全无关查询",
+            Some(SemanticQuery {
+                query: "完全无关查询",
+                resources: resources.clone(),
+                model: Some(&model),
+            }),
+            5,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            default_hits.is_empty(),
+            "default max_distance=0.22 must exclude distance ~0.29"
+        );
+
+        let wider = RecallConfig {
+            max_distance: 0.35,
+            max_items: 2,
+            ..RecallConfig::default()
+        };
+        let wider_hits = super::recall_with_config(
+            &reader,
+            "完全无关查询",
+            Some(SemanticQuery {
+                query: "完全无关查询",
+                resources,
+                model: Some(&model),
+            }),
+            5,
+            &[],
+            &wider,
+        )
+        .unwrap();
+        assert_eq!(
+            wider_hits.len(),
+            1,
+            "wider ceiling 0.35 must admit dense hit"
+        );
+
+        let capped = RecallConfig {
+            max_items: 2,
+            ..RecallConfig::default()
+        };
+        let capped_hits =
+            super::recall_with_config(&reader, "咖啡烘焙笔记", None, 5, &[], &capped).unwrap();
+        assert_eq!(capped_hits.len(), 2, "max_items=2 must cap sparse hits");
+
+        let custom_offset = RecallConfig {
+            rank_offset: 10.0,
+            ..RecallConfig::default()
+        };
+        let sparse_only =
+            super::recall_with_config(&reader, "咖啡烘焙笔记", None, 5, &[], &custom_offset)
+                .unwrap();
+        assert_eq!(sparse_only.len(), 3);
+        let default_sparse = super::recall(&reader, "咖啡烘焙笔记", None, 5, &[]).unwrap();
+        assert_eq!(
+            sparse_only.iter().map(|h| h.id).collect::<Vec<_>>(),
+            default_sparse.iter().map(|h| h.id).collect::<Vec<_>>()
+        );
     }
 }

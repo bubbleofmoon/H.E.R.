@@ -809,6 +809,17 @@ pub(crate) fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
             "evolution ledger routes are restricted to administrators",
         ));
     }
+    if crate::console_eval::is_route_for(method, path) {
+        let body_limit = if method == "POST" {
+            BodyLimit::Max1Mb
+        } else {
+            BodyLimit::None
+        };
+        return Some(
+            RoutePolicy::admin("eval routes are restricted to administrators")
+                .with_body(body_limit),
+        );
+    }
     if matches!(method, "GET" | "POST")
         && (path == "/api/schedule" || path.starts_with("/api/schedule/"))
     {
