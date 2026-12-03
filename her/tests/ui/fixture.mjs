@@ -288,6 +288,15 @@ export async function withFixture(cli, action) {
       memory.prepare(
         "INSERT INTO impression_card_evidence (id, card_version_id, conversation, scope, message_seq, quote, owner_fact, superseded_by, created_at) VALUES (2, 2, ?, 'group', 2, 'Fixture pending quote', 0, NULL, 2000)",
       ).run(GROUP_KEY);
+      memory.prepare(
+        "INSERT INTO impression_cards (id, person_id, scope, active_version, pending_version, updated_at) VALUES (2, '5002', ?, 1, 2, 2000)",
+      ).run(GROUP_KEY);
+      memory.prepare(
+        "INSERT INTO impression_card_versions (id, card_id, version, summary, provenance, status, created_at, source_run) VALUES (3, 2, 1, 'Fixture seeded card two', 'inference', 'active', 1000, 'digest:fixture')",
+      ).run();
+      memory.prepare(
+        "INSERT INTO impression_card_versions (id, card_id, version, summary, provenance, status, created_at, source_run) VALUES (4, 2, 2, 'Fixture rejected impression update', 'inference', 'pending', 2000, 'digest:fixture-reject')",
+      ).run();
     } finally {
       memory.close();
     }

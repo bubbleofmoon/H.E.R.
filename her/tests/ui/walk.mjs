@@ -502,10 +502,21 @@ export const walks = {
       await usable(page.getByText('初始印象卡生成').first());
     },
     'migration-run': async ({ page }) => {
-      const run = await click(page, page.getByRole('button', { name: '执行记忆迁移' }), 'POST', '/api/memory/migration/run');
+      const maxStepsInput = page.getByLabel('单次最大步数（可选）');
+      await maxStepsInput.fill('10');
+      const run = await click(
+        page,
+        page.getByRole('button', { name: '执行记忆迁移' }),
+        'POST',
+        '/api/memory/migration/run',
+        200,
+        true,
+        req => assert.equal(req.postDataJSON().maxSteps, 10),
+      );
       assert.equal(run.ok, true);
       assert.equal(run.status?.complete, true);
       await usable(page.getByText('已完成').first());
+      await maxStepsInput.fill('');
     },
     'slang-tabs': async ({ page }) => {
       await switchTab(page, '黑话词库');
@@ -667,6 +678,28 @@ export const walks = {
       await page.getByText('等待管理员确认').waitFor({ state: 'hidden', timeout: 8000 });
       await usable(page.getByText('当前生效印象 · v2').first());
       await usable(page.getByText('Fixture pending impression update').first());
+
+      await click(page, page.getByRole('button', { name: /5002/ }).first(), 'GET', '/api/memory/person');
+      await usable(page.getByText('Fixture rejected impression update').first());
+      await click(
+        page,
+        page.getByRole('button', { name: '拒绝待审版本' }),
+        'POST',
+        '/api/memory/person/approve',
+        200,
+        true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.person, '5002');
+          assert.equal(body.scope, GROUP_KEY);
+          assert.equal(body.approve, false);
+        },
+      );
+      await page.getByText('等待管理员确认').waitFor({ state: 'hidden', timeout: 8000 });
+      await usable(page.getByText('Fixture seeded card two').first());
+
+      await click(page, page.getByRole('button', { name: /5001/ }).first(), 'GET', '/api/memory/person');
+      await usable(page.getByText('当前生效印象 · v2').first());
     },
     'people-cards-correct': async ({ page }) => {
       await page.getByRole('button', { name: '纠正此行' }).first().click();

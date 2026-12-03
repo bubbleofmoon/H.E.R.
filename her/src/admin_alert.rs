@@ -1044,6 +1044,18 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn assert_skipped(context: &RuntimeContext, key: &str) {
+        let records = crate::recovery_log::page(context, &crate::run_record::Query::default())
+            .unwrap()
+            .records;
+        let expected_event = format!("owner-alert-{key}");
+        let skipped = records
+            .iter()
+            .find(|r| r.event == expected_event)
+            .unwrap();
+        assert_eq!(skipped.outcome, Outcome::Skipped);
+    }
+
     #[test]
     fn deliver_private_with_suppresses_plain_alert_when_owner_changes() {
         use crate::onebot::{MemoryOneBot, OneBot};
@@ -1071,14 +1083,7 @@ mod tests {
         );
         assert!(!delivered);
         assert_eq!(mem.count("send_private_msg"), 0);
-        let records = crate::recovery_log::page(&context, &crate::run_record::Query::default())
-            .unwrap()
-            .records;
-        let skipped = records
-            .iter()
-            .find(|r| r.event == "owner-alert-owner-changed")
-            .unwrap();
-        assert_eq!(skipped.outcome, Outcome::Skipped);
+        assert_skipped(&context, "owner-changed");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1109,14 +1114,7 @@ mod tests {
         );
         assert!(!delivered_cleared);
         assert_eq!(mem.count("send_private_msg"), 0);
-        let records = crate::recovery_log::page(&context, &crate::run_record::Query::default())
-            .unwrap()
-            .records;
-        let cleared_record = records
-            .iter()
-            .find(|r| r.event == "owner-alert-owner-cleared")
-            .unwrap();
-        assert_eq!(cleared_record.outcome, Outcome::Skipped);
+        assert_skipped(&context, "owner-cleared");
 
         std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
         let (status, reply) = crate::console::admin_request(
@@ -1139,14 +1137,7 @@ mod tests {
         );
         assert!(!delivered_overridden);
         assert_eq!(mem.count("send_private_msg"), 0);
-        let records = crate::recovery_log::page(&context, &crate::run_record::Query::default())
-            .unwrap()
-            .records;
-        let overridden_record = records
-            .iter()
-            .find(|r| r.event == "owner-alert-owner-overridden")
-            .unwrap();
-        assert_eq!(overridden_record.outcome, Outcome::Skipped);
+        assert_skipped(&context, "owner-overridden");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1196,14 +1187,7 @@ mod tests {
             .map(|g| g.id)
             .collect();
         assert_eq!(pending_ids, vec![gap_id]);
-        let records = crate::recovery_log::page(&context, &crate::run_record::Query::default())
-            .unwrap()
-            .records;
-        let skipped = records
-            .iter()
-            .find(|r| r.event == "owner-alert-gap-owner-changed")
-            .unwrap();
-        assert_eq!(skipped.outcome, Outcome::Skipped);
+        assert_skipped(&context, "gap-owner-changed");
         drop(journal);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1268,14 +1252,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(after["allFailed"]["alerted"], false);
         assert!(after["allFailed"].get("claim").is_none());
-        let records = crate::recovery_log::page(&context, &crate::run_record::Query::default())
-            .unwrap()
-            .records;
-        let skipped = records
-            .iter()
-            .find(|r| r.event == "owner-alert-route-owner-changed")
-            .unwrap();
-        assert_eq!(skipped.outcome, Outcome::Skipped);
+        assert_skipped(&context, "route-owner-changed");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1302,14 +1279,7 @@ mod tests {
         );
         assert!(!delivered);
         assert_eq!(mem.count("send_private_msg"), 0);
-        let records = crate::recovery_log::page(&context, &crate::run_record::Query::default())
-            .unwrap()
-            .records;
-        let skipped = records
-            .iter()
-            .find(|r| r.event == "owner-alert-invalid-cfg")
-            .unwrap();
-        assert_eq!(skipped.outcome, Outcome::Skipped);
+        assert_skipped(&context, "invalid-cfg");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -26,4 +26,4 @@ H.E.R. runs an owned Rust `Harness` ([ADR 0006](0006-own-harness-dsh-upstream.md
 ## Consequences
 
 - Track 04 (`#26`, `#30`, `#31`) and subsequent companion self-evolution tracks share one `Playbook` / `Evolution ledger` / `Regression gate` contract.
-- The public `Eval site` and local LoRA fine-tuning tracks are retired; blind A/B review runs locally in the console on the owner's machines.
+- The public eval site and local LoRA fine-tuning tracks are retired; blind A/B review runs locally in the console on the owner's machines.

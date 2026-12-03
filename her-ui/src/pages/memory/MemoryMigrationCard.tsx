@@ -122,12 +122,8 @@ export const MemoryMigrationCard: React.FC = () => {
     const trimmed = maxStepsInput.trim();
     let parsedMaxSteps: number | undefined;
     if (trimmed !== '') {
-      if (!/^\d+$/.test(trimmed)) {
-        pushToast('单次最大步数必须为正整数', 'warn');
-        return;
-      }
       const num = Number(trimmed);
-      if (!Number.isSafeInteger(num) || num <= 0) {
+      if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(num) || num <= 0) {
         pushToast('单次最大步数必须为正整数', 'warn');
         return;
       }
