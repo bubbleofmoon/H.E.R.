@@ -843,8 +843,8 @@ mod tests {
             .count();
         let qq = names.iter().filter(|n| n.starts_with("qq_")).count();
         assert_eq!(mem, 7, "memory 系列应有 7 个工具");
-        assert_eq!(qq, 38, "qq_* 应有 38 个工具（JS 全部注册）");
-        assert_eq!(tools.len(), 45, "合计 45 个");
+        assert_eq!(qq, 39, "qq_* 应有 39 个工具（全部注册）");
+        assert_eq!(tools.len(), 46, "合计 46 个");
     }
 
     #[test]

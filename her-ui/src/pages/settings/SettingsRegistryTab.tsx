@@ -204,7 +204,7 @@ export const SettingsRegistryTab: React.FC = () => {
                       rowRefs.current[item.key] = el;
                     }}
                     data-setting-key={item.key}
-                    className={`rounded-md border border-hairline bg-subtle/35 p-3 ${
+                    className={`min-w-0 rounded-md border border-hairline bg-subtle/35 p-3 ${
                       isHighlighted ? 'row-flash ring-2 ring-accent-fg' : ''
                     }`}
                   >

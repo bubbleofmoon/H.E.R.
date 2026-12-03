@@ -257,16 +257,16 @@ export const SettingField: React.FC<{
             {setting.isSet ? '已设置' : '未设置'}
           </Badge>
         </div>
-        <div className="font-mono text-micro text-fg-muted">{setting.key}</div>
+        <div className="break-all font-mono text-micro text-fg-muted">{setting.key}</div>
         <p className="text-compact text-fg-secondary">{setting.hint}</p>
       </div>
     );
   }
 
   return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <label htmlFor={inputId} className="text-compact font-medium text-fg">
+    <div className="min-w-0 space-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label htmlFor={inputId} className="min-w-0 text-compact font-medium text-fg">
           {setting.label}
         </label>
         {(defaultPreview !== null || onReset) && (
@@ -293,7 +293,7 @@ export const SettingField: React.FC<{
           </div>
         )}
       </div>
-      <div className="font-mono text-micro text-fg-muted">{setting.key}</div>
+      <div className="break-all font-mono text-micro text-fg-muted">{setting.key}</div>
 
       {kind.type === 'switch' ? (
         <div className="flex items-center gap-2 pt-0.5">
