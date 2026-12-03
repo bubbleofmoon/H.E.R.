@@ -989,6 +989,30 @@ impl<'a> AdminCaller<'a> {
     }
 }
 
+pub(crate) const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+
+pub(crate) fn parse_json_object(body: &str) -> Result<Value, (u16, String)> {
+    match serde_json::from_str::<Value>(body) {
+        Ok(value) if value.is_object() => Ok(value),
+        _ => Err((400, "body must be a JSON object".to_string())),
+    }
+}
+
+pub(crate) fn json_failure(status: u16, message: &str) -> (u16, &'static str, String) {
+    (
+        status,
+        JSON_CONTENT_TYPE,
+        json!({ "ok": false, "error": message }).to_string(),
+    )
+}
+
+pub(crate) fn json_response(result: Result<Value, (u16, String)>) -> (u16, &'static str, String) {
+    match result {
+        Ok(value) => (200, JSON_CONTENT_TYPE, value.to_string()),
+        Err((status, message)) => json_failure(status, &message),
+    }
+}
+
 pub(crate) struct VerifiedCaller {
     pub(crate) context: RuntimeContext,
     pub(crate) config: Value,

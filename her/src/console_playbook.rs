@@ -3,11 +3,8 @@
 //! Mounted behind the console front (`AdminCaller`: Host, credential, JSON and Origin checks,
 //! 1 MiB body limit on POSTs); storage, gating, and activation live in `playbook.rs`.
 
-use crate::console_front::AdminCaller;
-use serde_json::{json, Value};
+use crate::console_front::{json_response, parse_json_object, AdminCaller};
 use std::collections::HashMap;
-
-const JSON_TYPE: &str = "application/json; charset=utf-8";
 
 pub fn is_route(path: &str) -> bool {
     is_route_for("GET", path) || is_route_for("POST", path)
@@ -32,12 +29,6 @@ pub fn route(
     body: &str,
 ) -> (u16, &'static str, String) {
     let context = caller.context();
-    let object = || -> Result<Value, (u16, String)> {
-        match serde_json::from_str::<Value>(body) {
-            Ok(value) if value.is_object() => Ok(value),
-            _ => Err((400, "body must be a JSON object".to_string())),
-        }
-    };
     let result = match (method, path) {
         ("GET", "/api/playbooks/proposals") => crate::playbook::list(
             context,
@@ -45,27 +36,20 @@ pub fn route(
             query.get("status").map(String::as_str),
         ),
         ("POST", "/api/playbooks/propose") => {
-            object().and_then(|b| crate::playbook::propose(context, &b))
+            parse_json_object(body).and_then(|b| crate::playbook::propose(context, &b))
         }
         ("POST", "/api/playbooks/approve") => {
-            object().and_then(|b| crate::playbook::approve(caller, &b))
+            parse_json_object(body).and_then(|b| crate::playbook::approve(caller, &b))
         }
         ("POST", "/api/playbooks/reject") => {
-            object().and_then(|b| crate::playbook::reject(context, &b))
+            parse_json_object(body).and_then(|b| crate::playbook::reject(context, &b))
         }
         ("POST", "/api/playbooks/rollback") => {
-            object().and_then(|b| crate::playbook::rollback(caller, &b))
+            parse_json_object(body).and_then(|b| crate::playbook::rollback(caller, &b))
         }
         _ => Err((404, "unknown playbook route".to_string())),
     };
-    match result {
-        Ok(value) => (200, JSON_TYPE, value.to_string()),
-        Err((status, message)) => failure(status, &message),
-    }
-}
-
-fn failure(status: u16, message: &str) -> (u16, &'static str, String) {
-    (status, JSON_TYPE, json!({"ok": false, "error": message}).to_string())
+    json_response(result)
 }
 
 #[cfg(test)]
@@ -74,6 +58,7 @@ mod tests {
     use crate::console_front::{route_policy, AdminCaller, AgentPolicy, BodyLimit};
     use crate::harness::one_shot::{install_test_model, Job, ModelError, OneShot};
     use crate::runtime::RuntimeContext;
+    use serde_json::{json, Value};
     use std::sync::Arc;
 
     struct Fixture {

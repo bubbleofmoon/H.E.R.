@@ -2,12 +2,11 @@
 //! Mounted behind the console front (Host, credential, JSON and Origin checks, audit);
 //! storage and bounded read-back live in `evolution_ledger.rs`.
 
-use crate::console_front::AdminCaller;
+use crate::console_front::{json_response, AdminCaller};
 use crate::evolution_ledger::{self, LedgerQuery, LEDGER_MAX_ENTRIES};
 use serde_json::json;
 use std::collections::HashMap;
 
-const JSON_TYPE: &str = "application/json; charset=utf-8";
 const DEFAULT_LIMIT: usize = 50;
 
 pub fn is_route(path: &str) -> bool {
@@ -61,14 +60,7 @@ pub fn route(
         ("GET", "/api/evolution/summary") => evolution_ledger::summarize(context),
         _ => Err((404, "unknown evolution route".to_string())),
     };
-    match result {
-        Ok(value) => (200, JSON_TYPE, value.to_string()),
-        Err((status, message)) => failure(status, &message),
-    }
-}
-
-fn failure(status: u16, message: &str) -> (u16, &'static str, String) {
-    (status, JSON_TYPE, json!({"ok": false, "error": message}).to_string())
+    json_response(result)
 }
 
 #[cfg(test)]
@@ -220,5 +212,55 @@ mod tests {
         assert_eq!(sum_parsed["totalEntries"], 3);
         assert_eq!(sum_parsed["byModelRoute"]["cloud-main"], 2);
         assert_eq!(sum_parsed["byModelRoute"]["local-planner"], 1);
+    }
+
+    #[test]
+    fn evolution_routes_scrub_secrets_and_blacklist_in_ledger_and_summary() {
+        let fix = Fixture::new("scrub");
+        std::fs::write(
+            fix.root.join("config/model-text-blacklist.json"),
+            r#"{"strip":["SENSITIVE_CHAT_QUOTE"]}"#,
+        )
+        .unwrap();
+        std::fs::write(fix.root.join("config/harness-api-key"), "secret-key-evolution-531").unwrap();
+
+        let patch = json!({"notes": "SENSITIVE_CHAT_QUOTE"});
+        record_entry(
+            &fix.context,
+            NewLedgerEntry {
+                created_at_ms: Some(2000),
+                round: None,
+                tier: LedgerTier::Tier1Persona,
+                target_kind: "persona".to_string(),
+                target_id: "p1".to_string(),
+                problem_tag: "tag-SENSITIVE_CHAT_QUOTE".to_string(),
+                status: LedgerStatus::Rejected,
+                edit_summary: "notes: SENSITIVE_CHAT_QUOTE".to_string(),
+                edit_fingerprint: compute_edit_fingerprint("p1", "notes", &patch),
+                rationale: "secret-key-evolution-531 fixture-console-token-531".to_string(),
+                predicted_outcome: "SENSITIVE_CHAT_QUOTE".to_string(),
+                observed_outcome: "blocked secret-key-evolution-531".to_string(),
+                model_route: "local-planner".to_string(),
+                model_id: "m1".to_string(),
+                version_before: Some(1),
+                version_after: None,
+                suggestion_id: Some("ps1".to_string()),
+                gate_summary: Some(json!({"detail": "SENSITIVE_CHAT_QUOTE secret-key-evolution-531"})),
+            },
+        )
+        .unwrap();
+
+        let caller = AdminCaller::new(&fix.context);
+        let (st_led, _, body_led) = route(caller, "GET", "/api/evolution/ledger", &HashMap::new(), "");
+        assert_eq!(st_led, 200);
+        let (st_sum, _, body_sum) = route(caller, "GET", "/api/evolution/summary", &HashMap::new(), "");
+        assert_eq!(st_sum, 200);
+
+        for body in [&body_led, &body_sum] {
+            assert!(!body.contains("SENSITIVE_CHAT_QUOTE"), "chat quote leaked: {body}");
+            assert!(!body.contains("secret-key-evolution-531"), "harness key leaked: {body}");
+            assert!(!body.contains("fixture-console-token-531"), "console token leaked: {body}");
+            assert!(body.contains("【已隐藏】"), "expected redaction marker: {body}");
+        }
     }
 }

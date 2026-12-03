@@ -1,5 +1,5 @@
 //! Unconditional loopback-only egress enforcement for offline Playbook evaluation over real
-//! `Eval set` inputs (Track 11 #534, ADR 0012).
+//! `Eval set` inputs (Track 11 #534, ADR 0013).
 //!
 //! Enforced unconditionally in BOTH production and tests:
 //! - Accepts strictly `http://127.0.0.1:<port>`, `http://[::1]:<port>`, or `http://localhost:<port>`

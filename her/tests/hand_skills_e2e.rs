@@ -406,4 +406,64 @@ fn hand_skills_lifecycle_gate_leakage_approve_and_rollback_e2e() {
         led_body["total"].as_u64().unwrap_or(0) >= 6,
         "expected tier2_skill entries in evolution_ledger: {led_body}"
     );
+
+    // 9. Contrastive probe with baseline already passing must NOT forge deltaGain=1:
+    //    `domain` rejects (409) while `invariant` accepts with deltaGain=0.
+    let (st_dom_zero, dom_zero_body) = admin_call(
+        port,
+        "POST",
+        "/api/skills/probe",
+        Some(&json!({
+            "executionContext": {
+                "kind": "async_worker_hand",
+                "taskId": "task-vm-zero-gain",
+                "sandboxKind": "linux_worker_vm"
+            },
+            "skillId": "domain-zero-gain",
+            "candidateKind": "domain",
+            "maxProbes": 1,
+            "summary": "No real gain over baseline",
+            "skillMd": "# Domain Zero\nKeep baseline.",
+            "experienceMd": "## Findings\nBaseline already passed.",
+            "probeCases": [{
+                "caseId": "c-pass",
+                "prompt": "check",
+                "expectedSignal": "ok",
+                "baselinePassed": true,
+                "candidatePassed": true,
+                "observation": "baseline already passed"
+            }]
+        })),
+    );
+    assert_eq!(st_dom_zero, 409, "{dom_zero_body}");
+
+    let (st_inv_zero, inv_zero_body) = admin_call(
+        port,
+        "POST",
+        "/api/skills/probe",
+        Some(&json!({
+            "executionContext": {
+                "kind": "async_worker_hand",
+                "taskId": "task-vm-inv-hold",
+                "sandboxKind": "linux_worker_vm"
+            },
+            "skillId": "invariant-hold",
+            "candidateKind": "invariant",
+            "maxProbes": 1,
+            "summary": "Hold passing invariant without regression",
+            "skillMd": "# Invariant Hold\nCheck cleanly.",
+            "experienceMd": "## Findings\nPreserves passing invariant.",
+            "probeCases": [{
+                "caseId": "c-pass",
+                "prompt": "check",
+                "expectedSignal": "ok",
+                "baselinePassed": true,
+                "candidatePassed": true,
+                "observation": "invariant maintained"
+            }]
+        })),
+    );
+    assert_eq!(st_inv_zero, 200, "{inv_zero_body}");
+    assert_eq!(inv_zero_body["skill"]["gateSummary"]["deltaGain"], 0);
+    assert_eq!(inv_zero_body["skill"]["gateSummary"]["deltaHurt"], 0);
 }

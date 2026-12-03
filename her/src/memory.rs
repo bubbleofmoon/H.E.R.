@@ -95,32 +95,28 @@ pub fn open_read_only_for_runtime(context: &RuntimeContext) -> Result<Connection
     .map_err(|_| "cannot open memory backup source".to_string())
 }
 
-/// Open an existing `data/memory.db` at `root` strictly read-only without mutating the root
-/// or creating WAL/SHM sidecars when none are active. Returns `Ok(None)` when absent.
-pub(crate) fn open_read_only_at_root(root: &std::path::Path) -> Result<Option<Connection>, String> {
-    for sidecar in ["memory.db-wal", "memory.db-shm", "memory.db-journal"] {
-        crate::runtime::resolve_contained_path(
-            root,
-            "data",
-            sidecar,
-            PathIntent::ReadOptionalFile,
-        )
-        .map_err(|_| "selected memory database is unavailable".to_string())?;
+/// Open an existing SQLite database under `root/<area>/<db_name>` strictly read-only without
+/// mutating the root or creating WAL/SHM sidecars when none are active. Returns `Ok(None)` when absent.
+pub(crate) fn open_sqlite_read_only(
+    root: &std::path::Path,
+    area: &str,
+    db_name: &str,
+) -> Result<Option<Connection>, String> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = format!("{db_name}{suffix}");
+        crate::runtime::resolve_contained_path(root, area, &sidecar, PathIntent::ReadOptionalFile)
+            .map_err(|_| format!("selected {db_name} database is unavailable"))?;
     }
-    let path = crate::runtime::resolve_contained_path(
-        root,
-        "data",
-        "memory.db",
-        PathIntent::ReadOptionalFile,
-    )
-    .map_err(|_| "selected memory database is unavailable".to_string())?;
+    let path =
+        crate::runtime::resolve_contained_path(root, area, db_name, PathIntent::ReadOptionalFile)
+            .map_err(|_| format!("selected {db_name} database is unavailable"))?;
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() && !crate::guarded_file::is_link(&meta) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => return Err("selected memory database is unavailable".to_string()),
+        _ => return Err(format!("selected {db_name} database is unavailable")),
     }
-    let wal_path = path.with_file_name("memory.db-wal");
-    let shm_path = path.with_file_name("memory.db-shm");
+    let wal_path = path.with_file_name(format!("{db_name}-wal"));
+    let shm_path = path.with_file_name(format!("{db_name}-shm"));
     let wal_active = matches!(std::fs::symlink_metadata(&wal_path), Ok(m) if m.len() > 0)
         || std::fs::symlink_metadata(&shm_path).is_ok();
     let conn = if !wal_active {
@@ -153,9 +149,15 @@ pub(crate) fn open_read_only_at_root(root: &std::path::Path) -> Result<Option<Co
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
     }
-    .map_err(|_| "cannot open memory database read-only".to_string())?;
+    .map_err(|_| format!("cannot open {db_name} read-only"))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     Ok(Some(conn))
+}
+
+/// Open an existing `data/memory.db` at `root` strictly read-only without mutating the root
+/// or creating WAL/SHM sidecars when none are active. Returns `Ok(None)` when absent.
+pub(crate) fn open_read_only_at_root(root: &std::path::Path) -> Result<Option<Connection>, String> {
+    open_sqlite_read_only(root, "data", "memory.db")
 }
 
 /// Open the selected runtime's memory database without imposing caller-specific PRAGMA policy.

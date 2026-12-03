@@ -3,15 +3,13 @@
 //! Mounted behind the console front (`AdminCaller`: Host, credential, JSON and Origin checks,
 //! 1 MiB body limit on POSTs); storage, gating, and activation live in `hand_skills.rs`.
 
-use crate::console_front::AdminCaller;
+use crate::console_front::{json_response, parse_json_object, AdminCaller};
 use crate::hand_skills::{
     self, CandidateKind, ExecutionContext, ProbeCase, ProposeProbeRequest, SandboxKind,
     SkillScript, MAX_PROBES_PER_ROUND,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-
-const JSON_TYPE: &str = "application/json; charset=utf-8";
 
 pub fn is_route(path: &str) -> bool {
     is_route_for("GET", path) || is_route_for("POST", path)
@@ -233,12 +231,6 @@ pub fn route(
     body: &str,
 ) -> (u16, &'static str, String) {
     let context = caller.context();
-    let object = || -> Result<Value, (u16, String)> {
-        match serde_json::from_str::<Value>(body) {
-            Ok(value) if value.is_object() => Ok(value),
-            _ => Err((400, "body must be a JSON object".to_string())),
-        }
-    };
     let result = match (method, path) {
         ("GET", "/api/skills") => {
             let cfg = context
@@ -252,15 +244,15 @@ pub fn route(
                 query.get("kind").map(String::as_str),
             )
         }
-        ("POST", "/api/skills/probe") => object()
+        ("POST", "/api/skills/probe") => parse_json_object(body)
             .and_then(|b| parse_probe_request(&b))
             .and_then(|req| hand_skills::propose_probe_compose(context, req))
             .map(|skill| json!({ "ok": true, "skill": skill })),
-        ("POST", "/api/skills/approve") => object()
+        ("POST", "/api/skills/approve") => parse_json_object(body)
             .and_then(|b| require_skill_id(&b))
             .and_then(|id| hand_skills::approve(context, &id))
             .map(|skill| json!({ "ok": true, "skill": skill })),
-        ("POST", "/api/skills/reject") => object()
+        ("POST", "/api/skills/reject") => parse_json_object(body)
             .and_then(|b| {
                 let id = require_skill_id(&b)?;
                 let reason = b
@@ -271,24 +263,13 @@ pub fn route(
             })
             .and_then(|(id, reason)| hand_skills::reject(context, &id, reason.as_deref()))
             .map(|skill| json!({ "ok": true, "skill": skill })),
-        ("POST", "/api/skills/rollback") => object()
+        ("POST", "/api/skills/rollback") => parse_json_object(body)
             .and_then(|b| require_skill_id(&b))
             .and_then(|id| hand_skills::rollback(context, &id))
             .map(|skill| json!({ "ok": true, "skill": skill })),
         _ => Err((404, "unknown hand skill route".to_string())),
     };
-    match result {
-        Ok(value) => (200, JSON_TYPE, value.to_string()),
-        Err((status, message)) => failure(status, &message),
-    }
-}
-
-fn failure(status: u16, message: &str) -> (u16, &'static str, String) {
-    (
-        status,
-        JSON_TYPE,
-        json!({ "ok": false, "error": message }).to_string(),
-    )
+    json_response(result)
 }
 
 #[cfg(test)]

@@ -21,11 +21,10 @@ const MONTHLY_DRIFT_CAP: f64 = 0.15;
 const CHECKER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Lock order:
-/// `locks/social-v2.lock` -> `locks/personas.lock` -> `locks/persona-suggestions.lock`
+/// `locks/social-v2.lock` -> `locks/personas.lock` -> `locks/persona-suggestions.lock` -> `locks/evolution-ledger.lock`
 ///
-/// NEVER acquire `locks/personas.lock` or `locks/social-v2.lock` while holding
-/// `locks/persona-suggestions.lock`, and NEVER hold any lock across `.await` or
-/// model/network calls.
+/// NEVER acquire `locks/personas.lock`, `locks/social-v2.lock`, or `locks/persona-suggestions.lock`
+/// out of order, and NEVER hold any lock across `.await` or model/network calls.
 static GATE: Mutex<()> = Mutex::new(());
 
 type Failure = (u16, String);
@@ -848,7 +847,7 @@ fn weekly_auto_applied_count(doc: &Value, persona_id: &str, now_ms: i64) -> usiz
         .unwrap_or(0)
 }
 
-fn parse_checker_json(raw: &str) -> Option<(bool, String)> {
+pub(crate) fn parse_checker_json(raw: &str) -> Option<(bool, String)> {
     let trimmed = raw.trim();
     let candidate = if let Some(start) = trimmed.find('{') {
         if let Some(end) = trimmed.rfind('}') {
@@ -1114,6 +1113,7 @@ pub(crate) fn submit_from_tool_with_route(
                 regret_summary: vec!["[p4:hurt] l1_patch_validation".to_string()],
                 rejection_reason: Some(err.clone()),
                 faithfulness_passed: None,
+                model_l2_passed: None,
             };
             let fail_patch = json!({ part: proposed_text });
             let fail_fp = crate::evolution_ledger::compute_edit_fingerprint(
@@ -1252,6 +1252,7 @@ pub(crate) fn submit_from_tool_with_route(
             regret_summary: Vec::new(),
             rejection_reason: Some(reason_text.clone()),
             faithfulness_passed: None,
+            model_l2_passed: None,
         };
         record_ledger_best_effort(
             context,
@@ -1609,6 +1610,12 @@ pub(crate) fn submit_from_tool_with_route(
             evidence_snippets: &evidence_texts,
             edit_fingerprint: "",
             run_faithfulness_suite: true,
+            model_l2: crate::regression_gate::ModelLayer2Check::Precomputed(Ok(
+                crate::regression_gate::ModelLayer2Verdict {
+                    approved,
+                    reason: checker_reason.clone(),
+                },
+            )),
         },
     );
 
@@ -2171,6 +2178,21 @@ pub(crate) fn approve(
         })
         .unwrap_or_default();
 
+    let prior_model_l2 = suggestion
+        .get("checkerDecision")
+        .and_then(|d| d.get("approved").and_then(Value::as_bool))
+        .map(|approved| {
+            let reason = suggestion
+                .pointer("/checkerDecision/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            crate::regression_gate::ModelLayer2Check::Precomputed(Ok(
+                crate::regression_gate::ModelLayer2Verdict { approved, reason },
+            ))
+        })
+        .unwrap_or(crate::regression_gate::ModelLayer2Check::Skip);
+
     let gate = crate::regression_gate::evaluate_persona_candidate(
         &crate::regression_gate::GateInput {
             context,
@@ -2185,6 +2207,7 @@ pub(crate) fn approve(
             evidence_snippets: &evidence_snippets,
             edit_fingerprint: "",
             run_faithfulness_suite: true,
+            model_l2: prior_model_l2,
         },
     )
     .map_err(|e| fail(500, &e))?;

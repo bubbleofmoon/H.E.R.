@@ -1,15 +1,13 @@
 //! Blind A/B evaluation console JSON routes (`/api/eval/ab*`).
 //! Mounted behind the console front (`RoutePolicy::admin`); storage lives in `eval/ab.rs`.
 
-use crate::console_front::AdminCaller;
+use crate::console_front::{json_response, parse_json_object, AdminCaller};
 use crate::eval::ab::{
     create_session, list_sessions, reveal_session, vote_session, AbVote, NewAbSession,
 };
 use crate::eval::validate_local_endpoint;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
-
-const JSON_TYPE: &str = "application/json; charset=utf-8";
 
 pub fn is_route(path: &str) -> bool {
     is_route_for("GET", path) || is_route_for("POST", path)
@@ -23,13 +21,6 @@ pub fn is_route_for(method: &str, path: &str) -> bool {
             | ("POST", "/api/eval/ab/vote")
             | ("POST", "/api/eval/ab/reveal")
     )
-}
-
-fn parse_object(body: &str) -> Result<Value, (u16, String)> {
-    match serde_json::from_str::<Value>(body) {
-        Ok(value) if value.is_object() => Ok(value),
-        _ => Err((400, "body must be a JSON object".to_string())),
-    }
 }
 
 fn string_field<'a>(obj: &'a Value, key: &str) -> &'a str {
@@ -48,7 +39,7 @@ pub fn route(
         ("GET", "/api/eval/ab") => {
             list_sessions(root, query.get("sessionId").map(String::as_str))
         }
-        ("POST", "/api/eval/ab/session") => parse_object(body).and_then(|obj| {
+        ("POST", "/api/eval/ab/session") => parse_json_object(body).and_then(|obj| {
             for field in ["endpoint", "modelEndpoint", "baseUrl"] {
                 if let Some(raw) = obj.get(field).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                     validate_local_endpoint(raw).map_err(|err| (400, err))?;
@@ -68,27 +59,20 @@ pub fn route(
                 },
             )
         }),
-        ("POST", "/api/eval/ab/vote") => parse_object(body).and_then(|obj| {
+        ("POST", "/api/eval/ab/vote") => parse_json_object(body).and_then(|obj| {
             let sid = string_field(&obj, "sessionId");
             let vote_raw = string_field(&obj, "vote");
             let vote = AbVote::parse(vote_raw)
                 .ok_or_else(|| (400, "vote must be left, right, or tie".to_string()))?;
             vote_session(root, sid, vote)
         }),
-        ("POST", "/api/eval/ab/reveal") => parse_object(body).and_then(|obj| {
+        ("POST", "/api/eval/ab/reveal") => parse_json_object(body).and_then(|obj| {
             let sid = string_field(&obj, "sessionId");
             reveal_session(root, sid)
         }),
         _ => Err((404, "unknown eval route".to_string())),
     };
-    match result {
-        Ok(value) => (200, JSON_TYPE, value.to_string()),
-        Err((status, message)) => failure(status, &message),
-    }
-}
-
-fn failure(status: u16, message: &str) -> (u16, &'static str, String) {
-    (status, JSON_TYPE, json!({"ok": false, "error": message}).to_string())
+    json_response(result)
 }
 
 #[cfg(test)]
@@ -96,6 +80,7 @@ mod tests {
     use super::*;
     use crate::console_front::{route_policy, AdminCaller, AgentPolicy, BodyLimit};
     use crate::runtime::RuntimeContext;
+    use serde_json::json;
 
     struct Fixture {
         root: std::path::PathBuf,

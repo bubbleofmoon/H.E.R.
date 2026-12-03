@@ -1,7 +1,7 @@
 //! Tier 2 offline Playbook proposals (`prompt.mode.*`, `prompt.*`, `digest.prompt`) with
 //! Regression gate evaluation, Evolution ledger provenance, hard Tier 3 refusal + audit,
 //! unconditional local-only egress enforcement for real `Eval set` inputs, owner approval-only
-//! activation, and one-step rollback (Track 11 #534, ADR 0012).
+//! activation, and one-step rollback (Track 11 #534, ADR 0013).
 //!
 //! Leaf lock order:
 //! `locks/social-v2.lock` -> `locks/authority.lock` -> `locks/settings-store.lock`
@@ -14,9 +14,9 @@ use crate::evolution_ledger::{
     self, compute_edit_fingerprint, normalize_problem_tag, LedgerStatus, LedgerTier, NewLedgerEntry,
 };
 use crate::regression_gate::{
-    contains_red_line_tamper, contains_scope_key, contains_speaker_hearsay_id,
-    find_digit_runs_7plus, gate_summary_json, score_checklist_pair, ChecklistItem, ChecklistLayer,
-    GateSummary, RegretKind, SOFT_HURT_NOISE_FLOOR,
+    build_regret_summary_lines, contains_red_line_tamper, contains_scope_key,
+    contains_speaker_hearsay_id, find_digit_runs_7plus, gate_summary_json, score_checklist_pair,
+    ChecklistItem, ChecklistLayer, GateSummary, RegretKind, SOFT_HURT_NOISE_FLOOR,
 };
 use crate::runtime::{RuntimeArea, RuntimeContext};
 use serde::{Deserialize, Serialize};
@@ -347,11 +347,10 @@ fn valid_digest_override_text(context: &RuntimeContext, text: &str) -> bool {
     if !crate::model_text_policy::denied_terms(text).is_empty() {
         return false;
     }
-    if let Ok(mut secrets) = crate::settings::stored_secrets(context) {
-        secrets.extend(crate::settings::harness_credential(context));
-        if secrets.iter().any(|s| !s.is_empty() && text.contains(s)) {
-            return false;
-        }
+    let cfg = context.load_config_document().unwrap_or_else(|_| json!({}));
+    let secrets = evolution_ledger::collect_secrets(context, &cfg);
+    if secrets.iter().any(|s| !s.is_empty() && text.contains(s.as_str())) {
+        return false;
     }
     true
 }
@@ -663,19 +662,7 @@ fn evaluate_tier2_gate(
         ))
     };
 
-    let regret_summary = regret
-        .prioritized_regrets
-        .iter()
-        .map(|item| {
-            let kind = match item.regret_kind {
-                RegretKind::Hurt => "hurt",
-                RegretKind::Gap => "gap",
-                RegretKind::Gain => "gain",
-                RegretKind::MasteredPinned => "pinned",
-            };
-            format!("[p{}:{kind}] {}", item.priority, item.id)
-        })
-        .collect();
+    let regret_summary = build_regret_summary_lines(&regret);
 
     GateSummary {
         passed,
@@ -697,6 +684,7 @@ fn evaluate_tier2_gate(
         regret_summary,
         rejection_reason,
         faithfulness_passed: None,
+        model_l2_passed: None,
     }
 }
 
@@ -1938,5 +1926,15 @@ mod tests {
         .unwrap_err();
         assert_eq!(dup_err.0, 409);
         assert!(dup_err.1.contains("rejected") || dup_err.1.contains("duplicate"));
+
+        // valid_digest_override_text must reject config_tx::setting_is_secret values (e.g. consoleToken).
+        assert!(!valid_digest_override_text(
+            &fix.context,
+            "Digest prompt leaking fixture-console-token-534"
+        ));
+        assert!(valid_digest_override_text(
+            &fix.context,
+            "Clean digest prompt without secrets or denied terms."
+        ));
     }
 }

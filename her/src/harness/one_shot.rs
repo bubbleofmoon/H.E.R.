@@ -424,6 +424,17 @@ pub(crate) fn persona_checker_walk_of(cfg: &Value) -> Option<(Walk, bool)> {
     Some((Walk { routes, chain: true }, has_local))
 }
 
+/// Returns true when a PersonaChecker model route (or test stub) is configured.
+pub(crate) fn has_persona_checker_configured(context: &RuntimeContext, cfg: &Value) -> bool {
+    #[cfg(test)]
+    if context.test_one_shot(Job::PersonaChecker).is_some() {
+        return true;
+    }
+    #[cfg(not(test))]
+    let _ = context;
+    persona_checker_walk_of(cfg).is_some()
+}
+
 /// Runs an independent persona suggestion checker completion via `one_shot`, preferring a
 /// configured local planner route when available and falling back to configured cloud routes.
 /// Returns `(response_text, chosen_model_id, used_local_planner)`.

@@ -3,11 +3,8 @@
 //! `private_owner`, `casual_group`, and `task_oriented` conversation blocks, enforcing
 //! strictly loopback-only HTTP endpoints on `RealEvalSet` exports.
 
-use super::{validate_eval_root, validate_local_endpoint, LocalEndpoint};
-use crate::loopback_http::{
-    request as loopback_request, Deadlines, HttpRequest, JsonSurrogates, ResponseLimits,
-    TcpTransport,
-};
+use super::validate_eval_root;
+use crate::local_egress::{ensure_loopback_only_endpoint, loopback_reqwest_client};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -176,16 +173,16 @@ fn stage_playbook_prompt(
 }
 
 fn invoke_local_endpoint(
-    target: &LocalEndpoint,
+    endpoint_url: &str,
     system_prompt: &str,
     user_prompt: &str,
     block: ConversationBlock,
 ) -> Result<String, String> {
-    let request_path = if target.path == "/" {
-        "/v1/chat/completions"
-    } else {
-        target.path.as_str()
-    };
+    let mut target = url::Url::parse(endpoint_url)
+        .map_err(|_| "local eval endpoint is not a valid URL".to_string())?;
+    if target.path().is_empty() || target.path() == "/" {
+        target.set_path("/v1/chat/completions");
+    }
     let payload = json!({
         "model": "local-eval",
         "stream": false,
@@ -194,27 +191,39 @@ fn invoke_local_endpoint(
             { "role": "user", "content": user_prompt },
         ]
     });
-    let body_bytes =
-        serde_json::to_vec(&payload).map_err(|e| format!("encode local eval request: {e}"))?;
-    let resp = loopback_request(
-        &TcpTransport,
-        &target.endpoint,
-        &HttpRequest {
-            method: "POST",
-            path: request_path,
-            headers: &[("Content-Type", "application/json")],
-            body: Some(&body_bytes),
-        },
-        Deadlines::within(Duration::from_secs(10), Duration::from_secs(3)),
-        ResponseLimits::new(1024 * 1024),
-    )
-    .map_err(|err| format!("local eval endpoint request failed: {}", err.detail))?;
-    if !(200..300).contains(&resp.status) {
-        return Err(format!("local eval endpoint returned HTTP {}", resp.status));
-    }
-    let (parsed, _): (Value, bool) = resp
-        .parse_json(JsonSurrogates::ReplaceLoneWithFffd)
-        .map_err(|err| format!("local eval endpoint response invalid: {err}"))?;
+    let client = loopback_reqwest_client().map_err(str::to_string)?;
+    let target_url = target.to_string();
+    let parsed: Value = crate::harness::routes::block_on_shared(async move {
+        let resp = client
+            .post(&target_url)
+            .timeout(Duration::from_secs(10))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| format!("local eval endpoint request failed: {err}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "local eval endpoint returned HTTP {}",
+                status.as_u16()
+            ));
+        }
+        if let Some(len) = resp.content_length() {
+            if len > 1024 * 1024 {
+                return Err("local eval endpoint response exceeded 1 MiB limit".to_string());
+            }
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|err| format!("local eval endpoint response read failed: {err}"))?;
+        if body.len() > 1024 * 1024 {
+            return Err("local eval endpoint response exceeded 1 MiB limit".to_string());
+        }
+        serde_json::from_slice(&body)
+            .map_err(|err| format!("local eval endpoint response invalid: {err}"))
+    })
+    .map_err(|_| "local eval endpoint runtime is unavailable".to_string())??;
     if let Some(content) = parsed
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -240,11 +249,12 @@ pub fn evaluate_corpus(
         .filter(|s| !s.is_empty());
     let validated_endpoint = if let Some(url) = resolved_endpoint {
         if corpus.source_kind == EvalSourceKind::RealEvalSet {
-            Some(validate_local_endpoint(url).map_err(|err| {
-                format!("RealEvalSet refused non-loopback endpoint: {err}")
-            })?)
+            ensure_loopback_only_endpoint(url)
+                .map_err(|err| format!("RealEvalSet refused non-loopback endpoint: {err}"))?;
+            Some(url)
         } else {
-            Some(validate_local_endpoint(url)?)
+            ensure_loopback_only_endpoint(url)?;
+            Some(url)
         }
     } else {
         None
@@ -769,14 +779,24 @@ mod tests {
             "https://api.example.com/v1/chat/completions",
             "https://127.0.0.1:8080/v1/chat/completions",
             "http://example.com:8080/v1/chat/completions",
+            "http://192.0.2.1:8080/v1/chat/completions",
             "http://192.168.1.5:8080/v1/chat/completions",
-            "http://localhost:8080/v1/chat/completions",
         ] {
             let err = evaluate_corpus(&root, &corpus, Some(bad_url), None)
                 .expect_err(&format!("must refuse {bad_url}"));
             assert!(
-                err.contains("loopback") || err.contains("non-http"),
+                err.contains("loopback") || err.contains("http://") || err.contains("blocked"),
                 "unexpected error for {bad_url}: {err}"
+            );
+        }
+        for allowed in [
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "http://localhost:8080/v1/chat/completions",
+            "http://[::1]:8080/v1/chat/completions",
+        ] {
+            assert!(
+                super::super::validate_local_endpoint(allowed).is_ok(),
+                "strict loopback origin should be accepted: {allowed}"
             );
         }
         let _ = fs::remove_dir_all(&root);

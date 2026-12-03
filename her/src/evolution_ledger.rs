@@ -513,7 +513,12 @@ pub(crate) fn query_entries(
     let total = matched.len();
     matched.truncate(limit);
 
-    let rejections: Vec<RejectionWindowEntry> = doc
+    let (secrets, redacted_cfg) = scrubbing_context(context);
+    for entry in &mut matched {
+        scrub_ledger_entry(entry, &secrets, &redacted_cfg);
+    }
+
+    let mut rejections: Vec<RejectionWindowEntry> = doc
         .recent_rejections
         .iter()
         .rev()
@@ -525,12 +530,16 @@ pub(crate) fn query_entries(
         })
         .cloned()
         .collect();
+    for rej in &mut rejections {
+        scrub_rejection_entry(rej, &secrets, &redacted_cfg);
+    }
 
     Ok((matched, total, rejections))
 }
 
 pub(crate) fn summarize(context: &RuntimeContext) -> Result<Value, Failure> {
     let doc = load_doc(context)?;
+    let (secrets, redacted_cfg) = scrubbing_context(context);
     let mut by_status: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut by_tier: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut by_route: BTreeMap<String, usize> = BTreeMap::new();
@@ -538,35 +547,57 @@ pub(crate) fn summarize(context: &RuntimeContext) -> Result<Value, Failure> {
     for entry in &doc.entries {
         *by_status.entry(entry.status.as_str()).or_insert(0) += 1;
         *by_tier.entry(entry.tier.as_str()).or_insert(0) += 1;
-        *by_route.entry(entry.model_route.clone()).or_insert(0) += 1;
+        let scrubbed_route = scrub_console_text(&entry.model_route, &secrets, &redacted_cfg);
+        *by_route.entry(scrubbed_route).or_insert(0) += 1;
     }
 
+    struct ProblemBucket {
+        entries: Vec<LedgerEntry>,
+    }
     let grouped = grouped_by_problem(context, None)?;
+    let mut merged: BTreeMap<String, ProblemBucket> = BTreeMap::new();
+    for (raw_tag, list) in grouped {
+        let scrubbed_tag = scrub_console_text(&raw_tag, &secrets, &redacted_cfg);
+        merged
+            .entry(scrubbed_tag)
+            .or_insert_with(|| ProblemBucket { entries: Vec::new() })
+            .entries
+            .extend(list);
+    }
+
     let mut problems = Map::new();
-    for (tag, list) in grouped {
+    for (tag, mut bucket) in merged {
+        bucket
+            .entries
+            .sort_by_key(|e| (e.created_at_ms, e.round));
         let mut accepted = 0usize;
         let mut reverted = 0usize;
         let mut rejected = 0usize;
         let mut pending = 0usize;
         let mut routes_seen: Vec<String> = Vec::new();
         let mut route_set: HashSet<String> = HashSet::new();
-        for item in &list {
+        for item in &bucket.entries {
             match item.status {
                 LedgerStatus::Accepted => accepted += 1,
                 LedgerStatus::Reverted => reverted += 1,
                 LedgerStatus::Rejected => rejected += 1,
                 LedgerStatus::Pending => pending += 1,
             }
-            if route_set.insert(item.model_route.clone()) {
-                routes_seen.push(item.model_route.clone());
+            let scrubbed_route = scrub_console_text(&item.model_route, &secrets, &redacted_cfg);
+            if route_set.insert(scrubbed_route.clone()) {
+                routes_seen.push(scrubbed_route);
             }
         }
-        let latest = list.last();
-        let recent_entries: Vec<LedgerEntry> = list.iter().rev().take(5).cloned().collect();
+        let latest = bucket.entries.last();
+        let mut recent_entries: Vec<LedgerEntry> =
+            bucket.entries.iter().rev().take(5).cloned().collect();
+        for entry in &mut recent_entries {
+            scrub_ledger_entry(entry, &secrets, &redacted_cfg);
+        }
         problems.insert(
             tag,
             json!({
-                "count": list.len(),
+                "count": bucket.entries.len(),
                 "accepted": accepted,
                 "reverted": reverted,
                 "rejected": rejected,
@@ -644,6 +675,68 @@ fn scrub_secrets(text: &str, secrets: &[String]) -> String {
         }
     }
     current
+}
+
+fn scrubbing_context(context: &RuntimeContext) -> (Vec<String>, Value) {
+    let raw_cfg = context.load_config_document().unwrap_or_else(|_| json!({}));
+    let secrets = collect_secrets(context, &raw_cfg);
+    let redacted_cfg = crate::model_view::with_blacklist(context, &raw_cfg);
+    (secrets, redacted_cfg)
+}
+
+fn scrub_console_text(text: &str, secrets: &[String], redacted_cfg: &Value) -> String {
+    let without_secrets = scrub_secrets(text, secrets);
+    crate::model_view::strip_from_model_text(&without_secrets, redacted_cfg)
+}
+
+fn scrub_console_value(value: Value, secrets: &[String], redacted_cfg: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(scrub_console_text(&s, secrets, redacted_cfg)),
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(|v| scrub_console_value(v, secrets, redacted_cfg))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(
+                    scrub_console_text(&k, secrets, redacted_cfg),
+                    scrub_console_value(v, secrets, redacted_cfg),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+fn scrub_ledger_entry(entry: &mut LedgerEntry, secrets: &[String], redacted_cfg: &Value) {
+    entry.target_kind = scrub_console_text(&entry.target_kind, secrets, redacted_cfg);
+    entry.target_id = scrub_console_text(&entry.target_id, secrets, redacted_cfg);
+    entry.problem_tag = scrub_console_text(&entry.problem_tag, secrets, redacted_cfg);
+    entry.edit_summary = scrub_console_text(&entry.edit_summary, secrets, redacted_cfg);
+    entry.rationale = scrub_console_text(&entry.rationale, secrets, redacted_cfg);
+    entry.predicted_outcome = scrub_console_text(&entry.predicted_outcome, secrets, redacted_cfg);
+    entry.observed_outcome = scrub_console_text(&entry.observed_outcome, secrets, redacted_cfg);
+    entry.model_route = scrub_console_text(&entry.model_route, secrets, redacted_cfg);
+    entry.model_id = scrub_console_text(&entry.model_id, secrets, redacted_cfg);
+    if let Some(ref mut sid) = entry.suggestion_id {
+        *sid = scrub_console_text(sid, secrets, redacted_cfg);
+    }
+    if let Some(gate) = entry.gate_summary.take() {
+        entry.gate_summary = Some(scrub_console_value(gate, secrets, redacted_cfg));
+    }
+}
+
+fn scrub_rejection_entry(
+    rej: &mut RejectionWindowEntry,
+    secrets: &[String],
+    redacted_cfg: &Value,
+) {
+    rej.target_id = scrub_console_text(&rej.target_id, secrets, redacted_cfg);
+    rej.problem_tag = scrub_console_text(&rej.problem_tag, secrets, redacted_cfg);
+    rej.model_route = scrub_console_text(&rej.model_route, secrets, redacted_cfg);
 }
 
 fn scrub_route_label(label: &str, secrets: &[String], redacted_cfg: &Value) -> String {
@@ -1066,5 +1159,51 @@ mod tests {
             "denied terms found in rendered context: {:?}",
             crate::model_text_policy::denied_terms(&rendered)
         );
+    }
+
+    #[test]
+    fn query_entries_and_summarize_scrub_secrets_and_chat_blacklist() {
+        let fix = Fixture::new("query-summarize-scrub");
+        let mut entry = make_entry(
+            "p1",
+            "tag-PRIVATE_CHAT_SECRET",
+            LedgerStatus::Rejected,
+            "route-fixture-console-secret-531",
+            "quote PRIVATE_CHAT_SECRET with fixture-harness-api-secret-531",
+        );
+        entry.predicted_outcome = "avoid PRIVATE_CHAT_SECRET".to_string();
+        entry.observed_outcome = "blocked fixture-console-secret-531".to_string();
+        entry.gate_summary = Some(json!({
+            "passed": false,
+            "rejectionReason": "leaked PRIVATE_CHAT_SECRET and fixture-harness-api-secret-531"
+        }));
+        record_entry(&fix.context, entry).unwrap();
+
+        let (entries, total, rejections) =
+            query_entries(&fix.context, &LedgerQuery::default()).unwrap();
+        assert_eq!(total, 1);
+        let entries_json = serde_json::to_string(&entries).unwrap();
+        let rejections_json = serde_json::to_string(&rejections).unwrap();
+        let summary_json = summarize(&fix.context).unwrap().to_string();
+
+        for (label, text) in [
+            ("query_entries", entries_json.as_str()),
+            ("recent_rejections", rejections_json.as_str()),
+            ("summarize", summary_json.as_str()),
+        ] {
+            assert!(
+                !text.contains("PRIVATE_CHAT_SECRET"),
+                "{label} leaked blacklisted chat literal: {text}"
+            );
+            assert!(
+                !text.contains("fixture-console-secret-531")
+                    && !text.contains("fixture-harness-api-secret-531"),
+                "{label} leaked stored secret: {text}"
+            );
+            assert!(
+                text.contains(REDACTION),
+                "{label} expected redaction marker: {text}"
+            );
+        }
     }
 }

@@ -1477,6 +1477,64 @@ fn seam5_evolution_ledger_multi_route_provenance_and_bounded_api() {
     assert_eq!(sum_res["byStatus"]["reverted"], 1);
     assert_eq!(sum_res["byModelRoute"]["cloud-main"], 1);
     assert_eq!(sum_res["byModelRoute"]["local-planner"], 2);
+
+    // 4. Verify GET /api/evolution/ledger and GET /api/evolution/summary scrub secrets & blacklisted chat text.
+    fs::write(
+        rig.root.join("config/model-text-blacklist.json"),
+        r#"{"strip":["SENSITIVE_CHAT_QUOTE_531"]}"#,
+    )
+    .unwrap();
+    rig.model.push_checker(ModelAction::CheckerJson(json!({
+        "approved": false,
+        "reason": format!("rejected SENSITIVE_CHAT_QUOTE_531 with {CONSOLE_TOKEN}")
+    })));
+    rig.model.push_turn(ModelAction::ToolCall {
+        id: "call-scrub-check".into(),
+        name: "persona_suggest_edit".into(),
+        args: json!({
+            "part": "notes",
+            "proposedText": "喜欢大海与晚风，记得大家常聊的日常小事，喜欢海星。",
+            "reason": "SENSITIVE_CHAT_QUOTE_531 偏好",
+            "problemTag": "SENSITIVE_CHAT_QUOTE_531",
+            "evidenceMessageIds": ["95001"]
+        }),
+    });
+    rig.model.push_turn(ModelAction::Text("好。".into()));
+    rig.push_group_message(GROUP_ID, 1001, "路人甲", "@小鲸鱼 第四轮脱敏检查", 85004);
+    assert_eventually(
+        LONG,
+        Duration::from_millis(20),
+        || {
+            let (_, res) = rig.console("GET", "/api/evolution/summary", None);
+            res["totalEntries"].as_u64() == Some(4)
+        },
+        || "fourth entry recorded for scrubbing check".into(),
+    );
+    let (st_scrub_led, scrub_led) = rig.console(
+        "GET",
+        &format!("/api/evolution/ledger?targetId={p1}&limit=10"),
+        None,
+    );
+    assert_eq!(st_scrub_led, 200);
+    let (st_scrub_sum, scrub_sum) = rig.console("GET", "/api/evolution/summary", None);
+    assert_eq!(st_scrub_sum, 200);
+    for (label, payload) in [
+        ("ledger", scrub_led.to_string()),
+        ("summary", scrub_sum.to_string()),
+    ] {
+        assert!(
+            !payload.contains("SENSITIVE_CHAT_QUOTE_531"),
+            "{label} leaked blacklisted chat literal: {payload}"
+        );
+        assert!(
+            !payload.contains(CONSOLE_TOKEN),
+            "{label} leaked stored secret: {payload}"
+        );
+        assert!(
+            payload.contains("【已隐藏】"),
+            "{label} expected redaction marker: {payload}"
+        );
+    }
 }
 
 #[test]

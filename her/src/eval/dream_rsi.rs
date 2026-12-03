@@ -2,7 +2,8 @@
 //! Reads `config.json`, `settings.db`, `social-v2.json`, `inbound.db`, and `memory.db`
 //! strictly read-only without mutating the source runtime root or generating counterfactual chats.
 
-use super::{open_sqlite_readonly, read_optional_json_at, validate_eval_root};
+use super::{read_optional_json_at, validate_eval_root};
+use crate::memory::open_sqlite_read_only;
 use crate::console::{first_typing_delay, sample_quiet_window_ms, QuietWindow, TimingRandom};
 use crate::live_bridge::{decide, plain_text, wake_cfg_of, Event, Triggers};
 use crate::wake::{Outcome, WakeCfg, WakeConfig, WakeScheduler};
@@ -107,7 +108,7 @@ fn load_effective_config_readonly(root: &Path) -> Result<Value, String> {
     if !doc.is_object() {
         return Err("config.json must be a JSON object".to_string());
     }
-    if let Some(conn) = open_sqlite_readonly(root, "data", "settings.db")? {
+    if let Some(conn) = open_sqlite_read_only(root, "data", "settings.db")? {
         if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") {
             let mut pairs = Vec::new();
             if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -140,7 +141,7 @@ fn load_replay_events(root: &Path, social: &Value, cfg: &Value) -> Result<Vec<Re
         .unwrap_or(0);
     let mut events = Vec::new();
 
-    if let Some(conn) = open_sqlite_readonly(root, "data", "inbound.db")? {
+    if let Some(conn) = open_sqlite_read_only(root, "data", "inbound.db")? {
         if let Ok(mut stmt) =
             conn.prepare("SELECT conversation, received_ms, raw FROM inbound_events ORDER BY seq")
         {

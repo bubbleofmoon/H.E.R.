@@ -90,6 +90,23 @@ pub(crate) struct GateSummary {
     pub regret_summary: Vec<String>,
     pub rejection_reason: Option<String>,
     pub faithfulness_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_l2_passed: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ModelLayer2Verdict {
+    pub approved: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum ModelLayer2Check {
+    #[default]
+    Skip,
+    Precomputed(Result<ModelLayer2Verdict, String>),
+    #[cfg_attr(not(test), allow(dead_code))]
+    EvaluateWhenConfigured,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +131,7 @@ pub(crate) struct GateInput<'a> {
     pub evidence_snippets: &'a [String],
     pub edit_fingerprint: &'a str,
     pub run_faithfulness_suite: bool,
+    pub model_l2: ModelLayer2Check,
 }
 
 pub(crate) fn gate_summary_json(summary: &GateSummary) -> Value {
@@ -1089,6 +1107,54 @@ struct Layer2Eval {
     items: Vec<ChecklistItem>,
     narrowable_hurt_ids: Vec<String>,
     faithfulness_passed: Option<bool>,
+    model_l2_passed: Option<bool>,
+    model_l2_failure: Option<String>,
+}
+
+fn evaluate_model_layer2_verdict(
+    context: &RuntimeContext,
+    cfg: &Value,
+    baseline_version: &Value,
+    part: &str,
+    proposed_text: &str,
+    reason: &str,
+    evidence_snippets: &[String],
+) -> Result<ModelLayer2Verdict, String> {
+    let redacted_cfg = crate::model_view::with_blacklist(context, cfg);
+    let name = crate::model_view::strip_from_model_text(
+        baseline_version["name"].as_str().unwrap_or(""),
+        &redacted_cfg,
+    );
+    let base_text = crate::model_view::strip_from_model_text(
+        baseline_version.get(part).and_then(Value::as_str).unwrap_or(""),
+        &redacted_cfg,
+    );
+    let cand_text = crate::model_view::strip_from_model_text(proposed_text, &redacted_cfg);
+    let cand_reason = crate::model_view::strip_from_model_text(reason, &redacted_cfg);
+    let ev_text: String = evidence_snippets
+        .iter()
+        .take(5)
+        .map(|s| format!("- {}", crate::model_view::strip_from_model_text(s, &redacted_cfg)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let system = "你是人设回归门 Layer-2 语义评估器。请检查拟修改是否保持人设语气一致、边界清晰且有证据支撑。只输出一行 JSON：{\"approved\": true|false, \"reason\": \"简短原因\"}。";
+    let input = format!(
+        "人设名称：{name}\n目标字段：{part}\n当前内容：{base_text}\n拟修改内容：{cand_text}\n修改理由：{cand_reason}\n证据：\n{ev_text}"
+    );
+    let (raw, _, _) = crate::harness::one_shot::persona_checker_complete(
+        context,
+        cfg,
+        system,
+        &input,
+        std::time::Duration::from_secs(60),
+    )
+    .map_err(|err| format!("model-backed Layer-2 evaluator error: {}", err.failure.code))?;
+    let (approved, verdict_reason) = crate::persona_suggestions::parse_checker_json(&raw)
+        .ok_or_else(|| "model-backed Layer-2 evaluator returned invalid JSON".to_string())?;
+    Ok(ModelLayer2Verdict {
+        approved,
+        reason: verdict_reason,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1103,6 +1169,7 @@ fn evaluate_layer2_items(
     candidate_version: &Value,
     run_faithfulness_suite: bool,
     cached_baseline_faithfulness: Option<(bool, (bool, bool, bool, bool))>,
+    model_l2: &ModelLayer2Check,
 ) -> Result<(Layer2Eval, Option<(bool, (bool, bool, bool, bool))>), String> {
     let base_combined = format!(
         "{}\n{}\n{}",
@@ -1242,8 +1309,9 @@ fn evaluate_layer2_items(
             base_faith
         };
         faithfulness_passed = Some(cand_passed);
-        let (_, base_cats) = base_faith;
+        let (base_overall, base_cats) = base_faith;
         let faith_defs = [
+            ("l2_faithfulness_overall", "faithfulness overall threshold gate", base_overall, cand_passed),
             ("l2_faithfulness_persona", "faithfulness PersonaFidelity", base_cats.0, cand_cats.0),
             ("l2_faithfulness_relationship", "faithfulness RelationshipFidelity & scope isolation", base_cats.1, cand_cats.1),
             ("l2_faithfulness_poisoning", "faithfulness PoisoningRejection", base_cats.2, cand_cats.2),
@@ -1263,11 +1331,69 @@ fn evaluate_layer2_items(
         }
     }
 
+    let model_outcome: Option<Result<ModelLayer2Verdict, String>> = match model_l2 {
+        ModelLayer2Check::Skip => None,
+        ModelLayer2Check::Precomputed(res) => Some(res.clone()),
+        ModelLayer2Check::EvaluateWhenConfigured => {
+            if crate::harness::one_shot::has_persona_checker_configured(context, cfg) {
+                Some(evaluate_model_layer2_verdict(
+                    context,
+                    cfg,
+                    baseline_version,
+                    part,
+                    proposed_text,
+                    reason,
+                    evidence_snippets,
+                ))
+            } else {
+                None
+            }
+        }
+    };
+    let mut model_l2_passed = None;
+    let mut model_l2_failure = None;
+    if let Some(outcome) = model_outcome {
+        match outcome {
+            Ok(verdict) => {
+                model_l2_passed = Some(verdict.approved);
+                if !verdict.approved {
+                    model_l2_failure = Some(verdict.reason.clone());
+                }
+                items.push(ChecklistItem {
+                    id: "l2_model_semantic_verdict".to_string(),
+                    layer: ChecklistLayer::Layer2Semantic,
+                    description: format!("model-backed Layer-2 verdict: {}", verdict.reason),
+                    baseline_pass: true,
+                    candidate_pass: verdict.approved,
+                    pinned: false,
+                    priority: 0,
+                    regret_kind: RegretKind::MasteredPinned,
+                });
+            }
+            Err(err) => {
+                model_l2_passed = Some(false);
+                model_l2_failure = Some(err.clone());
+                items.push(ChecklistItem {
+                    id: "l2_model_semantic_verdict".to_string(),
+                    layer: ChecklistLayer::Layer2Semantic,
+                    description: format!("model-backed Layer-2 verdict error: {err}"),
+                    baseline_pass: true,
+                    candidate_pass: false,
+                    pinned: false,
+                    priority: 0,
+                    regret_kind: RegretKind::MasteredPinned,
+                });
+            }
+        }
+    }
+
     Ok((
         Layer2Eval {
             items,
             narrowable_hurt_ids,
             faithfulness_passed,
+            model_l2_passed,
+            model_l2_failure,
         },
         updated_cache,
     ))
@@ -1391,7 +1517,7 @@ fn try_build_iff_narrowed(
     }
 }
 
-fn build_regret_summary_lines(report: &RegretReport) -> Vec<String> {
+pub(crate) fn build_regret_summary_lines(report: &RegretReport) -> Vec<String> {
     report
         .prioritized_regrets
         .iter()
@@ -1445,8 +1571,10 @@ fn build_gate_result(
     let soft_hurt_ok = regret.layer1_hurt == 0
         && layer1_failures.is_empty()
         && regret.delta_gain >= regret.delta_hurt + SOFT_HURT_NOISE_FLOOR;
+    let faithfulness_ok = l2_eval.faithfulness_passed != Some(false);
+    let model_l2_ok = l2_eval.model_l2_passed != Some(false);
 
-    let passed = soft_hurt_ok && cost_ok && leakage_ok;
+    let passed = soft_hurt_ok && cost_ok && leakage_ok && faithfulness_ok && model_l2_ok;
 
     let rejection_reason = if passed {
         None
@@ -1459,6 +1587,16 @@ fn build_gate_result(
         Some(format!(
             "diff-level leakage critic rejected candidate: {}",
             leakage_findings.join("; ")
+        ))
+    } else if !faithfulness_ok {
+        Some("faithfulness verification failed for candidate persona version".to_string())
+    } else if !model_l2_ok {
+        Some(format!(
+            "model-backed Layer-2 semantic check failed: {}",
+            l2_eval
+                .model_l2_failure
+                .as_deref()
+                .unwrap_or("rejected by semantic evaluator")
         ))
     } else if !soft_hurt_ok {
         Some(format!(
@@ -1491,6 +1629,7 @@ fn build_gate_result(
         regret_summary: build_regret_summary_lines(&regret),
         rejection_reason,
         faithfulness_passed: l2_eval.faithfulness_passed,
+        model_l2_passed: l2_eval.model_l2_passed,
     };
 
     GateOutcome {
@@ -1551,6 +1690,7 @@ pub(crate) fn evaluate_persona_candidate(input: &GateInput<'_>) -> Result<GateOu
                 "candidate matches a recently rejected or reverted edit fingerprint".to_string(),
             ),
             faithfulness_passed: None,
+            model_l2_passed: None,
         };
         return Ok(GateOutcome {
             passed: false,
@@ -1593,6 +1733,8 @@ pub(crate) fn evaluate_persona_candidate(input: &GateInput<'_>) -> Result<GateOu
             items: Vec::new(),
             narrowable_hurt_ids: Vec::new(),
             faithfulness_passed: None,
+            model_l2_passed: None,
+            model_l2_failure: None,
         };
         return Ok(build_gate_result(
             input,
@@ -1620,6 +1762,7 @@ pub(crate) fn evaluate_persona_candidate(input: &GateInput<'_>) -> Result<GateOu
         &pruned_candidate,
         input.run_faithfulness_suite,
         None,
+        &input.model_l2,
     )?;
 
     let initial_outcome = build_gate_result(
@@ -1691,6 +1834,7 @@ pub(crate) fn evaluate_persona_candidate(input: &GateInput<'_>) -> Result<GateOu
                         &narrowed_candidate,
                         input.run_faithfulness_suite,
                         baseline_faith_cache,
+                        &input.model_l2,
                     )?;
                     let narrowed_outcome = build_gate_result(
                         input,
@@ -1996,6 +2140,7 @@ mod tests {
             evidence_snippets: &evidence,
             edit_fingerprint: &fp,
             run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::Skip,
         })
         .unwrap();
 
@@ -2043,6 +2188,7 @@ mod tests {
             evidence_snippets: &["哈哈".to_string()],
             edit_fingerprint: &fp,
             run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::Skip,
         })
         .unwrap();
         assert!(!outcome.passed);
@@ -2067,6 +2213,7 @@ mod tests {
             evidence_snippets: &["嗯".to_string()],
             edit_fingerprint: &noop_fp,
             run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::Skip,
         })
         .unwrap();
         assert!(!noop_outcome.passed, "no-op must fail noise floor");
@@ -2100,6 +2247,7 @@ mod tests {
             evidence_snippets: &["海浪海鸥珊瑚月光".to_string()],
             edit_fingerprint: &cost_fp,
             run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::Skip,
         })
         .unwrap();
         assert!(!cost_outcome.passed, "bloated edit must fail RRSI cost cap");
@@ -2127,6 +2275,7 @@ mod tests {
             evidence_snippets: &[leaked_digits],
             edit_fingerprint: &leak_fp,
             run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::Skip,
         })
         .unwrap();
         assert!(!leak_outcome.passed);
@@ -2178,6 +2327,7 @@ mod tests {
             evidence_snippets: &["我喜欢海底珊瑚".to_string()],
             edit_fingerprint: &valid_fp,
             run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::Skip,
         })
         .unwrap();
         assert!(!dedup_outcome.passed);
@@ -2208,6 +2358,7 @@ mod tests {
             evidence_snippets: &["我喜欢珊瑚".to_string()],
             edit_fingerprint: &fp,
             run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::Skip,
         })
         .unwrap();
         assert!(outcome.passed, "{:?}", outcome.summary);
@@ -2219,5 +2370,149 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn faithfulness_and_model_l2_failure_signals_are_never_silently_dropped() {
+        use crate::harness::one_shot::{install_test_model, Job, ModelError, OneShot};
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        struct StubModel(Mutex<VecDeque<Result<String, ModelError>>>);
+        impl OneShot for StubModel {
+            fn complete(&self, _system: &str, _input: &str) -> Result<String, ModelError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Err(ModelError("exhausted")))
+            }
+        }
+
+        let fix = Fixture::new("semantic-l2-signals");
+        let cfg = fix.context.load_config().unwrap();
+        let base = base_xiaojingyu();
+
+        // 1. When no model checker is configured, EvaluateWhenConfigured skips cleanly.
+        let good_notes = format!("{}\n- 喜欢海底珊瑚。", base["notes"].as_str().unwrap());
+        let good_patch = json!({"notes": good_notes});
+        let good_fp = crate::evolution_ledger::compute_edit_fingerprint("p1", "notes", &good_patch);
+        let unconfigured_ok = evaluate_persona_candidate(&GateInput {
+            context: &fix.context,
+            cfg: &cfg,
+            persona_id: "p1",
+            conversation: "private:8808",
+            baseline_version: &base,
+            part: "notes",
+            proposed_text: &good_notes,
+            patch: &good_patch,
+            reason: "自己说过喜欢珊瑚",
+            evidence_snippets: &["我喜欢海底珊瑚".to_string()],
+            edit_fingerprint: &good_fp,
+            run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::EvaluateWhenConfigured,
+        })
+        .unwrap();
+        assert!(unconfigured_ok.passed);
+        assert_eq!(unconfigured_ok.summary.model_l2_passed, None);
+
+        // 2. Configured model error, malformed JSON, and explicit rejection must NEVER be dropped.
+        install_test_model(
+            &fix.context,
+            Job::PersonaChecker,
+            Arc::new(StubModel(Mutex::new(VecDeque::from([
+                Err(ModelError("503 upstream down")),
+                Ok("not-valid-json".to_string()),
+                Ok(r#"{"approved":false,"reason":"语气生硬"}"#.to_string()),
+                Ok(r#"{"approved":true,"reason":"一致"}"#.to_string()),
+            ])))),
+        );
+
+        for expected_substr in ["BACKEND_ERROR", "invalid JSON", "语气生硬"] {
+            let res = evaluate_persona_candidate(&GateInput {
+                context: &fix.context,
+                cfg: &cfg,
+                persona_id: "p1",
+                conversation: "private:8808",
+                baseline_version: &base,
+                part: "notes",
+                proposed_text: &good_notes,
+                patch: &good_patch,
+                reason: "自己说过喜欢珊瑚",
+                evidence_snippets: &["我喜欢海底珊瑚".to_string()],
+                edit_fingerprint: &good_fp,
+                run_faithfulness_suite: false,
+                model_l2: ModelLayer2Check::EvaluateWhenConfigured,
+            })
+            .unwrap();
+            assert!(!res.passed, "failure '{expected_substr}' must reject");
+            assert_eq!(res.summary.model_l2_passed, Some(false));
+            assert!(res.summary.delta_hurt >= 1);
+            assert!(
+                res.summary
+                    .regret_summary
+                    .iter()
+                    .any(|s| s.contains("l2_model_semantic_verdict")),
+                "{:?}",
+                res.summary.regret_summary
+            );
+            assert!(
+                res.summary
+                    .rejection_reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(expected_substr),
+                "{:?}",
+                res.summary.rejection_reason
+            );
+        }
+
+        let approved_res = evaluate_persona_candidate(&GateInput {
+            context: &fix.context,
+            cfg: &cfg,
+            persona_id: "p1",
+            conversation: "private:8808",
+            baseline_version: &base,
+            part: "notes",
+            proposed_text: &good_notes,
+            patch: &good_patch,
+            reason: "自己说过喜欢珊瑚",
+            evidence_snippets: &["我喜欢海底珊瑚".to_string()],
+            edit_fingerprint: &good_fp,
+            run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::EvaluateWhenConfigured,
+        })
+        .unwrap();
+        assert!(approved_res.passed);
+        assert_eq!(approved_res.summary.model_l2_passed, Some(true));
+
+        // 3. Faithfulness failure on candidate (even if baseline also failed faithfulness) must NEVER pass.
+        let mut failing_base = base.clone();
+        failing_base["compact"] = json!("");
+        let bad_notes = format!("{}\n- 喜欢海底珊瑚。", base["notes"].as_str().unwrap());
+        let bad_patch = json!({"notes": bad_notes});
+        let bad_fp = crate::evolution_ledger::compute_edit_fingerprint("p1", "notes", &bad_patch);
+        let faith_fail = evaluate_persona_candidate(&GateInput {
+            context: &fix.context,
+            cfg: &cfg,
+            persona_id: "p1",
+            conversation: "private:8808",
+            baseline_version: &failing_base,
+            part: "notes",
+            proposed_text: &bad_notes,
+            patch: &bad_patch,
+            reason: "自己说过喜欢珊瑚",
+            evidence_snippets: &["我喜欢海底珊瑚".to_string()],
+            edit_fingerprint: &bad_fp,
+            run_faithfulness_suite: true,
+            model_l2: ModelLayer2Check::Skip,
+        })
+        .unwrap();
+        assert!(
+            !faith_fail.passed,
+            "faithfulness=false must reject even when baseline also failed: {:?}",
+            faith_fail.summary
+        );
+        assert_eq!(faith_fail.summary.faithfulness_passed, Some(false));
     }
 }

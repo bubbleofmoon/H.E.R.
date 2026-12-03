@@ -2,7 +2,7 @@
 //! `data/skills/<skill-id>/{SKILL.md,EXPERIENCE.md,scripts/<name>}`) with strict
 //! `ExecutionContext` gating (`LiveQqTurn` vs `AsyncWorkerHand`), bounded `Harness^2`
 //! `Propose–Probe–Compose`, RRSI leakage & complexity pruning, `evolution_ledger` provenance,
-//! approval-only production activation, and one-step rollback (Track 11 #536, ADR 0012).
+//! approval-only production activation, and one-step rollback (Track 11 #536, ADR 0013).
 //!
 //! Leaf lock order:
 //! `locks/social-v2.lock` -> `locks/authority.lock` -> `locks/settings-store.lock`
@@ -14,9 +14,9 @@ use crate::evolution_ledger::{
     self, compute_edit_fingerprint, normalize_problem_tag, LedgerStatus, LedgerTier, NewLedgerEntry,
 };
 use crate::regression_gate::{
-    contains_red_line_tamper, contains_scope_key, find_digit_runs_7plus, gate_summary_json,
-    has_eval_log_overfitting, prune_text_lines, score_checklist_pair, ChecklistItem,
-    ChecklistLayer, GateSummary, RegretKind,
+    build_regret_summary_lines, contains_red_line_tamper, contains_scope_key, find_digit_runs_7plus,
+    gate_summary_json, has_eval_log_overfitting, prune_text_lines, score_checklist_pair,
+    ChecklistItem, ChecklistLayer, GateSummary, RegretKind,
 };
 use crate::runtime::{RuntimeArea, RuntimeContext};
 use serde::{Deserialize, Serialize};
@@ -348,15 +348,6 @@ fn write_skill_bundle_files(
         )
         .map_err(|e| fail(500, format!("failed to write EXPERIENCE.md: {e}")))?;
 
-    let new_names: HashSet<&str> = bundle.scripts.iter().map(|s| s.name.as_str()).collect();
-    for old in old_scripts {
-        if !new_names.contains(old.name.as_str()) {
-            let _ = context.remove_file(
-                RuntimeArea::Data,
-                &format!("{base}/scripts/{}", old.name),
-            );
-        }
-    }
     for script in &bundle.scripts {
         context
             .write_atomic(
@@ -365,6 +356,16 @@ fn write_skill_bundle_files(
                 script.content.as_bytes(),
             )
             .map_err(|e| fail(500, format!("failed to write script {}: {e}", script.name)))?;
+    }
+
+    let new_names: HashSet<&str> = bundle.scripts.iter().map(|s| s.name.as_str()).collect();
+    for old in old_scripts {
+        if !new_names.contains(old.name.as_str()) {
+            let _ = context.remove_file(
+                RuntimeArea::Data,
+                &format!("{base}/scripts/{}", old.name),
+            );
+        }
     }
     Ok(())
 }
@@ -673,19 +674,24 @@ fn evaluate_skill_gate(
     let gained_count = outcomes.iter().filter(|o| o.gained).count();
     let regressed_count = outcomes.iter().filter(|o| o.regressed).count();
     let passed_count = outcomes.iter().filter(|o| o.candidate_passed).count();
-    let probe_improved = regressed_count == 0 && (gained_count > 0 || passed_count > 0);
-    let probe_regressed = regressed_count > 0 || passed_count == 0;
 
-    let l2_items = vec![ChecklistItem {
-        id: "l2_contrastive_probe".to_string(),
-        layer: ChecklistLayer::Layer2Semantic,
-        description: "bounded contrastive probes pass without regression".to_string(),
-        baseline_pass: probe_regressed,
-        candidate_pass: probe_improved && !probe_regressed,
-        pinned: false,
-        priority: 0,
-        regret_kind: RegretKind::MasteredPinned,
-    }];
+    let l2_items: Vec<ChecklistItem> = outcomes
+        .iter()
+        .map(|o| ChecklistItem {
+            id: format!("l2_probe_{}", o.case_id),
+            layer: ChecklistLayer::Layer2Semantic,
+            description: if o.observation.trim().is_empty() {
+                format!("contrastive probe case {}", o.case_id)
+            } else {
+                o.observation.clone()
+            },
+            baseline_pass: o.baseline_passed,
+            candidate_pass: o.candidate_passed,
+            pinned: false,
+            priority: 0,
+            regret_kind: RegretKind::MasteredPinned,
+        })
+        .collect();
 
     let mut all_items = Vec::with_capacity(l1_items.len() + l2_items.len());
     all_items.extend_from_slice(&l1_items);
@@ -701,6 +707,13 @@ fn evaluate_skill_gate(
     let delta_tokens = (skill_tokens + exp_tokens) as isize;
     let cost_budget_tokens = (SKILL_MAX_TOKENS + EXPERIENCE_MAX_TOKENS) as isize;
     let cost_ok = complexity_ok && delta_tokens <= cost_budget_tokens;
+    let contrastive_gain_ok =
+        !outcomes.is_empty() && regret.delta_gain > regret.delta_hurt && regressed_count == 0;
+    let invariant_baseline_ok = bundle.candidate_kind == CandidateKind::Invariant
+        && !outcomes.is_empty()
+        && regressed_count == 0
+        && passed_count == outcomes.len();
+    let probe_ok = contrastive_gain_ok || invariant_baseline_ok;
 
     let passed = !deduplicated_rejection
         && layer1_failures.is_empty()
@@ -708,7 +721,7 @@ fn evaluate_skill_gate(
         && regret.delta_hurt == 0
         && leakage_ok
         && cost_ok
-        && probe_improved;
+        && probe_ok;
 
     let rejection_reason = if passed {
         None
@@ -730,23 +743,14 @@ fn evaluate_skill_gate(
         ))
     } else {
         Some(format!(
-            "contrastive probe gate failed (gained={gained_count}, regressed={regressed_count}, passed={passed_count})"
+            "contrastive probe gate failed (kind={}, gained={gained_count}, regressed={regressed_count}, passed={passed_count}, delta_gain={}, delta_hurt={})",
+            bundle.candidate_kind.as_str(),
+            regret.delta_gain,
+            regret.delta_hurt
         ))
     };
 
-    let regret_summary = regret
-        .prioritized_regrets
-        .iter()
-        .map(|item| {
-            let kind = match item.regret_kind {
-                RegretKind::Hurt => "hurt",
-                RegretKind::Gap => "gap",
-                RegretKind::Gain => "gain",
-                RegretKind::MasteredPinned => "pinned",
-            };
-            format!("[p{}:{kind}] {}", item.priority, item.id)
-        })
-        .collect();
+    let regret_summary = build_regret_summary_lines(&regret);
 
     GateSummary {
         passed,
@@ -768,6 +772,7 @@ fn evaluate_skill_gate(
         regret_summary,
         rejection_reason,
         faithfulness_passed: None,
+        model_l2_passed: None,
     }
 }
 
@@ -972,9 +977,17 @@ pub(crate) fn propose_probe_compose(
     }
 
     // 6. Persist as `Pending` (NEVER active until explicit owner approve).
-    let (saved, should_write_draft_files) = mutate_catalog(context, |doc| {
+    let saved = mutate_catalog(context, |doc| {
         if let Some(existing) = doc.skills.iter_mut().find(|s| s.skill_id == skill_id) {
             let has_approved = existing.approved_bundle.is_some();
+            if !has_approved {
+                let old_scripts = existing
+                    .pending_bundle
+                    .as_ref()
+                    .map(|b| b.scripts.clone())
+                    .unwrap_or_default();
+                write_skill_bundle_files(context, &skill_id, &bundle, &old_scripts)?;
+            }
             existing.status = SkillStatus::Pending;
             if !has_approved {
                 existing.candidate_kind = req.candidate_kind;
@@ -991,8 +1004,9 @@ pub(crate) fn propose_probe_compose(
             existing.gate_summary = gate_summary_val.clone();
             existing.updated_at_ms = now;
             existing.pending_bundle = Some(bundle.clone());
-            Ok((existing.clone(), !has_approved))
+            Ok(existing.clone())
         } else {
+            write_skill_bundle_files(context, &skill_id, &bundle, &[])?;
             let rec = SkillRecord {
                 skill_id: skill_id.clone(),
                 status: SkillStatus::Pending,
@@ -1016,13 +1030,9 @@ pub(crate) fn propose_probe_compose(
                 previous_approved_bundle: None,
             };
             doc.skills.push(rec.clone());
-            Ok((rec, true))
+            Ok(rec)
         }
     })?;
-
-    if should_write_draft_files {
-        write_skill_bundle_files(context, &skill_id, &bundle, &[])?;
-    }
 
     let _ = evolution_ledger::record_entry(
         context,
@@ -1145,7 +1155,7 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
     }
 
     let now = now_ms();
-    let (saved, old_scripts) = mutate_catalog(context, |doc| {
+    let saved = mutate_catalog(context, |doc| {
         let item = doc
             .skills
             .iter_mut()
@@ -1159,12 +1169,20 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
             item.pending_bundle = Some(pending);
             return Err(fail(409, "skill pending bundle changed concurrently"));
         }
-        let old_scripts = item
-            .approved_bundle
+        let prev_approved = item.approved_bundle.take();
+        let old_scripts = prev_approved
             .as_ref()
             .map(|b| b.scripts.clone())
             .unwrap_or_default();
-        if let Some(prev) = item.approved_bundle.take() {
+        if let Err(err) = write_skill_bundle_files(context, &skill_id, &pending, &old_scripts) {
+            if let Some(ref prev_bundle) = prev_approved {
+                let _ = write_skill_bundle_files(context, &skill_id, prev_bundle, &pending.scripts);
+            }
+            item.approved_bundle = prev_approved;
+            item.pending_bundle = Some(pending);
+            return Err(err);
+        }
+        if let Some(prev) = prev_approved {
             item.previous_approved_bundle = Some(prev);
         }
         item.summary = pending.summary.clone();
@@ -1175,12 +1193,8 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
         item.approved_at_ms = Some(now);
         item.updated_at_ms = now;
         item.gate_summary = gate_summary_json(&gate_summary);
-        Ok((item.clone(), old_scripts))
+        Ok(item.clone())
     })?;
-
-    if let Some(ref bundle) = saved.approved_bundle {
-        write_skill_bundle_files(context, &skill_id, bundle, &old_scripts)?;
-    }
 
     let _ = evolution_ledger::record_entry(
         context,
@@ -1235,7 +1249,7 @@ pub(crate) fn reject(
         .unwrap_or("rejected by owner")
         .to_string();
 
-    let (saved, rejected_bundle, cleanup_files) = mutate_catalog(context, |doc| {
+    let (saved, rejected_bundle) = mutate_catalog(context, |doc| {
         let item = doc
             .skills
             .iter_mut()
@@ -1245,20 +1259,19 @@ pub(crate) fn reject(
             .pending_bundle
             .take()
             .ok_or_else(|| fail(409, "skill has no pending draft to reject"))?;
+        let has_approved = item.approved_bundle.is_some();
+        if !has_approved {
+            remove_skill_bundle_files(context, &skill_id, &pending.scripts);
+        }
         item.rejected_at_ms = Some(now);
         item.updated_at_ms = now;
-        let has_approved = item.approved_bundle.is_some();
         item.status = if has_approved {
             SkillStatus::Approved
         } else {
             SkillStatus::Rejected
         };
-        Ok((item.clone(), pending, !has_approved))
+        Ok((item.clone(), pending))
     })?;
-
-    if cleanup_files {
-        remove_skill_bundle_files(context, &skill_id, &rejected_bundle.scripts);
-    }
 
     let fp = compute_edit_fingerprint(
         &skill_id,
@@ -1310,27 +1323,34 @@ pub(crate) fn rollback(context: &RuntimeContext, skill_id: &str) -> Result<Skill
             .approved_bundle
             .take()
             .ok_or_else(|| fail(409, "skill has no approved version to roll back"))?;
+        let prev = item.previous_approved_bundle.take();
+        if let Some(ref prev_bundle) = prev {
+            if let Err(err) =
+                write_skill_bundle_files(context, &skill_id, prev_bundle, &current.scripts)
+            {
+                let _ = write_skill_bundle_files(context, &skill_id, &current, &prev_bundle.scripts);
+                item.approved_bundle = Some(current);
+                item.previous_approved_bundle = prev;
+                return Err(err);
+            }
+        } else {
+            remove_skill_bundle_files(context, &skill_id, &current.scripts);
+        }
         item.pending_bundle = None;
         item.rolled_back_at_ms = Some(now);
         item.updated_at_ms = now;
-        if let Some(prev) = item.previous_approved_bundle.take() {
-            item.summary = prev.summary.clone();
-            item.candidate_kind = prev.candidate_kind;
-            item.sandbox_kind = prev.sandbox_kind;
-            item.approved_bundle = Some(prev.clone());
+        if let Some(prev_bundle) = prev {
+            item.summary = prev_bundle.summary.clone();
+            item.candidate_kind = prev_bundle.candidate_kind;
+            item.sandbox_kind = prev_bundle.sandbox_kind;
+            item.approved_bundle = Some(prev_bundle.clone());
             item.status = SkillStatus::Approved;
-            Ok((item.clone(), Some(prev), current))
+            Ok((item.clone(), Some(prev_bundle), current))
         } else {
             item.status = SkillStatus::RolledBack;
             Ok((item.clone(), None, current))
         }
     })?;
-
-    if let Some(ref prev_bundle) = restored {
-        write_skill_bundle_files(context, &skill_id, prev_bundle, &removed_current.scripts)?;
-    } else {
-        remove_skill_bundle_files(context, &skill_id, &removed_current.scripts);
-    }
 
     let fp = compute_edit_fingerprint(
         &skill_id,
@@ -1801,6 +1821,49 @@ mod tests {
     }
 
     #[test]
+    fn contrastive_probe_does_not_forge_gain_when_baseline_passes() {
+        let fix = Fixture::new("probe-no-forge");
+        let already_passing = vec![ProbeCase {
+            case_id: "base-ok".to_string(),
+            prompt: "already passing baseline".to_string(),
+            expected_signal: "ok".to_string(),
+            baseline_passed: true,
+            candidate_passed: true,
+            observation: "both baseline and candidate passed".to_string(),
+        }];
+
+        // Domain candidate with zero contrastive gain (`gained == 0`) must fail (not forge delta_gain=1).
+        let mut dom_req = base_async_req("domain-zero-gain", CandidateKind::Domain);
+        dom_req.probe_cases = already_passing.clone();
+        let dom_err = propose_probe_compose(&fix.context, dom_req).unwrap_err();
+        assert_eq!(
+            dom_err.0, 409,
+            "domain candidate without contrastive gain must reject: {dom_err:?}"
+        );
+
+        // Invariant candidate with all baseline-pass probes and zero regressions passes with deltaGain=0.
+        let mut inv_req = base_async_req("invariant-baseline-ok", CandidateKind::Invariant);
+        inv_req.probe_cases = already_passing;
+        let inv_rec = propose_probe_compose(&fix.context, inv_req).unwrap();
+        assert_eq!(inv_rec.status, SkillStatus::Pending);
+        assert_eq!(inv_rec.gate_summary["deltaGain"], 0);
+        assert_eq!(inv_rec.gate_summary["deltaHurt"], 0);
+
+        // Candidate failing all probes (`baseline=false, candidate=false`) must fail for Invariant too.
+        let mut both_fail_req = base_async_req("invariant-both-fail", CandidateKind::Invariant);
+        both_fail_req.probe_cases = vec![ProbeCase {
+            case_id: "both-fail".to_string(),
+            prompt: "still failing".to_string(),
+            expected_signal: "ok".to_string(),
+            baseline_passed: false,
+            candidate_passed: false,
+            observation: "candidate did not pass".to_string(),
+        }];
+        let fail_err = propose_probe_compose(&fix.context, both_fail_req).unwrap_err();
+        assert_eq!(fail_err.0, 409, "all-failing probe must reject: {fail_err:?}");
+    }
+
+    #[test]
     fn rrsi_complexity_pruning_strips_boilerplate_and_enforces_caps() {
         let fix = Fixture::new("complexity-prune");
 
@@ -1900,7 +1963,7 @@ mod tests {
             "active index must respect max_tokens: {capped}"
         );
 
-        // Verify prompt.rs wiring emits index when approved skills exist.
+        // Verify live QQ prompt.rs and briefing.rs NEVER inject worker Hand skills (ADR 0013).
         let active_prompt = crate::prompt::build_with_runtime(
             &fix.context,
             "group:420042",
@@ -1909,8 +1972,31 @@ mod tests {
             "10001",
         );
         assert!(
-            active_prompt.contains("vm-git-hygiene"),
-            "prompt builder must include approved skill index"
+            !active_prompt.contains("vm-git-hygiene") && !active_prompt.contains("【可用辅助技能】"),
+            "live QQ prompt builder must never inject worker Hand skills: {active_prompt}"
+        );
+        let preview_snapshot = crate::briefing::PreviewWakeSnapshot {
+            context: &fix.context,
+            cfg: &cfg,
+            conversation: None,
+        };
+        let wake = crate::briefing::preview_wake(&crate::briefing::WakePreviewRequest {
+            context: &fix.context,
+            cfg: &cfg,
+            key: "group:420042",
+            reason: "atMention",
+            prebuilt: "",
+            conversation: None,
+            include_token: false,
+            redact_model_view: true,
+            snapshot: &preview_snapshot,
+            recall_store: None,
+        })
+        .unwrap();
+        assert!(
+            !wake.text.contains("vm-git-hygiene") && !wake.text.contains("【可用辅助技能】"),
+            "live QQ briefing must never inject worker Hand skills: {}",
+            wake.text
         );
 
         // 4. Propose v2 update -> v1 stays active while v2 is Pending.

@@ -1401,15 +1401,6 @@ fn build_inner_with_refs(
     if crate::persona::applies(context) {
         out.push_str(&crate::rules::boundary_core_block(&cfg));
     }
-    let active_skills = crate::hand_skills::render_active_skill_index(
-        context,
-        &cfg,
-        crate::hand_skills::ACTIVE_SKILL_INDEX_MAX_TOKENS,
-    );
-    if !active_skills.is_empty() {
-        out.push_str(&active_skills);
-        out.push_str("\n\n");
-    }
     out.push_str(&identity_line(&crate::model_view::strip_from_model_text(self_name, &cfg), self_qq));
     out.push_str(&token_line(token));
     let initial = initial_prompt_line_with_runtime(context, &cfg, key, reason);
