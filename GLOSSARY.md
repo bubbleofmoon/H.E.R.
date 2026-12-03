@@ -176,13 +176,17 @@ _Avoid_: tool, plugin, skill
 Real QQ conversations, de-identified and kept only on the owner's machines, used to judge whether a change makes HER more human-like.
 _Avoid_: dataset, benchmark
 
-**Eval site (评测站)**:
-The public, login-free website where anyone with the link blind-compares two candidate replies; it holds only public-safe items, and real group chats are judged only in the console on the owner's machines.
-_Avoid_: eval website, voting page
+**Playbook (策略手册)**:
+The non-code text surface that shapes HER's behaviour around a frozen model (`Persona`, `Mode prompt`, `Skill`s and `Checking digest` prompts), never Rust code or bridge-enforced `Rule set` red lines.
+_Avoid_: text harness, agent harness, prompt bundle
 
-**Public-safe item (可公开条目)**:
-An evaluation item that may appear on the public eval site: a synthetic conversation, or an item from the owner's private chat that the owner explicitly marked public.
-_Avoid_: anonymised chat, sample
+**Evolution ledger (进化账本)**:
+The structured history of past `Playbook` edits grouped by recurring problem, recording each edit's rationale, predicted versus observed `Eval set` outcome, `Model route` and rejected attempts so later updates survive model switches without repeating failures.
+_Avoid_: SIM, change log, optimization memory
+
+**Regression gate (回归门禁)**:
+The promotion check that scores a candidate `Playbook` edit on atomic checklists and admits it only when verified gains outweigh regressions within token budgets, pinning mastered rules and narrowing over-broad fixes with conditions.
+_Avoid_: checker, judge, threshold
 
 **Skill (技能)**:
 A saved how-to note that HER loads only when a task needs it, such as where to look up the weather; HER may draft or improve one, and it takes effect only after the owner approves it.
