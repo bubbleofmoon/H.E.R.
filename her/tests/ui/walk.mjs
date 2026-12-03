@@ -166,7 +166,8 @@ export const walks = {
     },
     pending: async ({ page }) => {
       await usable(page.getByText('待处理审批与提问').first());
-      await usable(page.getByText('当前无阻塞的待办项').first());
+      await usable(page.getByText('需管理员在 QQ 私聊确认/答复').first());
+      await usable(page.getByText('Fixture group approval approve').first());
     },
   },
 
@@ -492,6 +493,31 @@ export const walks = {
       assert.equal(unarch.changed, true, 'Expected seeded memory #1 to unarchive');
       assert.equal(unarch.archived, false);
     },
+    'migration-status': async ({ page }) => {
+      const status = await click(page, page.getByRole('button', { name: '刷新迁移状态' }), 'GET', '/api/memory/migration');
+      assert.equal(status.ok, true);
+      assert.equal(status.dbExists, true);
+      await usable(page.getByText('来源标注回填').first());
+      await usable(page.getByText('向量索引构建').first());
+      await usable(page.getByText('初始印象卡生成').first());
+    },
+    'migration-run': async ({ page }) => {
+      const maxStepsInput = page.getByLabel('单次最大步数（可选）');
+      await maxStepsInput.fill('10');
+      const run = await click(
+        page,
+        page.getByRole('button', { name: '执行记忆迁移' }),
+        'POST',
+        '/api/memory/migration/run',
+        200,
+        true,
+        req => assert.equal(req.postDataJSON().maxSteps, 10),
+      );
+      assert.equal(run.ok, true);
+      assert.equal(run.status?.complete, true);
+      await usable(page.getByText('已完成').first());
+      await maxStepsInput.fill('');
+    },
     'slang-tabs': async ({ page }) => {
       await switchTab(page, '黑话词库');
       await switchTab(page, '已确认');
@@ -632,6 +658,58 @@ export const walks = {
     'people-cards-detail': async ({ page }) => {
       await click(page, page.getByRole('button', { name: /5001/ }).first(), 'GET', '/api/memory/person');
       await usable(page.getByText('Fixture seeded quote').first());
+    },
+    'people-cards-approve': async ({ page }) => {
+      const submitApproval = async (person, approve, buttonLabel, expectedTexts) => {
+        await click(
+          page,
+          page.getByRole('button', { name: buttonLabel }),
+          'POST',
+          '/api/memory/person/approve',
+          200,
+          true,
+          req => {
+            const body = req.postDataJSON();
+            assert.equal(body.person, person);
+            assert.equal(body.scope, GROUP_KEY);
+            assert.equal(body.approve, approve);
+          },
+        );
+        await page.getByText('等待管理员确认').waitFor({ state: 'hidden', timeout: 8000 });
+        for (const text of expectedTexts) {
+          await usable(page.getByText(text).first());
+        }
+      };
+
+      await usable(page.getByText('Fixture pending impression update').first());
+      await submitApproval('5001', true, '通过待审版本', ['当前生效印象 · v2', 'Fixture pending impression update']);
+
+      await click(page, page.getByRole('button', { name: /5002/ }).first(), 'GET', '/api/memory/person');
+      await usable(page.getByText('Fixture rejected impression update').first());
+      await submitApproval('5002', false, '拒绝待审版本', ['Fixture seeded card two']);
+
+      await click(page, page.getByRole('button', { name: /5001/ }).first(), 'GET', '/api/memory/person');
+      await usable(page.getByText('当前生效印象 · v2').first());
+    },
+    'people-cards-correct': async ({ page }) => {
+      await page.getByRole('button', { name: '纠正此行' }).first().click();
+      await page.locator('#card-correct-new').fill('Fixture owner fact correction');
+      await click(
+        page,
+        page.getByRole('button', { name: '提交管理员事实' }),
+        'POST',
+        '/api/memory/person/correct',
+        200,
+        true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.person, '5001');
+          assert.equal(body.scope, GROUP_KEY);
+          assert.equal(body.newLine, 'Fixture owner fact correction');
+        },
+      );
+      await usable(page.getByText('Fixture owner fact correction').first());
+      await usable(page.getByText('管理员事实').first());
     },
   },
 
@@ -828,6 +906,34 @@ export const walks = {
       await usable(page.getByText(/近期提醒历史/).first());
       await usable(page.getByText('已取消').first());
     },
+    'reminder-approval-approve': async ({ page }) => {
+      const row = page.locator('table tbody tr').filter({ hasText: 'Fixture group approval approve' }).first();
+      await click(
+        page,
+        row.getByRole('button', { name: '批准', exact: true }),
+        'POST',
+        '/api/schedule/approval:appr-fixture-approve/approve',
+      );
+      await page.locator('table tbody tr').filter({ hasText: 'approval:appr-fixture-approve' }).waitFor({ state: 'hidden', timeout: 8000 });
+      await usable(
+        page.locator('table tbody tr')
+          .filter({ hasText: 'Fixture group approval approve' })
+          .filter({ hasText: 'rem-' })
+          .first(),
+      );
+    },
+    'reminder-approval-deny': async ({ page }) => {
+      const row = page.locator('table tbody tr').filter({ hasText: 'Fixture group approval deny' }).first();
+      await clickConfirm(
+        page,
+        row.getByRole('button', { name: '拒绝', exact: true }),
+        'POST',
+        '/api/schedule/approval:appr-fixture-deny/deny',
+        200,
+        /确认执行/,
+      );
+      await page.locator('table tbody tr').filter({ hasText: 'Fixture group approval deny' }).waitFor({ state: 'hidden', timeout: 8000 });
+    },
     'job-run': async ({ page, state }) => {
       const row = page.locator('table tbody tr').filter({ hasText: 'system:backup' }).first();
       const started = await clickConfirm(page, row.getByRole('button', { name: '立即运行' }),
@@ -879,24 +985,28 @@ export const walks = {
       await page.locator('input[type="number"]').first().fill('5');
       await click(page, page.getByRole('button', { name: '保存备份设置' }), 'POST', '/api/backups/settings');
     },
-    'backup-run': async ({ page, state }) => {
+    'backup-run': async ({ page, api, state }) => {
+      const before = await api('/api/backups');
+      const beforeCount = Array.isArray(before.backups) ? before.backups.length : 0;
       const started = await clickConfirm(page, page.getByRole('button', { name: '立即备份' }),
         'POST', '/api/schedule/system:backup/run', 202, /立即备份/);
       state.backupRunId = started.runId;
       const previewBtn = page.getByRole('button', { name: '预览还原' }).first();
       const refreshBtn = page.getByRole('button', { name: '刷新', exact: true }).first();
       const deadline = Date.now() + 20_000;
-      while (!(await previewBtn.isVisible().catch(() => false))) {
-        if (Date.now() > deadline) break;
-        await Promise.all([
+      while (Date.now() < deadline) {
+        const [res] = await Promise.all([
           page.waitForResponse(
-            res => responseMatches(res, 'GET', '/api/backups'),
+            r => responseMatches(r, 'GET', '/api/backups'),
             { timeout: 2000 },
-          ).catch(() => {}),
+          ).catch(() => null),
           refreshBtn.click().catch(() => {}),
         ]);
-        const visible = await previewBtn.waitFor({ state: 'visible', timeout: 400 }).then(() => true, () => false);
-        if (visible) break;
+        const data = res ? await res.json().catch(() => null) : null;
+        if (Array.isArray(data?.backups) && data.backups.length > beforeCount
+          && await previewBtn.isVisible().catch(() => false)) {
+          break;
+        }
       }
       await usable(previewBtn);
     },
@@ -909,8 +1019,18 @@ export const walks = {
     },
     'backup-preview': async ({ page, state }) => {
       const row = page.locator('table tbody tr').filter({ has: page.getByRole('button', { name: '预览还原' }) }).first();
-      state.archiveName = (await row.locator('td').first().textContent())?.trim();
-      await click(page, row.getByRole('button', { name: '预览还原' }), 'POST', '/api/backups/restore/preview');
+      await click(
+        page,
+        row.getByRole('button', { name: '预览还原' }),
+        'POST',
+        '/api/backups/restore/preview',
+        200,
+        true,
+        req => {
+          state.archiveName = req.postDataJSON().archive;
+        },
+      );
+      assert(state.archiveName, 'Expected archive name in restore preview request');
     },
     'backup-restore': async ({ page, backupDir, state }) => {
       const archive = path.join(backupDir, state.archiveName);

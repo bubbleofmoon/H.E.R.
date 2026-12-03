@@ -10,6 +10,7 @@ import sys
 
 CONTROL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 WAIT_FOR_TIMEOUT = re.compile(r'\bwaitForTimeout\s*\(')
+ADR_PREFIX = re.compile(r'^docs/adr/(\d{4})-.*\.md$')
 EXECUTABLE_PATTERNS = ('*.sh', '.githooks/*')
 EXECUTABLE_MODE = '100755'
 
@@ -133,4 +134,30 @@ for finding in wait_findings:
     print(finding)
 print(f'Playwright wait-timeout scan: {len(wait_findings)} findings')
 
-sys.exit(bool(findings or mode_findings or eol_findings or wait_findings))
+adr_paths = (
+    [
+        p.decode('utf-8')
+        for p in subprocess.run(
+            ['git', 'ls-files', '-z', '--', 'docs/adr/'],
+            cwd=root, env=clean_env, capture_output=True, check=True,
+        ).stdout.split(b'\0')
+        if p
+    ]
+    if staged and (root / '.git').exists()
+    else paths
+)
+adr_groups = {}
+for path in sorted(adr_paths):
+    match = ADR_PREFIX.match(path)
+    if match:
+        adr_groups.setdefault(match.group(1), []).append(path)
+adr_findings = [
+    f'adr-prefix: duplicate ADR number {prefix}: {", ".join(sorted(group))}'
+    for prefix, group in sorted(adr_groups.items())
+    if len(group) > 1
+]
+for finding in adr_findings:
+    print(finding)
+print(f'ADR-prefix scan: {len(adr_findings)} findings')
+
+sys.exit(bool(findings or mode_findings or eol_findings or wait_findings or adr_findings))

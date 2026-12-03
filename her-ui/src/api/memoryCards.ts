@@ -96,3 +96,80 @@ export async function correctPersonCard(payload: {
     body: payload,
   });
 }
+
+export type MigrationPhaseStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'completed'
+  | 'skipped_unavailable';
+
+export interface MigrationPhaseState {
+  key: string;
+  status: MigrationPhaseStatus | (string & {});
+  lastId: number;
+  backupPath: string | null;
+  updatedAt: number;
+}
+
+export interface MigrationStatus {
+  complete: boolean;
+  backupPath: string | null;
+  provenance: MigrationPhaseState;
+  embeddings: MigrationPhaseState;
+  initialCards: MigrationPhaseState;
+}
+
+export interface MemoryMigrationStatusResponse {
+  ok: boolean;
+  dbExists: boolean;
+  status: MigrationStatus;
+}
+
+export interface MemoryMigrationRunResponse {
+  ok: boolean;
+  status: MigrationStatus;
+}
+
+let migrationRunInFlight: Promise<MemoryMigrationRunResponse> | null = null;
+const migrationListeners = new Set<() => void>();
+
+function notifyMigrationListeners(): void {
+  for (const listener of migrationListeners) {
+    listener();
+  }
+}
+
+export function isMemoryMigrationRunning(): boolean {
+  return migrationRunInFlight !== null;
+}
+
+export function subscribeMemoryMigrationRunning(listener: () => void): () => void {
+  migrationListeners.add(listener);
+  return () => {
+    migrationListeners.delete(listener);
+  };
+}
+
+export async function fetchMemoryMigration(): Promise<MemoryMigrationStatusResponse> {
+  return apiRequest('/api/memory/migration', { method: 'GET' });
+}
+
+export function runMemoryMigration(
+  maxSteps?: number,
+): Promise<MemoryMigrationRunResponse> {
+  if (migrationRunInFlight) {
+    return migrationRunInFlight;
+  }
+  const promise = apiRequest<MemoryMigrationRunResponse>('/api/memory/migration/run', {
+    method: 'POST',
+    body: maxSteps !== undefined ? { maxSteps } : {},
+  }).finally(() => {
+    if (migrationRunInFlight === promise) {
+      migrationRunInFlight = null;
+      notifyMigrationListeners();
+    }
+  });
+  migrationRunInFlight = promise;
+  notifyMigrationListeners();
+  return promise;
+}

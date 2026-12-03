@@ -253,30 +253,90 @@ enum AlertTarget {
 
 struct PrivateJob {
     context: RuntimeContext,
-    cfg: Value,
     owner: i64,
     body: String,
     key: String,
     target: AlertTarget,
 }
 
+fn release_route_alert(context: &RuntimeContext, key: &str, chain_hash: &str, episode: u64) {
+    if let Err(error) = crate::harness::route_health::release_alert_delivery(
+        context,
+        chain_hash,
+        episode,
+    ) {
+        note(
+            context,
+            key,
+            Outcome::Failed,
+            &format!("route alert release failed: {error}"),
+        );
+    }
+}
+
 fn deliver_private(job: PrivateJob) -> bool {
-    let onebot = crate::console::media_onebot(&job.context, &job.cfg);
-    deliver_private_with(job, onebot)
+    let context = job.context.clone();
+    deliver_private_with(job, |latest| crate::console::media_onebot(&context, latest))
+}
+
+fn release_stale_target(context: &RuntimeContext, key: &str, target: &AlertTarget, reason: &str) {
+    match target {
+        AlertTarget::Plain => {}
+        AlertTarget::Gaps(gap_ids) if !gap_ids.is_empty() => {
+            if let Err(error) = crate::inbound::Journal::open(context)
+                .and_then(|j| j.release_gap_notice(gap_ids, false))
+            {
+                note(
+                    context,
+                    key,
+                    Outcome::Failed,
+                    &format!("gap notice release failed: {error}"),
+                );
+            }
+        }
+        AlertTarget::Gaps(_) => {}
+        AlertTarget::RouteAlert { chain_hash, episode } => {
+            release_route_alert(context, key, chain_hash, *episode);
+        }
+    }
+    crate::safe_println!("[notify] 跳过（{key}：{reason}）");
+    note(context, key, Outcome::Skipped, reason);
 }
 
 fn deliver_private_with(
     job: PrivateJob,
-    onebot: Result<crate::onebot::OneBot, String>,
+    build_onebot: impl FnOnce(&Value) -> Result<crate::onebot::OneBot, String>,
 ) -> bool {
     let PrivateJob {
         context,
-        cfg: _,
         owner,
         body,
         key,
         target,
     } = job;
+    // Recheck the effective administrator before checkpointing or touching OneBot so a
+    // stale queued alert cannot reach a previous owner or fail-open on unreadable config.
+    let latest = match context.load_config() {
+        Ok(latest) if owner_id(&latest) == Some(owner) => latest,
+        Ok(_) => {
+            release_stale_target(
+                &context,
+                &key,
+                &target,
+                "administrator changed before alert delivery",
+            );
+            return false;
+        }
+        Err(error) => {
+            release_stale_target(
+                &context,
+                &key,
+                &target,
+                &format!("administrator config unavailable before alert delivery: {error}"),
+            );
+            return false;
+        }
+    };
     // The queue admission is durable, but not a send attempt. Persist uncertainty
     // before touching the network, so a crash cannot automatically duplicate a send.
     match &target {
@@ -316,7 +376,7 @@ fn deliver_private_with(
             }
         }
     }
-    let outcome = onebot
+    let outcome = build_onebot(&latest)
         .map_err(crate::onebot::SendError::NotCommitted)
         .and_then(|ob| ob.send_one_outcome(&crate::onebot::Target::Private(owner), &body, None, None).map(|_| ()));
     match &target {
@@ -341,18 +401,7 @@ fn deliver_private_with(
         AlertTarget::Gaps(_) => {}
         AlertTarget::RouteAlert { chain_hash, episode } => {
             if matches!(outcome, Err(crate::onebot::SendError::NotCommitted(_))) {
-                if let Err(error) = crate::harness::route_health::release_alert_delivery(
-                    &context,
-                    chain_hash,
-                    *episode,
-                ) {
-                    note(
-                        &context,
-                        &key,
-                        Outcome::Failed,
-                        &format!("route alert release failed: {error}"),
-                    );
-                }
+                release_route_alert(&context, &key, chain_hash, *episode);
             }
         }
     }
@@ -373,7 +422,6 @@ fn deliver_private_with(
 
 fn send_private_job(
     context: &RuntimeContext,
-    cfg: &Value,
     owner: i64,
     body: String,
     key: String,
@@ -383,7 +431,6 @@ fn send_private_job(
     let outbox = OUTBOX.get_or_init(|| Outbox::start(32, |job| { deliver_private(job); }));
     let accepted = outbox.submit(PrivateJob {
         context: context.clone(),
-        cfg: cfg.clone(),
         owner,
         body,
         key: key.clone(),
@@ -429,7 +476,6 @@ fn notify_with(
     if !wait {
         return send_private_job(
             context,
-            cfg,
             owner,
             body,
             dedupe_key.to_string(),
@@ -440,7 +486,6 @@ fn notify_with(
     // whole attempt, including scheduling/connect/write/read, even if a peer trickles bytes.
     let job = PrivateJob {
         context: context.clone(),
-        cfg: cfg.clone(),
         owner,
         body,
         key: dedupe_key.to_string(),
@@ -549,7 +594,6 @@ pub(crate) fn send_owner_approval_notice(
     let body = prepare_body(text, |t| crate::activity::redact(context, t));
     send_private_job(
         context,
-        cfg,
         owner,
         body,
         key.to_string(),
@@ -809,13 +853,12 @@ mod tests {
         let delivered = deliver_private_with(
             PrivateJob {
                 context: context.clone(),
-                cfg: cfg.clone(),
                 owner: 8808,
                 body: body.clone(),
                 key: "plain-ok".into(),
                 target: AlertTarget::Plain,
             },
-            Ok(OneBot::in_memory(mem.clone())),
+            |_| Ok(OneBot::in_memory(mem.clone())),
         );
         assert!(delivered);
         let calls = mem.calls_for("send_private_msg");
@@ -830,13 +873,12 @@ mod tests {
         let failed = deliver_private_with(
             PrivateJob {
                 context: context.clone(),
-                cfg,
                 owner: 8808,
                 body: "retry".into(),
                 key: "plain-err".into(),
                 target: AlertTarget::Plain,
             },
-            Ok(OneBot::in_memory(mem.clone())),
+            |_| Ok(OneBot::in_memory(mem.clone())),
         );
         assert!(!failed);
         let records = crate::recovery_log::page(&context, &crate::run_record::Query::default())
@@ -876,13 +918,12 @@ mod tests {
         assert!(deliver_private_with(
             PrivateJob {
                 context: context.clone(),
-                cfg: cfg.clone(),
                 owner: 8808,
                 body: "gap ok".into(),
                 key: "gap-ok".into(),
                 target: AlertTarget::Gaps(vec![gap_ok]),
             },
-            Ok(OneBot::in_memory(mem.clone())),
+            |_| Ok(OneBot::in_memory(mem.clone())),
         ));
 
         mem.push_reply(
@@ -892,13 +933,12 @@ mod tests {
         assert!(!deliver_private_with(
             PrivateJob {
                 context: context.clone(),
-                cfg: cfg.clone(),
                 owner: 8808,
                 body: "gap refused".into(),
                 key: "gap-refused".into(),
                 target: AlertTarget::Gaps(vec![gap_not_committed]),
             },
-            Ok(OneBot::in_memory(mem.clone())),
+            |_| Ok(OneBot::in_memory(mem.clone())),
         ));
 
         mem.push_reply(
@@ -908,13 +948,12 @@ mod tests {
         assert!(!deliver_private_with(
             PrivateJob {
                 context: context.clone(),
-                cfg,
                 owner: 8808,
                 body: "gap unknown".into(),
                 key: "gap-unknown".into(),
                 target: AlertTarget::Gaps(vec![gap_unknown]),
             },
-            Ok(OneBot::in_memory(mem.clone())),
+            |_| Ok(OneBot::in_memory(mem.clone())),
         ));
 
         let gaps = journal.gaps().unwrap();
@@ -965,7 +1004,6 @@ mod tests {
         assert!(!deliver_private_with(
             PrivateJob {
                 context: context.clone(),
-                cfg: cfg.clone(),
                 owner: 8808,
                 body: "routes down".into(),
                 key: "route-refused".into(),
@@ -974,7 +1012,7 @@ mod tests {
                     episode,
                 },
             },
-            Ok(OneBot::in_memory(mem.clone())),
+            |_| Ok(OneBot::in_memory(mem.clone())),
         ));
         let after_refused: Value =
             serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
@@ -988,7 +1026,6 @@ mod tests {
         assert!(!deliver_private_with(
             PrivateJob {
                 context: context.clone(),
-                cfg,
                 owner: 8808,
                 body: "routes down".into(),
                 key: "route-unknown".into(),
@@ -997,13 +1034,266 @@ mod tests {
                     episode,
                 },
             },
-            Ok(OneBot::in_memory(mem.clone())),
+            |_| Ok(OneBot::in_memory(mem.clone())),
         ));
         let after_unknown: Value =
             serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(after_unknown["allFailed"]["alerted"], true);
         assert!(!route_health::begin_alert_delivery(&context, &chain_hash, episode).unwrap());
         assert_eq!(mem.count("send_private_msg"), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn assert_skipped(context: &RuntimeContext, key: &str) {
+        let records = crate::recovery_log::page(context, &crate::run_record::Query::default())
+            .unwrap()
+            .records;
+        let expected_event = format!("owner-alert-{key}");
+        let skipped = records
+            .iter()
+            .find(|r| r.event == expected_event)
+            .unwrap();
+        assert_eq!(skipped.outcome, Outcome::Skipped);
+    }
+
+    fn plain_job(context: &RuntimeContext, owner: i64, key: &str) -> PrivateJob {
+        PrivateJob {
+            context: context.clone(),
+            owner,
+            body: format!("stale {key}"),
+            key: key.into(),
+            target: AlertTarget::Plain,
+        }
+    }
+
+    #[test]
+    fn deliver_private_with_suppresses_plain_alert_when_owner_changes() {
+        use crate::onebot::{MemoryOneBot, OneBot};
+        use serde_json::json;
+
+        let cfg = json!({"consoleToken": "synthetic-console-token-73", "ownerQQ": 8808});
+        let (root, context) = alert_test_context("owner-changed", &cfg);
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({"consoleToken": "synthetic-console-token-73", "ownerQQ": 9909}).to_string(),
+        )
+        .unwrap();
+
+        let mem = MemoryOneBot::new();
+        let mut builder_called = false;
+        let delivered = deliver_private_with(plain_job(&context, 8808, "owner-changed"), |_| {
+            builder_called = true;
+            Ok(OneBot::in_memory(mem.clone()))
+        });
+        assert!(!delivered);
+        assert!(!builder_called, "OneBot builder must not run when ownerQQ changed");
+        assert_eq!(mem.count("send_private_msg"), 0);
+        assert_skipped(&context, "owner-changed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deliver_private_with_passes_latest_reloaded_config_to_onebot_builder() {
+        use crate::onebot::{MemoryOneBot, OneBot};
+        use serde_json::json;
+
+        let cfg = json!({"consoleToken": "synthetic-console-token-73", "ownerQQ": 8808});
+        let (root, context) = alert_test_context("reload-latest", &cfg);
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({
+                "consoleToken": "synthetic-console-token-73",
+                "ownerQQ": 8808,
+                "snowluma": {"httpUrl": "http://127.0.0.1:4321"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mem = MemoryOneBot::new();
+        let mut seen_url = None;
+        let delivered = deliver_private_with(plain_job(&context, 8808, "reload-latest"), |latest| {
+            seen_url = latest
+                .pointer("/snowluma/httpUrl")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Ok(OneBot::in_memory(mem.clone()))
+        });
+        assert!(delivered);
+        assert_eq!(seen_url.as_deref(), Some("http://127.0.0.1:4321"));
+        assert_eq!(mem.count("send_private_msg"), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deliver_private_with_suppresses_alert_when_owner_cleared_or_overridden() {
+        use crate::onebot::{MemoryOneBot, OneBot};
+        use serde_json::json;
+
+        let cfg = json!({"consoleToken": "synthetic-console-token-73", "ownerQQ": 8808});
+        let (root, context) = alert_test_context("owner-cleared", &cfg);
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({"consoleToken": "synthetic-console-token-73"}).to_string(),
+        )
+        .unwrap();
+
+        let mem = MemoryOneBot::new();
+        let delivered_cleared =
+            deliver_private_with(plain_job(&context, 8808, "owner-cleared"), |_| {
+                Ok(OneBot::in_memory(mem.clone()))
+            });
+        assert!(!delivered_cleared);
+        assert_eq!(mem.count("send_private_msg"), 0);
+        assert_skipped(&context, "owner-cleared");
+
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        let (status, reply) = crate::console::admin_request(
+            &context,
+            "POST",
+            "/api/settings/set",
+            Some(&json!({"setting": "ownerQQ", "value": 9909, "confirm": true})),
+        );
+        assert_eq!(status, 200, "{reply}");
+        let delivered_overridden =
+            deliver_private_with(plain_job(&context, 8808, "owner-overridden"), |_| {
+                Ok(OneBot::in_memory(mem.clone()))
+            });
+        assert!(!delivered_overridden);
+        assert_eq!(mem.count("send_private_msg"), 0);
+        assert_skipped(&context, "owner-overridden");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deliver_private_with_releases_gap_notice_when_owner_changes() {
+        use crate::inbound::{GapStatus, Journal};
+        use crate::onebot::{MemoryOneBot, OneBot};
+        use serde_json::json;
+
+        let cfg = json!({"consoleToken": "synthetic-console-token-73", "ownerQQ": 8808});
+        let (root, context) = alert_test_context("gap-owner-changed", &cfg);
+        let journal = Journal::open(&context).unwrap();
+        let gap_id = journal.open_gap("group:1", 1_000, 1_100, 1_100).unwrap();
+        journal
+            .set_gap_result(gap_id, GapStatus::Unrecovered, "test", "d", 0, 1_100)
+            .unwrap();
+        assert!(journal.claim_gap_notice(&[gap_id]).unwrap());
+
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({"consoleToken": "synthetic-console-token-73", "ownerQQ": 9909}).to_string(),
+        )
+        .unwrap();
+
+        let mem = MemoryOneBot::new();
+        let delivered = deliver_private_with(
+            PrivateJob {
+                context: context.clone(),
+                owner: 8808,
+                body: "gap stale".into(),
+                key: "gap-owner-changed".into(),
+                target: AlertTarget::Gaps(vec![gap_id]),
+            },
+            |_| Ok(OneBot::in_memory(mem.clone())),
+        );
+        assert!(!delivered);
+        assert_eq!(mem.count("send_private_msg"), 0);
+        let gaps = journal.gaps().unwrap();
+        let gap = gaps.iter().find(|g| g.id == gap_id).unwrap();
+        assert_eq!(gap.notice_state, "pending");
+        assert_eq!(gap.notified_ms, 0);
+        let pending_ids: Vec<i64> = journal
+            .unnotified_gaps()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(pending_ids, vec![gap_id]);
+        assert_skipped(&context, "gap-owner-changed");
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deliver_private_with_releases_route_alert_when_owner_changes() {
+        use crate::harness::route_health;
+        use crate::harness::routes;
+        use crate::onebot::{MemoryOneBot, OneBot};
+        use serde_json::json;
+
+        let cfg = json!({
+            "consoleToken": "synthetic-console-token-73",
+            "ownerQQ": 8808,
+            "harness": { "routes": [{ "id": "primary-route", "model": "fixture-gpt-primary" }] }
+        });
+        let (root, context) = alert_test_context("route-owner-changed", &cfg);
+        let chain = routes::chain(&cfg).unwrap();
+        route_health::observe(
+            &context,
+            &chain,
+            0,
+            route_health::Seen::Failed { class: "quota" },
+        );
+        let state_path = root.join("data").join(route_health::FILE);
+        let mut stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        stored["allFailed"]["claim"] = json!({"at": crate::parity_clock::now_ms()});
+        std::fs::write(&state_path, stored.to_string()).unwrap();
+        let chain_hash = stored["chain"].as_str().unwrap().to_string();
+        let episode = stored["allFailed"]["n"].as_u64().unwrap();
+
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({
+                "consoleToken": "synthetic-console-token-73",
+                "ownerQQ": 9909,
+                "harness": { "routes": [{ "id": "primary-route", "model": "fixture-gpt-primary" }] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mem = MemoryOneBot::new();
+        let delivered = deliver_private_with(
+            PrivateJob {
+                context: context.clone(),
+                owner: 8808,
+                body: "routes down".into(),
+                key: "route-owner-changed".into(),
+                target: AlertTarget::RouteAlert {
+                    chain_hash: chain_hash.clone(),
+                    episode,
+                },
+            },
+            |_| Ok(OneBot::in_memory(mem.clone())),
+        );
+        assert!(!delivered);
+        assert_eq!(mem.count("send_private_msg"), 0);
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(after["allFailed"]["alerted"], false);
+        assert!(after["allFailed"].get("claim").is_none());
+        assert_skipped(&context, "route-owner-changed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deliver_private_with_suppresses_alert_when_config_is_invalid() {
+        use crate::onebot::{MemoryOneBot, OneBot};
+        use serde_json::json;
+
+        let cfg = json!({"consoleToken": "synthetic-console-token-73", "ownerQQ": 8808});
+        let (root, context) = alert_test_context("invalid-cfg", &cfg);
+        std::fs::write(root.join("config/config.json"), "{not-valid-json").unwrap();
+
+        let mem = MemoryOneBot::new();
+        let delivered = deliver_private_with(plain_job(&context, 8808, "invalid-cfg"), |_| {
+            Ok(OneBot::in_memory(mem.clone()))
+        });
+        assert!(!delivered);
+        assert_eq!(mem.count("send_private_msg"), 0);
+        assert_skipped(&context, "invalid-cfg");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
