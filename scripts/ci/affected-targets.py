@@ -78,6 +78,7 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/supervisor.rs", ("unit", "supervisor_dependencies", "lifecycle_cli", "health_check")),
     ("her/src/supervisor_dependencies.rs", ("unit", "supervisor_dependencies", "dependency_versions")),
     ("her/src/supervisor_relay.rs", ("unit", "supervisor_dependencies", "lifecycle_cli", "isolated_live_e2e")),
+    ("her/src/supervisor_voice.rs", ("unit", "supervisor_dependencies", "lifecycle_cli", "health_check")),
     ("her/src/lifecycle.rs", ("unit", "lifecycle_cli", "install_root", "release_install", "health_check")),
     ("her/src/lifecycle_cli.rs", ("unit", "lifecycle_cli", "her_binaries", "retired_cli")),
     ("her/src/health_check.rs", ("unit", "health_check", "onebot11_fallback_e2e", "dependency_versions")),

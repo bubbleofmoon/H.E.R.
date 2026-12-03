@@ -99,6 +99,7 @@ struct Fixture {
     console: Option<Owned>,
     config: Value,
     ports: [u16; 3],
+    voice_port: u16,
     image: PathBuf,
     cli: PathBuf,
     install_root: Option<PathBuf>,
@@ -207,6 +208,7 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
             console: None,
             config,
             ports,
+            voice_port: 0,
             image: PathBuf::from(env!("CARGO_BIN_EXE_her")),
             cli: PathBuf::from(env!("CARGO_BIN_EXE_her-cli")),
             install_root: None,
@@ -265,6 +267,50 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         let path = self.root.join("dependencies.json");
         let mut endpoints: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         endpoints["relay"] = json!(format!("http://127.0.0.1:{port}"));
+        std::fs::write(path, endpoints.to_string()).unwrap();
+        folder
+    }
+    fn voice(&mut self, mode: &str) -> PathBuf {
+        let folder = self.root.join("deps/voice/0.1.0");
+        let models = folder.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let program = folder.join(if cfg!(windows) { "voice.exe" } else { "voice" });
+        std::fs::copy(
+            self.config["dependencies"]["snowluma"]["program"]
+                .as_str()
+                .unwrap(),
+            &program,
+        )
+        .unwrap();
+        std::fs::write(folder.join("index.mjs"), include_str!("fixtures/voice.mjs")).unwrap();
+        std::fs::write(folder.join("mode"), mode).unwrap();
+        let port = self
+            .custody
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reserve();
+        self.voice_port = port;
+        std::fs::write(
+            folder.join("fixture.json"),
+            json!({"port": port}).to_string(),
+        )
+        .unwrap();
+        self.config["dependencies"]["directory"] = json!(self.root.join("deps"));
+        self.config["dependencies"]["voice"] = json!({
+            "program": program,
+            "arguments": [folder.join("index.mjs")],
+            "workingDirectory": folder,
+            "version": "0.1.0",
+            "modelDirectory": models
+        });
+        std::fs::write(
+            self.root.join("config/config.json"),
+            self.config.to_string(),
+        )
+        .unwrap();
+        let path = self.root.join("dependencies.json");
+        let mut endpoints: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        endpoints["voice"] = json!(format!("http://127.0.0.1:{port}"));
         std::fs::write(path, endpoints.to_string()).unwrap();
         folder
     }
@@ -398,6 +444,7 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         let port = match name {
             "snowluma" => self.ports[0],
             "relay" => self.ports[1],
+            "voice" => self.voice_port,
             _ => 0,
         };
         self.release_port(port);
@@ -443,6 +490,16 @@ setTimeout(()=>server.close(()=>process.exit(0)),300000).unref();
         let verdict: Value = serde_json::from_slice(&output.stdout).unwrap();
         verdict["parts"]["relay"].clone()
     }
+    fn health_verdict(&self) -> (i32, Value) {
+        let output = self
+            .command(&self.cli)
+            .args(["lifecycle", "assert-running", "--runtime-root"])
+            .arg(&self.root)
+            .output()
+            .unwrap();
+        let verdict: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code().unwrap(), verdict)
+    }
     fn script_relay_probes(
         &self,
         folder: &std::path::Path,
@@ -480,7 +537,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.supervisor.take();
         self.console.take();
-        for name in ["snowluma", "relay"] {
+        for name in ["snowluma", "relay", "voice"] {
             if let Ok(identity) = serde_json::from_value::<process_identity::ProcessIdentity>(
                 self.states()[name]["identity"].clone(),
             ) {
@@ -3103,6 +3160,270 @@ fn relay_refuses_configuration_arguments_outside_its_pinned_folder() {
         "configuration outside the relay pin must be refused"
     );
     assert!(!folder.join("attempts").exists());
+}
+
+#[test]
+fn voice_is_adopted_without_duplicates_and_survives_ordinary_stop() {
+    let mut fixture = Fixture::new();
+    let folder = fixture.voice("ready");
+    let voice = fixture.dependency("voice");
+    fixture.wait(|| folder.join("listening").exists());
+    fixture.start();
+    fixture.healthy();
+    fixture.wait(|| {
+        let states = fixture.states();
+        states["voice"]["state"] == "adopted" && states["voice"]["ready"] == true
+    });
+    assert_eq!(fixture.states()["voice"]["identity"], json!(voice.identity));
+
+    // Replacement supervisor without dependencies.json state re-adopts the running voice helper.
+    fixture.supervisor.take();
+    std::fs::remove_file(fixture.root.join("data/lifecycle/dependencies.json")).unwrap();
+    fixture.start();
+    fixture.healthy();
+    fixture.wait(|| fixture.states()["voice"]["state"] == "adopted");
+    assert_eq!(fixture.states()["voice"]["identity"], json!(voice.identity));
+    assert_eq!(count_lines(&folder.join("attempts")), 1);
+
+    // Ordinary stop leaves the voice helper running.
+    let output = fixture
+        .command(&fixture.cli)
+        .args(["stop", "--confirm", "--runtime-root"])
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "ordinary stop failed");
+    assert_eq!(
+        process_identity::check_identity(&voice.identity),
+        process_identity::Liveness::Matches
+    );
+
+    // Explicit --with-dependencies stop terminates the verified voice helper.
+    let output = fixture
+        .command(&fixture.cli)
+        .args(["stop", "--confirm", "--with-dependencies", "--runtime-root"])
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "explicit dependency stop failed");
+    fixture.wait(|| {
+        process_identity::check_identity(&voice.identity) == process_identity::Liveness::Gone
+    });
+    assert_eq!(fixture.states()["voice"]["state"], "stopped");
+}
+
+#[test]
+fn voice_startup_order_and_health_readiness() {
+    let mut fixture = Fixture::new();
+    let relay_folder = fixture.relay("ready");
+    let voice_folder = fixture.voice("not-ready");
+    fixture.start();
+    fixture.healthy();
+    fixture.wait(|| fixture.states()["relay"]["ready"] == true);
+    assert!(
+        relay_folder.join("starts").exists() || relay_folder.join("listening").exists(),
+        "relay must start before voice"
+    );
+    fixture.wait(|| {
+        fixture.states()["voice"]["state"] == "started"
+            && count_lines(&voice_folder.join("probes")) >= 1
+    });
+    assert_eq!(fixture.states()["voice"]["ready"], false);
+
+    // Unready voice helper is reported beside parts and NEVER fails Verdict.ok.
+    let (code, unready_verdict) = fixture.health_verdict();
+    assert_eq!(code, 0, "{unready_verdict}");
+    assert_eq!(unready_verdict["ok"], true, "{unready_verdict}");
+    assert!(unready_verdict["parts"].get("voice").is_none());
+    assert_eq!(
+        unready_verdict["voice"]["verdict"], "fail",
+        "{unready_verdict}"
+    );
+
+    std::fs::write(voice_folder.join("mode"), "ready").unwrap();
+    fixture.wait(|| fixture.states()["voice"]["ready"] == true);
+    let (code, ready_verdict) = fixture.health_verdict();
+    assert_eq!(code, 0, "{ready_verdict}");
+    assert_eq!(ready_verdict["ok"], true, "{ready_verdict}");
+    assert!(ready_verdict["parts"].get("voice").is_none());
+    assert_eq!(ready_verdict["voice"]["verdict"], "pass", "{ready_verdict}");
+    assert_eq!(
+        ready_verdict["voice"]["pinnedVersion"], "0.1.0",
+        "{ready_verdict}"
+    );
+}
+
+#[cfg(feature = "parity-clock")]
+#[test]
+fn voice_crashes_share_backoff_and_one_outage_notice_across_supervisor_replacement() {
+    let mut fixture = Fixture::new();
+    let folder = fixture.voice("ready");
+    fixture.enable_alerts();
+    let mut now = 1_800_000_000_000i64;
+    fixture.clock(now);
+    fixture.start();
+    fixture.healthy();
+    fixture.wait(|| fixture.states()["voice"]["ready"] == true);
+    let snow = fixture.states()["snowluma"]["identity"].clone();
+
+    for (index, delay) in [5_000, 30_000, 60_000, 60_000].into_iter().enumerate() {
+        let identity =
+            serde_json::from_value(fixture.states()["voice"]["identity"].clone()).unwrap();
+        assert_eq!(
+            process_identity::kill_verified(&identity),
+            process_identity::KillOutcome::Killed
+        );
+        fixture.wait(|| fixture.states()["voice"]["state"] == "backoff");
+        assert_eq!(fixture.states()["voice"]["restartAt"], now + delay);
+        if index == 1 {
+            fixture.supervisor.take();
+            fixture.start();
+            fixture.wait(|| fixture.states()["snowluma"]["state"] == "adopted");
+        }
+        fixture.clock(now + delay - 1);
+        fixture.wait(|| fixture.states()["voice"]["timerAt"] == now + delay - 1);
+        assert_eq!(count_lines(&folder.join("attempts")), index + 1);
+        now += delay;
+        fixture.clock(now);
+        fixture.wait(|| {
+            fixture.states()["voice"]["ready"] == true
+                && fixture.states()["voice"]["state"] == "started"
+        });
+        fixture.healthy();
+        assert_eq!(
+            fixture.states()["snowluma"]["identity"],
+            snow,
+            "established SnowLuma heals independently"
+        );
+    }
+
+    fixture.wait(|| fixture.states()["voice"]["outageNotice"]["status"] == "sent");
+    let alerts = std::fs::read_to_string(fixture.root.join("snow/alerts")).unwrap();
+    assert_eq!(
+        alerts
+            .lines()
+            .filter(|line| line.contains("voice failed 3 times"))
+            .count(),
+        1
+    );
+    let (code, verdict) = fixture.health_verdict();
+    assert_eq!(code, 0, "{verdict}");
+    assert!(
+        verdict["dependencyNotices"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|item| item["dependency"] == "voice")),
+        "voice outage notice must appear in dependencyNotices: {verdict}"
+    );
+    now += 600_000;
+    fixture.clock(now);
+    fixture.wait(|| fixture.states()["voice"]["restartStep"] == 0);
+}
+
+#[test]
+fn voice_with_foreign_arguments_is_never_adopted_or_stopped() {
+    let mut fixture = Fixture::new();
+    let folder = fixture.voice("ready");
+    fixture.release_port(fixture.voice_port);
+    let cfg = &fixture.config["dependencies"]["voice"];
+    let foreign = Owned::new(
+        hidden(cfg["program"].as_str().unwrap())
+            .args(
+                cfg["arguments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|arg| arg.as_str().unwrap()),
+            )
+            .arg("--foreign-instance")
+            .current_dir(&folder)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    fixture.wait(|| folder.join("listening").exists());
+    fixture.start();
+    fixture.wait(|| fixture.states()["voice"]["state"] == "refused");
+    assert!(fixture.states()["voice"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("unknown process"));
+    assert_eq!(
+        process_identity::check_identity(&foreign.identity),
+        process_identity::Liveness::Matches
+    );
+    let output = fixture
+        .command(&fixture.cli)
+        .args(["stop", "--confirm", "--with-dependencies", "--runtime-root"])
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        process_identity::check_identity(&foreign.identity),
+        process_identity::Liveness::Matches
+    );
+}
+
+#[test]
+fn voice_pin_paths_and_model_directory_are_validated_before_launch() {
+    for field in ["version", "program", "workingDirectory", "modelDirectory"] {
+        let mut fixture = Fixture::new();
+        let folder = fixture.voice("ready");
+        fixture.config["dependencies"]["voice"][field] = if field == "version" {
+            json!("^0.1.0")
+        } else {
+            json!(fixture.root.join("snow"))
+        };
+        std::fs::write(
+            fixture.root.join("config/config.json"),
+            fixture.config.to_string(),
+        )
+        .unwrap();
+        fixture.start();
+        fixture.wait(|| fixture.states()["voice"]["state"] == "refused");
+        assert!(
+            !folder.join("attempts").exists(),
+            "invalid voice {field} must not launch"
+        );
+        assert_eq!(fixture.states()["snowluma"]["state"], "started");
+    }
+}
+
+#[cfg(feature = "parity-clock")]
+#[test]
+fn voice_restarts_after_two_minutes_of_tcp_refusal() {
+    let mut fixture = Fixture::new();
+    let folder = fixture.voice("ready");
+    let offline = folder.join("offline");
+    let epoch = 1_800_000_000_000i64;
+    std::fs::write(&offline, "").unwrap();
+    fixture.clock(epoch);
+    fixture.start();
+    fixture.wait(|| fixture.states()["voice"]["refusalSince"] == epoch);
+    let original: process_identity::ProcessIdentity =
+        serde_json::from_value(fixture.states()["voice"]["identity"].clone()).unwrap();
+
+    fixture.clock(epoch + 119_999);
+    fixture.wait(|| fixture.states()["voice"]["timerAt"] == epoch + 119_999);
+    assert_eq!(
+        process_identity::check_identity(&original),
+        process_identity::Liveness::Matches
+    );
+    assert_eq!(count_lines(&folder.join("attempts")), 1);
+    fixture.clock(epoch + 120_000);
+    fixture.wait(|| fixture.states()["voice"]["state"] == "backoff");
+    fixture
+        .wait(|| process_identity::check_identity(&original) == process_identity::Liveness::Gone);
+    assert_eq!(fixture.states()["voice"]["restartAt"], epoch + 125_000);
+    std::fs::remove_file(offline).unwrap();
+    fixture.clock(epoch + 125_000);
+    fixture.wait(|| count_lines(&folder.join("attempts")) == 2);
+    fixture.wait(|| {
+        let states = fixture.states();
+        states["voice"]["state"] == "started" && states["voice"]["ready"] == true
+    });
+    assert_ne!(fixture.states()["voice"]["identity"], json!(original));
 }
 
 // Dependency upgrades use the real console/supervisor boundary and loopback metadata only.
