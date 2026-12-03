@@ -804,6 +804,44 @@ pub(crate) fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
                 .with_body(body_limit),
         );
     }
+    if crate::console_evolution::is_route_for(method, path) {
+        return Some(RoutePolicy::admin(
+            "evolution ledger routes are restricted to administrators",
+        ));
+    }
+    if crate::console_playbook::is_route_for(method, path) {
+        let body_limit = if method == "POST" {
+            BodyLimit::Max1Mb
+        } else {
+            BodyLimit::None
+        };
+        return Some(
+            RoutePolicy::admin("playbook routes are restricted to administrators")
+                .with_body(body_limit),
+        );
+    }
+    if crate::console_skills::is_route_for(method, path) {
+        let body_limit = if method == "POST" {
+            BodyLimit::Max1Mb
+        } else {
+            BodyLimit::None
+        };
+        return Some(
+            RoutePolicy::admin("hand skill routes are restricted to administrators")
+                .with_body(body_limit),
+        );
+    }
+    if crate::console_eval::is_route_for(method, path) {
+        let body_limit = if method == "POST" {
+            BodyLimit::Max1Mb
+        } else {
+            BodyLimit::None
+        };
+        return Some(
+            RoutePolicy::admin("eval routes are restricted to administrators")
+                .with_body(body_limit),
+        );
+    }
     if matches!(method, "GET" | "POST")
         && (path == "/api/schedule" || path.starts_with("/api/schedule/"))
     {
@@ -948,6 +986,30 @@ impl<'a> AdminCaller<'a> {
     ) -> T {
         let authority = || self.gate();
         f(&authority)
+    }
+}
+
+pub(crate) const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+
+pub(crate) fn parse_json_object(body: &str) -> Result<Value, (u16, String)> {
+    match serde_json::from_str::<Value>(body) {
+        Ok(value) if value.is_object() => Ok(value),
+        _ => Err((400, "body must be a JSON object".to_string())),
+    }
+}
+
+pub(crate) fn json_failure(status: u16, message: &str) -> (u16, &'static str, String) {
+    (
+        status,
+        JSON_CONTENT_TYPE,
+        json!({ "ok": false, "error": message }).to_string(),
+    )
+}
+
+pub(crate) fn json_response(result: Result<Value, (u16, String)>) -> (u16, &'static str, String) {
+    match result {
+        Ok(value) => (200, JSON_CONTENT_TYPE, value.to_string()),
+        Err((status, message)) => json_failure(status, &message),
     }
 }
 

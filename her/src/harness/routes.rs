@@ -985,8 +985,14 @@ pub(crate) struct OneShotStep {
     /// True when the caller's `within` bound is shorter than the route's own timeout (shortened
     /// timeouts do not mark `route_health` as failed).
     pub shortened_by_bound: bool,
+    /// When true, unconditionally enforce `local_egress::ensure_loopback_only_endpoint` and use
+    /// `local_egress::loopback_genai_client()` (`no_proxy` + `LoopbackOnlyResolver`) in both
+    /// production and tests.
+    pub loopback_only: bool,
     /// Redacted model id of the last route failure recorded by `ChainExecutor`.
     pub last_model: Option<String>,
+    /// `(route_id, model_id)` that answered successfully.
+    pub answered_route: Option<(String, String)>,
 }
 
 impl RouteStep for OneShotStep {
@@ -1007,7 +1013,32 @@ impl RouteStep for OneShotStep {
             crate::upstream_capture::offer(&self.context, crate::upstream_capture::Route::Harness, || {
                 ctx.capture_request(&request, ctx.max_tokens)
             });
-            let client = match shared_client() {
+            if self.loopback_only
+                && crate::local_egress::ensure_loopback_only_endpoint(
+                    ctx.route.target.endpoint.base_url(),
+                )
+                .is_err()
+            {
+                return StepResult::Missed {
+                    miss: Miss::Failed { class: "egress-blocked" },
+                    summary: crate::model_failure::Failure::new(
+                        "egress-blocked",
+                        "CLOUD_EGRESS_BLOCKED",
+                    )
+                    .summary(),
+                    response_usage: None,
+                    tokens_charged: 0,
+                    request_bytes,
+                    message_refs: Vec::new(),
+                    observe_health: false,
+                };
+            }
+            let client = if self.loopback_only {
+                crate::local_egress::loopback_genai_client()
+            } else {
+                shared_client()
+            };
+            let client = match client {
                 Ok(client) => client,
                 Err(_) => {
                     return StepResult::Missed {
@@ -1021,7 +1052,9 @@ impl RouteStep for OneShotStep {
                     };
                 }
             };
-            if ensure_endpoint_allowed(ctx.route.target.endpoint.base_url()).is_err() {
+            if !self.loopback_only
+                && ensure_endpoint_allowed(ctx.route.target.endpoint.base_url()).is_err()
+            {
                 return StepResult::Missed {
                     miss: Miss::Failed { class: "network" },
                     summary: crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR")
@@ -1122,6 +1155,7 @@ impl RouteStep for OneShotStep {
                     };
                 }
             };
+            self.answered_route = Some((ctx.route.id.clone(), ctx.route.model.clone()));
             StepResult::Answered {
                 value: text,
                 response_usage: Some(Some(usage)),
@@ -1373,7 +1407,7 @@ impl ChainExecutor {
                         self.record_usage(route, usage.as_ref(), attempt_id.as_deref());
                         self.spent_tokens = self.spent_tokens.saturating_add(tokens_charged);
                     }
-                    return Err(abort.into());
+                        return Err(abort.into());
                 }
                 StepResult::Answered {
                     value,
@@ -2708,7 +2742,9 @@ mod tests {
             system: String::new(),
             input: "ping".to_string(),
             shortened_by_bound: false,
+            loopback_only: false,
             last_model: None,
+            answered_route: None,
         };
         let ip_route = Route {
             spec: RouteSpec::implicit("a".to_string()),

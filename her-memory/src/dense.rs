@@ -33,7 +33,7 @@ const VECTOR_BYTES: usize = DIMENSIONS * std::mem::size_of::<f32>();
 const BACKFILL_BATCH: usize = 16;
 const INFERENCE_BUDGET: Duration = Duration::from_millis(250);
 // Provisional cosine distance ceiling. Calibration belongs to the public benchmark step.
-const MAX_DISTANCE: f64 = 0.22;
+pub const MAX_DISTANCE: f64 = 0.22;
 
 pub(super) const CACHE_SCHEMA_V4: &str = "
     CREATE TABLE IF NOT EXISTS memory_embedding_cache (
@@ -333,11 +333,12 @@ impl ModelRunner {
     }
 }
 
-pub(super) fn rank(
+pub(super) fn rank_with_ceiling(
     semantic: SemanticQuery<'_>,
     reader: &Reader<'_>,
     excluded: &str,
     limit: usize,
+    ceiling: f64,
 ) -> Option<Vec<Hit>> {
     if !reader.conn.is_autocommit() {
         return None;
@@ -364,7 +365,7 @@ pub(super) fn rank(
     if !completed.is_empty() {
         let _ = publish(reader, &model, &pending, completed);
     }
-    rank_cached(reader, &query_vector, excluded, limit, &model, MAX_DISTANCE)
+    rank_cached(reader, &query_vector, excluded, limit, &model, ceiling)
 }
 
 fn encode_query(
