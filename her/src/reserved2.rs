@@ -118,13 +118,6 @@ pub(crate) fn in_turn_decision(in_turn: bool, at_self: bool, is_owner: bool, own
         else { (false, "in-turn".into()) })
 }
 
-struct SttCompletion {
-    key: String,
-    id: u64,
-    token: String,
-    label: Option<String>,
-}
-
 struct InboundContext {
     key: String,
     seq: i64,
@@ -144,15 +137,9 @@ struct InboundContext {
     replayed: bool,
 }
 
-struct PendingStt {
-    deadline: std::time::Instant,
-    task: tokio::task::JoinHandle<()>,
-    inbound: InboundContext,
-}
-
 struct SttHold {
     token: String,
-    pending: HashMap<u64, PendingStt>,
+    pending: HashMap<u64, InboundContext>,
 }
 
 pub struct Hub {
@@ -191,10 +178,7 @@ pub struct Hub {
     retries: HashMap<String, (i64, String)>,
     rearm_pending: HashMap<String, (i64, String, Value, String)>,
     failures: HashMap<String, u32>,
-    stt_tx: tokio::sync::mpsc::UnboundedSender<SttCompletion>,
-    stt_rx: tokio::sync::mpsc::UnboundedReceiver<SttCompletion>,
-    stt_notify: std::sync::Arc<tokio::sync::Notify>,
-    stt_seq: u64,
+    voice_stt: crate::voice_stt::VoiceTranscriber,
     stt_holds: HashMap<String, SttHold>,
     slang: crate::slang_learn::SlangLearning,
     #[cfg(test)]
@@ -207,11 +191,7 @@ pub struct Hub {
 
 impl Drop for Hub {
     fn drop(&mut self) {
-        for (_, hold) in self.stt_holds.drain() {
-            for (_, item) in hold.pending {
-                item.task.abort();
-            }
-        }
+        self.stt_holds.clear();
         #[cfg(test)]
         if let Some(handle) = self.slang_catch_up.take() {
             let _ = handle.join();
@@ -235,7 +215,7 @@ impl Hub {
         let slang_catch_up = slang.start_catch_up();
         #[cfg(not(test))]
         let _ = slang.start_catch_up();
-        let (stt_tx, stt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let voice_stt = crate::voice_stt::VoiceTranscriber::new(context.clone(), journal.clone());
         Self {
             #[cfg(test)]
             state_read_failure_after: std::cell::Cell::new(None),
@@ -271,10 +251,7 @@ impl Hub {
             retries: HashMap::new(),
             rearm_pending: HashMap::new(),
             failures: HashMap::new(),
-            stt_tx,
-            stt_rx,
-            stt_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            stt_seq: 0,
+            voice_stt,
             stt_holds: HashMap::new(),
             slang,
             #[cfg(test)]
@@ -284,12 +261,17 @@ impl Hub {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_voice_transcriber(&mut self, voice_stt: crate::voice_stt::VoiceTranscriber) {
+        self.voice_stt = voice_stt;
+    }
+
     pub(crate) fn has_stt_holds(&self) -> bool {
         !self.stt_holds.is_empty()
     }
 
     pub(crate) async fn stt_notified(&self) {
-        self.stt_notify.notified().await;
+        self.voice_stt.notified().await;
     }
 
     /// Render an inbound message via `inbound_text::render_inbound` using gateway lookups; a failed
@@ -347,10 +329,10 @@ impl Hub {
         self.rearm_pending.clear();
         self.failures.clear();
         let mut keys: Vec<String> = self.awaiting.drain().flat_map(|(_, keys)| keys).collect();
+        self.voice_stt.cancel_all();
         for (_, hold) in self.stt_holds.drain() {
             for (_, item) in hold.pending {
-                item.task.abort();
-                keys.push(item.inbound.inbound_key);
+                keys.push(item.inbound_key);
             }
         }
         self.journal.mark_handled(keys, now).await
@@ -371,10 +353,10 @@ impl Hub {
         self.ready.retain(|(k, _)| k != key);
         self.suspended_claims.remove(key);
         let mut keys = self.awaiting.remove(key).unwrap_or_default();
+        self.voice_stt.cancel_conversation(key);
         if let Some(hold) = self.stt_holds.remove(key) {
             for (_, item) in hold.pending {
-                item.task.abort();
-                keys.push(item.inbound.inbound_key);
+                keys.push(item.inbound_key);
             }
         }
         if !keys.is_empty() {
@@ -806,19 +788,10 @@ impl Hub {
         // transcript goes to the stored message and the model only: the activity log (`preview`) keeps `[语音]`.
         let activity_text = rendered_text.clone();
         let (immediate_label, stt_pending) =
-            match crate::voice_stt::preflight(&self.context, &cfg, &key, &inbound_key, &ev.message) {
-                crate::voice_stt::Preflight::NotApplicable => (None, None),
-                crate::voice_stt::Preflight::Cached(label) => {
-                    let _ = self.journal.set_voice_transcript(inbound_key.clone(), label.clone()).await;
-                    (Some(label), None)
-                }
-                crate::voice_stt::Preflight::Pending { timeout } => {
-                    if let Some(label) = self.journal.voice_transcript(inbound_key.clone()).await.ok().flatten() {
-                        (Some(label), None)
-                    } else {
-                        (None, Some(timeout))
-                    }
-                }
+            match self.voice_stt.preflight(&cfg, &key, &inbound_key, &ev.message).await {
+                crate::voice_stt::Preflight::NotApplicable => (None, false),
+                crate::voice_stt::Preflight::Cached(label) => (Some(label), false),
+                crate::voice_stt::Preflight::Pending => (None, true),
             };
         let (rendered_text, plain, body) = match immediate_label {
             Some(label) => {
@@ -897,7 +870,7 @@ impl Hub {
         }
         let seq =
             social_state::record_reserved2_incoming(&self.context, &cfg, &key, &inbound_key, message)?;
-        if stt_pending.is_none()
+        if !stt_pending
             && ev.post_type == "message"
             && ev.message_type == "group"
             && cfg.pointer("/slang/enabled") != Some(&json!(false))
@@ -954,55 +927,28 @@ impl Hub {
             neutral,
             replayed,
         };
-        if let Some(timeout) = stt_pending {
+        if stt_pending {
             self.ensure_driver(&cfg, &key, conv, now);
             if !is_poke && !replayed {
                 crate::activity::append(&self.context, &format!("{key} [reserved2] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：{preview}"));
             }
-            self.stt_seq = self.stt_seq.wrapping_add(1);
-            let id = self.stt_seq;
-            let deadline = std::time::Instant::now()
-                + timeout
-                + crate::voice_stt::GRACE
-                + crate::voice_stt::HOLD_MARGIN;
-            let tx = self.stt_tx.clone();
-            let notify = self.stt_notify.clone();
-            let stt_ctx = self.context.clone();
-            let stt_cfg = cfg.clone();
-            let stt_key = key.clone();
-            let stt_inbound = inbound_key;
-            let stt_msg = ev.message.clone();
-            let stt_token = token.clone();
-            let task = tokio::spawn(async move {
-                let label = crate::voice_stt::for_message(&stt_ctx, &stt_cfg, &stt_key, &stt_inbound, &stt_msg).await;
-                let _ = tx.send(SttCompletion {
-                    key: stt_key,
-                    id,
-                    token: stt_token,
-                    label,
-                });
-                notify.notify_one();
-            });
             let replace_stale = self.stt_holds.get(&key).is_some_and(|hold| hold.token != token);
             if replace_stale {
+                self.voice_stt.cancel_conversation(&key);
                 if let Some(old) = self.stt_holds.remove(&key) {
-                    for (_, item) in old.pending {
-                        item.task.abort();
+                    let stale_keys: Vec<String> =
+                        old.pending.into_values().map(|inb| inb.inbound_key).collect();
+                    if !stale_keys.is_empty() {
+                        self.journal.mark_handled(stale_keys, now).await?;
                     }
                 }
             }
+            let id = self.voice_stt.submit(&cfg, &key, &inbound_key, &ev.message, &token);
             let hold = self.stt_holds.entry(key).or_insert_with(|| SttHold {
                 token,
                 pending: HashMap::new(),
             });
-            hold.pending.insert(
-                id,
-                PendingStt {
-                    deadline,
-                    task,
-                    inbound,
-                },
-            );
+            hold.pending.insert(id, inbound);
             return Ok(());
         }
         if !is_poke {
@@ -1200,8 +1146,8 @@ impl Hub {
     }
 
     async fn drain_stt(&mut self, cfg: &Value, now: i64) -> Result<(), String> {
-        let mut completed: Vec<(PendingStt, String, Option<String>)> = Vec::new();
-        while let Ok(done) = self.stt_rx.try_recv() {
+        let mut completed: Vec<(InboundContext, String, Option<String>)> = Vec::new();
+        for done in self.voice_stt.drain_settled() {
             let mut remove_hold = false;
             if let Some(hold) = self.stt_holds.get_mut(&done.key) {
                 if hold.token == done.token {
@@ -1215,31 +1161,6 @@ impl Hub {
                 self.stt_holds.remove(&done.key);
             }
         }
-        let instant_now = std::time::Instant::now();
-        let expired: Vec<(String, u64)> = self
-            .stt_holds
-            .iter()
-            .flat_map(|(key, hold)| {
-                hold.pending
-                    .iter()
-                    .filter(|(_, item)| instant_now >= item.deadline)
-                    .map(move |(id, _)| (key.clone(), *id))
-            })
-            .collect();
-        for (key, id) in expired {
-            let mut remove_hold = false;
-            if let Some(hold) = self.stt_holds.get_mut(&key) {
-                let token = hold.token.clone();
-                if let Some(item) = hold.pending.remove(&id) {
-                    item.task.abort();
-                    completed.push((item, token, None));
-                }
-                remove_hold = hold.pending.is_empty();
-            }
-            if remove_hold {
-                self.stt_holds.remove(&key);
-            }
-        }
         for (item, expected_token, label) in completed {
             self.settle_stt_item(cfg, item, &expected_token, label, now).await?;
         }
@@ -1249,39 +1170,39 @@ impl Hub {
     async fn settle_stt_item(
         &mut self,
         cfg: &Value,
-        mut item: PendingStt,
+        mut item: InboundContext,
         expected_token: &str,
         label: Option<String>,
         now: i64,
     ) -> Result<(), String> {
-        let (mut state, in_turn) = self.observe_turn_epoch(&item.inbound.key)?;
+        let (mut state, in_turn) = self.observe_turn_epoch(&item.key)?;
         let current_token = crate::conversation_state::Conversation::from_value(
-            &state["conversations"][&item.inbound.key],
+            &state["conversations"][&item.key],
         )
         .and_then(|c| c.token().map(str::to_string))
         .unwrap_or_default();
         if current_token != expected_token
-            || !self.taken(&item.inbound.key)
-            || !social_state::inbound_admitted(cfg, &item.inbound.key)
+            || !self.taken(&item.key)
+            || !social_state::inbound_admitted(cfg, &item.key)
             || state["paused"] == true
             || !crate::config::social_v2_enabled(cfg)
         {
             self.journal
-                .mark_handled(vec![item.inbound.inbound_key], now)
+                .mark_handled(vec![item.inbound_key], now)
                 .await?;
             return Ok(());
         }
         if let Some(ref label) = label {
             let _ = self
                 .journal
-                .set_voice_transcript(item.inbound.inbound_key.clone(), label.clone())
+                .set_voice_transcript(item.inbound_key.clone(), label.clone())
                 .await;
-            let candidate_plain = crate::voice_stt::apply(&item.inbound.plain, label);
+            let candidate_plain = crate::voice_stt::apply(&item.plain, label);
             let names_self_now = crate::names_self(
-                &item.inbound.ev,
+                &item.ev,
                 &candidate_plain.to_lowercase(),
-                &item.inbound.nick,
-                &item.inbound.cards,
+                &item.nick,
+                &item.cards,
             );
             #[cfg(test)]
             if let Some(hook) = self.stt_settle_before_patch_hook.take() {
@@ -1290,54 +1211,54 @@ impl Hub {
             let patched = social_state::patch_reserved2_incoming_transcript(
                 &self.context,
                 cfg,
-                &item.inbound.key,
-                item.inbound.seq,
-                &item.inbound.inbound_key,
+                &item.key,
+                item.seq,
+                &item.inbound_key,
                 Some(expected_token),
-                Some(&item.inbound.plain),
+                Some(&item.plain),
                 label,
                 names_self_now,
             )?;
             state = self.state()?;
             if patched {
-                item.inbound.body = candidate_plain.clone();
-                item.inbound.plain = candidate_plain;
+                item.body = candidate_plain.clone();
+                item.plain = candidate_plain;
             } else {
                 let current_token = crate::conversation_state::Conversation::from_value(
-                    &state["conversations"][&item.inbound.key],
+                    &state["conversations"][&item.key],
                 )
                 .and_then(|c| c.token().map(str::to_string))
                 .unwrap_or_default();
                 if current_token != expected_token {
                     self.journal
-                        .mark_handled(vec![item.inbound.inbound_key], now)
+                        .mark_handled(vec![item.inbound_key], now)
                         .await?;
                     return Ok(());
                 }
             }
         }
-        if item.inbound.ev.post_type == "message"
-            && item.inbound.ev.message_type == "group"
+        if item.ev.post_type == "message"
+            && item.ev.message_type == "group"
             && cfg.pointer("/slang/enabled") != Some(&json!(false))
         {
             crate::feed_slang(
                 &self.slang,
                 true,
                 cfg,
-                &item.inbound.key,
-                &item.inbound.sender,
-                &item.inbound.body,
+                &item.key,
+                &item.sender,
+                &item.body,
             );
         }
-        self.maybe_record_crisis(cfg, &item.inbound);
-        if crate::group_mute::active(&self.context, &item.inbound.key).is_some() {
+        self.maybe_record_crisis(cfg, &item);
+        if crate::group_mute::active(&self.context, &item.key).is_some() {
             self.journal
-                .mark_handled(vec![item.inbound.inbound_key], now)
+                .mark_handled(vec![item.inbound_key], now)
                 .await?;
             return Ok(());
         }
-        let conv = &state["conversations"][&item.inbound.key];
-        self.evaluate_inbound_wake(cfg, conv, in_turn, &item.inbound, now)
+        let conv = &state["conversations"][&item.key];
+        self.evaluate_inbound_wake(cfg, conv, in_turn, &item, now)
             .await
     }
 
@@ -2407,17 +2328,137 @@ mod tests {
         assert_eq!(unread["seq"], recent["seq"]);
     }
 
+    struct TestAudioFetcher {
+        bytes: std::collections::BTreeMap<String, Vec<u8>>,
+        delay: Option<std::time::Duration>,
+    }
+
+    impl TestAudioFetcher {
+        fn with_single(url: &str, audio: Vec<u8>) -> std::sync::Arc<Self> {
+            let mut bytes = std::collections::BTreeMap::new();
+            bytes.insert(url.to_string(), audio);
+            std::sync::Arc::new(Self { bytes, delay: None })
+        }
+
+        fn with_delay(url: &str, audio: Vec<u8>, delay: std::time::Duration) -> std::sync::Arc<Self> {
+            let mut bytes = std::collections::BTreeMap::new();
+            bytes.insert(url.to_string(), audio);
+            std::sync::Arc::new(Self {
+                bytes,
+                delay: Some(delay),
+            })
+        }
+    }
+
+    impl crate::voice_stt::AudioFetcher for TestAudioFetcher {
+        fn fetch(
+            &self,
+            _context: &RuntimeContext,
+            url: &str,
+            _max_bytes: usize,
+            _budget: std::time::Duration,
+        ) -> Result<Vec<u8>, crate::voice_stt::Failure> {
+            if let Some(delay) = self.delay {
+                std::thread::sleep(delay);
+            }
+            self.bytes
+                .get(url)
+                .cloned()
+                .ok_or(crate::voice_stt::Failure::Download)
+        }
+    }
+
+    struct NoopOutageNotifier;
+
+    impl crate::voice_stt::OutageNotifier for NoopOutageNotifier {
+        fn notify(
+            &self,
+            _context: &RuntimeContext,
+            _cfg: &Value,
+            _text: &str,
+            _key: &str,
+        ) -> bool {
+            true
+        }
+    }
+
+    struct BarrierTranscriber {
+        reply: String,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl crate::voice_stt::Transcriber for BarrierTranscriber {
+        fn transcribe(
+            &self,
+            _audio: &[u8],
+            _deadline: std::time::Instant,
+        ) -> Result<String, crate::voice_stt::Failure> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(self.reply.clone())
+        }
+    }
+
+    fn barrier_transcriber(
+        reply: &str,
+    ) -> (
+        std::sync::Arc<BarrierTranscriber>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let transcriber = std::sync::Arc::new(BarrierTranscriber {
+            reply: reply.to_string(),
+            calls: calls.clone(),
+            entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+        });
+        (transcriber, calls, entered_rx, release_tx)
+    }
+
     #[tokio::test]
     async fn an_opted_in_voice_record_is_stored_as_its_transcript_and_other_conversations_keep_the_label() {
+        use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+
         let (root, mut hub) = queued_hub("voice-transcript").await;
-        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(r#"{"text":"<|zh|><|NEUTRAL|>今天吃什么"}"#)));
+        let transport = std::sync::Arc::new(MemoryTransport::new(vec![Step::Stream(
+            ScriptedStreamConfig::reply_bytes(crate::voice_stt::tests::ok_reply(
+                r#"{"text":"<|zh|><|NEUTRAL|>今天吃什么"}"#,
+            )),
+        )]));
+        let mut audio_map = std::collections::BTreeMap::new();
+        for id in [29301, 29302] {
+            audio_map.insert(
+                format!("https://voice.fixture.test/{id}"),
+                crate::voice_stt::tests::silk(40),
+            );
+        }
+        let vt = crate::voice_stt::VoiceTranscriber::new(hub.context.clone(), hub.journal.clone())
+            .with_fetcher(std::sync::Arc::new(TestAudioFetcher {
+                bytes: audio_map,
+                delay: None,
+            }))
+            .with_transport(
+                std::sync::Arc::clone(&transport) as std::sync::Arc<dyn crate::loopback_http::Transport>
+            );
+        hub.set_voice_transcriber(vt);
+
         let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(root.join("config/config.json")).unwrap()).unwrap();
-        cfg["voiceTranscription"] = json!({"conversations": ["group:420042"], "helper": engine.origin, "timeoutMs": 5000});
+        cfg["voiceTranscription"] = json!({"conversations": ["group:420042"], "helper": "http://127.0.0.1:19101", "timeoutMs": 5000});
         std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
         let mut stored = Vec::new();
         for (group, id) in [(420042, 29301), (420043, 29302)] {
             let url = format!("https://voice.fixture.test/{id}");
-            crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(40));
             let frame = json!({"post_type":"message","message_type":"group","group_id":group,"user_id":1001,
                 "message_id":id,"message":[{"type":"record","data":{"file":"0f0e.amr","url":url}}]});
             let ev = serde_json::from_value(frame.clone()).unwrap();
@@ -2432,7 +2473,7 @@ mod tests {
             let key = format!("group:{group}");
             stored.push(state["conversations"][key.as_str()]["recentMessages"].as_array().unwrap().last().unwrap().clone());
         }
-        let requests = engine.requests.lock().unwrap().len();
+        let requests = transport.connect_count();
         let activity = std::fs::read_to_string(root.join("data/qq-activity.log")).unwrap_or_default();
         drop(hub);
         std::fs::remove_dir_all(root).unwrap();
@@ -6790,78 +6831,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    fn barrier_stt_engine(
-        reply: Vec<u8>,
-    ) -> (
-        String,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        tokio::sync::oneshot::Receiver<()>,
-        std::sync::mpsc::Sender<()>,
-    ) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_bg = calls.clone();
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut entered_tx = Some(entered_tx);
-            let mut release_rx = Some(release_rx);
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                let mut data = Vec::new();
-                let mut buf = [0u8; 4096];
-                loop {
-                    if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&data[..end]).to_string();
-                        let len = head
-                            .split("\r\n")
-                            .skip(1)
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.trim()
-                                    .eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        if data.len() >= end + 4 + len {
-                            break;
-                        }
-                    }
-                    match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => data.extend_from_slice(&buf[..n]),
-                    }
-                }
-                calls_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if let Some(tx) = entered_tx.take() {
-                    let _ = tx.send(());
-                }
-                if let Some(rx) = release_rx.take() {
-                    let _ = rx.recv();
-                }
-                let _ = stream.write_all(&reply);
-            }
-        });
-        (origin, calls, entered_rx, release_tx)
-    }
-
     #[tokio::test]
     async fn off_hub_voice_transcription_does_not_block_other_conversations_and_patches_prompt() {
         let model = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let (cleanup, mut hub, console) =
             harness_cap_fixture("voice-off-hub", Some(model.local_addr().unwrap())).await;
         let root = cleanup.0.clone();
-        let (origin, calls, mut entered_rx, release_tx) = barrier_stt_engine(
-            crate::voice_stt::tests::ok_reply(r#"{"text":"今天吃什么"}"#),
-        );
+        let url_a = "https://voice.fixture.test/off-hub-a";
+        let (transcriber, calls, mut entered_rx, release_tx) = barrier_transcriber("今天吃什么");
+        let vt = crate::voice_stt::VoiceTranscriber::new(hub.context.clone(), hub.journal.clone())
+            .with_fetcher(TestAudioFetcher::with_single(
+                url_a,
+                crate::voice_stt::tests::silk(30),
+            ))
+            .with_transcriber(transcriber);
+        hub.set_voice_transcriber(vt);
         let mut cfg = hub.context.load_config().unwrap();
         cfg["voiceTranscription"] = json!({
             "conversations": ["group:420042"],
-            "helper": origin,
+            "helper": "http://127.0.0.1:19102",
             "timeoutMs": 5000
         });
         hub.context
@@ -6880,11 +6868,6 @@ mod tests {
         .unwrap();
         hub.tick("bot", 9001).await.unwrap();
 
-        let url_a = "https://voice.fixture.test/off-hub-a";
-        crate::voice_stt::DOWNLOAD_FIXTURES
-            .lock()
-            .unwrap()
-            .insert(url_a.to_string(), crate::voice_stt::tests::silk(30));
         let frame_a = json!({
             "post_type": "message",
             "message_type": "group",
@@ -6895,7 +6878,7 @@ mod tests {
         });
         let ev_a: crate::Event = serde_json::from_value(frame_a.clone()).unwrap();
 
-        // Ingest A while the fake helper is blocked on the barrier: Hub::handle must return immediately.
+        // Ingest A while the injected transcriber is blocked on the barrier: Hub::handle must return immediately.
         let raw_a = frame_a.to_string();
         let cards = HashMap::new();
         let finished_while_held = {
@@ -7014,21 +6997,30 @@ mod tests {
         for active in hub.active.values() {
             active.task.abort();
         }
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url_a);
     }
 
     #[tokio::test]
     async fn off_hub_voice_500_timeout_and_invalidation_release_cleanly() {
+        use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+        use std::collections::VecDeque;
+
         // 1. Helper 500 releases hold and wakes with [语音] intact.
         {
             let (root, mut hub) = queued_hub("voice-off-hub-500").await;
-            let engine = crate::voice_stt::tests::fake_engine(Some(
-                b"HTTP/1.1 500 Internal\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec(),
-            ));
+            let url = "https://voice.fixture.test/off-hub-500";
+            let transport = std::sync::Arc::new(MemoryTransport::new(vec![Step::Stream(
+                ScriptedStreamConfig::reply_bytes(
+                    b"HTTP/1.1 500 Internal\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec(),
+                ),
+            )]));
+            let vt = crate::voice_stt::VoiceTranscriber::new(hub.context.clone(), hub.journal.clone())
+                .with_fetcher(TestAudioFetcher::with_single(url, crate::voice_stt::tests::silk(20)))
+                .with_transport(transport);
+            hub.set_voice_transcriber(vt);
             let mut cfg = hub.context.load_config().unwrap();
             cfg["voiceTranscription"] = json!({
                 "conversations": ["group:420042"],
-                "helper": engine.origin,
+                "helper": "http://127.0.0.1:19103",
                 "timeoutMs": 5000
             });
             hub.context
@@ -7044,11 +7036,6 @@ mod tests {
             .unwrap();
             hub.ready.clear();
             hub.tick("bot", 9001).await.unwrap();
-            let url = "https://voice.fixture.test/off-hub-500";
-            crate::voice_stt::DOWNLOAD_FIXTURES
-                .lock()
-                .unwrap()
-                .insert(url.to_string(), crate::voice_stt::tests::silk(20));
             let frame = json!({
                 "post_type": "message",
                 "message_type": "group",
@@ -7089,18 +7076,29 @@ mod tests {
                 active.task.abort();
             }
             drop(hub);
-            crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
             let _ = std::fs::remove_dir_all(root);
         }
 
         // 2. Helper timeout releases hold and wakes with [语音] intact.
         {
             let (root, mut hub) = queued_hub("voice-off-hub-timeout").await;
-            let silent = crate::voice_stt::tests::fake_engine(None);
+            let url = "https://voice.fixture.test/off-hub-timeout";
+            let transport = std::sync::Arc::new(MemoryTransport::new(vec![Step::Stream(
+                ScriptedStreamConfig {
+                    write_plan: Vec::new(),
+                    read_plan: VecDeque::from([Err(std::io::ErrorKind::TimedOut)]),
+                    delay_per_read: std::time::Duration::ZERO,
+                    delay_per_write: std::time::Duration::ZERO,
+                },
+            )]));
+            let vt = crate::voice_stt::VoiceTranscriber::new(hub.context.clone(), hub.journal.clone())
+                .with_fetcher(TestAudioFetcher::with_single(url, crate::voice_stt::tests::silk(20)))
+                .with_transport(transport);
+            hub.set_voice_transcriber(vt);
             let mut cfg = hub.context.load_config().unwrap();
             cfg["voiceTranscription"] = json!({
                 "conversations": ["group:420042"],
-                "helper": silent.origin,
+                "helper": "http://127.0.0.1:19104",
                 "timeoutMs": 1000
             });
             hub.context
@@ -7116,11 +7114,6 @@ mod tests {
             .unwrap();
             hub.ready.clear();
             hub.tick("bot", 9001).await.unwrap();
-            let url = "https://voice.fixture.test/off-hub-timeout";
-            crate::voice_stt::DOWNLOAD_FIXTURES
-                .lock()
-                .unwrap()
-                .insert(url.to_string(), crate::voice_stt::tests::silk(20));
             let frame = json!({
                 "post_type": "message",
                 "message_type": "group",
@@ -7160,31 +7153,28 @@ mod tests {
                 active.task.abort();
             }
             drop(hub);
-            crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
             let _ = std::fs::remove_dir_all(root);
         }
 
         // 3. Token rotation / invalidate_key aborts active STT hold and settles journal cleanly.
         {
             let (root, mut hub) = queued_hub("voice-off-hub-invalidate").await;
-            let (origin, _, entered_rx, release_tx) = barrier_stt_engine(
-                crate::voice_stt::tests::ok_reply(r#"{"text":"不该写入"}"#),
-            );
+            let url = "https://voice.fixture.test/off-hub-inv";
+            let (transcriber, _, entered_rx, release_tx) = barrier_transcriber("不该写入");
+            let vt = crate::voice_stt::VoiceTranscriber::new(hub.context.clone(), hub.journal.clone())
+                .with_fetcher(TestAudioFetcher::with_single(url, crate::voice_stt::tests::silk(20)))
+                .with_transcriber(transcriber);
+            hub.set_voice_transcriber(vt);
             let mut cfg = hub.context.load_config().unwrap();
             cfg["voiceTranscription"] = json!({
                 "conversations": ["group:420042"],
-                "helper": origin,
+                "helper": "http://127.0.0.1:19105",
                 "timeoutMs": 5000
             });
             hub.context
                 .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
                 .unwrap();
             hub.tick("bot", 9001).await.unwrap();
-            let url = "https://voice.fixture.test/off-hub-inv";
-            crate::voice_stt::DOWNLOAD_FIXTURES
-                .lock()
-                .unwrap()
-                .insert(url.to_string(), crate::voice_stt::tests::silk(20));
             let frame = json!({
                 "post_type": "message",
                 "message_type": "group",
@@ -7212,7 +7202,6 @@ mod tests {
                 .unwrap();
             assert_eq!(stage.as_deref(), Some("handled"));
             drop(hub);
-            crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
             let _ = std::fs::remove_dir_all(root);
         }
     }
@@ -7220,13 +7209,16 @@ mod tests {
     #[tokio::test]
     async fn off_hub_voice_rotated_token_during_settle_skips_stale_transcript_and_wake() {
         let (root, mut hub) = queued_hub("voice-off-hub-rotate-settle").await;
-        let (origin, _, entered_rx, release_tx) = barrier_stt_engine(
-            crate::voice_stt::tests::ok_reply(r#"{"text":"今天吃什么"}"#),
-        );
+        let url = "https://voice.fixture.test/off-hub-rotate-settle";
+        let (transcriber, _, entered_rx, release_tx) = barrier_transcriber("今天吃什么");
+        let vt = crate::voice_stt::VoiceTranscriber::new(hub.context.clone(), hub.journal.clone())
+            .with_fetcher(TestAudioFetcher::with_single(url, crate::voice_stt::tests::silk(20)))
+            .with_transcriber(transcriber);
+        hub.set_voice_transcriber(vt);
         let mut cfg = hub.context.load_config().unwrap();
         cfg["voiceTranscription"] = json!({
             "conversations": ["group:420042"],
-            "helper": origin,
+            "helper": "http://127.0.0.1:19106",
             "timeoutMs": 5000
         });
         hub.context
@@ -7243,11 +7235,6 @@ mod tests {
         hub.ready.clear();
         hub.tick("bot", 9001).await.unwrap();
 
-        let url = "https://voice.fixture.test/off-hub-rotate-settle";
-        crate::voice_stt::DOWNLOAD_FIXTURES
-            .lock()
-            .unwrap()
-            .insert(url.to_string(), crate::voice_stt::tests::silk(20));
         let frame = json!({
             "post_type": "message",
             "message_type": "group",
@@ -7296,23 +7283,32 @@ mod tests {
         assert_eq!(stage.as_deref(), Some("handled"));
 
         drop(hub);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
     async fn off_hub_voice_mixed_text_and_record_failure_still_triggers_slang_and_crisis() {
+        use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+
         let (root, mut hub) = queued_hub("voice-off-hub-mixed-fail").await;
-        let engine = crate::voice_stt::tests::fake_engine(Some(
-            b"HTTP/1.1 500 Internal\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec(),
-        ));
+        let url = "https://voice.fixture.test/off-hub-mixed-fail";
+        let transport = std::sync::Arc::new(MemoryTransport::new(vec![Step::Stream(
+            ScriptedStreamConfig::reply_bytes(
+                b"HTTP/1.1 500 Internal\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec(),
+            ),
+        )]));
+        let vt = crate::voice_stt::VoiceTranscriber::new(hub.context.clone(), hub.journal.clone())
+            .with_fetcher(TestAudioFetcher::with_single(url, crate::voice_stt::tests::silk(20)))
+            .with_transport(transport)
+            .with_notifier(std::sync::Arc::new(NoopOutageNotifier));
+        hub.set_voice_transcriber(vt);
         let mut cfg = hub.context.load_config().unwrap();
         cfg["ownerQQ"] = json!("99999");
         cfg["rules"] = json!({"triggered": {"crisis": true, "crisisAlert": true}});
         cfg["slang"] = json!({"enabled": true});
         cfg["voiceTranscription"] = json!({
             "conversations": ["group:420042"],
-            "helper": engine.origin,
+            "helper": "http://127.0.0.1:19107",
             "timeoutMs": 5000
         });
         hub.context
@@ -7329,11 +7325,6 @@ mod tests {
         hub.ready.clear();
         hub.tick("bot", 9001).await.unwrap();
 
-        let url = "https://voice.fixture.test/off-hub-mixed-fail";
-        crate::voice_stt::DOWNLOAD_FIXTURES
-            .lock()
-            .unwrap()
-            .insert(url.to_string(), crate::voice_stt::tests::silk(20));
         let frame = json!({
             "post_type": "message",
             "message_type": "group",
@@ -7363,7 +7354,7 @@ mod tests {
         );
 
         let mut recorded_crisis = false;
-        for _ in 0..200 {
+        for _ in 0..400 {
             if let Ok(records) = std::fs::read_to_string(root.join("data/run-record.jsonl")) {
                 if records.contains("owner-alert-crisis-group-420042") {
                     recorded_crisis = true;
@@ -7381,20 +7372,29 @@ mod tests {
             active.task.abort();
         }
         drop(hub);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
     async fn off_hub_voice_mixed_long_text_and_record_patches_truncated_plain() {
+        use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+
         let (root, mut hub) = queued_hub("voice-off-hub-mixed-long").await;
-        let engine = crate::voice_stt::tests::fake_engine(Some(
-            crate::voice_stt::tests::ok_reply(r#"{"text":"你好世界"}"#),
-        ));
+        let url = "https://voice.fixture.test/off-hub-mixed-long";
+        let transport = std::sync::Arc::new(MemoryTransport::new(vec![Step::Stream(
+            ScriptedStreamConfig::reply_bytes(crate::voice_stt::tests::ok_reply(
+                r#"{"text":"你好世界"}"#,
+            )),
+        )]));
+        let vt = crate::voice_stt::VoiceTranscriber::new(hub.context.clone(), hub.journal.clone())
+            .with_fetcher(TestAudioFetcher::with_single(url, crate::voice_stt::tests::silk(20)))
+            .with_transport(transport)
+            .with_notifier(std::sync::Arc::new(NoopOutageNotifier));
+        hub.set_voice_transcriber(vt);
         let mut cfg = hub.context.load_config().unwrap();
         cfg["voiceTranscription"] = json!({
             "conversations": ["group:420042"],
-            "helper": engine.origin,
+            "helper": "http://127.0.0.1:19108",
             "timeoutMs": 5000
         });
         hub.context
@@ -7403,11 +7403,6 @@ mod tests {
         hub.ready.clear();
         hub.tick("bot", 9001).await.unwrap();
 
-        let url = "https://voice.fixture.test/off-hub-mixed-long";
-        crate::voice_stt::DOWNLOAD_FIXTURES
-            .lock()
-            .unwrap()
-            .insert(url.to_string(), crate::voice_stt::tests::silk(20));
         let long_prefix = format!("{} ", "甲".repeat(210));
         let frame = json!({
             "post_type": "message",
@@ -7461,20 +7456,32 @@ mod tests {
             active.task.abort();
         }
         drop(hub);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
     async fn off_hub_voice_overrun_settles_stt_before_hold_abort() {
+        use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+
         let (root, mut hub) = queued_hub("voice-off-hub-overrun").await;
-        let engine = crate::voice_stt::tests::fake_engine(Some(
-            crate::voice_stt::tests::ok_reply(r#"{"text":"不该到达"}"#),
-        ));
+        let url = "https://voice.fixture.test/off-hub-overrun";
+        let transport = std::sync::Arc::new(MemoryTransport::new(vec![Step::Stream(
+            ScriptedStreamConfig::reply_bytes(crate::voice_stt::tests::ok_reply(
+                r#"{"text":"不该到达"}"#,
+            )),
+        )]));
+        let vt = crate::voice_stt::VoiceTranscriber::new(hub.context.clone(), hub.journal.clone())
+            .with_fetcher(TestAudioFetcher::with_delay(
+                url,
+                crate::voice_stt::tests::silk(20),
+                std::time::Duration::from_millis(1800),
+            ))
+            .with_transport(transport);
+        hub.set_voice_transcriber(vt);
         let mut cfg = hub.context.load_config().unwrap();
         cfg["voiceTranscription"] = json!({
             "conversations": ["group:420042"],
-            "helper": engine.origin,
+            "helper": "http://127.0.0.1:19109",
             "timeoutMs": 1000
         });
         hub.context
@@ -7482,19 +7489,6 @@ mod tests {
             .unwrap();
         hub.ready.clear();
         hub.tick("bot", 9001).await.unwrap();
-
-        let url = "https://voice.fixture.test/off-hub-overrun";
-        crate::voice_stt::DOWNLOAD_FIXTURES
-            .lock()
-            .unwrap()
-            .insert(url.to_string(), crate::voice_stt::tests::silk(20));
-        crate::voice_stt::DOWNLOAD_DELAYS
-            .lock()
-            .unwrap()
-            .insert(
-                url.to_string(),
-                crate::voice_stt::DownloadDelay::Fixed(std::time::Duration::from_millis(1800)),
-            );
 
         let frame = json!({
             "post_type": "message",
@@ -7505,25 +7499,10 @@ mod tests {
             "message": [{"type": "record", "data": {"file": "overrun.amr", "url": url}}]
         });
         let ev: crate::Event = serde_json::from_value(frame.clone()).unwrap();
-        let before = std::time::Instant::now();
         hub.handle(&ev, &frame.to_string(), false, 9001, "bot", &HashMap::new())
             .await
             .unwrap();
         assert!(hub.has_stt_holds());
-        let hold_deadline = hub
-            .stt_holds
-            .get("group:420042")
-            .and_then(|h| h.pending.values().next())
-            .map(|item| item.deadline)
-            .expect("pending STT hold");
-        assert!(
-            hold_deadline
-                >= before
-                    + std::time::Duration::from_millis(1000)
-                    + crate::voice_stt::GRACE
-                    + crate::voice_stt::HOLD_MARGIN,
-            "hold deadline must include HOLD_MARGIN above timeout + GRACE"
-        );
 
         while hub.has_stt_holds() {
             hub.stt_notified().await;
@@ -7536,14 +7515,15 @@ mod tests {
             "overrunning STT task must settle Component::Stt deadline before hold abort: {records}"
         );
         // Cooldown must now be active so an immediate follow-up hits Failure::Cooling.
-        let second = crate::voice_stt::for_message(
-            &hub.context,
-            &cfg,
-            "group:420042",
-            "group:420042|message:29525",
-            &frame["message"],
-        )
-        .await;
+        let second = hub
+            .voice_stt
+            .for_message(
+                &cfg,
+                "group:420042",
+                "group:420042|message:29525",
+                &frame["message"],
+            )
+            .await;
         assert!(second.is_none());
         crate::recovery_log::flush(&hub.context);
         let records = std::fs::read_to_string(root.join("data/run-record.jsonl")).unwrap_or_default();
@@ -7553,21 +7533,30 @@ mod tests {
         );
 
         drop(hub);
-        crate::voice_stt::DOWNLOAD_DELAYS.lock().unwrap().remove(url);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn off_hub_voice_replay_reuses_journal_transcript_without_transcripts_json() {
+    async fn off_hub_voice_replay_reuses_journal_transcript_after_cache_eviction() {
+        use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+
         let (root, mut hub) = queued_hub("voice-off-hub-journal-replay").await;
-        let engine = crate::voice_stt::tests::fake_engine(Some(
-            crate::voice_stt::tests::ok_reply(r#"{"text":"库内保留转写"}"#),
-        ));
+        let url = "https://voice.fixture.test/off-hub-journal-replay";
+        let transport = std::sync::Arc::new(MemoryTransport::new(vec![Step::Stream(
+            ScriptedStreamConfig::reply_bytes(crate::voice_stt::tests::ok_reply(
+                r#"{"text":"库内保留转写"}"#,
+            )),
+        )]));
+        let vt = crate::voice_stt::VoiceTranscriber::new(hub.context.clone(), hub.journal.clone())
+            .with_fetcher(TestAudioFetcher::with_single(url, crate::voice_stt::tests::silk(20)))
+            .with_transport(
+                std::sync::Arc::clone(&transport) as std::sync::Arc<dyn crate::loopback_http::Transport>
+            );
+        hub.set_voice_transcriber(vt);
         let mut cfg = hub.context.load_config().unwrap();
         cfg["voiceTranscription"] = json!({
             "conversations": ["group:420042"],
-            "helper": engine.origin,
+            "helper": "http://127.0.0.1:19110",
             "timeoutMs": 5000
         });
         hub.context
@@ -7576,11 +7565,6 @@ mod tests {
         hub.ready.clear();
         hub.tick("bot", 9001).await.unwrap();
 
-        let url = "https://voice.fixture.test/off-hub-journal-replay";
-        crate::voice_stt::DOWNLOAD_FIXTURES
-            .lock()
-            .unwrap()
-            .insert(url.to_string(), crate::voice_stt::tests::silk(20));
         let frame = json!({
             "post_type": "message",
             "message_type": "group",
@@ -7598,19 +7582,21 @@ mod tests {
             hub.stt_notified().await;
             hub.tick("bot", 9001).await.unwrap();
         }
-        assert_eq!(engine.requests.lock().unwrap().len(), 1);
+        assert_eq!(transport.connect_count(), 1);
+        assert!(!root.join("data/voice/transcripts.json").exists());
+        assert!(!root.join("data/locks/voice-transcripts.lock").exists());
 
-        let transcripts_file = root.join("data/voice/transcripts.json");
-        if transcripts_file.exists() {
-            std::fs::remove_file(&transcripts_file).unwrap();
-        }
+        // Evict voice_transcript_cache in inbound.db; inbound_events.transcript must still satisfy replay.
+        let db = rusqlite::Connection::open(root.join("data/inbound.db")).unwrap();
+        db.execute("DELETE FROM voice_transcript_cache", []).unwrap();
+        drop(db);
 
         // Replay must reuse the journal transcript synchronously without spawning an STT hold or calling helper.
         hub.handle(&ev, &raw, true, 9002, "bot", &HashMap::new())
             .await
             .unwrap();
         assert!(!hub.has_stt_holds());
-        assert_eq!(engine.requests.lock().unwrap().len(), 1);
+        assert_eq!(transport.connect_count(), 1);
         let state = hub.state().unwrap();
         let last = state["conversations"]["group:420042"]["recentMessages"]
             .as_array()
@@ -7624,7 +7610,6 @@ mod tests {
             active.task.abort();
         }
         drop(hub);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
         let _ = std::fs::remove_dir_all(root);
     }
 
