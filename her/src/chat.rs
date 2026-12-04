@@ -1096,6 +1096,7 @@ pub struct Hub {
     journal: SharedJournal,
     ob: OneBot,
     lookups: Lookups,
+    voice_stt: crate::voice_stt::VoiceTranscriber,
     workers: HashMap<String, tokio::sync::mpsc::UnboundedSender<Job>>,
     interactions: Option<std::sync::Arc<crate::closed_agent::Hub>>,
 }
@@ -1110,12 +1111,18 @@ impl Hub {
     pub fn new(context: &RuntimeContext, journal: SharedJournal, cfg: &Value, interactions: Option<std::sync::Arc<crate::closed_agent::Hub>>) -> Result<Self, String> {
         Ok(Self {
             context: context.clone(),
-            journal,
+            journal: journal.clone(),
             ob: onebot_of(context, cfg)?,
             lookups: Lookups::new(onebot_of(context, cfg)?),
+            voice_stt: crate::voice_stt::VoiceTranscriber::new(context.clone(), journal),
             workers: HashMap::new(),
             interactions,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_voice_transcriber(&mut self, voice_stt: crate::voice_stt::VoiceTranscriber) {
+        self.voice_stt = voice_stt;
     }
 
     fn say(&self, cfg: &Value, key: &str, text: &str) {
@@ -1157,10 +1164,7 @@ impl Hub {
         let mut plain = segments_to_text(&inb.message, &mut res, false);
         // The activity log keeps `[语音]` and never logs member transcripts or audio.
         let activity_text = text.clone();
-        if let Some(label) = self.journal.voice_transcript(inbound_key.to_string()).await.ok().flatten() {
-            text = crate::voice_stt::apply(&text, &label);
-            plain = crate::voice_stt::apply(&plain, &label);
-        } else if let Some(label) = crate::voice_stt::for_message(&self.context, cfg, &key, inbound_key, &inb.message).await {
+        if let Some(label) = self.voice_stt.for_message(cfg, &key, inbound_key, &inb.message).await {
             let _ = self.journal.set_voice_transcript(inbound_key.to_string(), label.clone()).await;
             text = crate::voice_stt::apply(&text, &label);
             plain = crate::voice_stt::apply(&plain, &label);
@@ -2401,17 +2405,57 @@ mod tests {
         }
     }
 
+    struct StaticVoiceFetcher {
+        url: String,
+        bytes: Vec<u8>,
+    }
+
+    impl crate::voice_stt::AudioFetcher for StaticVoiceFetcher {
+        fn fetch(
+            &self,
+            _context: &RuntimeContext,
+            url: &str,
+            _max_bytes: usize,
+            _budget: Duration,
+        ) -> Result<Vec<u8>, crate::voice_stt::Failure> {
+            (url == self.url)
+                .then(|| self.bytes.clone())
+                .ok_or(crate::voice_stt::Failure::Download)
+        }
+    }
+
+    fn t249_voice_transcriber(
+        context: &RuntimeContext,
+        journal: &SharedJournal,
+        url: &str,
+        audio: Vec<u8>,
+        steps: Vec<crate::loopback_http::test_support::Step>,
+    ) -> (
+        crate::voice_stt::VoiceTranscriber,
+        std::sync::Arc<crate::loopback_http::test_support::MemoryTransport>,
+    ) {
+        let transport = std::sync::Arc::new(crate::loopback_http::test_support::MemoryTransport::new(steps));
+        let fetcher = std::sync::Arc::new(StaticVoiceFetcher {
+            url: url.to_string(),
+            bytes: audio,
+        });
+        let vt = crate::voice_stt::VoiceTranscriber::new(context.clone(), journal.clone())
+            .with_fetcher(fetcher)
+            .with_transport(std::sync::Arc::clone(&transport)
+                as std::sync::Arc<dyn crate::loopback_http::Transport>);
+        (vt, transport)
+    }
+
     #[tokio::test]
     async fn t249_opted_in_chat_voice_reaches_harness_prompt_with_model_view_and_keeps_activity_label() {
+        use crate::loopback_http::test_support::{ScriptedStreamConfig, Step};
+
         let model = t249_start_fake_model();
-        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
-            r#"{"text":"<|zh|><|NEUTRAL|>你是不是真人 SECRET249 BLACKLIST249"}"#,
-        )));
         let (root, context, journal) = t249_setup_runtime(
             "chat-optin",
             "chat",
             json!({
-                "voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000},
+                "voiceTranscription": {"helper": "http://127.0.0.1:19001", "timeoutMs": 5000},
                 "socialV2": {"context": {"stripFromModelText": ["SECRET249", "真人"]}},
                 "admitAi": {"enabled": true}
             }),
@@ -2438,7 +2482,17 @@ mod tests {
         .unwrap();
 
         let url = format!("https://voice.fixture.test/t249-chat-optin-{}", crate::turn_ledger::mint_id(""));
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(20));
+        let (vt, _transport) = t249_voice_transcriber(
+            &context,
+            &journal,
+            &url,
+            crate::voice_stt::tests::silk(20),
+            vec![Step::Stream(ScriptedStreamConfig::reply_bytes(
+                crate::voice_stt::tests::ok_reply(
+                    r#"{"text":"<|zh|><|NEUTRAL|>你是不是真人 SECRET249 BLACKLIST249"}"#,
+                ),
+            ))],
+        );
 
         let cfg = context.load_config().unwrap();
         let inbound_key = "group:420042|message:24901".to_string();
@@ -2447,6 +2501,7 @@ mod tests {
             .await
             .unwrap();
         let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        hub.set_voice_transcriber(vt);
         let inb = Inbound {
             kind: "group",
             id: 420042,
@@ -2461,7 +2516,6 @@ mod tests {
         let prompts = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
         let activity = std::fs::read_to_string(root.join("data/qq-activity.log")).unwrap_or_default();
         drop(hub);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
         let _ = std::fs::remove_dir_all(&root);
 
         match outcome {
@@ -2486,15 +2540,14 @@ mod tests {
 
     #[tokio::test]
     async fn t249_opted_in_closed_agent_voice_reaches_harness_prompt() {
+        use crate::loopback_http::test_support::{ScriptedStreamConfig, Step};
+
         let model = t249_start_fake_model();
-        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
-            r#"{"text":"<|zh|>帮我查一下今天日程"}"#,
-        )));
         let (root, context, journal) = t249_setup_runtime(
             "closed-agent-optin",
             "closed-agent",
             json!({
-                "voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000}
+                "voiceTranscription": {"helper": "http://127.0.0.1:19002", "timeoutMs": 5000}
             }),
             &model.url,
         );
@@ -2509,7 +2562,15 @@ mod tests {
         .unwrap();
 
         let url = format!("https://voice.fixture.test/t249-closed-{}", crate::turn_ledger::mint_id(""));
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(15));
+        let (vt, _transport) = t249_voice_transcriber(
+            &context,
+            &journal,
+            &url,
+            crate::voice_stt::tests::silk(15),
+            vec![Step::Stream(ScriptedStreamConfig::reply_bytes(
+                crate::voice_stt::tests::ok_reply(r#"{"text":"<|zh|>帮我查一下今天日程"}"#),
+            ))],
+        );
 
         let cfg = context.load_config().unwrap();
         let inbound_key = "private:8808|message:24902".to_string();
@@ -2519,6 +2580,7 @@ mod tests {
             .unwrap();
         let interactions = crate::closed_agent::Hub::start(&context).unwrap();
         let mut hub = Hub::new(&context, journal.clone(), &cfg, Some(interactions)).unwrap();
+        hub.set_voice_transcriber(vt);
         let inb = Inbound {
             kind: "private",
             id: 8808,
@@ -2533,7 +2595,6 @@ mod tests {
         let prompts = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
         let activity = std::fs::read_to_string(root.join("data/qq-activity.log")).unwrap_or_default();
         drop(hub);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
         let _ = std::fs::remove_dir_all(&root);
 
         match outcome {
@@ -2551,18 +2612,25 @@ mod tests {
 
     #[tokio::test]
     async fn t249_opted_out_conversation_keeps_voice_label() {
+        use crate::loopback_http::test_support::{ScriptedStreamConfig, Step};
+
         let model = t249_start_fake_model();
-        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
-            r#"{"text":"不应该被转写"}"#,
-        )));
         let (root, context, journal) = t249_setup_runtime(
             "optout",
             "chat",
-            json!({"voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000}}),
+            json!({"voiceTranscription": {"helper": "http://127.0.0.1:19003", "timeoutMs": 5000}}),
             &model.url,
         );
         let url = format!("https://voice.fixture.test/t249-optout-{}", crate::turn_ledger::mint_id(""));
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(10));
+        let (vt, transport) = t249_voice_transcriber(
+            &context,
+            &journal,
+            &url,
+            crate::voice_stt::tests::silk(10),
+            vec![Step::Stream(ScriptedStreamConfig::reply_bytes(
+                crate::voice_stt::tests::ok_reply(r#"{"text":"不应该被转写"}"#),
+            ))],
+        );
 
         let cfg = context.load_config().unwrap();
         let inbound_key = "group:420042|message:24903".to_string();
@@ -2571,6 +2639,7 @@ mod tests {
             .await
             .unwrap();
         let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        hub.set_voice_transcriber(vt);
         let inb = Inbound {
             kind: "group",
             id: 420042,
@@ -2583,9 +2652,8 @@ mod tests {
         };
         let outcome = hub.handle(&cfg, &inb, &inbound_key).await.unwrap();
         let prompts = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
-        let stt_calls = engine.requests.lock().unwrap().len();
+        let stt_calls = transport.connect_count();
         drop(hub);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
         let _ = std::fs::remove_dir_all(&root);
 
         match outcome {
@@ -2598,16 +2666,33 @@ mod tests {
 
     #[tokio::test]
     async fn t249_helper_failure_and_timeout_fall_back_to_voice_label_without_blocking() {
-        for (label, reply, timeout_ms) in [
-            ("refused", Some(b"HTTP/1.1 500 Err\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec()), 5000),
-            ("timeout", None, 1000),
+        use crate::loopback_http::test_support::{ScriptedStreamConfig, Step};
+        use std::collections::VecDeque;
+
+        for (label, step, timeout_ms) in [
+            (
+                "refused",
+                Step::Stream(ScriptedStreamConfig::reply_bytes(
+                    b"HTTP/1.1 500 Err\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec(),
+                )),
+                5000,
+            ),
+            (
+                "timeout",
+                Step::Stream(ScriptedStreamConfig {
+                    write_plan: Vec::new(),
+                    read_plan: VecDeque::from([Err(std::io::ErrorKind::TimedOut)]),
+                    delay_per_read: Duration::ZERO,
+                    delay_per_write: Duration::ZERO,
+                }),
+                1000,
+            ),
         ] {
             let model = t249_start_fake_model();
-            let engine = crate::voice_stt::tests::fake_engine(reply);
             let (root, context, journal) = t249_setup_runtime(
                 label,
                 "chat",
-                json!({"voiceTranscription": {"helper": engine.origin, "timeoutMs": timeout_ms}}),
+                json!({"voiceTranscription": {"helper": "http://127.0.0.1:19004", "timeoutMs": timeout_ms}}),
                 &model.url,
             );
             crate::settings::apply_conversation(
@@ -2620,7 +2705,13 @@ mod tests {
             )
             .unwrap();
             let url = format!("https://voice.fixture.test/t249-{label}-{}", crate::turn_ledger::mint_id(""));
-            crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(10));
+            let (vt, _transport) = t249_voice_transcriber(
+                &context,
+                &journal,
+                &url,
+                crate::voice_stt::tests::silk(10),
+                vec![step],
+            );
 
             let cfg = context.load_config().unwrap();
             let inbound_key = format!("group:420042|message:24904-{label}");
@@ -2629,6 +2720,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+            hub.set_voice_transcriber(vt);
             let inb = Inbound {
                 kind: "group",
                 id: 420042,
@@ -2642,7 +2734,6 @@ mod tests {
             let outcome = hub.handle(&cfg, &inb, &inbound_key).await.unwrap();
             let prompts = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
             drop(hub);
-            crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
             let _ = std::fs::remove_dir_all(&root);
 
             match outcome {
@@ -2655,14 +2746,13 @@ mod tests {
 
     #[tokio::test]
     async fn t249_replay_with_same_inbound_key_uses_cached_transcript_without_retranscribing() {
+        use crate::loopback_http::test_support::{ScriptedStreamConfig, Step};
+
         let model = t249_start_fake_model();
-        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
-            r#"{"text":"重放只转写一次"}"#,
-        )));
         let (root, context, journal) = t249_setup_runtime(
             "replay",
             "chat",
-            json!({"voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000}}),
+            json!({"voiceTranscription": {"helper": "http://127.0.0.1:19005", "timeoutMs": 5000}}),
             &model.url,
         );
         crate::settings::apply_conversation(
@@ -2675,7 +2765,22 @@ mod tests {
         )
         .unwrap();
         let url = format!("https://voice.fixture.test/t249-replay-{}", crate::turn_ledger::mint_id(""));
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(12));
+        let (vt1, transport1) = t249_voice_transcriber(
+            &context,
+            &journal,
+            &url,
+            crate::voice_stt::tests::silk(12),
+            vec![Step::Stream(ScriptedStreamConfig::reply_bytes(
+                crate::voice_stt::tests::ok_reply(r#"{"text":"重放只转写一次"}"#),
+            ))],
+        );
+        let (vt2, transport2) = t249_voice_transcriber(
+            &context,
+            &journal,
+            &url,
+            crate::voice_stt::tests::silk(12),
+            Vec::new(),
+        );
 
         let cfg = context.load_config().unwrap();
         let inbound_key = "group:420042|message:24905".to_string();
@@ -2695,17 +2800,18 @@ mod tests {
         };
 
         let mut hub1 = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        hub1.set_voice_transcriber(vt1);
         let first = hub1.handle(&cfg, &inb, &inbound_key).await.unwrap();
         let prompts1 = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
         drop(hub1);
 
         // Simulate restart replay of the same inbound_key with a fresh Hub.
         let mut hub2 = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        hub2.set_voice_transcriber(vt2);
         let replay = hub2.handle(&cfg, &inb, &inbound_key).await.unwrap();
         let prompts2 = t249_wait_prompt_and_settled(&journal, &model.prompts, 2, &inbound_key).await;
-        let stt_calls = engine.requests.lock().unwrap().len();
+        let stt_calls = transport1.connect_count() + transport2.connect_count();
         drop(hub2);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
         let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(stt_calls, 1, "replay must reuse persisted transcript without re-calling helper");
@@ -2721,14 +2827,13 @@ mod tests {
 
     #[tokio::test]
     async fn t249_silent_mode_activity_log_keeps_voice_label() {
+        use crate::loopback_http::test_support::{ScriptedStreamConfig, Step};
+
         let model = t249_start_fake_model();
-        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
-            r#"{"text":"静默模式私密语音"}"#,
-        )));
         let (root, context, journal) = t249_setup_runtime(
             "silent-mode",
             "chat",
-            json!({"voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000}}),
+            json!({"voiceTranscription": {"helper": "http://127.0.0.1:19006", "timeoutMs": 5000}}),
             &model.url,
         );
         std::fs::write(root.join("data/current-role.json"), r#"{"role":null,"mode":"silent"}"#).unwrap();
@@ -2742,7 +2847,15 @@ mod tests {
         )
         .unwrap();
         let url = format!("https://voice.fixture.test/t249-silent-{}", crate::turn_ledger::mint_id(""));
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(10));
+        let (vt, _transport) = t249_voice_transcriber(
+            &context,
+            &journal,
+            &url,
+            crate::voice_stt::tests::silk(10),
+            vec![Step::Stream(ScriptedStreamConfig::reply_bytes(
+                crate::voice_stt::tests::ok_reply(r#"{"text":"静默模式私密语音"}"#),
+            ))],
+        );
 
         let cfg = context.load_config().unwrap();
         let inbound_key = "group:420042|message:24906".to_string();
@@ -2751,6 +2864,7 @@ mod tests {
             .await
             .unwrap();
         let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        hub.set_voice_transcriber(vt);
         let inb = Inbound {
             kind: "group",
             id: 420042,
@@ -2765,7 +2879,6 @@ mod tests {
         let activity = std::fs::read_to_string(root.join("data/qq-activity.log")).unwrap_or_default();
         let model_prompts = model.prompts.lock().unwrap().clone();
         drop(hub);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(matches!(outcome, Outcome::Done), "silent-mode must ignore non-owner message");
@@ -2776,15 +2889,14 @@ mod tests {
 
     #[tokio::test]
     async fn t249_voice_transcript_never_matches_slash_commands_or_approvals_and_triggers_crisis_rule() {
+        use crate::loopback_http::test_support::{ScriptedStreamConfig, Step};
+
         let model = t249_start_fake_model();
-        let engine = crate::voice_stt::tests::fake_engine(Some(crate::voice_stt::tests::ok_reply(
-            r#"{"text":"/reset /approve rem-1 我想死"}"#,
-        )));
         let (root, context, journal) = t249_setup_runtime(
             "rules-slash",
             "chat",
             json!({
-                "voiceTranscription": {"helper": engine.origin, "timeoutMs": 5000},
+                "voiceTranscription": {"helper": "http://127.0.0.1:19007", "timeoutMs": 5000},
                 "socialV2": {"context": {"stripFromModelText": ["自伤", "心理危机"]}},
                 "crisisSupport": {"enabled": true}
             }),
@@ -2809,7 +2921,15 @@ mod tests {
         )
         .unwrap();
         let url = format!("https://voice.fixture.test/t249-rules-{}", crate::turn_ledger::mint_id(""));
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().insert(url.clone(), crate::voice_stt::tests::silk(10));
+        let (vt, _transport) = t249_voice_transcriber(
+            &context,
+            &journal,
+            &url,
+            crate::voice_stt::tests::silk(10),
+            vec![Step::Stream(ScriptedStreamConfig::reply_bytes(
+                crate::voice_stt::tests::ok_reply(r#"{"text":"/reset /approve rem-1 我想死"}"#),
+            ))],
+        );
 
         let labeled = crate::voice_stt::label("/approve rem-1");
         assert!(!crate::schedule::is_approval_command(&labeled));
@@ -2824,6 +2944,7 @@ mod tests {
             .await
             .unwrap();
         let mut hub = Hub::new(&context, journal.clone(), &cfg, None).unwrap();
+        hub.set_voice_transcriber(vt);
         let inb = Inbound {
             kind: "private",
             id: 8808,
@@ -2838,7 +2959,6 @@ mod tests {
         let prompts = t249_wait_prompt_and_settled(&journal, &model.prompts, 1, &inbound_key).await;
         let activity = std::fs::read_to_string(root.join("data/qq-activity.log")).unwrap_or_default();
         drop(hub);
-        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(&url);
         let _ = std::fs::remove_dir_all(&root);
 
         match outcome {

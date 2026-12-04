@@ -286,7 +286,7 @@ class AffectedTargetsTests(unittest.TestCase):
                 "playbook_proposals_e2e",
                 "hand_skills_e2e",
             },
-            "her/src/regression_gate.rs": {
+            "her/src/regression_gate/mod.rs": {
                 "unit",
                 "persona_suggestions_e2e",
                 "companion_faithfulness_e2e",

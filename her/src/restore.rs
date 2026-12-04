@@ -1104,6 +1104,7 @@ fn apply(
     if !memory_only {
         crate::backup::conversation_db_path(context)?;
         crate::settings::store_path(context)?;
+        crate::backup::evolution_db_path(context)?;
     }
     for database in scope.databases() {
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -4026,6 +4027,110 @@ mod tests {
             "hard-link refusal must not retry: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn full_restore_restores_evolution_db_and_clears_sidecars() {
+        let f = Fixture::new();
+        let ctx = f.context();
+        let old_archive = f.backup();
+
+        crate::evolution_ledger::record_entry(
+            &ctx,
+            crate::evolution_ledger::NewLedgerEntry {
+                created_at_ms: Some(1_700_000_000_000),
+                round: None,
+                tier: crate::evolution_ledger::LedgerTier::Tier1Persona,
+                target_kind: "persona".into(),
+                target_id: "p1".into(),
+                problem_tag: "tone".into(),
+                status: crate::evolution_ledger::LedgerStatus::Accepted,
+                edit_summary: "before-restore".into(),
+                edit_fingerprint: "fp-before".into(),
+                rationale: "r1".into(),
+                predicted_outcome: "p1".into(),
+                observed_outcome: "o1".into(),
+                model_route: "route-a".into(),
+                model_id: "model-a".into(),
+                version_before: Some(1),
+                version_after: Some(2),
+                suggestion_id: Some("ps1".into()),
+                gate_summary: None,
+            },
+        )
+        .unwrap();
+        let archive_with_evo = f.backup();
+
+        crate::evolution_ledger::record_entry(
+            &ctx,
+            crate::evolution_ledger::NewLedgerEntry {
+                created_at_ms: Some(1_700_000_001_000),
+                round: None,
+                tier: crate::evolution_ledger::LedgerTier::Tier1Persona,
+                target_kind: "persona".into(),
+                target_id: "p1".into(),
+                problem_tag: "tone".into(),
+                status: crate::evolution_ledger::LedgerStatus::Accepted,
+                edit_summary: "after-backup".into(),
+                edit_fingerprint: "fp-after".into(),
+                rationale: "r2".into(),
+                predicted_outcome: "p2".into(),
+                observed_outcome: "o2".into(),
+                model_route: "route-a".into(),
+                model_id: "model-a".into(),
+                version_before: Some(2),
+                version_after: Some(3),
+                suggestion_id: Some("ps2".into()),
+                gate_summary: None,
+            },
+        )
+        .unwrap();
+        let plan = preview(&ctx, &archive_with_evo, false).unwrap();
+        let mut control = FakeControl {
+            on_after_snapshot: Some(Box::new(|ctx| {
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    fs::write(
+                        ctx.runtime_root().join(format!("data/evolution.db{suffix}")),
+                        b"stale evolution sidecar",
+                    )
+                    .unwrap();
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        execute_with(
+            &ctx,
+            &archive_with_evo,
+            false,
+            plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut control,
+        )
+        .unwrap();
+
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(
+                !f.0.join(format!("data/evolution.db{suffix}")).exists(),
+                "full restore must clear stale evolution.db{suffix} sidecar"
+            );
+        }
+        let entries = crate::evolution_store::load_ledger_all(&ctx).unwrap().0;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].edit_summary, "before-restore");
+
+        // Older archive created without evolution.db restores cleanly too.
+        let old_plan = preview(&ctx, &old_archive, false).unwrap();
+        execute_with(
+            &ctx,
+            &old_archive,
+            false,
+            old_plan["confirmation"].as_str().unwrap(),
+            "fixture-admin",
+            &mut FakeControl::default(),
+        )
+        .unwrap();
+        assert!(!f.0.join("data/evolution.db").exists());
     }
 
     include!("restore_settings_tests.rs");

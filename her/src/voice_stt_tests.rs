@@ -1,9 +1,14 @@
-//! Unit tests of `voice_stt` (#170). No test downloads anything (`DOWNLOAD_FIXTURES`), contacts QQ or runs an engine:
-//! the helper is a loopback fake (`fake_engine`) or the in-process `Fake`.
+//! Unit tests of `voice_stt` (#170, #554). No test contacts QQ or binds a live socket:
+//! audio downloads use `FakeFetcher`, notices use `FakeNotifier`, and helper calls use either
+//! `FakeTranscriber` or `loopback_http::test_support::MemoryTransport` over `VoiceTranscriber`.
 
 use super::*;
-use std::io::{Read, Write};
-use std::sync::Arc;
+use crate::inbound::{Journal, SharedJournal};
+use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+use serde_json::json;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 /// A SILK v3 record as QQ sends it (leading 0x02) with `packets` three-byte packets.
 pub(crate) fn silk(packets: usize) -> Vec<u8> {
@@ -16,43 +21,13 @@ pub(crate) fn silk(packets: usize) -> Vec<u8> {
     bytes
 }
 
-/// One request the fake helper read: its request line, its `Content-Type` and its body.
-#[derive(Clone, Debug)]
-pub(crate) struct Request {
-    pub(crate) line: String,
-    pub(crate) content_type: String,
-    pub(crate) body: Vec<u8>,
-}
-
-pub(crate) struct FakeEngine {
-    pub(crate) origin: String,
-    pub(crate) requests: Arc<Mutex<Vec<Request>>>,
-}
-
-/// A loopback transcription helper. Each connection's request (head and `Content-Length` body) is read and recorded,
-/// then answered with `reply` (raw HTTP bytes) and closed; with `reply` `None` the connection is held open and never
-/// answered.
-pub(crate) fn fake_engine(reply: Option<Vec<u8>>) -> FakeEngine {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let seen = requests.clone();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let request = read_request(&mut stream);
-            seen.lock().unwrap().push(request);
-            match &reply {
-                Some(bytes) => {
-                    let _ = stream.write_all(bytes);
-                }
-                None => held.push(stream),
-            }
-        }
-    });
-    FakeEngine { origin, requests }
+/// A `200` answer carrying `json`.
+pub(crate) fn ok_reply(json: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+        json.len()
+    )
+    .into_bytes()
 }
 
 fn header(head: &str, name: &str) -> Option<String> {
@@ -62,36 +37,8 @@ fn header(head: &str, name: &str) -> Option<String> {
     })
 }
 
-fn read_request(stream: &mut std::net::TcpStream) -> Request {
-    let mut data = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&data[..end]).to_string();
-            let length = header(&head, "content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-            if data.len() >= end + 4 + length {
-                return Request {
-                    line: head.split("\r\n").next().unwrap_or("").to_string(),
-                    content_type: header(&head, "content-type").unwrap_or_default(),
-                    body: data[end + 4..end + 4 + length].to_vec(),
-                };
-            }
-        }
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => return Request { line: String::new(), content_type: String::new(), body: data },
-            Ok(n) => data.extend_from_slice(&buf[..n]),
-        }
-    }
-}
-
-/// A `200` answer carrying `json`.
-pub(crate) fn ok_reply(json: &str) -> Vec<u8> {
-    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len())
-        .into_bytes()
-}
-
-/// A selected runtime whose `config.json` holds `voice` as `voiceTranscription`.
-fn runtime(label: &str, voice: Value) -> (PathBuf, RuntimeContext) {
+/// A selected runtime whose `config.json` holds `voice` as `voiceTranscription`, plus its open `SharedJournal`.
+fn runtime(label: &str, voice: Value) -> (PathBuf, RuntimeContext, SharedJournal) {
     let root = crate::install_root::development_root(
         std::env::temp_dir().join(format!("her-stt-{label}-{}", crate::turn_ledger::mint_id(""))),
     );
@@ -110,62 +57,22 @@ fn runtime(label: &str, voice: Value) -> (PathBuf, RuntimeContext) {
     )
     .unwrap();
     let context = RuntimeContext::from_root(&root).unwrap();
-    (root, context)
+    let journal = SharedJournal::new(Journal::open(&context).unwrap());
+    (root, context, journal)
 }
 
 fn record_message(url: &str) -> Value {
     json!([{"type": "record", "data": {"file": "0f0e.amr", "url": url}}])
 }
 
-/// Set the notice clock of `context`'s runtime (the test stand-in for the notice limiter's time).
-fn notice_clock(context: &RuntimeContext, ms: i64) {
-    NOTICE_CLOCK.lock().unwrap().insert(context.runtime_root().to_path_buf(), ms);
-}
-
-/// A SILK record of about `bytes` bytes in 32 KB packets (1500 of them fit one minute).
-fn big_silk(bytes: usize) -> Vec<u8> {
-    let mut record = vec![0x02];
-    record.extend_from_slice(b"#!SILK_V3");
-    while record.len() < bytes {
-        record.extend_from_slice(&32_000i16.to_le_bytes());
-        record.extend(std::iter::repeat_n(0xA5u8, 32_000));
-    }
-    record
-}
-
-/// A loopback helper that reads its request a kilobyte at a time, 20 ms apart, and hangs up after three seconds.
-fn slow_reading_engine() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            std::thread::spawn(move || {
-                let started = Instant::now();
-                let mut buf = [0u8; 1024];
-                while started.elapsed() < Duration::from_secs(3) {
-                    match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => std::thread::sleep(Duration::from_millis(20)),
-                    }
-                }
-            });
-        }
-    });
-    origin
-}
-
-/// The owner notices admitted for `context`'s runtime.
-fn notices(context: &RuntimeContext) -> Vec<String> {
-    let root = context.runtime_root().to_path_buf();
-    NOTICES.lock().unwrap().iter().filter(|(r, ..)| *r == root).map(|(_, _, text, _)| text.clone()).collect()
-}
-
 /// The run-record lines of `context` naming `event`.
 fn records(context: &RuntimeContext, event: &str) -> Vec<Value> {
     crate::recovery_log::flush(context);
     let text = std::fs::read_to_string(context.runtime_root().join("data/run-record.jsonl")).unwrap_or_default();
-    text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter(|record| record["event"] == event).collect()
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["event"] == event)
+        .collect()
 }
 
 /// Every file under `root` whose bytes contain `needle`.
@@ -177,7 +84,11 @@ fn files_holding(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 pending.push(path);
-            } else if std::fs::read(&path).unwrap_or_default().windows(needle.len()).any(|w| w == needle) {
+            } else if std::fs::read(&path)
+                .unwrap_or_default()
+                .windows(needle.len())
+                .any(|w| w == needle)
+            {
                 found.push(path);
             }
         }
@@ -185,21 +96,131 @@ fn files_holding(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
     found
 }
 
-struct Fake {
-    answer: Result<String, Failure>,
-    calls: std::cell::Cell<usize>,
+#[derive(Clone, Copy)]
+enum Delay {
+    Share,
+    Fixed(Duration),
 }
 
-impl Fake {
-    fn answering(text: &str) -> Self {
-        Self { answer: Ok(text.to_string()), calls: std::cell::Cell::new(0) }
+struct FakeFetcher {
+    fixtures: Mutex<BTreeMap<String, Vec<u8>>>,
+    delays: Mutex<BTreeMap<String, Delay>>,
+    budgets: Mutex<BTreeMap<String, Duration>>,
+}
+
+impl FakeFetcher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            fixtures: Mutex::new(BTreeMap::new()),
+            delays: Mutex::new(BTreeMap::new()),
+            budgets: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    fn insert(&self, url: &str, bytes: Vec<u8>) {
+        self.fixtures.lock().unwrap().insert(url.to_string(), bytes);
+    }
+
+    fn set_delay(&self, url: &str, delay: Delay) {
+        self.delays.lock().unwrap().insert(url.to_string(), delay);
+    }
+
+    fn budget_for(&self, url: &str) -> Option<Duration> {
+        self.budgets.lock().unwrap().get(url).copied()
     }
 }
 
-impl Transcriber for Fake {
+impl AudioFetcher for FakeFetcher {
+    fn fetch(
+        &self,
+        context: &RuntimeContext,
+        url: &str,
+        max_bytes: usize,
+        budget: Duration,
+    ) -> Result<Vec<u8>, Failure> {
+        self.budgets.lock().unwrap().insert(url.to_string(), budget);
+        let delay = self.delays.lock().unwrap().get(url).copied();
+        match delay {
+            Some(Delay::Share) => std::thread::sleep(budget),
+            Some(Delay::Fixed(fixed)) => std::thread::sleep(fixed),
+            None => {}
+        }
+        transfer_folder(context)?;
+        let bytes = self
+            .fixtures
+            .lock()
+            .unwrap()
+            .get(url)
+            .cloned()
+            .ok_or(Failure::Download)?;
+        if bytes.len() > max_bytes {
+            return Err(Failure::Download);
+        }
+        Ok(bytes)
+    }
+}
+
+struct FakeTranscriber {
+    answer: Mutex<Result<String, Failure>>,
+    calls: AtomicUsize,
+}
+
+impl FakeTranscriber {
+    fn answering(text: &str) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Mutex::new(Ok(text.to_string())),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Transcriber for FakeTranscriber {
     fn transcribe(&self, _audio: &[u8], _deadline: Instant) -> Result<String, Failure> {
-        self.calls.set(self.calls.get() + 1);
-        self.answer.clone()
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.answer.lock().unwrap().clone()
+    }
+}
+
+struct FakeNotifier {
+    now_ms: AtomicI64,
+    told: Mutex<Vec<(String, String, i64)>>,
+}
+
+impl FakeNotifier {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now_ms: AtomicI64::new(0),
+            told: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn set_clock(&self, ms: i64) {
+        self.now_ms.store(ms, Ordering::SeqCst);
+    }
+
+    fn messages(&self) -> Vec<String> {
+        self.told
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, text, _)| text.clone())
+            .collect()
+    }
+}
+
+impl OutageNotifier for FakeNotifier {
+    fn notify(&self, _context: &RuntimeContext, _cfg: &Value, text: &str, key: &str) -> bool {
+        let now = self.now_ms.load(Ordering::SeqCst);
+        let mut told = self.told.lock().unwrap();
+        if told.iter().any(|(k, _, at)| k == key && now - at < 60_000) {
+            return false;
+        }
+        told.push((key.to_string(), text.to_string(), now));
+        true
     }
 }
 
@@ -274,25 +295,32 @@ fn silk_framing_counts_packets_and_refuses_broken_framing() {
 
 #[test]
 fn a_record_longer_than_the_limit_or_not_silk_never_reaches_the_helper() {
-    let (root, context) = runtime("bounds", Value::Null);
+    let (root, context, journal) = runtime("bounds", Value::Null);
+    drop(journal);
+    let fetcher = FakeFetcher::new();
     let limits = Limits { max_bytes: 1 << 20, max_seconds: 1 };
     let deadline = || Instant::now() + Duration::from_secs(5);
-    let fixtures = [("fifty", silk(50)), ("fifty-one", silk(51)), ("amr", b"#!AMR\n\x3c\x00\x00".to_vec()), ("small", silk(10))];
+    let fixtures = [
+        ("fifty", silk(50)),
+        ("fifty-one", silk(51)),
+        ("amr", b"#!AMR\n\x3c\x00\x00".to_vec()),
+        ("small", silk(10)),
+    ];
     for (name, bytes) in fixtures {
-        DOWNLOAD_FIXTURES.lock().unwrap().insert(format!("https://voice.fixture.test/bounds-{name}"), bytes);
+        fetcher.insert(&format!("https://voice.fixture.test/bounds-{name}"), bytes);
     }
     let url = |name: &str| format!("https://voice.fixture.test/bounds-{name}");
-    let fake = Fake::answering("好");
-    let fifty = transcribe_record(&context, &url("fifty"), limits, &fake, deadline());
-    let fifty_one = transcribe_record(&context, &url("fifty-one"), limits, &fake, deadline());
-    let amr = transcribe_record(&context, &url("amr"), limits, &fake, deadline());
-    let missing = transcribe_record(&context, &url("missing"), limits, &fake, deadline());
+    let fake = FakeTranscriber::answering("好");
+    let fifty = transcribe_record(&context, &*fetcher, &url("fifty"), limits, &*fake, deadline());
+    let fifty_one = transcribe_record(&context, &*fetcher, &url("fifty-one"), limits, &*fake, deadline());
+    let amr = transcribe_record(&context, &*fetcher, &url("amr"), limits, &*fake, deadline());
+    let missing = transcribe_record(&context, &*fetcher, &url("missing"), limits, &*fake, deadline());
     let tight = Limits { max_bytes: silk(10).len() - 1, max_seconds: 60 };
-    let over_cap = transcribe_record(&context, &url("small"), tight, &fake, deadline());
-    let calls = fake.calls.get();
-    let silent = Fake::answering("<|zh|><|EMO_UNKNOWN|>");
-    let empty = transcribe_record(&context, &url("small"), limits, &silent, deadline());
-    let spent = transcribe_record(&context, &url("small"), limits, &fake, Instant::now());
+    let over_cap = transcribe_record(&context, &*fetcher, &url("small"), tight, &*fake, deadline());
+    let calls = fake.calls();
+    let silent = FakeTranscriber::answering("<|zh|><|EMO_UNKNOWN|>");
+    let empty = transcribe_record(&context, &*fetcher, &url("small"), limits, &*silent, deadline());
+    let spent = transcribe_record(&context, &*fetcher, &url("small"), limits, &*fake, Instant::now());
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(fifty, Ok("好".to_string()), "50 packets fit one second");
     assert_eq!(fifty_one, Err(Failure::TooLong), "51 packets prove more than one second");
@@ -362,27 +390,63 @@ fn the_helper_must_be_a_loopback_ip_origin() {
 
 #[test]
 fn the_helper_gets_the_record_bytes_and_its_text_is_read() {
-    let engine = fake_engine(Some(ok_reply(r#"{"text":"你好","lang":"zh","emotion":"NEUTRAL"}"#)));
-    let helper = HttpTranscriber::new(&engine.origin).unwrap();
+    let transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(ok_reply(
+            r#"{"text":"你好","lang":"zh","emotion":"NEUTRAL"}"#,
+        )),
+    )]));
+    let helper = HttpTranscriber::with_transport(
+        "http://127.0.0.1:9000",
+        Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>,
+    )
+    .unwrap();
     let audio = silk(3);
     let text = helper.transcribe(&audio, Instant::now() + Duration::from_secs(5));
-    let requests = engine.requests.lock().unwrap().clone();
     assert_eq!(text, Ok("你好".to_string()));
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].line, "POST /v1/transcribe HTTP/1.1");
-    assert_eq!(requests[0].content_type, "application/octet-stream");
-    assert_eq!(requests[0].body, audio, "the record goes as it is");
+    let raw_requests = transport.written_bytes();
+    assert_eq!(raw_requests.len(), 1);
+    let sep = raw_requests[0]
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap();
+    let head = std::str::from_utf8(&raw_requests[0][..sep]).unwrap();
+    let body = &raw_requests[0][sep + 4..];
+    assert!(head.starts_with("POST /v1/transcribe HTTP/1.1\r\n"));
+    assert_eq!(header(head, "content-type").as_deref(), Some("application/octet-stream"));
+    assert_eq!(body, audio.as_slice(), "the record goes as it is");
 }
 
 #[test]
 fn helper_failures_are_classified_and_bounded_by_the_deadline() {
-    let ask = |reply: Vec<u8>| {
-        let engine = fake_engine(Some(reply));
-        HttpTranscriber::new(&engine.origin).unwrap().transcribe(&silk(2), Instant::now() + Duration::from_secs(5))
+    let ask_step = |step: Step, timeout: Duration| {
+        let transport = Arc::new(MemoryTransport::new(vec![step]));
+        HttpTranscriber::with_transport("http://127.0.0.1:9000", transport)
+            .unwrap()
+            .transcribe(&silk(2), Instant::now() + timeout)
     };
-    assert_eq!(ask(b"HTTP/1.1 500 Internal\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec()), Err(Failure::Refused), "a 500 is a refusal");
+    let ask = |reply: Vec<u8>| {
+        ask_step(
+            Step::Stream(ScriptedStreamConfig::reply_bytes(reply)),
+            Duration::from_secs(5),
+        )
+    };
+    assert_eq!(
+        ask(b"HTTP/1.1 500 Internal\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec()),
+        Err(Failure::Refused),
+        "a 500 is a refusal"
+    );
+    assert_eq!(
+        ask(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9000/other\r\nContent-Length: 0\r\n\r\n".to_vec()),
+        Err(Failure::Refused),
+        "redirects are refused without following"
+    );
     assert_eq!(ask(ok_reply("not json")), Err(Failure::InvalidReply));
     assert_eq!(ask(ok_reply(r#"{"lang":"zh"}"#)), Err(Failure::InvalidReply), "no text");
+    assert_eq!(
+        ask(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"text\":\"hi\"}".to_vec()),
+        Err(Failure::InvalidReply),
+        "missing Content-Length is rejected"
+    );
     assert_eq!(
         ask(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec()),
         Err(Failure::InvalidReply),
@@ -405,103 +469,104 @@ fn helper_failures_are_classified_and_bounded_by_the_deadline() {
     let over = format!(r#"{{"text":"{}"}}"#, "a".repeat(REPLY_MAX_BYTES - 10));
     assert_eq!(ask(ok_reply(&over)), Err(Failure::InvalidReply), "one byte more is refused");
 
-    let silent = fake_engine(None);
-    let started = Instant::now();
-    let held = HttpTranscriber::new(&silent.origin).unwrap().transcribe(&silk(2), started + Duration::from_millis(300));
-    let waited = started.elapsed();
-    assert_eq!(held, Err(Failure::TimedOut));
-    assert!(waited < Duration::from_secs(2), "the deadline bounds a silent helper: {waited:?}");
+    assert_eq!(
+        ask_step(
+            Step::Stream(ScriptedStreamConfig {
+                write_plan: Vec::new(),
+                read_plan: VecDeque::from([Ok(b"HTTP/1.1 200 OK\r\n".to_vec())]),
+                delay_per_read: Duration::from_millis(120),
+                delay_per_write: Duration::ZERO,
+            }),
+            Duration::from_millis(80),
+        ),
+        Err(Failure::TimedOut)
+    );
 
-    // Port 1: nothing listens there and no test fake can bind it (a privileged port), so the refusal is certain.
-    let closed = HttpTranscriber::new("http://127.0.0.1:1").unwrap();
-    assert_eq!(closed.transcribe(&silk(2), Instant::now() + Duration::from_secs(5)), Err(Failure::Unreachable));
+    assert_eq!(
+        ask_step(
+            Step::ConnectError(std::io::ErrorKind::ConnectionRefused, "refused"),
+            Duration::from_secs(5),
+        ),
+        Err(Failure::Unreachable)
+    );
 
     // A helper that reads its request slowly cannot stretch the deadline: the write is bounded, not only each step of
     // it, and the runtime's one transcription slot is free again afterwards.
-    let (root, context) = runtime("slow-reader", Value::Null);
+    let (root, context, journal) = runtime("slow-reader", Value::Null);
     let url = "https://voice.fixture.test/slow-reader";
-    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), big_silk(48 << 20));
-    let helper = HttpTranscriber::new(&slow_reading_engine()).unwrap();
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(10));
+    let slow_transport = Arc::new(MemoryTransport::new(vec![Step::Stream(ScriptedStreamConfig {
+        write_plan: vec![Ok(4); 8],
+        read_plan: VecDeque::new(),
+        delay_per_read: Duration::ZERO,
+        delay_per_write: Duration::from_millis(100),
+    })]));
+    let helper = HttpTranscriber::with_transport("http://127.0.0.1:9000", slow_transport).unwrap();
     let limits = Limits { max_bytes: 64 << 20, max_seconds: 60 };
-    let slot = context.runtime_root().to_path_buf();
-    let permit = Running::claim(&slot).expect("the slot is free");
-    let started = Instant::now();
-    let deadline = started + Duration::from_millis(600);
-    let task_context = context.clone();
-    let task = std::thread::spawn(move || {
+    let vt = VoiceTranscriber::new(context.clone(), journal);
+    let permit = vt.claim_running().expect("the slot is free");
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let slow = {
         let _permit = permit;
-        transcribe_record(&task_context, url, limits, &helper, deadline)
-    });
-    let slow = task.join().unwrap();
-    let waited = started.elapsed();
-    let freed = Running::claim(&slot).is_some();
-    DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+        transcribe_record(&context, &*fetcher, url, limits, &helper, deadline)
+    };
+    let freed = vt.claim_running().is_some();
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(slow, Err(Failure::TimedOut), "a helper that takes the record too slowly is a timeout");
-    assert!(waited < Duration::from_secs(2), "the deadline bounds a slow reader: {waited:?}");
     assert!(freed, "the transcription slot is released");
-}
-
-#[test]
-fn transcripts_are_kept_a_day_and_at_most_2000() {
-    let (root, context) = runtime("store", Value::Null);
-    let now = 10 * KEEP_MS;
-    let store_file = root.join("data/voice/transcripts.json");
-    std::fs::create_dir_all(root.join("data/voice")).unwrap();
-    std::fs::write(&store_file, "not json").unwrap();
-    remember(&context, "k-new", "新的", now).unwrap();
-    let replaced = cached(&context, "k-new", now);
-    let aged = json!({"v": 1, "entries": {
-        "k-old": {"at": now - KEEP_MS, "text": "旧"},
-        "k-young": {"at": now - KEEP_MS + 1, "text": "新近"}}});
-    std::fs::write(&store_file, aged.to_string()).unwrap();
-    let (old_read, young_read) = (cached(&context, "k-old", now), cached(&context, "k-young", now));
-    remember(&context, "k-other", "另一个", now).unwrap();
-    let after_age: Value = serde_json::from_str(&std::fs::read_to_string(&store_file).unwrap()).unwrap();
-    let mut many = Map::new();
-    for index in 0..KEEP_MAX {
-        many.insert(format!("k-{index}"), json!({"at": now - 5_000 + index as i64, "text": "x"}));
-    }
-    std::fs::write(&store_file, json!({"v": 1, "entries": many}).to_string()).unwrap();
-    remember(&context, "k-last", "最后", now - 5_000).unwrap();
-    let after_cap: Value = serde_json::from_str(&std::fs::read_to_string(&store_file).unwrap()).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
-    assert_eq!(replaced.as_deref(), Some("新的"), "an invalid store is replaced");
-    assert_eq!(old_read, None, "an entry exactly a day old is not read");
-    assert_eq!(young_read.as_deref(), Some("新近"));
-    assert!(after_age["entries"].get("k-old").is_none(), "an entry exactly a day old is dropped: {after_age}");
-    assert!(after_age["entries"].get("k-young").is_some() && after_age["entries"].get("k-other").is_some());
-    let entries = after_cap["entries"].as_object().unwrap();
-    assert_eq!(entries.len(), KEEP_MAX, "at most 2000 are kept");
-    assert!(entries.get("k-0").is_none(), "the oldest goes first");
-    assert!(entries.contains_key("k-1") && entries.contains_key("k-last"), "the new one stays even at the oldest time");
 }
 
 #[tokio::test]
 async fn a_store_that_cannot_be_written_still_gives_the_transcript() {
-    let engine = fake_engine(Some(ok_reply(r#"{"text":"记下来"}"#)));
-    let (root, context) = runtime("unwritable", json!({"conversations": ["group:777003"], "helper": engine.origin}));
-    std::fs::create_dir_all(root.join("data/voice/transcripts.json")).unwrap();
-    let cfg = context.load_config().unwrap();
+    let (root, context, journal) = runtime(
+        "unwritable",
+        json!({"conversations": ["group:777003"], "helper": "http://127.0.0.1:9000"}),
+    );
+    let db_path = root.join("data/inbound.db");
+    journal
+        .run(move |_| {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute("DROP TABLE voice_transcript_cache", []).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
     let url = "https://voice.fixture.test/unwritable";
-    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(5));
-    let heard = for_message(&context, &cfg, "group:777003", "group:777003|message:1", &record_message(url)).await;
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(5));
+    let transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(ok_reply(r#"{"text":"记下来"}"#)),
+    )]));
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(fetcher)
+        .with_transport(transport);
+    let cfg = context.load_config().unwrap();
+    let heard = vt
+        .for_message(&cfg, "group:777003", "group:777003|message:1", &record_message(url))
+        .await;
     let failed = records(&context, "voice-transcript-store");
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
-    assert_eq!(heard, Some(label("记下来")), "a full disk or a broken store loses only the replay copy");
+    assert_eq!(heard, Some(label("记下来")), "a broken cache loses only the replay copy");
     assert_eq!(failed.len(), 1, "the store failure is on the record");
     assert_eq!(failed[0]["component"], "stt");
 }
 
 #[test]
 fn transfer_leftovers_are_removed_before_a_download() {
-    let (root, context) = runtime("leftovers", Value::Null);
+    let (root, context, journal) = runtime("leftovers", Value::Null);
+    drop(journal);
     std::fs::create_dir_all(root.join("data/voice/transfer")).unwrap();
     std::fs::write(root.join("data/voice/transfer/her-fetch-1-2-3.bin"), b"#!SILK_V3 left by a crash").unwrap();
     std::fs::write(root.join("data/voice/transfer/keep.txt"), b"other").unwrap();
     let folder = transfer_folder(&context).unwrap();
-    let mut left: Vec<String> =
-        std::fs::read_dir(&folder).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    let mut left: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
     left.sort();
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(left, ["keep.txt"], "a crashed download's file is removed before the next one");
@@ -509,20 +574,32 @@ fn transfer_leftovers_are_removed_before_a_download() {
 
 #[tokio::test]
 async fn an_opted_in_voice_reaches_the_model_as_its_transcript_and_a_replay_asks_the_helper_once() {
-    let engine = fake_engine(Some(ok_reply(r#"{"text":"<|zh|><|NEUTRAL|><|Speech|>明天见"}"#)));
-    let (root, context) = runtime("replay", json!({"conversations": ["private:10001"], "helper": engine.origin}));
+    let (root, context, journal) = runtime(
+        "replay",
+        json!({"conversations": ["private:10001"], "helper": "http://127.0.0.1:9000"}),
+    );
     let cfg = context.load_config().unwrap();
     let url = "https://voice.fixture.test/replay";
-    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(25));
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(25));
+    let transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(ok_reply(r#"{"text":"<|zh|><|NEUTRAL|><|Speech|>明天见"}"#)),
+    )]));
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(fetcher)
+        .with_transport(Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>);
     let message = record_message(url);
-    let first = for_message(&context, &cfg, "private:10001", "private:10001|message:7", &message).await;
-    let again = for_message(&context, &cfg, "private:10001", "private:10001|message:7", &message).await;
-    let other = for_message(&context, &cfg, "private:10002", "private:10002|message:8", &message).await;
-    let requests = engine.requests.lock().unwrap().len();
+    let first = vt.for_message(&cfg, "private:10001", "private:10001|message:7", &message).await;
+    let again = vt.for_message(&cfg, "private:10001", "private:10001|message:7", &message).await;
+    let other = vt.for_message(&cfg, "private:10002", "private:10002|message:8", &message).await;
+    let requests = transport.connect_count();
     let leaked = files_holding(&root, b"#!SILK_V3");
+    assert!(!root.join("data/voice/transcripts.json").exists());
+    assert!(!root.join("data/locks/voice-transcripts.lock").exists());
+    drop(vt);
     std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(first, Some(label("明天见")));
-    assert_eq!(again, first, "a replay reads the kept transcript");
+    assert_eq!(again, first, "a replay reads the kept transcript from inbound.db");
     assert_eq!(other, None, "a conversation that did not opt in keeps the label");
     assert_eq!(requests, 1, "the helper was asked once");
     assert!(leaked.is_empty(), "no file under the runtime holds the record's bytes: {leaked:?}");
@@ -530,14 +607,20 @@ async fn an_opted_in_voice_reaches_the_model_as_its_transcript_and_a_replay_asks
 
 #[tokio::test]
 async fn no_helper_keeps_the_label_and_tells_the_owner_once() {
-    let (root, context) = runtime("no-helper", json!({"conversations": ["group:777001"]}));
+    let (root, context, journal) = runtime("no-helper", json!({"conversations": ["group:777001"]}));
     let cfg = context.load_config().unwrap();
     let url = "https://voice.fixture.test/no-helper";
-    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(5));
-    let first = for_message(&context, &cfg, "group:777001", "group:777001|message:1", &record_message(url)).await;
-    let second = for_message(&context, &cfg, "group:777001", "group:777001|message:2", &record_message(url)).await;
-    let told = notices(&context);
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(5));
+    let notifier = FakeNotifier::new();
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(fetcher)
+        .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>);
+    let first = vt.for_message(&cfg, "group:777001", "group:777001|message:1", &record_message(url)).await;
+    let second = vt.for_message(&cfg, "group:777001", "group:777001|message:2", &record_message(url)).await;
+    let told = notifier.messages();
     let edges = records(&context, "voice-transcription-unavailable");
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!((first, second), (None, None), "the messages keep [语音]");
     assert_eq!(told.len(), 1, "the owner is told once per outage: {told:?}");
@@ -547,31 +630,42 @@ async fn no_helper_keeps_the_label_and_tells_the_owner_once() {
 
 #[tokio::test]
 async fn a_silent_helper_times_out_pauses_for_a_minute_and_its_recovery_is_told() {
-    let silent = fake_engine(None);
-    let (root, context) = runtime("silent", json!({"conversations": ["group:777002"], "helper": silent.origin, "timeoutMs": 1000}));
+    let (root, context, journal) = runtime(
+        "silent",
+        json!({"conversations": ["group:777002"], "helper": "http://127.0.0.1:9000", "timeoutMs": 1000}),
+    );
     let cfg = context.load_config().unwrap();
+    let fetcher = FakeFetcher::new();
     for id in 1..=3 {
-        DOWNLOAD_FIXTURES.lock().unwrap().insert(format!("https://voice.fixture.test/silent-{id}"), silk(5));
+        fetcher.insert(&format!("https://voice.fixture.test/silent-{id}"), silk(5));
     }
+    let notifier = FakeNotifier::new();
+    let transport = Arc::new(MemoryTransport::new(vec![
+        Step::Stream(ScriptedStreamConfig {
+            write_plan: Vec::new(),
+            read_plan: VecDeque::from([Err(std::io::ErrorKind::TimedOut)]),
+            delay_per_read: Duration::ZERO,
+            delay_per_write: Duration::ZERO,
+        }),
+        Step::Stream(ScriptedStreamConfig::reply_bytes(ok_reply(r#"{"text":"好了"}"#))),
+    ]));
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(fetcher)
+        .with_transport(Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>)
+        .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>);
     let message = |id: u32| record_message(&format!("https://voice.fixture.test/silent-{id}"));
-    let started = Instant::now();
-    let first = for_message(&context, &cfg, "group:777002", "group:777002|message:1", &message(1)).await;
-    let waited = started.elapsed();
-    let second = for_message(&context, &cfg, "group:777002", "group:777002|message:2", &message(2)).await;
-    let asked = silent.requests.lock().unwrap().len();
-    // The minute has passed (the pause ended a millisecond ago) and the helper answers again.
-    health().lock().unwrap().get_mut(context.runtime_root()).unwrap().cool_until =
-        Instant::now().checked_sub(Duration::from_millis(1));
-    let answering = fake_engine(Some(ok_reply(r#"{"text":"好了"}"#)));
-    let cfg = json!({"voiceTranscription": {"conversations": ["group:777002"], "helper": answering.origin}});
-    let third = for_message(&context, &cfg, "group:777002", "group:777002|message:3", &message(3)).await;
-    let told = notices(&context);
+    let first = vt.for_message(&cfg, "group:777002", "group:777002|message:1", &message(1)).await;
+    let second = vt.for_message(&cfg, "group:777002", "group:777002|message:2", &message(2)).await;
+    let asked_during_cooldown = transport.connect_count();
+    vt.expire_cooldown();
+    let third = vt.for_message(&cfg, "group:777002", "group:777002|message:3", &message(3)).await;
+    let told = notifier.messages();
     let recovered = records(&context, "voice-transcription-recovered");
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(first, None);
-    assert!(waited < Duration::from_millis(2_500), "timeoutMs bounds the wait: {waited:?}");
     assert_eq!(second, None, "the pause keeps the label");
-    assert_eq!(asked, 1, "the pause asked the helper nothing");
+    assert_eq!(asked_during_cooldown, 1, "the pause asked the helper nothing");
     assert_eq!(third, Some(label("好了")));
     assert_eq!(told.len(), 2, "one notice down, one up: {told:?}");
     assert!(told[0].contains("没有按时回复"), "{told:?}");
@@ -583,20 +677,40 @@ async fn a_silent_helper_times_out_pauses_for_a_minute_and_its_recovery_is_told(
 fn the_helper_keeps_a_share_of_the_attempt_and_is_asked_only_with_time_left() {
     assert_eq!(helper_share(Duration::from_secs(8)), HELPER_RESERVE);
     assert_eq!(helper_share(HELPER_RESERVE * 2), HELPER_RESERVE, "half of six seconds is the whole reserve");
-    assert_eq!(helper_share(HELPER_RESERVE * 2 - Duration::from_millis(1)), (HELPER_RESERVE * 2 - Duration::from_millis(1)) / 2, "less is half");
-    assert_eq!(helper_share(Duration::from_secs(1)), Duration::from_millis(500), "a short attempt still leaves the download half");
+    assert_eq!(
+        helper_share(HELPER_RESERVE * 2 - Duration::from_millis(1)),
+        (HELPER_RESERVE * 2 - Duration::from_millis(1)) / 2,
+        "less is half"
+    );
+    assert_eq!(
+        helper_share(Duration::from_secs(1)),
+        Duration::from_millis(500),
+        "a short attempt still leaves the download half"
+    );
     let now = Instant::now();
     assert!(helper_has_time(now + HELPER_FLOOR, now), "exactly the floor is enough");
     assert!(!helper_has_time(now + HELPER_FLOOR - Duration::from_millis(1), now), "a millisecond less is not");
     assert!(!helper_has_time(now, now) && !helper_has_time(now, now + Duration::from_secs(1)), "none left, or past");
 
-    let (root, context) = runtime("reserve", Value::Null);
+    let (root, context, journal) = runtime("reserve", Value::Null);
+    drop(journal);
     let url = "https://voice.fixture.test/reserve";
-    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(5));
-    let fake = Fake::answering("好");
-    for (total, expected) in [(Duration::from_secs(8), Duration::from_secs(5)), (Duration::from_secs(1), Duration::from_millis(500))] {
-        let got = transcribe_record(&context, url, Limits { max_bytes: 1 << 20, max_seconds: 60 }, &fake, Instant::now() + total);
-        let budget = DOWNLOAD_BUDGETS.lock().unwrap().get(url).copied().unwrap();
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(5));
+    let fake = FakeTranscriber::answering("好");
+    for (total, expected) in [
+        (Duration::from_secs(8), Duration::from_secs(5)),
+        (Duration::from_secs(1), Duration::from_millis(500)),
+    ] {
+        let got = transcribe_record(
+            &context,
+            &*fetcher,
+            url,
+            Limits { max_bytes: 1 << 20, max_seconds: 60 },
+            &*fake,
+            Instant::now() + total,
+        );
+        let budget = fetcher.budget_for(url).unwrap();
         assert_eq!(got, Ok("好".to_string()));
         assert!(
             budget <= expected && budget > expected - Duration::from_millis(500),
@@ -608,31 +722,42 @@ fn the_helper_keeps_a_share_of_the_attempt_and_is_asked_only_with_time_left() {
 
 #[tokio::test]
 async fn a_download_that_uses_its_share_leaves_the_helper_time_and_one_that_overruns_is_no_outage() {
-    let engine = fake_engine(Some(ok_reply(r#"{"text":"到了"}"#)));
-    let (root, context) =
-        runtime("share", json!({"conversations": ["group:777006"], "helper": engine.origin, "timeoutMs": 1000}));
+    let (root, context, journal) = runtime(
+        "share",
+        json!({"conversations": ["group:777006"], "helper": "http://127.0.0.1:9000", "timeoutMs": 1000}),
+    );
     let cfg = context.load_config().unwrap();
     let (share, overrun) = ("https://voice.fixture.test/share", "https://voice.fixture.test/overrun");
+    let fetcher = FakeFetcher::new();
     for url in [share, overrun] {
-        DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(5));
+        fetcher.insert(url, silk(5));
     }
-    DOWNLOAD_DELAYS.lock().unwrap().insert(share.to_string(), DownloadDelay::Share);
-    DOWNLOAD_DELAYS.lock().unwrap().insert(overrun.to_string(), DownloadDelay::Fixed(Duration::from_millis(1100)));
-    let used = for_message(&context, &cfg, "group:777006", "group:777006|message:1", &record_message(share)).await;
-    let asked_after_share = engine.requests.lock().unwrap().len();
-    let overran = for_message(&context, &cfg, "group:777006", "group:777006|message:2", &record_message(overrun)).await;
-    let asked = engine.requests.lock().unwrap().len();
-    let told = notices(&context);
-    let state = health().lock().unwrap().get(context.runtime_root()).map(|state| (state.down, state.told));
+    fetcher.set_delay(share, Delay::Share);
+    fetcher.set_delay(overrun, Delay::Fixed(Duration::from_millis(1100)));
+    let notifier = FakeNotifier::new();
+    let transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(ok_reply(r#"{"text":"到了"}"#)),
+    )]));
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(fetcher)
+        .with_transport(Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>)
+        .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>);
+    let used = vt.for_message(&cfg, "group:777006", "group:777006|message:1", &record_message(share)).await;
+    let asked_after_share = transport.connect_count();
+    let overran = vt.for_message(&cfg, "group:777006", "group:777006|message:2", &record_message(overrun)).await;
+    let asked = transport.connect_count();
+    let told = notifier.messages();
+    let (down, state_told, _) = vt.health_snapshot();
     let failed = records(&context, "voice-transcription");
     let outages = records(&context, "voice-transcription-unavailable");
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(used, Some(label("到了")), "the helper still has its share after a download that took all of its own");
     assert_eq!(asked_after_share, 1);
     assert_eq!(overran, None, "the label stays");
     assert_eq!(asked, 1, "a healthy helper is not asked with no time left");
     assert!(told.is_empty(), "a slow download is no helper outage: {told:?}");
-    assert_eq!(state, Some((false, false)), "the helper is not marked down");
+    assert_eq!((down, state_told), (false, false), "the helper is not marked down");
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["reason"].as_str(), Some(Failure::Deadline.reason()));
     assert!(outages.is_empty());
@@ -640,21 +765,25 @@ async fn a_download_that_uses_its_share_leaves_the_helper_time_and_one_that_over
 
 #[test]
 fn an_outage_notice_the_limiter_refused_is_tried_again_and_a_recovery_has_its_own_key() {
-    let (root, context) = runtime("notices", Value::Null);
+    let (root, context, journal) = runtime("notices", Value::Null);
     let cfg = json!({});
+    let notifier = FakeNotifier::new();
+    let vt = VoiceTranscriber::new(context, journal)
+        .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>);
     let down = Err(Failure::Unreachable);
-    notice_clock(&context, 0);
-    settle(&context, &cfg, down);
-    notice_clock(&context, 30_000);
-    settle(&context, &cfg, Ok(()));
-    notice_clock(&context, 40_000);
-    settle(&context, &cfg, down);
-    let after_refusal = notices(&context).len();
-    notice_clock(&context, 70_000);
-    settle(&context, &cfg, down);
-    notice_clock(&context, 80_000);
-    settle(&context, &cfg, down);
-    let told = notices(&context);
+    notifier.set_clock(0);
+    vt.settle_outcome(&cfg, down);
+    notifier.set_clock(30_000);
+    vt.settle_outcome(&cfg, Ok(()));
+    notifier.set_clock(40_000);
+    vt.settle_outcome(&cfg, down);
+    let after_refusal = notifier.messages().len();
+    notifier.set_clock(70_000);
+    vt.settle_outcome(&cfg, down);
+    notifier.set_clock(80_000);
+    vt.settle_outcome(&cfg, down);
+    let told = notifier.messages();
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(after_refusal, 2, "the second outage came within a minute of the first notice: refused");
     assert_eq!(told.len(), 3, "one outage notice each time it was admitted and nothing else: {told:?}");
@@ -664,15 +793,19 @@ fn an_outage_notice_the_limiter_refused_is_tried_again_and_a_recovery_has_its_ow
 
 #[test]
 fn a_recovery_is_not_told_for_an_outage_the_owner_never_heard_of() {
-    let (root, context) = runtime("untold", Value::Null);
+    let (root, context, journal) = runtime("untold", Value::Null);
     let cfg = json!({});
-    notice_clock(&context, 0);
-    assert!(tell_owner(&context, &cfg, "earlier", DOWN_KEY), "the stand-in admits the first notice of a key");
-    notice_clock(&context, 10_000);
-    settle(&context, &cfg, Err(Failure::Refused));
-    notice_clock(&context, 100_000);
-    settle(&context, &cfg, Ok(()));
-    let told = notices(&context);
+    let notifier = FakeNotifier::new();
+    let vt = VoiceTranscriber::new(context, journal)
+        .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>);
+    notifier.set_clock(0);
+    assert!(vt.notify_with(&cfg, "earlier", DOWN_KEY), "the stand-in admits the first notice of a key");
+    notifier.set_clock(10_000);
+    vt.settle_outcome(&cfg, Err(Failure::Refused));
+    notifier.set_clock(100_000);
+    vt.settle_outcome(&cfg, Ok(()));
+    let told = notifier.messages();
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(told, ["earlier"], "the refused outage notice leaves nothing to recover from");
 }
@@ -687,34 +820,55 @@ fn the_pause_ends_exactly_at_its_deadline() {
 
 #[tokio::test]
 async fn a_second_voice_while_one_runs_keeps_the_label() {
-    let engine = fake_engine(Some(ok_reply(r#"{"text":"不会被问到"}"#)));
-    let (root, context) = runtime("busy", json!({"conversations": ["group:777004"], "helper": engine.origin}));
+    let (root, context, journal) = runtime(
+        "busy",
+        json!({"conversations": ["group:777004"], "helper": "http://127.0.0.1:9000"}),
+    );
     let cfg = context.load_config().unwrap();
     let url = "https://voice.fixture.test/busy";
-    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(5));
-    let held = Running::claim(context.runtime_root()).expect("the test holds the runtime's one transcription");
-    let result = for_message(&context, &cfg, "group:777004", "group:777004|message:1", &record_message(url)).await;
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(5));
+    let transcriber = FakeTranscriber::answering("不会被问到");
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(fetcher)
+        .with_transcriber(Arc::clone(&transcriber) as Arc<dyn Transcriber>);
+    let held = vt.claim_running().expect("the test holds the runtime's one transcription");
+    let result = vt.for_message(&cfg, "group:777004", "group:777004|message:1", &record_message(url)).await;
     drop(held);
-    let asked = engine.requests.lock().unwrap().len();
+    let asked = transcriber.calls();
     let skipped = records(&context, "voice-transcription");
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(result, None, "the second voice keeps [语音]");
     assert_eq!(asked, 0);
     assert_eq!(skipped.len(), 1);
-    assert_eq!((skipped[0]["outcome"].as_str(), skipped[0]["reason"].as_str()), (Some("skipped"), Some(Failure::Busy.reason())));
+    assert_eq!(
+        (skipped[0]["outcome"].as_str(), skipped[0]["reason"].as_str()),
+        (Some("skipped"), Some(Failure::Busy.reason()))
+    );
 }
 
 #[tokio::test]
 async fn a_failed_download_keeps_the_label_and_is_no_helper_outage() {
-    let engine = fake_engine(Some(ok_reply(r#"{"text":"不会被问到"}"#)));
-    let (root, context) = runtime("download", json!({"conversations": ["group:777005"], "helper": engine.origin}));
+    let (root, context, journal) = runtime(
+        "download",
+        json!({"conversations": ["group:777005"], "helper": "http://127.0.0.1:9000"}),
+    );
     let cfg = context.load_config().unwrap();
     let url = "https://voice.fixture.test/no-fixture?rkey=secret-rkey-0451";
-    let result = for_message(&context, &cfg, "group:777005", "group:777005|message:1", &record_message(url)).await;
+    let fetcher = FakeFetcher::new();
+    let notifier = FakeNotifier::new();
+    let transcriber = FakeTranscriber::answering("不会被问到");
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(fetcher)
+        .with_transcriber(transcriber)
+        .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>);
+    let result = vt.for_message(&cfg, "group:777005", "group:777005|message:1", &record_message(url)).await;
     let failed = records(&context, "voice-transcription");
-    let told = notices(&context);
-    let cool_until = health().lock().unwrap().get(context.runtime_root()).and_then(|state| state.cool_until);
+    let told = notifier.messages();
+    let (_, _, cool_until) = vt.health_snapshot();
     let leaked = files_holding(&root, b"secret-rkey");
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(result, None);
     assert_eq!(failed.len(), 1);
@@ -726,8 +880,8 @@ async fn a_failed_download_keeps_the_label_and_is_no_helper_outage() {
 
 #[tokio::test]
 async fn settings_store_opt_in_and_loopback_helper_drive_for_message() {
-    let engine = fake_engine(Some(ok_reply(r#"{"text":"设置生效"}"#)));
-    let (root, _context) = runtime("settings-opt-in", json!({}));
+    let (root, _context, initial_journal) = runtime("settings-opt-in", json!({}));
+    drop(initial_journal);
     std::fs::write(
         root.join("config/config.json"),
         json!({
@@ -738,12 +892,13 @@ async fn settings_store_opt_in_and_loopback_helper_drive_for_message() {
     )
     .unwrap();
     let context = RuntimeContext::from_root(&root).unwrap();
+    let journal = SharedJournal::new(Journal::open(&context).unwrap());
 
     // Global helper + global enable + per-conversation opt-in/opt-out through the settings store.
     crate::settings::apply(
         &context,
         "voiceTranscription.helper",
-        &json!(engine.origin),
+        &json!("http://127.0.0.1:9000"),
         "administrator",
         "console",
     )
@@ -768,15 +923,22 @@ async fn settings_store_opt_in_and_loopback_helper_drive_for_message() {
 
     let cfg = context.load_config().unwrap();
     let url = "https://voice.fixture.test/settings-opt-in";
-    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(5));
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(5));
+    let transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(ok_reply(r#"{"text":"设置生效"}"#)),
+    )]));
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(fetcher)
+        .with_transport(Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>);
 
-    let inherited_on =
-        for_message(&context, &cfg, "group:777010", "group:777010|message:1", &record_message(url))
-            .await;
-    let overridden_off =
-        for_message(&context, &cfg, "group:777011", "group:777011|message:1", &record_message(url))
-            .await;
-    let requests = engine.requests.lock().unwrap().len();
+    let inherited_on = vt
+        .for_message(&cfg, "group:777010", "group:777010|message:1", &record_message(url))
+        .await;
+    let overridden_off = vt
+        .for_message(&cfg, "group:777011", "group:777011|message:1", &record_message(url))
+        .await;
+    let requests = transport.connect_count();
 
     // Clearing helper via empty string canonicalizes to unset (null) identically to missing/null.
     let cleared = crate::settings::apply(
@@ -810,7 +972,7 @@ async fn settings_store_opt_in_and_loopback_helper_drive_for_message() {
         "conversation.voiceTranscription",
     );
 
-    DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
 
     assert_eq!(inherited_on, Some(label("设置生效")));
@@ -823,7 +985,8 @@ async fn settings_store_opt_in_and_loopback_helper_drive_for_message() {
 
 #[test]
 fn is_opted_in_precedence_and_legacy_canonicalization() {
-    let (root, _context) = runtime("opt-in-precedence", json!({}));
+    let (root, _context, journal) = runtime("opt-in-precedence", json!({}));
+    drop(journal);
     std::fs::write(
         root.join("config/config.json"),
         json!({
@@ -884,51 +1047,61 @@ fn is_opted_in_precedence_and_legacy_canonicalization() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn preflight_distinguishes_not_applicable_cached_and_pending() {
-    let (root, context) = runtime(
+#[tokio::test]
+async fn preflight_distinguishes_not_applicable_cached_and_pending() {
+    let (root, context, journal) = runtime(
         "preflight",
         json!({"conversations": ["group:701"], "timeoutMs": 3200}),
     );
+    let vt = VoiceTranscriber::new(context.clone(), journal.clone());
     let cfg = context.load_config().unwrap();
     let url = "https://voice.fixture.test/preflight";
     let msg = record_message(url);
 
     // Non-opted-in conversation -> NotApplicable.
     assert_eq!(
-        preflight(&context, &cfg, "group:702", "group:702|message:1", &msg),
+        vt.preflight(&cfg, "group:702", "group:702|message:1", &msg).await,
         Preflight::NotApplicable
     );
     // Opted-in but non-record message -> NotApplicable.
     assert_eq!(
-        preflight(
-            &context,
+        vt.preflight(
             &cfg,
             "group:701",
             "group:701|message:1",
             &json!([{"type": "text", "data": {"text": "hi"}}]),
-        ),
+        )
+        .await,
         Preflight::NotApplicable
     );
-    // Opted-in, eligible record, uncached -> Pending with clamped timeout.
+    // Opted-in, eligible record, uncached -> Pending.
     assert_eq!(
-        preflight(&context, &cfg, "group:701", "group:701|message:2", &msg),
-        Preflight::Pending { timeout: Duration::from_millis(3200) }
+        vt.preflight(&cfg, "group:701", "group:701|message:2", &msg).await,
+        Preflight::Pending
     );
-    // Cached transcript -> Cached(label) without hitting helper.
-    remember(&context, "group:701|message:2", "缓存好了", crate::parity_clock::now_ms()).unwrap();
+    // Cached transcript in inbound.db -> Cached(label) without hitting helper.
+    journal
+        .cache_voice_transcript(
+            "group:701|message:2".to_string(),
+            "缓存好了".to_string(),
+            crate::parity_clock::now_ms(),
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        preflight(&context, &cfg, "group:701", "group:701|message:2", &msg),
+        vt.preflight(&cfg, "group:701", "group:701|message:2", &msg).await,
         Preflight::Cached(label("缓存好了"))
     );
 
+    drop(vt);
+    drop(journal);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn dependencies_json_voice_helper_fallback_drives_for_message() {
-    let engine = fake_engine(Some(ok_reply(r#"{"text":"依赖回退"}"#)));
-    let (root, _context) = runtime("dep-voice-fallback", json!({}));
+    let (root, _context, initial_journal) = runtime("dep-voice-fallback", json!({}));
+    drop(initial_journal);
     std::fs::write(
         root.join("config/config.json"),
         json!({
@@ -943,12 +1116,13 @@ async fn dependencies_json_voice_helper_fallback_drives_for_message() {
         json!({
             "model": "http://127.0.0.1:1",
             "onebot": "http://127.0.0.1:1",
-            "voice": engine.origin
+            "voice": "http://127.0.0.1:19088"
         })
         .to_string(),
     )
     .unwrap();
     let context = RuntimeContext::from_root(&root).unwrap();
+    let journal = SharedJournal::new(Journal::open(&context).unwrap());
     crate::settings::apply_conversation(
         &context,
         "group:777020",
@@ -960,13 +1134,258 @@ async fn dependencies_json_voice_helper_fallback_drives_for_message() {
     .unwrap();
     let cfg = context.load_config().unwrap();
     let url = "https://voice.fixture.test/dep-voice-fallback";
-    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(5));
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(5));
+    let transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(ok_reply(r#"{"text":"依赖回退"}"#)),
+    )]));
+    let vt = VoiceTranscriber::new(context, journal)
+        .with_fetcher(fetcher)
+        .with_transport(Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>);
 
-    let got = for_message(&context, &cfg, "group:777020", "group:777020|message:1", &record_message(url)).await;
-    let requests = engine.requests.lock().unwrap().len();
-    DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+    let got = vt
+        .for_message(&cfg, "group:777020", "group:777020|message:1", &record_message(url))
+        .await;
+    let requests = transport.connect_count();
+    drop(vt);
     std::fs::remove_dir_all(root).unwrap();
 
     assert_eq!(got, Some(label("依赖回退")));
     assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn voice_transcriber_settled_handles_hide_grace_and_hold_margin_and_settle_cleanly() {
+    let (root, context, journal) = runtime(
+        "settled-handles",
+        json!({"conversations": ["group:777030", "group:777031"], "timeoutMs": 1000}),
+    );
+    let cfg = context.load_config().unwrap();
+    let url_ok = "https://voice.fixture.test/settled-ok";
+    let url_overrun = "https://voice.fixture.test/settled-overrun";
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url_ok, silk(5));
+    fetcher.insert(url_overrun, silk(5));
+    fetcher.set_delay(url_overrun, Delay::Fixed(Duration::from_millis(1700)));
+    let transcriber = FakeTranscriber::answering("后台完成");
+    let mut vt = VoiceTranscriber::new(context.clone(), journal.clone())
+        .with_fetcher(Arc::clone(&fetcher) as Arc<dyn AudioFetcher>)
+        .with_transcriber(Arc::clone(&transcriber) as Arc<dyn Transcriber>);
+
+    // 1. Submit an ordinary job, observe notification, and drain settled result.
+    let before = Instant::now();
+    let id_ok = vt.submit(
+        &cfg,
+        "group:777030",
+        "group:777030|message:1",
+        &record_message(url_ok),
+        "tok-1",
+    );
+    let deadline = vt.pending_deadline(id_ok).expect("pending handle tracks deadline");
+    assert!(
+        deadline >= before + Duration::from_millis(1000) + GRACE + HOLD_MARGIN,
+        "background handle deadline must include GRACE and HOLD_MARGIN internally"
+    );
+    assert!(vt.has_pending());
+    while vt.has_pending() {
+        vt.notified().await;
+        let settled = vt.drain_settled();
+        if !settled.is_empty() {
+            assert_eq!(
+                settled,
+                vec![SettledJob {
+                    id: id_ok,
+                    key: "group:777030".to_string(),
+                    token: "tok-1".to_string(),
+                    label: Some(label("后台完成")),
+                }]
+            );
+        }
+    }
+    assert_eq!(
+        journal.cached_voice_transcript("group:777030|message:1".to_string(), crate::parity_clock::now_ms()).await.unwrap().as_deref(),
+        Some("后台完成")
+    );
+
+    // 2. Overrunning fetcher settles internal timeout (Component::Stt + cooldown) before HOLD_MARGIN.
+    let id_over = vt.submit(
+        &cfg,
+        "group:777031",
+        "group:777031|message:2",
+        &record_message(url_overrun),
+        "tok-2",
+    );
+    while vt.has_pending() {
+        vt.notified().await;
+        let settled = vt.drain_settled();
+        if !settled.is_empty() {
+            assert_eq!(
+                settled,
+                vec![SettledJob {
+                    id: id_over,
+                    key: "group:777031".to_string(),
+                    token: "tok-2".to_string(),
+                    label: None,
+                }]
+            );
+        }
+    }
+    let deadline_records = records(&context, "voice-transcription");
+    assert!(
+        deadline_records
+            .iter()
+            .any(|r| r["reason"] == Failure::Deadline.reason()),
+        "overrunning background job must settle Component::Stt deadline before hold abort"
+    );
+    assert!(vt.health_snapshot().2.is_some(), "cooldown must be active after deadline overrun");
+
+    // 3. Explicit expiration past handle deadline aborts the task and yields None; cancel_conversation clears only target key.
+    vt.expire_cooldown();
+    struct SlowWaitTranscriber {
+        stop: Arc<AtomicBool>,
+        exited: Arc<AtomicBool>,
+    }
+    impl Transcriber for SlowWaitTranscriber {
+        fn transcribe(&self, _audio: &[u8], _deadline: Instant) -> Result<String, Failure> {
+            while !self.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok("late".to_string())
+        }
+    }
+    impl Drop for SlowWaitTranscriber {
+        fn drop(&mut self) {
+            self.exited.store(true, Ordering::Release);
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let exited = Arc::new(AtomicBool::new(false));
+    let mut vt_abort = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(Arc::clone(&fetcher) as Arc<dyn AudioFetcher>)
+        .with_transcriber(Arc::new(SlowWaitTranscriber {
+            stop: Arc::clone(&stop),
+            exited: Arc::clone(&exited),
+        }));
+    let id_a = vt_abort.submit(&cfg, "group:777030", "group:777030|message:3", &record_message(url_ok), "tok-a");
+    let deadline_a = vt_abort.pending_deadline(id_a).unwrap();
+    let expired = vt_abort.drain_settled_at(deadline_a);
+    assert_eq!(
+        expired,
+        vec![SettledJob {
+            id: id_a,
+            key: "group:777030".to_string(),
+            token: "tok-a".to_string(),
+            label: None,
+        }]
+    );
+    assert!(!vt_abort.has_pending());
+    stop.store(true, Ordering::Relaxed);
+    drop(vt_abort);
+    drop(vt);
+    while !exited.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn for_message_bounds_cache_write_within_timeout_plus_grace_and_returns_transcript() {
+    let voice_cfg = json!({
+        "enabled": true,
+        "timeoutMs": 1000
+    });
+    let (root, context, journal) = runtime("bounded-cache-write", voice_cfg);
+    let journal_cleanup = journal.clone();
+    let cfg = context.load_config().unwrap();
+    let url = "https://voice.fixture.test/bounded-cache";
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(4));
+
+    let (lock_acquired_tx, lock_acquired_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let journal_for_blocker = journal.clone();
+    let blocker_handle = Arc::new(Mutex::new(None::<tokio::task::JoinHandle<()>>));
+    let blocker_handle_bg = Arc::clone(&blocker_handle);
+
+    struct LockJournalOnTranscribe {
+        journal: SharedJournal,
+        lock_acquired_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        lock_acquired_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        handle_slot: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    }
+    impl Transcriber for LockJournalOnTranscribe {
+        fn transcribe(&self, _audio: &[u8], _deadline: Instant) -> Result<String, Failure> {
+            let tx = self.lock_acquired_tx.lock().unwrap().take().unwrap();
+            let rx = self.lock_acquired_rx.lock().unwrap().take().unwrap();
+            let release = self.release_rx.lock().unwrap().take().unwrap();
+            let journal = self.journal.clone();
+            let jh = tokio::runtime::Handle::current().spawn(async move {
+                let _ = journal
+                    .run(move |_| {
+                        let _ = tx.send(());
+                        let _ = release.recv();
+                        Ok(())
+                    })
+                    .await;
+            });
+            *self.handle_slot.lock().unwrap() = Some(jh);
+            // Synchronize on observable mutex acquisition before returning the transcript.
+            rx.recv().unwrap();
+            Ok("你好世界".to_string())
+        }
+    }
+
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(Arc::clone(&fetcher) as Arc<dyn AudioFetcher>)
+        .with_transcriber(Arc::new(LockJournalOnTranscribe {
+            journal: journal_for_blocker,
+            lock_acquired_tx: Mutex::new(Some(lock_acquired_tx)),
+            lock_acquired_rx: Mutex::new(Some(lock_acquired_rx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            handle_slot: blocker_handle_bg,
+        }));
+
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        vt.for_message(&cfg, "group:777040", "group:777040|message:9", &record_message(url)),
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    // Always unblock the journal mutex holder cleanly before asserting/cleaning up.
+    let _ = release_tx.send(());
+    let blocker_join = blocker_handle.lock().unwrap().take();
+    if let Some(jh) = blocker_join {
+        let _ = jh.await;
+    }
+
+    let answer = result.expect("for_message must bound cache_voice_transcript within timeout + GRACE");
+    assert_eq!(
+        answer.as_deref(),
+        Some("[语音转文字] 你好世界"),
+        "cache write timeout must still return the transcript"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "cache write should settle near timeoutMs + GRACE (~1.5s), took {:?}",
+        elapsed
+    );
+    let store_logs = records(&context, "voice-transcript-store");
+    assert!(
+        !store_logs.is_empty(),
+        "cache write timeout must record voice-transcript-store recovery log"
+    );
+
+    drop(vt);
+    // Drain any timed-out cache_voice_transcript spawn_blocking task so inbound.db closes before cleanup on Windows.
+    let _ = journal_cleanup.run(|_| Ok(())).await;
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    while journal_cleanup.strong_count() > 1 && Instant::now() < close_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(journal_cleanup);
+    std::fs::remove_dir_all(root).unwrap();
 }

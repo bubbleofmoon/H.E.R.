@@ -193,7 +193,7 @@ fn invoke_local_endpoint(
             { "role": "user", "content": user_prompt },
         ]
     });
-    let payload = crate::evolution_ledger::scrub_console_value(raw_payload, secrets, redacted_cfg);
+    let payload = crate::model_view::scrub_console_value(raw_payload, secrets, redacted_cfg);
     let client = loopback_reqwest_client().map_err(str::to_string)?;
     let target_url = target.to_string();
     let parsed: Value = crate::harness::routes::block_on_shared(async move {
@@ -303,7 +303,7 @@ pub fn evaluate_corpus(
 
     let scrubbing = validated_endpoint
         .is_some()
-        .then(|| crate::evolution_ledger::scrubbing_context_from_root(runtime_root));
+        .then(|| crate::model_view::scrubbing_context_from_root(runtime_root));
 
     let mut stage_matrix = vec![vec![0.0f64; 3]; 3];
     for (stage_idx, stage_block) in ConversationBlock::ALL.iter().enumerate() {

@@ -1,4 +1,5 @@
-//! Inbound voice transcription (#170, #252): a member's QQ voice record becomes text the model reads, on this host only.
+//! Inbound voice transcription (#170, #252, #554): a member's QQ voice record becomes text the model reads, on this
+//! host only.
 //!
 //! A conversation opts in through `conversation.voiceTranscription` in the settings store (`true` / `false`),
 //! inheriting global `voiceTranscription.enabled` (default `false`) or legacy `voiceTranscription.conversations` in
@@ -14,19 +15,23 @@
 //! log keeps `[语音]`. Anything else (not opted in, no helper, a failure, the deadline, the pause after a helper
 //! failure, another transcription running) leaves `[语音]` and the message goes on.
 //!
-//! Each transcript is kept in `<data>/voice/transcripts.json` under its inbound key for a day, at most `KEEP_MAX`, so
-//! handling the same event again (a replay after a restart) never transcribes it twice. Audio bytes are never logged,
-//! stored or written outside the transfer folder; each failure records a fixed reason in the run record (component
-//! `stt`). The helper's absence or failure is told to the owner once per outage (`admin_alert::notify_notice`, key
-//! `voice-stt-down`; an outage notice the limiter refused is tried again on the next failure), and its recovery once
-//! (key `voice-stt-up`). QQ's own transcription (`fetch_ptt_text`) is never used for inbound voice.
+//! Each transcript is kept in `inbound.db`'s bounded `voice_transcript_cache` table (7 days / 1,000 rows, capped on
+//! write and pruned inside `inbound::prune` independently of `RAW_RETAIN_MS`) and mirrored to `inbound_events.transcript` while raw frames are
+//! retained, so handling the same event again (a replay after a restart) never transcribes it twice. Audio bytes are
+//! never logged, stored or written outside the transfer folder; each failure records a fixed reason in the run record
+//! (component `stt`). The helper's absence or failure is told to the owner once per outage
+//! (`OutageNotifier` / `admin_alert::notify_notice`, key `voice-stt-down`; an outage notice the limiter refused is tried
+//! again on the next failure), and its recovery once (key `voice-stt-up`). QQ's own transcription (`fetch_ptt_text`) is
+//! never used for inbound voice.
 
+use crate::inbound::SharedJournal;
 use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
-use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The label a transcript is shown with, in place of `VOICE_LABEL`.
@@ -42,18 +47,10 @@ const REPLY_MAX_BYTES: usize = 16 * 1024;
 /// After a helper failure or a missed deadline, no transcription starts for this long.
 const COOL: Duration = Duration::from_secs(60);
 /// How much longer than `timeoutMs` the caller waits for a transcription that overran its own deadline.
-pub(crate) const GRACE: Duration = Duration::from_millis(500);
-/// Margin above `timeoutMs + GRACE` before `reserved2::drain_stt` aborts an overrunning task,
-/// so `for_message`'s internal timeout settles (`Component::Stt` / cooldown / owner notice) first.
-pub(crate) const HOLD_MARGIN: Duration = Duration::from_millis(500);
-/// The kept transcripts (data area; not top level, so state backups never take it).
-const STORE: &str = "voice/transcripts.json";
-/// Serializes the writes of `STORE`. Never replaced or unlinked.
-const STORE_LOCK: &str = "locks/voice-transcripts.lock";
-const STORE_LOCK_WAIT: Duration = Duration::from_millis(250);
-/// How long a transcript is kept, and how many at most.
-pub(crate) const KEEP_MS: i64 = 24 * 60 * 60 * 1000;
-pub(crate) const KEEP_MAX: usize = 2000;
+const GRACE: Duration = Duration::from_millis(500);
+/// Margin above `timeoutMs + GRACE` before `VoiceTranscriber::drain_settled` aborts an overrunning background
+/// handle, so `for_message`'s internal timeout settles (`Component::Stt` / cooldown / owner notice) first.
+const HOLD_MARGIN: Duration = Duration::from_millis(500);
 /// Where the download's body and header files are written (`safe_fetch::fetch_voice`).
 const TRANSFER_DIR: &str = "voice/transfer";
 /// The owner notice keys (each one per minute, on the notice budget): an outage and its recovery have their own, so a
@@ -214,84 +211,119 @@ impl Failure {
     }
 }
 
+/// Inbound voice record download seam.
+pub(crate) trait AudioFetcher: Send + Sync {
+    fn fetch(&self, context: &RuntimeContext, url: &str, max_bytes: usize, budget: Duration) -> Result<Vec<u8>, Failure>;
+}
+
+/// Production fetcher: cleans `<data>/voice/transfer` leftovers and downloads via `safe_fetch::fetch_voice`.
+struct SafeAudioFetcher;
+
+impl AudioFetcher for SafeAudioFetcher {
+    fn fetch(&self, context: &RuntimeContext, url: &str, max_bytes: usize, budget: Duration) -> Result<Vec<u8>, Failure> {
+        let _ = transfer_folder(context)?;
+        crate::safe_fetch::fetch_voice(url, max_bytes, budget).map(|fetched| fetched.bytes).map_err(|_| Failure::Download)
+    }
+}
+
 /// The engine seam: the transcript of `audio` (SILK v3 bytes) before `deadline`.
-pub(crate) trait Transcriber {
+pub(crate) trait Transcriber: Send + Sync {
     fn transcribe(&self, audio: &[u8], deadline: Instant) -> Result<String, Failure>;
+}
+
+/// Owner outage/recovery notice seam.
+pub(crate) trait OutageNotifier: Send + Sync {
+    fn notify(&self, context: &RuntimeContext, cfg: &Value, text: &str, key: &str) -> bool;
+}
+
+/// Production notifier routed through `admin_alert::notify_notice`.
+struct AdminOutageNotifier;
+
+impl OutageNotifier for AdminOutageNotifier {
+    fn notify(&self, context: &RuntimeContext, cfg: &Value, text: &str, key: &str) -> bool {
+        crate::admin_alert::notify_notice(context, cfg, text, key)
+    }
 }
 
 /// The local helper over HTTP/1.1: `POST /v1/transcribe` with the record as `application/octet-stream`; it answers
 /// `200` with a `Content-Length` JSON object (at most `REPLY_MAX_BYTES`) whose string `text` is the transcript. Other
 /// members are ignored.
 pub(crate) struct HttpTranscriber {
-    url: String,
+    endpoint: crate::loopback_http::LoopbackEndpoint,
+    transport: Arc<dyn crate::loopback_http::Transport>,
 }
 
 impl HttpTranscriber {
     /// The helper at `origin`, which must be `http://<loopback IP literal>:<port>` with nothing after it
-    /// (`loopback_http::parse_loopback_origin`): member audio goes to this host only, and no name is resolved.
+    /// (`loopback_http::LoopbackEndpoint::parse`): member audio goes to this host only, and no name is resolved.
+    #[cfg(test)]
     pub(crate) fn new(origin: &str) -> Option<Self> {
-        let origin = crate::loopback_http::parse_loopback_origin(origin)?;
-        Some(Self { url: format!("{origin}{PATH}") })
+        Self::with_transport(origin, Arc::new(crate::loopback_http::TcpTransport))
+    }
+
+    pub(crate) fn with_transport(
+        origin: &str,
+        transport: Arc<dyn crate::loopback_http::Transport>,
+    ) -> Option<Self> {
+        let endpoint = crate::loopback_http::LoopbackEndpoint::parse(origin).ok()?;
+        Some(Self { endpoint, transport })
     }
 }
 
 impl Transcriber for HttpTranscriber {
     fn transcribe(&self, audio: &[u8], deadline: Instant) -> Result<String, Failure> {
         let left = crate::loopback_http::remaining_timeout(deadline).ok_or(Failure::TimedOut)?;
-        let client = crate::loopback_http::build_blocking_client(left, left).map_err(|_| Failure::Unreachable)?;
-        let mut resp = client
-            .post(&self.url)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(audio.to_vec())
-            .timeout(left)
-            .send()
-            .map_err(reqwest_failure)?;
-        if resp.status() != reqwest::StatusCode::OK {
+        let req = crate::loopback_http::HttpRequest {
+            method: "POST",
+            path: PATH,
+            headers: &[("Content-Type", "application/octet-stream")],
+            body: Some(audio),
+        };
+        let limits = crate::loopback_http::ResponseLimits::new(REPLY_MAX_BYTES);
+        let head = crate::loopback_http::transmit(
+            &*self.transport,
+            &self.endpoint,
+            &req,
+            crate::loopback_http::Deadlines::within(left, left),
+        )
+        .and_then(|pending| pending.read_head(limits.max_head_bytes))
+        .map_err(http_failure)?;
+        if head.status != 200 {
             return Err(Failure::Refused);
         }
-        if resp.headers().contains_key(reqwest::header::TRANSFER_ENCODING) {
+        if head.header("transfer-encoding").is_some() {
             return Err(Failure::InvalidReply);
         }
-        let length = resp
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<usize>().ok())
+        let length = head
+            .header("content-length")
+            .and_then(|s| s.parse::<usize>().ok())
             .filter(|len| *len <= REPLY_MAX_BYTES)
             .ok_or(Failure::InvalidReply)?;
-        let body = crate::loopback_http::read_bounded(&mut resp, length).map_err(|err| match err {
-            crate::loopback_http::ReadBoundedError::TooLarge => Failure::InvalidReply,
-            crate::loopback_http::ReadBoundedError::Io(error) => read_failure(error),
-        })?;
-        if body.len() != length {
+        let resp = head.read_body(limits).map_err(http_failure)?;
+        if resp.body.len() != length {
             return Err(Failure::InvalidReply);
         }
-        let value: Value = serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)?;
-        value.get("text").and_then(Value::as_str).map(str::to_string).ok_or(Failure::InvalidReply)
+        let value: Value = serde_json::from_slice(&resp.body).map_err(|_| Failure::InvalidReply)?;
+        value
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or(Failure::InvalidReply)
     }
 }
 
-fn reqwest_failure(error: reqwest::Error) -> Failure {
-    match crate::loopback_http::classify_reqwest(&error) {
-        crate::loopback_http::ReqwestClass::Timeout => Failure::TimedOut,
-        crate::loopback_http::ReqwestClass::Connect => Failure::Unreachable,
-        crate::loopback_http::ReqwestClass::Other => {
-            if error.is_redirect() {
-                Failure::Refused
-            } else if error.is_decode() {
-                Failure::InvalidReply
-            } else {
-                Failure::Unreachable
-            }
-        }
+fn http_failure(error: crate::loopback_http::HttpError) -> Failure {
+    if error.timed_out {
+        return Failure::TimedOut;
     }
-}
-
-fn read_failure(error: std::io::Error) -> Failure {
-    if crate::loopback_http::is_timeout_io(&error) {
-        Failure::TimedOut
-    } else {
-        Failure::InvalidReply
+    match error.kind {
+        crate::loopback_http::HttpErrorKind::Connect(_)
+        | crate::loopback_http::HttpErrorKind::Write
+        | crate::loopback_http::HttpErrorKind::InvalidRequest => Failure::Unreachable,
+        crate::loopback_http::HttpErrorKind::Read
+        | crate::loopback_http::HttpErrorKind::InvalidResponse
+        | crate::loopback_http::HttpErrorKind::BodyTooLarge
+        | crate::loopback_http::HttpErrorKind::Other => Failure::InvalidReply,
     }
 }
 
@@ -390,53 +422,6 @@ pub(crate) fn transfer_folder(context: &RuntimeContext) -> Result<PathBuf, Failu
     Ok(folder)
 }
 
-#[cfg(not(test))]
-fn download(context: &RuntimeContext, url: &str, max_bytes: usize, budget: Duration) -> Result<Vec<u8>, Failure> {
-    let _ = transfer_folder(context)?;
-    crate::safe_fetch::fetch_voice(url, max_bytes, budget).map(|fetched| fetched.bytes).map_err(|_| Failure::Download)
-}
-
-/// Unit tests' records by URL; no test downloads anything.
-#[cfg(test)]
-pub(crate) static DOWNLOAD_FIXTURES: Mutex<std::collections::BTreeMap<String, Vec<u8>>> =
-    Mutex::new(std::collections::BTreeMap::new());
-
-/// Unit tests' slow downloads by URL, and the budget each download was given.
-#[cfg(test)]
-pub(crate) static DOWNLOAD_DELAYS: Mutex<std::collections::BTreeMap<String, DownloadDelay>> =
-    Mutex::new(std::collections::BTreeMap::new());
-#[cfg(test)]
-pub(crate) static DOWNLOAD_BUDGETS: Mutex<std::collections::BTreeMap<String, Duration>> =
-    Mutex::new(std::collections::BTreeMap::new());
-
-/// How long a slow test download takes before it hands over its record.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) enum DownloadDelay {
-    /// Exactly the budget it was given: a download that uses up its share.
-    Share,
-    /// This long, whatever the budget: a download that overshoots (a host lookup is not capped by the budget).
-    Fixed(Duration),
-}
-
-#[cfg(test)]
-fn download(context: &RuntimeContext, url: &str, max_bytes: usize, budget: Duration) -> Result<Vec<u8>, Failure> {
-    DOWNLOAD_BUDGETS.lock().unwrap_or_else(|p| p.into_inner()).insert(url.to_string(), budget);
-    let delay = DOWNLOAD_DELAYS.lock().unwrap_or_else(|p| p.into_inner()).get(url).copied();
-    match delay {
-        Some(DownloadDelay::Share) => std::thread::sleep(budget),
-        Some(DownloadDelay::Fixed(fixed)) => std::thread::sleep(fixed),
-        None => {}
-    }
-    transfer_folder(context)?;
-    let bytes =
-        DOWNLOAD_FIXTURES.lock().unwrap_or_else(|p| p.into_inner()).get(url).cloned().ok_or(Failure::Download)?;
-    if bytes.len() > max_bytes {
-        return Err(Failure::Download);
-    }
-    Ok(bytes)
-}
-
 /// The part of an attempt of `total` the helper keeps for itself (`HELPER_RESERVE`, at most half).
 fn helper_share(total: Duration) -> Duration {
     HELPER_RESERVE.min(total / 2)
@@ -453,6 +438,7 @@ fn helper_has_time(deadline: Instant, now: Instant) -> bool {
 /// `clean`ed.
 pub(crate) fn transcribe_record(
     context: &RuntimeContext,
+    fetcher: &dyn AudioFetcher,
     url: &str,
     limits: Limits,
     engine: &dyn Transcriber,
@@ -461,7 +447,7 @@ pub(crate) fn transcribe_record(
     let total = remaining(deadline).ok_or(Failure::Deadline)?;
     let download_deadline = deadline.checked_sub(helper_share(total)).unwrap_or(deadline);
     let budget = remaining(download_deadline).ok_or(Failure::Deadline)?;
-    let audio = download(context, url, limits.max_bytes, budget)?;
+    let audio = fetcher.fetch(context, url, limits.max_bytes, budget)?;
     let packets = silk_packets(&audio).ok_or(Failure::Unsupported)?;
     // Every packet holds at least one 20 ms frame: more than 50 a second prove the record too long.
     if packets > limits.max_seconds.saturating_mul(50) {
@@ -474,74 +460,16 @@ pub(crate) fn transcribe_record(
     clean(&text).ok_or(Failure::Empty)
 }
 
-/// The transcript kept for `inbound_key`, when one younger than `KEEP_MS` is stored.
-pub(crate) fn cached(context: &RuntimeContext, inbound_key: &str, now: i64) -> Option<String> {
-    let text = context.read_optional_text(RuntimeArea::Data, STORE).ok().flatten()?;
-    let store: Value = serde_json::from_str(&text).ok()?;
-    let entry = store.get("entries")?.get(inbound_key)?;
-    let at = entry.get("at")?.as_i64()?;
-    if now.saturating_sub(at) >= KEEP_MS {
-        return None;
-    }
-    entry.get("text")?.as_str().map(str::to_string)
-}
-
-/// Keep `text` for `inbound_key`, dropping entries `KEEP_MS` old or older and, past `KEEP_MAX`, the oldest. An
-/// unreadable or invalid store is replaced. `STORE_LOCK` is a leaf gate: taken with no other lock held, waited for at
-/// most `STORE_LOCK_WAIT`, and nothing runs under it but this store's own read and atomic write.
-pub(crate) fn remember(context: &RuntimeContext, inbound_key: &str, text: &str, now: i64) -> Result<(), String> {
-    let deadline = Instant::now() + STORE_LOCK_WAIT;
-    let _gate = loop {
-        match context.open_locked_file(RuntimeArea::Data, STORE_LOCK) {
-            Ok(gate) => break gate,
-            Err(error) if error == "runtime file is already locked" && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    let old = context
-        .read_optional_text(RuntimeArea::Data, STORE)
-        .ok()
-        .flatten()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|store| store.get("entries").and_then(Value::as_object).cloned())
-        .unwrap_or_default();
-    let mut entries: Vec<(String, Value)> = vec![(inbound_key.to_string(), json!({"at": now, "text": text}))];
-    entries.extend(old.into_iter().filter(|(key, entry)| {
-        key != inbound_key
-            && entry.get("text").is_some_and(Value::is_string)
-            && entry.get("at").and_then(Value::as_i64).is_some_and(|at| now.saturating_sub(at) < KEEP_MS)
-    }));
-    // Newest first; the new entry stays first among equal times, so the cap never drops it.
-    entries.sort_by_key(|(_, entry)| std::cmp::Reverse(entry["at"].as_i64().unwrap_or(i64::MIN)));
-    entries.truncate(KEEP_MAX);
-    let store = json!({"v": 1, "entries": entries.into_iter().collect::<Map<String, Value>>()});
-    context.write_atomic(RuntimeArea::Data, STORE, store.to_string().as_bytes())
-}
-
 /// The helper's state for one runtime.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Health {
     /// The helper failed last (`Failure::helper_down`); an answer clears it.
     down: bool,
-    /// The owner heard of this outage: its notice was admitted (`tell_owner`). A refused notice is tried again on the
-    /// next helper failure.
+    /// The owner heard of this outage: its notice was admitted (`OutageNotifier::notify`). A refused notice is tried
+    /// again on the next helper failure.
     told: bool,
     /// No transcription starts before this.
     cool_until: Option<Instant>,
-}
-
-/// Per runtime root. This map and `running` are leaf locks: each is held for one map update only, never across I/O,
-/// an await or another lock.
-fn health() -> &'static Mutex<HashMap<PathBuf, Health>> {
-    static HEALTH: OnceLock<Mutex<HashMap<PathBuf, Health>>> = OnceLock::new();
-    HEALTH.get_or_init(Default::default)
-}
-
-fn running() -> &'static Mutex<HashSet<PathBuf>> {
-    static RUNNING: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    RUNNING.get_or_init(Default::default)
 }
 
 /// Whether a pause that ends at `until` still holds at `now`.
@@ -549,199 +477,493 @@ pub(crate) fn cooling(until: Option<Instant>, now: Instant) -> bool {
     until.is_some_and(|until| now < until)
 }
 
-/// The one transcription a runtime runs at a time; released when dropped.
-pub(crate) struct Running(PathBuf);
+/// Guard for the single active transcription slot of a `VoiceTranscriber`.
+pub(crate) struct RunningGuard(Arc<AtomicBool>);
 
-impl Running {
-    pub(crate) fn claim(root: &Path) -> Option<Self> {
-        running().lock().unwrap_or_else(|p| p.into_inner()).insert(root.to_path_buf()).then(|| Self(root.to_path_buf()))
+impl RunningGuard {
+    fn claim(slot: &Arc<AtomicBool>) -> Option<Self> {
+        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then(|| Self(Arc::clone(slot)))
     }
 }
 
-impl Drop for Running {
+impl Drop for RunningGuard {
     fn drop(&mut self) {
-        running().lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+        self.0.store(false, Ordering::Release);
     }
 }
 
-/// Tell the owner; whether the notice was admitted (`admin_alert::notify_notice`'s answer).
-#[cfg(not(test))]
-fn tell_owner(context: &RuntimeContext, cfg: &Value, text: &str, key: &str) -> bool {
-    crate::admin_alert::notify_notice(context, cfg, text, key)
+#[derive(Clone)]
+enum TranscriberBackend {
+    Http(Arc<dyn crate::loopback_http::Transport>),
+    #[cfg(test)]
+    Fixed(Arc<dyn Transcriber>),
 }
 
-/// Unit tests' record of the admitted owner notices: runtime root, key, text and the test clock's time.
-#[cfg(test)]
-pub(crate) static NOTICES: Mutex<Vec<(PathBuf, String, String, i64)>> = Mutex::new(Vec::new());
-
-/// Unit tests' notice clock by runtime root (milliseconds, 0 unless a test sets it).
-#[cfg(test)]
-pub(crate) static NOTICE_CLOCK: Mutex<std::collections::BTreeMap<PathBuf, i64>> = Mutex::new(std::collections::BTreeMap::new());
-
-/// The test stand-in for the notice limiter (`admin_alert`): a key is admitted once per 60 seconds of the root's test
-/// clock.
-#[cfg(test)]
-fn tell_owner(context: &RuntimeContext, _cfg: &Value, text: &str, key: &str) -> bool {
-    let root = context.runtime_root().to_path_buf();
-    let now = NOTICE_CLOCK.lock().unwrap_or_else(|p| p.into_inner()).get(&root).copied().unwrap_or(0);
-    let mut told = NOTICES.lock().unwrap_or_else(|p| p.into_inner());
-    if told.iter().any(|(r, k, _, at)| *r == root && k == key && now - at < 60_000) {
-        return false;
-    }
-    told.push((root, key.to_string(), text.to_string(), now));
-    true
-}
-
-/// Record a transcription's outcome: a run-record line for each failure; the helper's state; and the owner notices.
-/// The outage notice goes out on a helper failure until one is admitted (`Health::told`), so a refused one is tried
-/// again on the next failure; the recovery notice goes out only for an outage the owner heard of.
-fn settle(context: &RuntimeContext, cfg: &Value, outcome: Result<(), Failure>) {
-    let root = context.runtime_root().to_path_buf();
-    let (was_down, was_told, down, told) = {
-        let mut all = health().lock().unwrap_or_else(|p| p.into_inner());
-        let state = all.entry(root.clone()).or_default();
-        let (was_down, was_told) = (state.down, state.told);
-        match outcome {
-            Ok(()) | Err(Failure::Empty) => *state = Health::default(),
-            Err(failure) if failure.helper_down() => {
-                state.down = true;
-                state.cool_until = Some(Instant::now() + COOL);
-            }
-            Err(Failure::Deadline) => state.cool_until = Some(Instant::now() + COOL),
-            Err(_) => {}
-        }
-        (was_down, was_told, state.down, state.told)
-    };
-    if let Err(failure) = outcome {
-        let kind = if failure.skipped() { Outcome::Skipped } else { Outcome::Failed };
-        crate::recovery_log::record(context, Trigger::Turn, Component::Stt, "voice-transcription", kind, failure.reason());
-        if down && !was_down {
-            crate::recovery_log::record(
-                context,
-                Trigger::Turn,
-                Component::Stt,
-                "voice-transcription-unavailable",
-                Outcome::Failed,
-                failure.reason(),
-            );
-        }
-        if failure.helper_down() && !told {
-            let admitted = tell_owner(
-                context,
-                cfg,
-                &format!("语音转文字暂不可用：{}。语音消息先以「[语音]」交给对话，恢复后自动继续。", failure.owner_reason()),
-                DOWN_KEY,
-            );
-            if admitted {
-                // Only while the outage lasts: an answer that cleared it meanwhile leaves nothing to remember.
-                if let Some(state) = health().lock().unwrap_or_else(|p| p.into_inner()).get_mut(&root).filter(|state| state.down) {
-                    state.told = true;
-                }
-            }
-        }
-    }
-    if was_down && !down {
-        crate::recovery_log::record(
-            context,
-            Trigger::Turn,
-            Component::Stt,
-            "voice-transcription-recovered",
-            Outcome::Ok,
-            "the transcription helper answered again",
-        );
-        if was_told {
-            tell_owner(context, cfg, "语音转文字已恢复。", UP_KEY);
+impl TranscriberBackend {
+    fn resolve(&self, context: &RuntimeContext, cfg: &Value) -> Option<Arc<dyn Transcriber>> {
+        match self {
+            Self::Http(transport) => resolved_helper(context, cfg)
+                .as_deref()
+                .and_then(|origin| HttpTranscriber::with_transport(origin, Arc::clone(transport)))
+                .map(|engine| Arc::new(engine) as Arc<dyn Transcriber>),
+            #[cfg(test)]
+            Self::Fixed(engine) => Some(Arc::clone(engine)),
         }
     }
 }
 
-/// Result of synchronous preflight before deciding whether to offload transcription off the hub.
+/// Result of synchronous/cache preflight before deciding whether to offload transcription off the hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Preflight {
     NotApplicable,
     Cached(String),
-    Pending { timeout: Duration },
+    Pending,
 }
 
-/// Synchronous preflight before deciding whether to offload transcription off the hub:
-/// `NotApplicable` for non-opted-in conversations or non-voice messages, `Cached(label)` for a
-/// valid stored transcript, and `Pending { timeout }` when the record needs transcription.
-pub(crate) fn preflight(
-    context: &RuntimeContext,
-    cfg: &Value,
-    key: &str,
-    inbound_key: &str,
-    message: &Value,
-) -> Preflight {
-    if !is_opted_in(context, cfg, key) || record_url(message).is_none() {
-        return Preflight::NotApplicable;
+/// Result of one settled background transcription job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SettledJob {
+    pub(crate) id: u64,
+    pub(crate) key: String,
+    pub(crate) token: String,
+    pub(crate) label: Option<String>,
+}
+
+struct ActiveHandle {
+    key: String,
+    token: String,
+    deadline: Instant,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct VoiceCore {
+    context: RuntimeContext,
+    journal: SharedJournal,
+    fetcher: Arc<dyn AudioFetcher>,
+    backend: TranscriberBackend,
+    notifier: Arc<dyn OutageNotifier>,
+    /// Leaf lock protecting only this runtime's in-memory `Health` (`down`, `told`, `cool_until`).
+    /// Acquired strictly for brief state reads/updates; never held across `.await`, channel sends,
+    /// `OutageNotifier` calls, `SharedJournal` calls, or any other lock.
+    health: Mutex<Health>,
+    running: Arc<AtomicBool>,
+}
+
+impl VoiceCore {
+    async fn cached_label(&self, inbound_key: &str) -> Option<String> {
+        let key = inbound_key.to_string();
+        let now = crate::parity_clock::now_ms();
+        self.journal
+            .run(move |j| {
+                if let Some(text) = j.cached_voice_transcript(&key, now)? {
+                    let formatted = label(&text);
+                    let _ = j.set_voice_transcript(&key, &formatted);
+                    return Ok(Some(formatted));
+                }
+                j.voice_transcript(&key)
+            })
+            .await
+            .ok()
+            .flatten()
     }
-    if let Some(text) = cached(context, inbound_key, crate::parity_clock::now_ms()) {
-        return Preflight::Cached(label(&text));
+
+    /// Record a transcription's outcome: a run-record line for each failure; the helper's state; and the owner notices.
+    /// The outage notice goes out on a helper failure until one is admitted (`Health::told`), so a refused one is tried
+    /// again on the next failure; the recovery notice goes out only for an outage the owner heard of.
+    fn settle(&self, cfg: &Value, outcome: Result<(), Failure>) {
+        let (was_down, was_told, down, told) = {
+            let mut state = self.health.lock().unwrap_or_else(|p| p.into_inner());
+            let (was_down, was_told) = (state.down, state.told);
+            match outcome {
+                Ok(()) | Err(Failure::Empty) => *state = Health::default(),
+                Err(failure) if failure.helper_down() => {
+                    state.down = true;
+                    state.cool_until = Some(Instant::now() + COOL);
+                }
+                Err(Failure::Deadline) => state.cool_until = Some(Instant::now() + COOL),
+                Err(_) => {}
+            }
+            (was_down, was_told, state.down, state.told)
+        };
+        if let Err(failure) = outcome {
+            let kind = if failure.skipped() { Outcome::Skipped } else { Outcome::Failed };
+            crate::recovery_log::record(&self.context, Trigger::Turn, Component::Stt, "voice-transcription", kind, failure.reason());
+            if down && !was_down {
+                crate::recovery_log::record(
+                    &self.context,
+                    Trigger::Turn,
+                    Component::Stt,
+                    "voice-transcription-unavailable",
+                    Outcome::Failed,
+                    failure.reason(),
+                );
+            }
+            if failure.helper_down() && !told {
+                let admitted = self.notifier.notify(
+                    &self.context,
+                    cfg,
+                    &format!("语音转文字暂不可用：{}。语音消息先以「[语音]」交给对话，恢复后自动继续。", failure.owner_reason()),
+                    DOWN_KEY,
+                );
+                if admitted {
+                    // Only while the outage lasts: an answer that cleared it meanwhile leaves nothing to remember.
+                    let mut state = self.health.lock().unwrap_or_else(|p| p.into_inner());
+                    if state.down {
+                        state.told = true;
+                    }
+                }
+            }
+        }
+        if was_down && !down {
+            crate::recovery_log::record(
+                &self.context,
+                Trigger::Turn,
+                Component::Stt,
+                "voice-transcription-recovered",
+                Outcome::Ok,
+                "the transcription helper answered again",
+            );
+            if was_told {
+                self.notifier.notify(&self.context, cfg, "语音转文字已恢复。", UP_KEY);
+            }
+        }
     }
-    Preflight::Pending {
-        timeout: Settings::from_config(cfg).timeout,
+
+    async fn for_message(
+        &self,
+        cfg: &Value,
+        key: &str,
+        inbound_key: &str,
+        message: &Value,
+    ) -> Option<String> {
+        let settings = Settings::from_config(cfg);
+        if !is_opted_in(&self.context, cfg, key) {
+            return None;
+        }
+        let url = record_url(message)?;
+        if let Some(cached) = self.cached_label(inbound_key).await {
+            return Some(cached);
+        }
+        let Some(engine) = self.backend.resolve(&self.context, cfg) else {
+            self.settle(cfg, Err(Failure::NotConfigured));
+            return None;
+        };
+        let cool_until = self.health.lock().unwrap_or_else(|p| p.into_inner()).cool_until;
+        if cooling(cool_until, Instant::now()) {
+            self.settle(cfg, Err(Failure::Cooling));
+            return None;
+        }
+        let Some(permit) = RunningGuard::claim(&self.running) else {
+            self.settle(cfg, Err(Failure::Busy));
+            return None;
+        };
+        let deadline = Instant::now() + settings.timeout;
+        let overall_deadline = deadline + GRACE;
+        let task_context = self.context.clone();
+        let fetcher = Arc::clone(&self.fetcher);
+        let limits = settings.limits;
+        let task = tokio::task::spawn_blocking(move || -> Result<String, Failure> {
+            let _permit = permit;
+            transcribe_record(&task_context, &*fetcher, &url, limits, &*engine, deadline)
+        });
+        let outcome = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(overall_deadline),
+            task,
+        )
+        .await
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(Failure::Internal),
+            Err(_) => Err(Failure::Deadline),
+        };
+        if let Ok(ref text) = outcome {
+            let cache_budget = overall_deadline.saturating_duration_since(Instant::now());
+            let cache_stored = if cache_budget.is_zero() {
+                false
+            } else {
+                matches!(
+                    tokio::time::timeout(
+                        cache_budget,
+                        self.journal.cache_voice_transcript(
+                            inbound_key.to_string(),
+                            text.clone(),
+                            crate::parity_clock::now_ms(),
+                        ),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+            };
+            if !cache_stored {
+                crate::recovery_log::record(
+                    &self.context,
+                    Trigger::Turn,
+                    Component::Stt,
+                    "voice-transcript-store",
+                    Outcome::Failed,
+                    "the transcript could not be kept; a replay of this message transcribes it again",
+                );
+            }
+        }
+        self.settle(cfg, outcome.as_ref().map(|_| ()).map_err(|failure| *failure));
+        outcome.ok().map(|text| label(&text))
     }
 }
 
-/// `[语音转文字] <transcript>` for `message`'s voice record, or `None` to keep `[语音]`: the conversation `key` is not
-/// opted in, the message is not one voice record, or the transcription failed, was skipped or missed its deadline.
-/// A transcript kept for `inbound_key` is used without asking the helper. Waits at most `timeoutMs` plus `GRACE`; the
-/// blocking work runs on the blocking pool and keeps the runtime's one transcription slot until it ends.
-pub(crate) async fn for_message(
-    context: &RuntimeContext,
-    cfg: &Value,
-    key: &str,
-    inbound_key: &str,
-    message: &Value,
-) -> Option<String> {
-    let root = context.runtime_root().to_path_buf();
-    let settings = Settings::from_config(cfg);
-    if !is_opted_in(context, cfg, key) {
-        return None;
+/// Per-runtime inbound voice transcription coordinator owning its `AudioFetcher`, `Transcriber`,
+/// `OutageNotifier`, cooldown/health state, single-slot concurrency guard, and settled background handles.
+pub(crate) struct VoiceTranscriber {
+    core: Arc<VoiceCore>,
+    tx: tokio::sync::mpsc::UnboundedSender<SettledJob>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<SettledJob>,
+    notify: Arc<tokio::sync::Notify>,
+    seq: u64,
+    handles: HashMap<u64, ActiveHandle>,
+}
+
+impl Drop for VoiceTranscriber {
+    fn drop(&mut self) {
+        self.cancel_all();
     }
-    let url = record_url(message)?;
-    if let Some(text) = cached(context, inbound_key, crate::parity_clock::now_ms()) {
-        return Some(label(&text));
+}
+
+impl VoiceTranscriber {
+    pub(crate) fn new(context: RuntimeContext, journal: SharedJournal) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            core: Arc::new(VoiceCore {
+                context,
+                journal,
+                fetcher: Arc::new(SafeAudioFetcher),
+                backend: TranscriberBackend::Http(Arc::new(crate::loopback_http::TcpTransport)),
+                notifier: Arc::new(AdminOutageNotifier),
+                health: Mutex::new(Health::default()),
+                running: Arc::new(AtomicBool::new(false)),
+            }),
+            tx,
+            rx,
+            notify: Arc::new(tokio::sync::Notify::new()),
+            seq: 0,
+            handles: HashMap::new(),
+        }
     }
-    let Some(engine) = resolved_helper(context, cfg).as_deref().and_then(HttpTranscriber::new) else {
-        settle(context, cfg, Err(Failure::NotConfigured));
-        return None;
-    };
-    let cool_until = health().lock().unwrap_or_else(|p| p.into_inner()).get(&root).and_then(|state| state.cool_until);
-    if cooling(cool_until, Instant::now()) {
-        settle(context, cfg, Err(Failure::Cooling));
-        return None;
+
+    #[cfg(test)]
+    fn update_core(&mut self, f: impl FnOnce(&mut VoiceCore)) {
+        if let Some(core) = Arc::get_mut(&mut self.core) {
+            f(core);
+            return;
+        }
+        let mut cloned = VoiceCore {
+            context: self.core.context.clone(),
+            journal: self.core.journal.clone(),
+            fetcher: Arc::clone(&self.core.fetcher),
+            backend: self.core.backend.clone(),
+            notifier: Arc::clone(&self.core.notifier),
+            health: Mutex::new(*self.core.health.lock().unwrap_or_else(|p| p.into_inner())),
+            running: Arc::clone(&self.core.running),
+        };
+        f(&mut cloned);
+        self.core = Arc::new(cloned);
     }
-    let Some(permit) = Running::claim(&root) else {
-        settle(context, cfg, Err(Failure::Busy));
-        return None;
-    };
-    let deadline = Instant::now() + settings.timeout;
-    let (task_context, task_key, limits) = (context.clone(), inbound_key.to_string(), settings.limits);
-    let task = tokio::task::spawn_blocking(move || -> Result<(String, bool), Failure> {
-        let _permit = permit;
-        let text = transcribe_record(&task_context, &url, limits, &engine, deadline)?;
-        let kept = remember(&task_context, &task_key, &text, crate::parity_clock::now_ms()).is_ok();
-        Ok((text, kept))
-    });
-    let outcome = match tokio::time::timeout(settings.timeout + GRACE, task).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err(Failure::Internal),
-        Err(_) => Err(Failure::Deadline),
-    };
-    if matches!(outcome, Ok((_, false))) {
-        crate::recovery_log::record(
-            context,
-            Trigger::Turn,
-            Component::Stt,
-            "voice-transcript-store",
-            Outcome::Failed,
-            "the transcript could not be kept; a replay of this message transcribes it again",
+
+    #[cfg(test)]
+    pub(crate) fn with_fetcher(mut self, fetcher: Arc<dyn AudioFetcher>) -> Self {
+        self.update_core(|core| core.fetcher = fetcher);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_transcriber(mut self, transcriber: Arc<dyn Transcriber>) -> Self {
+        self.update_core(|core| core.backend = TranscriberBackend::Fixed(transcriber));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_transport(mut self, transport: Arc<dyn crate::loopback_http::Transport>) -> Self {
+        self.update_core(|core| core.backend = TranscriberBackend::Http(transport));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_notifier(mut self, notifier: Arc<dyn OutageNotifier>) -> Self {
+        self.update_core(|core| core.notifier = notifier);
+        self
+    }
+
+    /// Preflight before deciding whether to offload transcription off the hub:
+    /// `NotApplicable` for non-opted-in conversations or non-voice messages, `Cached(label)` for a
+    /// valid cached or journaled transcript, and `Pending` when the record needs background transcription.
+    pub(crate) async fn preflight(
+        &self,
+        cfg: &Value,
+        key: &str,
+        inbound_key: &str,
+        message: &Value,
+    ) -> Preflight {
+        if !is_opted_in(&self.core.context, cfg, key) || record_url(message).is_none() {
+            return Preflight::NotApplicable;
+        }
+        if let Some(cached) = self.core.cached_label(inbound_key).await {
+            return Preflight::Cached(cached);
+        }
+        Preflight::Pending
+    }
+
+    /// `[语音转文字] <transcript>` for `message`'s voice record, or `None` to keep `[语音]`.
+    pub(crate) async fn for_message(
+        &self,
+        cfg: &Value,
+        key: &str,
+        inbound_key: &str,
+        message: &Value,
+    ) -> Option<String> {
+        self.core.for_message(cfg, key, inbound_key, message).await
+    }
+
+    /// Spawn a settled background transcription job bounded by `timeoutMs + GRACE + HOLD_MARGIN`.
+    pub(crate) fn submit(
+        &mut self,
+        cfg: &Value,
+        key: &str,
+        inbound_key: &str,
+        message: &Value,
+        token: &str,
+    ) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        let id = self.seq;
+        let timeout = Settings::from_config(cfg).timeout;
+        let deadline = Instant::now() + timeout + GRACE + HOLD_MARGIN;
+        let core = Arc::clone(&self.core);
+        let tx = self.tx.clone();
+        let notify = Arc::clone(&self.notify);
+        let stt_cfg = cfg.clone();
+        let stt_key = key.to_string();
+        let stt_inbound = inbound_key.to_string();
+        let stt_msg = message.clone();
+        let stt_token = token.to_string();
+        let task = tokio::spawn(async move {
+            let label = core.for_message(&stt_cfg, &stt_key, &stt_inbound, &stt_msg).await;
+            let _ = tx.send(SettledJob {
+                id,
+                key: stt_key,
+                token: stt_token,
+                label,
+            });
+            notify.notify_one();
+        });
+        self.handles.insert(
+            id,
+            ActiveHandle {
+                key: key.to_string(),
+                token: token.to_string(),
+                deadline,
+                task,
+            },
         );
+        id
     }
-    settle(context, cfg, outcome.as_ref().map(|_| ()).map_err(|failure| *failure));
-    outcome.ok().map(|(text, _)| label(&text))
+
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.handles.is_empty()
+    }
+
+    pub(crate) async fn notified(&self) {
+        if let Some(earliest) = self.handles.values().map(|h| h.deadline).min() {
+            tokio::select! {
+                _ = self.notify.notified() => {}
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(earliest)) => {}
+            }
+        } else {
+            self.notify.notified().await;
+        }
+    }
+
+    pub(crate) fn drain_settled(&mut self) -> Vec<SettledJob> {
+        self.drain_settled_at(Instant::now())
+    }
+
+    fn drain_settled_at(&mut self, now: Instant) -> Vec<SettledJob> {
+        let mut settled = Vec::new();
+        while let Ok(done) = self.rx.try_recv() {
+            if self.handles.remove(&done.id).is_some() {
+                settled.push(done);
+            }
+        }
+        let expired: Vec<u64> = self
+            .handles
+            .iter()
+            .filter(|(_, handle)| now >= handle.deadline)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            if let Some(handle) = self.handles.remove(&id) {
+                handle.task.abort();
+                settled.push(SettledJob {
+                    id,
+                    key: handle.key,
+                    token: handle.token,
+                    label: None,
+                });
+            }
+        }
+        settled
+    }
+
+    pub(crate) fn cancel_conversation(&mut self, key: &str) {
+        let ids: Vec<u64> = self
+            .handles
+            .iter()
+            .filter(|(_, handle)| handle.key == key)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(handle) = self.handles.remove(&id) {
+                handle.task.abort();
+            }
+        }
+    }
+
+    pub(crate) fn cancel_all(&mut self) {
+        for (_, handle) in self.handles.drain() {
+            handle.task.abort();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_deadline(&self, id: u64) -> Option<Instant> {
+        self.handles.get(&id).map(|h| h.deadline)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn claim_running(&self) -> Option<RunningGuard> {
+        RunningGuard::claim(&self.core.running)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_cooldown(&self) {
+        self.core.health.lock().unwrap_or_else(|p| p.into_inner()).cool_until =
+            Instant::now().checked_sub(Duration::from_millis(1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn health_snapshot(&self) -> (bool, bool, Option<Instant>) {
+        let state = self.core.health.lock().unwrap_or_else(|p| p.into_inner());
+        (state.down, state.told, state.cool_until)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle_outcome(&self, cfg: &Value, outcome: Result<(), Failure>) {
+        self.core.settle(cfg, outcome);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_with(&self, cfg: &Value, text: &str, key: &str) -> bool {
+        self.core.notifier.notify(&self.core.context, cfg, text, key)
+    }
 }
 
 #[cfg(test)]

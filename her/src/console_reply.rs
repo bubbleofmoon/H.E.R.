@@ -1,77 +1,9 @@
 //! Reserved2 send timing. Uses the console's clock/state seam, never a model-side wait.
 use super::*;
+use crate::reply_timing::{first_typing_delay, urgent, QuietWindow, TimingRandom};
+use crate::wake_snapshot::{build_wake_snapshot_conv, note_receipts, through_of_conv};
 
 const MAX_REVISIONS: u64 = 3;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct QuietWindow {
-    pub median: i64,
-    pub min: i64,
-    pub max: i64,
-}
-
-impl QuietWindow {
-    pub(crate) fn configured(cfg: &Value, urgent: bool) -> Self {
-        let [min, median, max] = &crate::settings::reply::WINDOWS[if urgent { 1 } else { 0 }];
-        let window = Self { min: min.integer(cfg), median: median.integer(cfg), max: max.integer(cfg) };
-        if (window.min..=window.max).contains(&window.median) {
-            window
-        } else {
-            Self { min: min.integer(&Value::Null), median: median.integer(&Value::Null), max: max.integer(&Value::Null) }
-        }
-    }
-}
-
-pub(super) fn urgent(cfg: &Value, key: &str, conv: &Value) -> bool {
-    let latest = conv["recentMessages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rev()
-        .find(|m| m["isSelf"] != true && m["quietNeutral"] != true);
-    conv["lastReplyUrgent"] == true
-        || latest.is_some_and(|m| m["isOwner"] == true || m["atSelf"] == true)
-        || crate::config::owner_id(cfg).is_some_and(|id| id.matches_conversation(key))
-}
-
-/// xorshift64*, seeded with OS entropy in production and explicitly in seam tests.
-pub(crate) struct TimingRandom(u64);
-impl TimingRandom {
-    pub(crate) fn seeded(seed: u64) -> Self {
-        Self(seed.max(1))
-    }
-    fn uniform(&mut self) -> f64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        // Open interval, so Box-Muller never takes ln(0).
-        ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-    pub(crate) fn quiet(&mut self, window: QuietWindow) -> i64 {
-        let normal =
-            (-2.0 * self.uniform().ln()).sqrt() * (std::f64::consts::TAU * self.uniform()).cos();
-        (window.median as f64 * (0.5 * normal).exp())
-            .round()
-            .clamp(window.min as f64, window.max as f64) as i64
-    }
-    pub(crate) fn typing(&mut self, budget: i64) -> i64 {
-        (budget as f64 * (0.75 + self.uniform() * 0.5)).round() as i64
-    }
-}
-
-/// Deterministic pure reply-timing sample `(quiet_ms, typing_ms)` for offline `Dream-RSI` sweeps.
-pub(crate) fn sample_quiet_window_ms(
-    seed: u64,
-    window: QuietWindow,
-    typing_budget_ms: i64,
-) -> (i64, i64) {
-    let mut rng = TimingRandom::seeded(seed);
-    let quiet_ms = rng.quiet(window);
-    let typing_ms = rng.typing(typing_budget_ms);
-    (quiet_ms, typing_ms)
-}
 
 #[cfg(test)]
 thread_local! { pub(super) static TEST_SEED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }
@@ -178,7 +110,7 @@ fn revision(
             .collect();
         *fresh.unread_mut() = filtered;
         fresh.set_field("recentMessages", json!([]));
-        let packet = agent::build_wake_snapshot_conv(context, cfg, key, &fresh)
+        let packet = build_wake_snapshot_conv(context, cfg, key, &fresh)
             .unwrap_or_else(|| json!({"messages":[],"partial":true}));
         let messages = packet["messages"].as_array().cloned().unwrap_or_default();
         let next = messages
@@ -212,8 +144,8 @@ pub(super) fn publish_revision(
     let unread = conv.unread_values();
     let messages = packet["newMessages"].as_array().cloned().unwrap_or_default();
     let conv_val = conv.to_value();
-    agent::note_receipts(context, key, &conv_val, &unread, &messages);
-    packet["readThroughSeq"] = json!(agent::through_of_conv(context, key, &conv));
+    note_receipts(context, key, &conv_val, &unread, &messages);
+    packet["readThroughSeq"] = json!(through_of_conv(context, key, &conv));
     Ok(())
 }
 
@@ -257,7 +189,7 @@ pub(super) fn hold(
     let typing_budget = if !crate::settings::send::FIRST_ENABLED.switch(cfg) {
         0
     } else {
-        rng.typing(agent::first_typing_delay(cfg, text))
+        rng.typing(first_typing_delay(cfg, text))
     };
     let start = if !crate::settings::send::FILL_TYPING.switch(cfg) {
         now_ms()

@@ -4,7 +4,7 @@
 
 use super::{read_optional_json_at, validate_eval_root};
 use crate::memory::open_sqlite_read_only;
-use crate::console::{first_typing_delay, sample_quiet_window_ms, QuietWindow, TimingRandom};
+use crate::reply_timing::{first_typing_delay, sample_quiet_window_ms, QuietWindow, TimingRandom};
 use crate::live_bridge::{decide, plain_text, wake_cfg_of, Event, Triggers};
 use crate::wake::{Outcome, WakeCfg, WakeConfig, WakeScheduler};
 use her_memory::{recall_with_config, MemoryStore, RecallConfig};

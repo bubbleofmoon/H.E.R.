@@ -2,8 +2,9 @@
 //! Component::Tts run-record serialization, and per-conversation opt-in.
 
 use super::*;
-use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn valid_pcm_wav(duration_half_secs: usize) -> Vec<u8> {
@@ -49,63 +50,6 @@ fn runtime(label: &str) -> (PathBuf, RuntimeContext) {
     (root, context)
 }
 
-#[derive(Clone, Debug)]
-struct CapturedRequest {
-    line: String,
-    body: Value,
-}
-
-struct FakeTtsServer {
-    origin: String,
-    requests: Arc<Mutex<Vec<CapturedRequest>>>,
-}
-
-fn spawn_fake_tts(reply: Option<Vec<u8>>) -> FakeTtsServer {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let seen = requests.clone();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let mut data = Vec::new();
-            let mut buf = [0u8; 4096];
-            let captured = loop {
-                if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&data[..end]).to_string();
-                    let length = head
-                        .split("\r\n")
-                        .skip(1)
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
-                        })
-                        .unwrap_or(0);
-                    if data.len() >= end + 4 + length {
-                        let line = head.split("\r\n").next().unwrap_or("").to_string();
-                        let body = serde_json::from_slice(&data[end + 4..end + 4 + length]).unwrap_or(Value::Null);
-                        break CapturedRequest { line, body };
-                    }
-                }
-                match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => break CapturedRequest { line: String::new(), body: Value::Null },
-                    Ok(n) => data.extend_from_slice(&buf[..n]),
-                }
-            };
-            seen.lock().unwrap().push(captured);
-            match &reply {
-                Some(bytes) => {
-                    let _ = stream.write_all(bytes);
-                }
-                None => held.push(stream),
-            }
-        }
-    });
-    FakeTtsServer { origin, requests }
-}
-
 fn http_wav_reply(wav: &[u8]) -> Vec<u8> {
     let mut reply = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -139,8 +83,15 @@ fn gpt_sovits_client_refuses_non_loopback_endpoints() {
 #[test]
 fn gpt_sovits_client_posts_payload_and_validates_wav_response_and_failures() {
     let wav = valid_pcm_wav(1);
-    let server = spawn_fake_tts(Some(http_wav_reply(&wav)));
-    let client = GptSoVitsClient::new(&server.origin, 1_048_576).unwrap();
+    let ok_transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(http_wav_reply(&wav)),
+    )]));
+    let client = GptSoVitsClient::with_transport(
+        "http://127.0.0.1:9880",
+        1_048_576,
+        Arc::clone(&ok_transport) as Arc<dyn crate::loopback_http::Transport>,
+    )
+    .unwrap();
     let req = SynthesizeRequest {
         text: "你好世界".into(),
         text_lang: "auto".into(),
@@ -150,11 +101,12 @@ fn gpt_sovits_client_posts_payload_and_validates_wav_response_and_failures() {
     };
     let got = client.synthesize(&req, Instant::now() + Duration::from_secs(5)).unwrap();
     assert_eq!(got, wav);
-    let captured = server.requests.lock().unwrap().clone();
-    assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].line, "POST /tts HTTP/1.1");
+    let sent = &ok_transport.written_requests()[0];
+    let (head, body_str) = sent.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("POST /tts HTTP/1.1\r\n"));
+    let captured_body: Value = serde_json::from_str(body_str).unwrap();
     assert_eq!(
-        captured[0].body,
+        captured_body,
         json!({
             "text": "你好世界",
             "text_lang": "auto",
@@ -166,37 +118,89 @@ fn gpt_sovits_client_posts_payload_and_validates_wav_response_and_failures() {
         })
     );
 
+    let call = |step: Step, max_bytes: usize, timeout: Duration| {
+        let transport = Arc::new(MemoryTransport::new(vec![step]));
+        GptSoVitsClient::with_transport("http://127.0.0.1:9880", max_bytes, transport)
+            .unwrap()
+            .synthesize(&req, Instant::now() + timeout)
+    };
+
     // 500 -> Refused
-    let err_500 = spawn_fake_tts(Some(b"HTTP/1.1 500 Err\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec()));
     assert_eq!(
-        GptSoVitsClient::new(&err_500.origin, 1_048_576).unwrap().synthesize(&req, Instant::now() + Duration::from_secs(5)),
+        call(
+            Step::Stream(ScriptedStreamConfig::reply_bytes(
+                b"HTTP/1.1 500 Err\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec(),
+            )),
+            1_048_576,
+            Duration::from_secs(5),
+        ),
+        Err(TtsFailure::Refused)
+    );
+
+    // 302 redirect -> Refused (no redirect follow)
+    assert_eq!(
+        call(
+            Step::Stream(ScriptedStreamConfig::reply_bytes(
+                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9880/next\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            )),
+            1_048_576,
+            Duration::from_secs(5),
+        ),
         Err(TtsFailure::Refused)
     );
 
     // Non-RIFF/WAVE body -> InvalidReply
-    let bad_wav = spawn_fake_tts(Some(http_wav_reply(b"not a wav clip")));
     assert_eq!(
-        GptSoVitsClient::new(&bad_wav.origin, 1_048_576).unwrap().synthesize(&req, Instant::now() + Duration::from_secs(5)),
+        call(
+            Step::Stream(ScriptedStreamConfig::reply_bytes(http_wav_reply(b"not a wav clip"))),
+            1_048_576,
+            Duration::from_secs(5),
+        ),
         Err(TtsFailure::InvalidReply)
     );
 
-    // Body exceeding max_bytes -> TooLarge
-    let too_big = spawn_fake_tts(Some(http_wav_reply(&wav)));
+    // Body exceeding max_bytes -> TooLarge (both declared Content-Length and chunked/unbounded)
     assert_eq!(
-        GptSoVitsClient::new(&too_big.origin, wav.len() - 1).unwrap().synthesize(&req, Instant::now() + Duration::from_secs(5)),
+        call(
+            Step::Stream(ScriptedStreamConfig::reply_bytes(http_wav_reply(&wav))),
+            wav.len() - 1,
+            Duration::from_secs(5),
+        ),
+        Err(TtsFailure::TooLarge)
+    );
+    assert_eq!(
+        call(
+            Step::Stream(ScriptedStreamConfig::reply_bytes(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nRIFF0000WAVEexcess".to_vec(),
+            )),
+            12,
+            Duration::from_secs(5),
+        ),
         Err(TtsFailure::TooLarge)
     );
 
     // Timeout -> TimedOut
-    let silent = spawn_fake_tts(None);
     assert_eq!(
-        GptSoVitsClient::new(&silent.origin, 1_048_576).unwrap().synthesize(&req, Instant::now() + Duration::from_millis(250)),
+        call(
+            Step::Stream(ScriptedStreamConfig {
+                write_plan: Vec::new(),
+                read_plan: VecDeque::from([Ok(b"HTTP/1.1 200 OK\r\n".to_vec())]),
+                delay_per_read: Duration::from_millis(120),
+                delay_per_write: Duration::ZERO,
+            }),
+            1_048_576,
+            Duration::from_millis(80),
+        ),
         Err(TtsFailure::TimedOut)
     );
 
-    // Closed port -> Unreachable
+    // Connect refused -> Unreachable
     assert_eq!(
-        GptSoVitsClient::new("http://127.0.0.1:1", 1_048_576).unwrap().synthesize(&req, Instant::now() + Duration::from_secs(5)),
+        call(
+            Step::ConnectError(std::io::ErrorKind::ConnectionRefused, "refused"),
+            1_048_576,
+            Duration::from_secs(5),
+        ),
         Err(TtsFailure::Unreachable)
     );
 }

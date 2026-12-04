@@ -3088,7 +3088,7 @@ fn t249_e2e_voice_helper_failure_falls_back_and_replay_uses_persisted_transcript
     );
     assert_eq!(status, 200, "{body}");
 
-    // First voice message transcribes, settles, and persists in data/voice/transcripts.json.
+    // First voice message transcribes, settles, and persists in inbound.db (voice_transcript_cache + inbound_events.transcript).
     rig.push(group_event(
         24920,
         1001,
@@ -3140,7 +3140,7 @@ fn t249_e2e_voice_helper_failure_falls_back_and_replay_uses_persisted_transcript
     }));
 
     // Stop candidate, mark 24920 back to `received` to simulate a pre-settlement restart replay,
-    // keep helper failing, and restart candidate: replay must use transcripts.json without calling helper.
+    // keep helper failing, and restart candidate: replay must use cached transcript without calling helper.
     if let Some(mut c) = rig.candidate.take() {
         let _ = c.kill();
         let _ = c.wait();
@@ -3171,7 +3171,7 @@ fn t249_e2e_voice_helper_failure_falls_back_and_replay_uses_persisted_transcript
 }
 
 #[test]
-fn t541_e2e_replay_reuses_journal_transcript_after_transcripts_json_deleted() {
+fn t541_e2e_replay_reuses_journal_transcript_after_cache_eviction() {
     let stt = start_t249_stt("库内持久转写文本");
     let mut rig = Rig::new(
         "t541-e2e-journal-replay",
@@ -3230,12 +3230,17 @@ fn t541_e2e_replay_reuses_journal_transcript_after_transcripts_json_deleted() {
         let _ = c.wait();
     }
     stt.fail.store(true, Ordering::SeqCst);
-    let transcripts_file = rig.root.join("data/voice/transcripts.json");
-    if transcripts_file.exists() {
-        fs::remove_file(&transcripts_file).unwrap();
-    }
+    assert!(!rig.root.join("data/voice/transcripts.json").exists());
+    assert!(!rig.root.join("data/locks/voice-transcripts.lock").exists());
     {
         let db = rusqlite::Connection::open(rig.root.join("data/inbound.db")).unwrap();
+        let evicted = db
+            .execute("DELETE FROM voice_transcript_cache", [])
+            .unwrap();
+        assert!(
+            evicted >= 1,
+            "expected voice_transcript_cache row before eviction"
+        );
         let changed = db
             .execute(
                 "UPDATE inbound_events SET stage = 'received' WHERE event_key = ?1",
@@ -3251,7 +3256,7 @@ fn t541_e2e_replay_reuses_journal_transcript_after_transcripts_json_deleted() {
     assert_eq!(
         body_of(&prompts[1].text),
         "tester：[语音转文字] 库内持久转写文本",
-        "replayed voice event must reuse persisted journal transcript without transcripts.json"
+        "replayed voice event must reuse persisted journal transcript after voice_transcript_cache eviction"
     );
     assert_eq!(
         stt.calls.load(Ordering::SeqCst),

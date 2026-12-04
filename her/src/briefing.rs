@@ -412,7 +412,7 @@ impl WakeSnapshot for InMemoryWakeSnapshot<'_> {
                     .map_err(|(_, e)| e)?
                     .conversation(key)
                     .unwrap_or_default();
-                Ok(crate::console::build_wake_snapshot_conv(
+                Ok(crate::wake_snapshot::build_wake_snapshot_conv(
                     context, cfg, key, &conv,
                 ))
             }
@@ -443,7 +443,7 @@ impl WakeSnapshot for PreviewWakeSnapshot<'_> {
                 &owned
             }
         };
-        Ok(crate::console::build_wake_snapshot_conv(
+        Ok(crate::wake_snapshot::build_wake_snapshot_conv(
             self.context,
             self.cfg,
             key,

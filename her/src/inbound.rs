@@ -28,11 +28,14 @@ const DAY_MS: i64 = 86_400_000;
 ///   这两类合计最多保留 `RETAIN_MAX_FINISHED_ROWS` 行，超出部分从最旧的开始删。
 /// - `interrupted` 事件（等待管理员查看）：30 天后删除。
 /// - 已 `recovered` 的缺口：7 天后删除；其余状态的缺口永久保留。
+/// - `voice_transcript_cache`：独立于 `RAW_RETAIN_MS`，保留 7 天且最多 1,000 条。
 pub const RAW_RETAIN_MS: i64 = DAY_MS;
 pub const FINISHED_RETAIN_MS: i64 = 7 * DAY_MS;
 pub const INTERRUPTED_RETAIN_MS: i64 = 30 * DAY_MS;
 pub const RECOVERED_GAP_RETAIN_MS: i64 = 7 * DAY_MS;
 pub const RETAIN_MAX_FINISHED_ROWS: i64 = 50_000;
+pub const VOICE_CACHE_RETAIN_MS: i64 = 7 * DAY_MS;
+pub const VOICE_CACHE_MAX_ROWS: usize = 1_000;
 /// 未解决缺口的重试策略：每次失败后等待 `60s * 2^(次数-1)`（上限 6 小时）才会再试，
 /// 累计 `MAX_GAP_ATTEMPTS` 次后不再自动重试。缺口本身永不因此被清除或改为已恢复。
 pub const GAP_BACKOFF_BASE_MS: i64 = 60_000;
@@ -79,6 +82,13 @@ CREATE TABLE IF NOT EXISTS inbound_meta (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS voice_transcript_cache (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    cache_key TEXT NOT NULL UNIQUE,
+    transcript TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS voice_transcript_cache_age ON voice_transcript_cache(updated_ms, seq);
 ";
 
 fn db_err(error: rusqlite::Error) -> String {
@@ -122,6 +132,11 @@ impl SharedJournal {
         .map_err(|e| format!("入站数据库任务失败：{e}"))?
     }
 
+    #[cfg(test)]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
     pub async fn record_received(&self, event_key: String, conversation: String, raw: String, now: i64) -> Result<Receipt, String> {
         self.run(move |j| j.record_received(&event_key, &conversation, &raw, now)).await
     }
@@ -150,12 +165,17 @@ impl SharedJournal {
         self.run(|j| j.replayable()).await
     }
 
-    pub async fn voice_transcript(&self, event_key: String) -> Result<Option<String>, String> {
-        self.run(move |j| j.voice_transcript(&event_key)).await
-    }
-
     pub async fn set_voice_transcript(&self, event_key: String, transcript: String) -> Result<(), String> {
         self.run(move |j| j.set_voice_transcript(&event_key, &transcript)).await
+    }
+
+    #[cfg(test)]
+    pub async fn cached_voice_transcript(&self, cache_key: String, now: i64) -> Result<Option<String>, String> {
+        self.run(move |j| j.cached_voice_transcript(&cache_key, now)).await
+    }
+
+    pub async fn cache_voice_transcript(&self, cache_key: String, transcript: String, now: i64) -> Result<(), String> {
+        self.run(move |j| j.cache_voice_transcript(&cache_key, &transcript, now)).await
     }
 }
 
@@ -627,6 +647,40 @@ impl Journal {
         Ok(())
     }
 
+    pub fn cached_voice_transcript(&self, cache_key: &str, now: i64) -> Result<Option<String>, String> {
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT transcript, updated_ms FROM voice_transcript_cache WHERE cache_key = ?1",
+                params![cache_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(row.and_then(|(transcript, updated_ms)| {
+            (now.saturating_sub(updated_ms) < VOICE_CACHE_RETAIN_MS).then_some(transcript)
+        }))
+    }
+
+    pub fn cache_voice_transcript(&self, cache_key: &str, transcript: &str, now: i64) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO voice_transcript_cache (cache_key, transcript, updated_ms)
+             VALUES (?1, ?2, ?3)",
+            params![cache_key, transcript, now],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM voice_transcript_cache WHERE seq IN (
+               SELECT seq FROM voice_transcript_cache
+               ORDER BY updated_ms DESC, seq DESC LIMIT -1 OFFSET ?1)",
+            params![VOICE_CACHE_MAX_ROWS as i64],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
     /// Rows of one conversation after `after_seq`, oldest first: (seq, stage, received_ms, raw).
     pub fn conversation_events(&self, conversation: &str, after_seq: i64, limit: usize) -> Result<Vec<(i64, String, i64, String)>, String> {
         let mut stmt = self.conn.prepare("SELECT seq, stage, received_ms, raw FROM inbound_events
@@ -862,6 +916,18 @@ impl Journal {
                 params![now - RECOVERED_GAP_RETAIN_MS],
             )
             .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM voice_transcript_cache WHERE updated_ms <= ?1",
+            params![now - VOICE_CACHE_RETAIN_MS],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM voice_transcript_cache WHERE seq IN (
+               SELECT seq FROM voice_transcript_cache
+               ORDER BY updated_ms DESC, seq DESC LIMIT -1 OFFSET ?1)",
+            params![VOICE_CACHE_MAX_ROWS as i64],
+        )
+        .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok((events, blanked, gaps))
     }
@@ -2056,5 +2122,146 @@ mod tests {
 
         drop(journal);
         Journal::open_at(&dir.db()).expect("reopening migrated inbound_events is idempotent");
+    }
+
+    #[test]
+    fn voice_transcript_cache_survives_raw_prune_and_prunes_by_age_and_count() {
+        let dir = TempDb::new("voice-cache");
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        let has_table: bool = journal
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'voice_transcript_cache')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(has_table, "inbound.db must define voice_transcript_cache table");
+
+        let now = 20 * DAY_MS;
+        let mid = now - 3 * DAY_MS;
+        let k_mid = event_key("group:1", "message", Some("cache-mid"), "");
+        journal.record_received(&k_mid, "group:1", "raw-mid", mid).unwrap();
+        journal.set_voice_transcript(&k_mid, "[语音转文字] 短期").unwrap();
+        journal.mark_handled(std::slice::from_ref(&k_mid), now).unwrap();
+        journal
+            .conn
+            .execute(
+                "UPDATE inbound_events SET updated_ms = ?1 WHERE event_key = ?2",
+                params![mid, k_mid],
+            )
+            .unwrap();
+
+        journal.cache_voice_transcript(&k_mid, "三天缓存", mid).unwrap();
+        journal
+            .cache_voice_transcript("k-exact-7d", "刚好七天", now - VOICE_CACHE_RETAIN_MS)
+            .unwrap();
+        journal
+            .cache_voice_transcript("k-young-7d", "差一毫秒", now - VOICE_CACHE_RETAIN_MS + 1)
+            .unwrap();
+
+        // Reading at `now` already ignores entries >= VOICE_CACHE_RETAIN_MS old.
+        assert_eq!(journal.cached_voice_transcript("k-exact-7d", now).unwrap(), None);
+        assert_eq!(
+            journal.cached_voice_transcript("k-young-7d", now).unwrap().as_deref(),
+            Some("差一毫秒")
+        );
+
+        let (_, blanked, _) = journal.prune(now).unwrap();
+        assert_eq!(blanked, 1);
+        assert_eq!(
+            journal.voice_transcript(&k_mid).unwrap(),
+            None,
+            "24h raw prune clears inbound_events.transcript"
+        );
+        assert_eq!(
+            journal.cached_voice_transcript(&k_mid, now).unwrap().as_deref(),
+            Some("三天缓存"),
+            "voice_transcript_cache survives past 24h RAW_RETAIN_MS prune"
+        );
+        let exact_exists: bool = journal
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM voice_transcript_cache WHERE cache_key = 'k-exact-7d')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!exact_exists, "7-day-old cache entry must be deleted by prune");
+        assert_eq!(
+            journal.cached_voice_transcript("k-young-7d", now).unwrap().as_deref(),
+            Some("差一毫秒")
+        );
+
+        // Overwrite works and count prune caps at VOICE_CACHE_MAX_ROWS, keeping newest (and newest seq on ties).
+        journal.cache_voice_transcript(&k_mid, "覆盖新值", now).unwrap();
+        assert_eq!(
+            journal.cached_voice_transcript(&k_mid, now).unwrap().as_deref(),
+            Some("覆盖新值")
+        );
+        journal.conn.execute("DELETE FROM voice_transcript_cache", []).unwrap();
+        for index in 0..VOICE_CACHE_MAX_ROWS {
+            journal
+                .cache_voice_transcript(&format!("k-{index}"), "x", now - 5_000 + index as i64)
+                .unwrap();
+        }
+        journal.cache_voice_transcript("k-tie", "最近写入", now - 5_000).unwrap();
+        journal.prune(now).unwrap();
+        let count: i64 = journal
+            .conn
+            .query_row("SELECT COUNT(*) FROM voice_transcript_cache", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, VOICE_CACHE_MAX_ROWS as i64, "prune must cap voice_transcript_cache at 1000 rows");
+        assert_eq!(
+            journal.cached_voice_transcript("k-0", now).unwrap(),
+            None,
+            "oldest entry must be pruned first"
+        );
+        assert_eq!(
+            journal.cached_voice_transcript("k-1", now).unwrap().as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            journal.cached_voice_transcript("k-tie", now).unwrap().as_deref(),
+            Some("最近写入"),
+            "newest seq at oldest timestamp survives count cap"
+        );
+    }
+
+    #[test]
+    fn voice_cache_enforces_max_rows_cap_immediately_on_insert() {
+        let dir = TempDb::new("voice-cache-cap-on-insert");
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        let now = 50 * DAY_MS;
+
+        for index in 0..VOICE_CACHE_MAX_ROWS {
+            journal
+                .cache_voice_transcript(&format!("row-{index}"), "v", now - 5_000 + index as i64)
+                .unwrap();
+        }
+        journal
+            .cache_voice_transcript("row-newest", "newest", now)
+            .unwrap();
+
+        // Without calling prune(), row count must already be capped at VOICE_CACHE_MAX_ROWS.
+        let count: i64 = journal
+            .conn
+            .query_row("SELECT COUNT(*) FROM voice_transcript_cache", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            count, VOICE_CACHE_MAX_ROWS as i64,
+            "cache_voice_transcript must enforce VOICE_CACHE_MAX_ROWS inside the write transaction"
+        );
+        assert_eq!(
+            journal.cached_voice_transcript("row-0", now).unwrap(),
+            None,
+            "oldest row must be evicted immediately on insert"
+        );
+        assert_eq!(
+            journal.cached_voice_transcript("row-newest", now).unwrap().as_deref(),
+            Some("newest")
+        );
     }
 }

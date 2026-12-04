@@ -1186,25 +1186,78 @@ pub fn protect_pre_restore(path: &Path, check: Check<'_>) -> Result<(), String> 
     pin.write_all(until.to_string().as_bytes()).and_then(|_| pin.sync_all()).map_err(|e| e.to_string())
 }
 
-/// Validate the optional conversation database and every sidecar SQLite may open.
-/// ReadOptionalFile preserves runtimes that have never opened the harness.
-pub(crate) fn conversation_db_path(context: &RuntimeContext) -> Result<PathBuf, String> {
+fn optional_sqlite_path(
+    context: &RuntimeContext,
+    name: &str,
+    unavailable_msg: &str,
+) -> Result<PathBuf, String> {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         context
             .resolve_path(
                 RuntimeArea::Data,
-                &format!("conversations.db{suffix}"),
+                &format!("{name}{suffix}"),
                 PathIntent::ReadOptionalFile,
             )
-            .map_err(|_| "selected conversation database is unavailable")?;
+            .map_err(|_| unavailable_msg)?;
     }
     context
-        .resolve_path(
-            RuntimeArea::Data,
-            "conversations.db",
-            PathIntent::ReadOptionalFile,
-        )
+        .resolve_path(RuntimeArea::Data, name, PathIntent::ReadOptionalFile)
         .map_err(str::to_owned)
+}
+
+/// Validate the optional conversation database and every sidecar SQLite may open.
+/// ReadOptionalFile preserves runtimes that have never opened the harness.
+pub(crate) fn conversation_db_path(context: &RuntimeContext) -> Result<PathBuf, String> {
+    optional_sqlite_path(
+        context,
+        "conversations.db",
+        "selected conversation database is unavailable",
+    )
+}
+
+fn check_optional_single_link(path: &Path, unavailable_msg: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if crate::guarded_file::is_link(&meta) || !meta.is_file() {
+                return Err(unavailable_msg.to_string());
+            }
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            let file = options
+                .open(path)
+                .map_err(|_| unavailable_msg.to_string())?;
+            if crate::guarded_file::file_link_count(&file).ok() != Some(1) {
+                return Err(unavailable_msg.to_string());
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(unavailable_msg.to_string()),
+    }
+}
+
+/// Validate the optional evolution database and every sidecar SQLite may open,
+/// including single-link checks matching `evolution_store::validate_db_and_sidecars`.
+/// ReadOptionalFile preserves runtimes that have never created evolution state.
+pub(crate) fn evolution_db_path(context: &RuntimeContext) -> Result<PathBuf, String> {
+    let unavailable = "selected evolution database is unavailable";
+    let db_path = optional_sqlite_path(context, "evolution.db", unavailable)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let candidate = context
+            .resolve_path(
+                RuntimeArea::Data,
+                &format!("evolution.db{suffix}"),
+                PathIntent::ReadOptionalFile,
+            )
+            .map_err(|_| unavailable.to_string())?;
+        check_optional_single_link(&candidate, unavailable)?;
+    }
+    Ok(db_path)
 }
 
 fn is_transient_snapshot_error(error: &rusqlite::Error) -> bool {
@@ -1294,7 +1347,7 @@ impl ArchiveScope {
         if self.is_memory_only() {
             &["memory.db"]
         } else {
-            &["memory.db", "conversations.db", "settings.db"]
+            &["memory.db", "conversations.db", "settings.db", "evolution.db"]
         }
     }
 }
@@ -1303,7 +1356,9 @@ impl ArchiveScope {
 pub(crate) fn archive_location(name: &str) -> Result<(RuntimeArea, String), String> {
     let simple = |s: &str| !s.is_empty() && !s.contains(['/', '\\', ':']) && s != "." && s != "..";
     match name {
-        "memory.db" | "conversations.db" | "settings.db" => Ok((RuntimeArea::Data, name.into())),
+        "memory.db" | "conversations.db" | "settings.db" | "evolution.db" => {
+            Ok((RuntimeArea::Data, name.into()))
+        }
         "config.json" => Ok((RuntimeArea::Config, "config.json".into())),
         crate::console_auth::RESTORE_GENERATION_FILE => {
             Err("cannot restore a destination console generation".into())
@@ -1354,6 +1409,12 @@ pub(crate) fn runtime_inventory(
         .map_err(|e| e.to_string())?
     {
         files.insert("settings.db".into(), archive_location("settings.db")?);
+    }
+    if evolution_db_path(context)?
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        files.insert("evolution.db".into(), archive_location("evolution.db")?);
     }
     files.insert("config.json".into(), archive_location("config.json")?);
     if include_state {
@@ -1497,6 +1558,16 @@ fn create_snapshot(
                 .map_err(|error| format!("settings backup: {error}"))?;
             databases.push("settings.db");
         }
+        if inventory.contains_key("evolution.db") {
+            let evolution = evolution_db_path(context)?;
+            let db = Connection::open_with_flags(
+                evolution,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(|_| "cannot open evolution backup source")?;
+            online_snapshot(db, &scratch.0.join("evolution.db"), "evolution", check)?;
+            databases.push("evolution.db");
+        }
     }
     let candidate = scratch.0.join("archive.zip");
     let mut archive = ZipWriter::new(File::create(&candidate).map_err(|e| e.to_string())?);
@@ -1526,7 +1597,7 @@ fn create_snapshot(
     for (name, (area, relative)) in &inventory {
         if matches!(
             name.as_str(),
-            "memory.db" | "conversations.db" | "settings.db" | "config.json"
+            "memory.db" | "conversations.db" | "settings.db" | "evolution.db" | "config.json"
         ) {
             continue;
         }
@@ -3316,5 +3387,77 @@ mod tests {
         assert_eq!(fs::read(&victim).unwrap(), b"important-backup-victim");
         let probe = fs::File::open(&victim).unwrap();
         assert!(probe.try_lock().is_ok());
+    }
+
+    #[test]
+    fn full_backup_snapshots_evolution_db_online() {
+        let fixture = Fixture::new("evolution-online");
+        Connection::open(fixture.0.join("data/memory.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE memory(content TEXT);")
+            .unwrap();
+        let evo = Connection::open(fixture.0.join("data/evolution.db")).unwrap();
+        evo.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE ledger_entries (id TEXT PRIMARY KEY, target_id TEXT NOT NULL);
+             INSERT INTO ledger_entries VALUES ('el1', 'p1');",
+        )
+        .unwrap();
+        assert!(
+            fs::metadata(fixture.0.join("data/evolution.db-wal"))
+                .unwrap()
+                .len()
+                > 0
+        );
+
+        let path = super::create(&fixture.context(), &|| Ok(())).unwrap();
+        let manifest = super::verify_archive(&path, &|| Ok(())).unwrap();
+        assert!(
+            manifest.files.contains_key("evolution.db"),
+            "full backup manifest must include evolution.db online snapshot: {:?}",
+            manifest.files.keys().collect::<Vec<_>>()
+        );
+
+        let mut archive = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+        let snapshot = fixture.0.join("evolution-snapshot.db");
+        std::io::copy(
+            &mut archive.by_name("evolution.db").unwrap(),
+            &mut fs::File::create(&snapshot).unwrap(),
+        )
+        .unwrap();
+        let copy = Connection::open(snapshot).unwrap();
+        assert_eq!(
+            copy.query_row(
+                "SELECT target_id FROM ledger_entries WHERE id='el1'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "p1"
+        );
+    }
+
+    #[test]
+    fn evolution_db_path_refuses_hard_linked_db_and_sidecar() {
+        // 1. Hard-linked evolution.db must be refused by backup/restore preflight.
+        let fixture = Fixture::new("evolution-hardlink-db");
+        let victim = fixture.0.join("victim.db");
+        fs::write(&victim, b"not-for-backup").unwrap();
+        let db_path = fixture.0.join("data/evolution.db");
+        fs::hard_link(&victim, &db_path).unwrap();
+        let err = super::evolution_db_path(&fixture.context()).unwrap_err();
+        assert_eq!(err, "selected evolution database is unavailable");
+
+        // 2. Hard-linked evolution.db-wal sidecar must also be refused.
+        let fixture_wal = Fixture::new("evolution-hardlink-wal");
+        Connection::open(fixture_wal.0.join("data/evolution.db")).unwrap();
+        let wal_victim = fixture_wal.0.join("wal-victim.bin");
+        fs::write(&wal_victim, b"sidecar-victim").unwrap();
+        let wal_path = fixture_wal.0.join("data/evolution.db-wal");
+        fs::hard_link(&wal_victim, &wal_path).unwrap();
+        let err_wal = super::evolution_db_path(&fixture_wal.context()).unwrap_err();
+        assert_eq!(err_wal, "selected evolution database is unavailable");
     }
 }

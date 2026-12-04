@@ -74,7 +74,7 @@ impl SettingKind for Integer {
                 let n = if self.file == FileRule::Media {
                     crate::social_state::js_number_coercion(found)
                 } else {
-                    crate::console::voice_config_number(found)
+                    crate::voice_delivery::voice_config_number(found)
                 };
                 let rounded = match self.file {
                     FileRule::VoiceBytes if n.is_finite() && n > 0.0 => n.floor(),

@@ -293,7 +293,7 @@ pub fn strip_chat_with_runtime(context: &crate::runtime::RuntimeContext, data: &
 }
 
 /// The visible replacement for a configured literal in model-facing chat data.
-const REDACTION: &str = "【已隐藏】";
+pub(crate) const REDACTION: &str = "【已隐藏】";
 
 /// Filter only the copy delivered to a model. Transport codes, media labels and redaction markers are atoms.
 pub fn strip_from_model_text(text: &str, cfg: &Value) -> String {
@@ -511,6 +511,217 @@ pub fn compact_model_data(data: &Value) -> Value {
 
 pub fn serialize_model_data(data: &Value) -> String {
     serde_json::to_string(&compact_model_data(data)).unwrap_or_else(|_| "null".to_string())
+}
+
+fn collect_config_secrets_walk(path: &str, value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let next = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                collect_config_secrets_walk(&next, v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, v) in arr.iter().enumerate() {
+                let next = if path.is_empty() {
+                    idx.to_string()
+                } else {
+                    format!("{path}.{idx}")
+                };
+                collect_config_secrets_walk(&next, v, out);
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !path.is_empty()
+                && crate::config_tx::setting_is_secret(path)
+                && trimmed.len() >= 4
+                && !matches!(trimmed, "(已隐藏)" | "(hidden)" | "[redacted]")
+            {
+                out.push(trimmed.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_secrets(context: &crate::runtime::RuntimeContext, cfg: &Value) -> Vec<String> {
+    let mut secrets = crate::settings::stored_secrets(context).unwrap_or_default();
+    secrets.extend(crate::settings::harness_credential(context));
+    collect_config_secrets_walk("", cfg, &mut secrets);
+    secrets.retain(|s| !s.is_empty());
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
+}
+
+pub(crate) fn scrub_secrets(text: &str, secrets: &[String]) -> String {
+    let mut current = text.to_string();
+    for secret in secrets {
+        if !secret.is_empty() && current.contains(secret.as_str()) {
+            current = current.replace(secret.as_str(), REDACTION);
+        }
+    }
+    current
+}
+
+pub(crate) fn scrubbing_context(context: &crate::runtime::RuntimeContext) -> (Vec<String>, Value) {
+    let raw_cfg = context
+        .load_config_document()
+        .unwrap_or_else(|_| serde_json::json!({}));
+    let secrets = collect_secrets(context, &raw_cfg);
+    let redacted_cfg = with_blacklist(context, &raw_cfg);
+    (secrets, redacted_cfg)
+}
+
+/// Fallback scrubbing context for read-only CLI tools operating on a directory root that may
+/// lack a full `RuntimeContext` layout (e.g., offline gauntlet fixtures).
+pub(crate) fn scrubbing_context_from_root(root: &std::path::Path) -> (Vec<String>, Value) {
+    if let Ok(ctx) = crate::runtime::RuntimeContext::from_root(root) {
+        return scrubbing_context(&ctx);
+    }
+    let raw_cfg = std::fs::read_to_string(root.join("config/config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut secrets = Vec::new();
+    collect_config_secrets_walk("", &raw_cfg, &mut secrets);
+    if let Ok(key) = std::fs::read_to_string(root.join("config/harness-api-key")) {
+        let trimmed = key.trim();
+        if trimmed.len() >= 4 {
+            secrets.push(trimmed.to_string());
+        }
+    }
+    secrets.retain(|s| !s.is_empty());
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+
+    let file_items: Vec<Value> = std::fs::read_to_string(root.join("config/model-text-blacklist.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
+        .and_then(|v| v.get("strip").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let configured = raw_cfg
+        .pointer("/socialV2/context/stripFromModelText")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let items: Vec<Value> = configured
+        .into_iter()
+        .chain(file_items)
+        .filter(|item| item.as_str().is_none_or(|s| seen.insert(s.to_string())))
+        .collect();
+    let mut redacted_cfg = raw_cfg;
+    if !redacted_cfg.is_object() {
+        redacted_cfg = serde_json::json!({});
+    }
+    if !redacted_cfg["socialV2"].is_object() {
+        redacted_cfg["socialV2"] = serde_json::json!({});
+    }
+    if !redacted_cfg["socialV2"]["context"].is_object() {
+        redacted_cfg["socialV2"]["context"] = serde_json::json!({});
+    }
+    redacted_cfg["socialV2"]["context"]["stripFromModelText"] = Value::Array(items);
+    (secrets, redacted_cfg)
+}
+
+pub(crate) fn scrub_console_text(text: &str, secrets: &[String], redacted_cfg: &Value) -> String {
+    let without_secrets = scrub_secrets(text, secrets);
+    strip_from_model_text(&without_secrets, redacted_cfg)
+}
+
+pub(crate) fn scrub_console_value(value: Value, secrets: &[String], redacted_cfg: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(scrub_console_text(&s, secrets, redacted_cfg)),
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(|v| scrub_console_value(v, secrets, redacted_cfg))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(
+                    scrub_console_text(&k, secrets, redacted_cfg),
+                    scrub_console_value(v, secrets, redacted_cfg),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+pub(crate) fn scrub_route_label(label: &str, secrets: &[String], redacted_cfg: &Value) -> String {
+    use sha2::Digest as _;
+    let scrubbed = strip_from_model_text(&scrub_secrets(label, secrets), redacted_cfg);
+    if !crate::model_text_policy::denied_terms(&scrubbed).is_empty() {
+        let digest = sha2::Sha256::digest(label.as_bytes());
+        format!("route-{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2])
+    } else {
+        scrubbed
+    }
+}
+
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let budget = max_chars - 1;
+    let redaction_chars = REDACTION.chars().count();
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut rest = text;
+    while !rest.is_empty() && used < budget {
+        if rest.starts_with(REDACTION) {
+            if used + redaction_chars <= budget {
+                out.push_str(REDACTION);
+                used += redaction_chars;
+                rest = &rest[REDACTION.len()..];
+            } else {
+                break;
+            }
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            used += 1;
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    out.push('…');
+    out
+}
+
+pub(crate) fn scrub_field(
+    text: &str,
+    secrets: &[String],
+    redacted_cfg: &Value,
+    max_chars: usize,
+) -> String {
+    let single_line: String = text
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .collect();
+    let without_secrets = scrub_secrets(single_line.trim(), secrets);
+    let model_safe = strip_from_model_text(&without_secrets, redacted_cfg);
+    let truncated = truncate_chars(&model_safe, max_chars);
+    if crate::model_text_policy::denied_terms(&truncated).is_empty() {
+        truncated
+    } else {
+        REDACTION.to_string()
+    }
 }
 
 #[cfg(test)]

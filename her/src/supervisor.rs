@@ -819,6 +819,10 @@ pub fn run_cli(args: &[String]) -> i32 {
         other => { eprintln!("[supervisor] ownership unavailable: {other:?}"); return 3; }
     };
     crate::runtime::sweep_stale_temps(&context);
+    if let Err((_, error)) = crate::evolution_store::import_legacy_if_present(&context) {
+        eprintln!("[supervisor] {error}");
+        return 3;
+    }
     if let Ok(install) = crate::install_root::InstallRoot::configured() {
         if install.protects(context.runtime_root()).unwrap_or(false) {
             crate::guarded_file::sweep_stale_temps(install.root());

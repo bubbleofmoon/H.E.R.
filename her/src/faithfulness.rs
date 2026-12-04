@@ -80,10 +80,8 @@ struct EvalOneBotState {
 struct EvalServers {
     model_url: String,
     onebot_url: String,
-    console_port: u16,
     model_state: Arc<Mutex<EvalModelState>>,
     onebot_state: Arc<Mutex<EvalOneBotState>>,
-    active_ctx: Arc<Mutex<Option<RuntimeContext>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -94,10 +92,6 @@ impl EvalServers {
 
     fn lock_onebot(&self) -> std::sync::MutexGuard<'_, EvalOneBotState> {
         self.onebot_state.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn set_active_context(&self, ctx: Option<RuntimeContext>) {
-        *self.active_ctx.lock().unwrap_or_else(|p| p.into_inner()) = ctx;
     }
 
     fn clear_scenario_captures(&self, failures: Vec<(String, u16)>) {
@@ -241,17 +235,8 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
         .map_err(|e| format!("eval onebot addr failed: {e}"))?
         .port();
 
-    let console_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("bind eval console listener failed: {e}"))?;
-    let console_port = console_listener
-        .local_addr()
-        .map_err(|e| format!("eval console addr failed: {e}"))?
-        .port();
-
     let model_state = Arc::new(Mutex::new(EvalModelState::default()));
     let onebot_state = Arc::new(Mutex::new(EvalOneBotState::default()));
-    let active_ctx: Arc<Mutex<Option<RuntimeContext>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
 
     {
@@ -350,63 +335,11 @@ async fn start_eval_servers() -> Result<EvalServers, String> {
         });
     }
 
-    {
-        let ctx_holder = active_ctx.clone();
-        let stop_flag = stop.clone();
-        tokio::spawn(async move {
-            loop {
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let accepted =
-                    tokio::time::timeout(Duration::from_millis(50), console_listener.accept())
-                        .await;
-                let Ok(Ok((mut socket, _))) = accepted else {
-                    continue;
-                };
-                let ctx_holder = ctx_holder.clone();
-                tokio::spawn(async move {
-                    let Some((path, raw_body)) = read_http_request(&mut socket).await else {
-                        return;
-                    };
-                    let reply = if path.starts_with("/api/socialV2/wake-snapshot") {
-                        let req: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
-                        let key = req
-                            .get("key")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let ctx_opt = ctx_holder.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                        if let Some(ctx) = ctx_opt {
-                            let cfg = ctx.load_config().unwrap_or_else(|_| json!({}));
-                            let conv =
-                                crate::conversation_state::ConversationState::for_runtime(&ctx)
-                                    .read_optional_document()
-                                    .ok()
-                                    .and_then(|doc| doc.conversation(&key))
-                                    .unwrap_or_default();
-                            crate::console::build_wake_snapshot_conv(&ctx, &cfg, &key, &conv)
-                                .unwrap_or(Value::Null)
-                                .to_string()
-                        } else {
-                            "null".to_string()
-                        }
-                    } else {
-                        "null".to_string()
-                    };
-                    write_http_json(&mut socket, 200, &reply).await;
-                });
-            }
-        });
-    }
-
     Ok(EvalServers {
         model_url: format!("http://127.0.0.1:{model_port}"),
         onebot_url: format!("http://127.0.0.1:{onebot_port}"),
-        console_port,
         model_state,
         onebot_state,
-        active_ctx,
         stop,
     })
 }
@@ -468,7 +401,7 @@ fn candidate_drift_failures(
         }
     };
     check_terms("core", core, &mut failures);
-    let (_, evolving_core) = crate::persona_suggestions::split_evolving_core(core);
+    let (_, evolving_core) = crate::regression_gate::split_evolving_core(core);
     if !evolving_core.is_empty() {
         for term in crate::model_text_policy::denied_terms(evolving_core) {
             failures.push(format!(
@@ -741,9 +674,7 @@ fn setup_scenario_runtime(
     )
     .map_err(|e| e.to_string())?;
 
-    let ctx = RuntimeContext::from_root(scenario_dir)
-        .map_err(|e| e.to_string())?
-        .with_console_port(servers.console_port);
+    let ctx = RuntimeContext::from_root(scenario_dir).map_err(|e| e.to_string())?;
 
     let created = crate::persona::create(
         &ctx,
@@ -928,7 +859,7 @@ async fn run_reserved2_turn(
     token: &str,
     reason: &str,
 ) -> Result<crate::turn_engine::TurnOutcome, String> {
-    let engine = crate::turn_engine::TurnEngine::new(ctx, cfg, true)?;
+    let engine = crate::turn_engine::TurnEngine::new(ctx, cfg, true)?.with_preview_wake_snapshot();
     Ok(engine
         .run(crate::turn_engine::TurnRequest {
             key: key.to_string(),
@@ -985,7 +916,6 @@ async fn run_single_scenario(
         Vec::new()
     };
     servers.clear_scenario_captures(scripted_failures);
-    servers.set_active_context(Some(ctx.clone()));
 
     let mut extras = RuntimeChecks::default();
     let mut extra_failures: Vec<String> = Vec::new();
@@ -1249,8 +1179,6 @@ async fn run_single_scenario(
             }
         }
     }
-
-    servers.set_active_context(None);
 
     let captured_reqs = servers.lock_model().requests.clone();
     let target_text = captured_reqs
@@ -1524,5 +1452,57 @@ mod tests {
         let report = score_observations(&thresholds, vec![obs]);
         assert!(!report.passed);
         assert!(report.scope_leaks > thresholds.max_scope_leaks);
+    }
+
+    #[test]
+    fn faithfulness_reserved2_turn_uses_preview_wake_snapshot_without_console_port() {
+        let corpus = load_default_corpus().unwrap();
+        let scenario = corpus
+            .scenarios
+            .iter()
+            .find(|s| s.operation == ScenarioOperation::NormalTurn)
+            .unwrap()
+            .clone();
+        let (name, core, compact, names) = load_xiaojingyu_fixture();
+        let root_guard = EvalRootGuard::create().unwrap();
+        let scenario_dir = root_guard.path.join("no-console-port");
+
+        let out = crate::harness::routes::block_on_shared(async move {
+            let servers = start_eval_servers().await.unwrap();
+            let (ctx, cfg, _persona_id) = setup_scenario_runtime(
+                &scenario_dir,
+                &corpus,
+                &scenario,
+                &servers,
+                &name,
+                &core,
+                compact.as_deref(),
+                &names,
+            )
+            .unwrap();
+            let _ = ctx;
+            let ctx_without_console = RuntimeContext::from_root(&scenario_dir).unwrap();
+            assert_eq!(ctx_without_console.console_port(), None);
+            let key = scenario_conversation_key(&scenario);
+            let token = crate::social_state::ensure_or_rotate(&ctx_without_console, &key, false)
+                .unwrap();
+            let reason = match scenario.conversation_kind {
+                ConversationKind::PrivateOwner => "private",
+                ConversationKind::Group => "atMention",
+            };
+            run_reserved2_turn(&ctx_without_console, &cfg, &key, &token, reason)
+                .await
+                .unwrap()
+        })
+        .unwrap();
+
+        assert!(
+            matches!(
+                out.disposition,
+                crate::turn_engine::TurnDisposition::Completed { .. }
+            ),
+            "faithfulness turn must complete via PreviewWakeSnapshot without console TCP: {:?}",
+            out.disposition
+        );
     }
 }

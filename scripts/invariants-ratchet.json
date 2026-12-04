@@ -60,13 +60,8 @@
     "undocumented_unsafe": 0
   },
   "her/src/console_agent.rs": {
-    "unwrap": 10,
+    "unwrap": 1,
     "expect": 0,
-    "undocumented_unsafe": 0
-  },
-  "her/src/console_voice.rs": {
-    "unwrap": 2,
-    "expect": 3,
     "undocumented_unsafe": 0
   },
   "her/src/conversation_state.rs": {
@@ -195,7 +190,7 @@
     "undocumented_unsafe": 0
   },
   "her/src/reserved2.rs": {
-    "unwrap": 5,
+    "unwrap": 4,
     "expect": 1,
     "undocumented_unsafe": 0
   },

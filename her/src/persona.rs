@@ -28,7 +28,7 @@ pub(crate) const DEFAULT_NEEDINESS: u8 = 1;
 const CONTENT: [&str; 8] = ["name", "core", "notes", "compact", "names", "traits", "editMode", "autoRules"];
 /// Parts auto edits may change. Name, failure line and rule set are owner-edited.
 const PARTS: [&str; 5] = ["core", "notes", "compact", "names", "traits"];
-/// Lock order: `social-v2.lock` (authority) -> `personas.lock` -> `persona-suggestions.lock`.
+/// Lock order: `social-v2.lock` (authority) -> `personas.lock` -> `evolution.db`.
 /// Never acquire `social-v2.lock` while holding `personas.lock`, and never hold across `.await`.
 static GATE: Mutex<()> = Mutex::new(());
 
@@ -1059,7 +1059,7 @@ pub(crate) fn rollback_to_version(
 }
 
 /// Triggers `rebrief` for every mapped/harness conversation currently assigned `persona_id`.
-/// Must be called with NO `personas.lock` or `persona-suggestions.lock` held.
+/// Must be called with NO `personas.lock` or `evolution.db` write transaction held.
 pub(crate) fn rebrief_persona_conversations(context: &RuntimeContext, persona_id: &str) {
     let Ok(doc) = load(context) else {
         return;

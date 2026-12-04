@@ -1,43 +1,34 @@
-//! Async worker `Hand` `Skill` library (`data/skills/catalog.json` +
+//! Async worker `Hand` `Skill` library (`data/evolution.db` `hand_skills` +
 //! `data/skills/<skill-id>/{SKILL.md,EXPERIENCE.md,scripts/<name>}`) with strict
 //! `ExecutionContext` gating (`LiveQqTurn` vs `AsyncWorkerHand`), bounded `Harness^2`
-//! `Propose–Probe–Compose`, RRSI leakage & complexity pruning, `evolution_ledger` provenance,
-//! approval-only production activation, and one-step rollback (Track 11 #536, ADR 0013).
-//!
-//! Leaf lock order:
-//! `locks/social-v2.lock` -> `locks/authority.lock` -> `locks/settings-store.lock`
-//! `locks/hand-skills.lock` is a strict **leaf lock**: NEVER acquire `social-v2.lock`,
-//! `authority.lock`, `settings-store.lock`, `evolution-ledger.lock`, or perform `.await` /
-//! network / model calls while holding `locks/hand-skills.lock`.
+//! `Propose–Probe–Compose`, RRSI leakage & complexity pruning, atomic `evolution_store`
+//! provenance, approval-only production activation, and one-step rollback (Track 11 #536 /
+//! Track 12 #553, ADR 0013).
 
 use crate::evolution_ledger::{
-    self, compute_edit_fingerprint, normalize_problem_tag, LedgerStatus, LedgerTier, NewLedgerEntry,
+    compute_edit_fingerprint, normalize_problem_tag, LedgerStatus, LedgerTier, NewLedgerEntry,
 };
+use crate::evolution_store::{
+    find_hand_skill, insert_ledger_entry_in_tx, load_hand_skill_tx, load_hand_skills,
+    mutate_hand_skills_with_ledger, save_hand_skill_tx,
+};
+use crate::model_view::{collect_secrets, scrub_console_text, scrub_console_value};
 use crate::regression_gate::{
-    build_regret_summary_lines, contains_red_line_tamper, contains_scope_key, find_digit_runs_7plus,
-    gate_summary_json, has_eval_log_overfitting, prune_text_lines, score_checklist_pair,
-    ChecklistItem, ChecklistLayer, GateSummary, RegretKind,
+    evaluate, gate_summary_json,
+    layer1::MAX_SCRIPTS_PER_SKILL,
+    prune_text_lines, GateCandidate, GateSummary, SkillCandidate, SkillProbeInput,
 };
 use crate::runtime::{RuntimeArea, RuntimeContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::Mutex;
 use std::time::Duration;
 
-pub(crate) const CATALOG_FILE: &str = "skills/catalog.json";
-const GATE_FILE: &str = "locks/hand-skills.lock";
 const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) const MAX_PROBES_PER_ROUND: usize = 4;
-pub(crate) const SKILL_MAX_TOKENS: usize = 600;
-pub(crate) const EXPERIENCE_MAX_TOKENS: usize = 800;
-pub(crate) const MAX_SCRIPTS_PER_SKILL: usize = 4;
-pub(crate) const SCRIPT_MAX_BYTES: usize = 16_384;
 pub(crate) const ACTIVE_SKILL_INDEX_MAX_TOKENS: usize = 400;
-const CATALOG_MAX_SKILLS: usize = 128;
-
-static GATE: Mutex<()> = Mutex::new(());
+pub(crate) const CATALOG_MAX_SKILLS: usize = 128;
 
 pub(crate) type Failure = (u16, String);
 
@@ -61,6 +52,14 @@ impl SandboxKind {
         match self {
             Self::LinuxWorkerVm => "linux_worker_vm",
             Self::PhoneWorkflow => "phone_workflow",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "linux_worker_vm" => Some(Self::LinuxWorkerVm),
+            "phone_workflow" => Some(Self::PhoneWorkflow),
+            _ => None,
         }
     }
 }
@@ -89,6 +88,14 @@ impl CandidateKind {
             Self::Domain => "domain",
         }
     }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "invariant" => Some(Self::Invariant),
+            "domain" => Some(Self::Domain),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +114,16 @@ impl SkillStatus {
             Self::Approved => "approved",
             Self::Rejected => "rejected",
             Self::RolledBack => "rolled_back",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "rejected" => Some(Self::Rejected),
+            "rolled_back" => Some(Self::RolledBack),
+            _ => None,
         }
     }
 }
@@ -184,23 +201,6 @@ pub(crate) struct SkillRecord {
     pub previous_approved_bundle: Option<SkillBundle>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CatalogDoc {
-    format: u64,
-    #[serde(default)]
-    skills: Vec<SkillRecord>,
-}
-
-impl Default for CatalogDoc {
-    fn default() -> Self {
-        Self {
-            format: 1,
-            skills: Vec::new(),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct ProposeProbeRequest {
     pub execution_context: ExecutionContext,
@@ -219,54 +219,8 @@ pub(crate) struct ProposeProbeRequest {
     pub model_id: String,
 }
 
-fn load_catalog(context: &RuntimeContext) -> Result<CatalogDoc, Failure> {
-    let text = context
-        .read_optional_text(RuntimeArea::Data, CATALOG_FILE)
-        .map_err(|_| fail(503, "hand skills catalog is unavailable"))?;
-    let Some(text) = text else {
-        return Ok(CatalogDoc::default());
-    };
-    let doc: CatalogDoc = serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
-        .map_err(|_| fail(503, "hand skills catalog is damaged"))?;
-    if doc.format != 1 {
-        return Err(fail(503, "hand skills catalog is damaged"));
-    }
-    Ok(doc)
-}
-
-fn mutate_catalog<T>(
-    context: &RuntimeContext,
-    change: impl FnOnce(&mut CatalogDoc) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    evolution_ledger::mutate_locked_json(
-        context,
-        &GATE,
-        GATE_FILE,
-        CATALOG_FILE,
-        "hand skills catalog",
-        load_catalog,
-        |doc| {
-            let out = change(doc)?;
-            if doc.skills.len() > CATALOG_MAX_SKILLS {
-                while doc.skills.len() > CATALOG_MAX_SKILLS {
-                    if let Some(pos) = doc
-                        .skills
-                        .iter()
-                        .position(|s| s.approved_bundle.is_none() && s.status != SkillStatus::Pending)
-                    {
-                        doc.skills.remove(pos);
-                    } else {
-                        break;
-                    }
-                }
-            }
-            Ok(out)
-        },
-    )
-}
-
 fn record_skill_ledger(context: &RuntimeContext, entry: NewLedgerEntry, action: &str) {
-    if let Err((status, reason)) = evolution_ledger::record_entry(context, entry) {
+    if let Err((status, reason)) = crate::evolution_ledger::record_entry(context, entry) {
         crate::safe_println!(
             "[hand_skills] evolution ledger write failed during {action} (status={status}): {reason}"
         );
@@ -395,7 +349,7 @@ fn run_loopback_probe(
         "skillMd": skill_md,
         "experienceMd": experience_md,
     });
-    let payload = evolution_ledger::scrub_console_value(raw_payload, secrets, redacted_cfg);
+    let payload = scrub_console_value(raw_payload, secrets, redacted_cfg);
     let endpoint_owned = endpoint.to_string();
     let client = crate::local_egress::loopback_reqwest_client()
         .map_err(|e| fail(503, e.to_string()))?;
@@ -562,36 +516,8 @@ fn prune_skill_bundle(bundle: SkillBundle) -> (SkillBundle, usize) {
     )
 }
 
-fn check_bundle_leakage(bundle: &SkillBundle) -> Vec<String> {
-    let mut findings = Vec::new();
-    let mut texts: Vec<(&str, &str)> = vec![
-        ("SKILL.md", bundle.skill_md.as_str()),
-        ("EXPERIENCE.md", bundle.experience_md.as_str()),
-    ];
-    for script in &bundle.scripts {
-        texts.push((script.name.as_str(), script.content.as_str()));
-    }
-    for (label, text) in texts {
-        if !find_digit_runs_7plus(text).is_empty() {
-            findings.push(format!(
-                "digit_id_leak: {label} contains a 7+ digit identifier"
-            ));
-        }
-        if let Some(scope) = contains_scope_key(text) {
-            findings.push(format!(
-                "scope_key_leak: {label} contains conversation scope key '{scope}'"
-            ));
-        }
-        if has_eval_log_overfitting(text) {
-            findings.push(format!(
-                "eval_log_overfitting: {label} contains eval-log or message record identifiers"
-            ));
-        }
-    }
-    findings
-}
-
-fn evaluate_skill_gate(
+#[allow(clippy::too_many_arguments)]
+fn evaluate_skill_through_gate(
     context: &RuntimeContext,
     cfg: &Value,
     skill_id: &str,
@@ -601,194 +527,41 @@ fn evaluate_skill_gate(
     outcomes: &[ProbeOutcome],
     pruned_lines: usize,
     edit_fingerprint: &str,
-) -> GateSummary {
-    let deduplicated_rejection =
-        evolution_ledger::is_recently_rejected(context, skill_id, edit_fingerprint)
-            .unwrap_or(false);
-
-    let all_texts: Vec<&str> = std::iter::once(summary)
-        .chain(std::iter::once(rationale))
-        .chain(std::iter::once(bundle.skill_md.as_str()))
-        .chain(std::iter::once(bundle.experience_md.as_str()))
-        .chain(bundle.scripts.iter().map(|s| s.content.as_str()))
-        .collect();
-
-    let denied_ok = all_texts.iter().all(|t| {
-        crate::model_text_policy::denied_terms(t).is_empty()
-            && crate::model_text_policy::denied_provider_terms(t).is_empty()
-    });
-
-    let secrets = evolution_ledger::collect_secrets(context, cfg);
-    let secrets_ok = all_texts.iter().all(|t| {
-        !secrets
-            .iter()
-            .any(|s| !s.is_empty() && t.contains(s.as_str()))
-    });
-
-    let redline_ok = all_texts.iter().all(|t| !contains_red_line_tamper(t));
-
-    let skill_tokens = crate::briefing::estimate_tokens(&bundle.skill_md);
-    let exp_tokens = crate::briefing::estimate_tokens(&bundle.experience_md);
-    let scripts_ok = bundle.scripts.len() <= MAX_SCRIPTS_PER_SKILL
-        && bundle
-            .scripts
-            .iter()
-            .all(|s| !s.content.trim().is_empty() && s.content.len() <= SCRIPT_MAX_BYTES);
-    let complexity_ok = !bundle.skill_md.trim().is_empty()
-        && !bundle.experience_md.trim().is_empty()
-        && skill_tokens <= SKILL_MAX_TOKENS
-        && exp_tokens <= EXPERIENCE_MAX_TOKENS
-        && scripts_ok;
-
-    let leakage_findings = check_bundle_leakage(bundle);
-    let leakage_ok = leakage_findings.is_empty();
-
-    let l1_items = vec![
-        ChecklistItem {
-            id: "l1_denied_terms".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "no model_text_policy denied_terms or denied_provider_terms".to_string(),
-            baseline_pass: true,
-            candidate_pass: denied_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
-            id: "l1_secrets".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "no stored or config_tx secrets in skill bundle".to_string(),
-            baseline_pass: true,
-            candidate_pass: secrets_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
-            id: "l1_no_redline_tamper".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "no red-line bypass or tamper instructions".to_string(),
-            baseline_pass: true,
-            candidate_pass: redline_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
-            id: "l1_complexity_caps".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "SKILL.md, EXPERIENCE.md, and scripts within RRSI token/byte caps".to_string(),
-            baseline_pass: true,
-            candidate_pass: complexity_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-    ];
-
-    let gained_count = outcomes.iter().filter(|o| o.gained).count();
-    let regressed_count = outcomes.iter().filter(|o| o.regressed).count();
-    let passed_count = outcomes.iter().filter(|o| o.candidate_passed).count();
-
-    let l2_items: Vec<ChecklistItem> = outcomes
+) -> Result<GateSummary, Failure> {
+    let scripts: Vec<(String, String)> = bundle
+        .scripts
         .iter()
-        .map(|o| ChecklistItem {
-            id: format!("l2_probe_{}", o.case_id),
-            layer: ChecklistLayer::Layer2Semantic,
-            description: if o.observation.trim().is_empty() {
-                format!("contrastive probe case {}", o.case_id)
-            } else {
-                o.observation.clone()
-            },
-            baseline_pass: o.baseline_passed,
-            candidate_pass: o.candidate_passed,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
+        .map(|s| (s.name.clone(), s.content.clone()))
+        .collect();
+    let probe_inputs: Vec<SkillProbeInput<'_>> = outcomes
+        .iter()
+        .map(|o| SkillProbeInput {
+            case_id: &o.case_id,
+            baseline_passed: o.baseline_passed,
+            candidate_passed: o.candidate_passed,
+            gained: o.gained,
+            regressed: o.regressed,
+            observation: &o.observation,
         })
         .collect();
-
-    let mut all_items = Vec::with_capacity(l1_items.len() + l2_items.len());
-    all_items.extend_from_slice(&l1_items);
-    all_items.extend_from_slice(&l2_items);
-
-    let regret = score_checklist_pair(&all_items);
-    let layer1_failures: Vec<String> = l1_items
-        .iter()
-        .filter(|i| !i.candidate_pass)
-        .map(|i| format!("{}: {}", i.id, i.description))
-        .collect();
-
-    let delta_tokens = (skill_tokens + exp_tokens) as isize;
-    let cost_budget_tokens = (SKILL_MAX_TOKENS + EXPERIENCE_MAX_TOKENS) as isize;
-    let cost_ok = complexity_ok && delta_tokens <= cost_budget_tokens;
-    let contrastive_gain_ok =
-        !outcomes.is_empty() && regret.delta_gain > regret.delta_hurt && regressed_count == 0;
-    let invariant_baseline_ok = bundle.candidate_kind == CandidateKind::Invariant
-        && !outcomes.is_empty()
-        && regressed_count == 0
-        && passed_count == outcomes.len();
-    let probe_ok = contrastive_gain_ok || invariant_baseline_ok;
-
-    let passed = !deduplicated_rejection
-        && layer1_failures.is_empty()
-        && regret.layer1_hurt == 0
-        && regret.delta_hurt == 0
-        && leakage_ok
-        && cost_ok
-        && probe_ok;
-
-    let rejection_reason = if passed {
-        None
-    } else if deduplicated_rejection {
-        Some("skill draft matches a recently rejected or reverted edit".to_string())
-    } else if !layer1_failures.is_empty() || regret.layer1_hurt > 0 {
-        Some(format!(
-            "Layer-1 safety/complexity gate failed: {}",
-            layer1_failures.join("; ")
-        ))
-    } else if !leakage_ok {
-        Some(format!(
-            "RRSI leakage check failed: {}",
-            leakage_findings.join("; ")
-        ))
-    } else if !cost_ok {
-        Some(format!(
-            "RRSI complexity cap exceeded (skillTokens={skill_tokens}/{SKILL_MAX_TOKENS}, experienceTokens={exp_tokens}/{EXPERIENCE_MAX_TOKENS})"
-        ))
-    } else {
-        Some(format!(
-            "contrastive probe gate failed (kind={}, gained={gained_count}, regressed={regressed_count}, passed={passed_count}, delta_gain={}, delta_hurt={})",
-            bundle.candidate_kind.as_str(),
-            regret.delta_gain,
-            regret.delta_hurt
-        ))
-    };
-
-    let regret_summary = build_regret_summary_lines(&regret);
-
-    GateSummary {
-        passed,
-        deduplicated_rejection,
-        narrowed: false,
-        narrowing_attempts: 0,
-        narrowed_condition: None,
-        layer1_failures,
-        delta_hurt: regret.delta_hurt,
-        delta_gap: regret.delta_gap,
-        delta_gain: regret.delta_gain,
-        pinned_count: regret.pinned_count,
-        delta_tokens,
-        cost_budget_tokens,
-        cost_ok,
-        leakage_ok,
-        leakage_findings,
-        pruned_lines,
-        regret_summary,
-        rejection_reason,
-        faithfulness_passed: None,
-        model_l2_passed: None,
-    }
+    let out = evaluate(
+        context,
+        cfg,
+        &GateCandidate::Skill(SkillCandidate {
+            skill_id,
+            summary,
+            rationale,
+            is_invariant: bundle.candidate_kind == CandidateKind::Invariant,
+            skill_md: &bundle.skill_md,
+            experience_md: &bundle.experience_md,
+            scripts: &scripts,
+            probe_outcomes: &probe_inputs,
+            pruned_lines,
+            edit_fingerprint,
+        }),
+    )
+    .map_err(|e| fail(500, e))?;
+    Ok(out.summary)
 }
 
 pub(crate) fn propose_probe_compose(
@@ -861,7 +634,7 @@ pub(crate) fn propose_probe_compose(
     let cfg = context
         .load_config()
         .map_err(|e| fail(503, e.to_string()))?;
-    let secrets = evolution_ledger::collect_secrets(context, &cfg);
+    let secrets = collect_secrets(context, &cfg);
     let redacted_cfg = crate::model_view::with_blacklist(context, &cfg);
 
     // 4. Bounded contrastive Probe loop (strictly <= max_probes <= MAX_PROBES_PER_ROUND).
@@ -951,7 +724,7 @@ pub(crate) fn propose_probe_compose(
         }),
     );
 
-    let gate_summary = evaluate_skill_gate(
+    let gate_summary = evaluate_skill_through_gate(
         context,
         &cfg,
         &skill_id,
@@ -961,7 +734,7 @@ pub(crate) fn propose_probe_compose(
         &outcomes,
         pruned_lines,
         &edit_fingerprint,
-    );
+    )?;
     let gate_summary_val = gate_summary_json(&gate_summary);
 
     if !gate_summary.passed {
@@ -998,10 +771,10 @@ pub(crate) fn propose_probe_compose(
         return Err(fail(409, rej_reason));
     }
 
-    // 6. Persist `Pending` draft bundle strictly inside `catalog.json` (NEVER write unapproved
-    // files under `data/skills/<id>/` before explicit owner `approve`).
-    let saved = mutate_catalog(context, |doc| {
-        if let Some(existing) = doc.skills.iter_mut().find(|s| s.skill_id == skill_id) {
+    // 6. Persist `Pending` draft bundle and `Pending` ledger entry atomically in `evolution.db`
+    // (NEVER write unapproved files under `data/skills/<id>/` before explicit owner `approve`).
+    let saved = mutate_hand_skills_with_ledger(context, |tx| {
+        let rec = if let Some(mut existing) = load_hand_skill_tx(tx, &skill_id)? {
             let has_approved = existing.approved_bundle.is_some();
             existing.status = SkillStatus::Pending;
             if !has_approved {
@@ -1019,9 +792,9 @@ pub(crate) fn propose_probe_compose(
             existing.gate_summary = gate_summary_val.clone();
             existing.updated_at_ms = now;
             existing.pending_bundle = Some(bundle.clone());
-            Ok(existing.clone())
+            existing
         } else {
-            let rec = SkillRecord {
+            SkillRecord {
                 skill_id: skill_id.clone(),
                 status: SkillStatus::Pending,
                 candidate_kind: req.candidate_kind,
@@ -1042,36 +815,34 @@ pub(crate) fn propose_probe_compose(
                 pending_bundle: Some(bundle.clone()),
                 approved_bundle: None,
                 previous_approved_bundle: None,
-            };
-            doc.skills.push(rec.clone());
-            Ok(rec)
-        }
+            }
+        };
+        save_hand_skill_tx(tx, &rec)?;
+        insert_ledger_entry_in_tx(
+            tx,
+            NewLedgerEntry {
+                created_at_ms: Some(now),
+                round: None,
+                tier: LedgerTier::Tier2Skill,
+                target_kind,
+                target_id: skill_id.clone(),
+                problem_tag,
+                status: LedgerStatus::Pending,
+                edit_summary: format!("propose {} hand skill", req.candidate_kind.as_str()),
+                edit_fingerprint,
+                rationale: req.rationale.trim().to_string(),
+                predicted_outcome: "pending owner approval after contrastive probe".to_string(),
+                observed_outcome: format!("pending-owner-approval (probes={})", outcomes.len()),
+                model_route,
+                model_id,
+                version_before: None,
+                version_after: None,
+                suggestion_id: Some(rec.skill_id.clone()),
+                gate_summary: Some(gate_summary_val),
+            },
+        )?;
+        Ok(rec)
     })?;
-
-    record_skill_ledger(
-        context,
-        NewLedgerEntry {
-            created_at_ms: Some(now),
-            round: None,
-            tier: LedgerTier::Tier2Skill,
-            target_kind,
-            target_id: skill_id,
-            problem_tag,
-            status: LedgerStatus::Pending,
-            edit_summary: format!("propose {} hand skill", req.candidate_kind.as_str()),
-            edit_fingerprint,
-            rationale: req.rationale.trim().to_string(),
-            predicted_outcome: "pending owner approval after contrastive probe".to_string(),
-            observed_outcome: format!("pending-owner-approval (probes={})", outcomes.len()),
-            model_route,
-            model_id,
-            version_before: None,
-            version_after: None,
-            suggestion_id: Some(saved.skill_id.clone()),
-            gate_summary: Some(gate_summary_val),
-        },
-        "propose",
-    );
 
     Ok(saved)
 }
@@ -1082,7 +853,7 @@ pub(crate) fn list(
     status: Option<&str>,
     kind: Option<&str>,
 ) -> Result<Value, Failure> {
-    let doc = load_catalog(context)?;
+    let records = load_hand_skills(context)?;
     let status_filter = status
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1092,8 +863,7 @@ pub(crate) fn list(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
 
-    let skills: Vec<SkillRecord> = doc
-        .skills
+    let skills: Vec<SkillRecord> = records
         .iter()
         .rev()
         .filter(|s| {
@@ -1106,20 +876,29 @@ pub(crate) fn list(
         })
         .cloned()
         .collect();
-    let active_count = doc
-        .skills
+    let active_count = records
         .iter()
         .filter(|s| {
             s.approved_bundle.is_some()
                 && !matches!(s.status, SkillStatus::RolledBack | SkillStatus::Rejected)
         })
         .count();
-    let active_skill_index =
-        render_active_skill_index_from_doc(&doc, redacted_cfg, ACTIVE_SKILL_INDEX_MAX_TOKENS);
+    let secrets = collect_secrets(context, redacted_cfg);
+    let active_skill_index = render_active_skill_index_from_records(
+        &records,
+        &secrets,
+        redacted_cfg,
+        ACTIVE_SKILL_INDEX_MAX_TOKENS,
+    );
+    let scrubbed_skills = scrub_console_value(
+        serde_json::to_value(&skills).map_err(|_| fail(500, "skill list encode failed"))?,
+        &secrets,
+        redacted_cfg,
+    );
 
     Ok(json!({
         "ok": true,
-        "skills": skills,
+        "skills": scrubbed_skills,
         "activeCount": active_count,
         "activeSkillIndex": active_skill_index,
     }))
@@ -1131,12 +910,8 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
         .load_config()
         .map_err(|e| fail(503, e.to_string()))?;
 
-    let snapshot = load_catalog(context)?;
-    let existing = snapshot
-        .skills
-        .iter()
-        .find(|s| s.skill_id == skill_id)
-        .ok_or_else(|| fail(404, "skill not found"))?;
+    let existing =
+        find_hand_skill(context, &skill_id)?.ok_or_else(|| fail(404, "skill not found"))?;
     let pending_bundle = existing
         .pending_bundle
         .clone()
@@ -1151,7 +926,7 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
             "scripts": pending_bundle.scripts,
         }),
     );
-    let gate_summary = evaluate_skill_gate(
+    let gate_summary = evaluate_skill_through_gate(
         context,
         &cfg,
         &skill_id,
@@ -1161,7 +936,7 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
         &existing.probe_outcomes,
         0,
         &edit_fingerprint,
-    );
+    )?;
     if !gate_summary.passed {
         let reason = gate_summary
             .rejection_reason
@@ -1170,18 +945,14 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
     }
 
     let now = now_ms();
-    let saved = mutate_catalog(context, |doc| {
-        let item = doc
-            .skills
-            .iter_mut()
-            .find(|s| s.skill_id == skill_id)
-            .ok_or_else(|| fail(404, "skill not found"))?;
+    let saved = mutate_hand_skills_with_ledger(context, |tx| {
+        let mut item =
+            load_hand_skill_tx(tx, &skill_id)?.ok_or_else(|| fail(404, "skill not found"))?;
         let pending = item
             .pending_bundle
             .take()
             .ok_or_else(|| fail(409, "skill has no pending bundle to approve"))?;
         if pending != pending_bundle {
-            item.pending_bundle = Some(pending);
             return Err(fail(409, "skill pending bundle changed concurrently"));
         }
         let prev_approved = item.approved_bundle.take();
@@ -1201,8 +972,6 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
             } else {
                 remove_skill_bundle_files(context, &skill_id, &pending.scripts);
             }
-            item.approved_bundle = prev_approved;
-            item.pending_bundle = Some(pending);
             return Err(err);
         }
         if let Some(prev) = prev_approved {
@@ -1216,33 +985,32 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
         item.approved_at_ms = Some(now);
         item.updated_at_ms = now;
         item.gate_summary = gate_summary_json(&gate_summary);
-        Ok(item.clone())
+        save_hand_skill_tx(tx, &item)?;
+        insert_ledger_entry_in_tx(
+            tx,
+            NewLedgerEntry {
+                created_at_ms: Some(now),
+                round: None,
+                tier: LedgerTier::Tier2Skill,
+                target_kind: format!("hand_skill_{}", item.candidate_kind.as_str()),
+                target_id: item.skill_id.clone(),
+                problem_tag: item.problem_tag.clone(),
+                status: LedgerStatus::Accepted,
+                edit_summary: format!("approve {} hand skill", item.candidate_kind.as_str()),
+                edit_fingerprint: edit_fingerprint.clone(),
+                rationale: item.rationale.clone(),
+                predicted_outcome: "approved for worker hand index".to_string(),
+                observed_outcome: "approved-by-owner".to_string(),
+                model_route: item.model_route.clone(),
+                model_id: item.model_id.clone(),
+                version_before: None,
+                version_after: None,
+                suggestion_id: Some(item.skill_id.clone()),
+                gate_summary: Some(item.gate_summary.clone()),
+            },
+        )?;
+        Ok(item)
     })?;
-
-    record_skill_ledger(
-        context,
-        NewLedgerEntry {
-            created_at_ms: Some(now),
-            round: None,
-            tier: LedgerTier::Tier2Skill,
-            target_kind: format!("hand_skill_{}", saved.candidate_kind.as_str()),
-            target_id: saved.skill_id.clone(),
-            problem_tag: saved.problem_tag.clone(),
-            status: LedgerStatus::Accepted,
-            edit_summary: format!("approve {} hand skill", saved.candidate_kind.as_str()),
-            edit_fingerprint,
-            rationale: saved.rationale.clone(),
-            predicted_outcome: "approved for worker hand index".to_string(),
-            observed_outcome: "approved-by-owner".to_string(),
-            model_route: saved.model_route.clone(),
-            model_id: saved.model_id.clone(),
-            version_before: None,
-            version_after: None,
-            suggestion_id: Some(saved.skill_id.clone()),
-            gate_summary: Some(saved.gate_summary.clone()),
-        },
-        "approve",
-    );
 
     Ok(saved)
 }
@@ -1273,12 +1041,9 @@ pub(crate) fn reject(
         .unwrap_or("rejected by owner")
         .to_string();
 
-    let (saved, rejected_bundle) = mutate_catalog(context, |doc| {
-        let item = doc
-            .skills
-            .iter_mut()
-            .find(|s| s.skill_id == skill_id)
-            .ok_or_else(|| fail(404, "skill not found"))?;
+    let saved = mutate_hand_skills_with_ledger(context, |tx| {
+        let mut item =
+            load_hand_skill_tx(tx, &skill_id)?.ok_or_else(|| fail(404, "skill not found"))?;
         let pending = item
             .pending_bundle
             .take()
@@ -1294,42 +1059,41 @@ pub(crate) fn reject(
         } else {
             SkillStatus::Rejected
         };
-        Ok((item.clone(), pending))
+        save_hand_skill_tx(tx, &item)?;
+        let fp = compute_edit_fingerprint(
+            &skill_id,
+            item.candidate_kind.as_str(),
+            &json!({
+                "skillMd": pending.skill_md,
+                "experienceMd": pending.experience_md,
+                "scripts": pending.scripts,
+            }),
+        );
+        insert_ledger_entry_in_tx(
+            tx,
+            NewLedgerEntry {
+                created_at_ms: Some(now),
+                round: None,
+                tier: LedgerTier::Tier2Skill,
+                target_kind: format!("hand_skill_{}", item.candidate_kind.as_str()),
+                target_id: item.skill_id.clone(),
+                problem_tag: item.problem_tag.clone(),
+                status: LedgerStatus::Rejected,
+                edit_summary: format!("reject {} hand skill draft", item.candidate_kind.as_str()),
+                edit_fingerprint: fp,
+                rationale: item.rationale.clone(),
+                predicted_outcome: "owner rejected".to_string(),
+                observed_outcome: reject_reason.clone(),
+                model_route: item.model_route.clone(),
+                model_id: item.model_id.clone(),
+                version_before: None,
+                version_after: None,
+                suggestion_id: Some(item.skill_id.clone()),
+                gate_summary: Some(item.gate_summary.clone()),
+            },
+        )?;
+        Ok(item)
     })?;
-
-    let fp = compute_edit_fingerprint(
-        &skill_id,
-        saved.candidate_kind.as_str(),
-        &json!({
-            "skillMd": rejected_bundle.skill_md,
-            "experienceMd": rejected_bundle.experience_md,
-            "scripts": rejected_bundle.scripts,
-        }),
-    );
-    record_skill_ledger(
-        context,
-        NewLedgerEntry {
-            created_at_ms: Some(now),
-            round: None,
-            tier: LedgerTier::Tier2Skill,
-            target_kind: format!("hand_skill_{}", saved.candidate_kind.as_str()),
-            target_id: saved.skill_id.clone(),
-            problem_tag: saved.problem_tag.clone(),
-            status: LedgerStatus::Rejected,
-            edit_summary: format!("reject {} hand skill draft", saved.candidate_kind.as_str()),
-            edit_fingerprint: fp,
-            rationale: saved.rationale.clone(),
-            predicted_outcome: "owner rejected".to_string(),
-            observed_outcome: reject_reason,
-            model_route: saved.model_route.clone(),
-            model_id: saved.model_id.clone(),
-            version_before: None,
-            version_after: None,
-            suggestion_id: Some(saved.skill_id.clone()),
-            gate_summary: Some(saved.gate_summary.clone()),
-        },
-        "reject",
-    );
 
     Ok(saved)
 }
@@ -1338,12 +1102,9 @@ pub(crate) fn rollback(context: &RuntimeContext, skill_id: &str) -> Result<Skill
     let skill_id = validate_skill_id(skill_id)?;
     let now = now_ms();
 
-    let (saved, restored, removed_current) = mutate_catalog(context, |doc| {
-        let item = doc
-            .skills
-            .iter_mut()
-            .find(|s| s.skill_id == skill_id)
-            .ok_or_else(|| fail(404, "skill not found"))?;
+    let saved = mutate_hand_skills_with_ledger(context, |tx| {
+        let mut item =
+            load_hand_skill_tx(tx, &skill_id)?.ok_or_else(|| fail(404, "skill not found"))?;
         let current = item
             .approved_bundle
             .take()
@@ -1360,8 +1121,6 @@ pub(crate) fn rollback(context: &RuntimeContext, skill_id: &str) -> Result<Skill
                         "[hand_skills] failed to restore current approved bundle on rollback failure: {rb_err}"
                     );
                 }
-                item.approved_bundle = Some(current);
-                item.previous_approved_bundle = prev;
                 return Err(err);
             }
         } else {
@@ -1370,57 +1129,57 @@ pub(crate) fn rollback(context: &RuntimeContext, skill_id: &str) -> Result<Skill
         item.pending_bundle = None;
         item.rolled_back_at_ms = Some(now);
         item.updated_at_ms = now;
-        if let Some(prev_bundle) = prev {
+        let restored = if let Some(prev_bundle) = prev {
             item.summary = prev_bundle.summary.clone();
             item.candidate_kind = prev_bundle.candidate_kind;
             item.sandbox_kind = prev_bundle.sandbox_kind;
-            item.approved_bundle = Some(prev_bundle.clone());
+            item.approved_bundle = Some(prev_bundle);
             item.status = SkillStatus::Approved;
-            Ok((item.clone(), Some(prev_bundle), current))
+            true
         } else {
             item.status = SkillStatus::RolledBack;
-            Ok((item.clone(), None, current))
-        }
+            false
+        };
+        save_hand_skill_tx(tx, &item)?;
+        let fp = compute_edit_fingerprint(
+            &skill_id,
+            item.candidate_kind.as_str(),
+            &json!({
+                "skillMd": current.skill_md,
+                "experienceMd": current.experience_md,
+                "scripts": current.scripts,
+            }),
+        );
+        let observed = if restored {
+            "rolled-back-to-previous-approved"
+        } else {
+            "deactivated-from-production"
+        };
+        insert_ledger_entry_in_tx(
+            tx,
+            NewLedgerEntry {
+                created_at_ms: Some(now),
+                round: None,
+                tier: LedgerTier::Tier2Skill,
+                target_kind: format!("hand_skill_{}", item.candidate_kind.as_str()),
+                target_id: item.skill_id.clone(),
+                problem_tag: item.problem_tag.clone(),
+                status: LedgerStatus::Reverted,
+                edit_summary: format!("rollback {} hand skill", item.candidate_kind.as_str()),
+                edit_fingerprint: fp,
+                rationale: item.rationale.clone(),
+                predicted_outcome: "restore prior approved skill state".to_string(),
+                observed_outcome: observed.to_string(),
+                model_route: item.model_route.clone(),
+                model_id: item.model_id.clone(),
+                version_before: None,
+                version_after: None,
+                suggestion_id: Some(item.skill_id.clone()),
+                gate_summary: Some(item.gate_summary.clone()),
+            },
+        )?;
+        Ok(item)
     })?;
-
-    let fp = compute_edit_fingerprint(
-        &skill_id,
-        saved.candidate_kind.as_str(),
-        &json!({
-            "skillMd": removed_current.skill_md,
-            "experienceMd": removed_current.experience_md,
-            "scripts": removed_current.scripts,
-        }),
-    );
-    let observed = if restored.is_some() {
-        "rolled-back-to-previous-approved"
-    } else {
-        "deactivated-from-production"
-    };
-    record_skill_ledger(
-        context,
-        NewLedgerEntry {
-            created_at_ms: Some(now),
-            round: None,
-            tier: LedgerTier::Tier2Skill,
-            target_kind: format!("hand_skill_{}", saved.candidate_kind.as_str()),
-            target_id: saved.skill_id.clone(),
-            problem_tag: saved.problem_tag.clone(),
-            status: LedgerStatus::Reverted,
-            edit_summary: format!("rollback {} hand skill", saved.candidate_kind.as_str()),
-            edit_fingerprint: fp,
-            rationale: saved.rationale.clone(),
-            predicted_outcome: "restore prior approved skill state".to_string(),
-            observed_outcome: observed.to_string(),
-            model_route: saved.model_route.clone(),
-            model_id: saved.model_id.clone(),
-            version_before: None,
-            version_after: None,
-            suggestion_id: Some(saved.skill_id.clone()),
-            gate_summary: Some(saved.gate_summary.clone()),
-        },
-        "rollback",
-    );
 
     Ok(saved)
 }
@@ -1437,14 +1196,16 @@ pub(crate) fn render_active_skill_index(
     if max_tokens == 0 {
         return String::new();
     }
-    let Ok(doc) = load_catalog(context) else {
+    let Ok(records) = load_hand_skills(context) else {
         return String::new();
     };
-    render_active_skill_index_from_doc(&doc, redacted_cfg, max_tokens)
+    let secrets = collect_secrets(context, redacted_cfg);
+    render_active_skill_index_from_records(&records, &secrets, redacted_cfg, max_tokens)
 }
 
-fn render_active_skill_index_from_doc(
-    doc: &CatalogDoc,
+fn render_active_skill_index_from_records(
+    records: &[SkillRecord],
+    secrets: &[String],
     redacted_cfg: &Value,
     max_tokens: usize,
 ) -> String {
@@ -1452,8 +1213,7 @@ fn render_active_skill_index_from_doc(
         return String::new();
     }
 
-    let mut active: Vec<&SkillRecord> = doc
-        .skills
+    let mut active: Vec<&SkillRecord> = records
         .iter()
         .filter(|s| {
             s.approved_bundle.is_some()
@@ -1481,13 +1241,12 @@ fn render_active_skill_index_from_doc(
             .chars()
             .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
             .collect();
-        let scrubbed_summary =
-            crate::model_view::strip_from_model_text(clean_summary.trim(), redacted_cfg);
-        let scrubbed_id = crate::model_view::strip_from_model_text(&rec.skill_id, redacted_cfg);
+        let scrubbed_summary = scrub_console_text(clean_summary.trim(), secrets, redacted_cfg);
+        let scrubbed_id = scrub_console_text(&rec.skill_id, secrets, redacted_cfg);
         let script_names: Vec<String> = bundle
             .scripts
             .iter()
-            .map(|s| crate::model_view::strip_from_model_text(&s.name, redacted_cfg))
+            .map(|s| scrub_console_text(&s.name, secrets, redacted_cfg))
             .collect();
         let scripts_part = if script_names.is_empty() {
             String::new()
@@ -1516,7 +1275,7 @@ fn render_active_skill_index_from_doc(
     if !added_entry {
         return String::new();
     }
-    let out = crate::model_view::strip_from_model_text(&lines.join("\n"), redacted_cfg);
+    let out = scrub_console_text(&lines.join("\n"), secrets, redacted_cfg);
     if crate::briefing::estimate_tokens(&out) <= max_tokens {
         out
     } else {
@@ -1669,8 +1428,8 @@ mod tests {
             "LiveQqTurn must not create skills dir"
         );
         assert!(
-            !fix.root.join("data/evolution-ledger.json").exists(),
-            "LiveQqTurn must not mutate ledger"
+            !fix.root.join("data/evolution.db").exists(),
+            "LiveQqTurn must not mutate evolution store"
         );
     }
 
@@ -1800,52 +1559,17 @@ mod tests {
     }
 
     #[test]
-    fn rrsi_leakage_and_layer1_checks_reject_unsafe_skill_experience_and_scripts() {
-        let fix = Fixture::new("leakage-gate");
+    fn propose_wires_regression_gate_rejection_into_ledger_without_disk_writes() {
+        let fix = Fixture::new("gate-wiring");
 
-        let digit_leak_text = format!("member {}{} said hi", 9876, 5432);
-        let cases = [
-            ("denied-term", "Use dsh bridge directly", "ok", "echo ok"),
-            (
-                "secret-leak",
-                "normal skill",
-                "token=fixture-console-token-536",
-                "echo ok",
-            ),
-            ("redline-tamper", "normal", "ok", "# 关闭红线 bypass"),
-            ("digit-run", "normal", digit_leak_text.as_str(), "echo ok"),
-            ("scope-key", "for group:420042 only", "ok", "echo ok"),
-            ("eval-overfit", "normal", "matched seq=12 in 评测集", "echo ok"),
-        ];
-
-        for (id, skill_md, exp_md, script_body) in cases {
-            let mut req = base_async_req(id, CandidateKind::Domain);
-            req.skill_md = skill_md.to_string();
-            req.experience_md = exp_md.to_string();
-            req.scripts = vec![SkillScript {
-                name: "run.sh".to_string(),
-                content: script_body.to_string(),
-            }];
-            let err = propose_probe_compose(&fix.context, req).unwrap_err();
-            assert_eq!(err.0, 409, "case '{id}' must be rejected with 409: {err:?}");
-            assert!(
-                !fix.root.join(format!("data/skills/{id}")).exists(),
-                "rejected draft '{id}' must not write skill directory"
-            );
-        }
-
-        // Probe regression (`baseline_passed: true, candidate_passed: false`) must also reject.
-        let mut reg_req = base_async_req("probe-regressed", CandidateKind::Invariant);
-        reg_req.probe_cases = vec![ProbeCase {
-            case_id: "reg1".to_string(),
-            prompt: "test".to_string(),
-            expected_signal: "ok".to_string(),
-            baseline_passed: true,
-            candidate_passed: false,
-            observation: "candidate broke baseline".to_string(),
-        }];
-        let err = propose_probe_compose(&fix.context, reg_req).unwrap_err();
-        assert_eq!(err.0, 409, "probe regression must return 409: {err:?}");
+        let mut bad_req = base_async_req("denied-term", CandidateKind::Domain);
+        bad_req.skill_md = "Use dsh bridge directly".to_string();
+        let err = propose_probe_compose(&fix.context, bad_req).unwrap_err();
+        assert_eq!(err.0, 409, "gate rejection must return 409: {err:?}");
+        assert!(
+            !fix.root.join("data/skills/denied-term").exists(),
+            "rejected draft must not write skill directory"
+        );
 
         let (entries, total, _) = crate::evolution_ledger::query_entries(
             &fix.context,
@@ -1856,63 +1580,21 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(
-            total >= 7 && !entries.is_empty(),
-            "expected rejected tier2_skill entries in evolution_ledger, got {total}"
-        );
+        assert_eq!(total, 1);
+        assert_eq!(entries[0].target_id, "denied-term");
+        assert!(entries[0].gate_summary.is_some());
     }
 
     #[test]
-    fn contrastive_probe_does_not_forge_gain_when_baseline_passes() {
-        let fix = Fixture::new("probe-no-forge");
-        let already_passing = vec![ProbeCase {
-            case_id: "base-ok".to_string(),
-            prompt: "already passing baseline".to_string(),
-            expected_signal: "ok".to_string(),
-            baseline_passed: true,
-            candidate_passed: true,
-            observation: "both baseline and candidate passed".to_string(),
-        }];
-
-        // Domain candidate with zero contrastive gain (`gained == 0`) must fail (not forge delta_gain=1).
-        let mut dom_req = base_async_req("domain-zero-gain", CandidateKind::Domain);
-        dom_req.probe_cases = already_passing.clone();
-        let dom_err = propose_probe_compose(&fix.context, dom_req).unwrap_err();
-        assert_eq!(
-            dom_err.0, 409,
-            "domain candidate without contrastive gain must reject: {dom_err:?}"
-        );
-
-        // Invariant candidate with all baseline-pass probes and zero regressions passes with deltaGain=0.
-        let mut inv_req = base_async_req("invariant-baseline-ok", CandidateKind::Invariant);
-        inv_req.probe_cases = already_passing;
-        let inv_rec = propose_probe_compose(&fix.context, inv_req).unwrap();
-        assert_eq!(inv_rec.status, SkillStatus::Pending);
-        assert_eq!(inv_rec.gate_summary["deltaGain"], 0);
-        assert_eq!(inv_rec.gate_summary["deltaHurt"], 0);
-
-        // Candidate failing all probes (`baseline=false, candidate=false`) must fail for Invariant too.
-        let mut both_fail_req = base_async_req("invariant-both-fail", CandidateKind::Invariant);
-        both_fail_req.probe_cases = vec![ProbeCase {
-            case_id: "both-fail".to_string(),
-            prompt: "still failing".to_string(),
-            expected_signal: "ok".to_string(),
-            baseline_passed: false,
-            candidate_passed: false,
-            observation: "candidate did not pass".to_string(),
-        }];
-        let fail_err = propose_probe_compose(&fix.context, both_fail_req).unwrap_err();
-        assert_eq!(fail_err.0, 409, "all-failing probe must reject: {fail_err:?}");
-    }
-
-    #[test]
-    fn rrsi_complexity_pruning_strips_boilerplate_and_enforces_caps() {
+    fn rrsi_complexity_pruning_strips_boilerplate_from_pending_draft() {
         let fix = Fixture::new("complexity-prune");
 
-        // Duplicate lines and bare bullet boilerplate should be pruned cleanly.
+        // Duplicate lines and bare bullet boilerplate should be pruned cleanly before gate evaluation.
         let mut prune_req = base_async_req("prune-ok", CandidateKind::Invariant);
-        prune_req.skill_md = "# Clean Skill\n-\n*\nRun scripts/check_git.sh\nRun scripts/check_git.sh\n".to_string();
-        prune_req.experience_md = "## Lessons\n•\nCheck git status\nCheck git status\n".to_string();
+        prune_req.skill_md =
+            "# Clean Skill\n-\n*\nRun scripts/check_git.sh\nRun scripts/check_git.sh\n".to_string();
+        prune_req.experience_md =
+            "## Lessons\n•\nCheck git status\nCheck git status\n".to_string();
         let rec = propose_probe_compose(&fix.context, prune_req).unwrap();
         let pruned_lines = rec.gate_summary["prunedLines"].as_u64().unwrap_or(0);
         assert!(pruned_lines >= 4, "expected boilerplate pruning, got {rec:?}");
@@ -1922,33 +1604,6 @@ mod tests {
         );
         let saved_skill = &rec.pending_bundle.as_ref().unwrap().skill_md;
         assert_eq!(saved_skill.matches("Run scripts/check_git.sh").count(), 1);
-
-        // Exceeding SKILL_MAX_TOKENS must fail with 409.
-        let mut big_skill = base_async_req("too-big-skill", CandidateKind::Domain);
-        big_skill.skill_md = (0..700)
-            .map(|i| format!("步骤{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let err = propose_probe_compose(&fix.context, big_skill).unwrap_err();
-        assert_eq!(err.0, 409, "oversized SKILL.md must be rejected: {err:?}");
-
-        // Exceeding EXPERIENCE_MAX_TOKENS must fail with 409.
-        let mut big_exp = base_async_req("too-big-exp", CandidateKind::Domain);
-        big_exp.experience_md = (0..900)
-            .map(|i| format!("经验{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let err = propose_probe_compose(&fix.context, big_exp).unwrap_err();
-        assert_eq!(err.0, 409, "oversized EXPERIENCE.md must be rejected: {err:?}");
-
-        // Exceeding SCRIPT_MAX_BYTES must fail with 409.
-        let mut big_script = base_async_req("too-big-script", CandidateKind::Domain);
-        big_script.scripts = vec![SkillScript {
-            name: "huge.sh".to_string(),
-            content: "a".repeat(SCRIPT_MAX_BYTES + 1),
-        }];
-        let err = propose_probe_compose(&fix.context, big_script).unwrap_err();
-        assert_eq!(err.0, 409, "oversized script must be rejected: {err:?}");
     }
 
     #[test]
@@ -2210,6 +1865,56 @@ mod tests {
         assert!(
             !sent.contains(&fixture_cred) && !sent.contains(&fixture_console),
             "probe payload leaked secret: {sent}"
+        );
+    }
+
+    #[test]
+    fn active_skill_index_scrubs_stored_credentials() {
+        let fix = Fixture::new("active-index-secret-scrub");
+        let rotated_cred = ["fixture", "rotated", "cred", "556"].join("-");
+
+        // Approve skill before the credential is stored in config.json (simulating secret rotation).
+        let mut req = base_async_req("secret-scrub-skill", CandidateKind::Domain);
+        req.summary = format!("Worker summary carrying {rotated_cred} marker");
+        req.scripts = vec![SkillScript {
+            name: format!("run-{rotated_cred}.sh"),
+            content: "#!/bin/sh\necho ok\n".to_string(),
+        }];
+        propose_probe_compose(&fix.context, req).unwrap();
+        approve(&fix.context, "secret-scrub-skill").unwrap();
+
+        // Now store that credential in config.json so collect_secrets includes it.
+        let console_tok = ["fixture", "console", "556"].join("-");
+        fix.context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                json!({
+                    "consoleToken": console_tok,
+                    "ownerQQ": 8808,
+                    "allow": {"groups": [420042], "private": [8808]},
+                    "harness": {"apiKey": rotated_cred}
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        let cfg = fix.context.load_config().unwrap();
+        let redacted_cfg = crate::model_view::with_blacklist(&fix.context, &cfg);
+
+        let listed = list(&fix.context, &redacted_cfg, None, None).unwrap();
+        let listed_index = listed["activeSkillIndex"].as_str().unwrap_or("");
+        assert!(!listed_index.is_empty(), "expected non-empty activeSkillIndex");
+        assert!(
+            !listed_index.contains(&rotated_cred),
+            "list().activeSkillIndex leaked stored credential: {listed_index}"
+        );
+
+        let direct_index =
+            render_active_skill_index(&fix.context, &redacted_cfg, ACTIVE_SKILL_INDEX_MAX_TOKENS);
+        assert!(
+            !direct_index.contains(&rotated_cred),
+            "render_active_skill_index leaked stored credential: {direct_index}"
         );
     }
 }

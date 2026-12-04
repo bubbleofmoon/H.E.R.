@@ -1017,23 +1017,28 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
             }
             result(&api, with_token(ApiCall::get(format!("/api/socialV2/voices?{}", query_string(&pairs)))), "获取语音库失败：")
         }
-        "qq_say_voice" => result(
-            &api,
-            with_token(
-                ApiCall::post(
-                    "/api/socialV2/say-voice",
-                    json!({
-                        "key": key,
-                        "text": arg_str(args, "text"),
-                        "verify": args.get("verify") != Some(&Value::Bool(false)),
-                        "readback": args.get("readback") == Some(&Value::Bool(true)),
-                        "token": token,
-                    }),
-                )
-                .timeout(300_000),
-            ),
-            "语音合成发送失败：",
-        ),
+        "qq_say_voice" => {
+            if !filter_reads {
+                return say_voice_direct(args, context);
+            }
+            result(
+                &api,
+                with_token(
+                    ApiCall::post(
+                        "/api/socialV2/say-voice",
+                        json!({
+                            "key": key,
+                            "text": arg_str(args, "text"),
+                            "verify": args.get("verify") != Some(&Value::Bool(false)),
+                            "readback": args.get("readback") == Some(&Value::Bool(true)),
+                            "token": token,
+                        }),
+                    )
+                    .timeout(300_000),
+                ),
+                "语音合成发送失败：",
+            )
+        }
         "qq_get_self_image" => {
             let q = query_string(&[("key", key.to_string())]);
             // 45 s: the console may wait up to 15 s for another caller's avatar fetch, then fetch itself
@@ -1067,6 +1072,75 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
         "qq_get_forward_msg" => forward_msg(&api, key, token, arg_str(args, "id")),
         other => ToolOutcome::error(format!("MCP error -32602: Tool {other} not found")),
     }
+}
+
+struct RuntimeVoiceDelivery;
+
+impl crate::voice_delivery::VoiceDeliveryAdapter for RuntimeVoiceDelivery {
+    fn onebot(
+        &self,
+        context: &RuntimeContext,
+        cfg: &Value,
+    ) -> Result<crate::onebot::OneBot, String> {
+        crate::voice_delivery::onebot_for_runtime(context, cfg)
+    }
+
+    fn check_mute(
+        &self,
+        context: &RuntimeContext,
+        cfg: &Value,
+        key: &str,
+        token: &str,
+    ) -> Result<(), (u16, String)> {
+        crate::console::mute_send_denial(context, cfg, key, token)
+    }
+
+    fn send_fallback_text(
+        &self,
+        context: &RuntimeContext,
+        cfg: &Value,
+        req: &crate::voice_delivery::TextFallbackRequest<'_>,
+    ) -> (u16, Value) {
+        crate::console::say_voice_fallback_text(context, cfg, req)
+    }
+}
+
+fn say_voice_direct(args: &Value, context: &RuntimeContext) -> ToolOutcome {
+    let cfg = match config(context) {
+        Ok(cfg) => cfg,
+        Err(e) => return fail("语音合成发送失败：", e),
+    };
+    let req = crate::voice_delivery::SayVoiceRequest {
+        key: arg_str(args, "key"),
+        token: arg_str(args, "token"),
+        text: arg_str(args, "text"),
+        verify: Some(args.get("verify") != Some(&Value::Bool(false))),
+        readback: args.get("readback") == Some(&Value::Bool(true)),
+    };
+    let outcome = crate::voice_delivery::say_voice(
+        context,
+        &cfg,
+        &req,
+        None,
+        &RuntimeVoiceDelivery,
+    );
+    if (200..300).contains(&outcome.status) {
+        if outcome.body.get("ok") == Some(&Value::Bool(true)) {
+            return ToolOutcome::text(serialize_model_data(&outcome.body));
+        }
+        if outcome.body.get("ok") != Some(&Value::Bool(false)) {
+            let mut unknown = fail("语音合成发送失败：", "发送响应无法确认".to_string());
+            unknown.delivery_unknown = true;
+            return unknown;
+        }
+    }
+    let message = error_text(
+        outcome.body.get("error"),
+        &format!("桥接 API HTTP {}", outcome.status),
+    );
+    let mut tool_outcome = fail("语音合成发送失败：", message);
+    tool_outcome.delivery_unknown = outcome.delivery_unknown;
+    tool_outcome
 }
 
 fn result(api: &Api<'_>, call: ApiCall, prefix: &str) -> ToolOutcome {
