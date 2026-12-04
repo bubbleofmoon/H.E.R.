@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const STORE_REL: &str = "eval/ab-sessions.json";
 const LOCK_REL: &str = "locks/eval-ab.lock";
@@ -233,42 +233,40 @@ fn compute_stats(sessions: &[AbSessionStored]) -> AbStats {
     }
 }
 
-fn open_eval_lock(root: &Path) -> Result<fs::File, Failure> {
-    let deadline = Instant::now() + LOCK_WAIT;
-    loop {
-        let target = resolve_contained_path(root, "data", LOCK_REL, PathIntent::WriteFile)
-            .map_err(|_| fail(503, "eval ab lock path is unavailable"))?;
-        if resolve_contained_path(root, "data", LOCK_REL, PathIntent::WriteFile)
-            .map_err(|_| fail(503, "eval ab lock path is unavailable"))?
-            != target
-        {
-            return Err(fail(503, "eval ab lock path is unavailable"));
+fn try_open_eval_lock(root: &Path) -> crate::evolution_ledger::LeafLockOutcome {
+    use crate::evolution_ledger::LeafLockOutcome;
+    let Ok(target) = resolve_contained_path(root, "data", LOCK_REL, PathIntent::WriteFile) else {
+        return LeafLockOutcome::Unavailable(503, "eval ab lock path is unavailable".to_string());
+    };
+    if resolve_contained_path(root, "data", LOCK_REL, PathIntent::WriteFile).ok().as_ref()
+        != Some(&target)
+    {
+        return LeafLockOutcome::Unavailable(503, "eval ab lock path is unavailable".to_string());
+    }
+    let file = match open_gate(&target, Gate::Create) {
+        Ok(file) => file,
+        Err(GateError::Open(_)) => {
+            return LeafLockOutcome::Unavailable(503, "eval ab lock could not be opened".to_string())
         }
-        let file = open_gate(&target, Gate::Create).map_err(|err| match err {
-            GateError::Open(_) => fail(503, "eval ab lock could not be opened"),
-            _ => fail(503, "eval ab lock path is unavailable"),
-        })?;
-        match file.try_lock() {
-            Ok(()) => {
-                let meta = file
-                    .metadata()
-                    .map_err(|_| fail(503, "eval ab lock metadata unavailable"))?;
-                if !meta.is_file()
-                    || is_link(&meta)
-                    || file_link_count(&file).ok() != Some(1)
-                {
-                    return Err(fail(503, "eval ab lock path is invalid"));
-                }
-                return Ok(file);
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return Err(fail(503, "eval ab store is busy"));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => return Err(fail(503, "eval ab lock failed")),
+        Err(_) => {
+            return LeafLockOutcome::Unavailable(503, "eval ab lock path is unavailable".to_string())
         }
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let Ok(meta) = file.metadata() else {
+                return LeafLockOutcome::Unavailable(
+                    503,
+                    "eval ab lock metadata unavailable".to_string(),
+                );
+            };
+            if !meta.is_file() || is_link(&meta) || file_link_count(&file).ok() != Some(1) {
+                return LeafLockOutcome::Unavailable(503, "eval ab lock path is invalid".to_string());
+            }
+            LeafLockOutcome::Acquired(file)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => LeafLockOutcome::Busy,
+        Err(_) => LeafLockOutcome::Unavailable(503, "eval ab lock failed".to_string()),
     }
 }
 
@@ -289,11 +287,9 @@ fn read_doc(root: &Path) -> Result<AbDoc, Failure> {
     Ok(doc)
 }
 
-fn write_doc(root: &Path, doc: &AbDoc) -> Result<(), Failure> {
+fn write_doc_bytes(root: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let target = resolve_contained_path(root, "data", STORE_REL, PathIntent::WriteFile)
         .map_err(|_| fail(500, "eval ab store path is unavailable"))?;
-    let bytes =
-        serde_json::to_vec_pretty(doc).map_err(|_| fail(500, "eval ab store encode failed"))?;
     let staged = stage(&target, &mut &bytes[..], None)
         .map_err(|_| fail(500, "eval ab store staging failed"))?;
     staged
@@ -317,16 +313,22 @@ fn mutate<T>(
     change: impl FnOnce(&mut AbDoc) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     let canonical = validate_eval_root(root).map_err(|e| fail(400, e))?;
-    let _process = GATE.lock().unwrap_or_else(|p| p.into_inner());
-    let _file = open_eval_lock(&canonical)?;
-    let mut doc = read_doc(&canonical)?;
-    let out = change(&mut doc)?;
-    if doc.sessions.len() > MAX_SESSIONS {
-        let excess = doc.sessions.len() - MAX_SESSIONS;
-        doc.sessions.drain(0..excess);
-    }
-    write_doc(&canonical, &doc)?;
-    Ok(out)
+    crate::evolution_ledger::mutate_locked_json_with(
+        &GATE,
+        LOCK_WAIT,
+        "eval ab store",
+        || try_open_eval_lock(&canonical),
+        || read_doc(&canonical),
+        |bytes| write_doc_bytes(&canonical, bytes),
+        |doc| {
+            let out = change(doc)?;
+            if doc.sessions.len() > MAX_SESSIONS {
+                let excess = doc.sessions.len() - MAX_SESSIONS;
+                doc.sessions.drain(0..excess);
+            }
+            Ok(out)
+        },
+    )
 }
 
 pub(crate) fn list_sessions(root: &Path, session_id: Option<&str>) -> Result<Value, Failure> {

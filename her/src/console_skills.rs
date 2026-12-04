@@ -387,7 +387,15 @@ mod tests {
                 "rationale": "Prevent dirty state",
                 "skillMd": "# VM Check\nRun scripts/check.sh",
                 "experienceMd": "## Findings\nClean status check works.",
-                "scripts": [{ "name": "check.sh", "content": "#!/bin/sh\ngit status --short\n" }]
+                "scripts": [{ "name": "check.sh", "content": "#!/bin/sh\ngit status --short\n" }],
+                "probeCases": [{
+                    "caseId": "c1",
+                    "prompt": "clean repo",
+                    "expectedSignal": "ok",
+                    "baselinePassed": false,
+                    "candidatePassed": true,
+                    "observation": "detected clean status"
+                }]
             })
             .to_string(),
         );
@@ -444,7 +452,15 @@ mod tests {
                 "maxProbes": 1,
                 "summary": "Scroll safely on phone",
                 "skillMd": "# Phone Scroll\nSwipe carefully.",
-                "experienceMd": "## Findings\nAvoid edge swipe."
+                "experienceMd": "## Findings\nAvoid edge swipe.",
+                "probeCases": [{
+                    "caseId": "p1",
+                    "prompt": "scroll feed",
+                    "expectedSignal": "ok",
+                    "baselinePassed": false,
+                    "candidatePassed": true,
+                    "observation": "avoids edge swipe"
+                }]
             })
             .to_string(),
         );

@@ -333,6 +333,55 @@ impl ModelRunner {
     }
 }
 
+pub(super) fn rank_cached_probe(
+    reader: &Reader<'_>,
+    probe: &[f32],
+    excluded: &str,
+    limit: usize,
+    ceiling: f64,
+) -> Option<Vec<Hit>> {
+    if !reader.conn.is_autocommit()
+        || probe.is_empty()
+        || probe.iter().any(|v| !v.is_finite())
+        || probe.iter().all(|v| *v == 0.0)
+    {
+        return None;
+    }
+    let expected_bytes = std::mem::size_of_val(probe) as i64;
+    let query_vector: Vec<u8> = probe.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    register_sqlite_vec(reader.conn).ok()?;
+
+    let tx = Transaction::new_unchecked(reader.conn, TransactionBehavior::Deferred).ok()?;
+    let (visibility, args) = scope(&tx, reader).ok()?;
+    let sql = format!(
+        "WITH scoped AS MATERIALIZED (
+            SELECT m.id, vec_distance_cosine(e.embedding, ?1) AS distance
+            FROM memory m JOIN memory_embedding_cache e ON e.memory_id = m.id
+            WHERE length(e.embedding) = ?2 AND {visibility}{excluded}
+         )
+         SELECT m.id, m.owner_id, m.scope, m.kind, m.subject, m.content,
+                s.distance, m.pinned, m.importance, m.hits, m.created_at,
+                m.tags, m.source, m.last_used_at, m.owner_type, m.archived, m.expires_at
+         FROM scoped s JOIN memory m ON m.id = s.id
+         WHERE s.distance <= ?
+         ORDER BY s.distance, m.id LIMIT {limit}"
+    );
+    let mut refs: Vec<&dyn ToSql> = vec![&query_vector, &expected_bytes];
+    refs.extend(args.iter().map(|arg| arg as &dyn ToSql));
+    refs.push(&ceiling);
+    let mut stmt = tx.prepare(&sql).ok()?;
+    let hits = stmt
+        .query_map(refs.as_slice(), |row| {
+            let row = read_row(row)?;
+            let similarity = 1.0 - row.6;
+            Ok(hit_from_row(row, similarity))
+        })
+        .ok()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ok()?;
+    Some(hits)
+}
+
 pub(super) fn rank_with_ceiling(
     semantic: SemanticQuery<'_>,
     reader: &Reader<'_>,
