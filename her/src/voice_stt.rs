@@ -223,75 +223,86 @@ pub(crate) trait Transcriber {
 /// `200` with a `Content-Length` JSON object (at most `REPLY_MAX_BYTES`) whose string `text` is the transcript. Other
 /// members are ignored.
 pub(crate) struct HttpTranscriber {
-    url: String,
+    endpoint: crate::loopback_http::LoopbackEndpoint,
+    transport: std::sync::Arc<dyn crate::loopback_http::Transport>,
 }
 
 impl HttpTranscriber {
     /// The helper at `origin`, which must be `http://<loopback IP literal>:<port>` with nothing after it
-    /// (`loopback_http::parse_loopback_origin`): member audio goes to this host only, and no name is resolved.
+    /// (`loopback_http::LoopbackEndpoint::parse`): member audio goes to this host only, and no name is resolved.
     pub(crate) fn new(origin: &str) -> Option<Self> {
-        let origin = crate::loopback_http::parse_loopback_origin(origin)?;
-        Some(Self { url: format!("{origin}{PATH}") })
+        Self::with_transport(
+            origin,
+            std::sync::Arc::new(crate::loopback_http::TcpTransport),
+        )
+    }
+
+    pub(crate) fn with_transport(
+        origin: &str,
+        transport: std::sync::Arc<dyn crate::loopback_http::Transport>,
+    ) -> Option<Self> {
+        let endpoint = crate::loopback_http::LoopbackEndpoint::parse(origin).ok()?;
+        Some(Self {
+            endpoint,
+            transport,
+        })
     }
 }
 
 impl Transcriber for HttpTranscriber {
     fn transcribe(&self, audio: &[u8], deadline: Instant) -> Result<String, Failure> {
         let left = crate::loopback_http::remaining_timeout(deadline).ok_or(Failure::TimedOut)?;
-        let client = crate::loopback_http::build_blocking_client(left, left).map_err(|_| Failure::Unreachable)?;
-        let mut resp = client
-            .post(&self.url)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(audio.to_vec())
-            .timeout(left)
-            .send()
-            .map_err(reqwest_failure)?;
-        if resp.status() != reqwest::StatusCode::OK {
+        let req = crate::loopback_http::HttpRequest {
+            method: "POST",
+            path: PATH,
+            headers: &[("Content-Type", "application/octet-stream")],
+            body: Some(audio),
+        };
+        let limits = crate::loopback_http::ResponseLimits::new(REPLY_MAX_BYTES);
+        let head = crate::loopback_http::transmit(
+            &*self.transport,
+            &self.endpoint,
+            &req,
+            crate::loopback_http::Deadlines::within(left, left),
+        )
+        .and_then(|pending| pending.read_head(limits.max_head_bytes))
+        .map_err(http_failure)?;
+        if head.status != 200 {
             return Err(Failure::Refused);
         }
-        if resp.headers().contains_key(reqwest::header::TRANSFER_ENCODING) {
+        if head.header("transfer-encoding").is_some() {
             return Err(Failure::InvalidReply);
         }
-        let length = resp
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<usize>().ok())
+        let length = head
+            .header("content-length")
+            .and_then(|s| s.parse::<usize>().ok())
             .filter(|len| *len <= REPLY_MAX_BYTES)
             .ok_or(Failure::InvalidReply)?;
-        let body = crate::loopback_http::read_bounded(&mut resp, length).map_err(|err| match err {
-            crate::loopback_http::ReadBoundedError::TooLarge => Failure::InvalidReply,
-            crate::loopback_http::ReadBoundedError::Io(error) => read_failure(error),
-        })?;
-        if body.len() != length {
+        let resp = head.read_body(limits).map_err(http_failure)?;
+        if resp.body.len() != length {
             return Err(Failure::InvalidReply);
         }
-        let value: Value = serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)?;
-        value.get("text").and_then(Value::as_str).map(str::to_string).ok_or(Failure::InvalidReply)
+        let value: Value = serde_json::from_slice(&resp.body).map_err(|_| Failure::InvalidReply)?;
+        value
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or(Failure::InvalidReply)
     }
 }
 
-fn reqwest_failure(error: reqwest::Error) -> Failure {
-    match crate::loopback_http::classify_reqwest(&error) {
-        crate::loopback_http::ReqwestClass::Timeout => Failure::TimedOut,
-        crate::loopback_http::ReqwestClass::Connect => Failure::Unreachable,
-        crate::loopback_http::ReqwestClass::Other => {
-            if error.is_redirect() {
-                Failure::Refused
-            } else if error.is_decode() {
-                Failure::InvalidReply
-            } else {
-                Failure::Unreachable
-            }
-        }
+fn http_failure(error: crate::loopback_http::HttpError) -> Failure {
+    if error.timed_out {
+        return Failure::TimedOut;
     }
-}
-
-fn read_failure(error: std::io::Error) -> Failure {
-    if crate::loopback_http::is_timeout_io(&error) {
-        Failure::TimedOut
-    } else {
-        Failure::InvalidReply
+    match error.kind {
+        crate::loopback_http::HttpErrorKind::Connect(_)
+        | crate::loopback_http::HttpErrorKind::Write
+        | crate::loopback_http::HttpErrorKind::InvalidRequest => Failure::Unreachable,
+        crate::loopback_http::HttpErrorKind::Read
+        | crate::loopback_http::HttpErrorKind::InvalidResponse
+        | crate::loopback_http::HttpErrorKind::BodyTooLarge
+        | crate::loopback_http::HttpErrorKind::Other => Failure::InvalidReply,
     }
 }
 

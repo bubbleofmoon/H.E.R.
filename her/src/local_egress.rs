@@ -18,100 +18,14 @@ use std::sync::{Arc, OnceLock};
 /// (`http://127.0.0.1:<port>`, `http://[::1]:<port>`, or `http://localhost:<port>`) with optional
 /// clean path segments. Enforced identically in production and tests.
 pub(crate) fn ensure_loopback_only_endpoint(url: &str) -> Result<(), String> {
-    if url.is_empty()
-        || url.trim() != url
-        || url
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
-    {
-        return Err("local egress endpoint must be a clean http:// loopback URL".to_string());
-    }
-    let after_scheme = url
-        .strip_prefix("http://")
-        .ok_or_else(|| "local egress endpoint must use http:// (https and remote schemes are blocked)".to_string())?;
-    let parsed = url::Url::parse(url)
-        .map_err(|_| "local egress endpoint is not a valid URL".to_string())?;
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err("local egress endpoint must not contain credentials, query, or fragment".to_string());
-    }
-    let raw_path = after_scheme.find('/').map(|idx| &after_scheme[idx..]);
-    let authority = &after_scheme[..after_scheme.len() - raw_path.map_or(0, str::len)];
-    if authority.is_empty()
-        || authority.chars().any(|ch| {
-            matches!(ch, '/' | '?' | '#' | '@' | '\\')
-                || ch.is_ascii_control()
-                || ch.is_ascii_whitespace()
-        })
-        || authority.ends_with(':')
-    {
-        return Err("local egress endpoint authority is invalid".to_string());
-    }
-    if let Some(path) = raw_path {
-        if path.contains("//") {
-            return Err("local egress endpoint path must not contain empty segments".to_string());
-        }
-        let lower = path.to_ascii_lowercase();
-        if lower.contains("%2f") || lower.contains("%5c") {
-            return Err("local egress endpoint path must not contain encoded slashes".to_string());
-        }
-        let inner = path.strip_prefix('/').unwrap_or(path);
-        let inner = inner.strip_suffix('/').unwrap_or(inner);
-        if !inner.is_empty()
-            && inner.split('/').any(|seg| {
-                seg.is_empty()
-                    || seg == "."
-                    || seg == ".."
-                    || seg.eq_ignore_ascii_case("%2e")
-                    || seg.eq_ignore_ascii_case("%2e%2e")
-                    || seg.eq_ignore_ascii_case(".%2e")
-                    || seg.eq_ignore_ascii_case("%2e.")
-            })
-        {
-            return Err("local egress endpoint path must not contain dot segments".to_string());
-        }
-    }
-
-    let (host_str, port_str) = if let Some(rest) = authority.strip_prefix('[') {
-        let (host, tail) = rest
-            .split_once(']')
-            .ok_or_else(|| "local egress endpoint has an invalid IPv6 authority".to_string())?;
-        let port = tail
-            .strip_prefix(':')
-            .ok_or_else(|| "local egress endpoint requires an explicit :<port>".to_string())?;
-        let v6 = host
-            .parse::<Ipv6Addr>()
-            .map_err(|_| "local egress endpoint IPv6 host must be [::1]".to_string())?;
-        if v6 != Ipv6Addr::LOCALHOST {
-            return Err("local egress endpoint IPv6 host must be strictly [::1]".to_string());
-        }
-        (host, port)
-    } else {
-        let (host, port) = authority
-            .rsplit_once(':')
-            .ok_or_else(|| "local egress endpoint requires an explicit :<port>".to_string())?;
-        let allowed_host = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
-        if !allowed_host {
-            return Err(format!(
-                "local egress endpoint host '{host}' blocked: only 127.0.0.1, [::1], or localhost allowed"
-            ));
-        }
-        (host, port)
-    };
-    let _ = host_str;
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("local egress endpoint requires a numeric non-zero port".to_string());
-    }
-    let port = port_str
-        .parse::<u16>()
-        .ok()
-        .filter(|p| *p != 0)
-        .ok_or_else(|| "local egress endpoint port must be between 1 and 65535".to_string())?;
-    let _ = port;
-    Ok(())
+    crate::loopback_http::validate_loopback_url(
+        url,
+        crate::loopback_http::LoopbackUrlPolicy {
+            host: crate::loopback_http::LoopbackHostPolicy::StrictLocalhost,
+            path: crate::loopback_http::LoopbackPathPolicy::OptionalCleanPath,
+        },
+    )
+    .map(|_| ())
 }
 
 /// DNS resolver that unconditionally refuses every host except `localhost`, `127.0.0.1`, and `::1`.
