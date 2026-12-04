@@ -2,7 +2,8 @@
 //! on `Persona` candidates (`MAX_NARROWING_PASSES = 1`).
 
 use super::layer1::{added_segments, split_evolving_core};
-use serde_json::{json, Value};
+use super::scoring::build_evolving_core_patch;
+use serde_json::Value;
 
 pub(crate) const MAX_NARROWING_PASSES: u8 = 1;
 
@@ -91,56 +92,24 @@ pub(crate) fn try_build_iff_narrowed(
     match part {
         "core" => {
             let cand_core = candidate_version["core"].as_str().unwrap_or("");
-            let (locked_prefix, evolving) = split_evolving_core(cand_core);
+            let (_, evolving) = split_evolving_core(cand_core);
             let narrowed_evolving = rewrite_text(evolving);
             if narrowed_evolving == evolving {
                 return None;
             }
-            let rebuilt_core = if locked_prefix.trim_end().is_empty() {
-                format!(
-                    "{}\n{}",
-                    crate::persona::EVOLVING_CORE_MARKER,
-                    narrowed_evolving
-                )
-            } else {
-                format!(
-                    "{}\n\n{}\n{}",
-                    locked_prefix.trim_end(),
-                    crate::persona::EVOLVING_CORE_MARKER,
-                    narrowed_evolving
-                )
-            };
-            let mut new_cand = candidate_version.clone();
-            new_cand["core"] = json!(rebuilt_core);
-            Some((narrowed_evolving, json!({ "core": rebuilt_core }), new_cand))
+            let (new_patch, new_cand) =
+                build_evolving_core_patch(candidate_version, "core", &narrowed_evolving);
+            Some((narrowed_evolving, new_patch, new_cand))
         }
-        "notes" => {
-            let cand_notes = candidate_version["notes"].as_str().unwrap_or("");
-            let narrowed_notes = rewrite_text(cand_notes);
-            if narrowed_notes == cand_notes {
+        "notes" | "compact" => {
+            let cand_text = candidate_version[part].as_str().unwrap_or("");
+            let narrowed_text = rewrite_text(cand_text);
+            if narrowed_text == cand_text {
                 return None;
             }
-            let mut new_cand = candidate_version.clone();
-            new_cand["notes"] = json!(narrowed_notes);
-            Some((
-                narrowed_notes.clone(),
-                json!({ "notes": narrowed_notes }),
-                new_cand,
-            ))
-        }
-        "compact" => {
-            let cand_compact = candidate_version["compact"].as_str().unwrap_or("");
-            let narrowed_compact = rewrite_text(cand_compact);
-            if narrowed_compact == cand_compact {
-                return None;
-            }
-            let mut new_cand = candidate_version.clone();
-            new_cand["compact"] = json!(narrowed_compact);
-            Some((
-                narrowed_compact.clone(),
-                json!({ "compact": narrowed_compact }),
-                new_cand,
-            ))
+            let (new_patch, new_cand) =
+                build_evolving_core_patch(candidate_version, part, &narrowed_text);
+            Some((narrowed_text, new_patch, new_cand))
         }
         _ => None,
     }

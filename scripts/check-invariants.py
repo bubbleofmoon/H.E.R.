@@ -7,9 +7,19 @@ Enforces:
    outside her/src/config.rs, her/src/config_tx.rs, and her/src/settings/registry/access.rs.
 3. memory-db-direct-open: no Connection::open* on memory.db outside her/src/memory.rs
    and her/src/backup.rs.
-4. shrinking per-file ratchet (scripts/invariants-ratchet.json) across her/src and
-   her-memory/src for non-test `.unwrap()`, `.expect()`, and undocumented `unsafe {`
-   blocks (blocks lacking a `SAFETY:` comment on the same line or within 5 preceding lines).
+4. evolution-db-direct-open: no Connection::open* on evolution.db / evolution_db_path
+   outside her/src/evolution_store.rs and her/src/backup.rs.
+5. no-reqwest-blocking: no reqwest::blocking in non-test Rust sources under
+   her/src, her-memory/src, and her-voice/src.
+6. no-upward-console-import: no console::, console_agent, console_reply, or
+   console_voice references in lower-layer modules (briefing, faithfulness, eval,
+   runtime, voice_delivery, wake_snapshot, reply_timing).
+7. no-regression-gate-caller-cycle: no persona_suggestions, playbook, or hand_skills
+   module references in non-test code under her/src/regression_gate/.
+8. shrinking per-file ratchet (scripts/invariants-ratchet.json) across her/src,
+   her-memory/src, and her-voice/src for non-test `.unwrap()`, `.expect()`, and
+   undocumented `unsafe {` blocks (blocks lacking a `SAFETY:` comment on the same
+   line or within 5 preceding lines).
 
 Run: python -I scripts/check-invariants.py [--root PATH] [--update-ratchet]
 """
@@ -37,6 +47,20 @@ MEMORY_DB_OPEN_ALLOWLIST = frozenset({
     "her/src/memory.rs",
     "her/src/backup.rs",
 })
+EVOLUTION_DB_OPEN_ALLOWLIST = frozenset({
+    "her/src/evolution_store.rs",
+    "her/src/backup.rs",
+})
+UPWARD_CONSOLE_RESTRICTED_FILES = frozenset({
+    "her/src/briefing.rs",
+    "her/src/faithfulness.rs",
+    "her/src/runtime.rs",
+    "her/src/voice_delivery.rs",
+    "her/src/wake_snapshot.rs",
+    "her/src/reply_timing.rs",
+})
+UPWARD_CONSOLE_RESTRICTED_PREFIX = "her/src/eval/"
+REGRESSION_GATE_PREFIX = "her/src/regression_gate/"
 
 MODE_EQ_RE = re.compile(
     r'(?:==|!=)\s*"(?:chat|reserved|reserved2|closed-agent)"'
@@ -47,6 +71,10 @@ OWNER_QQ_READ_RE = re.compile(
 )
 CONN_OPEN_RE = re.compile(r"\bConnection::open\w*\s*\(")
 MEMORY_DB_CTX_RE = re.compile(r"memory\.db|RuntimeArea::Memory|\bmemory_db_path\b")
+EVOLUTION_DB_CTX_RE = re.compile(r"evolution\.db|\bevolution_db_path\b")
+REQWEST_BLOCKING_RE = re.compile(r"\breqwest\s*::\s*blocking\b")
+UPWARD_CONSOLE_RE = re.compile(r"\b(?:console::|console_(?:agent|reply|voice)\b)")
+REGRESSION_GATE_CYCLE_RE = re.compile(r"\b(?:persona_suggestions|playbook|hand_skills)\b")
 UNWRAP_RE = re.compile(r"\.unwrap\s*\(")
 EXPECT_RE = re.compile(r"\.expect\s*\(")
 UNSAFE_BLOCK_RE = re.compile(r"\bunsafe\s*\{")
@@ -471,14 +499,29 @@ def write_ratchet(root: Path) -> Path:
     return ratchet_path
 
 
+def _is_upward_console_restricted(rel: str) -> bool:
+    return rel in UPWARD_CONSOLE_RESTRICTED_FILES or rel.startswith(UPWARD_CONSOLE_RESTRICTED_PREFIX)
+
+
 def scan_repository(root: Path = ROOT) -> list[str]:
-    """Scan non-test Rust files under her/src and her-memory/src and return invariant findings."""
+    """Scan non-test Rust files under workspace crates and return invariant findings."""
     findings: list[str] = []
     baseline = load_ratchet(root)
     for rel, path in _iter_non_test_rust_files(root):
         raw_text = path.read_text(encoding="utf-8", errors="replace")
+        code_only, comments_only = _split_code_and_comments(raw_text)
+        non_test_code = _strip_cfg_test_items(code_only)
+        masked_code = mask_literals_preserving_lines(non_test_code)
+        masked_lines = [(idx, line) for idx, line in enumerate(masked_code.splitlines(), 1)]
+
+        for lineno, line in masked_lines:
+            if REQWEST_BLOCKING_RE.search(line):
+                findings.append(
+                    f"{rel}:{lineno}: no-reqwest-blocking: reqwest::blocking is banned in non-test sources; use async reqwest"
+                )
+
         if rel.startswith("her/src/"):
-            lines = extract_non_test_lines(raw_text)
+            lines = [(idx, line) for idx, line in enumerate(non_test_code.splitlines(), 1)]
             for idx, (lineno, line) in enumerate(lines):
                 if rel not in MODE_ALLOWLIST and MODE_EQ_RE.search(line):
                     findings.append(
@@ -488,15 +531,46 @@ def scan_repository(root: Path = ROOT) -> list[str]:
                     findings.append(
                         f"{rel}:{lineno}: owner-qq-direct-read: read ownerQQ via config::owner_id / config_tx / settings registry"
                     )
-                if rel not in MEMORY_DB_OPEN_ALLOWLIST and CONN_OPEN_RE.search(line):
+                if CONN_OPEN_RE.search(line):
                     window = "\n".join(wline for _, wline in lines[max(0, idx - 12) : min(len(lines), idx + 7)])
-                    if MEMORY_DB_CTX_RE.search(window):
+                    if rel not in MEMORY_DB_OPEN_ALLOWLIST and MEMORY_DB_CTX_RE.search(window):
                         findings.append(
                             f"{rel}:{lineno}: memory-db-direct-open: open memory.db only via her/src/memory.rs or her/src/backup.rs"
                         )
+                    if rel not in EVOLUTION_DB_OPEN_ALLOWLIST and EVOLUTION_DB_CTX_RE.search(window):
+                        findings.append(
+                            f"{rel}:{lineno}: evolution-db-direct-open: open evolution.db only via her/src/evolution_store.rs or her/src/backup.rs"
+                        )
+
+            check_console = _is_upward_console_restricted(rel)
+            check_reg_cycle = rel.startswith(REGRESSION_GATE_PREFIX)
+            if check_console or check_reg_cycle:
+                for lineno, line in masked_lines:
+                    if check_console and UPWARD_CONSOLE_RE.search(line):
+                        findings.append(
+                            f"{rel}:{lineno}: no-upward-console-import: lower-layer module must not reference console adapters"
+                        )
+                    if check_reg_cycle and REGRESSION_GATE_CYCLE_RE.search(line):
+                        findings.append(
+                            f"{rel}:{lineno}: no-regression-gate-caller-cycle: regression_gate must not import persona_suggestions, playbook, or hand_skills"
+                        )
 
         file_baseline = baseline.get(rel, {})
-        metric_lines = _collect_file_ratchet_lines(raw_text)
+        comment_lines = comments_only.splitlines()
+        unwrap_lines = [masked_code.count("\n", 0, m.start()) + 1 for m in UNWRAP_RE.finditer(masked_code)]
+        expect_lines = [masked_code.count("\n", 0, m.start()) + 1 for m in EXPECT_RE.finditer(masked_code)]
+        undocumented_unsafe_lines: list[int] = []
+        for m in UNSAFE_BLOCK_RE.finditer(masked_code):
+            lineno = masked_code.count("\n", 0, m.start()) + 1
+            start_idx = max(0, lineno - 1 - SAFETY_LOOKBACK_LINES)
+            window = "\n".join(comment_lines[start_idx:lineno])
+            if not SAFETY_COMMENT_RE.search(window):
+                undocumented_unsafe_lines.append(lineno)
+        metric_lines = {
+            "unwrap": unwrap_lines,
+            "expect": expect_lines,
+            "undocumented_unsafe": undocumented_unsafe_lines,
+        }
         for metric in RATCHET_METRICS:
             occur_lines = metric_lines[metric]
             actual = len(occur_lines)

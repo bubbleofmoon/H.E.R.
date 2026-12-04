@@ -177,6 +177,38 @@ pub(crate) fn prune_text_lines(text: &str, forbidden_dups: &HashSet<String>) -> 
     (out_lines.join("\n"), pruned)
 }
 
+/// Reassembles a `core` update around `EVOLVING_CORE_MARKER` or builds a direct
+/// `notes`/`compact` patch and updated candidate object from `base_version`.
+pub(super) fn build_evolving_core_patch(
+    base_version: &Value,
+    part: &str,
+    new_part_text: &str,
+) -> (Value, Value) {
+    let value_str = if part == "core" {
+        let base_core = base_version["core"].as_str().unwrap_or("");
+        let (locked_prefix, _) = split_evolving_core(base_core);
+        let trimmed_prefix = locked_prefix.trim_end();
+        if new_part_text.is_empty() {
+            trimmed_prefix.to_string()
+        } else if trimmed_prefix.is_empty() {
+            format!("{}\n{}", crate::persona::EVOLVING_CORE_MARKER, new_part_text)
+        } else {
+            format!(
+                "{}\n\n{}\n{}",
+                trimmed_prefix,
+                crate::persona::EVOLVING_CORE_MARKER,
+                new_part_text
+            )
+        }
+    } else {
+        new_part_text.to_string()
+    };
+    let patch = json!({ part: value_str });
+    let mut new_cand = base_version.clone();
+    new_cand[part] = json!(value_str);
+    (patch, new_cand)
+}
+
 pub(crate) fn apply_structural_pruning(
     baseline_version: &Value,
     part: &str,
@@ -205,30 +237,13 @@ pub(crate) fn apply_structural_pruning(
                     0,
                 );
             }
-            let rebuilt_core = if pruned_evolving.is_empty() {
-                locked_prefix.trim_end().to_string()
-            } else if locked_prefix.trim_end().is_empty() {
-                format!(
-                    "{}\n{}",
-                    crate::persona::EVOLVING_CORE_MARKER,
-                    pruned_evolving
-                )
-            } else {
-                format!(
-                    "{}\n\n{}\n{}",
-                    locked_prefix.trim_end(),
-                    crate::persona::EVOLVING_CORE_MARKER,
-                    pruned_evolving
-                )
-            };
-            let new_patch = json!({ "core": rebuilt_core });
-            let mut new_cand = candidate_version.clone();
-            new_cand["core"] = json!(rebuilt_core);
+            let (new_patch, new_cand) =
+                build_evolving_core_patch(candidate_version, "core", &pruned_evolving);
             (pruned_evolving, new_patch, new_cand, count)
         }
-        "notes" => {
-            let cand_notes = candidate_version["notes"].as_str().unwrap_or("");
-            let (pruned_notes, count) = prune_text_lines(cand_notes, &empty_set);
+        "notes" | "compact" => {
+            let cand_text = candidate_version[part].as_str().unwrap_or("");
+            let (pruned_text, count) = prune_text_lines(cand_text, &empty_set);
             if count == 0 {
                 return (
                     proposed_text.to_string(),
@@ -237,26 +252,9 @@ pub(crate) fn apply_structural_pruning(
                     0,
                 );
             }
-            let new_patch = json!({ "notes": pruned_notes });
-            let mut new_cand = candidate_version.clone();
-            new_cand["notes"] = json!(pruned_notes);
-            (pruned_notes, new_patch, new_cand, count)
-        }
-        "compact" => {
-            let cand_compact = candidate_version["compact"].as_str().unwrap_or("");
-            let (pruned_compact, count) = prune_text_lines(cand_compact, &empty_set);
-            if count == 0 {
-                return (
-                    proposed_text.to_string(),
-                    patch.clone(),
-                    candidate_version.clone(),
-                    0,
-                );
-            }
-            let new_patch = json!({ "compact": pruned_compact });
-            let mut new_cand = candidate_version.clone();
-            new_cand["compact"] = json!(pruned_compact);
-            (pruned_compact, new_patch, new_cand, count)
+            let (new_patch, new_cand) =
+                build_evolving_core_patch(candidate_version, part, &pruned_text);
+            (pruned_text, new_patch, new_cand, count)
         }
         _ => {
             let _ = baseline_version;
@@ -600,47 +598,90 @@ pub(crate) struct PersonaLayer2Eval {
     pub model_l2_failure: Option<String>,
 }
 
-fn evaluate_model_layer2_verdict(
+pub(crate) struct PersonaCheckerRequest<'a> {
+    pub system_prompt: &'a str,
+    pub persona_name: &'a str,
+    pub part: &'a str,
+    pub current_text: &'a str,
+    pub proposed_text: &'a str,
+    pub reason: &'a str,
+    pub evidence_label: &'a str,
+    pub evidence_lines: &'a [String],
+    pub extra_context: Option<&'a str>,
+    pub redacted_cfg: Option<&'a Value>,
+    pub timeout: std::time::Duration,
+}
+
+/// Assembles the Chinese persona-checker prompt, scrubs secrets and `model_view` blacklist
+/// literals from both system and input prompts, and invokes `persona_checker_complete`.
+pub(crate) fn run_persona_checker(
     context: &RuntimeContext,
     cfg: &Value,
-    cand: &PersonaCandidate<'_>,
-    proposed_text: &str,
-) -> Result<ModelLayer2Verdict, String> {
+    req: &PersonaCheckerRequest<'_>,
+) -> Result<(String, String, bool), crate::harness::one_shot::JobFailure> {
     let secrets = crate::model_view::collect_secrets(context, cfg);
     let owned_redacted;
-    let redacted_cfg = match cand.redacted_cfg {
+    let redacted_cfg = match req.redacted_cfg {
         Some(existing) => existing,
         None => {
             owned_redacted = crate::model_view::with_blacklist(context, cfg);
             &owned_redacted
         }
     };
+    let ev_text = req.evidence_lines.join("\n");
+    let mut raw_input = format!(
+        "人设名称：{}\n目标字段：{}\n当前内容：{}\n拟修改内容：{}\n修改理由：{}\n{}：\n{}",
+        req.persona_name,
+        req.part,
+        req.current_text,
+        req.proposed_text,
+        req.reason,
+        req.evidence_label,
+        ev_text
+    );
+    if let Some(extra) = req.extra_context.filter(|s| !s.is_empty()) {
+        raw_input.push_str("\n\n");
+        raw_input.push_str(extra);
+    }
+    let system = crate::model_view::scrub_console_text(req.system_prompt, &secrets, redacted_cfg);
+    let input = crate::model_view::scrub_console_text(&raw_input, &secrets, redacted_cfg);
+    crate::harness::one_shot::persona_checker_complete(context, cfg, &system, &input, req.timeout)
+}
+
+fn evaluate_model_layer2_verdict(
+    context: &RuntimeContext,
+    cfg: &Value,
+    cand: &PersonaCandidate<'_>,
+    proposed_text: &str,
+) -> Result<ModelLayer2Verdict, String> {
     let name = cand.baseline_version["name"].as_str().unwrap_or("");
     let base_text = cand
         .baseline_version
         .get(cand.part)
         .and_then(Value::as_str)
         .unwrap_or("");
-    let ev_text: String = cand
+    let evidence_lines: Vec<String> = cand
         .evidence_snippets
         .iter()
         .take(5)
         .map(|s| format!("- {s}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let raw_input = format!(
-        "人设名称：{name}\n目标字段：{}\n当前内容：{base_text}\n拟修改内容：{proposed_text}\n修改理由：{}\n证据：\n{ev_text}",
-        cand.part, cand.reason
-    );
-    let system =
-        crate::model_view::scrub_console_text(MODEL_L2_SYSTEM_PROMPT, &secrets, redacted_cfg);
-    let input = crate::model_view::scrub_console_text(&raw_input, &secrets, redacted_cfg);
-    let (raw, _, _) = crate::harness::one_shot::persona_checker_complete(
+        .collect();
+    let (raw, _, _) = run_persona_checker(
         context,
         cfg,
-        &system,
-        &input,
-        std::time::Duration::from_secs(60),
+        &PersonaCheckerRequest {
+            system_prompt: MODEL_L2_SYSTEM_PROMPT,
+            persona_name: name,
+            part: cand.part,
+            current_text: base_text,
+            proposed_text,
+            reason: cand.reason,
+            evidence_label: "证据",
+            evidence_lines: &evidence_lines,
+            extra_context: None,
+            redacted_cfg: cand.redacted_cfg,
+            timeout: std::time::Duration::from_secs(60),
+        },
     )
     .map_err(|err| format!("model-backed Layer-2 evaluator error: {}", err.failure.code))?;
     let (approved, verdict_reason) = parse_checker_json(&raw)
@@ -893,6 +934,65 @@ pub(crate) fn evaluate_persona_layer2(
     ))
 }
 
+fn summarize_l1_leakage(
+    l1_items: &[ChecklistItem],
+    leakage: &[LeakageFinding],
+) -> (Vec<String>, Vec<String>) {
+    let layer1_failures = l1_items
+        .iter()
+        .filter(|i| !i.candidate_pass)
+        .map(|i| format!("{}: {}", i.id, i.description))
+        .collect();
+    let leakage_findings = leakage
+        .iter()
+        .map(|f| format!("{}: {}", f.kind, f.detail))
+        .collect();
+    (layer1_failures, leakage_findings)
+}
+
+struct SummaryBuildArgs {
+    passed: bool,
+    narrowed: bool,
+    narrowing_attempts: u8,
+    narrowed_condition: Option<String>,
+    layer1_failures: Vec<String>,
+    leakage_findings: Vec<String>,
+    regret: RegretReport,
+    delta_tokens: isize,
+    cost_budget_tokens: isize,
+    cost_ok: bool,
+    pruned_lines: usize,
+    rejection_reason: Option<String>,
+    faithfulness_passed: Option<bool>,
+    model_l2_passed: Option<bool>,
+}
+
+fn build_summary(args: SummaryBuildArgs) -> GateSummary {
+    let leakage_ok = args.leakage_findings.is_empty();
+    GateSummary {
+        passed: args.passed,
+        deduplicated_rejection: false,
+        narrowed: args.narrowed,
+        narrowing_attempts: args.narrowing_attempts,
+        narrowed_condition: args.narrowed_condition,
+        layer1_failures: args.layer1_failures,
+        delta_hurt: args.regret.delta_hurt,
+        delta_gap: args.regret.delta_gap,
+        delta_gain: args.regret.delta_gain,
+        pinned_count: args.regret.pinned_count,
+        delta_tokens: args.delta_tokens,
+        cost_budget_tokens: args.cost_budget_tokens,
+        cost_ok: args.cost_ok,
+        leakage_ok,
+        leakage_findings: args.leakage_findings,
+        pruned_lines: args.pruned_lines,
+        regret_summary: build_regret_summary_lines(&args.regret),
+        rejection_reason: args.rejection_reason,
+        faithfulness_passed: args.faithfulness_passed,
+        model_l2_passed: args.model_l2_passed,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_persona_outcome(
     context: &RuntimeContext,
@@ -913,15 +1013,7 @@ pub(crate) fn build_persona_outcome(
     all_items.extend_from_slice(&l2_eval.items);
 
     let regret = score_checklist_pair(&all_items);
-    let layer1_failures: Vec<String> = l1_items
-        .iter()
-        .filter(|i| !i.candidate_pass)
-        .map(|i| format!("{}: {}", i.id, i.description))
-        .collect();
-    let leakage_findings: Vec<String> = leakage
-        .iter()
-        .map(|f| format!("{}: {}", f.kind, f.detail))
-        .collect();
+    let (layer1_failures, leakage_findings) = summarize_l1_leakage(l1_items, leakage);
     let leakage_ok = leakage_findings.is_empty();
 
     let delta_tokens = persona_total_tokens(&final_candidate) as isize
@@ -973,28 +1065,22 @@ pub(crate) fn build_persona_outcome(
         ))
     };
 
-    let summary = GateSummary {
+    let summary = build_summary(SummaryBuildArgs {
         passed,
-        deduplicated_rejection: false,
         narrowed,
         narrowing_attempts,
         narrowed_condition,
         layer1_failures,
-        delta_hurt: regret.delta_hurt,
-        delta_gap: regret.delta_gap,
-        delta_gain: regret.delta_gain,
-        pinned_count: regret.pinned_count,
+        leakage_findings,
+        regret,
         delta_tokens,
         cost_budget_tokens,
         cost_ok,
-        leakage_ok,
-        leakage_findings,
         pruned_lines,
-        regret_summary: build_regret_summary_lines(&regret),
         rejection_reason,
         faithfulness_passed: l2_eval.faithfulness_passed,
         model_l2_passed: l2_eval.model_l2_passed,
-    };
+    });
 
     GateOutcome {
         passed,
@@ -1033,15 +1119,7 @@ pub(crate) fn build_playbook_outcome(
     all_items.extend_from_slice(&l2_items);
 
     let regret = score_checklist_pair(&all_items);
-    let layer1_failures: Vec<String> = l1_items
-        .iter()
-        .filter(|i| !i.candidate_pass)
-        .map(|i| format!("{}: {}", i.id, i.description))
-        .collect();
-    let leakage_findings: Vec<String> = leakage
-        .iter()
-        .map(|f| format!("{}: {}", f.kind, f.detail))
-        .collect();
+    let (layer1_failures, leakage_findings) = summarize_l1_leakage(l1_items, leakage);
     let leakage_ok = leakage_findings.is_empty();
 
     let delta_tokens = crate::briefing::estimate_tokens(cand.proposed_text) as isize
@@ -1085,28 +1163,22 @@ pub(crate) fn build_playbook_outcome(
         ))
     };
 
-    let summary = GateSummary {
+    let summary = build_summary(SummaryBuildArgs {
         passed,
-        deduplicated_rejection: false,
         narrowed: false,
         narrowing_attempts: 0,
         narrowed_condition: None,
         layer1_failures,
-        delta_hurt: regret.delta_hurt,
-        delta_gap: regret.delta_gap,
-        delta_gain: regret.delta_gain,
-        pinned_count: regret.pinned_count,
+        leakage_findings,
+        regret,
         delta_tokens,
         cost_budget_tokens,
         cost_ok,
-        leakage_ok,
-        leakage_findings,
         pruned_lines: 0,
-        regret_summary: build_regret_summary_lines(&regret),
         rejection_reason,
         faithfulness_passed: None,
         model_l2_passed: cand.critic_result.map(|(approved, _)| approved),
-    };
+    });
 
     GateOutcome {
         passed,
@@ -1155,15 +1227,7 @@ pub(crate) fn build_skill_outcome(
     all_items.extend_from_slice(&l2_items);
 
     let regret = score_checklist_pair(&all_items);
-    let layer1_failures: Vec<String> = l1_items
-        .iter()
-        .filter(|i| !i.candidate_pass)
-        .map(|i| format!("{}: {}", i.id, i.description))
-        .collect();
-    let leakage_findings: Vec<String> = leakage
-        .iter()
-        .map(|f| format!("{}: {}", f.kind, f.detail))
-        .collect();
+    let (layer1_failures, leakage_findings) = summarize_l1_leakage(l1_items, leakage);
     let leakage_ok = leakage_findings.is_empty();
 
     let complexity_ok = !l1_items
@@ -1217,28 +1281,22 @@ pub(crate) fn build_skill_outcome(
         ))
     };
 
-    let summary = GateSummary {
+    let summary = build_summary(SummaryBuildArgs {
         passed,
-        deduplicated_rejection: false,
         narrowed: false,
         narrowing_attempts: 0,
         narrowed_condition: None,
         layer1_failures,
-        delta_hurt: regret.delta_hurt,
-        delta_gap: regret.delta_gap,
-        delta_gain: regret.delta_gain,
-        pinned_count: regret.pinned_count,
+        leakage_findings,
+        regret,
         delta_tokens,
         cost_budget_tokens,
         cost_ok,
-        leakage_ok,
-        leakage_findings,
         pruned_lines: cand.pruned_lines,
-        regret_summary: build_regret_summary_lines(&regret),
         rejection_reason,
         faithfulness_passed: None,
         model_l2_passed: None,
-    };
+    });
 
     GateOutcome {
         passed,

@@ -601,52 +601,12 @@ struct LegacyCatalogDoc {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LegacyAbSession {
-    id: String,
-    created_at_ms: i64,
-    title: String,
-    prompt: String,
-    candidate_a_label: String,
-    candidate_a_output: String,
-    candidate_b_label: String,
-    candidate_b_output: String,
-    seed: u64,
-    left_is_a: bool,
-    vote: Option<AbVote>,
-    voted_at_ms: Option<i64>,
-    revealed: bool,
-    revealed_at_ms: Option<i64>,
-}
-
-impl From<LegacyAbSession> for AbSessionStored {
-    fn from(s: LegacyAbSession) -> Self {
-        Self {
-            id: s.id,
-            created_at_ms: s.created_at_ms,
-            title: s.title,
-            prompt: s.prompt,
-            candidate_a_label: s.candidate_a_label,
-            candidate_a_output: s.candidate_a_output,
-            candidate_b_label: s.candidate_b_label,
-            candidate_b_output: s.candidate_b_output,
-            seed: s.seed,
-            left_is_a: s.left_is_a,
-            vote: s.vote,
-            voted_at_ms: s.voted_at_ms,
-            revealed: s.revealed,
-            revealed_at_ms: s.revealed_at_ms,
-        }
-    }
-}
-
-#[derive(Deserialize)]
 struct LegacyAbDoc {
     format: u64,
     #[serde(rename = "nextId")]
     next_id: u64,
     #[serde(default)]
-    sessions: Vec<LegacyAbSession>,
+    sessions: Vec<AbSessionStored>,
 }
 
 struct LegacySuggestionsDoc {
@@ -990,8 +950,7 @@ pub(crate) fn ensure_imported_at_root(root: &Path) -> Result<bool, Failure> {
             if meta_get(&tx, &meta_k)?.as_deref() != Some("1") {
                 bump_counter_at_least_in_tx(&tx, META_NEXT_AB_ID, doc.next_id)?;
                 for session in doc.sessions {
-                    let converted: AbSessionStored = session.into();
-                    insert_raw_ab_session_in_tx(&tx, &converted)?;
+                    insert_raw_ab_session_in_tx(&tx, &session)?;
                 }
                 prune_ab_sessions_in_tx(&tx)?;
                 meta_set(&tx, &meta_k, "1")?;
@@ -2201,7 +2160,11 @@ pub(crate) fn weekly_auto_applied_count_tx(
 // Hand skills
 // ---------------------------------------------------------------------------
 
-fn insert_raw_hand_skill_in_tx(tx: &Transaction<'_>, rec: &SkillRecord) -> Result<(), Failure> {
+fn write_hand_skill_in_tx(
+    tx: &Transaction<'_>,
+    rec: &SkillRecord,
+    sql: &str,
+) -> Result<(), Failure> {
     let outcomes_json = serde_json::to_string(&rec.probe_outcomes)
         .map_err(|_| fail(500, "probe outcomes encode failed"))?;
     let gate_json = serde_json::to_string(&rec.gate_summary)
@@ -2226,12 +2189,7 @@ fn insert_raw_hand_skill_in_tx(tx: &Transaction<'_>, rec: &SkillRecord) -> Resul
         .map_err(|_| fail(500, "previous approved bundle encode failed"))?;
 
     tx.execute(
-        "INSERT OR IGNORE INTO hand_skills(
-            skill_id, status, candidate_kind, sandbox_kind, task_id, summary, rationale,
-            problem_tag, model_route, model_id, probes_executed, probe_outcomes_json,
-            gate_summary_json, updated_at_ms, approved_at_ms, rejected_at_ms, rolled_back_at_ms,
-            pending_bundle_json, approved_bundle_json, previous_approved_bundle_json
-        ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+        sql,
         params![
             rec.skill_id,
             rec.status.as_str(),
@@ -2259,31 +2217,23 @@ fn insert_raw_hand_skill_in_tx(tx: &Transaction<'_>, rec: &SkillRecord) -> Resul
     Ok(())
 }
 
-fn upsert_hand_skill_in_tx(tx: &Transaction<'_>, rec: &SkillRecord) -> Result<(), Failure> {
-    let outcomes_json = serde_json::to_string(&rec.probe_outcomes)
-        .map_err(|_| fail(500, "probe outcomes encode failed"))?;
-    let gate_json = serde_json::to_string(&rec.gate_summary)
-        .map_err(|_| fail(500, "skill gate summary encode failed"))?;
-    let pending_json = rec
-        .pending_bundle
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|_| fail(500, "pending bundle encode failed"))?;
-    let approved_json = rec
-        .approved_bundle
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|_| fail(500, "approved bundle encode failed"))?;
-    let prev_json = rec
-        .previous_approved_bundle
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|_| fail(500, "previous approved bundle encode failed"))?;
+fn insert_raw_hand_skill_in_tx(tx: &Transaction<'_>, rec: &SkillRecord) -> Result<(), Failure> {
+    write_hand_skill_in_tx(
+        tx,
+        rec,
+        "INSERT OR IGNORE INTO hand_skills(
+            skill_id, status, candidate_kind, sandbox_kind, task_id, summary, rationale,
+            problem_tag, model_route, model_id, probes_executed, probe_outcomes_json,
+            gate_summary_json, updated_at_ms, approved_at_ms, rejected_at_ms, rolled_back_at_ms,
+            pending_bundle_json, approved_bundle_json, previous_approved_bundle_json
+        ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+    )
+}
 
-    tx.execute(
+fn upsert_hand_skill_in_tx(tx: &Transaction<'_>, rec: &SkillRecord) -> Result<(), Failure> {
+    write_hand_skill_in_tx(
+        tx,
+        rec,
         "INSERT INTO hand_skills(
             skill_id, status, candidate_kind, sandbox_kind, task_id, summary, rationale,
             problem_tag, model_route, model_id, probes_executed, probe_outcomes_json,
@@ -2310,31 +2260,7 @@ fn upsert_hand_skill_in_tx(tx: &Transaction<'_>, rec: &SkillRecord) -> Result<()
             pending_bundle_json=excluded.pending_bundle_json,
             approved_bundle_json=excluded.approved_bundle_json,
             previous_approved_bundle_json=excluded.previous_approved_bundle_json",
-        params![
-            rec.skill_id,
-            rec.status.as_str(),
-            rec.candidate_kind.as_str(),
-            rec.sandbox_kind.as_str(),
-            rec.task_id,
-            rec.summary,
-            rec.rationale,
-            rec.problem_tag,
-            rec.model_route,
-            rec.model_id,
-            rec.probes_executed.min(i64::MAX as usize) as i64,
-            outcomes_json,
-            gate_json,
-            rec.updated_at_ms,
-            rec.approved_at_ms,
-            rec.rejected_at_ms,
-            rec.rolled_back_at_ms,
-            pending_json,
-            approved_json,
-            prev_json,
-        ],
     )
-    .map_err(|e| db_err(503, STORAGE_ERROR, e))?;
-    Ok(())
 }
 
 fn prune_hand_skills_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {

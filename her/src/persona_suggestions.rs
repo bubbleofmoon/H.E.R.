@@ -9,7 +9,6 @@ use crate::evolution_store::{
     load_suggestion_tx, mutate_persona_suggestions, save_suggestion_tx,
     set_persona_auto_paused_tx, weekly_auto_applied_count_tx,
 };
-use crate::model_view::{collect_secrets, scrub_console_text};
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -972,28 +971,7 @@ pub(crate) fn submit_from_tool_with_route(
     let (canonical_part, patch) = match validate_and_build_patch(context, &active_ver, part, proposed_text) {
         Ok(res) => res,
         Err((_, err)) => {
-            let summary = crate::regression_gate::GateSummary {
-                passed: false,
-                deduplicated_rejection: false,
-                narrowed: false,
-                narrowing_attempts: 0,
-                narrowed_condition: None,
-                layer1_failures: vec![err.clone()],
-                delta_hurt: 1,
-                delta_gap: 0,
-                delta_gain: 0,
-                pinned_count: 0,
-                delta_tokens: 0,
-                cost_budget_tokens: 0,
-                cost_ok: true,
-                leakage_ok: true,
-                leakage_findings: Vec::new(),
-                pruned_lines: 0,
-                regret_summary: vec!["[p4:hurt] l1_patch_validation".to_string()],
-                rejection_reason: Some(err.clone()),
-                faithfulness_passed: None,
-                model_l2_passed: None,
-            };
+            let summary = crate::regression_gate::rejected_patch_summary(&err);
             let fail_patch = json!({ part: proposed_text });
             let fail_fp = crate::evolution_ledger::compute_edit_fingerprint(
                 &persona_id,
@@ -1092,48 +1070,16 @@ pub(crate) fn submit_from_tool_with_route(
 
     // Layer-1 deterministic invariants (h_max = 0) and diff-level leakage critic run unconditionally
     // across both auto and manual modes before queueing or invoking the checker.
-    let pre_candidate = overlay_candidate(&active_ver, &patch);
-    let (l1_failures, leakage_findings) = crate::regression_gate::check_layer1_and_leakage(
+    if let Err(rejection) = crate::regression_gate::prescreen_persona(
         context,
         cfg,
         &active_ver,
         &canonical_part,
         proposed_text,
+        &patch,
         reason,
-        &pre_candidate,
-    );
-    if !l1_failures.is_empty() || !leakage_findings.is_empty() {
-        let leakage_msgs: Vec<String> = leakage_findings
-            .iter()
-            .map(|f| format!("{}: {}", f.kind, f.detail))
-            .collect();
-        let reason_text = if !l1_failures.is_empty() {
-            format!("Layer-1 不变量校验未通过（作用域/红线/锁定字段）：{}", l1_failures.join("; "))
-        } else {
-            format!("差异泄露审查未通过（leakage）：{}", leakage_msgs.join("; "))
-        };
-        let summary = crate::regression_gate::GateSummary {
-            passed: false,
-            deduplicated_rejection: false,
-            narrowed: false,
-            narrowing_attempts: 0,
-            narrowed_condition: None,
-            layer1_failures: l1_failures.clone(),
-            delta_hurt: l1_failures.len(),
-            delta_gap: 0,
-            delta_gain: 0,
-            pinned_count: 0,
-            delta_tokens: 0,
-            cost_budget_tokens: 0,
-            cost_ok: true,
-            leakage_ok: leakage_msgs.is_empty(),
-            leakage_findings: leakage_msgs,
-            pruned_lines: 0,
-            regret_summary: Vec::new(),
-            rejection_reason: Some(reason_text.clone()),
-            faithfulness_passed: None,
-            model_l2_passed: None,
-        };
+    ) {
+        let (reason_text, summary) = *rejection;
         record_ledger_best_effort(
             context,
             crate::evolution_ledger::NewLedgerEntry {
@@ -1312,7 +1258,6 @@ pub(crate) fn submit_from_tool_with_route(
     }
 
     // Build independent checker prompt with secrets + model_view final-copy redaction.
-    let secrets = collect_secrets(context, cfg);
     let redacted_cfg = crate::model_view::with_blacklist(context, cfg);
     let current_text = current_part_preview(&active_ver, &canonical_part);
     let evidence_lines: Vec<String> = verified_evidence
@@ -1325,28 +1270,24 @@ pub(crate) fn submit_from_tool_with_route(
         &persona_id,
         crate::evolution_ledger::DEFAULT_PROMPT_CONTEXT_MAX_CHARS,
     );
-    let raw_checker_input = if ledger_context.is_empty() {
-        format!(
-            "人设名称：{persona_name}\n目标字段：{canonical_part}\n当前内容：{current_text}\n拟修改内容：{proposed_text}\n修改理由：{reason}\n历史发言证据：\n{}",
-            evidence_lines.join("\n")
-        )
-    } else {
-        format!(
-            "人设名称：{persona_name}\n目标字段：{canonical_part}\n当前内容：{current_text}\n拟修改内容：{proposed_text}\n修改理由：{reason}\n历史发言证据：\n{}\n\n{}",
-            evidence_lines.join("\n"),
-            ledger_context
-        )
-    };
-    let checker_system = scrub_console_text(CHECKER_SYSTEM_PROMPT, &secrets, &redacted_cfg);
-    let checker_input = scrub_console_text(&raw_checker_input, &secrets, &redacted_cfg);
 
     // Call independent checker with NO locks held!
-    let checker_call = crate::harness::one_shot::persona_checker_complete(
+    let checker_call = crate::regression_gate::run_persona_checker(
         context,
         cfg,
-        &checker_system,
-        &checker_input,
-        CHECKER_TIMEOUT,
+        &crate::regression_gate::PersonaCheckerRequest {
+            system_prompt: CHECKER_SYSTEM_PROMPT,
+            persona_name: &persona_name,
+            part: &canonical_part,
+            current_text: &current_text,
+            proposed_text,
+            reason,
+            evidence_label: "历史发言证据",
+            evidence_lines: &evidence_lines,
+            extra_context: (!ledger_context.is_empty()).then_some(ledger_context.as_str()),
+            redacted_cfg: Some(&redacted_cfg),
+            timeout: CHECKER_TIMEOUT,
+        },
     );
     let (checker_text, checker_model, used_local) = match checker_call {
         Ok(res) => res,

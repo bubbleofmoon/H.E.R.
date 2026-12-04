@@ -9,42 +9,77 @@ const BLACKLIST_MAX_BYTES: u64 = 64 * 1024;
 const BLACKLIST_MAX_ENTRIES: usize = 500;
 const BLACKLIST_MAX_CHARS: usize = 64;
 
+fn parse_blacklist_bytes(bytes: &[u8]) -> Result<Vec<Value>, &'static str> {
+    if bytes.len() as u64 > BLACKLIST_MAX_BYTES {
+        return Err("invalid");
+    }
+    let items = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
+        .and_then(|mut value| value.get_mut("strip").map(Value::take));
+    match items {
+        Some(Value::Array(items))
+            if items.len() <= BLACKLIST_MAX_ENTRIES
+                && items.iter().all(|item| {
+                    item.as_str().is_some_and(|s| {
+                        !s.is_empty()
+                            && s.chars().take(BLACKLIST_MAX_CHARS + 1).count() <= BLACKLIST_MAX_CHARS
+                    })
+                }) =>
+        {
+            Ok(items)
+        }
+        _ => Err("invalid"),
+    }
+}
+
+fn read_bounded_blacklist_file(path: &std::path::Path) -> Result<Option<Vec<Value>>, &'static str> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("unreadable"),
+    };
+    // Bound the actual read as well as metadata: an external writer may grow
+    // the file after it is opened. Never allocate the whole external file.
+    if file.metadata().map_err(|_| "unreadable")?.len() > BLACKLIST_MAX_BYTES {
+        return Err("invalid");
+    }
+    let mut bytes = Vec::new();
+    file.take(BLACKLIST_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "unreadable")?;
+    parse_blacklist_bytes(&bytes).map(Some)
+}
+
 fn read_blacklist(context: &crate::runtime::RuntimeContext) -> (&'static str, Vec<Value>) {
     #[cfg(test)]
     blacklist_probe::record_read(context);
     use crate::runtime::{PathIntent, RuntimeArea};
-    use std::io::Read;
-    let read = || -> Result<Option<Vec<u8>>, &'static str> {
-        let path = context.resolve_path(RuntimeArea::Config, "model-text-blacklist.json", PathIntent::ReadOptionalFile)
+    let read = || -> Result<Option<Vec<Value>>, &'static str> {
+        let path = context
+            .resolve_path(
+                RuntimeArea::Config,
+                "model-text-blacklist.json",
+                PathIntent::ReadOptionalFile,
+            )
             .map_err(|_| "unreadable")?;
-        let checked = context.resolve_path(RuntimeArea::Config, "model-text-blacklist.json", PathIntent::ReadOptionalFile)
+        let checked = context
+            .resolve_path(
+                RuntimeArea::Config,
+                "model-text-blacklist.json",
+                PathIntent::ReadOptionalFile,
+            )
             .map_err(|_| "unreadable")?;
-        if checked != path { return Err("unreadable"); }
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("unreadable"),
-        };
-        // Bound the actual read as well as metadata: an external writer may grow
-        // the file after it is opened. Never allocate the whole external file.
-        if file.metadata().map_err(|_| "unreadable")?.len() > BLACKLIST_MAX_BYTES { return Err("invalid"); }
-        let mut bytes = Vec::new();
-        file.take(BLACKLIST_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "unreadable")?;
-        if bytes.len() as u64 > BLACKLIST_MAX_BYTES { return Err("invalid"); }
-        Ok(Some(bytes))
+        if checked != path {
+            return Err("unreadable");
+        }
+        read_bounded_blacklist_file(&path)
     };
-    let bytes = match read() {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return ("missing", Vec::new()),
-        Err(state) => return (state, Vec::new()),
-    };
-    let items = String::from_utf8(bytes).ok()
-        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
-        .and_then(|mut value| value.get_mut("strip").map(Value::take));
-    match items {
-        Some(Value::Array(items)) if items.len() <= BLACKLIST_MAX_ENTRIES && items.iter().all(|item|
-            item.as_str().is_some_and(|s| s.chars().take(BLACKLIST_MAX_CHARS + 1).count() <= BLACKLIST_MAX_CHARS)) => ("ready", items),
-        _ => ("invalid", Vec::new()),
+    match read() {
+        Ok(Some(items)) => ("ready", items),
+        Ok(None) => ("missing", Vec::new()),
+        Err(state) => (state, Vec::new()),
     }
 }
 
@@ -163,25 +198,40 @@ fn process_state_transition(context: &crate::runtime::RuntimeContext, state: &'s
     states.insert(scope, state) != Some(state) && state != "ready"
 }
 
+fn merge_blacklist_items(cfg: &Value, file_items: Vec<Value>) -> Value {
+    let configured = cfg
+        .pointer("/socialV2/context/stripFromModelText")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let items = configured
+        .into_iter()
+        .chain(file_items)
+        .filter(|item| item.as_str().is_none_or(|s| seen.insert(s.to_string())))
+        .collect();
+    let mut result = cfg.clone();
+    if !result.is_object() {
+        result = serde_json::json!({});
+    }
+    if !result["socialV2"].is_object() {
+        result["socialV2"] = serde_json::json!({});
+    }
+    if !result["socialV2"]["context"].is_object() {
+        result["socialV2"]["context"] = serde_json::json!({});
+    }
+    result["socialV2"]["context"]["stripFromModelText"] = Value::Array(items);
+    result
+}
+
 /// A delivery-only overlay. Never save this value back to config.json.
 pub fn with_blacklist(context: &crate::runtime::RuntimeContext, cfg: &Value) -> Value {
-    use std::collections::HashSet;
     let (state, file_items) = read_blacklist(context);
     // The process record is updated on every read, so a fallback never compares against a stale state.
     let process_warn = process_state_transition(context, state);
     let warn = shared_state_transition(context, state).unwrap_or(process_warn);
     if warn { warn_blacklist_state(state); }
-    let configured = cfg.pointer("/socialV2/context/stripFromModelText").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut seen = HashSet::new();
-    let items = configured.into_iter().chain(file_items).filter(|item| {
-        item.as_str().is_none_or(|s| seen.insert(s.to_string()))
-    }).collect();
-    let mut result = cfg.clone();
-    if !result.is_object() { result = serde_json::json!({}); }
-    if !result["socialV2"].is_object() { result["socialV2"] = serde_json::json!({}); }
-    if !result["socialV2"]["context"].is_object() { result["socialV2"]["context"] = serde_json::json!({}); }
-    result["socialV2"]["context"]["stripFromModelText"] = Value::Array(items);
-    result
+    merge_blacklist_items(cfg, file_items)
 }
 
 pub fn strip_text(text: &str, cfg: &Value) -> String {
@@ -600,33 +650,11 @@ pub(crate) fn scrubbing_context_from_root(root: &std::path::Path) -> (Vec<String
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     secrets.dedup();
 
-    let file_items: Vec<Value> = std::fs::read_to_string(root.join("config/model-text-blacklist.json"))
+    let file_items = read_bounded_blacklist_file(&root.join("config/model-text-blacklist.json"))
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
-        .and_then(|v| v.get("strip").and_then(Value::as_array).cloned())
+        .flatten()
         .unwrap_or_default();
-    let configured = raw_cfg
-        .pointer("/socialV2/context/stripFromModelText")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut seen = std::collections::HashSet::new();
-    let items: Vec<Value> = configured
-        .into_iter()
-        .chain(file_items)
-        .filter(|item| item.as_str().is_none_or(|s| seen.insert(s.to_string())))
-        .collect();
-    let mut redacted_cfg = raw_cfg;
-    if !redacted_cfg.is_object() {
-        redacted_cfg = serde_json::json!({});
-    }
-    if !redacted_cfg["socialV2"].is_object() {
-        redacted_cfg["socialV2"] = serde_json::json!({});
-    }
-    if !redacted_cfg["socialV2"]["context"].is_object() {
-        redacted_cfg["socialV2"]["context"] = serde_json::json!({});
-    }
-    redacted_cfg["socialV2"]["context"]["stripFromModelText"] = Value::Array(items);
+    let redacted_cfg = merge_blacklist_items(&raw_cfg, file_items);
     (secrets, redacted_cfg)
 }
 
@@ -1106,5 +1134,51 @@ mod tests {
         assert!(compacted.get("lastReachOutTarget").is_none());
         assert!(compacted.get("reachOutPending").is_none());
         assert_eq!(compacted["note"], "SECRET visible");
+    }
+
+    #[test]
+    fn scrubbing_context_from_root_fallback_enforces_blacklist_caps() {
+        let root = std::env::temp_dir().join(format!(
+            "her-scrub-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let cfg = json!({"consoleToken":"fallback-secret-token","socialV2":{"context":{"stripFromModelText":["CFGWORD"]}}});
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        let file = root.join("config/model-text-blacklist.json");
+
+        std::fs::write(&file, r#"{"strip":["BADWORD"]}"#).unwrap();
+        let (secrets, redacted_cfg) = scrubbing_context_from_root(&root);
+        assert_eq!(
+            scrub_console_text("fallback-secret-token CFGWORD BADWORD", &secrets, &redacted_cfg),
+            "【已隐藏】 【已隐藏】 【已隐藏】"
+        );
+
+        let oversized = json!({"strip":["BADWORD"], "padding":"x".repeat(65 * 1024)}).to_string();
+        let too_many = json!({"strip": vec!["BADWORD"; 501]}).to_string();
+        let too_long = json!({"strip": ["BADWORD", "字".repeat(65)]}).to_string();
+        let empty_entry = json!({"strip": ["BADWORD", ""]}).to_string();
+        let non_string_entry = json!({"strip": ["BADWORD", 42]}).to_string();
+        for (label, invalid) in [
+            ("oversized", oversized),
+            ("too_many", too_many),
+            ("too_long", too_long),
+            ("empty_entry", empty_entry),
+            ("non_string_entry", non_string_entry),
+        ] {
+            std::fs::write(&file, invalid).unwrap();
+            let (_, cfg_out) = scrubbing_context_from_root(&root);
+            assert_eq!(
+                cfg_out["socialV2"]["context"]["stripFromModelText"],
+                json!(["CFGWORD"]),
+                "fallback path must reject {label} blacklist file"
+            );
+        }
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
