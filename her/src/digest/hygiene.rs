@@ -39,6 +39,7 @@ pub(super) struct ParsedCardNote {
     pub source_seqs: Vec<i64>,
     pub quote: Option<String>,
     pub scope: Option<String>,
+    pub supersedes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -423,6 +424,9 @@ fn check_replacement_transition(old_core: &str, new_core: &str) -> bool {
         if !new_core.contains(marker) {
             continue;
         }
+        if old_core.contains(marker) && new_core.contains(old_core) {
+            continue;
+        }
         if !paired_verb.is_empty() && old_core.contains(paired_verb) {
             return true;
         }
@@ -685,32 +689,63 @@ pub(super) fn collect_superseded_card_evidence_ids(
     ids
 }
 
-/// Verify a card note against Criteria 1 & 3 (only on a card whose primary evidence verified).
+/// Verify a card note against all 4 hygiene criteria (always enforcing verbatim `seq`/`quote`
+/// grounding, `Fact`/`owner_fact` non-contradiction, scope boundaries, and returning
+/// `supersedes` targets for stale `Inference` cleanup).
 pub(super) fn verify_card_note(
     context: &RuntimeContext,
     cfg: &Value,
     key: &str,
     conv_scope: &str,
     batch_messages: &[EvidenceMessage],
+    existing_memories: &[ActiveMemoryRecord],
+    owner_fact_lines: &[String],
     note: &ParsedCardNote,
-) -> Option<VerifiedMemory> {
-    if !note.source_seqs.is_empty() || note.quote.is_some() {
-        verify_any_seq_quote(
-            context,
-            cfg,
-            key,
-            batch_messages,
-            &note.source_seqs,
-            note.quote.as_deref(),
-        )?;
-    }
+) -> Option<(VerifiedMemory, Vec<String>)> {
+    // Criterion 1: ALWAYS require verified source seq + verbatim quote for card.notes.
+    verify_any_seq_quote(
+        context,
+        cfg,
+        key,
+        batch_messages,
+        &note.source_seqs,
+        note.quote.as_deref(),
+    )?;
+    // Criterion 3: validate scope / `[iff ...]` boundaries.
     let content =
         validate_scope_and_apply_iff(key, conv_scope, note.scope.as_deref(), &note.content)?;
-    Some(VerifiedMemory {
-        subject: note.subject.clone(),
-        content,
-        kind: Some("impression"),
-    })
+    // Criterion 2: never contradict or supersede an existing verified `Fact` or card `owner_fact`.
+    if conflicts_with_fact_or_owner_fact(existing_memories, owner_fact_lines, &content, &note.supersedes) {
+        return None;
+    }
+    Some((
+        VerifiedMemory {
+            subject: note.subject.clone(),
+            content,
+            kind: Some("impression"),
+        },
+        note.supersedes.clone(),
+    ))
+}
+
+pub(super) fn conflicts_with_fact_or_owner_fact(
+    existing_memories: &[ActiveMemoryRecord],
+    owner_fact_lines: &[String],
+    content: &str,
+    supersedes: &[String],
+) -> bool {
+    let conflicts_with_fact = existing_memories.iter().filter(|m| m.is_fact).any(|fact| {
+        supersedes.iter().any(|target| {
+            target.trim().parse::<i64>().ok() == Some(fact.id)
+                || matches_supersedes_target(&fact.content, target)
+        }) || lines_contradict_or_supersede(&fact.content, content)
+    });
+    if conflicts_with_fact {
+        return true;
+    }
+    owner_fact_lines
+        .iter()
+        .any(|f| f == content || lines_contradict_or_supersede(f, content))
 }
 
 /// Criterion 1 & 3 for dated events: require verified `source_seqs` + verbatim `quote` and valid

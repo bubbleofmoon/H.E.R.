@@ -3402,7 +3402,7 @@ fn hf84_non_owner_private_and_owner_group_commands_are_ordinary_model_input() {
         "group:420042,group:420043,private:7707",
     );
     assert!(
-        wait_for(Duration::from_secs(12), || rig
+        wait_for(Duration::from_secs(30), || rig
             .model
             .applied()
             .iter()

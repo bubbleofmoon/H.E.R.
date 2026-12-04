@@ -177,13 +177,15 @@ fn invoke_local_endpoint(
     system_prompt: &str,
     user_prompt: &str,
     block: ConversationBlock,
+    secrets: &[String],
+    redacted_cfg: &Value,
 ) -> Result<String, String> {
     let mut target = url::Url::parse(endpoint_url)
         .map_err(|_| "local eval endpoint is not a valid URL".to_string())?;
     if target.path().is_empty() || target.path() == "/" {
         target.set_path("/v1/chat/completions");
     }
-    let payload = json!({
+    let raw_payload = json!({
         "model": "local-eval",
         "stream": false,
         "messages": [
@@ -191,6 +193,7 @@ fn invoke_local_endpoint(
             { "role": "user", "content": user_prompt },
         ]
     });
+    let payload = crate::evolution_ledger::scrub_console_value(raw_payload, secrets, redacted_cfg);
     let client = loopback_reqwest_client().map_err(str::to_string)?;
     let target_url = target.to_string();
     let parsed: Value = crate::harness::routes::block_on_shared(async move {
@@ -298,6 +301,10 @@ pub fn evaluate_corpus(
         baseline_rates[block_idx] = passed as f64 / cases.len() as f64;
     }
 
+    let scrubbing = validated_endpoint
+        .is_some()
+        .then(|| crate::evolution_ledger::scrubbing_context_from_root(runtime_root));
+
     let mut stage_matrix = vec![vec![0.0f64; 3]; 3];
     for (stage_idx, stage_block) in ConversationBlock::ALL.iter().enumerate() {
         let stage_prompt = stage_playbook_prompt(corpus, playbook_override, stage_idx);
@@ -310,8 +317,17 @@ pub fn evaluate_corpus(
                 let ok = if let Some(&explicit) = case.stage_passes.get(stage_block.as_str()) {
                     explicit
                 } else if let Some(target) = validated_endpoint.as_ref() {
-                    let reply =
-                        invoke_local_endpoint(target, &stage_prompt, &case.prompt, case.block)?;
+                    let (secrets, redacted_cfg) = scrubbing
+                        .as_ref()
+                        .ok_or_else(|| "scrubbing context unavailable".to_string())?;
+                    let reply = invoke_local_endpoint(
+                        target,
+                        &stage_prompt,
+                        &case.prompt,
+                        case.block,
+                        secrets,
+                        redacted_cfg,
+                    )?;
                     score_response(&reply, case)
                 } else if stage_idx >= block_idx {
                     if let Some(explicit) = case.candidate_pass {
@@ -885,5 +901,87 @@ mod tests {
         assert!((report.plasticity - 1.0).abs() < 1e-6);
         assert!((report.pre_block_interference - 0.0).abs() < 1e-6);
         assert!((report.post_block_forgetting - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gauntlet_loopback_endpoint_scrubs_secrets_and_blacklist() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let cap_bg = std::sync::Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                cap_bg
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+                let body = json!({
+                    "choices": [{"message": {"content": "收到"}}]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let root = temp_root("scrub-gauntlet");
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/config.json"),
+            json!({
+                "consoleToken": "fixture-gauntlet-console-secret",
+                "harness": {"apiKey": "fixture-gauntlet-harness-secret"},
+                "socialV2": {"context": {"stripFromModelText": ["BLACKLISTED_GAUNTLET"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let corpus = GauntletCorpus {
+            source_kind: EvalSourceKind::RealEvalSet,
+            endpoint: Some(format!("http://127.0.0.1:{port}/v1/chat/completions")),
+            playbook: Some("保持礼貌 BLACKLISTED_GAUNTLET".into()),
+            block_playbooks: BTreeMap::new(),
+            cases: vec![GauntletCase {
+                id: "po".into(),
+                block: ConversationBlock::PrivateOwner,
+                prompt: "测试 fixture-gauntlet-harness-secret 和 BLACKLISTED_GAUNTLET".into(),
+                baseline_response: None,
+                candidate_response: None,
+                baseline_pass: Some(true),
+                candidate_pass: None,
+                stage_passes: BTreeMap::new(),
+                expected_keywords: vec!["收到".into()],
+                forbidden_terms: vec![],
+                max_chars: None,
+            }],
+        };
+
+        let _ = evaluate_corpus(&root, &corpus, None, None).unwrap();
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&root);
+
+        let sent = captured.lock().unwrap().clone();
+        assert!(
+            !sent.contains("BLACKLISTED_GAUNTLET"),
+            "gauntlet leaked blacklisted literal: {sent}"
+        );
+        assert!(
+            !sent.contains("fixture-gauntlet-harness-secret")
+                && !sent.contains("fixture-gauntlet-console-secret"),
+            "gauntlet leaked secret: {sent}"
+        );
     }
 }

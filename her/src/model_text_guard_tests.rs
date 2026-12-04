@@ -345,3 +345,39 @@ fn no_model_visible_text_names_a_harness_the_model_its_maker_the_install_layout_
         .collect();
     assert!(found.is_empty(), "model-visible text names a harness, the model, its maker, the install layout or AI:\n{}", found.join("\n"));
 }
+
+#[test]
+fn track11_prompt_constants_and_builders_pass_denied_terms() {
+    let surfaces = [
+        ("digest prompt", crate::digest::DIGEST_PROMPT.to_string()),
+        (
+            "playbook offline system prompt",
+            crate::playbook::OFFLINE_SYSTEM_PROMPT.to_string(),
+        ),
+        (
+            "regression gate model l2 prompt",
+            crate::regression_gate::MODEL_L2_SYSTEM_PROMPT.to_string(),
+        ),
+        (
+            "persona suggestions checker prompt",
+            crate::persona_suggestions::CHECKER_SYSTEM_PROMPT.to_string(),
+        ),
+        (
+            "persona suggest edit tool definition",
+            crate::harness::persona_suggest_edit_definition().to_string(),
+        ),
+    ];
+    let found: Vec<String> = surfaces
+        .iter()
+        .flat_map(|(name, text)| {
+            denied_terms(text)
+                .into_iter()
+                .map(move |term| format!("{name}: {term}"))
+        })
+        .collect();
+    assert!(
+        found.is_empty(),
+        "Track 11 prompt constants/builders leaked denied terms:\n{}",
+        found.join("\n")
+    );
+}

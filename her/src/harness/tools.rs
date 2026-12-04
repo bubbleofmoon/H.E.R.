@@ -66,6 +66,10 @@ pub struct Tools {
     /// Target member QQ ID for a group `reminder:<id>` turn, defaulted onto `atUserId` when omitted.
     reminder_at_user_id: Option<i64>,
     /// Active `(route_id, model_id)` for the current step of the turn (`TurnStep::step`).
+    ///
+    /// Leaf lock order: holds only a short in-memory copy; NEVER acquire `social-v2.lock`,
+    /// `personas.lock`, `persona-suggestions.lock`, `evolution-ledger.lock`, `conversations.db`,
+    /// or perform `.await` / I/O while holding `active_route`.
     active_route: Arc<std::sync::Mutex<Option<(String, String)>>>,
 }
 

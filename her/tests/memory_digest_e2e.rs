@@ -616,7 +616,12 @@ fn digest_4_criterion_hygiene_and_member_impression_consolidation_e2e() {
             "personId": "5001",
             "summary": "喜欢喝黑咖啡\n现在只喝绿茶",
             "supersedes": ["喜欢喝黑咖啡"],
-            "evidence": [{"seq": 2, "quote": "现在只喝绿茶"}]
+            "evidence": [{"seq": 2, "quote": "现在只喝绿茶"}],
+            "notes": [
+                {"subject": "编造细节", "content": "甲喜欢蹦极跳伞"},
+                {"subject": "过敏冲突", "content": "对海鲜不过敏", "seq": 2, "quote": "现在只喝绿茶"},
+                {"subject": "饮品细节", "content": "甲改喝绿茶不再碰黑咖啡", "seq": 2, "quote": "现在只喝绿茶"}
+            ]
         }],
         "events": [
             {"occurredAt": "2025-11-10", "participants": ["5001"], "summary": "编造事件", "sourceSeqs": [99], "quote": "不存在的话"},
@@ -690,15 +695,18 @@ fn digest_4_criterion_hygiene_and_member_impression_consolidation_e2e() {
     assert_eq!(run["state"], "succeeded", "{run}");
     assert_eq!(model.count(), 1);
 
-    // 1. General memories: ungrounded & cross-scope rejected; valid keeps [iff ...] and inference kind.
+    // 1. General memories & card detail notes: ungrounded & owner_fact-conflicting rejected;
+    // valid memory + grounded card.note persist as inference/impression.
     let rows = rig.digest_rows();
     assert_eq!(
         rows.len(),
-        1,
-        "only grounded in-scope memory must persist: {rows:?}"
+        2,
+        "only grounded in-scope memory and grounded non-conflicting card.note must persist: {rows:?}"
     );
     assert_eq!(rows[0].1, "inference");
     assert_eq!(rows[0].3, "[iff 谈到饮品] 甲改喝绿茶");
+    assert_eq!(rows[1].1, "impression");
+    assert_eq!(rows[1].3, "甲改喝绿茶不再碰黑咖啡");
 
     // 2. Cards: owner_fact preserved, stale inference cleanly superseded without contradiction.
     let store = her_memory::MemoryStore::open_prepared(

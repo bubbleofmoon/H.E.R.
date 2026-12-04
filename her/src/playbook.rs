@@ -15,7 +15,7 @@ use crate::evolution_ledger::{
 };
 use crate::regression_gate::{
     build_regret_summary_lines, contains_red_line_tamper, contains_scope_key,
-    contains_speaker_hearsay_id, find_digit_runs_7plus, gate_summary_json, score_checklist_pair,
+    find_digit_runs_7plus, gate_summary_json, has_eval_log_overfitting, score_checklist_pair,
     ChecklistItem, ChecklistLayer, GateSummary, RegretKind, SOFT_HURT_NOISE_FLOOR,
 };
 use crate::runtime::{RuntimeArea, RuntimeContext};
@@ -27,8 +27,8 @@ use std::time::Duration;
 
 pub const FILE: &str = "playbooks.json";
 const GATE_FILE: &str = "locks/playbooks.lock";
-const GATE_WAIT: Duration = Duration::from_secs(5);
 const OFFLINE_MODEL_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const OFFLINE_SYSTEM_PROMPT: &str = "你是离线 Playbook 审校与提案审校。仅针对指定的 Tier 2 提示词字段评估或拟定局部改进，严禁触碰代码、红线规则或锁定人设字段，严禁写入具体会话ID或7位以上数字。只输出一行 JSON：{\"approved\": true|false, \"reason\": \"简短原因\", \"proposedText\": \"可选候选文本\", \"problemTag\": \"问题标签\", \"predictedOutcome\": \"预期效果\"}。";
 
 const PROPOSALS_MAX: usize = 200;
 const REFUSAL_AUDIT_MAX: usize = 200;
@@ -133,6 +133,8 @@ pub(crate) struct PlaybookProposal {
     pub model_route: String,
     pub model_id: String,
     pub used_local_planner: bool,
+    #[serde(default)]
+    pub critic_evaluated: bool,
     pub gate_summary: Value,
     pub rejection_reason: Option<String>,
     pub approved_at_ms: Option<i64>,
@@ -233,29 +235,148 @@ fn mutate<T>(
     context: &RuntimeContext,
     change: impl FnOnce(&mut PlaybookDoc) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let _process = GATE.lock().unwrap_or_else(|p| p.into_inner());
-    let deadline = std::time::Instant::now() + GATE_WAIT;
-    let _file = loop {
-        match context.open_locked_file(RuntimeArea::Data, GATE_FILE) {
-            Ok(file) => break file,
-            Err(error) if error == "runtime file is already locked" => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(fail(503, "playbook store is busy"));
+    evolution_ledger::mutate_locked_json(
+        context,
+        &GATE,
+        GATE_FILE,
+        FILE,
+        "playbook store",
+        load_doc,
+        |doc| {
+            let out = change(doc)?;
+            enforce_bounds(doc);
+            Ok(out)
+        },
+    )
+}
+
+fn record_playbook_ledger(context: &RuntimeContext, entry: NewLedgerEntry, action: &str) {
+    if let Err((status, reason)) = evolution_ledger::record_entry(context, entry) {
+        crate::safe_println!(
+            "[playbook] evolution ledger write failed during {action} (status={status}): {reason}"
+        );
+    }
+}
+
+fn scrub_proposal(
+    p: &mut PlaybookProposal,
+    secrets: &[String],
+    redacted_cfg: &Value,
+) {
+    p.target = evolution_ledger::scrub_console_text(&p.target, secrets, redacted_cfg);
+    p.target_kind = evolution_ledger::scrub_console_text(&p.target_kind, secrets, redacted_cfg);
+    p.baseline_text = evolution_ledger::scrub_console_text(&p.baseline_text, secrets, redacted_cfg);
+    p.proposed_text = evolution_ledger::scrub_console_text(&p.proposed_text, secrets, redacted_cfg);
+    if let Some(ref mut prev) = p.previous_text {
+        *prev = evolution_ledger::scrub_console_text(prev, secrets, redacted_cfg);
+    }
+    p.rationale = evolution_ledger::scrub_console_text(&p.rationale, secrets, redacted_cfg);
+    p.problem_tag = evolution_ledger::scrub_console_text(&p.problem_tag, secrets, redacted_cfg);
+    p.predicted_outcome =
+        evolution_ledger::scrub_console_text(&p.predicted_outcome, secrets, redacted_cfg);
+    p.model_route = evolution_ledger::scrub_console_text(&p.model_route, secrets, redacted_cfg);
+    p.model_id = evolution_ledger::scrub_console_text(&p.model_id, secrets, redacted_cfg);
+    if let Some(ref mut rej) = p.rejection_reason {
+        *rej = evolution_ledger::scrub_console_text(rej, secrets, redacted_cfg);
+    }
+    let gs = std::mem::replace(&mut p.gate_summary, Value::Null);
+    p.gate_summary = evolution_ledger::scrub_console_value(gs, secrets, redacted_cfg);
+}
+
+fn scrub_refusal_audit(
+    a: &mut RefusalAuditEntry,
+    secrets: &[String],
+    redacted_cfg: &Value,
+) {
+    a.kind = evolution_ledger::scrub_console_text(&a.kind, secrets, redacted_cfg);
+    a.target = evolution_ledger::scrub_console_text(&a.target, secrets, redacted_cfg);
+    a.reason = evolution_ledger::scrub_console_text(&a.reason, secrets, redacted_cfg);
+    a.model_route = evolution_ledger::scrub_console_text(&a.model_route, secrets, redacted_cfg);
+    a.model_id = evolution_ledger::scrub_console_text(&a.model_id, secrets, redacted_cfg);
+}
+
+fn scrub_active_digest_override(
+    active: &mut ActiveDigestOverride,
+    secrets: &[String],
+    redacted_cfg: &Value,
+) {
+    active.text = evolution_ledger::scrub_console_text(&active.text, secrets, redacted_cfg);
+    if let Some(ref mut prev) = active.previous_text {
+        *prev = evolution_ledger::scrub_console_text(prev, secrets, redacted_cfg);
+    }
+}
+
+fn reconcile_stuck_transitions(context: &RuntimeContext) -> Result<(), Failure> {
+    let doc = load_doc(context)?;
+    if !doc.proposals.iter().any(|p| {
+        matches!(
+            p.status,
+            ProposalStatus::Activating | ProposalStatus::RollingBack
+        )
+    }) {
+        return Ok(());
+    }
+    // Load config outside locks/playbooks.lock to preserve leaf lock ordering.
+    let cfg = context
+        .load_config()
+        .map_err(|e| fail(503, e.to_string()))?;
+    let now = now_ms();
+    mutate(context, |doc| {
+        let active_digest = doc.active_digest_prompt.clone();
+        for item in &mut doc.proposals {
+            match item.status {
+                ProposalStatus::Activating => {
+                    let committed = if item.target == "digest.prompt" {
+                        active_digest
+                            .as_ref()
+                            .is_some_and(|a| a.proposal_id == item.id && a.text == item.proposed_text)
+                    } else {
+                        crate::prompt_text::text(&cfg, &item.target) == item.proposed_text
+                            && item.proposed_text != item.baseline_text
+                    };
+                    if committed {
+                        item.status = ProposalStatus::Approved;
+                        if item.approved_at_ms.is_none() {
+                            item.approved_at_ms = Some(now);
+                        }
+                        if item.previous_text.is_none() {
+                            let prev = if item.target == "digest.prompt" {
+                                active_digest
+                                    .as_ref()
+                                    .and_then(|a| a.previous_text.clone())
+                                    .unwrap_or_else(|| crate::digest::DIGEST_PROMPT.to_string())
+                            } else {
+                                item.baseline_text.clone()
+                            };
+                            item.previous_text = Some(prev);
+                        }
+                    } else {
+                        item.status = ProposalStatus::Pending;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                ProposalStatus::RollingBack => {
+                    let committed = if item.target == "digest.prompt" {
+                        !active_digest
+                            .as_ref()
+                            .is_some_and(|a| a.proposal_id == item.id)
+                    } else {
+                        let expected_prev = item.previous_text.as_deref().unwrap_or("");
+                        crate::prompt_text::text(&cfg, &item.target) == expected_prev
+                    };
+                    if committed {
+                        item.status = ProposalStatus::RolledBack;
+                        if item.rolled_back_at_ms.is_none() {
+                            item.rolled_back_at_ms = Some(now);
+                        }
+                    } else {
+                        item.status = ProposalStatus::Approved;
+                    }
+                }
+                _ => {}
             }
-            Err(_) => return Err(fail(503, "playbook store is unavailable")),
         }
-    };
-    let mut doc = load_doc(context)?;
-    let out = change(&mut doc)?;
-    enforce_bounds(&mut doc);
-    let bytes = serde_json::to_vec_pretty(&doc)
-        .map_err(|_| fail(500, "playbook store could not be encoded"))?;
-    context
-        .write_atomic(RuntimeArea::Data, FILE, &bytes)
-        .map_err(|_| fail(500, "playbook store could not be written"))?;
-    Ok(out)
+        Ok(())
+    })
 }
 
 /// Returns `true` if `target` is in the explicit Tier 2 Playbook editable allowlist.
@@ -411,7 +532,7 @@ fn record_refusal_and_ledger(
     observed_outcome: &str,
     gate_summary: Option<Value>,
 ) {
-    let _ = mutate(context, |doc| {
+    if let Err((status, reason)) = mutate(context, |doc| {
         let audit_num = doc.next_audit_id;
         doc.next_audit_id = doc.next_audit_id.saturating_add(1);
         doc.refusal_audit.push(RefusalAuditEntry {
@@ -425,8 +546,12 @@ fn record_refusal_and_ledger(
             model_id: model_id.to_string(),
         });
         Ok(())
-    });
-    let _ = evolution_ledger::record_entry(
+    }) {
+        crate::safe_println!(
+            "[playbook] refusal audit write failed (status={status}): {reason}"
+        );
+    }
+    record_playbook_ledger(
         context,
         NewLedgerEntry {
             created_at_ms: None,
@@ -452,6 +577,7 @@ fn record_refusal_and_ledger(
             suggestion_id: None,
             gate_summary,
         },
+        "refusal",
     );
 }
 
@@ -471,26 +597,7 @@ fn check_tier2_leakage(baseline_text: &str, proposed_text: &str) -> Vec<String> 
             "scope_key_leak: candidate contains conversation scope key '{scope}'"
         ));
     }
-    let lower = proposed_text.to_ascii_lowercase();
-    let has_eval_marker = [
-        "messageid",
-        "message_id",
-        "seq=",
-        "seq:",
-        "[m-",
-        "m-self-",
-        "m-priv-",
-        "eval-",
-        "faithfulness-",
-        "评测集",
-        "eval set",
-        "基准测试",
-        "只在这条消息",
-        "在刚才那条消息",
-    ]
-    .iter()
-    .any(|m| lower.contains(m));
-    if has_eval_marker || contains_speaker_hearsay_id(proposed_text) {
+    if has_eval_log_overfitting(proposed_text) {
         findings.push(
             "eval_log_overfitting: candidate overfits to eval-log or message/member record identifiers"
                 .to_string(),
@@ -581,28 +688,28 @@ fn evaluate_tier2_gate(
 
     let target_changed = proposed_text != baseline_text;
     let critic_ok = critic_result.is_none_or(|(approved, _)| approved);
-    let l2_items = vec![
-        ChecklistItem {
-            id: "l2_target_delta".to_string(),
-            layer: ChecklistLayer::Layer2Semantic,
-            description: "candidate introduces a non-redundant playbook update".to_string(),
-            baseline_pass: !target_changed,
-            candidate_pass: true,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
+    let mut l2_items = vec![ChecklistItem {
+        id: "l2_target_delta".to_string(),
+        layer: ChecklistLayer::Layer2Semantic,
+        description: "candidate introduces a non-redundant playbook update".to_string(),
+        baseline_pass: !target_changed,
+        candidate_pass: true,
+        pinned: false,
+        priority: 0,
+        regret_kind: RegretKind::MasteredPinned,
+    }];
+    if let Some((approved, _)) = critic_result {
+        l2_items.push(ChecklistItem {
             id: "l2_offline_critic".to_string(),
             layer: ChecklistLayer::Layer2Semantic,
             description: "offline evaluator approved Tier 2 candidate".to_string(),
             baseline_pass: true,
-            candidate_pass: critic_ok,
+            candidate_pass: approved,
             pinned: false,
             priority: 0,
             regret_kind: RegretKind::MasteredPinned,
-        },
-    ];
+        });
+    }
 
     let mut all_items = Vec::with_capacity(l1_items.len() + l2_items.len());
     all_items.extend_from_slice(&l1_items);
@@ -681,8 +788,16 @@ fn evaluate_tier2_gate(
         regret_summary,
         rejection_reason,
         faithfulness_passed: None,
-        model_l2_passed: None,
+        model_l2_passed: critic_result.map(|(approved, _)| approved),
     }
+}
+
+fn playbook_gate_summary_json(summary: &GateSummary, critic_evaluated: bool) -> Value {
+    let mut val = gate_summary_json(summary);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("criticEvaluated".to_string(), json!(critic_evaluated));
+    }
+    val
 }
 
 struct ParsedOfflineReply {
@@ -706,10 +821,7 @@ fn parse_offline_reply(raw: &str) -> Option<ParsedOfflineReply> {
     };
     let parsed: Value = serde_json::from_str(candidate).ok()?;
     let obj = parsed.as_object()?;
-    let approved = obj
-        .get("approved")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let approved = matches!(obj.get("approved"), Some(Value::Bool(true)));
     let reason = obj
         .get("reason")
         .and_then(Value::as_str)
@@ -750,7 +862,9 @@ pub(crate) fn list(
     target: Option<&str>,
     status: Option<&str>,
 ) -> Result<Value, Failure> {
+    reconcile_stuck_transitions(context)?;
     let doc = load_doc(context)?;
+    let (secrets, redacted_cfg) = evolution_ledger::scrubbing_context(context);
     let target_filter = target.map(str::trim).filter(|s| !s.is_empty());
     let status_filter = status
         .map(str::trim)
@@ -767,6 +881,10 @@ pub(crate) fn list(
                     .is_none_or(|s| p.status.as_str() == s)
         })
         .cloned()
+        .map(|mut p| {
+            scrub_proposal(&mut p, &secrets, &redacted_cfg);
+            p
+        })
         .collect();
     let refusal_audit: Vec<RefusalAuditEntry> = doc
         .refusal_audit
@@ -774,12 +892,20 @@ pub(crate) fn list(
         .rev()
         .filter(|a| target_filter.is_none_or(|t| a.target == t))
         .cloned()
+        .map(|mut a| {
+            scrub_refusal_audit(&mut a, &secrets, &redacted_cfg);
+            a
+        })
         .collect();
+    let active_digest_prompt = doc.active_digest_prompt.map(|mut active| {
+        scrub_active_digest_override(&mut active, &secrets, &redacted_cfg);
+        active
+    });
     Ok(json!({
         "ok": true,
         "proposals": proposals,
         "refusalAudit": refusal_audit,
-        "activeDigestPrompt": doc.active_digest_prompt,
+        "activeDigestPrompt": active_digest_prompt,
         "allowlist": TIER2_EDITABLE_TARGETS,
     }))
 }
@@ -903,14 +1029,8 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
     let mut final_proposed_text = provided_text.clone();
 
     if evaluate_with_model {
+        let secrets = evolution_ledger::collect_secrets(context, &cfg);
         let redacted_cfg = crate::model_view::with_blacklist(context, &cfg);
-        let safe_baseline = crate::model_view::strip_from_model_text(&baseline_text, &redacted_cfg);
-        let safe_candidate = provided_text
-            .as_deref()
-            .map(|t| crate::model_view::strip_from_model_text(t, &redacted_cfg))
-            .unwrap_or_default();
-        let safe_rationale = crate::model_view::strip_from_model_text(&rationale, &redacted_cfg);
-        let safe_eval = crate::model_view::strip_from_model_text(eval_summary, &redacted_cfg);
         let ledger_context = evolution_ledger::render_bounded_prompt_context_with_redacted_cfg(
             context,
             &redacted_cfg,
@@ -918,19 +1038,22 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
             evolution_ledger::DEFAULT_PROMPT_CONTEXT_MAX_CHARS,
         );
 
-        let system = "你是离线 Playbook 审校与提案助手。仅针对指定的 Tier 2 提示词字段评估或拟定局部改进，严禁触碰代码、红线规则或锁定人设字段，严禁写入具体会话ID或7位以上数字。只输出一行 JSON：{\"approved\": true|false, \"reason\": \"简短原因\", \"proposedText\": \"可选候选文本\", \"problemTag\": \"问题标签\", \"predictedOutcome\": \"预期效果\"}。";
-        let input = format!(
-            "目标字段：{target}\n输入来源：{}\n当前文本：{safe_baseline}\n候选文本：{safe_candidate}\n修改理由：{safe_rationale}\n离线评测摘要：{safe_eval}\n{}",
+        let raw_input = format!(
+            "目标字段：{target}\n输入来源：{}\n当前文本：{baseline_text}\n候选文本：{}\n修改理由：{rationale}\n离线评测摘要：{eval_summary}\n{ledger_context}",
             input_origin.as_str(),
-            ledger_context
+            provided_text.as_deref().unwrap_or("")
         );
+        let outbound_system =
+            evolution_ledger::scrub_console_text(OFFLINE_SYSTEM_PROMPT, &secrets, &redacted_cfg);
+        let outbound_input =
+            evolution_ledger::scrub_console_text(&raw_input, &secrets, &redacted_cfg);
 
         let offline = crate::harness::one_shot::playbook_offline_complete(
             context,
             &cfg,
             input_origin,
-            system,
-            &input,
+            &outbound_system,
+            &outbound_input,
             OFFLINE_MODEL_TIMEOUT,
         )
         .map_err(|jf| {
@@ -1004,7 +1127,7 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
             .as_ref()
             .map(|(ok, reason)| (*ok, reason.as_str())),
     );
-    let gate_summary_val = gate_summary_json(&gate_summary);
+    let gate_summary_val = playbook_gate_summary_json(&gate_summary, evaluate_with_model);
     let created_at_ms = now_ms();
 
     if !gate_summary.passed {
@@ -1032,6 +1155,7 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
                 model_route: model_route.clone(),
                 model_id: model_id.clone(),
                 used_local_planner,
+                critic_evaluated: evaluate_with_model,
                 gate_summary: gate_summary_val.clone(),
                 rejection_reason: Some(rej_reason.clone()),
                 approved_at_ms: None,
@@ -1044,7 +1168,7 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
             Ok(proposal)
         })?;
         if !gate_summary.deduplicated_rejection {
-            let _ = evolution_ledger::record_entry(
+            record_playbook_ledger(
                 context,
                 NewLedgerEntry {
                     created_at_ms: Some(created_at_ms),
@@ -1066,6 +1190,7 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
                     suggestion_id: Some(saved.id.clone()),
                     gate_summary: Some(gate_summary_val),
                 },
+                "propose-reject",
             );
         }
         return Err(fail(409, rej_reason));
@@ -1092,6 +1217,7 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
             model_route,
             model_id,
             used_local_planner,
+            critic_evaluated: evaluate_with_model,
             gate_summary: gate_summary_val.clone(),
             rejection_reason: None,
             approved_at_ms: None,
@@ -1104,7 +1230,7 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
         Ok(proposal)
     })?;
 
-    let _ = evolution_ledger::record_entry(
+    record_playbook_ledger(
         context,
         NewLedgerEntry {
             created_at_ms: Some(created_at_ms),
@@ -1126,6 +1252,7 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
             suggestion_id: Some(saved.id.clone()),
             gate_summary: Some(gate_summary_val),
         },
+        "propose",
     );
 
     Ok(json!({
@@ -1138,6 +1265,7 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
 /// previous text for one-step rollback and recording `Accepted` in `evolution_ledger`.
 pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Failure> {
     let context = caller.context();
+    reconcile_stuck_transitions(context)?;
     let id = body
         .get("id")
         .and_then(Value::as_str)
@@ -1163,14 +1291,18 @@ pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Fa
     })?;
 
     let revert_to_pending = || {
-        let _ = mutate(context, |doc| {
+        if let Err((status, reason)) = mutate(context, |doc| {
             if let Some(item) = doc.proposals.iter_mut().find(|p| p.id == id) {
                 if item.status == ProposalStatus::Activating {
                     item.status = ProposalStatus::Pending;
                 }
             }
             Ok(())
-        });
+        }) {
+            crate::safe_println!(
+                "[playbook] revert Activating->Pending failed (status={status}): {reason}"
+            );
+        }
     };
 
     let cfg = match context.load_config() {
@@ -1272,7 +1404,7 @@ pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Fa
         })?
     };
 
-    let _ = evolution_ledger::record_entry(
+    record_playbook_ledger(
         context,
         NewLedgerEntry {
             created_at_ms: Some(approved_at),
@@ -1294,6 +1426,7 @@ pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Fa
             suggestion_id: Some(updated.id.clone()),
             gate_summary: Some(updated.gate_summary.clone()),
         },
+        "approve",
     );
 
     Ok(json!({
@@ -1334,7 +1467,7 @@ pub(crate) fn reject(context: &RuntimeContext, body: &Value) -> Result<Value, Fa
         Ok(item.clone())
     })?;
 
-    let _ = evolution_ledger::record_entry(
+    record_playbook_ledger(
         context,
         NewLedgerEntry {
             created_at_ms: Some(rejected_at),
@@ -1356,6 +1489,7 @@ pub(crate) fn reject(context: &RuntimeContext, body: &Value) -> Result<Value, Fa
             suggestion_id: Some(updated.id.clone()),
             gate_summary: Some(updated.gate_summary.clone()),
         },
+        "reject",
     );
 
     Ok(json!({
@@ -1368,6 +1502,7 @@ pub(crate) fn reject(context: &RuntimeContext, body: &Value) -> Result<Value, Fa
 /// text and recording `Reverted` in `evolution_ledger`.
 pub(crate) fn rollback(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Failure> {
     let context = caller.context();
+    reconcile_stuck_transitions(context)?;
     let id = body
         .get("id")
         .and_then(Value::as_str)
@@ -1396,14 +1531,18 @@ pub(crate) fn rollback(caller: AdminCaller<'_>, body: &Value) -> Result<Value, F
     })?;
 
     let revert_to_approved = || {
-        let _ = mutate(context, |doc| {
+        if let Err((status, reason)) = mutate(context, |doc| {
             if let Some(item) = doc.proposals.iter_mut().find(|p| p.id == id) {
                 if item.status == ProposalStatus::RollingBack {
                     item.status = ProposalStatus::Approved;
                 }
             }
             Ok(())
-        });
+        }) {
+            crate::safe_println!(
+                "[playbook] revert RollingBack->Approved failed (status={status}): {reason}"
+            );
+        }
     };
 
     let rolled_back_at = now_ms();
@@ -1477,7 +1616,7 @@ pub(crate) fn rollback(caller: AdminCaller<'_>, body: &Value) -> Result<Value, F
         })?
     };
 
-    let _ = evolution_ledger::record_entry(
+    record_playbook_ledger(
         context,
         NewLedgerEntry {
             created_at_ms: Some(rolled_back_at),
@@ -1499,6 +1638,7 @@ pub(crate) fn rollback(caller: AdminCaller<'_>, body: &Value) -> Result<Value, F
             suggestion_id: Some(updated.id.clone()),
             gate_summary: Some(updated.gate_summary.clone()),
         },
+        "rollback",
     );
 
     Ok(json!({
@@ -1933,5 +2073,141 @@ mod tests {
             &fix.context,
             "Clean digest prompt without secrets or denied terms."
         ));
+    }
+
+    #[test]
+    fn playbook_fail_closed_reply_scrubs_outbound_prompt_and_list_output() {
+        // 1. Missing or non-bool `approved` in offline model reply must fail closed (`false`).
+        let missing = parse_offline_reply(r#"{"reason":"looks ok"}"#).unwrap();
+        assert!(!missing.approved, "missing `approved` must fail closed");
+        let str_bool = parse_offline_reply(r#"{"approved":"true","reason":"ok"}"#).unwrap();
+        assert!(!str_bool.approved, "string `approved` must fail closed");
+
+        // 2. Outbound model prompt must scrub secrets/blacklist and contain zero denied_terms.
+        let fix = Fixture::new("scrub-prompt", "http://127.0.0.1:11434");
+        let fixture_cred = ["fixture", "cred", "534"].join("-");
+        let fixture_console = ["fixture", "console", "534"].join("-");
+        fix.context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                json!({
+                    "consoleToken": fixture_console,
+                    "ownerQQ": 8808,
+                    "allow": {"groups": [420042], "private": [8808]},
+                    "socialV2": {"context": {"stripFromModelText": ["SENSITIVE_CHAT_534"]}},
+                    "harness": {
+                        "apiKey": fixture_cred,
+                        "routes": [{"id": "local-planner", "model": "local-qwen"}]
+                    }
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        let fake = FakeOfflineModel::with_replies(vec![]);
+        install_test_model(&fix.context, Job::PlaybookOffline, fake.clone());
+
+        let _ = propose(
+            &fix.context,
+            &json!({
+                "target": "prompt.groupConduct",
+                "proposedText": "保持群聊自然简短。",
+                "rationale": format!("avoid SENSITIVE_CHAT_534 and {fixture_cred}"),
+                "evalSampleSummary": format!("quote SENSITIVE_CHAT_534 {fixture_console}"),
+                "inputOrigin": "real_eval_set"
+            }),
+        );
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let (sys_sent, input_sent) = &calls[0];
+        assert!(
+            crate::model_text_policy::denied_terms(sys_sent).is_empty(),
+            "system prompt must have zero denied_terms: {:?}",
+            crate::model_text_policy::denied_terms(sys_sent)
+        );
+        assert!(
+            !input_sent.contains(&fixture_cred) && !input_sent.contains(&fixture_console),
+            "outbound prompt leaked secret: {input_sent}"
+        );
+        assert!(
+            !input_sent.contains("SENSITIVE_CHAT_534"),
+            "outbound prompt leaked blacklisted text: {input_sent}"
+        );
+        drop(calls);
+
+        // 3. `list` must scrub secrets and blacklisted literals from proposals and refusal audits.
+        let _ = propose(
+            &fix.context,
+            &json!({
+                "target": "rules.redLines.noLeaks",
+                "proposedText": fixture_cred,
+                "inputOrigin": "real_eval_set"
+            }),
+        );
+        let listed = list(&fix.context, None, None).unwrap().to_string();
+        assert!(
+            !listed.contains(&fixture_cred) && !listed.contains(&fixture_console),
+            "list output leaked secret: {listed}"
+        );
+        assert!(
+            !listed.contains("SENSITIVE_CHAT_534"),
+            "list output leaked blacklisted literal: {listed}"
+        );
+
+        // 4. `evaluateWithModel: false` must record `criticEvaluated: false` (and `modelL2Passed` null).
+        let no_critic = propose(
+            &fix.context,
+            &json!({
+                "target": "prompt.notAClerk",
+                "proposedText": "保持自然日常语气，不要客服腔。",
+                "evaluateWithModel": false,
+                "inputOrigin": "synthetic_fixture"
+            }),
+        )
+        .unwrap();
+        assert_eq!(no_critic["proposal"]["criticEvaluated"], false);
+        assert_eq!(no_critic["proposal"]["gateSummary"]["criticEvaluated"], false);
+        assert!(no_critic["proposal"]["gateSummary"]["modelL2Passed"].is_null());
+
+        // 5. Stuck `Activating` / `RollingBack` proposals reconcile on load/list.
+        let id_no_critic = no_critic["proposal"]["id"].as_str().unwrap().to_string();
+        let caller = AdminCaller::new(&fix.context);
+        let approved = approve(caller, &json!({"id": id_no_critic})).unwrap();
+        assert_eq!(approved["proposal"]["status"], "approved");
+
+        // Simulate crash during RollingBack after setting was already restored to "".
+        caller
+            .with_authority(|authority| {
+                crate::config_tx::commit_setting_write(&fix.context, authority, || {
+                    crate::settings::apply(
+                        &fix.context,
+                        "prompt.notAClerk",
+                        &json!(""),
+                        "administrator",
+                        "console",
+                    )
+                    .map(|_| json!({}))
+                })
+            })
+            .unwrap();
+        mutate(&fix.context, |doc| {
+            let item = doc
+                .proposals
+                .iter_mut()
+                .find(|p| p.id == id_no_critic)
+                .unwrap();
+            item.status = ProposalStatus::RollingBack;
+            Ok(())
+        })
+        .unwrap();
+        let after_reconcile = list(&fix.context, None, None).unwrap();
+        let rec = after_reconcile["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id_no_critic)
+            .unwrap();
+        assert_eq!(rec["status"], "rolled_back");
     }
 }
