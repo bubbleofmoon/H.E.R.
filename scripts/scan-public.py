@@ -16,7 +16,7 @@ gitleaks default ruleset), digit runs of 7 or more that have no reviewed excepti
 .public-scan.json, account-home paths (a drive-qualified, `/c/`-qualified or macOS
 `/Users/<name>` profile path naming a person's folder, in any casing), and lines that
 look like quoted chat or session records (turn-ledger, live-log and transcript shapes).
-`scripts/gh-public.ps1`, `scripts/gh-public.sh` and `.githooks/pre-push` call this one
+`scripts/gh-public.py` (via `gh-public.{ps1,sh}`) and `.githooks/pre-push` call this one
 script, so a comment, a push and the history a push publishes are checked the same way.
 
 A finding prints as `KIND path:line` and never repeats the matched text. Text mode has

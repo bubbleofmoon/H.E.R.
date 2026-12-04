@@ -32,6 +32,23 @@ class Refusal(Exception):
 
 
 @dataclass(frozen=True)
+class LauncherSpec:
+    """Entrypoint mode controlling multiline handling, usage text, and Windows gh stub lookup."""
+
+    usage_script: str
+    allow_multiline: bool
+    prefer_bash_stub: bool
+
+
+LAUNCHERS: dict[str, LauncherSpec] = {
+    "sh": LauncherSpec(usage_script="scripts/gh-public.sh", allow_multiline=True, prefer_bash_stub=True),
+    # PowerShell 5.1 cannot pass a newline inside one native argument, so keep parity across PS callers.
+    "ps1": LauncherSpec(usage_script="scripts/gh-public.ps1", allow_multiline=False, prefer_bash_stub=False),
+    "py": LauncherSpec(usage_script="scripts/gh-public.py", allow_multiline=True, prefer_bash_stub=False),
+}
+
+
+@dataclass(frozen=True)
 class FieldValue:
     """Published metadata field (--title or --label) with its argument position and text."""
 
@@ -130,8 +147,6 @@ def parse_args(argv: Sequence[str], *, allow_multiline: bool) -> ParsedCall:
             record_body(value, value_pos)
         elif token.startswith("--body-file="):
             record_body(token[len("--body-file="):], position)
-        elif token.startswith("--body-file"):
-            raise Refusal("unsupported-argument", position)
         elif token in ("--repo", "-R"):
             value, value_pos, next_i = _consume_split_value(argv, i, "repository-selector", 0)
             record_repo(value, value_pos)
@@ -214,7 +229,7 @@ def _find_windows_bash(path_env: str | None) -> str | None:
     return None
 
 
-def resolve_gh_command(launcher: str, path_env: str | None = None) -> list[str] | None:
+def resolve_gh_command(spec: LauncherSpec, path_env: str | None = None) -> list[str] | None:
     """Resolve the gh executable (or Windows bash stub for the sh launcher) along PATH."""
     effective_path = os.environ.get("PATH", "") if path_env is None else path_env
     if os.name != "nt":
@@ -245,7 +260,7 @@ def resolve_gh_command(launcher: str, path_env: str | None = None) -> list[str] 
             if candidate.is_file():
                 return [str(candidate)]
 
-        if launcher == "sh":
+        if spec.prefer_bash_stub:
             script_stub = directory / "gh"
             if script_stub.is_file():
                 try:
@@ -270,19 +285,22 @@ def resolve_gh_command(launcher: str, path_env: str | None = None) -> list[str] 
     return [found] if found else None
 
 
-def _decode_launcher_args(raw_argv: Sequence[str]) -> tuple[str, bool, list[str]]:
+def _select_launcher(raw_argv: Sequence[str]) -> tuple[LauncherSpec, list[str] | None]:
     if len(raw_argv) >= 3 and raw_argv[0] == "--launcher" and raw_argv[1] == "sh" and raw_argv[2] == "--":
-        return "sh", True, list(raw_argv[3:])
+        return LAUNCHERS["sh"], list(raw_argv[3:])
     if len(raw_argv) == 3 and raw_argv[0] == "--launcher" and raw_argv[1] == "ps1" and raw_argv[2] == "--argv-json-stdin":
-        raw_text = sys.stdin.buffer.read().decode("utf-8-sig", errors="strict")
-        if not raw_text.strip():
-            raise Refusal("usage", 0)
-        parsed = json.loads(raw_text)
-        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
-            raise Refusal("usage", 0)
-        # PowerShell 5.1 cannot pass a newline inside one native argument, so keep parity across PS callers.
-        return "ps1", False, parsed
-    return "py", True, list(raw_argv)
+        return LAUNCHERS["ps1"], None
+    return LAUNCHERS["py"], list(raw_argv)
+
+
+def _read_json_argv_stdin() -> list[str]:
+    raw_text = sys.stdin.buffer.read().decode("utf-8-sig", errors="strict")
+    if not raw_text.strip():
+        raise Refusal("usage", 0)
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+        raise Refusal("usage", 0)
+    return parsed
 
 
 def _scan_body_and_fields(parsed: ParsedCall) -> int:
@@ -339,17 +357,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    usage_script = "scripts/gh-public.py"
+    spec, direct_argv = _select_launcher(raw_argv)
     try:
-        launcher, allow_multiline, user_argv = _decode_launcher_args(raw_argv)
-        usage_script = {"sh": "scripts/gh-public.sh", "ps1": "scripts/gh-public.ps1", "py": "scripts/gh-public.py"}[launcher]
-        parsed = parse_args(user_argv, allow_multiline=allow_multiline)
+        user_argv = _read_json_argv_stdin() if direct_argv is None else direct_argv
+        parsed = parse_args(user_argv, allow_multiline=spec.allow_multiline)
     except (ValueError, UnicodeDecodeError, Refusal) as exc:
         kind = exc.kind if isinstance(exc, Refusal) else "usage"
         position = exc.position if isinstance(exc, Refusal) else 0
         print(f"gh-public: refusal={kind} argument-position={position}", file=sys.stderr)
         print(
-            f"usage: {usage_script} --body-file <file> issue create|comment / pr create|comment|edit ... -R {PUBLIC_REPO}",
+            f"usage: {spec.usage_script} --body-file <file> issue create|comment / pr create|comment|edit ... -R {PUBLIC_REPO}",
             file=sys.stderr,
         )
         return 2
@@ -358,7 +375,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if scan_code != 0:
         return scan_code
 
-    gh_cmd = resolve_gh_command(launcher)
+    gh_cmd = resolve_gh_command(spec)
     if gh_cmd is None:
         gh_code = 127
     else:
