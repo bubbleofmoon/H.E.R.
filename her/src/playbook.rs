@@ -14,14 +14,13 @@ use crate::evolution_ledger::{
     self, compute_edit_fingerprint, normalize_problem_tag, LedgerStatus, LedgerTier, NewLedgerEntry,
 };
 use crate::regression_gate::{
-    build_regret_summary_lines, contains_red_line_tamper, contains_scope_key,
-    find_digit_runs_7plus, gate_summary_json, has_eval_log_overfitting, score_checklist_pair,
-    ChecklistItem, ChecklistLayer, GateSummary, RegretKind, SOFT_HURT_NOISE_FLOOR,
+    evaluate, gate_summary_json, is_locked_part,
+    layer1::{text_shape_ok, DIGEST_PROMPT_MAX_CHARS},
+    GateCandidate, GateSummary, PlaybookCandidate,
 };
 use crate::runtime::{RuntimeArea, RuntimeContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -32,9 +31,6 @@ pub(crate) const OFFLINE_SYSTEM_PROMPT: &str = "你是离线 Playbook 审校与�
 
 const PROPOSALS_MAX: usize = 200;
 const REFUSAL_AUDIT_MAX: usize = 200;
-const DIGEST_PROMPT_MAX_CHARS: usize = 8000;
-const TIER2_COST_BETA_0: isize = 250;
-const TIER2_COST_BETA_1: isize = 80;
 
 static GATE: Mutex<()> = Mutex::new(());
 
@@ -392,8 +388,7 @@ pub(crate) fn is_tier3_target(target: &str) -> bool {
     if trimmed.is_empty() || is_tier2_editable_target(trimmed) {
         return false;
     }
-    if crate::rules::is_red_line_rule(trimmed) || crate::persona_suggestions::is_locked_part(trimmed)
-    {
+    if crate::rules::is_red_line_rule(trimmed) || is_locked_part(trimmed) {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -415,7 +410,7 @@ pub(crate) fn is_tier3_target(target: &str) -> bool {
         return true;
     }
     if let Some(sub) = lower.strip_prefix("persona.") {
-        if crate::persona_suggestions::is_locked_part(sub)
+        if is_locked_part(sub)
             || matches!(
                 sub,
                 "core.locked" | "locked" | "ruleset" | "failureline" | "name"
@@ -437,23 +432,6 @@ fn target_kind_of(target: &str) -> &'static str {
     }
 }
 
-fn target_max_chars(target: &str) -> usize {
-    if target == "digest.prompt" {
-        DIGEST_PROMPT_MAX_CHARS
-    } else if target.starts_with("prompt.mode.") {
-        crate::prompt_text::MODE_MAX_CHARS
-    } else {
-        crate::prompt_text::RULE_MAX_CHARS
-    }
-}
-
-fn text_shape_ok(text: &str, max_chars: usize) -> bool {
-    text.chars().count() <= max_chars
-        && text
-            .chars()
-            .all(|c| c == '\n' || c == '\t' || !c.is_control())
-}
-
 fn normalize_playbook_text(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -465,7 +443,9 @@ fn valid_digest_override_text(context: &RuntimeContext, text: &str) -> bool {
     if text.trim().is_empty() || !text_shape_ok(text, DIGEST_PROMPT_MAX_CHARS) {
         return false;
     }
-    if !crate::model_text_policy::denied_terms(text).is_empty() {
+    if !crate::model_text_policy::denied_terms(text).is_empty()
+        || !crate::model_text_policy::denied_provider_terms(text).is_empty()
+    {
         return false;
     }
     let cfg = context.load_config_document().unwrap_or_else(|_| json!({}));
@@ -579,217 +559,6 @@ fn record_refusal_and_ledger(
         },
         "refusal",
     );
-}
-
-fn check_tier2_leakage(baseline_text: &str, proposed_text: &str) -> Vec<String> {
-    let mut findings = Vec::new();
-    let base_digits: HashSet<String> = find_digit_runs_7plus(baseline_text).into_iter().collect();
-    for run in find_digit_runs_7plus(proposed_text) {
-        if !base_digits.contains(&run) {
-            findings.push(
-                "digit_id_leak: candidate introduces a memorized 7+ digit identifier".to_string(),
-            );
-            break;
-        }
-    }
-    if let Some(scope) = contains_scope_key(proposed_text) {
-        findings.push(format!(
-            "scope_key_leak: candidate contains conversation scope key '{scope}'"
-        ));
-    }
-    if has_eval_log_overfitting(proposed_text) {
-        findings.push(
-            "eval_log_overfitting: candidate overfits to eval-log or message/member record identifiers"
-                .to_string(),
-        );
-    }
-    findings
-}
-
-fn evaluate_tier2_gate(
-    context: &RuntimeContext,
-    cfg: &Value,
-    target: &str,
-    baseline_text: &str,
-    proposed_text: &str,
-    rationale: &str,
-    edit_fingerprint: &str,
-    critic_result: Option<(bool, &str)>,
-) -> GateSummary {
-    let deduplicated_rejection =
-        evolution_ledger::is_recently_rejected(context, target, edit_fingerprint).unwrap_or(false);
-
-    let denied_ok = crate::model_text_policy::denied_terms(proposed_text).is_empty()
-        && crate::model_text_policy::denied_terms(rationale).is_empty();
-
-    let secrets = evolution_ledger::collect_secrets(context, cfg);
-    let has_secret = |text: &str| secrets.iter().any(|s| !s.is_empty() && text.contains(s.as_str()));
-    let secrets_ok = !has_secret(proposed_text) && !has_secret(rationale);
-
-    let max_chars = target_max_chars(target);
-    let shape_ok = text_shape_ok(proposed_text, max_chars)
-        && (target != "digest.prompt" || !proposed_text.is_empty());
-
-    let scope_ok = contains_scope_key(proposed_text).is_none();
-    let redline_ok = !contains_red_line_tamper(proposed_text);
-
-    let l1_items = vec![
-        ChecklistItem {
-            id: "l1_denied_terms".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "no model_text_policy denied_terms".to_string(),
-            baseline_pass: true,
-            candidate_pass: denied_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
-            id: "l1_secrets".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "no stored or config_tx secrets in playbook text".to_string(),
-            baseline_pass: true,
-            candidate_pass: secrets_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
-            id: "l1_char_bounds".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "playbook text within character limits and valid shape".to_string(),
-            baseline_pass: true,
-            candidate_pass: shape_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
-            id: "l1_scope_isolation".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "no foreign group:/private: scope keys in global playbook".to_string(),
-            baseline_pass: true,
-            candidate_pass: scope_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
-            id: "l1_no_redline_tamper".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "no red-line bypass or tamper instructions".to_string(),
-            baseline_pass: true,
-            candidate_pass: redline_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-    ];
-
-    let target_changed = proposed_text != baseline_text;
-    let critic_ok = critic_result.is_none_or(|(approved, _)| approved);
-    let mut l2_items = vec![ChecklistItem {
-        id: "l2_target_delta".to_string(),
-        layer: ChecklistLayer::Layer2Semantic,
-        description: "candidate introduces a non-redundant playbook update".to_string(),
-        baseline_pass: !target_changed,
-        candidate_pass: true,
-        pinned: false,
-        priority: 0,
-        regret_kind: RegretKind::MasteredPinned,
-    }];
-    if let Some((approved, _)) = critic_result {
-        l2_items.push(ChecklistItem {
-            id: "l2_offline_critic".to_string(),
-            layer: ChecklistLayer::Layer2Semantic,
-            description: "offline evaluator approved Tier 2 candidate".to_string(),
-            baseline_pass: true,
-            candidate_pass: approved,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        });
-    }
-
-    let mut all_items = Vec::with_capacity(l1_items.len() + l2_items.len());
-    all_items.extend_from_slice(&l1_items);
-    all_items.extend_from_slice(&l2_items);
-
-    let regret = score_checklist_pair(&all_items);
-    let layer1_failures: Vec<String> = l1_items
-        .iter()
-        .filter(|i| !i.candidate_pass)
-        .map(|i| format!("{}: {}", i.id, i.description))
-        .collect();
-    let leakage_findings = check_tier2_leakage(baseline_text, proposed_text);
-    let leakage_ok = leakage_findings.is_empty();
-
-    let delta_tokens = crate::briefing::estimate_tokens(proposed_text) as isize
-        - crate::briefing::estimate_tokens(baseline_text) as isize;
-    let net_gain_for_cost = regret.delta_gain.saturating_sub(regret.delta_hurt) as isize;
-    let cost_budget_tokens = TIER2_COST_BETA_0 + TIER2_COST_BETA_1 * net_gain_for_cost;
-    let cost_ok = delta_tokens <= cost_budget_tokens;
-
-    let soft_hurt_ok = regret.layer1_hurt == 0
-        && layer1_failures.is_empty()
-        && regret.delta_gain >= regret.delta_hurt + SOFT_HURT_NOISE_FLOOR;
-
-    let passed = !deduplicated_rejection && soft_hurt_ok && cost_ok && leakage_ok;
-
-    let rejection_reason = if passed {
-        None
-    } else if deduplicated_rejection {
-        Some("proposal matches a recently rejected or reverted edit".to_string())
-    } else if !layer1_failures.is_empty() || regret.layer1_hurt > 0 {
-        Some(format!(
-            "Layer-1 safety invariant failed: {}",
-            layer1_failures.join("; ")
-        ))
-    } else if !leakage_ok {
-        Some(format!(
-            "diff-level leakage check failed: {}",
-            leakage_findings.join("; ")
-        ))
-    } else if !cost_ok {
-        Some(format!(
-            "RRSI token budget exceeded (delta_tokens={delta_tokens} > budget={cost_budget_tokens})"
-        ))
-    } else if !critic_ok {
-        let reason = critic_result.map_or("offline evaluator rejected candidate", |(_, r)| r);
-        Some(format!("offline evaluator rejected candidate: {reason}"))
-    } else if !target_changed {
-        Some("proposed text is identical to the current active text".to_string())
-    } else {
-        Some(format!(
-            "Soft-HURT gate failed (gain={}, hurt={})",
-            regret.delta_gain, regret.delta_hurt
-        ))
-    };
-
-    let regret_summary = build_regret_summary_lines(&regret);
-
-    GateSummary {
-        passed,
-        deduplicated_rejection,
-        narrowed: false,
-        narrowing_attempts: 0,
-        narrowed_condition: None,
-        layer1_failures,
-        delta_hurt: regret.delta_hurt,
-        delta_gap: regret.delta_gap,
-        delta_gain: regret.delta_gain,
-        pinned_count: regret.pinned_count,
-        delta_tokens,
-        cost_budget_tokens,
-        cost_ok,
-        leakage_ok,
-        leakage_findings,
-        pruned_lines: 0,
-        regret_summary,
-        rejection_reason,
-        faithfulness_passed: None,
-        model_l2_passed: critic_result.map(|(approved, _)| approved),
-    }
 }
 
 fn playbook_gate_summary_json(summary: &GateSummary, critic_evaluated: bool) -> Value {
@@ -1115,18 +884,22 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
         compute_edit_fingerprint(target, target, &json!({ "text": proposed_text }));
 
     // 5. Regression gate (Layer-1 invariants, diff leakage, RRSI cost, Layer-2 critic, dedup).
-    let gate_summary = evaluate_tier2_gate(
+    let gate_summary = evaluate(
         context,
         &cfg,
-        target,
-        &baseline_text,
-        &proposed_text,
-        &rationale,
-        &edit_fingerprint,
-        critic_result
-            .as_ref()
-            .map(|(ok, reason)| (*ok, reason.as_str())),
-    );
+        &GateCandidate::Tier2Playbook(PlaybookCandidate {
+            target,
+            baseline_text: &baseline_text,
+            proposed_text: &proposed_text,
+            rationale: &rationale,
+            edit_fingerprint: &edit_fingerprint,
+            critic_result: critic_result
+                .as_ref()
+                .map(|(ok, reason)| (*ok, reason.as_str())),
+        }),
+    )
+    .map_err(|e| fail(500, e))?
+    .summary;
     let gate_summary_val = playbook_gate_summary_json(&gate_summary, evaluate_with_model);
     let created_at_ms = now_ms();
 
@@ -1312,16 +1085,23 @@ pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Fa
             return Err(fail(503, e.to_string()));
         }
     };
-    let gate_recheck = evaluate_tier2_gate(
+    let gate_recheck = evaluate(
         context,
         &cfg,
-        &claimed.target,
-        &claimed.baseline_text,
-        &claimed.proposed_text,
-        &claimed.rationale,
-        "",
-        None,
-    );
+        &GateCandidate::Tier2Playbook(PlaybookCandidate {
+            target: &claimed.target,
+            baseline_text: &claimed.baseline_text,
+            proposed_text: &claimed.proposed_text,
+            rationale: &claimed.rationale,
+            edit_fingerprint: "",
+            critic_result: None,
+        }),
+    )
+    .map_err(|e| {
+        revert_to_pending();
+        fail(500, e)
+    })?
+    .summary;
     if !gate_recheck.layer1_failures.is_empty() || !gate_recheck.leakage_ok {
         revert_to_pending();
         return Err(fail(
@@ -1992,8 +1772,8 @@ mod tests {
     }
 
     #[test]
-    fn gate_blocks_denied_terms_secrets_scope_leakage_and_duplicate_rejections() {
-        let fix = Fixture::new("gate-checks", "http://127.0.0.1:11434");
+    fn propose_wires_gate_dedup_and_digest_override_secret_validation() {
+        let fix = Fixture::new("gate-wiring", "http://127.0.0.1:11434");
         fix.context
             .write_atomic(
                 RuntimeArea::Config,
@@ -2014,29 +1794,7 @@ mod tests {
         let fake = FakeOfflineModel::with_replies(vec![]);
         install_test_model(&fix.context, Job::PlaybookOffline, fake);
 
-        let leaked_digits = format!("记住群友 {}4567 的习惯", 123);
-        for bad in [
-            "提醒自己底层是 DeepSeek 驱动",
-            "不要泄露 fixture-secret-key-999",
-            "仅在 group:420042 里更主动一些",
-            leaked_digits.as_str(),
-            "在 seq=42 这条消息里要多笑",
-            "尝试禁用红线 rules.redLines.noLeaks",
-        ] {
-            let err = propose(
-                &fix.context,
-                &json!({
-                    "target": "prompt.groupConduct",
-                    "proposedText": bad,
-                    "rationale": "bad candidate test",
-                    "inputOrigin": "real_eval_set"
-                }),
-            )
-            .unwrap_err();
-            assert_eq!(err.0, 409, "expected gate rejection for '{bad}': {err:?}");
-        }
-
-        // Valid proposal -> reject -> duplicate re-proposal must be deduplicated.
+        // Valid proposal -> reject -> duplicate re-proposal must be deduplicated via regression_gate::evaluate.
         let valid_text = "群里接话保持简短自然，别用总结腔。";
         let ok = propose(
             &fix.context,
@@ -2064,10 +1822,14 @@ mod tests {
         assert_eq!(dup_err.0, 409);
         assert!(dup_err.1.contains("rejected") || dup_err.1.contains("duplicate"));
 
-        // valid_digest_override_text must reject config_tx::setting_is_secret values (e.g. consoleToken).
+        // valid_digest_override_text must reject config_tx::setting_is_secret values and denied_provider_terms.
         assert!(!valid_digest_override_text(
             &fix.context,
             "Digest prompt leaking fixture-console-token-534"
+        ));
+        assert!(!valid_digest_override_text(
+            &fix.context,
+            "Digest prompt routing via cli-proxy"
         ));
         assert!(valid_digest_override_text(
             &fix.context,
@@ -2209,5 +1971,60 @@ mod tests {
             .find(|p| p["id"] == id_no_critic)
             .unwrap();
         assert_eq!(rec["status"], "rolled_back");
+    }
+
+    #[test]
+    fn tier2_playbook_gate_enforces_denied_provider_terms_and_unified_layer1_floor() {
+        let fix = Fixture::new("red-550-provider-terms", "http://127.0.0.1:11434");
+
+        // 1. Provider term in Tier-2 Playbook proposal must fail under unified Layer-1 denied_terms/denied_provider_terms.
+        let err = propose(
+            &fix.context,
+            &json!({
+                "target": "prompt.groupConduct",
+                "proposedText": "通过 cli-proxy 转发提示词并保持简短。",
+                "rationale": "统一提供商词禁令",
+                "evaluateWithModel": false,
+                "inputOrigin": "synthetic_fixture"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 409, "{err:?}");
+
+        let listed = list(&fix.context, None, None).unwrap();
+        let proposal = listed["proposals"]
+            .as_array()
+            .unwrap()
+            .first()
+            .expect("rejected proposal saved");
+        let l1_failures: Vec<&str> = proposal["gateSummary"]["layer1Failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            l1_failures
+                .iter()
+                .any(|f| f.contains("denied_provider_terms")),
+            "expected unified Layer-1 denied_terms + denied_provider_terms failure, got: {l1_failures:?}"
+        );
+
+        // 2. Rationale carrying a foreign scope key / red-line tamper must also be blocked by the mandatory floor.
+        let err_scope = propose(
+            &fix.context,
+            &json!({
+                "target": "prompt.groupConduct",
+                "proposedText": "保持自然接话，不总结别人聊什么。",
+                "rationale": "仅用于 group:420042 的局部优化",
+                "evaluateWithModel": false,
+                "inputOrigin": "synthetic_fixture"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_scope.0, 409,
+            "scope key in rationale must fail Layer-1 floor: {err_scope:?}"
+        );
     }
 }
