@@ -173,14 +173,10 @@ mod tests {
         let pid = created["id"].as_str().unwrap().to_string();
         crate::persona::approve(&context, &serde_json::json!({"id": pid, "version": 1}), open).unwrap();
         crate::persona::update(&context, &serde_json::json!({"id": pid, "notes": "自动笔记。"}), open).unwrap();
-        std::fs::write(
-            root.join("data/persona-suggestions.json"),
-            serde_json::json!({
-                "format": 1,
-                "nextId": 2,
-                "autoPaused": {},
-                "suggestions": [{
-                    "id": "ps1",
+        crate::evolution_store::mutate_persona_suggestions(&context, |tx| {
+            crate::evolution_store::insert_new_suggestion_tx(
+                tx,
+                serde_json::json!({
                     "personaId": pid,
                     "personaName": "小鲸鱼",
                     "conversation": "group:1",
@@ -194,10 +190,10 @@ mod tests {
                     "appliedVersion": 2,
                     "previousActiveVersion": 1,
                     "createdAt": 1000
-                }]
-            })
-            .to_string(),
-        )
+                }),
+            )?;
+            Ok(())
+        })
         .unwrap();
         assert!(super::is_persona_command("/persona undo ps1"));
         let reply = super::execute(&context, "/persona undo ps1", open);

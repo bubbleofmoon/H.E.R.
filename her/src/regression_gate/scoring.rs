@@ -609,7 +609,7 @@ fn evaluate_model_layer2_verdict(
     reason: &str,
     evidence_snippets: &[String],
 ) -> Result<ModelLayer2Verdict, String> {
-    let secrets = crate::evolution_ledger::collect_secrets(context, cfg);
+    let secrets = crate::model_view::collect_secrets(context, cfg);
     let redacted_cfg = crate::model_view::with_blacklist(context, cfg);
     let name = baseline_version["name"].as_str().unwrap_or("");
     let base_text = baseline_version
@@ -626,8 +626,8 @@ fn evaluate_model_layer2_verdict(
         "人设名称：{name}\n目标字段：{part}\n当前内容：{base_text}\n拟修改内容：{proposed_text}\n修改理由：{reason}\n证据：\n{ev_text}"
     );
     let system =
-        crate::evolution_ledger::scrub_console_text(MODEL_L2_SYSTEM_PROMPT, &secrets, &redacted_cfg);
-    let input = crate::evolution_ledger::scrub_console_text(&raw_input, &secrets, &redacted_cfg);
+        crate::model_view::scrub_console_text(MODEL_L2_SYSTEM_PROMPT, &secrets, &redacted_cfg);
+    let input = crate::model_view::scrub_console_text(&raw_input, &secrets, &redacted_cfg);
     let (raw, _, _) = crate::harness::one_shot::persona_checker_complete(
         context,
         cfg,

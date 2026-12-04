@@ -1013,6 +1013,8 @@ pub(crate) async fn run(
     );
     dependency_watch::install_crash_marker(runtime_context);
     runtime::sweep_stale_temps(runtime_context);
+    crate::evolution_store::import_legacy_if_present(runtime_context)
+        .map_err(|(_, error)| error)?;
     // The marker is diagnostic; only the held OS gate decides ownership.
     let mut lock_touched = std::time::Instant::now();
 

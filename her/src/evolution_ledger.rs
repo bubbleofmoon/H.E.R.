@@ -1,42 +1,22 @@
-//! Evolution ledger store (`data/evolution-ledger.json`) and bounded cross-route provenance
-//! read-back (`docs/agents/prompts-modes.md`, Track 11 #531).
-//!
-//! Leaf lock order:
-//! `locks/social-v2.lock` -> `locks/personas.lock` -> `locks/persona-suggestions.lock` -> `locks/evolution-ledger.lock`
-//!
-//! NEVER acquire `social-v2.lock`, `personas.lock`, or `persona-suggestions.lock` while holding
-//! `locks/evolution-ledger.lock`, and NEVER hold `locks/evolution-ledger.lock` across `.await`
-//! or I/O to another store.
+//! Evolution ledger store (`data/evolution.db` `ledger_entries`) and bounded cross-route
+//! provenance read-back (`docs/agents/prompts-modes.md`, Track 11 #531 / Track 12 #553).
 
-use crate::runtime::{RuntimeArea, RuntimeContext};
+use crate::model_view::{
+    collect_secrets, scrub_console_text, scrub_console_value, scrub_field, scrub_route_label,
+    scrub_secrets, scrubbing_context, truncate_chars,
+};
+use crate::runtime::RuntimeContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
-use std::time::Duration;
-
-pub const FILE: &str = "evolution-ledger.json";
-const GATE_FILE: &str = "locks/evolution-ledger.lock";
-const GATE_WAIT: Duration = Duration::from_secs(5);
-const REDACTION: &str = "【已隐藏】";
+use std::collections::{BTreeMap, HashSet};
 
 pub(crate) const LEDGER_MAX_ENTRIES: usize = 400;
 pub(crate) const PER_PROBLEM_MAX: usize = 20;
 pub(crate) const REJECTION_WINDOW_MAX: usize = 32;
 pub(crate) const DEFAULT_PROMPT_CONTEXT_MAX_CHARS: usize = 1200;
 
-static GATE: Mutex<()> = Mutex::new(());
-
 type Failure = (u16, String);
-
-fn fail(status: u16, message: &str) -> Failure {
-    (status, message.to_string())
-}
-
-fn now_ms() -> i64 {
-    crate::parity_clock::now_ms() as i64
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +32,15 @@ impl LedgerTier {
             Self::Tier1Persona => "tier1_persona",
             Self::Tier2Playbook => "tier2_playbook",
             Self::Tier2Skill => "tier2_skill",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "tier1_persona" => Some(Self::Tier1Persona),
+            "tier2_playbook" => Some(Self::Tier2Playbook),
+            "tier2_skill" => Some(Self::Tier2Skill),
+            _ => None,
         }
     }
 }
@@ -72,6 +61,16 @@ impl LedgerStatus {
             Self::Reverted => "reverted",
             Self::Rejected => "rejected",
             Self::Pending => "pending",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "accepted" => Some(Self::Accepted),
+            "reverted" => Some(Self::Reverted),
+            "rejected" => Some(Self::Rejected),
+            "pending" => Some(Self::Pending),
+            _ => None,
         }
     }
 }
@@ -140,158 +139,6 @@ pub(crate) struct LedgerQuery<'a> {
     pub model_route: Option<&'a str>,
     pub tier: Option<&'a str>,
     pub limit: Option<usize>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct LedgerDoc {
-    format: u64,
-    #[serde(rename = "nextId")]
-    next_id: u64,
-    entries: Vec<LedgerEntry>,
-    #[serde(default)]
-    problems: BTreeMap<String, Vec<String>>,
-    #[serde(rename = "recentRejections", default)]
-    recent_rejections: Vec<RejectionWindowEntry>,
-}
-
-impl Default for LedgerDoc {
-    fn default() -> Self {
-        Self {
-            format: 1,
-            next_id: 1,
-            entries: Vec::new(),
-            problems: BTreeMap::new(),
-            recent_rejections: Vec::new(),
-        }
-    }
-}
-
-fn load_doc(context: &RuntimeContext) -> Result<LedgerDoc, Failure> {
-    let text = context
-        .read_optional_text(RuntimeArea::Data, FILE)
-        .map_err(|_| fail(503, "evolution ledger store is unavailable"))?;
-    let Some(text) = text else {
-        return Ok(LedgerDoc::default());
-    };
-    let doc: LedgerDoc = serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
-        .map_err(|_| fail(503, "evolution ledger store is damaged"))?;
-    if doc.format != 1 || doc.next_id == 0 {
-        return Err(fail(503, "evolution ledger store is damaged"));
-    }
-    Ok(doc)
-}
-
-pub(crate) enum LeafLockOutcome {
-    Acquired(std::fs::File),
-    Busy,
-    Unavailable(u16, String),
-}
-
-pub(crate) fn mutate_locked_json_with<D, T>(
-    process_gate: &Mutex<()>,
-    wait: Duration,
-    store_label: &str,
-    mut try_open_lock: impl FnMut() -> LeafLockOutcome,
-    read_doc: impl FnOnce() -> Result<D, Failure>,
-    write_bytes: impl FnOnce(&[u8]) -> Result<(), Failure>,
-    change: impl FnOnce(&mut D) -> Result<T, Failure>,
-) -> Result<T, Failure>
-where
-    D: Serialize,
-{
-    let _process = process_gate.lock().unwrap_or_else(|p| p.into_inner());
-    let deadline = std::time::Instant::now() + wait;
-    let _file = loop {
-        match try_open_lock() {
-            LeafLockOutcome::Acquired(file) => break file,
-            LeafLockOutcome::Busy => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(fail(503, &format!("{store_label} is busy")));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            LeafLockOutcome::Unavailable(status, msg) => return Err((status, msg)),
-        }
-    };
-    let mut doc = read_doc()?;
-    let out = change(&mut doc)?;
-    let bytes = serde_json::to_vec_pretty(&doc)
-        .map_err(|_| fail(500, &format!("{store_label} could not be encoded")))?;
-    write_bytes(&bytes)?;
-    Ok(out)
-}
-
-pub(crate) fn mutate_locked_json<D, T>(
-    context: &RuntimeContext,
-    process_gate: &Mutex<()>,
-    gate_file: &str,
-    store_file: &str,
-    store_label: &str,
-    read_doc: impl FnOnce(&RuntimeContext) -> Result<D, Failure>,
-    change: impl FnOnce(&mut D) -> Result<T, Failure>,
-) -> Result<T, Failure>
-where
-    D: Serialize,
-{
-    mutate_locked_json_with(
-        process_gate,
-        GATE_WAIT,
-        store_label,
-        || match context.open_locked_file(RuntimeArea::Data, gate_file) {
-            Ok(file) => LeafLockOutcome::Acquired(file),
-            Err(error) if error == "runtime file is already locked" => LeafLockOutcome::Busy,
-            Err(_) => LeafLockOutcome::Unavailable(503, format!("{store_label} is unavailable")),
-        },
-        || read_doc(context),
-        |bytes| {
-            context
-                .write_atomic(RuntimeArea::Data, store_file, bytes)
-                .map_err(|_| fail(500, &format!("{store_label} could not be written")))
-        },
-        change,
-    )
-}
-
-fn mutate<T>(
-    context: &RuntimeContext,
-    change: impl FnOnce(&mut LedgerDoc) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    mutate_locked_json(
-        context,
-        &GATE,
-        GATE_FILE,
-        FILE,
-        "evolution ledger store",
-        load_doc,
-        |doc| {
-            let out = change(doc)?;
-            enforce_bounds(doc);
-            Ok(out)
-        },
-    )
-}
-
-fn enforce_bounds(doc: &mut LedgerDoc) {
-    if doc.entries.len() > LEDGER_MAX_ENTRIES {
-        let excess = doc.entries.len() - LEDGER_MAX_ENTRIES;
-        doc.entries.drain(0..excess);
-    }
-
-    let mut problems: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for entry in &doc.entries {
-        let bucket = problems.entry(entry.problem_tag.clone()).or_default();
-        bucket.push(entry.id.clone());
-        if bucket.len() > PER_PROBLEM_MAX {
-            let excess = bucket.len() - PER_PROBLEM_MAX;
-            bucket.drain(0..excess);
-        }
-    }
-    doc.problems = problems;
-
-    if doc.recent_rejections.len() > REJECTION_WINDOW_MAX {
-        let excess = doc.recent_rejections.len() - REJECTION_WINDOW_MAX;
-        doc.recent_rejections.drain(0..excess);
-    }
 }
 
 pub(crate) fn normalize_problem_tag(raw: Option<&str>, fallback_part: &str) -> String {
@@ -399,88 +246,7 @@ pub(crate) fn record_entry(
     context: &RuntimeContext,
     input: NewLedgerEntry,
 ) -> Result<LedgerEntry, Failure> {
-    let target_id = input.target_id.trim().to_string();
-    if target_id.is_empty() {
-        return Err(fail(400, "target_id is required"));
-    }
-    let problem_tag = normalize_problem_tag(Some(&input.problem_tag), &input.target_kind);
-    let created_at_ms = input.created_at_ms.unwrap_or_else(now_ms);
-    let target_kind = if input.target_kind.trim().is_empty() {
-        "persona".to_string()
-    } else {
-        input.target_kind.trim().to_string()
-    };
-    let model_route = if input.model_route.trim().is_empty() {
-        "unspecified".to_string()
-    } else {
-        input.model_route.trim().to_string()
-    };
-    let model_id = if input.model_id.trim().is_empty() {
-        "unspecified".to_string()
-    } else {
-        input.model_id.trim().to_string()
-    };
-
-    mutate(context, |doc| {
-        let id_num = doc.next_id;
-        doc.next_id = doc.next_id.saturating_add(1);
-        let id = format!("el{id_num}");
-        let round = match input.round {
-            Some(r) if r > 0 => r,
-            _ => doc
-                .entries
-                .iter()
-                .rev()
-                .find(|e| e.target_id == target_id && e.problem_tag == problem_tag)
-                .map_or(1, |e| e.round.saturating_add(1)),
-        };
-
-        let entry = LedgerEntry {
-            id: id.clone(),
-            created_at_ms,
-            round,
-            tier: input.tier,
-            target_kind,
-            target_id: target_id.clone(),
-            problem_tag: problem_tag.clone(),
-            status: input.status,
-            edit_summary: input.edit_summary,
-            edit_fingerprint: input.edit_fingerprint.clone(),
-            rationale: input.rationale,
-            predicted_outcome: input.predicted_outcome,
-            observed_outcome: input.observed_outcome,
-            model_route: model_route.clone(),
-            model_id,
-            version_before: input.version_before,
-            version_after: input.version_after,
-            suggestion_id: input.suggestion_id,
-            gate_summary: input.gate_summary,
-        };
-
-        if matches!(entry.status, LedgerStatus::Rejected | LedgerStatus::Reverted)
-            && !entry.edit_fingerprint.is_empty()
-        {
-            doc.recent_rejections.retain(|r| {
-                !(r.target_id == entry.target_id && r.edit_fingerprint == entry.edit_fingerprint)
-            });
-            doc.recent_rejections.push(RejectionWindowEntry {
-                target_id: entry.target_id.clone(),
-                edit_fingerprint: entry.edit_fingerprint.clone(),
-                problem_tag: entry.problem_tag.clone(),
-                status: entry.status,
-                created_at_ms: entry.created_at_ms,
-                entry_id: entry.id.clone(),
-                model_route: entry.model_route.clone(),
-            });
-        } else if entry.status == LedgerStatus::Accepted && !entry.edit_fingerprint.is_empty() {
-            doc.recent_rejections.retain(|r| {
-                !(r.target_id == entry.target_id && r.edit_fingerprint == entry.edit_fingerprint)
-            });
-        }
-
-        doc.entries.push(entry.clone());
-        Ok(entry)
-    })
+    crate::evolution_store::record_ledger_entry(context, input)
 }
 
 pub(crate) fn is_recently_rejected(
@@ -488,61 +254,20 @@ pub(crate) fn is_recently_rejected(
     target_id: &str,
     edit_fingerprint: &str,
 ) -> Result<bool, Failure> {
-    let target_id = target_id.trim();
-    let edit_fingerprint = edit_fingerprint.trim();
-    if target_id.is_empty() || edit_fingerprint.is_empty() {
-        return Ok(false);
-    }
-    let doc = load_doc(context)?;
-    Ok(doc
-        .recent_rejections
-        .iter()
-        .any(|r| r.target_id == target_id && r.edit_fingerprint == edit_fingerprint))
+    crate::evolution_store::is_recently_rejected(context, target_id, edit_fingerprint)
 }
 
 pub(crate) fn accepted_rounds_count(context: &RuntimeContext, target_id: &str) -> usize {
-    let target_id = target_id.trim();
-    if target_id.is_empty() {
-        return 0;
-    }
-    let Ok(doc) = load_doc(context) else {
-        return 0;
-    };
-    doc.entries
-        .iter()
-        .filter(|e| e.target_id == target_id && e.status == LedgerStatus::Accepted)
-        .count()
+    crate::evolution_store::accepted_rounds_count(context, target_id)
 }
 
-fn group_doc_by_problem(
-    doc: &LedgerDoc,
+fn group_entries_by_problem(
+    entries: &[LedgerEntry],
     target_id: Option<&str>,
 ) -> BTreeMap<String, Vec<LedgerEntry>> {
     let target_filter = target_id.map(str::trim).filter(|s| !s.is_empty());
-    let by_id: HashMap<&str, &LedgerEntry> =
-        doc.entries.iter().map(|e| (e.id.as_str(), e)).collect();
-
     let mut grouped: BTreeMap<String, Vec<LedgerEntry>> = BTreeMap::new();
-    if target_filter.is_none() && !doc.problems.is_empty() {
-        for (tag, ids) in &doc.problems {
-            let mut items = Vec::new();
-            for id in ids {
-                if let Some(entry) = by_id.get(id.as_str()) {
-                    items.push((*entry).clone());
-                }
-            }
-            if items.len() > PER_PROBLEM_MAX {
-                let excess = items.len() - PER_PROBLEM_MAX;
-                items.drain(0..excess);
-            }
-            if !items.is_empty() {
-                grouped.insert(tag.clone(), items);
-            }
-        }
-        return grouped;
-    }
-
-    for entry in &doc.entries {
+    for entry in entries {
         if target_filter.is_some_and(|tid| entry.target_id != tid) {
             continue;
         }
@@ -561,73 +286,34 @@ pub(crate) fn grouped_by_problem(
     context: &RuntimeContext,
     target_id: Option<&str>,
 ) -> Result<BTreeMap<String, Vec<LedgerEntry>>, Failure> {
-    let doc = load_doc(context)?;
-    Ok(group_doc_by_problem(&doc, target_id))
+    let (entries, _) = crate::evolution_store::load_ledger_all(context)?;
+    Ok(group_entries_by_problem(&entries, target_id))
 }
 
 pub(crate) fn query_entries(
     context: &RuntimeContext,
     filter: &LedgerQuery<'_>,
 ) -> Result<(Vec<LedgerEntry>, usize, Vec<RejectionWindowEntry>), Failure> {
-    let doc = load_doc(context)?;
-    fn norm(opt: Option<&str>) -> Option<&str> {
-        opt.map(str::trim).filter(|s| !s.is_empty())
-    }
-    let target_id = norm(filter.target_id);
-    let problem_tag = norm(filter.problem_tag);
-    let status = norm(filter.status);
-    let model_route = norm(filter.model_route);
-    let tier = norm(filter.tier);
-    let limit = filter.limit.unwrap_or(50).min(LEDGER_MAX_ENTRIES);
-
-    let mut matched: Vec<LedgerEntry> = doc
-        .entries
-        .iter()
-        .rev()
-        .filter(|e| {
-            target_id.is_none_or(|t| e.target_id == t)
-                && problem_tag.is_none_or(|p| e.problem_tag == p)
-                && status.is_none_or(|s| e.status.as_str() == s)
-                && model_route.is_none_or(|r| e.model_route == r)
-                && tier.is_none_or(|tr| e.tier.as_str() == tr)
-        })
-        .cloned()
-        .collect();
-    let total = matched.len();
-    matched.truncate(limit);
-
+    let (mut matched, total, mut rejections) =
+        crate::evolution_store::query_ledger(context, filter)?;
     let (secrets, redacted_cfg) = scrubbing_context(context);
     for entry in &mut matched {
         scrub_ledger_entry(entry, &secrets, &redacted_cfg);
     }
-
-    let mut rejections: Vec<RejectionWindowEntry> = doc
-        .recent_rejections
-        .iter()
-        .rev()
-        .filter(|r| {
-            target_id.is_none_or(|t| r.target_id == t)
-                && problem_tag.is_none_or(|p| r.problem_tag == p)
-                && status.is_none_or(|s| r.status.as_str() == s)
-                && model_route.is_none_or(|mr| r.model_route == mr)
-        })
-        .cloned()
-        .collect();
     for rej in &mut rejections {
         scrub_rejection_entry(rej, &secrets, &redacted_cfg);
     }
-
     Ok((matched, total, rejections))
 }
 
 pub(crate) fn summarize(context: &RuntimeContext) -> Result<Value, Failure> {
-    let doc = load_doc(context)?;
+    let (entries, recent_rejections) = crate::evolution_store::load_ledger_all(context)?;
     let (secrets, redacted_cfg) = scrubbing_context(context);
     let mut by_status: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut by_tier: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut by_route: BTreeMap<String, usize> = BTreeMap::new();
 
-    for entry in &doc.entries {
+    for entry in &entries {
         *by_status.entry(entry.status.as_str()).or_insert(0) += 1;
         *by_tier.entry(entry.tier.as_str()).or_insert(0) += 1;
         let scrubbed_route = scrub_console_text(&entry.model_route, &secrets, &redacted_cfg);
@@ -637,7 +323,7 @@ pub(crate) fn summarize(context: &RuntimeContext) -> Result<Value, Failure> {
     struct ProblemBucket {
         entries: Vec<LedgerEntry>,
     }
-    let grouped = group_doc_by_problem(&doc, None);
+    let grouped = group_entries_by_problem(&entries, None);
     let mut merged: BTreeMap<String, ProblemBucket> = BTreeMap::new();
     for (raw_tag, list) in grouped {
         let scrubbed_tag = scrub_console_text(&raw_tag, &secrets, &redacted_cfg);
@@ -695,155 +381,13 @@ pub(crate) fn summarize(context: &RuntimeContext) -> Result<Value, Failure> {
 
     Ok(json!({
         "ok": true,
-        "totalEntries": doc.entries.len(),
-        "recentRejectionsCount": doc.recent_rejections.len(),
+        "totalEntries": entries.len(),
+        "recentRejectionsCount": recent_rejections.len(),
         "byStatus": by_status,
         "byTier": by_tier,
         "byModelRoute": by_route,
         "problems": Value::Object(problems),
     }))
-}
-
-fn collect_config_secrets_walk(path: &str, value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::Object(map) => {
-            for (k, v) in map {
-                let next = if path.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{path}.{k}")
-                };
-                collect_config_secrets_walk(&next, v, out);
-            }
-        }
-        Value::Array(arr) => {
-            for (idx, v) in arr.iter().enumerate() {
-                let next = if path.is_empty() {
-                    idx.to_string()
-                } else {
-                    format!("{path}.{idx}")
-                };
-                collect_config_secrets_walk(&next, v, out);
-            }
-        }
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if !path.is_empty()
-                && crate::config_tx::setting_is_secret(path)
-                && trimmed.len() >= 4
-                && !matches!(trimmed, "(已隐藏)" | "(hidden)" | "[redacted]")
-            {
-                out.push(trimmed.to_string());
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn collect_secrets(context: &RuntimeContext, cfg: &Value) -> Vec<String> {
-    let mut secrets = crate::settings::stored_secrets(context).unwrap_or_default();
-    secrets.extend(crate::settings::harness_credential(context));
-    collect_config_secrets_walk("", cfg, &mut secrets);
-    secrets.retain(|s| !s.is_empty());
-    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    secrets.dedup();
-    secrets
-}
-
-pub(crate) fn scrub_secrets(text: &str, secrets: &[String]) -> String {
-    let mut current = text.to_string();
-    for secret in secrets {
-        if !secret.is_empty() && current.contains(secret.as_str()) {
-            current = current.replace(secret.as_str(), REDACTION);
-        }
-    }
-    current
-}
-
-pub(crate) fn scrubbing_context(context: &RuntimeContext) -> (Vec<String>, Value) {
-    let raw_cfg = context.load_config_document().unwrap_or_else(|_| json!({}));
-    let secrets = collect_secrets(context, &raw_cfg);
-    let redacted_cfg = crate::model_view::with_blacklist(context, &raw_cfg);
-    (secrets, redacted_cfg)
-}
-
-/// Fallback scrubbing context for read-only CLI tools operating on a directory root that may
-/// lack a full `RuntimeContext` layout (e.g., offline gauntlet fixtures).
-pub(crate) fn scrubbing_context_from_root(root: &std::path::Path) -> (Vec<String>, Value) {
-    if let Ok(ctx) = RuntimeContext::from_root(root) {
-        return scrubbing_context(&ctx);
-    }
-    let raw_cfg = std::fs::read_to_string(root.join("config/config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
-        .unwrap_or_else(|| json!({}));
-    let mut secrets = Vec::new();
-    collect_config_secrets_walk("", &raw_cfg, &mut secrets);
-    if let Ok(key) = std::fs::read_to_string(root.join("config/harness-api-key")) {
-        let trimmed = key.trim();
-        if trimmed.len() >= 4 {
-            secrets.push(trimmed.to_string());
-        }
-    }
-    secrets.retain(|s| !s.is_empty());
-    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    secrets.dedup();
-
-    let file_items: Vec<Value> = std::fs::read_to_string(root.join("config/model-text-blacklist.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.strip_prefix('\u{FEFF}').unwrap_or(&s)).ok())
-        .and_then(|v| v.get("strip").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-    let configured = raw_cfg
-        .pointer("/socialV2/context/stripFromModelText")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut seen = HashSet::new();
-    let items: Vec<Value> = configured
-        .into_iter()
-        .chain(file_items)
-        .filter(|item| item.as_str().is_none_or(|s| seen.insert(s.to_string())))
-        .collect();
-    let mut redacted_cfg = raw_cfg;
-    if !redacted_cfg.is_object() {
-        redacted_cfg = json!({});
-    }
-    if !redacted_cfg["socialV2"].is_object() {
-        redacted_cfg["socialV2"] = json!({});
-    }
-    if !redacted_cfg["socialV2"]["context"].is_object() {
-        redacted_cfg["socialV2"]["context"] = json!({});
-    }
-    redacted_cfg["socialV2"]["context"]["stripFromModelText"] = Value::Array(items);
-    (secrets, redacted_cfg)
-}
-
-pub(crate) fn scrub_console_text(text: &str, secrets: &[String], redacted_cfg: &Value) -> String {
-    let without_secrets = scrub_secrets(text, secrets);
-    crate::model_view::strip_from_model_text(&without_secrets, redacted_cfg)
-}
-
-pub(crate) fn scrub_console_value(value: Value, secrets: &[String], redacted_cfg: &Value) -> Value {
-    match value {
-        Value::String(s) => Value::String(scrub_console_text(&s, secrets, redacted_cfg)),
-        Value::Array(arr) => Value::Array(
-            arr.into_iter()
-                .map(|v| scrub_console_value(v, secrets, redacted_cfg))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(
-                    scrub_console_text(&k, secrets, redacted_cfg),
-                    scrub_console_value(v, secrets, redacted_cfg),
-                );
-            }
-            Value::Object(out)
-        }
-        other => other,
-    }
 }
 
 fn scrub_ledger_entry(entry: &mut LedgerEntry, secrets: &[String], redacted_cfg: &Value) {
@@ -874,70 +418,6 @@ fn scrub_rejection_entry(
     rej.model_route = scrub_console_text(&rej.model_route, secrets, redacted_cfg);
 }
 
-fn scrub_route_label(label: &str, secrets: &[String], redacted_cfg: &Value) -> String {
-    let scrubbed = crate::model_view::strip_from_model_text(
-        &scrub_secrets(label, secrets),
-        redacted_cfg,
-    );
-    if !crate::model_text_policy::denied_terms(&scrubbed).is_empty() {
-        let digest = Sha256::digest(label.as_bytes());
-        format!("route-{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2])
-    } else {
-        scrubbed
-    }
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let budget = max_chars - 1;
-    let redaction_chars = REDACTION.chars().count();
-    let mut out = String::new();
-    let mut used = 0usize;
-    let mut rest = text;
-    while !rest.is_empty() && used < budget {
-        if rest.starts_with(REDACTION) {
-            if used + redaction_chars <= budget {
-                out.push_str(REDACTION);
-                used += redaction_chars;
-                rest = &rest[REDACTION.len()..];
-            } else {
-                break;
-            }
-        } else if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            used += 1;
-            rest = &rest[ch.len_utf8()..];
-        } else {
-            break;
-        }
-    }
-    out.push('…');
-    out
-}
-
-fn scrub_field(text: &str, secrets: &[String], redacted_cfg: &Value, max_chars: usize) -> String {
-    let single_line: String = text
-        .chars()
-        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
-        .collect();
-    let without_secrets = scrub_secrets(single_line.trim(), secrets);
-    let model_safe = crate::model_view::strip_from_model_text(&without_secrets, redacted_cfg);
-    let truncated = truncate_chars(&model_safe, max_chars);
-    if crate::model_text_policy::denied_terms(&truncated).is_empty() {
-        truncated
-    } else {
-        REDACTION.to_string()
-    }
-}
-
 pub(crate) fn render_bounded_prompt_context_with_redacted_cfg(
     context: &RuntimeContext,
     redacted_cfg: &Value,
@@ -951,21 +431,19 @@ pub(crate) fn render_bounded_prompt_context_with_redacted_cfg(
     if max_chars == 0 {
         return String::new();
     }
-    let Ok(doc) = load_doc(context) else {
+    let Ok((entries, recent_rejections)) = crate::evolution_store::load_ledger_all(context) else {
         return String::new();
     };
     let target_id = target_id.trim();
     let secrets = collect_secrets(context, redacted_cfg);
 
-    let recent_entries: Vec<&LedgerEntry> = doc
-        .entries
+    let recent_entries: Vec<&LedgerEntry> = entries
         .iter()
         .rev()
         .filter(|e| target_id.is_empty() || e.target_id == target_id)
         .take(MAX_PROMPT_ITEMS)
         .collect();
-    let recent_rejects: Vec<&RejectionWindowEntry> = doc
-        .recent_rejections
+    let recent_rejects: Vec<&RejectionWindowEntry> = recent_rejections
         .iter()
         .rev()
         .filter(|r| target_id.is_empty() || r.target_id == target_id)
@@ -1056,6 +534,7 @@ pub(crate) fn render_bounded_prompt_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_view::REDACTION;
 
     struct Fixture {
         root: std::path::PathBuf,
@@ -1185,7 +664,7 @@ mod tests {
         .unwrap();
         assert_eq!(total, LEDGER_MAX_ENTRIES);
         assert_eq!(all.len(), LEDGER_MAX_ENTRIES);
-        assert!(fix.root.join("data/evolution-ledger.json").exists());
+        assert!(fix.root.join("data/evolution.db").exists());
 
         let summary = summarize(&fix.context).unwrap();
         assert_eq!(summary["totalEntries"], LEDGER_MAX_ENTRIES);
@@ -1398,7 +877,7 @@ mod tests {
                 cut.chars().count() <= cap,
                 "cap={cap} exceeded: {cut}"
             );
-            let stripped = cut.replace(REDACTION, "");
+            let stripped = cut.replace(crate::model_view::REDACTION, "");
             assert!(
                 !stripped.contains("【已") && !stripped.contains("隐藏】"),
                 "cap={cap} sliced inside redaction marker: {cut}"
@@ -1407,7 +886,7 @@ mod tests {
 
         // Also test scrub_field directly when truncation lands inside 【已隐藏】.
         let scrubbed_cut = scrub_field("abc PRIVATE_CHAT_SECRET xyz", &[], &redacted_cfg, 7);
-        let scrubbed_stripped = scrubbed_cut.replace(REDACTION, "");
+        let scrubbed_stripped = scrubbed_cut.replace(crate::model_view::REDACTION, "");
         assert!(
             !scrubbed_stripped.contains("【已") && !scrubbed_stripped.contains("隐藏】"),
             "scrub_field sliced inside redaction marker: {scrubbed_cut}"

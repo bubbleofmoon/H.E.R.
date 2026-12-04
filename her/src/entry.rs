@@ -29,6 +29,7 @@ mod initial_prompts;
 mod persona;
 mod persona_command;
 mod persona_suggestions;
+mod evolution_store;
 mod evolution_ledger;
 mod local_egress;
 mod playbook;
@@ -364,6 +365,8 @@ async fn run_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> 
                 if console_auth::reconcile_token_rotation(&runtime_context).is_err() {
                     crate::safe_eprintln!("[console] console credentials require recovery");
                 }
+                evolution_store::import_legacy_if_present(&runtime_context)
+                    .map_err(|(_, error)| error)?;
                 runtime_context.load_config().map_err(str::to_owned)?
             }
         };
