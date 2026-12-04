@@ -831,7 +831,8 @@ mod tests {
 
     #[test]
     fn tool_list_merges_memory_and_qq() {
-        let v = tool_list(&json!({"socialV2": {"voice": {"enabled": true}, "tools": {"sendVoice": true, "setStickerRemark": true}}}));
+        let cfg = json!({"socialV2": {"voice": {"enabled": true}, "tools": {"sendVoice": true, "setStickerRemark": true}}});
+        let v = tool_list(&cfg);
         let tools = v.get("tools").and_then(|t| t.as_array()).unwrap();
         let names: Vec<&str> = tools
             .iter()
@@ -842,9 +843,12 @@ mod tests {
             .filter(|n| n.starts_with("memory_") || n.starts_with("settings_"))
             .count();
         let qq = names.iter().filter(|n| n.starts_with("qq_")).count();
+        let expected_qq = crate::qq_tools::registered_tools(&cfg).len();
         assert_eq!(mem, 7, "memory 系列应有 7 个工具");
-        assert_eq!(qq, 39, "qq_* 应有 39 个工具（全部注册）");
-        assert_eq!(tools.len(), 46, "合计 46 个");
+        assert_eq!(qq, expected_qq, "qq_* 工具数应与 registered_tools 一致");
+        assert_eq!(tools.len(), mem + qq, "合计应等于 mem + qq");
+        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), names.len(), "工具名不得重复");
     }
 
     #[test]

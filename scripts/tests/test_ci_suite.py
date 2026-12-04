@@ -148,6 +148,9 @@ class Shard(unittest.TestCase):
             self.assertEqual(part, [item for item in items if item in part])
         self.assertEqual(parts, [ci_suite.shard(items, k, 5) for k in range(1, 6)])
 
+    def test_unit_weight_is_18_for_solo_windows_quick_batch(self):
+        self.assertEqual(ci_suite.WEIGHTS['unit'], 18)
+
 
 @unittest.skipIf(os.name == 'nt', 'the fake cargo is a POSIX shell script')
 class RunTests(unittest.TestCase):

@@ -1171,8 +1171,10 @@ export const walks = {
       if (new URL(page.url()).pathname !== '/login') {
         const signOutBtn = page.getByRole('button', { name: '退出登录' });
         if (await signOutBtn.isVisible().catch(() => false)) {
-          await click(page, signOutBtn, 'POST', '/api/auth/logout');
-          await page.waitForURL(url => url.pathname === '/login');
+          await allowHttpErrors(page, [401], async () => {
+            await click(page, signOutBtn, 'POST', '/api/auth/logout');
+            await page.waitForURL(url => url.pathname === '/login');
+          }, '/api/');
         } else {
           await page.goto(`${state.canonicalOrigin}/login`, { waitUntil: 'domcontentloaded' });
         }

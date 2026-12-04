@@ -236,6 +236,37 @@ class TreeMode(unittest.TestCase):
         self.assertNotIn('fakeuser', out.lower())
         self.assertNotIn('product_regex', out)
 
+    def test_unreadable_file_reports_finding_and_fails_closed(self):
+        import contextlib
+        import io
+        import types
+
+        mod = types.ModuleType('scan_public')
+        mod.__file__ = str(SCAN)
+        exec(compile(SCAN.read_text(encoding='utf-8'), str(SCAN), 'exec'), mod.__dict__)
+
+        tmp = Path(tempfile.mkdtemp(prefix='public-scan-unreadable-'))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / 'docs').mkdir(parents=True)
+        (tmp / 'docs' / 'a.md').write_text(CLEAN_TEXT, encoding='utf-8')
+        (tmp / 'docs' / 'locked.txt').write_text('secret\n', encoding='utf-8')
+        orig_read_text = Path.read_text
+
+        def guarded_read_text(path_self, *args, **kwargs):
+            if path_self.name == 'locked.txt':
+                raise PermissionError('access denied')
+            return orig_read_text(path_self, *args, **kwargs)
+
+        stdout = io.StringIO()
+        with mock.patch.object(Path, 'read_text', autospec=True, side_effect=guarded_read_text), \
+             mock.patch.object(mod, 'secret_findings', return_value=([], None)), \
+             mock.patch.object(sys, 'argv', ['scan-public.py', '--root', str(tmp)]), \
+             contextlib.redirect_stdout(stdout):
+            rc = mod.main()
+
+        self.assertEqual(rc, 1, stdout.getvalue())
+        self.assertIn('unreadable docs/locked.txt:1 (PermissionError)', stdout.getvalue().splitlines())
+
 
 @REQUIRES_SCANNER
 class AddedMode(unittest.TestCase):

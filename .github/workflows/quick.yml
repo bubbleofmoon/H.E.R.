@@ -91,7 +91,7 @@ jobs:
           import hashlib, os, pathlib
           root = pathlib.Path(os.environ['PUBLIC_TREE'])
           h = hashlib.sha256()
-          for rel in ('her/Cargo.lock', 'her-memory/Cargo.lock'):
+          for rel in ('her/Cargo.lock', 'her-memory/Cargo.lock', 'her-voice/Cargo.lock'):
               p = root / rel
               if not p.is_file():
                   raise SystemExit(f'missing lockfile: {p}')
@@ -174,9 +174,10 @@ jobs:
       - name: Compile check
         if: inputs.target == 'check'
         run: |
-          # Features match the test commands in scripts/ci/run-tests.py; her-memory is its own crate.
+          # Features match the test commands in scripts/ci/run-tests.py; her-memory and her-voice are standalone crates.
           (cd "$PUBLIC_TREE/her" && cargo check --workspace --all-targets --features parity-clock,release-test-keys)
           (cd "$PUBLIC_TREE/her-memory" && cargo check --workspace --all-targets)
+          (cd "$PUBLIC_TREE/her-voice" && cargo check --workspace --all-targets)
       - name: Format and clippy (report-only)
         if: inputs.target == 'lint'
         run: |
@@ -198,12 +199,14 @@ jobs:
               echo "CLIPPY WARNINGS $crate (${RUNNER_OS}): $count"
             fi
           }
-          # Features match the test commands in scripts/ci/run-tests.py; her-memory is its own crate.
+          # Features match the test commands in scripts/ci/run-tests.py; her-memory and her-voice are standalone crates.
           lint_crate her --features parity-clock,release-test-keys
           lint_crate her-memory
+          lint_crate her-voice
           # Rewrite with cargo fmt and keep the result as a patch for the worker to apply.
           (cd "$PUBLIC_TREE/her" && cargo fmt --all)
           (cd "$PUBLIC_TREE/her-memory" && cargo fmt --all)
+          (cd "$PUBLIC_TREE/her-voice" && cargo fmt --all)
           (cd "$PUBLIC_TREE" && git diff > "$CI_EVIDENCE/fmt.patch")
           echo "fmt patch bytes: $(wc -c < "$CI_EVIDENCE/fmt.patch")"
       - name: Upload fmt patch

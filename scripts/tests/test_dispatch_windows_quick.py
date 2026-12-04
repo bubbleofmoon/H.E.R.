@@ -70,6 +70,14 @@ class DispatchWindowsQuickTests(unittest.TestCase):
         self.assertIn("[dry-run] ui-linux:", out.getvalue())
         self.assertIn("--ref her/demo", out.getvalue())
 
+    def test_unit_gets_solo_windows_batch_under_default_budget(self):
+        mod = load_module()
+        specs = mod.build_dispatches(["her/src/wake.rs", "her/src/rules.rs"], root=ROOT)
+        unit_specs = [s for s in specs if "unit" in s.target.split(",")]
+        self.assertEqual(len(unit_specs), 1)
+        self.assertEqual(unit_specs[0].os_name, "windows")
+        self.assertEqual(unit_specs[0].target, "unit")
+
     def test_dispatches_all_batches_and_waits_with_single_ci_wait_call(self):
         mod = load_module()
         specs = [

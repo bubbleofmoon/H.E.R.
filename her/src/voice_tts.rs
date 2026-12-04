@@ -4,10 +4,10 @@
 use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const PATH: &str = "/tts";
 const TMP_DIR: &str = "voice/tts-tmp";
@@ -114,11 +114,7 @@ pub(crate) struct GptSoVitsClient {
 impl GptSoVitsClient {
     /// Requires `http://<loopback IP literal>:<port>` with no hostname, path, query, fragment, or credentials.
     pub(crate) fn new(origin: &str, max_bytes: usize) -> Option<Self> {
-        if !crate::runtime::is_loopback_http_endpoint(origin) {
-            return None;
-        }
-        let authority = origin.strip_prefix("http://")?;
-        let _: std::net::SocketAddr = authority.parse().ok()?;
+        let origin = crate::loopback_http::parse_loopback_origin(origin)?;
         Some(Self {
             url: format!("{origin}{PATH}"),
             max_bytes,
@@ -128,19 +124,8 @@ impl GptSoVitsClient {
 
 impl Synthesizer for GptSoVitsClient {
     fn synthesize(&self, req: &SynthesizeRequest, deadline: Instant) -> Result<Vec<u8>, TtsFailure> {
-        let left = remaining(deadline).ok_or(TtsFailure::TimedOut)?;
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .http1_only()
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .connect_timeout(left)
-            .timeout(left)
-            .build()
-            .map_err(|_| TtsFailure::Unreachable)?;
+        let left = crate::loopback_http::remaining_timeout(deadline).ok_or(TtsFailure::TimedOut)?;
+        let client = crate::loopback_http::build_blocking_client(left, left).map_err(|_| TtsFailure::Unreachable)?;
         let payload = json!({
             "text": req.text,
             "text_lang": req.text_lang,
@@ -173,26 +158,10 @@ impl Synthesizer for GptSoVitsClient {
             }
             None => None,
         };
-        let mut body = Vec::with_capacity(expected_len.unwrap_or(0).min(64 * 1024));
-        let mut chunk = [0u8; 8192];
-        loop {
-            if remaining(deadline).is_none() {
-                return Err(TtsFailure::TimedOut);
-            }
-            match resp.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if body.len().saturating_add(n) > self.max_bytes {
-                        return Err(TtsFailure::TooLarge);
-                    }
-                    body.extend_from_slice(&chunk[..n]);
-                    if expected_len.is_some_and(|len| body.len() >= len) {
-                        break;
-                    }
-                }
-                Err(error) => return Err(read_failure(error)),
-            }
-        }
+        let body = crate::loopback_http::read_bounded(&mut resp, self.max_bytes).map_err(|err| match err {
+            crate::loopback_http::ReadBoundedError::TooLarge => TtsFailure::TooLarge,
+            crate::loopback_http::ReadBoundedError::Io(error) => read_failure(error),
+        })?;
         if expected_len.is_some_and(|len| body.len() != len) {
             return Err(TtsFailure::InvalidReply);
         }
@@ -203,29 +172,24 @@ impl Synthesizer for GptSoVitsClient {
     }
 }
 
-fn remaining(deadline: Instant) -> Option<Duration> {
-    deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
-}
-
 fn reqwest_failure(error: reqwest::Error) -> TtsFailure {
-    if error.is_timeout() {
-        TtsFailure::TimedOut
-    } else if error.is_redirect() {
-        TtsFailure::Refused
-    } else if error.is_decode() {
-        TtsFailure::InvalidReply
-    } else {
-        TtsFailure::Unreachable
+    match crate::loopback_http::classify_reqwest(&error) {
+        crate::loopback_http::ReqwestClass::Timeout => TtsFailure::TimedOut,
+        crate::loopback_http::ReqwestClass::Connect => TtsFailure::Unreachable,
+        crate::loopback_http::ReqwestClass::Other => {
+            if error.is_redirect() {
+                TtsFailure::Refused
+            } else if error.is_decode() {
+                TtsFailure::InvalidReply
+            } else {
+                TtsFailure::Unreachable
+            }
+        }
     }
 }
 
 fn read_failure(error: std::io::Error) -> TtsFailure {
-    if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
-        || error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
-            .is_some_and(reqwest::Error::is_timeout)
-    {
+    if crate::loopback_http::is_timeout_io(&error) {
         TtsFailure::TimedOut
     } else {
         TtsFailure::InvalidReply

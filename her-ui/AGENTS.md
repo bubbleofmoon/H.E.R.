@@ -10,12 +10,12 @@ Vite, React, TypeScript and Tailwind CSS v4 SPA embedded into `her` via `her/bui
 - **Terminology (`GLOSSARY.md`):** Use `管理员密码`, `控制台令牌` and `浏览器会话`; avoid non-glossary variants and never add raw token-paste login forms.
 - **Cross-mount state:** Shared settings baselines, write fences and in-flight save locks across pages/tabs or remounts live in `src/api/` or `src/stores/`, not component-local refs.
 - **Local checks:** Before pushing UI changes, run:
+  - In fresh worktrees lacking `her-ui/node_modules`, run `npm --prefix her-ui ci --offline` first.
   - `npm --prefix her-ui run typecheck`
   - `npm --prefix her-ui run lint`
   - `npm --prefix her-ui run test`
   - `npm --prefix her-ui run build`
   - `npm --prefix her/tests/ui test -- --validate-catalogue`
-  - `git grep -n -E 'style=\{' -- her-ui/src` (expect 0 matches)
   - `python scripts/check-repo.py`
   - `python scripts/scan-public.py --root .`
 - **Playwright E2E gate (`her/tests/ui`):** `quick.yml` `target=console_ui` runs the Playwright walk, WCAG 2.1 AA `@axe-core/playwright` scans, `faults.mjs` fault-injection/ergonomics checks, and Windows WebView2 CDP verification; see `docs/agents/rust-validation.md` ("Console UI evidence").

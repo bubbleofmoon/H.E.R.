@@ -5,10 +5,11 @@ param(
   [Parameter(Mandatory)][string]$EvidenceDir,
   [Parameter(Mandatory)][string]$RunName,
   [Parameter(Mandatory)][string]$Cargo,
-  [switch]$ExpectFail
+  [switch]$ExpectFail,
+  [ValidateSet('her', 'her-memory', 'her-voice')][string]$Crate = 'her'
 )
 
-# Windows counterpart of scripts/cargo-slot.sh. Runs one cargo command in <WorkTree>\her, offline, hidden, with MSVC set
+# Windows counterpart of scripts/cargo-slot.sh. Runs one cargo command in <WorkTree>\<Crate> (default 'her'), offline, hidden, with MSVC set
 # up through vcvars64.bat.
 # usage: scripts\cargo-slot.ps1 <ticket> <worktree> <evidence-dir> <run-name> "<cargo subcommand> [args...]"
 # The cargo command is one quoted string (PowerShell would otherwise eat `--` and `--flags`); it is passed to cmd.exe
@@ -343,7 +344,7 @@ function Invoke-Cargo([string[]]$Slots, [string]$Line, [long[]]$Cpus, [Diagnosti
     [IO.File]::WriteAllText((Join-Path $env:CARGO_TARGET_DIR '.her-worktree.txt'), [IO.Path]::GetFullPath($WorkTree), [Text.UTF8Encoding]::new($false))
     $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
     $cmd = '"' + $vcvars + '" >nul && "' + $cargo + '" +stable-x86_64-pc-windows-msvc ' + $Line
-    $p = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/d', '/s', '/c', '"' + $cmd + '"') -WorkingDirectory (Join-Path $WorkTree 'her') `
+    $p = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/d', '/s', '/c', '"' + $cmd + '"') -WorkingDirectory (Join-Path $WorkTree $Crate) `
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $Out -RedirectStandardError $Err
     $null = $p.Handle
     # vcvars64.bat runs for about a second before cargo starts, so cargo and everything below it inherit these.
@@ -359,10 +360,58 @@ function Invoke-Cargo([string[]]$Slots, [string]$Line, [long[]]$Cpus, [Diagnosti
   } finally { Exit-Slot $lock }
 }
 
+function Write-CompactTail([string]$StdoutPath, [string]$StderrPath) {
+  $readNonEmpty = {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    try {
+      $rawLines = [IO.File]::ReadAllLines($Path, [Text.UTF8Encoding]::new($false))
+      return @($rawLines | Where-Object { $_ -and $_.Trim().Length -gt 0 })
+    } catch {
+      return @()
+    }
+  }
+  $outLines = @(& $readNonEmpty $StdoutPath)
+  $errLines = @(& $readNonEmpty $StderrPath)
+  $allLines = @($outLines + $errLines)
+  $selected = New-Object 'Collections.Generic.List[string]'
+  $seen = New-Object 'Collections.Generic.HashSet[string]'
+  foreach ($pattern in @('test result:', 'FAILED|error\[')) {
+    foreach ($line in $allLines) {
+      if ($selected.Count -ge 15) { break }
+      if ($line -match $pattern -and $seen.Add($line)) {
+        $selected.Add($line)
+      }
+    }
+    if ($selected.Count -ge 15) { break }
+  }
+  if ($selected.Count -lt 15 -and $errLines.Count -gt 0) {
+    $remaining = 15 - $selected.Count
+    $tailErr = New-Object 'Collections.Generic.List[string]'
+    for ($i = $errLines.Count - 1; $i -ge 0 -and $tailErr.Count -lt $remaining; $i--) {
+      $line = $errLines[$i]
+      if ($seen.Add($line)) { $tailErr.Add($line) }
+    }
+    for ($i = $tailErr.Count - 1; $i -ge 0; $i--) {
+      $selected.Add($tailErr[$i])
+    }
+  }
+  if ($selected.Count -eq 0 -and $outLines.Count -gt 0) {
+    $start = [Math]::Max(0, $outLines.Count - 15)
+    for ($i = $start; $i -lt $outLines.Count; $i++) {
+      $selected.Add($outLines[$i])
+    }
+  }
+  foreach ($line in $selected) {
+    [Console]::Out.WriteLine($line)
+  }
+}
+
 $code = 'unknown'
 try {
   $sub, $rest = $Cargo.Trim() -split '\s+', 2
   if ($null -eq $rest) { $rest = '' }
+  [Console]::Out.WriteLine("cargo-slot: started $sub in $Crate -> $stderr")
   $full = if ($sub -eq 'fmt') { "$sub $rest".Trim() } else { "$sub --offline -j $jobs $rest".Trim() }
   $compileOnly = $sub -eq 'test' -and (" $rest " -match '\s--no-run\s')
   if ($sub -in @('test', 'run') -and -not $compileOnly) {
@@ -383,6 +432,7 @@ try {
   Set-Content -LiteralPath $exitFile -Value $code -Encoding ASCII
   $targetMaintenance.Dispose()
 }
+Write-CompactTail $stdout $stderr
 if ($ExpectFail -and $code -eq '0') {
   [Console]::Error.WriteLine("cargo-slot: -ExpectFail was set but command exited 0 (non-red receipt)")
   exit 1

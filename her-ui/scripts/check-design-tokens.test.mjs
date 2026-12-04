@@ -111,6 +111,16 @@ describe('checkSourceContent', () => {
     expect(violations.filter((v) => v.rule === 'focus-outline-none')).toHaveLength(3);
   });
 
+  it('flags transition-colors (transition-colors-outline) while allowing transition-[color,background-color,border-color]', () => {
+    const bad = '<button className="transition-colors hover:bg-hover" />';
+    const violations = checkSourceContent(bad, 'src/components/Button.tsx');
+    expect(violations.filter((v) => v.rule === 'transition-colors-outline')).toHaveLength(1);
+
+    const good =
+      '<button className="transition-[color,background-color,border-color] hover:bg-hover" />';
+    expect(checkSourceContent(good, 'src/components/Button.tsx')).toEqual([]);
+  });
+
   it('flags inline style JSX attributes (inline-style)', () => {
     const bad = "<div style={{ color: 'red' }} />";
     const violations = checkSourceContent(bad, 'src/components/Inline.tsx');

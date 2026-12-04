@@ -51,6 +51,105 @@ import { useConsole } from '../stores/consoleStore';
 import { useLatestCallback } from '../utils/herHelpers';
 
 type MemoryCategory = 'activeTopic' | 'pendingThought' | 'memberImpression';
+type TriStateOverride = '' | 'true' | 'false';
+type VoiceToggleField = 'voiceTranscription' | 'voiceTts';
+
+const VOICE_TOGGLE_FIELDS: readonly VoiceToggleField[] = ['voiceTranscription', 'voiceTts'];
+
+const VOICE_TOGGLE_CONFIG: Record<
+  VoiceToggleField,
+  {
+    settingKey: 'conversation.voiceTranscription' | 'conversation.voiceTts';
+    globalSettingKey: 'voiceTranscription.enabled' | 'socialV2.voice.tts.enabled';
+    errorLabel: string;
+    label: string;
+    onOptionLabel: string;
+    offOptionLabel: string;
+    description: string;
+  }
+> = {
+  voiceTranscription: {
+    settingKey: 'conversation.voiceTranscription',
+    globalSettingKey: 'voiceTranscription.enabled',
+    errorLabel: '语音转文字',
+    label: '单会话语音转文字',
+    onOptionLabel: '开启（仅本会话转写）',
+    offOptionLabel: '关闭（本会话不转写）',
+    description:
+      '默认关闭；对二代仿真（reserved2）、chat 和 closed-agent 会话的入站 QQ 语音生效，在本地转写为文本。',
+  },
+  voiceTts: {
+    settingKey: 'conversation.voiceTts',
+    globalSettingKey: 'socialV2.voice.tts.enabled',
+    errorLabel: '语音合成',
+    label: '单会话语音合成',
+    onOptionLabel: '开启（允许本会话合成语音）',
+    offOptionLabel: '关闭（本会话禁用语音合成）',
+    description:
+      '默认关闭；仅对二代仿真（reserved2）会话生效，允许通过本地语音合成工具说出语音，失败时自动退回文本。',
+  },
+};
+
+const TriStateOverrideField: React.FC<{
+  label: string;
+  value: TriStateOverride;
+  savedValue: TriStateOverride;
+  globalEnabled: boolean;
+  admitted: boolean;
+  busy: boolean;
+  onOptionLabel: string;
+  offOptionLabel: string;
+  description: string;
+  onChange: (next: TriStateOverride) => void;
+  onReset: () => void;
+}> = ({
+  label,
+  value,
+  savedValue,
+  globalEnabled,
+  admitted,
+  busy,
+  onOptionLabel,
+  offOptionLabel,
+  description,
+  onChange,
+  onReset,
+}) => {
+  const selectId = useId();
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor={selectId} className="block font-medium text-fg">
+          {label}
+        </label>
+        {admitted && (value !== '' || savedValue !== '') && (
+          <Button size="sm" variant="ghost" disabled={busy} onClick={onReset}>
+            恢复跟随全局
+          </Button>
+        )}
+      </div>
+      <Select
+        id={selectId}
+        value={value}
+        onChange={(e) => {
+          const val = e.target.value;
+          onChange(val === 'true' || val === 'false' ? val : '');
+        }}
+        disabled={!admitted}
+      >
+        <option value="">
+          （跟随全局设置：当前{globalEnabled ? '开启' : '关闭'}）
+        </option>
+        <option value="true">{onOptionLabel}</option>
+        <option value="false">{offOptionLabel}</option>
+      </Select>
+      <p className="text-micro text-fg-muted">
+        {description}
+        {!admitted ? ' 需先接入会话才可修改此项。' : ''}
+      </p>
+    </div>
+  );
+};
 
 interface EditingMemoryState {
   category: MemoryCategory;
@@ -68,8 +167,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const promptInputId = useId();
   const personaSelectId = useId();
   const routeSelectId = useId();
-  const voiceSelectId = useId();
-  const ttsSelectId = useId();
 
   const [tab, setTab] = useState<'interact' | 'recovery' | 'settings'>('interact');
   const [loading, setLoading] = useState(true);
@@ -99,12 +196,24 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const [routes, setRoutes] = useState<ModelRoutesResponse['routes']>([]);
   const [savedRoute, setSavedRoute] = useState<string>('');
   const [draftRoute, setDraftRoute] = useState<string>('');
-  const [savedVoiceTranscription, setSavedVoiceTranscription] = useState<'' | 'true' | 'false'>('');
-  const [draftVoiceTranscription, setDraftVoiceTranscription] = useState<'' | 'true' | 'false'>('');
-  const [globalVoiceFallback, setGlobalVoiceFallback] = useState<boolean | null>(null);
-  const [savedVoiceTts, setSavedVoiceTts] = useState<'' | 'true' | 'false'>('');
-  const [draftVoiceTts, setDraftVoiceTts] = useState<'' | 'true' | 'false'>('');
-  const [globalVoiceTtsFallback, setGlobalVoiceTtsFallback] = useState<boolean | null>(null);
+  const [savedVoiceOverrides, setSavedVoiceOverrides] = useState<
+    Record<VoiceToggleField, TriStateOverride>
+  >({
+    voiceTranscription: '',
+    voiceTts: '',
+  });
+  const [draftVoiceOverrides, setDraftVoiceOverrides] = useState<
+    Record<VoiceToggleField, TriStateOverride>
+  >({
+    voiceTranscription: '',
+    voiceTts: '',
+  });
+  const [globalVoiceFallbacks, setGlobalVoiceFallbacks] = useState<
+    Record<VoiceToggleField, boolean | null>
+  >({
+    voiceTranscription: null,
+    voiceTts: null,
+  });
   const [admitted, setAdmitted] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyEntries, setHistoryEntries] = useState<SettingsHistoryEntry[]>([]);
@@ -124,15 +233,15 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     prompt: '',
     persona: '',
     route: '',
-    voiceTranscription: '' as '' | 'true' | 'false',
-    voiceTts: '' as '' | 'true' | 'false',
+    voiceTranscription: '' as TriStateOverride,
+    voiceTts: '' as TriStateOverride,
   });
   const draftRef = useRef({
     prompt: '',
     persona: '',
     route: '',
-    voiceTranscription: '' as '' | 'true' | 'false',
-    voiceTts: '' as '' | 'true' | 'false',
+    voiceTranscription: '' as TriStateOverride,
+    voiceTts: '' as TriStateOverride,
   });
 
   useEffect(() => {
@@ -140,27 +249,25 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       prompt: initialPromptSaved,
       persona: savedPersona,
       route: savedRoute,
-      voiceTranscription: savedVoiceTranscription,
-      voiceTts: savedVoiceTts,
+      voiceTranscription: savedVoiceOverrides.voiceTranscription,
+      voiceTts: savedVoiceOverrides.voiceTts,
     };
     draftRef.current = {
       prompt: initialPromptDraft,
       persona: draftPersona,
       route: draftRoute,
-      voiceTranscription: draftVoiceTranscription,
-      voiceTts: draftVoiceTts,
+      voiceTranscription: draftVoiceOverrides.voiceTranscription,
+      voiceTts: draftVoiceOverrides.voiceTts,
     };
   }, [
     initialPromptSaved,
     savedPersona,
     savedRoute,
-    savedVoiceTranscription,
-    savedVoiceTts,
+    savedVoiceOverrides,
     initialPromptDraft,
     draftPersona,
     draftRoute,
-    draftVoiceTranscription,
-    draftVoiceTts,
+    draftVoiceOverrides,
   ]);
 
   useEffect(() => {
@@ -355,45 +462,27 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
           (c) => c.conversation === conversationKey,
         );
         setAdmitted(Boolean(row?.admitted));
-        const voiceEntry = row?.settings?.['conversation.voiceTranscription'];
-        const storedVoice: '' | 'true' | 'false' =
-          voiceEntry?.stored === true ? 'true' : voiceEntry?.stored === false ? 'false' : '';
-        if (voiceEntry?.stored === null && typeof voiceEntry?.value === 'boolean') {
-          setGlobalVoiceFallback(voiceEntry.value);
-        }
-        const prevSaved = savedRef.current.voiceTranscription;
-        const wasLoaded = hasLoadedRef.current.voiceTranscription;
-        hasLoadedRef.current.voiceTranscription = true;
-        setSavedVoiceTranscription(storedVoice);
-        if (
-          editGenRef.current.voiceTranscription ===
-            (expectedGen?.voiceTranscription ?? startGen.voiceTranscription) &&
-          (force.has('voiceTranscription') ||
-            (!wasLoaded
-              ? editGenRef.current.voiceTranscription === 0
-              : draftRef.current.voiceTranscription === prevSaved))
-        ) {
-          setDraftVoiceTranscription(storedVoice);
-        }
-
-        const ttsEntry = row?.settings?.['conversation.voiceTts'];
-        const storedTts: '' | 'true' | 'false' =
-          ttsEntry?.stored === true ? 'true' : ttsEntry?.stored === false ? 'false' : '';
-        if (ttsEntry?.stored === null && typeof ttsEntry?.value === 'boolean') {
-          setGlobalVoiceTtsFallback(ttsEntry.value);
-        }
-        const prevSavedTts = savedRef.current.voiceTts;
-        const wasLoadedTts = hasLoadedRef.current.voiceTts;
-        hasLoadedRef.current.voiceTts = true;
-        setSavedVoiceTts(storedTts);
-        if (
-          editGenRef.current.voiceTts === (expectedGen?.voiceTts ?? startGen.voiceTts) &&
-          (force.has('voiceTts') ||
-            (!wasLoadedTts
-              ? editGenRef.current.voiceTts === 0
-              : draftRef.current.voiceTts === prevSavedTts))
-        ) {
-          setDraftVoiceTts(storedTts);
+        for (const field of VOICE_TOGGLE_FIELDS) {
+          const cfg = VOICE_TOGGLE_CONFIG[field];
+          const entry = row?.settings?.[cfg.settingKey];
+          const stored: TriStateOverride =
+            entry?.stored === true ? 'true' : entry?.stored === false ? 'false' : '';
+          if (entry?.stored === null && typeof entry?.value === 'boolean') {
+            setGlobalVoiceFallbacks((prev) => ({ ...prev, [field]: entry.value as boolean }));
+          }
+          const prevSaved = savedRef.current[field];
+          const wasLoaded = hasLoadedRef.current[field];
+          hasLoadedRef.current[field] = true;
+          setSavedVoiceOverrides((prev) => ({ ...prev, [field]: stored }));
+          if (
+            editGenRef.current[field] === (expectedGen?.[field] ?? startGen[field]) &&
+            (force.has(field) ||
+              (!wasLoaded
+                ? editGenRef.current[field] === 0
+                : draftRef.current[field] === prevSaved))
+          ) {
+            setDraftVoiceOverrides((prev) => ({ ...prev, [field]: stored }));
+          }
         }
       } else {
         warnings.push('单会话设置');
@@ -420,9 +509,10 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const promptDirty = initialPromptDraft !== initialPromptSaved;
   const personaDirty = draftPersona !== savedPersona;
   const routeDirty = draftRoute !== savedRoute;
-  const voiceDirty = draftVoiceTranscription !== savedVoiceTranscription;
-  const ttsDirty = draftVoiceTts !== savedVoiceTts;
-  const hasAnyDirty = promptDirty || personaDirty || routeDirty || voiceDirty || ttsDirty;
+  const voiceOverridesDirty = VOICE_TOGGLE_FIELDS.some(
+    (field) => draftVoiceOverrides[field] !== savedVoiceOverrides[field],
+  );
+  const hasAnyDirty = promptDirty || personaDirty || routeDirty || voiceOverridesDirty;
   const hasMemoryDraft =
     memInput.trim().length > 0 || memTargetInput.trim().length > 0 || editingMemory !== null;
 
@@ -485,45 +575,25 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       }
     }
 
-    if (voiceDirty) {
+    for (const field of VOICE_TOGGLE_FIELDS) {
+      const draftVal = draftVoiceOverrides[field];
+      if (draftVal === savedVoiceOverrides[field]) continue;
+      const cfg = VOICE_TOGGLE_CONFIG[field];
       try {
-        if (draftVoiceTranscription === 'true' || draftVoiceTranscription === 'false') {
-          await setConversationSetting(
-            conversationKey,
-            'conversation.voiceTranscription',
-            draftVoiceTranscription === 'true',
-          );
+        if (draftVal === 'true' || draftVal === 'false') {
+          await setConversationSetting(conversationKey, cfg.settingKey, draftVal === 'true');
         } else {
-          await resetConversationSetting(conversationKey, 'conversation.voiceTranscription');
+          await resetConversationSetting(conversationKey, cfg.settingKey);
         }
         wroteAny = true;
-        if (editGenRef.current.voiceTranscription === saveStartGen.voiceTranscription) {
-          forceSync.push('voiceTranscription');
-          if (mountedRef.current) setSavedVoiceTranscription(draftVoiceTranscription);
+        if (editGenRef.current[field] === saveStartGen[field]) {
+          forceSync.push(field);
+          if (mountedRef.current) {
+            setSavedVoiceOverrides((prev) => ({ ...prev, [field]: draftVal }));
+          }
         }
       } catch (err) {
-        errors.push(`语音转文字：${err instanceof Error ? err.message : '保存失败'}`);
-      }
-    }
-
-    if (ttsDirty) {
-      try {
-        if (draftVoiceTts === 'true' || draftVoiceTts === 'false') {
-          await setConversationSetting(
-            conversationKey,
-            'conversation.voiceTts',
-            draftVoiceTts === 'true',
-          );
-        } else {
-          await resetConversationSetting(conversationKey, 'conversation.voiceTts');
-        }
-        wroteAny = true;
-        if (editGenRef.current.voiceTts === saveStartGen.voiceTts) {
-          forceSync.push('voiceTts');
-          if (mountedRef.current) setSavedVoiceTts(draftVoiceTts);
-        }
-      } catch (err) {
-        errors.push(`语音合成：${err instanceof Error ? err.message : '保存失败'}`);
+        errors.push(`${cfg.errorLabel}：${err instanceof Error ? err.message : '保存失败'}`);
       }
     }
 
@@ -558,8 +628,7 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     setInitialPromptDraft(initialPromptSaved);
     setDraftPersona(savedPersona);
     setDraftRoute(savedRoute);
-    setDraftVoiceTranscription(savedVoiceTranscription);
-    setDraftVoiceTts(savedVoiceTts);
+    setDraftVoiceOverrides(savedVoiceOverrides);
   };
 
   const handleWakeNow = async () => {
@@ -873,17 +942,6 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
       },
     });
   };
-
-  const globalVoiceSetting = settings.find((s) => s.key === 'voiceTranscription.enabled');
-  const globalVoiceEnabled =
-    typeof globalVoiceSetting?.value === 'boolean'
-      ? globalVoiceSetting.value
-      : (globalVoiceFallback ?? false);
-  const globalVoiceTtsSetting = settings.find((s) => s.key === 'socialV2.voice.tts.enabled');
-  const globalVoiceTtsEnabled =
-    typeof globalVoiceTtsSetting?.value === 'boolean'
-      ? globalVoiceTtsSetting.value
-      : (globalVoiceTtsFallback ?? false);
 
   const impressionEntries = Object.entries(lightMemory?.raw.memberImpressions || {});
   const totalMemoryCount =
@@ -1462,87 +1520,36 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                 </Select>
               </div>
 
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor={voiceSelectId} className="block font-medium text-fg">
-                    单会话语音转文字
-                  </label>
-                  {admitted && (draftVoiceTranscription !== '' || savedVoiceTranscription !== '') && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={busy}
-                      onClick={() => {
-                        editGenRef.current.voiceTranscription += 1;
-                        setDraftVoiceTranscription('');
-                      }}
-                    >
-                      恢复跟随全局
-                    </Button>
-                  )}
-                </div>
-                <Select
-                  id={voiceSelectId}
-                  value={draftVoiceTranscription}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    editGenRef.current.voiceTranscription += 1;
-                    setDraftVoiceTranscription(val === 'true' || val === 'false' ? val : '');
-                  }}
-                  disabled={!admitted}
-                >
-                  <option value="">
-                    （跟随全局设置：当前{globalVoiceEnabled ? '开启' : '关闭'}）
-                  </option>
-                  <option value="true">开启（仅本会话转写）</option>
-                  <option value="false">关闭（本会话不转写）</option>
-                </Select>
-                <p className="text-micro text-fg-muted">
-                  默认关闭；仅对二代仿真（reserved2）会话的入站 QQ 语音生效，在本地转写为文本。
-                  {!admitted ? ' 需先接入会话才可修改此项。' : ''}
-                </p>
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor={ttsSelectId} className="block font-medium text-fg">
-                    单会话语音合成
-                  </label>
-                  {admitted && (draftVoiceTts !== '' || savedVoiceTts !== '') && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={busy}
-                      onClick={() => {
-                        editGenRef.current.voiceTts += 1;
-                        setDraftVoiceTts('');
-                      }}
-                    >
-                      恢复跟随全局
-                    </Button>
-                  )}
-                </div>
-                <Select
-                  id={ttsSelectId}
-                  value={draftVoiceTts}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    editGenRef.current.voiceTts += 1;
-                    setDraftVoiceTts(val === 'true' || val === 'false' ? val : '');
-                  }}
-                  disabled={!admitted}
-                >
-                  <option value="">
-                    （跟随全局设置：当前{globalVoiceTtsEnabled ? '开启' : '关闭'}）
-                  </option>
-                  <option value="true">开启（允许本会话合成语音）</option>
-                  <option value="false">关闭（本会话禁用语音合成）</option>
-                </Select>
-                <p className="text-micro text-fg-muted">
-                  默认关闭；仅对二代仿真（reserved2）会话生效，允许通过本地语音合成工具说出语音，失败时自动退回文本。
-                  {!admitted ? ' 需先接入会话才可修改此项。' : ''}
-                </p>
-              </div>
+              {VOICE_TOGGLE_FIELDS.map((field) => {
+                const cfg = VOICE_TOGGLE_CONFIG[field];
+                const globalSetting = settings.find((s) => s.key === cfg.globalSettingKey);
+                const globalEnabled =
+                  typeof globalSetting?.value === 'boolean'
+                    ? globalSetting.value
+                    : (globalVoiceFallbacks[field] ?? false);
+                return (
+                  <TriStateOverrideField
+                    key={field}
+                    label={cfg.label}
+                    value={draftVoiceOverrides[field]}
+                    savedValue={savedVoiceOverrides[field]}
+                    globalEnabled={globalEnabled}
+                    admitted={admitted}
+                    busy={busy}
+                    onOptionLabel={cfg.onOptionLabel}
+                    offOptionLabel={cfg.offOptionLabel}
+                    description={cfg.description}
+                    onChange={(next) => {
+                      editGenRef.current[field] += 1;
+                      setDraftVoiceOverrides((prev) => ({ ...prev, [field]: next }));
+                    }}
+                    onReset={() => {
+                      editGenRef.current[field] += 1;
+                      setDraftVoiceOverrides((prev) => ({ ...prev, [field]: '' }));
+                    }}
+                  />
+                );
+              })}
             </div>
 
             <Card className="p-3 space-y-2">

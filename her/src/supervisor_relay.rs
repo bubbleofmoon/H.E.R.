@@ -1,7 +1,7 @@
 //! Private relay configuration and authenticated, non-model readiness.
 //! Process ownership, recovery and platform dispatch belong to supervisor_dependencies.
 use super::*;
-use std::io::{Read, Write};
+use std::io::Read;
 
 pub(super) struct Settings {
     pub arguments: Vec<String>,
@@ -70,55 +70,31 @@ impl Settings {
     }
 
     pub(super) fn probe(&self, endpoint: SocketAddr, deadline: Instant) -> Result<(), ProbeError> {
-        let connect_timeout = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or(ProbeError::Connect(std::io::ErrorKind::TimedOut))?;
-        let stream = std::net::TcpStream::connect_timeout(&endpoint, connect_timeout)
-            .map_err(|err| ProbeError::Connect(err.kind()))?;
-        self.probe_connected(stream, endpoint, deadline)
-            .map_err(ProbeError::Request)
-    }
-
-    fn probe_connected(
-        &self,
-        mut stream: std::net::TcpStream,
-        endpoint: SocketAddr,
-        deadline: Instant,
-    ) -> Result<(), String> {
-        let key = self.key()?;
-        let remaining = || {
-            deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or("relay health request timed out")
-        };
-        let request = format!("GET /v1/models HTTP/1.1\r\nHost: {endpoint}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n");
-        let mut pending = request.as_bytes();
-        while !pending.is_empty() {
-            stream
-                .set_write_timeout(Some(remaining()?))
-                .map_err(|_| "relay health timeout is unavailable")?;
-            match stream.write(pending) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) | Ok(0) => return Err("relay health request failed".into()),
-                Ok(count) => pending = &pending[count..],
-            }
-        }
-        read_probe_status(|buffer| loop {
-            stream
-                .set_read_timeout(Some(remaining()?))
-                .map_err(|_| "relay health timeout is unavailable")?;
-            match stream.read(buffer) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err("relay health response failed or timed out"),
-                Ok(count) => {
-                    remaining()?;
-                    return Ok(count);
-                }
-            }
-        })
-        .map_err(str::to_string)
+        probe_loopback_http_get(
+            "relay",
+            endpoint,
+            "/v1/models",
+            deadline,
+            || Ok(format!("Authorization: Bearer {}\r\n", self.key()?)),
+            |stream, remaining| {
+                read_probe_status(|buffer| loop {
+                    stream
+                        .set_read_timeout(Some(
+                            remaining().map_err(|_| "relay health request timed out")?,
+                        ))
+                        .map_err(|_| "relay health timeout is unavailable")?;
+                    match stream.read(buffer) {
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return Err("relay health response failed or timed out"),
+                        Ok(count) => {
+                            remaining().map_err(|_| "relay health request timed out")?;
+                            return Ok(count);
+                        }
+                    }
+                })
+                .map_err(str::to_string)
+            },
+        )
     }
 }
 
@@ -554,6 +530,7 @@ fn sweep_inner(
 #[cfg(all(test, windows))]
 mod native_tests {
     use super::*;
+    use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};

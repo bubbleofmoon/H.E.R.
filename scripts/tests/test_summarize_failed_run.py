@@ -118,6 +118,89 @@ class SummarizeFailedRunTests(unittest.TestCase):
         self.assertNotIn("if [", summary)
         self.assertFalse(any(ln.strip() == "fi" for ln in summary.splitlines()))
 
+    def test_jobs_flag_calls_gh_json_and_formats_job_lines(self):
+        import json
+
+        mod = load_module()
+        calls: list[list[str]] = []
+        payload = {
+            "status": "completed",
+            "conclusion": "failure",
+            "jobs": [
+                {
+                    "name": "scans (ubuntu-24.04)",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "startedAt": "2026-12-02T18:30:00Z",
+                    "completedAt": "2026-12-02T18:31:05Z",
+                },
+                {
+                    "name": "tests (ubuntu-24.04, shard 3/5)",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "startedAt": "2026-12-02T18:30:00Z",
+                    "completedAt": "2026-12-02T18:45:12Z",
+                },
+                {
+                    "name": "checks-gate",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "startedAt": "2026-12-02T18:45:13Z",
+                    "completedAt": None,
+                },
+                {
+                    "name": "queued-job",
+                    "status": "queued",
+                    "conclusion": None,
+                    "startedAt": None,
+                    "completedAt": None,
+                },
+            ],
+        }
+
+        def fake_runner(cmd):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        rc, out = mod.load_and_summarize(run_id="98765", repo="example/repo", jobs=True, runner=fake_runner)
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            calls,
+            [["gh", "run", "view", "98765", "-R", "example/repo", "--json", "status,conclusion,jobs"]],
+        )
+        self.assertEqual(
+            out.splitlines(),
+            [
+                "run: completed (failure)",
+                "scans (ubuntu-24.04): completed (success, 1m05s)",
+                "tests (ubuntu-24.04, shard 3/5): completed (failure, 15m12s)",
+                "checks-gate: in_progress (-, running)",
+                "queued-job: queued (-, -)",
+            ],
+        )
+
+        rc_bad, err_bad = mod.load_and_summarize(
+            run_id="98765",
+            jobs=True,
+            runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="{bad-json", stderr=""),
+        )
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("invalid JSON", err_bad)
+
+        tmp = Path(tempfile.mkdtemp(prefix="summarize-jobs-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        log_path = tmp / "dummy.log"
+        log_path.write_text("x\n", encoding="utf-8")
+        conflict = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--jobs", "--log-file", str(log_path)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(conflict.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

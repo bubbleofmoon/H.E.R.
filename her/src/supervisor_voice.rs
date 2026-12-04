@@ -1,7 +1,7 @@
 //! Local voice helper configuration and `/v1/health` readiness probing.
 //! Process ownership, recovery and platform dispatch belong to supervisor_dependencies.
 use super::*;
-use std::io::{Read, Write};
+use std::io::Read;
 
 const MAX_HEALTH_HEAD_BYTES: usize = 8 * 1024;
 const MAX_HEALTH_BODY_BYTES: usize = 4 * 1024;
@@ -38,40 +38,21 @@ pub(super) fn configuration(
 
 impl Settings {
     pub(super) fn probe(&self, endpoint: SocketAddr, deadline: Instant) -> Result<(), ProbeError> {
-        let connect_timeout = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or(ProbeError::Connect(std::io::ErrorKind::TimedOut))?;
-        // Strict literal loopback IP connection without proxies or DNS resolution.
-        let stream = std::net::TcpStream::connect_timeout(&endpoint, connect_timeout)
-            .map_err(|err| ProbeError::Connect(err.kind()))?;
-        probe_connected(stream, endpoint, deadline).map_err(ProbeError::Request)
+        probe_loopback_http_get(
+            "voice",
+            endpoint,
+            "/v1/health",
+            deadline,
+            || Ok(String::new()),
+            probe_voice_response,
+        )
     }
 }
 
-fn probe_connected(
-    mut stream: std::net::TcpStream,
-    endpoint: SocketAddr,
-    deadline: Instant,
+fn probe_voice_response(
+    stream: &mut std::net::TcpStream,
+    remaining: &dyn Fn() -> Result<Duration, String>,
 ) -> Result<(), String> {
-    let remaining = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or("voice health request timed out")
-    };
-    let request = format!("GET /v1/health HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n\r\n");
-    let mut pending = request.as_bytes();
-    while !pending.is_empty() {
-        stream
-            .set_write_timeout(Some(remaining()?))
-            .map_err(|_| "voice health timeout is unavailable")?;
-        match stream.write(pending) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) | Ok(0) => return Err("voice health request failed".into()),
-            Ok(count) => pending = &pending[count..],
-        }
-    }
     let mut response = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -177,6 +158,7 @@ fn parse_health_response(response: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+    use std::io::Write;
 
     fn http_reply(status: &str, headers: &str, body: &str) -> Vec<u8> {
         format!(

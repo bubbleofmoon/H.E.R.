@@ -101,7 +101,7 @@ export function SegmentedControl<T extends string>({
             type="button"
             disabled={disabled}
             onClick={() => onChange(opt.value)}
-            className={`rounded-sm px-2.5 py-1 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+            className={`rounded-sm px-2.5 py-1 font-medium transition-[color,background-color,border-color] disabled:cursor-not-allowed disabled:opacity-50 ${
               active
                 ? 'bg-surface text-fg shadow-control'
                 : 'text-fg-secondary hover:text-fg'

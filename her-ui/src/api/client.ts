@@ -54,6 +54,7 @@ export interface SettingItemView {
     min?: number;
     max?: number;
     maxChars?: number;
+    singleLine?: boolean;
     minItems?: number;
     maxItems?: number;
     options?: string[];

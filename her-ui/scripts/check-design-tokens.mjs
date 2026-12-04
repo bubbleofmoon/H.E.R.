@@ -45,6 +45,12 @@ const SOURCE_RULES = [
     pattern: /(?<![a-z0-9-])(?:(?:focus|focus-visible):)?outline-none(?![a-z0-9-])/,
     message: (match) => `${match} is forbidden; rely on global :focus-visible styles.`,
   },
+  {
+    rule: 'transition-colors-outline',
+    pattern: /(?<![a-z0-9-])transition-colors(?![a-z0-9-])/,
+    message: () =>
+      'Tailwind v4 transition-colors transitions outline-color and delays :focus-visible; use transition-[color,background-color,border-color].',
+  },
 ];
 
 const INLINE_JSX_STYLE_RULE = {

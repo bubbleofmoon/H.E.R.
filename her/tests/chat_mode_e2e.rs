@@ -3164,3 +3164,93 @@ fn t249_e2e_voice_helper_failure_falls_back_and_replay_uses_persisted_transcript
         "replay must not re-call the STT helper"
     );
 }
+
+#[test]
+fn t541_e2e_replay_reuses_journal_transcript_after_transcripts_json_deleted() {
+    let stt = start_t249_stt("库内持久转写文本");
+    let mut rig = Rig::new(
+        "t541-e2e-journal-replay",
+        Seed {
+            config: json!({
+                "voiceTranscription": {"helper": stt.origin, "timeoutMs": 5000}
+            }),
+            ..Seed::default()
+        },
+    );
+    let fake_curl = install_t249_fake_curl(&rig.root);
+    start_t249_candidate(&mut rig, &fake_curl);
+
+    let (status, body) = rig.console(
+        "POST",
+        "/api/settings/conversation/set",
+        Some(&json!({"conversation": GROUP_KEY, "setting": "conversation.voiceTranscription", "value": true})),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    rig.push(group_event(
+        54101,
+        1001,
+        "tester",
+        "",
+        vec![voice_seg("http://8.8.8.8/v-54101.amr")],
+    ));
+    rig.wait_texts(GROUP_KEY, 2);
+    let prompts = rig.wait_prompts(1);
+    assert_eq!(
+        body_of(&prompts[0].text),
+        "tester：[语音转文字] 库内持久转写文本"
+    );
+    assert_eq!(stt.calls.load(Ordering::SeqCst), 1);
+    assert!(wait_for(LONG, || {
+        let Ok(db) = rusqlite::Connection::open_with_flags(
+            rig.root.join("data/inbound.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return false;
+        };
+        let handled = db
+            .query_row(
+                "SELECT stage FROM inbound_events WHERE event_key = ?1",
+                [format!("{GROUP_KEY}|message:54101")],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .as_deref()
+            == Some("handled");
+        handled && rig.ledger().iter().any(|r| r["k"] == "ended")
+    }));
+
+    if let Some(mut c) = rig.candidate.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    stt.fail.store(true, Ordering::SeqCst);
+    let transcripts_file = rig.root.join("data/voice/transcripts.json");
+    if transcripts_file.exists() {
+        fs::remove_file(&transcripts_file).unwrap();
+    }
+    {
+        let db = rusqlite::Connection::open(rig.root.join("data/inbound.db")).unwrap();
+        let changed = db
+            .execute(
+                "UPDATE inbound_events SET stage = 'received' WHERE event_key = ?1",
+                [format!("{GROUP_KEY}|message:54101")],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    start_t249_candidate(&mut rig, &fake_curl);
+    rig.wait_texts(GROUP_KEY, 4);
+    let prompts = rig.wait_prompts(2);
+    assert_eq!(
+        body_of(&prompts[1].text),
+        "tester：[语音转文字] 库内持久转写文本",
+        "replayed voice event must reuse persisted journal transcript without transcripts.json"
+    );
+    assert_eq!(
+        stt.calls.load(Ordering::SeqCst),
+        1,
+        "replay must make 0 extra HTTP STT requests"
+    );
+}

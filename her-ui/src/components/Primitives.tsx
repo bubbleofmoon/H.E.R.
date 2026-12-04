@@ -43,7 +43,7 @@ export const Button: React.FC<
   }
 > = ({ variant = 'secondary', size = 'md', className = '', children, ref, ...rest }) => {
   const base =
-    'inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors disabled:opacity-45 disabled:pointer-events-none whitespace-nowrap';
+    'inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-[color,background-color,border-color] disabled:opacity-45 disabled:pointer-events-none whitespace-nowrap';
   const sizing = size === 'sm' ? 'h-7 px-2.5 text-compact' : 'h-8 px-3 text-body';
   const variants = {
     primary: 'bg-accent-solid text-fg-on-accent border border-transparent shadow-control hover:bg-accent-solid-hover',
@@ -80,7 +80,7 @@ export const Switch: React.FC<{
     aria-label={label}
     disabled={disabled}
     onClick={() => onChange(!checked)}
-    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-[color,background-color,border-color] ${
       checked
         ? 'border-transparent bg-accent-solid'
         : 'border-strong bg-subtle'
@@ -191,7 +191,7 @@ export const Tabs: React.FC<{
             aria-selected={isActive}
             onClick={() => onChange(tab.id)}
             onKeyDown={(e) => handleKeyDown(e, idx)}
-            className={`relative -mb-px flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-body font-medium transition-colors ${
+            className={`relative -mb-px flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-body font-medium transition-[color,background-color,border-color] ${
               isActive
                 ? 'border-accent-fg text-accent-fg'
                 : 'border-transparent text-fg-secondary hover:text-fg'
@@ -307,7 +307,9 @@ export const SettingField: React.FC<{
             {effective === true ? '开启' : '关闭'}
           </span>
         </div>
-      ) : kind.type === 'text' || kind.type === 'route list' ? (
+      ) : kind.type === 'text' ||
+        kind.type === 'route list' ||
+        (kind.type === 'string' && kind.singleLine === false) ? (
         <Textarea
           id={inputId}
           rows={5}

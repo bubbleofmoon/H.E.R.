@@ -474,7 +474,7 @@ export const SpendTab: React.FC = () => {
                       onKeyDown={(e) =>
                         handleInteractiveRowKeyDown(e, () => void loadConvTurns(conv.key))
                       }
-                      className={`cursor-pointer transition-colors hover:bg-hover/60 ${
+                      className={`cursor-pointer transition-[color,background-color,border-color] hover:bg-hover/60 ${
                         active ? 'bg-accent-soft' : ''
                       }`}
                     >

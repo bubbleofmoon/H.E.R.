@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS inbound_events (
     stage TEXT NOT NULL,
     received_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL,
-    raw TEXT NOT NULL
+    raw TEXT NOT NULL,
+    transcript TEXT
 );
 CREATE INDEX IF NOT EXISTS inbound_events_stage ON inbound_events(stage, seq);
 CREATE TABLE IF NOT EXISTS inbound_gaps (
@@ -147,6 +148,14 @@ impl SharedJournal {
 
     pub async fn replayable(&self) -> Result<Vec<Replayable>, String> {
         self.run(|j| j.replayable()).await
+    }
+
+    pub async fn voice_transcript(&self, event_key: String) -> Result<Option<String>, String> {
+        self.run(move |j| j.voice_transcript(&event_key)).await
+    }
+
+    pub async fn set_voice_transcript(&self, event_key: String, transcript: String) -> Result<(), String> {
+        self.run(move |j| j.set_voice_transcript(&event_key, &transcript)).await
     }
 }
 
@@ -270,8 +279,8 @@ impl Gap {
     }
 }
 
-fn gap_columns(conn: &Connection) -> Result<Vec<String>, String> {
-    let mut stmt = conn.prepare("PRAGMA table_info(inbound_gaps)").map_err(db_err)?;
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).map_err(db_err)?;
     let names = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(db_err)?;
     names.collect::<Result<Vec<_>, _>>().map_err(db_err)
 }
@@ -304,6 +313,15 @@ impl Journal {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;")
             .map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+        let event_columns = table_columns(&conn, "inbound_events")?;
+        if !event_columns.iter().any(|name| name == "transcript") {
+            let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
+            let event_columns = table_columns(&tx, "inbound_events")?;
+            if !event_columns.iter().any(|name| name == "transcript") {
+                tx.execute_batch("ALTER TABLE inbound_events ADD COLUMN transcript TEXT;").map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+        }
         let migrations = [
             ("attempts", "INTEGER NOT NULL DEFAULT 0"),
             ("next_retry_ms", "INTEGER NOT NULL DEFAULT 0"),
@@ -314,7 +332,7 @@ impl Journal {
                                   AND (status <> 'unrecovered' OR next_retry_ms <> 0)";
         // Ordinary console opens must remain readers once migration is complete.
         // Missing retry columns short-circuit the row check until they are added.
-        let columns = gap_columns(&conn)?;
+        let columns = table_columns(&conn, "inbound_gaps")?;
         if migrations.iter().any(|(column, _)| !columns.iter().any(|name| name == column))
             || conn.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM inbound_gaps WHERE {private_gap_filter})"),
@@ -323,7 +341,7 @@ impl Journal {
         {
             let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
             // Another opener may have migrated while we waited for the reservation.
-            let columns = gap_columns(&tx)?;
+            let columns = table_columns(&tx, "inbound_gaps")?;
             for (column, declaration) in migrations {
                 if !columns.iter().any(|name| name == column) {
                     tx.execute_batch(&format!("ALTER TABLE inbound_gaps ADD COLUMN {column} {declaration};")).map_err(db_err)?;
@@ -587,6 +605,28 @@ impl Journal {
             .map_err(db_err)
     }
 
+    pub fn voice_transcript(&self, event_key: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT transcript FROM inbound_events WHERE event_key = ?1",
+                params![event_key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(db_err)
+    }
+
+    pub fn set_voice_transcript(&self, event_key: &str, transcript: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE inbound_events SET transcript = ?1 WHERE event_key = ?2",
+                params![transcript, event_key],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Rows of one conversation after `after_seq`, oldest first: (seq, stage, received_ms, raw).
     pub fn conversation_events(&self, conversation: &str, after_seq: i64, limit: usize) -> Result<Vec<(i64, String, i64, String)>, String> {
         let mut stmt = self.conn.prepare("SELECT seq, stage, received_ms, raw FROM inbound_events
@@ -795,8 +835,8 @@ impl Journal {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         let blanked = tx
             .execute(
-                "UPDATE inbound_events SET raw = ''
-                 WHERE stage IN ('handled', 'backfilled') AND raw <> '' AND updated_ms < ?1",
+                "UPDATE inbound_events SET raw = '', transcript = NULL
+                 WHERE stage IN ('handled', 'backfilled') AND (raw <> '' OR transcript IS NOT NULL) AND updated_ms < ?1",
                 params![now - RAW_RETAIN_MS],
             )
             .map_err(db_err)?;
@@ -1950,5 +1990,71 @@ mod tests {
         // Non-loopback OneBot fails strict loopback check without connecting.
         let non_loopback = crate::onebot::OneBot::new("http://192.0.2.1:3000", String::new());
         assert!(matches!(fetch_group_history(&non_loopback, 12, None), Err(FetchError::Transport(_))));
+    }
+
+    #[test]
+    fn voice_transcript_migrates_persists_and_prunes() {
+        let dir = TempDb::new("voice-transcript");
+        {
+            let conn = Connection::open(dir.db()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE inbound_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_key TEXT NOT NULL UNIQUE,
+                    conversation TEXT NOT NULL,
+                    origin TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    received_ms INTEGER NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    raw TEXT NOT NULL
+                );
+                INSERT INTO inbound_events (event_key, conversation, origin, stage, received_ms, updated_ms, raw)
+                VALUES ('group:1|message:legacy', 'group:1', 'live', 'received', 100, 100, '{}');",
+            )
+            .unwrap();
+        }
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        assert_eq!(journal.voice_transcript("group:1|message:legacy").unwrap(), None);
+        assert_eq!(journal.voice_transcript("group:1|message:missing").unwrap(), None);
+
+        journal.set_voice_transcript("group:1|message:legacy", "[语音转文字] 保留").unwrap();
+        assert_eq!(
+            journal.voice_transcript("group:1|message:legacy").unwrap().as_deref(),
+            Some("[语音转文字] 保留")
+        );
+
+        let now = 100 * DAY_MS;
+        let mid = now - 3 * DAY_MS;
+        let k_old_handled = event_key("group:1", "message", Some("t-old"), "");
+        let k_new_handled = event_key("group:1", "message", Some("t-new"), "");
+        journal.record_received(&k_old_handled, "group:1", "raw-old", mid).unwrap();
+        journal.record_received(&k_new_handled, "group:1", "raw-new", now).unwrap();
+        journal.set_voice_transcript(&k_old_handled, "[语音转文字] 旧").unwrap();
+        journal.set_voice_transcript(&k_new_handled, "[语音转文字] 新").unwrap();
+        journal.mark_handled(&[k_old_handled.clone(), k_new_handled.clone()], now).unwrap();
+        journal
+            .conn
+            .execute(
+                "UPDATE inbound_events SET updated_ms = ?1 WHERE event_key = ?2",
+                params![mid, k_old_handled],
+            )
+            .unwrap();
+
+        let (_, blanked, _) = journal.prune(now).unwrap();
+        assert_eq!(blanked, 1);
+        assert_eq!(journal.voice_transcript(&k_old_handled).unwrap(), None, "prune clears transcript with raw");
+        assert_eq!(
+            journal.voice_transcript(&k_new_handled).unwrap().as_deref(),
+            Some("[语音转文字] 新"),
+            "recent handled transcript survives"
+        );
+        assert_eq!(
+            journal.voice_transcript("group:1|message:legacy").unwrap().as_deref(),
+            Some("[语音转文字] 保留"),
+            "received transcript survives prune"
+        );
+
+        drop(journal);
+        Journal::open_at(&dir.db()).expect("reopening migrated inbound_events is idempotent");
     }
 }

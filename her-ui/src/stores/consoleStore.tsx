@@ -210,6 +210,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const liveSeqRef = useRef(0);
   const consecutiveLiveFailuresRef = useRef(0);
   const qqEventSeqRef = useRef(0);
+  const signingOutRef = useRef(false);
 
   useEffect(() => {
     pageRef.current = page;
@@ -348,6 +349,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const refreshLiveData = useCallback(async () => {
+    if (signingOutRef.current) return;
     const seq = ++liveSeqRef.current;
     const qqEpoch = qqEventSeqRef.current;
     const results = await Promise.allSettled([
@@ -360,7 +362,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ]);
     const [statusRes, pendingRes, settingsRes, statesRes, qqRes, releasesRes] = results;
 
-    if (seq !== liveSeqRef.current) return;
+    if (seq !== liveSeqRef.current || signingOutRef.current) return;
 
     const hasUnauthorized = results.some(
       (res) =>
@@ -468,6 +470,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         return;
       }
+      signingOutRef.current = false;
       if (pageRef.current === 'login' || pageRef.current === 'setup') {
         const dest = sanitizeNextPath(new URLSearchParams(window.location.search).get('next')) ?? '/';
         navigatePath(dest);
@@ -487,6 +490,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      if (signingOutRef.current) return;
       consecutiveLiveFailuresRef.current = 0;
       setLiveDisconnected(false);
       const current = `${window.location.pathname}${window.location.search}`;
@@ -503,15 +507,16 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     if (!isAuthenticated || isAuthRoute) {
+      signingOutRef.current = false;
       return undefined;
     }
     const timer = window.setInterval(() => {
-      if (!document.hidden) {
+      if (!document.hidden && !signingOutRef.current) {
         void refreshLiveData();
       }
     }, 15_000);
     const onVisibility = () => {
-      if (!document.hidden) {
+      if (!document.hidden && !signingOutRef.current) {
         void refreshLiveData();
       }
     };
@@ -781,10 +786,13 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const signOut = useCallback(async () => {
+    signingOutRef.current = true;
+    liveSeqRef.current += 1;
     try {
       await submitLogout();
     } catch (err) {
       if (!isDesktopOrigin()) {
+        signingOutRef.current = false;
         pushToast(
           err instanceof Error && err.message ? err.message : '退出登录失败，请稍后重试',
           'danger',

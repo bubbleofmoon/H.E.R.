@@ -71,7 +71,7 @@ PASSED_TEST = re.compile(r'^test (\S+) \.\.\. ok$')
 FAILED_SUMMARY = re.compile(r'^test result: FAILED\. \d+ passed; (\d+) failed;')
 ANY_SUMMARY = re.compile(r'^test result: \w+\. (\d+) passed; (\d+) failed;')
 # Minutes per target on the hosted Windows runner; unlisted targets weigh DEFAULT_WEIGHT.
-WEIGHTS = {'session_turn_recovery_e2e': 17, 'chat_mode_e2e': 12, 'unit': 12, 'supervisor_dependencies': 9,
+WEIGHTS = {'session_turn_recovery_e2e': 17, 'unit': 18, 'chat_mode_e2e': 12, 'supervisor_dependencies': 9,
            'release_install': 7, 'console_runtime_routes': 5, 'dependency_recovery_e2e': 4, 'harness_e2e': 4,
            'health_check': 3, 'crisis_rule_e2e': 2.5, 'mcp_core_e2e': 2, 'inbound_durable_e2e': 2, 'scripts': 2,
            'persona_suggestions_e2e': 2.0, 'voice_e2e': 2.0, 'aux_mcp_e2e': 2.0,

@@ -10,6 +10,7 @@ mod loopback_origin;
 mod model_endpoint;
 mod model_id;
 mod owner_id;
+mod plain_string;
 mod rollout_list;
 mod probability;
 mod route_id;
@@ -31,6 +32,7 @@ pub(crate) use loopback_origin::LoopbackOrigin;
 pub(crate) use model_endpoint::ModelEndpoint;
 pub(crate) use model_id::ModelId;
 pub(crate) use owner_id::OwnerId;
+pub(crate) use plain_string::PlainString;
 pub(crate) use rollout_list::RolloutList;
 pub(crate) use probability::Probability;
 pub(crate) use route_id::RouteId;
@@ -110,6 +112,19 @@ pub(crate) trait SettingKind: Sync {
     /// The registry test's checks of one registry entry of this kind: its bounds, its default and its reader.
     #[cfg(test)]
     fn check_entry(&self, setting: &super::Setting);
+}
+
+/// Whether `text` has at most `max_chars` Unicode scalar values and no disallowed control characters
+/// (`single_line` forbids all control characters; multi-line permits `\n` and `\t`).
+pub(super) fn text_shape_ok(text: &str, max_chars: usize, single_line: bool) -> bool {
+    text.chars().count() <= max_chars
+        && text.chars().all(|c| {
+            if single_line {
+                !c.is_control()
+            } else {
+                c == '\n' || c == '\t' || !c.is_control()
+            }
+        })
 }
 
 /// A configuration document that holds `value` at `pointer` and nothing else, for the kinds' registry checks.

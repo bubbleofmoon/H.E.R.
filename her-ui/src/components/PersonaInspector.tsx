@@ -579,7 +579,7 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                           names: prev.names.filter((_, i) => i !== idx),
                         }))
                       }
-                      className="inline-flex h-5 w-5 items-center justify-center rounded-sm text-fg-muted transition-colors hover:bg-hover hover:text-danger-fg disabled:pointer-events-none disabled:opacity-50"
+                      className="inline-flex h-5 w-5 items-center justify-center rounded-sm text-fg-muted transition-[color,background-color,border-color] hover:bg-hover hover:text-danger-fg disabled:pointer-events-none disabled:opacity-50"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -772,7 +772,7 @@ export const PersonaInspector: React.FC<{ personaId: string }> = ({ personaId })
                         disabled={busy}
                         aria-pressed={checked}
                         onClick={() => togglePart(part.id)}
-                        className={`rounded-md border px-2 py-1 text-micro transition-colors ${
+                        className={`rounded-md border px-2 py-1 text-micro transition-[color,background-color,border-color] ${
                           checked
                             ? 'border-accent-border bg-accent-soft text-accent-fg'
                             : 'border-hairline bg-subtle text-fg-secondary hover:bg-hover'

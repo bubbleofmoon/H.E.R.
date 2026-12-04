@@ -125,10 +125,8 @@ struct SttCompletion {
     label: Option<String>,
 }
 
-struct PendingStt {
+struct InboundContext {
     key: String,
-    deadline: std::time::Instant,
-    task: tokio::task::JoinHandle<()>,
     seq: i64,
     inbound_key: String,
     ev: crate::Event,
@@ -144,6 +142,12 @@ struct PendingStt {
     owner_qq: String,
     neutral: bool,
     replayed: bool,
+}
+
+struct PendingStt {
+    deadline: std::time::Instant,
+    task: tokio::task::JoinHandle<()>,
+    inbound: InboundContext,
 }
 
 struct SttHold {
@@ -346,7 +350,7 @@ impl Hub {
         for (_, hold) in self.stt_holds.drain() {
             for (_, item) in hold.pending {
                 item.task.abort();
-                keys.push(item.inbound_key);
+                keys.push(item.inbound.inbound_key);
             }
         }
         self.journal.mark_handled(keys, now).await
@@ -370,7 +374,7 @@ impl Hub {
         if let Some(hold) = self.stt_holds.remove(key) {
             for (_, item) in hold.pending {
                 item.task.abort();
-                keys.push(item.inbound_key);
+                keys.push(item.inbound.inbound_key);
             }
         }
         if !keys.is_empty() {
@@ -801,17 +805,28 @@ impl Hub {
         // immediately, while uncached records are stored as `[语音]` and transcribed off the ingress hub. The
         // transcript goes to the stored message and the model only: the activity log (`preview`) keeps `[语音]`.
         let activity_text = rendered_text.clone();
-        let (rendered_text, plain, body, stt_pending) =
+        let (immediate_label, stt_pending) =
             match crate::voice_stt::preflight(&self.context, &cfg, &key, &inbound_key, &ev.message) {
-                crate::voice_stt::Preflight::NotApplicable => (rendered_text, plain, body, None),
+                crate::voice_stt::Preflight::NotApplicable => (None, None),
                 crate::voice_stt::Preflight::Cached(label) => {
-                    let plain = crate::voice_stt::apply(&plain, &label);
-                    (crate::voice_stt::apply(&rendered_text, &label), plain.clone(), plain, None)
+                    let _ = self.journal.set_voice_transcript(inbound_key.clone(), label.clone()).await;
+                    (Some(label), None)
                 }
                 crate::voice_stt::Preflight::Pending { timeout } => {
-                    (rendered_text, plain, body, Some(timeout))
+                    if let Some(label) = self.journal.voice_transcript(inbound_key.clone()).await.ok().flatten() {
+                        (Some(label), None)
+                    } else {
+                        (None, Some(timeout))
+                    }
                 }
             };
+        let (rendered_text, plain, body) = match immediate_label {
+            Some(label) => {
+                let plain = crate::voice_stt::apply(&plain, &label);
+                (crate::voice_stt::apply(&rendered_text, &label), plain.clone(), plain)
+            }
+            None => (rendered_text, plain, body),
+        };
         let sender = ev
             .sender
             .as_ref()
@@ -921,6 +936,24 @@ impl Hub {
             self.invalidate_key(&key, now).await?;
         }
         self.tokens.insert(key.clone(), token.clone());
+        let inbound = InboundContext {
+            key: key.clone(),
+            seq,
+            inbound_key: inbound_key.clone(),
+            ev: ev.clone(),
+            nick: nick.to_string(),
+            cards: cards.clone(),
+            plain,
+            body,
+            quote_self,
+            at_self,
+            sender,
+            owner_label,
+            is_owner,
+            owner_qq: owner_qq.to_string(),
+            neutral,
+            replayed,
+        };
         if let Some(timeout) = stt_pending {
             self.ensure_driver(&cfg, &key, conv, now);
             if !is_poke && !replayed {
@@ -928,13 +961,16 @@ impl Hub {
             }
             self.stt_seq = self.stt_seq.wrapping_add(1);
             let id = self.stt_seq;
-            let deadline = std::time::Instant::now() + timeout + crate::voice_stt::GRACE;
+            let deadline = std::time::Instant::now()
+                + timeout
+                + crate::voice_stt::GRACE
+                + crate::voice_stt::HOLD_MARGIN;
             let tx = self.stt_tx.clone();
             let notify = self.stt_notify.clone();
             let stt_ctx = self.context.clone();
             let stt_cfg = cfg.clone();
             let stt_key = key.clone();
-            let stt_inbound = inbound_key.clone();
+            let stt_inbound = inbound_key;
             let stt_msg = ev.message.clone();
             let stt_token = token.clone();
             let task = tokio::spawn(async move {
@@ -955,57 +991,24 @@ impl Hub {
                     }
                 }
             }
-            let hold = self.stt_holds.entry(key.clone()).or_insert_with(|| SttHold {
+            let hold = self.stt_holds.entry(key).or_insert_with(|| SttHold {
                 token,
                 pending: HashMap::new(),
             });
             hold.pending.insert(
                 id,
                 PendingStt {
-                    key,
                     deadline,
                     task,
-                    seq,
-                    inbound_key,
-                    ev: ev.clone(),
-                    nick: nick.to_string(),
-                    cards: cards.clone(),
-                    plain,
-                    body,
-                    quote_self,
-                    at_self,
-                    sender,
-                    owner_label,
-                    is_owner,
-                    owner_qq: owner_qq.to_string(),
-                    neutral,
-                    replayed,
+                    inbound,
                 },
             );
             return Ok(());
         }
         if !is_poke {
-            self.maybe_record_crisis(&cfg, &key, seq, ev, &sender, &owner_label, &plain, replayed);
+            self.maybe_record_crisis(&cfg, &inbound);
         }
-        self.evaluate_inbound_wake(
-            &cfg,
-            &key,
-            conv,
-            in_turn,
-            ev,
-            seq,
-            inbound_key,
-            &body,
-            quote_self,
-            at_self,
-            is_owner,
-            owner_qq,
-            neutral,
-            nick,
-            cards,
-            now,
-        )
-        .await?;
+        self.evaluate_inbound_wake(&cfg, conv, in_turn, &inbound, now).await?;
 
         if !is_poke && !replayed {
             crate::activity::append(&self.context, &format!("{key} [reserved2] 收到一则新的会话来信，已经顺手记入未读待办列表以便稍后处理：{preview}"));
@@ -1041,146 +1044,154 @@ impl Hub {
         driver
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn maybe_record_crisis(
-        &self,
-        cfg: &Value,
-        key: &str,
-        seq: i64,
-        ev: &crate::Event,
-        sender: &str,
-        owner_label: &str,
-        plain: &str,
-        replayed: bool,
-    ) {
-        if !replayed
-            && ev.post_type == "message"
+    fn maybe_record_crisis(&self, cfg: &Value, inbound: &InboundContext) {
+        if !inbound.replayed
+            && inbound.ev.post_type == "message"
             && crate::persona::applies(&self.context)
-            && crate::rules::detect_crisis_signal(plain)
+            && crate::rules::detect_crisis_signal(&inbound.plain)
         {
-            let uid_str = ev
+            let uid_str = inbound
+                .ev
                 .user_id
-                .or(ev.sender_id)
+                .or(inbound.ev.sender_id)
                 .map(|id| id.to_string())
                 .unwrap_or_default();
             let matched = crate::rules::CrisisMatch {
-                seq,
-                sender: crate::rules::format_crisis_sender(sender, &uid_str, owner_label),
-                message: plain.to_string(),
+                seq: inbound.seq,
+                sender: crate::rules::format_crisis_sender(
+                    &inbound.sender,
+                    &uid_str,
+                    &inbound.owner_label,
+                ),
+                message: inbound.plain.clone(),
             };
             crate::rules::maybe_notify_crisis_alert(
                 &self.context,
                 cfg,
-                key,
-                &format!("seq:{seq}"),
+                &inbound.key,
+                &format!("seq:{}", inbound.seq),
                 &matched,
             );
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn evaluate_inbound_wake(
         &mut self,
         cfg: &Value,
-        key: &str,
         conv: &Value,
         in_turn: bool,
-        ev: &crate::Event,
-        seq: i64,
-        inbound_key: String,
-        body: &str,
-        quote_self: bool,
-        at_self: bool,
-        is_owner: bool,
-        owner_qq: &str,
-        neutral: bool,
-        nick: &str,
-        cards: &HashMap<i64, String>,
+        inbound: &InboundContext,
         now: i64,
     ) -> Result<(), String> {
         let mut tr: crate::Triggers =
             serde_json::from_value(conv["wakeConfig"]["triggers"].clone()).unwrap_or_default();
         tr.poke_target_only = crate::settings::wake_timing::POKE_TARGET_ONLY.switch(cfg);
         // The persona's names wake her like keywords, except the ones she dropped (`wake_words.rs`).
-        tr.keywords = crate::wake_words::effective(&self.context, key, &tr.keywords, &tr.drop_names);
+        tr.keywords =
+            crate::wake_words::effective(&self.context, &inbound.key, &tr.keywords, &tr.drop_names);
         // Do not even evaluate probability or question triggers for an active conversation.
         // Urgent candidates survive only if no later read covers them before completion.
-        let owner_message = is_owner && ev.post_type == "message";
-        let (mut wake, mut reason) = in_turn_decision(in_turn, at_self, owner_message, owner_qq)
-            .unwrap_or_else(|| {
-                crate::decide(
-                    ev,
-                    body,
-                    at_self || quote_self,
-                    nick,
-                    cards,
-                    &tr,
-                    crate::question::directed(ev, body, quote_self, conv, cfg, now),
-                )
-            });
-        if !in_turn && social_state::claim_first_wake(&self.context, cfg, key)? {
+        let owner_message = inbound.is_owner && inbound.ev.post_type == "message";
+        let (mut wake, mut reason) =
+            in_turn_decision(in_turn, inbound.at_self, owner_message, &inbound.owner_qq)
+                .unwrap_or_else(|| {
+                    crate::decide(
+                        &inbound.ev,
+                        &inbound.body,
+                        inbound.at_self || inbound.quote_self,
+                        &inbound.nick,
+                        &inbound.cards,
+                        &tr,
+                        crate::question::directed(
+                            &inbound.ev,
+                            &inbound.body,
+                            inbound.quote_self,
+                            conv,
+                            cfg,
+                            now,
+                        ),
+                    )
+                });
+        if !in_turn && social_state::claim_first_wake(&self.context, cfg, &inbound.key)? {
             wake = true;
             reason = "bootstrap".into();
         }
-        if !in_turn && ev.post_type == "message" && (is_owner || at_self) && !wake {
+        if !in_turn
+            && inbound.ev.post_type == "message"
+            && (inbound.is_owner || inbound.at_self)
+            && !wake
+        {
             wake = true;
-            reason = if at_self {
+            reason = if inbound.at_self {
                 "atMention".into()
             } else {
-                format!("speaker:{owner_qq}")
+                format!("speaker:{}", inbound.owner_qq)
             };
         }
-        self.ensure_driver(cfg, key, conv, now);
+        self.ensure_driver(cfg, &inbound.key, conv, now);
         self.record(
             "logs/rbridge-live.jsonl",
-            &json!({"ts":now,"key":key,"shouldWake":wake,"reason":reason,"shadow":false}),
+            &json!({"ts":now,"key":&inbound.key,"shouldWake":wake,"reason":reason,"shadow":false}),
         )?;
         if wake {
-            self.retries.remove(key);
-            self.failures.remove(key);
+            self.retries.remove(&inbound.key);
+            self.failures.remove(&inbound.key);
             self.queued_messages
-                .entry(key.to_string())
+                .entry(inbound.key.clone())
                 .or_default()
-                .push((seq, inbound_key.clone()));
+                .push((inbound.seq, inbound.inbound_key.clone()));
             self.awaiting
-                .entry(key.to_string())
+                .entry(inbound.key.clone())
                 .or_default()
-                .push(inbound_key);
+                .push(inbound.inbound_key.clone());
         } else {
-            self.journal.mark_handled(vec![inbound_key], now).await?;
+            self.journal
+                .mark_handled(vec![inbound.inbound_key.clone()], now)
+                .await?;
         }
-        let Some(driver) = self.drivers.get_mut(key) else {
+        let Some(driver) = self.drivers.get_mut(&inbound.key) else {
             return Ok(());
         };
         let events = driver.apply(session::Input::Incoming {
             reason: wake.then_some(reason),
-            seq,
+            seq: inbound.seq,
             at_ms: now,
-            neutral,
-            urgent: owner_message || at_self,
+            neutral: inbound.neutral,
+            urgent: owner_message || inbound.at_self,
         });
         let preempted = driver.preempted.take().is_some();
         for event in events {
-            self.route_driver_event(cfg, key, event);
+            self.route_driver_event(cfg, &inbound.key, event);
         }
         if preempted {
-            if let Some(active) = self.active.get(key) {
+            if let Some(active) = self.active.get(&inbound.key) {
                 // Invalidate only this turn. Its runner observes the change and remains
                 // attached until any started handler has durably settled.
-                if let Err(error) = active
-                    .control
-                    .revoke_epoch(&self.context, key, &active.admitted_token())
-                {
-                    println!("[reserved2] {key} preemption revocation failed: {error}");
+                if let Err(error) = active.control.revoke_epoch(
+                    &self.context,
+                    &inbound.key,
+                    &active.admitted_token(),
+                ) {
+                    println!(
+                        "[reserved2] {} preemption revocation failed: {error}",
+                        inbound.key
+                    );
                 }
             } else {
-                match turn_engine::TurnEngine::cancel_with_reason(&self.context, key, "superseded") {
+                match turn_engine::TurnEngine::cancel_with_reason(
+                    &self.context,
+                    &inbound.key,
+                    "superseded",
+                ) {
                     Ok(Some(token)) => {
-                        self.tokens.insert(key.to_string(), token);
+                        self.tokens.insert(inbound.key.clone(), token);
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        println!("[reserved2] {key} preemption cancellation failed: {error}")
+                        println!(
+                            "[reserved2] {} preemption cancellation failed: {error}",
+                            inbound.key
+                        )
                     }
                 }
             }
@@ -1238,33 +1249,39 @@ impl Hub {
     async fn settle_stt_item(
         &mut self,
         cfg: &Value,
-        item: PendingStt,
+        mut item: PendingStt,
         expected_token: &str,
         label: Option<String>,
         now: i64,
     ) -> Result<(), String> {
-        let (mut state, in_turn) = self.observe_turn_epoch(&item.key)?;
-        let current_token = crate::conversation_state::Conversation::from_value(&state["conversations"][&item.key])
-            .and_then(|c| c.token().map(str::to_string))
-            .unwrap_or_default();
+        let (mut state, in_turn) = self.observe_turn_epoch(&item.inbound.key)?;
+        let current_token = crate::conversation_state::Conversation::from_value(
+            &state["conversations"][&item.inbound.key],
+        )
+        .and_then(|c| c.token().map(str::to_string))
+        .unwrap_or_default();
         if current_token != expected_token
-            || !self.taken(&item.key)
-            || !social_state::inbound_admitted(cfg, &item.key)
+            || !self.taken(&item.inbound.key)
+            || !social_state::inbound_admitted(cfg, &item.inbound.key)
             || state["paused"] == true
             || !crate::config::social_v2_enabled(cfg)
         {
-            self.journal.mark_handled(vec![item.inbound_key], now).await?;
+            self.journal
+                .mark_handled(vec![item.inbound.inbound_key], now)
+                .await?;
             return Ok(());
         }
-        let mut patched_body = None;
-        let mut patched_plain_buf = None;
         if let Some(ref label) = label {
-            let candidate_plain = crate::voice_stt::apply(&item.plain, label);
+            let _ = self
+                .journal
+                .set_voice_transcript(item.inbound.inbound_key.clone(), label.clone())
+                .await;
+            let candidate_plain = crate::voice_stt::apply(&item.inbound.plain, label);
             let names_self_now = crate::names_self(
-                &item.ev,
+                &item.inbound.ev,
                 &candidate_plain.to_lowercase(),
-                &item.nick,
-                &item.cards,
+                &item.inbound.nick,
+                &item.inbound.cards,
             );
             #[cfg(test)]
             if let Some(hook) = self.stt_settle_before_patch_hook.take() {
@@ -1273,72 +1290,55 @@ impl Hub {
             let patched = social_state::patch_reserved2_incoming_transcript(
                 &self.context,
                 cfg,
-                &item.key,
-                item.seq,
-                &item.inbound_key,
+                &item.inbound.key,
+                item.inbound.seq,
+                &item.inbound.inbound_key,
                 Some(expected_token),
-                Some(&item.plain),
+                Some(&item.inbound.plain),
                 label,
                 names_self_now,
             )?;
             state = self.state()?;
             if patched {
-                patched_body = Some(candidate_plain.clone());
-                patched_plain_buf = Some(candidate_plain);
+                item.inbound.body = candidate_plain.clone();
+                item.inbound.plain = candidate_plain;
             } else {
                 let current_token = crate::conversation_state::Conversation::from_value(
-                    &state["conversations"][&item.key],
+                    &state["conversations"][&item.inbound.key],
                 )
                 .and_then(|c| c.token().map(str::to_string))
                 .unwrap_or_default();
                 if current_token != expected_token {
-                    self.journal.mark_handled(vec![item.inbound_key], now).await?;
+                    self.journal
+                        .mark_handled(vec![item.inbound.inbound_key], now)
+                        .await?;
                     return Ok(());
                 }
             }
         }
-        let effective_body = patched_body.as_deref().unwrap_or(&item.body);
-        let effective_plain = patched_plain_buf.as_deref().unwrap_or(&item.plain);
-        if item.ev.post_type == "message"
-            && item.ev.message_type == "group"
+        if item.inbound.ev.post_type == "message"
+            && item.inbound.ev.message_type == "group"
             && cfg.pointer("/slang/enabled") != Some(&json!(false))
         {
-            crate::feed_slang(&self.slang, true, cfg, &item.key, &item.sender, effective_body);
+            crate::feed_slang(
+                &self.slang,
+                true,
+                cfg,
+                &item.inbound.key,
+                &item.inbound.sender,
+                &item.inbound.body,
+            );
         }
-        self.maybe_record_crisis(
-            cfg,
-            &item.key,
-            item.seq,
-            &item.ev,
-            &item.sender,
-            &item.owner_label,
-            effective_plain,
-            item.replayed,
-        );
-        if crate::group_mute::active(&self.context, &item.key).is_some() {
-            self.journal.mark_handled(vec![item.inbound_key], now).await?;
+        self.maybe_record_crisis(cfg, &item.inbound);
+        if crate::group_mute::active(&self.context, &item.inbound.key).is_some() {
+            self.journal
+                .mark_handled(vec![item.inbound.inbound_key], now)
+                .await?;
             return Ok(());
         }
-        let conv = &state["conversations"][&item.key];
-        self.evaluate_inbound_wake(
-            cfg,
-            &item.key,
-            conv,
-            in_turn,
-            &item.ev,
-            item.seq,
-            item.inbound_key,
-            effective_body,
-            item.quote_self,
-            item.at_self,
-            item.is_owner,
-            &item.owner_qq,
-            item.neutral,
-            &item.nick,
-            &item.cards,
-            now,
-        )
-        .await
+        let conv = &state["conversations"][&item.inbound.key];
+        self.evaluate_inbound_wake(cfg, conv, in_turn, &item.inbound, now)
+            .await
     }
 
     async fn refresh_recovered(&mut self, cfg: &Value, now: i64) -> Result<(), String> {
@@ -7456,6 +7456,169 @@ mod tests {
             full_text.contains("[语音转文字] 你好世界") && !full_text.contains("[语音]"),
             "fullText must replace [语音] with transcript: {full_text}"
         );
+
+        for active in hub.active.values() {
+            active.task.abort();
+        }
+        drop(hub);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn off_hub_voice_overrun_settles_stt_before_hold_abort() {
+        let (root, mut hub) = queued_hub("voice-off-hub-overrun").await;
+        let engine = crate::voice_stt::tests::fake_engine(Some(
+            crate::voice_stt::tests::ok_reply(r#"{"text":"不该到达"}"#),
+        ));
+        let mut cfg = hub.context.load_config().unwrap();
+        cfg["voiceTranscription"] = json!({
+            "conversations": ["group:420042"],
+            "helper": engine.origin,
+            "timeoutMs": 1000
+        });
+        hub.context
+            .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+            .unwrap();
+        hub.ready.clear();
+        hub.tick("bot", 9001).await.unwrap();
+
+        let url = "https://voice.fixture.test/off-hub-overrun";
+        crate::voice_stt::DOWNLOAD_FIXTURES
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), crate::voice_stt::tests::silk(20));
+        crate::voice_stt::DOWNLOAD_DELAYS
+            .lock()
+            .unwrap()
+            .insert(
+                url.to_string(),
+                crate::voice_stt::DownloadDelay::Fixed(std::time::Duration::from_millis(1800)),
+            );
+
+        let frame = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 1001,
+            "message_id": 29524,
+            "message": [{"type": "record", "data": {"file": "overrun.amr", "url": url}}]
+        });
+        let ev: crate::Event = serde_json::from_value(frame.clone()).unwrap();
+        let before = std::time::Instant::now();
+        hub.handle(&ev, &frame.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert!(hub.has_stt_holds());
+        let hold_deadline = hub
+            .stt_holds
+            .get("group:420042")
+            .and_then(|h| h.pending.values().next())
+            .map(|item| item.deadline)
+            .expect("pending STT hold");
+        assert!(
+            hold_deadline
+                >= before
+                    + std::time::Duration::from_millis(1000)
+                    + crate::voice_stt::GRACE
+                    + crate::voice_stt::HOLD_MARGIN,
+            "hold deadline must include HOLD_MARGIN above timeout + GRACE"
+        );
+
+        while hub.has_stt_holds() {
+            hub.stt_notified().await;
+            hub.tick("bot", 9001).await.unwrap();
+        }
+        crate::recovery_log::flush(&hub.context);
+        let records = std::fs::read_to_string(root.join("data/run-record.jsonl")).unwrap_or_default();
+        assert!(
+            records.contains("the transcription did not finish before its deadline"),
+            "overrunning STT task must settle Component::Stt deadline before hold abort: {records}"
+        );
+        // Cooldown must now be active so an immediate follow-up hits Failure::Cooling.
+        let second = crate::voice_stt::for_message(
+            &hub.context,
+            &cfg,
+            "group:420042",
+            "group:420042|message:29525",
+            &frame["message"],
+        )
+        .await;
+        assert!(second.is_none());
+        crate::recovery_log::flush(&hub.context);
+        let records = std::fs::read_to_string(root.join("data/run-record.jsonl")).unwrap_or_default();
+        assert!(
+            records.contains("transcription is paused for a minute after a helper failure"),
+            "cooldown must be active after deadline overrun: {records}"
+        );
+
+        drop(hub);
+        crate::voice_stt::DOWNLOAD_DELAYS.lock().unwrap().remove(url);
+        crate::voice_stt::DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn off_hub_voice_replay_reuses_journal_transcript_without_transcripts_json() {
+        let (root, mut hub) = queued_hub("voice-off-hub-journal-replay").await;
+        let engine = crate::voice_stt::tests::fake_engine(Some(
+            crate::voice_stt::tests::ok_reply(r#"{"text":"库内保留转写"}"#),
+        ));
+        let mut cfg = hub.context.load_config().unwrap();
+        cfg["voiceTranscription"] = json!({
+            "conversations": ["group:420042"],
+            "helper": engine.origin,
+            "timeoutMs": 5000
+        });
+        hub.context
+            .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+            .unwrap();
+        hub.ready.clear();
+        hub.tick("bot", 9001).await.unwrap();
+
+        let url = "https://voice.fixture.test/off-hub-journal-replay";
+        crate::voice_stt::DOWNLOAD_FIXTURES
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), crate::voice_stt::tests::silk(20));
+        let frame = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 1001,
+            "message_id": 29526,
+            "message": [{"type": "record", "data": {"file": "replay.amr", "url": url}}]
+        });
+        let raw = frame.to_string();
+        let ev: crate::Event = serde_json::from_value(frame).unwrap();
+        hub.handle(&ev, &raw, false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        while hub.has_stt_holds() {
+            hub.stt_notified().await;
+            hub.tick("bot", 9001).await.unwrap();
+        }
+        assert_eq!(engine.requests.lock().unwrap().len(), 1);
+
+        let transcripts_file = root.join("data/voice/transcripts.json");
+        if transcripts_file.exists() {
+            std::fs::remove_file(&transcripts_file).unwrap();
+        }
+
+        // Replay must reuse the journal transcript synchronously without spawning an STT hold or calling helper.
+        hub.handle(&ev, &raw, true, 9002, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert!(!hub.has_stt_holds());
+        assert_eq!(engine.requests.lock().unwrap().len(), 1);
+        let state = hub.state().unwrap();
+        let last = state["conversations"]["group:420042"]["recentMessages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last["text"], crate::voice_stt::label("库内保留转写"));
 
         for active in hub.active.values() {
             active.task.abort();

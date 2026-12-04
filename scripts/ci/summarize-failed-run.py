@@ -2,7 +2,8 @@
 """Summarize failed tests, panics, and assertions from a failed GitHub Actions run log.
 
 Usage:
-  python -I scripts/ci/summarize-failed-run.py <run-id> [--repo bubbleofmoon/H.E.R.] [--max-lines 200]
+  python -I scripts/ci/summarize-failed-run.py <run-id> [-R/--repo bubbleofmoon/H.E.R.] [--max-lines 200]
+  python -I scripts/ci/summarize-failed-run.py --jobs <run-id> [-R/--repo bubbleofmoon/H.E.R.] [--max-lines 200]
   python -I scripts/ci/summarize-failed-run.py --log-file <path> [--max-lines 200]
 """
 from __future__ import annotations
@@ -10,7 +11,9 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from datetime import datetime
 import importlib.util
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -162,6 +165,64 @@ def summarize_log(log_text: str, *, max_lines: int = 200) -> str:
     return "\n".join(out_lines)
 
 
+def _parse_iso_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _format_duration(started_at: object, completed_at: object) -> str:
+    start = _parse_iso_timestamp(started_at)
+    end = _parse_iso_timestamp(completed_at)
+    if start is not None and end is not None:
+        total = max(0, int((end - start).total_seconds()))
+        hours, rem = divmod(total, 3600)
+        minutes, seconds = divmod(rem, 60)
+        if hours:
+            return f"{hours}h{minutes:02d}m{seconds:02d}s"
+        if minutes:
+            return f"{minutes}m{seconds:02d}s"
+        return f"{seconds}s"
+    if start is not None:
+        return "running"
+    return "-"
+
+
+def summarize_jobs(raw_json: str, *, max_lines: int = 200) -> str:
+    """Format `gh run view --json status,conclusion,jobs` output into compact status lines."""
+    if max_lines < 1:
+        raise ValueError("max_lines must be >= 1")
+    data = json.loads(raw_json)
+    if not isinstance(data, dict):
+        raise ValueError("expected JSON object from gh run view")
+    run_status = str(data.get("status") or "unknown")
+    run_conclusion = str(data.get("conclusion") or "-")
+    jobs = data.get("jobs") or []
+    lines = [f"run: {run_status} ({run_conclusion})"]
+    if not jobs:
+        lines.append("no jobs found")
+    else:
+        for job in jobs:
+            if not isinstance(job, dict):
+                continue
+            name = str(job.get("name") or "unknown")
+            status = str(job.get("status") or "unknown")
+            conclusion = str(job.get("conclusion") or "-")
+            duration = _format_duration(job.get("startedAt"), job.get("completedAt"))
+            lines.append(f"{name}: {status} ({conclusion}, {duration})")
+    if len(lines) > max_lines:
+        kept = lines[: max_lines - 1]
+        kept.append(f"... (truncated to {max_lines} lines; total {len(lines)} lines)")
+        return "\n".join(kept)
+    return "\n".join(lines)
+
+
 def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(cmd),
@@ -179,6 +240,7 @@ def load_and_summarize(
     log_file: Path | None = None,
     repo: str = DEFAULT_REPO,
     max_lines: int = 200,
+    jobs: bool = False,
     runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = _default_runner,
 ) -> tuple[int, str]:
     if log_file is not None:
@@ -188,6 +250,16 @@ def load_and_summarize(
         return 0, summarize_log(text, max_lines=max_lines)
 
     assert run_id is not None
+    if jobs:
+        done = runner(["gh", "run", "view", run_id, "-R", repo, "--json", "status,conclusion,jobs"])
+        if done.returncode != 0:
+            err = (done.stderr or done.stdout or "gh run view failed").strip()
+            return 1, err
+        try:
+            return 0, summarize_jobs(done.stdout or "", max_lines=max_lines)
+        except (json.JSONDecodeError, ValueError) as exc:
+            return 1, f"invalid JSON from gh run view: {exc}"
+
     done = runner(["gh", "run", "view", run_id, "-R", repo, "--log-failed"])
     if done.returncode != 0:
         err = (done.stderr or done.stdout or "gh run view failed").strip()
@@ -199,12 +271,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Summarize failures from a failed GitHub Actions run log.")
     parser.add_argument("run_id", nargs="?", help="Numeric GitHub Actions run ID")
     parser.add_argument("--log-file", type=Path, help="Read saved `--log-failed` file instead of calling gh")
-    parser.add_argument("--repo", default=DEFAULT_REPO, help="GitHub repository owner/name")
+    parser.add_argument("--jobs", action="store_true", help="Print compact per-job status/conclusion/duration summary")
+    parser.add_argument("-R", "--repo", default=DEFAULT_REPO, help="GitHub repository owner/name")
     parser.add_argument("--max-lines", type=int, default=200, help="Maximum summary lines to print (default: 200)")
     args = parser.parse_args(argv)
 
     if args.max_lines < 1:
         parser.error("--max-lines must be >= 1")
+    if args.jobs and args.log_file is not None:
+        parser.error("--jobs requires <run-id>, not --log-file")
     if bool(args.run_id) == bool(args.log_file):
         parser.error("provide exactly one of <run-id> or --log-file <path>")
     if args.run_id and not re.fullmatch(r"[0-9]+", args.run_id):
@@ -215,6 +290,7 @@ def main(argv: list[str] | None = None) -> int:
         log_file=args.log_file,
         repo=args.repo,
         max_lines=args.max_lines,
+        jobs=args.jobs,
     )
     stream = sys.stdout if code == 0 else sys.stderr
     print(output, file=stream)

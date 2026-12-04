@@ -159,7 +159,7 @@ export const IconButton: React.FC<IconButtonProps> = ({
     type={type}
     aria-label={label}
     title={title ?? label}
-    className={`inline-flex shrink-0 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-45 ${ICON_BUTTON_SIZES[size]} ${ICON_BUTTON_VARIANTS[variant]} ${className}`}
+    className={`inline-flex shrink-0 items-center justify-center rounded-md transition-[color,background-color,border-color] disabled:pointer-events-none disabled:opacity-45 ${ICON_BUTTON_SIZES[size]} ${ICON_BUTTON_VARIANTS[variant]} ${className}`}
     {...rest}
   >
     {children}

@@ -71,6 +71,13 @@ describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', 
       expect(localized.hint).not.toBe('EN hint');
     }
 
+    const sttLocalized = localizeSettingItem(
+      makeSetting({ key: 'voiceTranscription.enabled', label: 'EN', hint: 'EN hint', kind: { type: 'switch' } }),
+    );
+    expect(sttLocalized.hint).toContain('reserved2');
+    expect(sttLocalized.hint).toContain('chat');
+    expect(sttLocalized.hint).toContain('closed-agent');
+
     const idListItem = makeSetting({ key: 'allow.groups', kind: { type: 'id list' } });
     expect(parseSettingDraftForSave(idListItem, '1001, 1002 1003')).toEqual([1001, 1002, 1003]);
     expect(parseSettingDraftForSave(idListItem, '')).toEqual([]);

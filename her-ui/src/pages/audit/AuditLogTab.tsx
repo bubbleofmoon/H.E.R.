@@ -170,7 +170,7 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                         tabIndex={0}
                         onClick={() => onInspect(entryId)}
                         onKeyDown={handleRowKeyDown}
-                        className={`cursor-pointer transition-colors hover:bg-hover/60 ${
+                        className={`cursor-pointer transition-[color,background-color,border-color] hover:bg-hover/60 ${
                           selected ? 'bg-accent-soft/50' : ''
                         }`}
                       >
@@ -216,7 +216,7 @@ export const AuditLogTab: React.FC<AuditLogTabProps> = ({
                       tabIndex={0}
                       onClick={() => onInspect(entryId)}
                       onKeyDown={handleRowKeyDown}
-                      className={`cursor-pointer transition-colors hover:bg-hover/60 ${
+                      className={`cursor-pointer transition-[color,background-color,border-color] hover:bg-hover/60 ${
                         selected ? 'bg-accent-soft/50' : ''
                       }`}
                     >

@@ -262,7 +262,7 @@ export const PeopleCardsTab: React.FC = () => {
                     type="button"
                     aria-pressed={isSelected}
                     onClick={() => handleSelectPerson(item.personId, item.scope)}
-                    className={`w-full rounded-md border p-3 text-left transition-colors ${
+                    className={`w-full rounded-md border p-3 text-left transition-[color,background-color,border-color] ${
                       isSelected
                         ? 'border-accent-fg bg-accent-soft/50'
                         : 'border-hairline bg-surface hover:bg-hover'
