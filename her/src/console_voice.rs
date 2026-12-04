@@ -937,7 +937,7 @@ fn has_link_component(base: &Path, rel: &str) -> bool {
 }
 
 /// Resolves `socialV2.voice.tts.refAudioPath` strictly inside the selected voice library or `resources/`.
-fn resolve_tts_ref_audio(lib: &Library, context: &RuntimeContext, raw_ref: &str) -> Result<String, TtsFailure> {
+fn resolve_tts_ref_audio(lib: Option<&Library>, context: &RuntimeContext, raw_ref: &str) -> Result<String, TtsFailure> {
     let raw = raw_ref.trim();
     if raw.is_empty() {
         return Err(TtsFailure::RefAudioMissing);
@@ -963,15 +963,19 @@ fn resolve_tts_ref_audio(lib: &Library, context: &RuntimeContext, raw_ref: &str)
     {
         return Err(TtsFailure::RefAudioInvalid);
     }
-    if let Some(path) = lib.join_existing(context, raw) {
-        return voice::plain_path(&path).map_err(|_| TtsFailure::RefAudioInvalid);
+    if let Some(lib) = lib {
+        if let Some(path) = lib.join_existing(context, raw) {
+            return voice::plain_path(&path).map_err(|_| TtsFailure::RefAudioInvalid);
+        }
     }
     let rel = raw.replace('\\', "/");
     let rel = rel.trim_start_matches('/');
     if let Ok(path) = context.resolve_path(RuntimeArea::Resources, rel, crate::runtime::PathIntent::ReadFile) {
         return voice::plain_path(&path).map_err(|_| TtsFailure::RefAudioInvalid);
     }
-    if has_link_component(&lib.root, rel) || has_link_component(&lib.cwd, rel) {
+    if has_link_component(context.resources_dir(), rel)
+        || lib.is_some_and(|l| has_link_component(&l.root, rel) || has_link_component(&l.cwd, rel))
+    {
         return Err(TtsFailure::RefAudioInvalid);
     }
     Err(TtsFailure::RefAudioMissing)
@@ -1067,12 +1071,9 @@ pub(super) fn ai_say_voice_with_synthesizer(
         return tts_fallback_to_text(context, cfg, &admitted, &canonical_text, &b, TtsFailure::TextTooLong);
     }
 
-    let lib = match open_library(context, &admitted.vc) {
-        Ok(lib) => lib,
-        Err((status, message)) => return err(status, message),
-    };
+    let lib = open_library(context, &admitted.vc).ok();
     let ref_raw = VOICE_TTS_REF_AUDIO.text(cfg).unwrap_or_default();
-    let ref_audio_path = match resolve_tts_ref_audio(&lib, context, &ref_raw) {
+    let ref_audio_path = match resolve_tts_ref_audio(lib.as_ref(), context, &ref_raw) {
         Ok(path) => path,
         Err(failure) => return tts_fallback_to_text(context, cfg, &admitted, &canonical_text, &b, failure),
     };
@@ -1729,5 +1730,45 @@ mod tests {
             Some("private:7001"),
         );
         assert!(!mcp_override_off.iter().any(|t| t["name"] == "qq_say_voice"));
+    }
+
+    #[test]
+    fn say_voice_uses_resources_or_falls_back_to_text_when_voice_dir_is_unavailable() {
+        let bot = ScriptedOneBot::start(vec![OneBotReply::Ok(201), OneBotReply::Ok(202)]);
+        let token = "fixture-say-voice-bad-dir-agent";
+        let (root, context, cfg) = setup_say_voice_fixture("say-voice-bad-dir", &bot.url, token, Some(true), false);
+        let headers = say_headers(token);
+
+        // Make socialV2.voice.dir ("voices") a regular file so open_library fails.
+        std::fs::remove_dir_all(root.0.join("resources/voices")).unwrap();
+        std::fs::write(root.0.join("resources/voices"), b"not-a-directory").unwrap();
+
+        // (a) refAudioPath exists directly in resources/ -> say-voice succeeds.
+        std::fs::write(root.0.join("resources/direct-ref.wav"), pcm_wav(1)).unwrap();
+        let cfg_direct = set_setting(&context, crate::settings::VOICE_TTS_REF_AUDIO.key, json!("direct-ref.wav"));
+        let synth_ok = FakeSynth::ok(pcm_wav(1));
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg_direct,
+            &headers,
+            &json!({"key": "private:7001", "text": "短句A"}).to_string(),
+            Some(&synth_ok),
+        );
+        assert_eq!(status, 200, "say-voice must succeed via resources/ when voice.dir is unavailable: {body}");
+        assert!(body.get("fallback").is_none(), "expected synthesized voice, got: {body}");
+
+        // (b) refAudioPath is missing and voice.dir is unavailable -> clean text fallback (200, never 503).
+        let cfg_missing = set_setting(&context, crate::settings::VOICE_TTS_REF_AUDIO.key, json!("missing-ref.wav"));
+        let (status, body) = ai_say_voice_with_synthesizer(
+            &context,
+            &cfg_missing,
+            &headers,
+            &json!({"key": "private:7001", "text": "短句B"}).to_string(),
+            Some(&synth_ok),
+        );
+        assert_eq!(status, 200, "say-voice must fall back to text, never 503: {body}");
+        assert_eq!(body["fallback"], "text");
+        assert_eq!(body["reason"], "ref_audio_missing");
+        let _ = cfg;
     }
 }

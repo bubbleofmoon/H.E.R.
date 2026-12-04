@@ -1,16 +1,13 @@
-import AxeBuilder from '@axe-core/playwright';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import path from 'node:path';
-import { chromium } from 'playwright';
 import { developmentRoot } from '../../../scripts/fixture-paths.mjs';
 import { validateCatalogue } from './catalogue.mjs';
 import { runFaultSuite } from './faults.mjs';
 import { CONSOLE_TOKEN, withFixture } from './fixture.mjs';
 import { writeReport } from './report.mjs';
 import { allowHttpErrors, allowNetworkAborts, openPage, pages, unavailablePages, walks } from './walk.mjs';
-import { withWebView } from './webview.mjs';
 
 const catalogue = JSON.parse(await fs.readFile(new URL('./catalogue.json', import.meta.url)));
 validateCatalogue(catalogue, walks, unavailablePages);
@@ -18,6 +15,12 @@ if (process.argv.includes('--validate-catalogue')) {
   console.log('Console catalogue matches the declared walks');
   process.exit(0);
 }
+
+const [{ default: AxeBuilder }, { chromium }, { withWebView }] = await Promise.all([
+  import('@axe-core/playwright'),
+  import('playwright'),
+  import('./webview.mjs'),
+]);
 
 const { HER_TEST_CLI, HER_UI_COMMIT, HER_UI_OUTPUT } = process.env;
 assert(HER_TEST_CLI && path.isAbsolute(HER_TEST_CLI), 'Set HER_TEST_CLI to the absolute path of the development her-cli');
@@ -687,6 +690,38 @@ for (const [id, placement] of Object.entries(catalogue.functions)) {
 }
 await writeReport(directory, report);
 console.log(`Console UI report: ${directory}`);
+const compactFailDetail = raw => {
+  const clean = String(raw ?? 'failed').replace(/\s+/g, ' ').trim()
+    .replace(/([?&]token=)[^\s&"'#]+/g, '$1[redacted]')
+    .replace(/\b\d{7,}\b/g, '[num]');
+  return clean.length > 240 ? `${clean.slice(0, 237)}...` : clean;
+};
+for (let i = 0; i < report.errors.length; i += 1) {
+  console.error(`FAIL: console_ui errors error-${i + 1}: ${compactFailDetail(report.errors[i])}`);
+}
+for (const entry of report.screenshots) {
+  if (entry.status !== 'fail') continue;
+  const id = [entry.browser, entry.size, entry.route, entry.theme].filter(Boolean).join('/') || 'screenshot';
+  console.error(`FAIL: console_ui screenshots ${id}: ${compactFailDetail(entry.detail)}`);
+}
+for (const entry of report.a11y.scans) {
+  if (entry.status !== 'fail') continue;
+  const id = [entry.route, entry.theme, entry.size].filter(Boolean).join('/') || 'a11y';
+  console.error(`FAIL: console_ui a11y ${id}: ${compactFailDetail(entry.detail)}`);
+}
+for (const entry of report.faults) {
+  if (entry.status !== 'fail') continue;
+  const id = entry.id || entry.label || 'fault';
+  console.error(`FAIL: console_ui faults ${id}: ${compactFailDetail(entry.detail)}`);
+}
+for (const entry of report.functions) {
+  if (entry.status !== 'fail') continue;
+  const failedChecks = (entry.checks ?? []).filter(c => c.status === 'fail');
+  const detail = entry.detail
+    || failedChecks.map(c => `${c.source}(${c.size}): ${c.detail || 'fail'}`).join('; ')
+    || 'failed';
+  console.error(`FAIL: console_ui functions ${entry.id}: ${compactFailDetail(detail)}`);
+}
 process.exitCode = Number(report.errors.length > 0 || report.screenshots.some(result => result.status === 'fail')
   || report.a11y.scans.some(result => result.status === 'fail')
   || report.faults.some(result => result.status === 'fail')

@@ -43,6 +43,9 @@ const REPLY_MAX_BYTES: usize = 16 * 1024;
 const COOL: Duration = Duration::from_secs(60);
 /// How much longer than `timeoutMs` the caller waits for a transcription that overran its own deadline.
 pub(crate) const GRACE: Duration = Duration::from_millis(500);
+/// Margin above `timeoutMs + GRACE` before `reserved2::drain_stt` aborts an overrunning task,
+/// so `for_message`'s internal timeout settles (`Component::Stt` / cooldown / owner notice) first.
+pub(crate) const HOLD_MARGIN: Duration = Duration::from_millis(500);
 /// The kept transcripts (data area; not top level, so state backups never take it).
 const STORE: &str = "voice/transcripts.json";
 /// Serializes the writes of `STORE`. Never replaced or unlinked.
@@ -225,33 +228,17 @@ pub(crate) struct HttpTranscriber {
 
 impl HttpTranscriber {
     /// The helper at `origin`, which must be `http://<loopback IP literal>:<port>` with nothing after it
-    /// (`runtime::is_loopback_http_endpoint`): member audio goes to this host only, and no name is resolved.
+    /// (`loopback_http::parse_loopback_origin`): member audio goes to this host only, and no name is resolved.
     pub(crate) fn new(origin: &str) -> Option<Self> {
-        if !crate::runtime::is_loopback_http_endpoint(origin) {
-            return None;
-        }
-        let authority = origin.strip_prefix("http://")?;
-        let _: std::net::SocketAddr = authority.parse().ok()?;
+        let origin = crate::loopback_http::parse_loopback_origin(origin)?;
         Some(Self { url: format!("{origin}{PATH}") })
     }
 }
 
 impl Transcriber for HttpTranscriber {
     fn transcribe(&self, audio: &[u8], deadline: Instant) -> Result<String, Failure> {
-        use std::io::Read;
-        let left = remaining(deadline).ok_or(Failure::TimedOut)?;
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .http1_only()
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .connect_timeout(left)
-            .timeout(left)
-            .build()
-            .map_err(|_| Failure::Unreachable)?;
+        let left = crate::loopback_http::remaining_timeout(deadline).ok_or(Failure::TimedOut)?;
+        let client = crate::loopback_http::build_blocking_client(left, left).map_err(|_| Failure::Unreachable)?;
         let mut resp = client
             .post(&self.url)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -272,23 +259,10 @@ impl Transcriber for HttpTranscriber {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|len| *len <= REPLY_MAX_BYTES)
             .ok_or(Failure::InvalidReply)?;
-        let mut body = Vec::with_capacity(length);
-        let mut chunk = [0u8; 4096];
-        while body.len() < length {
-            if remaining(deadline).is_none() {
-                return Err(Failure::TimedOut);
-            }
-            match resp.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    body.extend_from_slice(&chunk[..n]);
-                    if body.len() > REPLY_MAX_BYTES {
-                        return Err(Failure::InvalidReply);
-                    }
-                }
-                Err(error) => return Err(read_failure(error)),
-            }
-        }
+        let body = crate::loopback_http::read_bounded(&mut resp, length).map_err(|err| match err {
+            crate::loopback_http::ReadBoundedError::TooLarge => Failure::InvalidReply,
+            crate::loopback_http::ReadBoundedError::Io(error) => read_failure(error),
+        })?;
         if body.len() != length {
             return Err(Failure::InvalidReply);
         }
@@ -298,24 +272,23 @@ impl Transcriber for HttpTranscriber {
 }
 
 fn reqwest_failure(error: reqwest::Error) -> Failure {
-    if error.is_timeout() {
-        Failure::TimedOut
-    } else if error.is_redirect() {
-        Failure::Refused
-    } else if error.is_decode() {
-        Failure::InvalidReply
-    } else {
-        Failure::Unreachable
+    match crate::loopback_http::classify_reqwest(&error) {
+        crate::loopback_http::ReqwestClass::Timeout => Failure::TimedOut,
+        crate::loopback_http::ReqwestClass::Connect => Failure::Unreachable,
+        crate::loopback_http::ReqwestClass::Other => {
+            if error.is_redirect() {
+                Failure::Refused
+            } else if error.is_decode() {
+                Failure::InvalidReply
+            } else {
+                Failure::Unreachable
+            }
+        }
     }
 }
 
 fn read_failure(error: std::io::Error) -> Failure {
-    if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
-        || error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
-            .is_some_and(reqwest::Error::is_timeout)
-    {
+    if crate::loopback_http::is_timeout_io(&error) {
         Failure::TimedOut
     } else {
         Failure::InvalidReply
@@ -324,7 +297,7 @@ fn read_failure(error: std::io::Error) -> Failure {
 
 /// The time left before `deadline`, `None` once it has passed.
 fn remaining(deadline: Instant) -> Option<Duration> {
-    deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
+    crate::loopback_http::remaining_timeout(deadline)
 }
 
 /// The `data.url` of the message's voice record, when the message is a segment array holding exactly one `record`

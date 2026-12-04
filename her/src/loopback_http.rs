@@ -498,6 +498,92 @@ fn is_timeout_kind(kind: ErrorKind) -> bool {
     matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
+/// Validates a bare `http://<loopback IP literal>:<port>` origin without userinfo, path, query, or fragment.
+pub(crate) fn parse_loopback_origin(raw: &str) -> Option<String> {
+    LoopbackEndpoint::parse(raw).ok()?;
+    let authority = raw.strip_prefix("http://")?;
+    let _: SocketAddr = authority.parse().ok()?;
+    Some(raw.to_string())
+}
+
+/// Builds a blocking HTTP/1.1 client with proxies and redirects disabled and bounded timeouts.
+pub(crate) fn build_blocking_client(
+    connect_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<reqwest::blocking::Client, reqwest::Error> {
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .connect_timeout(connect_timeout)
+        .timeout(total_timeout)
+        .build()
+}
+
+/// Time left before `deadline`, or `None` once it has passed.
+pub(crate) fn remaining_timeout(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+}
+
+#[derive(Debug)]
+pub(crate) enum ReadBoundedError {
+    TooLarge,
+    Io(std::io::Error),
+}
+
+/// Reads from `reader` up to `max_bytes`, failing closed with `TooLarge` if more bytes arrive.
+pub(crate) fn read_bounded(
+    mut reader: impl Read,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadBoundedError> {
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(body),
+            Ok(n) => {
+                if body.len().saturating_add(n) > max_bytes {
+                    return Err(ReadBoundedError::TooLarge);
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(ReadBoundedError::Io(err)),
+        }
+    }
+}
+
+pub(crate) fn is_timeout_io(err: &std::io::Error) -> bool {
+    is_timeout_kind(err.kind())
+        || err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReqwestClass {
+    Timeout,
+    Connect,
+    Other,
+}
+
+pub(crate) fn classify_reqwest(err: &reqwest::Error) -> ReqwestClass {
+    if err.is_timeout() {
+        ReqwestClass::Timeout
+    } else if err.is_connect() {
+        ReqwestClass::Connect
+    } else {
+        ReqwestClass::Other
+    }
+}
+
 fn build_request_bytes(
     endpoint: &LoopbackEndpoint,
     req: &HttpRequest<'_>,

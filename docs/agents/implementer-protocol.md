@@ -15,6 +15,7 @@ Read, in order: `AGENTS.md`, the `AGENTS.md` nearest your code (such as `her/AGE
 
 - Work only in the assigned worktree (`C:/her-wt/<ticket>`) on branch `her/<n>-<slug>` cut from `origin/main` (never commit to `main`, never force-push). Keep temporary scripts/files in `C:/her-orch/<ticket>/tmp`, never inside the checkout.
 - No host needs a full local Rust build; hosted `checks.yml` compiles, lints, formats and runs Rust test shards. Run script tests (`scripts/tests/*.py`) locally; run native Windows Rust checks only when required for a Windows-native gate through `scripts/cargo-slot.ps1` into `C:/her-targets/<ticket>`.
+- Wait for background `cargo-slot.ps1` completion notifications instead of polling them with `manage_task`.
 - Never poll GitHub (`gh run watch`, `--watch`, loops or repeated `gh run view`) or run `scripts/ci-wait.py` from a worker.
 
 ## How to work

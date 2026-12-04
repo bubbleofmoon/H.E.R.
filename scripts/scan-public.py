@@ -199,6 +199,9 @@ def scan_tree(root, config, allowed, path_allowed, counters, findings, scan_skip
         except UnicodeDecodeError:
             findings.append(f'non-text {rel.as_posix()}:1')
             continue
+        except OSError as err:
+            findings.append(f'unreadable {rel.as_posix()}:1 ({type(err).__name__})')
+            continue
         chat_rules = CHAT_PATTERNS if path.suffix.lower() in CHAT_TREE_SUFFIXES else ()
         scan_lines(rel.as_posix(), text, allowed, path_allowed, counters, findings, chat_rules)
     secrets, error = secret_findings(root, config, scan_skipped=scan_skipped)

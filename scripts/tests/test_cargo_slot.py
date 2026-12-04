@@ -16,6 +16,72 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent.parent
 CARGO_SLOT = ROOT / "scripts" / "cargo-slot.ps1"
 POWERSHELL = shutil.which("powershell") or shutil.which("powershell.exe")
+CSC_EXE = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
+
+
+def _compile_fake_toolchain(base: Path) -> tuple[Path, Path, Path]:
+    """Compile minimal fake vswhere.exe and cargo.exe for isolated cargo-slot tests."""
+    pf86 = base / "pf86"
+    vswhere_dir = pf86 / "Microsoft Visual Studio" / "Installer"
+    vswhere_dir.mkdir(parents=True)
+    vs_dir = base / "vs"
+    vcvars = vs_dir / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+    vcvars.parent.mkdir(parents=True)
+    vcvars.write_text("@echo off\r\n", encoding="ascii")
+
+    vswhere_cs = base / "vswhere.cs"
+    vswhere_cs.write_text(
+        "using System;\n"
+        "class Program {\n"
+        "  static int Main() {\n"
+        "    Console.WriteLine(Environment.GetEnvironmentVariable(\"FAKE_VS_PATH\"));\n"
+        "    return 0;\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    vswhere_exe = vswhere_dir / "vswhere.exe"
+    subprocess.run(
+        [str(CSC_EXE), "/nologo", f"/out:{vswhere_exe}", str(vswhere_cs)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    home = base / "home"
+    cargo_bin = home / ".cargo" / "bin"
+    cargo_bin.mkdir(parents=True)
+    cargo_cs = base / "cargo.cs"
+    cargo_cs.write_text(
+        "using System;\n"
+        "using System.IO;\n"
+        "class Program {\n"
+        "  static int Main(string[] args) {\n"
+        "    var cwdLog = Environment.GetEnvironmentVariable(\"FAKE_CARGO_CWD_LOG\");\n"
+        "    if (!string.IsNullOrEmpty(cwdLog)) File.AppendAllText(cwdLog, Environment.CurrentDirectory + Environment.NewLine);\n"
+        "    bool noRun = Array.IndexOf(args, \"--no-run\") >= 0;\n"
+        "    if (noRun) {\n"
+        "      var buildExit = Environment.GetEnvironmentVariable(\"FAKE_BUILD_EXIT\");\n"
+        "      return string.IsNullOrEmpty(buildExit) ? 0 : int.Parse(buildExit);\n"
+        "    }\n"
+        "    var outFile = Environment.GetEnvironmentVariable(\"FAKE_CARGO_STDOUT_FILE\");\n"
+        "    if (!string.IsNullOrEmpty(outFile) && File.Exists(outFile)) Console.Out.Write(File.ReadAllText(outFile));\n"
+        "    var errFile = Environment.GetEnvironmentVariable(\"FAKE_CARGO_STDERR_FILE\");\n"
+        "    if (!string.IsNullOrEmpty(errFile) && File.Exists(errFile)) Console.Error.Write(File.ReadAllText(errFile));\n"
+        "    var code = Environment.GetEnvironmentVariable(\"FAKE_CARGO_EXIT\");\n"
+        "    return string.IsNullOrEmpty(code) ? 0 : int.Parse(code);\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    cargo_exe = cargo_bin / "cargo.exe"
+    subprocess.run(
+        [str(CSC_EXE), "/nologo", f"/out:{cargo_exe}", str(cargo_cs)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return pf86, vs_dir, home
 
 
 def _run_cargo_slot(
@@ -25,24 +91,32 @@ def _run_cargo_slot(
     run_name: str,
     *,
     env: dict[str, str],
+    cargo: str = "fmt -- --check",
+    expect_fail: bool = False,
+    crate: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    cmd = [
+        POWERSHELL,
+        "-NoProfile",
+        "-File",
+        str(CARGO_SLOT),
+        "-Ticket",
+        ticket,
+        "-WorkTree",
+        str(worktree),
+        "-EvidenceDir",
+        str(evidence_dir),
+        "-RunName",
+        run_name,
+        "-Cargo",
+        cargo,
+    ]
+    if expect_fail:
+        cmd.append("-ExpectFail")
+    if crate is not None:
+        cmd.extend(["-Crate", crate])
     return subprocess.run(
-        [
-            POWERSHELL,
-            "-NoProfile",
-            "-File",
-            str(CARGO_SLOT),
-            "-Ticket",
-            ticket,
-            "-WorkTree",
-            str(worktree),
-            "-EvidenceDir",
-            str(evidence_dir),
-            "-RunName",
-            run_name,
-            "-Cargo",
-            "fmt -- --check",
-        ],
+        cmd,
         cwd=ROOT,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -137,6 +211,128 @@ class CargoSlotTests(unittest.TestCase):
         self.assertFalse((targets / "marker-orphan").exists())
         for kept in ("custom-ticket", "active-t", "main", "her", "locked-orphan"):
             self.assertTrue((targets / kept).exists(), f"expected {kept} to be preserved")
+
+    @unittest.skipUnless(CSC_EXE.is_file(), "requires .NET Framework csc.exe")
+    def test_crate_her_voice_start_banner_and_compact_tail(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cargo-slot-voice-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pf86, vs_dir, home = _compile_fake_toolchain(tmp)
+        wt = tmp / "wt"
+        (wt / "her-voice").mkdir(parents=True)
+        ev = tmp / "ev"
+        locks = tmp / "locks"
+        locks.mkdir()
+
+        fake_out = tmp / "fake_stdout.txt"
+        fake_err = tmp / "fake_stderr.txt"
+        cwd_log = tmp / "cwd.log"
+        fake_out.write_text(
+            "\n".join([f"out-{i}" for i in range(1, 20)] + ["test result: ok. 1 passed; 0 failed"]),
+            encoding="utf-8",
+        )
+        fake_err.write_text("\n".join(f"err-{i}" for i in range(1, 21)), encoding="utf-8")
+
+        env = dict(os.environ)
+        for key in ("QQBOT_BUILD_SLOTS", "QQBOT_TEST_SLOTS", "QQBOT_BUILD_CPUS", "QQBOT_TEST_CPUS", "QQBOT_TEST2_CPUS"):
+            env.pop(key, None)
+        env.update(
+            {
+                "ProgramFiles(x86)": str(pf86),
+                "FAKE_VS_PATH": str(vs_dir),
+                "USERPROFILE": str(home),
+                "HER_TARGET_ROOT": str(tmp / "targets"),
+                "QQBOT_BUILD_SLOT": str(locks / "build-slot.lock"),
+                "QQBOT_TEST_SLOT": str(locks / "test-slot.lock"),
+                "QQBOT_MIN_FREE_GB": "0",
+                "FAKE_CARGO_CWD_LOG": str(cwd_log),
+                "FAKE_CARGO_STDOUT_FILE": str(fake_out),
+                "FAKE_CARGO_STDERR_FILE": str(fake_err),
+                "FAKE_CARGO_EXIT": "0",
+            }
+        )
+
+        done = _run_cargo_slot(
+            "voice-slot",
+            wt,
+            ev,
+            "voice-unit",
+            env=env,
+            cargo="test --all-targets",
+            crate="her-voice",
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        cwds = [Path(line.strip()).resolve() for line in cwd_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(cwds)
+        self.assertTrue(all(p == (wt / "her-voice").resolve() for p in cwds), cwds)
+
+        lines = [ln for ln in done.stdout.splitlines() if ln.strip()]
+        expected_stderr = ev / "voice-unit.stderr.log"
+        self.assertEqual(lines[0], f"cargo-slot: started test in her-voice -> {expected_stderr}")
+        tail_lines = lines[1:]
+        self.assertLessEqual(len(tail_lines), 15)
+        self.assertIn("test result: ok. 1 passed; 0 failed", tail_lines)
+        self.assertIn("err-20", tail_lines)
+        self.assertIn("out-1", (ev / "voice-unit.stdout.log").read_text(encoding="utf-8"))
+        self.assertIn("err-1", expected_stderr.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(CSC_EXE.is_file(), "requires .NET Framework csc.exe")
+    def test_expect_fail_emits_prioritized_compact_tail(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cargo-slot-fail-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pf86, vs_dir, home = _compile_fake_toolchain(tmp)
+        wt = tmp / "wt"
+        (wt / "her").mkdir(parents=True)
+        ev = tmp / "ev"
+        locks = tmp / "locks"
+        locks.mkdir()
+
+        fake_out = tmp / "fake_stdout.txt"
+        fake_err = tmp / "fake_stderr.txt"
+        fake_out.write_text(
+            "\n".join(
+                [f"noise-{i}" for i in range(1, 20)]
+                + ["test demo::red ... FAILED", "test result: FAILED. 0 passed; 1 failed"]
+            ),
+            encoding="utf-8",
+        )
+        fake_err.write_text("error[E0308]: mismatched types\ntrailing stderr line\n", encoding="utf-8")
+
+        env = dict(os.environ)
+        for key in ("QQBOT_BUILD_SLOTS", "QQBOT_TEST_SLOTS", "QQBOT_BUILD_CPUS", "QQBOT_TEST_CPUS", "QQBOT_TEST2_CPUS"):
+            env.pop(key, None)
+        env.update(
+            {
+                "ProgramFiles(x86)": str(pf86),
+                "FAKE_VS_PATH": str(vs_dir),
+                "USERPROFILE": str(home),
+                "HER_TARGET_ROOT": str(tmp / "targets"),
+                "QQBOT_BUILD_SLOT": str(locks / "build-slot.lock"),
+                "QQBOT_TEST_SLOT": str(locks / "test-slot.lock"),
+                "QQBOT_MIN_FREE_GB": "0",
+                "FAKE_CARGO_STDOUT_FILE": str(fake_out),
+                "FAKE_CARGO_STDERR_FILE": str(fake_err),
+                "FAKE_CARGO_EXIT": "101",
+            }
+        )
+
+        done = _run_cargo_slot(
+            "red-slot",
+            wt,
+            ev,
+            "red-case",
+            env=env,
+            cargo="test --bin her",
+            expect_fail=True,
+        )
+        self.assertEqual(done.returncode, 101, done.stdout + done.stderr)
+        lines = [ln for ln in done.stdout.splitlines() if ln.strip()]
+        self.assertTrue(lines[0].startswith("cargo-slot: started test in her -> "))
+        tail_lines = lines[1:]
+        self.assertLessEqual(len(tail_lines), 15)
+        self.assertIn("test result: FAILED. 0 passed; 1 failed", tail_lines)
+        self.assertIn("test demo::red ... FAILED", tail_lines)
+        self.assertIn("error[E0308]: mismatched types", tail_lines)
+        self.assertIn("trailing stderr line", tail_lines)
 
 
 if __name__ == "__main__":

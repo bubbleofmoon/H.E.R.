@@ -1,7 +1,7 @@
 //! Live settings for voice admission, processing limits, readback, inbound transcription and local TTS.
 
 use crate::settings::{
-    kinds::{Choice, FileRule, Integer, LoopbackOrigin, SettingKind, Switch, Text, VoiceNumber},
+    kinds::{Choice, FileRule, Integer, LoopbackOrigin, PlainString, SettingKind, Switch, VoiceNumber},
     ConversationSetting, Setting,
 };
 
@@ -80,12 +80,12 @@ pub(crate) const VOICE_TTS_TIMEOUT_MS: Setting = voice(
 );
 pub(crate) const VOICE_TTS_REF_AUDIO: Setting = voice(
     "socialV2.voice.tts.refAudioPath", "/socialV2/voice/tts/refAudioPath",
-    &Text { max_chars: 512, default: "" },
+    &PlainString { max_chars: 512, single_line: true, default: "" },
     "TTS reference audio", "Reference audio clip path inside the runtime voice library or resources directory.",
 );
 pub(crate) const VOICE_TTS_PROMPT_TEXT: Setting = voice(
     "socialV2.voice.tts.promptText", "/socialV2/voice/tts/promptText",
-    &Text { max_chars: 1_000, default: "" },
+    &PlainString { max_chars: 1_000, single_line: false, default: "" },
     "TTS prompt text", "Transcript of the reference audio clip passed to GPT-SoVITS.",
 );
 pub(crate) const VOICE_TTS_PROMPT_LANG: Setting = voice(

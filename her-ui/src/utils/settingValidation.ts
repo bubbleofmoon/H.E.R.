@@ -534,6 +534,24 @@ function validateRouteTokens(item: SettingItemView, draftValue: unknown): string
   return null;
 }
 
+function validateStringDraft(
+  draftValue: unknown,
+  opts: { allowNewlineAndTab: boolean; maxChars?: number },
+): string | null {
+  if (typeof draftValue !== 'string') {
+    return '文本内容必须是字符串';
+  }
+  if (hasControlChar(draftValue, opts.allowNewlineAndTab)) {
+    return opts.allowNewlineAndTab
+      ? '文本除换行和制表符外不能包含控制字符（含 \\r）'
+      : '单行文本不能包含换行、制表符或其他控制字符';
+  }
+  if (typeof opts.maxChars === 'number' && unicodeScalarLength(draftValue) > opts.maxChars) {
+    return `文本长度不能超过 ${opts.maxChars} 个字符`;
+  }
+  return null;
+}
+
 export function validateSettingDraft(item: SettingItemView, draftValue: unknown): string | null {
   if (draftValue === undefined) {
     return null;
@@ -579,16 +597,15 @@ export function validateSettingDraft(item: SettingItemView, draftValue: unknown)
       }
       return null;
     case 'text':
-      if (typeof draftValue !== 'string') {
-        return '文本内容必须是字符串';
-      }
-      if (hasControlChar(draftValue, true)) {
-        return '文本除换行和制表符外不能包含控制字符（含 \\r）';
-      }
-      if (typeof kind.maxChars === 'number' && unicodeScalarLength(draftValue) > kind.maxChars) {
-        return `文本长度不能超过 ${kind.maxChars} 个字符`;
-      }
-      return null;
+      return validateStringDraft(draftValue, {
+        allowNewlineAndTab: true,
+        maxChars: kind.maxChars,
+      });
+    case 'string':
+      return validateStringDraft(draftValue, {
+        allowNewlineAndTab: kind.singleLine !== true,
+        maxChars: kind.maxChars,
+      });
     case 'model id': {
       if (typeof draftValue !== 'string') {
         return '模型 ID 必须是字符串';

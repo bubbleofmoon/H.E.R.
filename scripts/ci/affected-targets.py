@@ -63,6 +63,7 @@ _PATH_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("her/src/mcp_validate.rs", ("unit", "mcp_core_e2e", "mcp_runtime")),
     ("her/src/aux_mcp.rs", ("unit", "aux_mcp_e2e", "mcp_core_e2e")),
     ("her/src/qq_tools.rs", ("unit", "mcp_core_e2e", "mcp_runtime", "harness_e2e", "console_mcp_two_instance_acceptance")),
+    ("her/spec/tools-snowluma-safe.json", ("unit", "mcp_core_e2e", "harness_e2e")),
     ("her/src/backup.rs", ("unit", "backup_restore_cli")),
     ("her/src/restore.rs", ("unit", "backup_restore_cli", "health_check", "console_runtime_routes")),
     ("her/src/harness.rs", ("unit", "harness_e2e", "chat_mode_e2e", "session_turn_recovery_e2e")),

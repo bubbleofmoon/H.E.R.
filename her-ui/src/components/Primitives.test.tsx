@@ -537,6 +537,18 @@ describe('SettingField label association, inline validation, and default preview
     const cases: SettingItemView[] = [
       makeSettingItem({ key: 'k.switch', label: '开关项', kind: { type: 'switch' }, value: false }),
       makeSettingItem({ key: 'k.text', label: '文本项', kind: { type: 'text', maxChars: 100 }, value: 'hi' }),
+      makeSettingItem({
+        key: 'k.strSingle',
+        label: '单行字符串项',
+        kind: { type: 'string', singleLine: true, maxChars: 200 },
+        value: 'gpt-sovits/ref.wav',
+      }),
+      makeSettingItem({
+        key: 'k.strMulti',
+        label: '多行字符串项',
+        kind: { type: 'string', singleLine: false, maxChars: 200 },
+        value: 'line1\nline2',
+      }),
       makeSettingItem({ key: 'k.routes', label: '路由链项', kind: { type: 'route list' }, value: [] }),
       makeSettingItem({ key: 'k.pw', label: '密钥项', kind: { type: 'password' } }),
       makeSettingItem({ key: 'k.ep', label: '端点项', kind: { type: 'model endpoint' }, value: null }),
@@ -725,6 +737,42 @@ describe('SettingField label association, inline validation, and default preview
     );
     expect(screen.queryByText(/默认：/)).toBeNull();
     expect(screen.queryByText(/secret-model/)).toBeNull();
+  });
+
+  it('renders min-w-0 on root container, break-all on setting.key, input for singleLine string, and textarea for multi-line string', () => {
+    const { container, rerender } = render(
+      <StatefulSettingField
+        setting={makeSettingItem({
+          key: 'socialV2.voice.tts.refAudioPath',
+          label: '合成参考音频路径',
+          kind: { type: 'string', singleLine: true, maxChars: 260 },
+          value: 'gpt-sovits/ref.wav',
+        })}
+      />,
+    );
+
+    const root = container.firstElementChild;
+    expect(root?.className).toContain('min-w-0');
+    const keyEl = screen.getByText('socialV2.voice.tts.refAudioPath');
+    expect(keyEl.className).toContain('break-all');
+    expect(keyEl.className).toContain('font-mono');
+
+    const singleControl = screen.getByLabelText('合成参考音频路径');
+    expect(singleControl.tagName).toBe('INPUT');
+
+    rerender(
+      <StatefulSettingField
+        setting={makeSettingItem({
+          key: 'socialV2.voice.tts.promptText',
+          label: '参考音频提示文本',
+          kind: { type: 'string', singleLine: false, maxChars: 500 },
+          value: '第一行\n第二行',
+        })}
+      />,
+    );
+
+    const multiControl = screen.getByLabelText('参考音频提示文本');
+    expect(multiControl.tagName).toBe('TEXTAREA');
   });
 });
 

@@ -285,7 +285,7 @@ const CommandPaletteDialog: React.FC = () => {
                       aria-selected={isActive}
                       onMouseEnter={() => setActiveIndex(flatIdx)}
                       onClick={() => runItem(item)}
-                      className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                      className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-[color,background-color,border-color] ${
                         isActive ? 'bg-accent-soft text-accent-fg' : 'hover:bg-subtle'
                       }`}
                     >

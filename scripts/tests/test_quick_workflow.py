@@ -87,8 +87,10 @@ class LockHash(unittest.TestCase):
         self.tree = self.tmp / 'tree'
         (self.tree / 'her').mkdir(parents=True)
         (self.tree / 'her-memory').mkdir(parents=True)
+        (self.tree / 'her-voice').mkdir(parents=True)
         (self.tree / 'her' / 'Cargo.lock').write_text('lock-her-v1\n', encoding='utf-8')
         (self.tree / 'her-memory' / 'Cargo.lock').write_text('lock-mem-v1\n', encoding='utf-8')
+        (self.tree / 'her-voice' / 'Cargo.lock').write_text('lock-voice-v1\n', encoding='utf-8')
         self.out = self.tmp / 'github_output.txt'
 
     def run_lock_hash(self):
@@ -123,10 +125,42 @@ class LockHash(unittest.TestCase):
         self.assertNotEqual(h3, h2)
         self.assertNotEqual(h3, h1)
 
+        (self.tree / 'her-voice' / 'Cargo.lock').write_text('lock-voice-v2\n', encoding='utf-8')
+        h4 = self.read_hash()
+        self.assertNotEqual(h4, h3)
+        self.assertNotEqual(h4, h2)
+        self.assertNotEqual(h4, h1)
+
     def test_missing_lockfile_fails(self):
-        (self.tree / 'her-memory' / 'Cargo.lock').unlink()
+        (self.tree / 'her-voice' / 'Cargo.lock').unlink()
         done = self.run_lock_hash()
         self.assertNotEqual(done.returncode, 0)
+
+
+class CrateParity(unittest.TestCase):
+    def test_quick_and_checks_cover_identical_cargo_crates(self):
+        checks_text = (ROOT / '.github' / 'workflows' / 'checks.yml').read_text(encoding='utf-8')
+        quick_text = WORKFLOW.read_text(encoding='utf-8')
+
+        checks_lint = set(re.findall(r'^\s*lint_crate\s+([A-Za-z0-9_-]+)', checks_text, re.M))
+        checks_audit = set(re.findall(r'audit --file ([A-Za-z0-9_-]+)/Cargo\.lock', checks_text))
+        self.assertEqual(checks_lint, {'her', 'her-memory', 'her-voice'})
+        self.assertEqual(checks_audit, checks_lint)
+
+        lock_hash_body = step_script('Hash Cargo.lock files')
+        quick_locks = set(re.findall(r"'([A-Za-z0-9_-]+)/Cargo\.lock'", lock_hash_body))
+        self.assertEqual(quick_locks, checks_lint)
+
+        check_body = step_script('Compile check')
+        quick_check = set(re.findall(r'cd "\$PUBLIC_TREE/([A-Za-z0-9_-]+)" && cargo check', check_body))
+        self.assertEqual(quick_check, checks_lint)
+
+        lint_body = step_script('Format and clippy (report-only)')
+        quick_lint = set(re.findall(r'^\s*lint_crate\s+([A-Za-z0-9_-]+)', lint_body, re.M))
+        quick_fmt = set(re.findall(r'cd "\$PUBLIC_TREE/([A-Za-z0-9_-]+)" && cargo fmt --all', lint_body))
+        self.assertEqual(quick_lint, checks_lint)
+        self.assertEqual(quick_fmt, checks_lint)
+        self.assertIn('lint_crate her --features parity-clock,release-test-keys', quick_text)
 
 
 @unittest.skipUnless(sys.platform != 'win32' and BASH, 'needs bash on a POSIX host')

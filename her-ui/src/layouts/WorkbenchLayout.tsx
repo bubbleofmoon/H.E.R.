@@ -71,7 +71,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
                     type="button"
                     aria-current={active ? 'page' : undefined}
                     onClick={() => navigate(item.id)}
-                    className={`flex w-full items-center gap-2 rounded-md border border-transparent px-2 py-1.5 text-compact transition-colors ${
+                    className={`flex w-full items-center gap-2 rounded-md border border-transparent px-2 py-1.5 text-compact transition-[color,background-color,border-color] ${
                       active
                         ? 'bg-accent-soft font-semibold text-accent-fg'
                         : 'text-fg-secondary hover:bg-hover hover:text-fg'
@@ -128,7 +128,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              className="flex h-7 w-72 max-w-[46vw] items-center justify-between gap-2 rounded-md border border-strong bg-subtle/70 px-2.5 text-compact text-fg-muted shadow-control transition-colors hover:border-accent-fg hover:text-fg"
+              className="flex h-7 w-72 max-w-[46vw] items-center justify-between gap-2 rounded-md border border-strong bg-subtle/70 px-2.5 text-compact text-fg-muted shadow-control transition-[color,background-color,border-color] hover:border-accent-fg hover:text-fg"
             >
               <span className="flex items-center gap-1.5 truncate">
                 <Search className="h-3.5 w-3.5 shrink-0" />
@@ -169,7 +169,7 @@ export const WorkbenchLayout: React.FC<{ children: React.ReactNode }> = ({ child
                 setInspector(inspector ? null : { kind: 'conversation', id: firstConversationId })
               }
               title="打开/关闭右侧详情抽屉"
-              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-compact transition-colors ${
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-compact transition-[color,background-color,border-color] ${
                 inspector
                   ? 'border-accent-border bg-accent-soft text-accent-fg'
                   : 'border-strong bg-surface text-fg-secondary shadow-control hover:bg-hover hover:text-fg'

@@ -1,6 +1,6 @@
 # HER
 
-QQ bot bridge in Rust (`her/`, `her-memory/`) (ADR 0004). Terms: `GLOSSARY.md`. Specs and validation evidence live in the vault (`docs/agents/issue-tracker.md`).
+QQ bot bridge in Rust (`her/`, `her-memory/`, `her-voice/`) (ADR 0004). Terms: `GLOSSARY.md`. Specs and validation evidence live in the vault (`docs/agents/issue-tracker.md`).
 
 Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory data is protected (`docs/adr/0001-cleanup-retention.md`).
 

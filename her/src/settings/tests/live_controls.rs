@@ -324,3 +324,16 @@ fn voice_tts_settings_validate_clamp_and_enforce_loopback_endpoint() {
     assert_eq!(post(&context, "/api/settings/set", json!({"setting": "socialV2.voice.tts.refAudioPath", "value": "ref.wav"})).0, 200);
     assert_eq!(post(&context, "/api/settings/set", json!({"setting": "socialV2.voice.tts.promptText", "value": "你好世界"})).0, 200);
 }
+
+#[test]
+fn voice_tts_plain_string_allows_non_prompt_terms_and_enforces_line_rules() {
+    let (_root, context) = settings_fixture("voice tts plain string");
+    let (status, body) = post(&context, "/api/settings/set", json!({"setting": "socialV2.voice.tts.refAudioPath", "value": "gpt-sovits/ref.wav"}));
+    assert_eq!(status, 200, "refAudioPath must accept gpt-sovits/ref.wav: {body}");
+    let (status, body) = post(&context, "/api/settings/set", json!({"setting": "socialV2.voice.tts.refAudioPath", "value": "a\nb"}));
+    assert_eq!(status, 400, "refAudioPath must reject newline: {body}");
+    for term in ["AI", "模型", "第一行\n第二行"] {
+        let (status, body) = post(&context, "/api/settings/set", json!({"setting": "socialV2.voice.tts.promptText", "value": term}));
+        assert_eq!(status, 200, "promptText must accept {term:?}: {body}");
+    }
+}

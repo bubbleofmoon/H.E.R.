@@ -272,6 +272,35 @@ describe('validateSettingDraft', () => {
       expect(validateSettingDraft(textItem, 'a\u0000b')).not.toBeNull();
     });
 
+    it('validates string scalar with singleLine true and false', () => {
+      const singleLineItem = makeSetting({
+        key: 'socialV2.voice.tts.refAudioPath',
+        kind: { type: 'string', singleLine: true, maxChars: 24 },
+        default: '',
+      });
+      expect(validateSettingDraft(singleLineItem, 'gpt-sovits/ref.wav')).toBeNull();
+      expect(validateSettingDraft(singleLineItem, 'AI')).toBeNull();
+      expect(validateSettingDraft(singleLineItem, '')).toBeNull();
+      expect(validateSettingDraft(singleLineItem, 123)).not.toBeNull();
+      expect(validateSettingDraft(singleLineItem, 'line1\nline2')).not.toBeNull();
+      expect(validateSettingDraft(singleLineItem, 'col1\tcol2')).not.toBeNull();
+      expect(validateSettingDraft(singleLineItem, 'a\rb')).not.toBeNull();
+      expect(validateSettingDraft(singleLineItem, 'a\u0000b')).not.toBeNull();
+      expect(validateSettingDraft(singleLineItem, '🐳'.repeat(25))).not.toBeNull();
+
+      const multiLineItem = makeSetting({
+        key: 'socialV2.voice.tts.promptText',
+        kind: { type: 'string', singleLine: false, maxChars: 24 },
+        default: '',
+      });
+      expect(validateSettingDraft(multiLineItem, 'gpt-sovits/ref.wav')).toBeNull();
+      expect(validateSettingDraft(multiLineItem, 'AI')).toBeNull();
+      expect(validateSettingDraft(multiLineItem, '你好\n世界\t!')).toBeNull();
+      expect(validateSettingDraft(multiLineItem, 'a\rb')).not.toBeNull();
+      expect(validateSettingDraft(multiLineItem, 'a\u0000b')).not.toBeNull();
+      expect(validateSettingDraft(multiLineItem, '🐳'.repeat(25))).not.toBeNull();
+    });
+
     it('validates password only when non-empty', () => {
       expect(validateSettingDraft(passwordItem, '')).toBeNull();
       expect(validateSettingDraft(passwordItem, 'sk-abcdefgh')).toBeNull();

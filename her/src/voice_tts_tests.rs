@@ -4,6 +4,7 @@
 use super::*;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn valid_pcm_wav(duration_half_secs: usize) -> Vec<u8> {
     let data_bytes = 16_000 * duration_half_secs; // 16kHz mono 16-bit = 32000 B/s

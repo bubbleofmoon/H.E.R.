@@ -466,3 +466,97 @@ describe('ConsoleProvider global Ctrl+S / Cmd+S shortcut', () => {
     expect(screen.getByTestId('confirm-title')).toHaveTextContent('none');
   });
 });
+
+describe('ConsoleProvider signOut live-poll guard', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.history.replaceState(null, '', '/');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('suppresses live polling and unauthorized redirect while signOut is in flight', async () => {
+    let resolveLogout!: () => void;
+    const logoutGate = new Promise<void>((res) => {
+      resolveLogout = res;
+    });
+    let statusCallsAfterLogoutStart = 0;
+    let logoutStarted = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return new Response(
+            JSON.stringify({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url === '/api/auth/logout') {
+          logoutStarted = true;
+          await logoutGate;
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url === '/api/status') {
+          if (logoutStarted) statusCallsAfterLogoutStart += 1;
+          return new Response(JSON.stringify({ ok: true, mode: 'reserved2', socialV2Paused: false }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const SignOutProbe: React.FC = () => {
+      const { signOut, refreshLiveData, expiredNotice, page } = useConsole();
+      return (
+        <div>
+          <span data-testid="page">{page}</span>
+          <span data-testid="expired">{expiredNotice ?? ''}</span>
+          <button type="button" onClick={() => void signOut()}>
+            sign-out
+          </button>
+          <button type="button" onClick={() => void refreshLiveData()}>
+            poll-now
+          </button>
+        </div>
+      );
+    };
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <SignOutProbe />
+        </ConsoleProvider>,
+      );
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'sign-out' }).click();
+    });
+
+    await act(async () => {
+      screen.getByRole('button', { name: 'poll-now' }).click();
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    expect(statusCallsAfterLogoutStart).toBe(0);
+
+    await act(async () => {
+      resolveLogout();
+    });
+
+    expect(screen.getByTestId('page')).toHaveTextContent('login');
+    expect(screen.getByTestId('expired')).toHaveTextContent('');
+  });
+});

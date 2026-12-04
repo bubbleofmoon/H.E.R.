@@ -392,7 +392,8 @@ export const walks = {
     create: async ({ page, state }) => {
       await page.getByRole('button', { name: '新建人设', exact: true }).click();
       await page.getByPlaceholder('人设名称（单行，≤ 40 字符）*').fill('Fixture persona');
-      await page.getByPlaceholder('人设核心 (core, ≤ 20000 字符) *').fill('A synthetic persona for V3 UI walk.');
+      await page.getByPlaceholder('人设核心 (core, ≤ 20000 字符) *').fill('Fixture persona (also known as Fixture persona v2): a synthetic persona for V3 UI walk with enough descriptive context so the compact form is strictly shorter.');
+      await page.getByPlaceholder('精简人设 (compact, ≤ 20000 字符，可选)').fill('Fixture persona / Fixture persona v2.');
       const created = await click(page, page.getByRole('button', { name: '创建人设' }), 'POST', '/api/personas/create');
       state.persona = created.id;
       const drawer = inspectorDrawer(page);
@@ -408,7 +409,7 @@ export const walks = {
     },
     'save-version': async ({ page }) => {
       const drawer = inspectorDrawer(page);
-      await drawer.locator('textarea').first().fill('Updated core persona for V3 UI walk.');
+      await drawer.locator('textarea').first().fill('Fixture persona (also known as Fixture persona v2): updated core persona for V3 UI walk with enough descriptive context so the compact form is strictly shorter.');
       await click(page, drawer.getByRole('button', { name: '保存为新版本' }), 'POST', '/api/personas/update');
     },
     versions: async ({ page }) => {
@@ -1171,8 +1172,10 @@ export const walks = {
       if (new URL(page.url()).pathname !== '/login') {
         const signOutBtn = page.getByRole('button', { name: '退出登录' });
         if (await signOutBtn.isVisible().catch(() => false)) {
-          await click(page, signOutBtn, 'POST', '/api/auth/logout');
-          await page.waitForURL(url => url.pathname === '/login');
+          await allowHttpErrors(page, [401], async () => {
+            await click(page, signOutBtn, 'POST', '/api/auth/logout');
+            await page.waitForURL(url => url.pathname === '/login');
+          }, '/api/');
         } else {
           await page.goto(`${state.canonicalOrigin}/login`, { waitUntil: 'domcontentloaded' });
         }

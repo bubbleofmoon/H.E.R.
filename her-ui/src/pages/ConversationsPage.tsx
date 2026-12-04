@@ -507,7 +507,7 @@ export const ConversationsPage: React.FC = () => {
                 key={id}
                 type="button"
                 onClick={() => setFilterKind(id)}
-                className={`rounded-md px-2.5 py-1 text-compact transition-colors ${
+                className={`rounded-md px-2.5 py-1 text-compact transition-[color,background-color,border-color] ${
                   filterKind === id
                     ? 'bg-accent-soft font-medium text-accent-fg'
                     : 'text-fg-secondary hover:bg-hover'
@@ -594,7 +594,7 @@ export const ConversationsPage: React.FC = () => {
                         setInspector({ kind: 'conversation', id: row.key }),
                       )
                     }
-                    className="cursor-pointer transition-colors hover:bg-hover/60 focus-visible:bg-hover/60"
+                    className="cursor-pointer transition-[color,background-color,border-color] hover:bg-hover/60 focus-visible:bg-hover/60"
                   >
                     <td className="px-4 py-2.5">
                       <div className="font-medium text-fg">

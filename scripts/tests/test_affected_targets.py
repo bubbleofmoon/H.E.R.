@@ -119,6 +119,11 @@ class AffectedTargetsTests(unittest.TestCase):
         win_direct = mod.affected_targets(["her/tests/onebot11_fallback_e2e.rs"], root=ROOT, windows_only=True)
         self.assertEqual(win_direct, ["onebot11_fallback_e2e"])
 
+        self.assertEqual(
+            mod.affected_targets(["her/spec/tools-snowluma-safe.json"], root=ROOT),
+            ["harness_e2e", "mcp_core_e2e", "unit"],
+        )
+
         split = mod.pack_batches(["chat_mode_e2e", "lifecycle_cli", "sticker_runtime_http", "unit"], max_minutes=18.0)
         self.assertGreaterEqual(len(split), 2)
         self.assertFalse(any("chat_mode_e2e" in b and "unit" in b for b in split), split)

@@ -1,6 +1,6 @@
 //! The text kind: model-visible text (#140, `prompt_text`).
 
-use super::SettingKind;
+use super::{text_shape_ok, SettingKind};
 use serde_json::{json, Value};
 
 /// Model-visible text: a JSON string of at most `max_chars` Unicode scalar values with no control character but line
@@ -15,18 +15,12 @@ pub(crate) struct Text {
     pub default: &'static str,
 }
 
-/// Whether `text` has the shape a text setting accepts: at most `max_chars` Unicode scalar values and no control
-/// character but line feed and tab.
-fn text_shape_ok(text: &str, max_chars: usize) -> bool {
-    text.chars().count() <= max_chars && text.chars().all(|c| c == '\n' || c == '\t' || !c.is_control())
-}
-
 impl SettingKind for Text {
     fn normalize(&self, value: &Value) -> Option<Value> {
         let max_chars = self.max_chars;
         value
             .as_str()
-            .filter(|text| text_shape_ok(text, max_chars) && crate::model_text_policy::denied_terms(text).is_empty())
+            .filter(|text| text_shape_ok(text, max_chars, false) && crate::model_text_policy::denied_terms(text).is_empty())
             .map(|text| json!(text))
     }
 
@@ -39,7 +33,7 @@ impl SettingKind for Text {
         let max_chars = self.max_chars;
         let denied = value
             .as_str()
-            .filter(|text| text_shape_ok(text, max_chars))
+            .filter(|text| text_shape_ok(text, max_chars, false))
             .map(crate::model_text_policy::denied_terms)
             .unwrap_or_default();
         if denied.is_empty() {
@@ -93,9 +87,7 @@ impl SettingKind for Text {
         assert_eq!(crate::prompt_text::text(&configured("鲸 140"), setting.key), "鲸 140", "{}", setting.key);
         assert_eq!(crate::prompt_text::text(&configured("AI 140"), setting.key), default, "{}", setting.key);
         // Prompt text lives under /prompts/ and no text setting is chat-writable.
-        if setting.group == "prompt text" {
-            assert!(setting.pointer.starts_with("/prompts/"), "{}", setting.key);
-        }
+        assert!(setting.pointer.starts_with("/prompts/"), "{}", setting.key);
         assert!(!setting.chat, "{}: text settings are never chat-writable", setting.key);
     }
 }

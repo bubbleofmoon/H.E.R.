@@ -35,6 +35,66 @@ impl ProbeError {
     }
 }
 
+/// Connects to a literal loopback TCP endpoint, writes an HTTP/1.1 GET request within `deadline`,
+/// and delegates response reading/validation to `read_response`.
+fn probe_loopback_http_get(
+    label: &str,
+    endpoint: SocketAddr,
+    path: &str,
+    deadline: Instant,
+    extra_headers: impl FnOnce() -> Result<String, String>,
+    read_response: impl FnOnce(
+        &mut std::net::TcpStream,
+        &dyn Fn() -> Result<Duration, String>,
+    ) -> Result<(), String>,
+) -> Result<(), ProbeError> {
+    let connect_timeout = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(ProbeError::Connect(std::io::ErrorKind::TimedOut))?;
+    // Strict literal loopback IP connection without proxies or DNS resolution.
+    let stream = std::net::TcpStream::connect_timeout(&endpoint, connect_timeout)
+        .map_err(|err| ProbeError::Connect(err.kind()))?;
+    probe_connected_get(stream, label, endpoint, path, deadline, extra_headers, read_response)
+        .map_err(ProbeError::Request)
+}
+
+fn probe_connected_get(
+    mut stream: std::net::TcpStream,
+    label: &str,
+    endpoint: SocketAddr,
+    path: &str,
+    deadline: Instant,
+    extra_headers: impl FnOnce() -> Result<String, String>,
+    read_response: impl FnOnce(
+        &mut std::net::TcpStream,
+        &dyn Fn() -> Result<Duration, String>,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
+    let extra = extra_headers()?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| format!("{label} health request timed out"))
+    };
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {endpoint}\r\n{extra}Connection: close\r\n\r\n"
+    );
+    let mut pending = request.as_bytes();
+    while !pending.is_empty() {
+        stream
+            .set_write_timeout(Some(remaining()?))
+            .map_err(|_| format!("{label} health timeout is unavailable"))?;
+        match std::io::Write::write(&mut stream, pending) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) | Ok(0) => return Err(format!("{label} health request failed")),
+            Ok(count) => pending = &pending[count..],
+        }
+    }
+    read_response(&mut stream, &remaining)
+}
+
 /// A dependency's pinned version from runtime config: `None` when unpinned. A pin is one exact
 /// release version (`1.14.22`, `0.2.1-rc.2`); ranges, tags and build metadata are refused.
 pub fn pinned_version(cfg: &Value, name: &str) -> Result<Option<String>, String> {

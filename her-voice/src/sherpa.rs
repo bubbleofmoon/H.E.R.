@@ -31,6 +31,7 @@ struct SherpaInner {
 
 pub struct SherpaEngine {
     ready: AtomicBool,
+    /// Leaf lock: the sole mutex in `SherpaEngine`, never nested with another lock.
     inner: Mutex<SherpaInner>,
 }
 
