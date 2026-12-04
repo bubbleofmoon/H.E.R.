@@ -728,7 +728,8 @@ fn seam4_console_queue_mode_rules_and_locked_part_guards() {
                 "perWeek": 5,
                 "monthlyDriftPause": true,
                 "notify": false
-            }
+            },
+            "resume": true
         })),
     );
     assert_eq!(st, 200, "POST /api/personas/auto-rules: {updated}");
@@ -748,63 +749,82 @@ fn seam4_console_queue_mode_rules_and_locked_part_guards() {
     );
     assert_eq!(st, 400, "locked part in autoRules must return 400: {bad}");
 
-    // Seed pending & locked suggestions to exercise approve / reject / undo over HTTP
-    fs::write(
-        rig.root.join("data/persona-suggestions.json"),
-        json!({
-            "format": 1,
-            "nextId": 4,
-            "autoPaused": {
-                pid.clone(): {"paused": true, "reason": "weeklyLimit", "detail": "hit cap", "pausedAt": 1000}
-            },
-            "suggestions": [
-                {
-                    "id": "ps1",
-                    "personaId": pid.clone(),
-                    "personaName": "小鲸鱼",
-                    "conversation": GROUP_KEY,
-                    "baseVersion": 1,
-                    "part": "notes",
-                    "proposedText": "喜欢大海、白米饭和夜聊。",
-                    "reason": "在群里自己提到喜欢夜聊",
-                    "evidenceMessageIds": ["m-self-1"],
-                    "status": "pending",
-                    "mode": "manual",
-                    "createdAt": 1000
-                },
-                {
-                    "id": "ps2",
-                    "personaId": pid.clone(),
-                    "personaName": "小鲸鱼",
-                    "conversation": GROUP_KEY,
-                    "baseVersion": 1,
-                    "part": "notes",
-                    "proposedText": "不想保留的提案",
-                    "reason": "测试拒绝",
-                    "evidenceMessageIds": ["m-self-2"],
-                    "status": "pending",
-                    "mode": "manual",
-                    "createdAt": 2000
-                },
-                {
-                    "id": "ps3",
-                    "personaId": pid.clone(),
-                    "personaName": "小鲸鱼",
-                    "conversation": GROUP_KEY,
-                    "baseVersion": 1,
-                    "part": "name",
-                    "proposedText": "小鲨鱼",
-                    "reason": "非法修改锁定字段",
-                    "evidenceMessageIds": ["m-self-3"],
-                    "status": "pending",
-                    "mode": "manual",
-                    "createdAt": 3000
-                }
-            ]
-        })
-        .to_string(),
-    )
-    .unwrap();
+    // Seed pending & locked suggestions in evolution.db to exercise approve / reject / undo over HTTP.
+    {
+        let db = rusqlite::Connection::open(rig.root.join("data/evolution.db")).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let pause =
+            json!({"paused": true, "reason": "weeklyLimit", "detail": "hit cap", "pausedAt": 1000});
+        db.execute(
+            "INSERT OR REPLACE INTO persona_auto_paused (persona_id, paused, payload_json) VALUES (?1, 1, ?2)",
+            rusqlite::params![&pid, pause.to_string()],
+        )
+        .unwrap();
+        let seeded = [
+            json!({
+                "id": "ps1",
+                "personaId": pid.clone(),
+                "personaName": "小鲸鱼",
+                "conversation": GROUP_KEY,
+                "baseVersion": 1,
+                "part": "notes",
+                "proposedText": "喜欢大海、白米饭和夜聊。",
+                "reason": "在群里自己提到喜欢夜聊",
+                "evidenceMessageIds": ["m-self-1"],
+                "status": "pending",
+                "mode": "manual",
+                "createdAt": 1000
+            }),
+            json!({
+                "id": "ps2",
+                "personaId": pid.clone(),
+                "personaName": "小鲸鱼",
+                "conversation": GROUP_KEY,
+                "baseVersion": 1,
+                "part": "notes",
+                "proposedText": "不想保留的提案",
+                "reason": "测试拒绝",
+                "evidenceMessageIds": ["m-self-2"],
+                "status": "pending",
+                "mode": "manual",
+                "createdAt": 2000
+            }),
+            json!({
+                "id": "ps3",
+                "personaId": pid.clone(),
+                "personaName": "小鲸鱼",
+                "conversation": GROUP_KEY,
+                "baseVersion": 1,
+                "part": "name",
+                "proposedText": "小鲨鱼",
+                "reason": "非法修改锁定字段",
+                "evidenceMessageIds": ["m-self-3"],
+                "status": "pending",
+                "mode": "manual",
+                "createdAt": 3000
+            }),
+        ];
+        for item in seeded {
+            db.execute(
+                "INSERT INTO persona_suggestions (id, persona_id, status, mode, created_at_ms, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    item["id"].as_str().unwrap(),
+                    item["personaId"].as_str().unwrap(),
+                    item["status"].as_str().unwrap(),
+                    item["mode"].as_str().unwrap(),
+                    item["createdAt"].as_i64().unwrap(),
+                    item.to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO evolution_meta (key, value) VALUES ('next_suggestion_id', '4')",
+            [],
+        )
+        .unwrap();
+    }
 
     // Approve ps1 -> creates active version 3 (v2 was created by POST /api/personas/auto-rules above)
     let (st, app) = rig.console(

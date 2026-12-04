@@ -1,35 +1,19 @@
-//! Local blind A/B comparison store (`data/eval/ab-sessions.json`) with leaf lock
-//! `data/locks/eval-ab.lock`. Zero cloud egress.
-//!
-//! Leaf lock order:
-//! `locks/social-v2.lock` -> `locks/personas.lock` -> `locks/persona-suggestions.lock` -> `locks/evolution-ledger.lock` -> `locks/eval-ab.lock`
-//!
-//! NEVER acquire any other store lock while holding `locks/eval-ab.lock`, and NEVER hold
-//! `locks/eval-ab.lock` across `.await` or I/O to another store.
+//! Local blind A/B comparison store (`data/evolution.db` `eval_ab_sessions`).
+//! Zero cloud egress.
 
 use super::validate_eval_root;
-use crate::guarded_file::{file_link_count, is_link, open_gate, stage, Gate, GateError};
-use crate::runtime::{resolve_contained_path, PathIntent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
 
-const STORE_REL: &str = "eval/ab-sessions.json";
-const LOCK_REL: &str = "locks/eval-ab.lock";
-const LOCK_WAIT: Duration = Duration::from_secs(5);
-const MAX_SESSIONS: usize = 500;
+pub(crate) const MAX_SESSIONS: usize = 500;
 
 const USAGE: &str = "\
 usage: her-cli eval ab list --runtime-root <root> [--json]
        her-cli eval ab create --runtime-root <root> --prompt <text> --a <text> --b <text> [--a-label <label>] [--b-label <label>] [--title <title>] [--seed <u64>] [--json]
        her-cli eval ab vote --runtime-root <root> --session <id> --vote <left|right|tie> [--json]
        her-cli eval ab reveal --runtime-root <root> --session <id> [--json]";
-
-static GATE: Mutex<()> = Mutex::new(());
 
 pub(crate) type Failure = (u16, String);
 
@@ -86,21 +70,21 @@ pub struct AbStats {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AbSessionStored {
-    id: String,
-    created_at_ms: i64,
-    title: String,
-    prompt: String,
-    candidate_a_label: String,
-    candidate_a_output: String,
-    candidate_b_label: String,
-    candidate_b_output: String,
-    seed: u64,
-    left_is_a: bool,
-    vote: Option<AbVote>,
-    voted_at_ms: Option<i64>,
-    revealed: bool,
-    revealed_at_ms: Option<i64>,
+pub(crate) struct AbSessionStored {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub title: String,
+    pub prompt: String,
+    pub candidate_a_label: String,
+    pub candidate_a_output: String,
+    pub candidate_b_label: String,
+    pub candidate_b_output: String,
+    pub seed: u64,
+    pub left_is_a: bool,
+    pub vote: Option<AbVote>,
+    pub voted_at_ms: Option<i64>,
+    pub revealed: bool,
+    pub revealed_at_ms: Option<i64>,
 }
 
 impl AbSessionStored {
@@ -165,24 +149,6 @@ impl AbSessionStored {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct AbDoc {
-    format: u64,
-    #[serde(rename = "nextId")]
-    next_id: u64,
-    sessions: Vec<AbSessionStored>,
-}
-
-impl Default for AbDoc {
-    fn default() -> Self {
-        Self {
-            format: 1,
-            next_id: 1,
-            sessions: Vec::new(),
-        }
-    }
-}
-
 fn fail(status: u16, msg: impl Into<String>) -> Failure {
     (status, msg.into())
 }
@@ -233,112 +199,12 @@ fn compute_stats(sessions: &[AbSessionStored]) -> AbStats {
     }
 }
 
-fn try_open_eval_lock(root: &Path) -> crate::evolution_ledger::LeafLockOutcome {
-    use crate::evolution_ledger::LeafLockOutcome;
-    let Ok(target) = resolve_contained_path(root, "data", LOCK_REL, PathIntent::WriteFile) else {
-        return LeafLockOutcome::Unavailable(503, "eval ab lock path is unavailable".to_string());
-    };
-    if resolve_contained_path(root, "data", LOCK_REL, PathIntent::WriteFile).ok().as_ref()
-        != Some(&target)
-    {
-        return LeafLockOutcome::Unavailable(503, "eval ab lock path is unavailable".to_string());
-    }
-    let file = match open_gate(&target, Gate::Create) {
-        Ok(file) => file,
-        Err(GateError::Open(_)) => {
-            return LeafLockOutcome::Unavailable(503, "eval ab lock could not be opened".to_string())
-        }
-        Err(_) => {
-            return LeafLockOutcome::Unavailable(503, "eval ab lock path is unavailable".to_string())
-        }
-    };
-    match file.try_lock() {
-        Ok(()) => {
-            let Ok(meta) = file.metadata() else {
-                return LeafLockOutcome::Unavailable(
-                    503,
-                    "eval ab lock metadata unavailable".to_string(),
-                );
-            };
-            if !meta.is_file() || is_link(&meta) || file_link_count(&file).ok() != Some(1) {
-                return LeafLockOutcome::Unavailable(503, "eval ab lock path is invalid".to_string());
-            }
-            LeafLockOutcome::Acquired(file)
-        }
-        Err(std::fs::TryLockError::WouldBlock) => LeafLockOutcome::Busy,
-        Err(_) => LeafLockOutcome::Unavailable(503, "eval ab lock failed".to_string()),
-    }
-}
-
-fn read_doc(root: &Path) -> Result<AbDoc, Failure> {
-    let path = resolve_contained_path(root, "data", STORE_REL, PathIntent::ReadOptionalFile)
-        .map_err(|_| fail(503, "eval ab store path is unavailable"))?;
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && !is_link(&meta) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(AbDoc::default()),
-        _ => return Err(fail(503, "eval ab store path is unavailable")),
-    }
-    let text = fs::read_to_string(&path).map_err(|_| fail(503, "eval ab store is unreadable"))?;
-    let doc: AbDoc = serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
-        .map_err(|_| fail(503, "eval ab store is damaged"))?;
-    if doc.format != 1 || doc.next_id == 0 {
-        return Err(fail(503, "eval ab store is damaged"));
-    }
-    Ok(doc)
-}
-
-fn write_doc_bytes(root: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let target = resolve_contained_path(root, "data", STORE_REL, PathIntent::WriteFile)
-        .map_err(|_| fail(500, "eval ab store path is unavailable"))?;
-    let staged = stage(&target, &mut &bytes[..], None)
-        .map_err(|_| fail(500, "eval ab store staging failed"))?;
-    staged
-        .commit(&mut || {
-            resolve_contained_path(root, "data", STORE_REL, PathIntent::WriteFile)
-                .map(|checked| {
-                    if checked == target {
-                        Ok(())
-                    } else {
-                        Err("eval ab store path changed".to_string())
-                    }
-                })
-                .unwrap_or_else(Err)
-        })
-        .map_err(|_| fail(500, "eval ab store commit failed"))?;
-    Ok(())
-}
-
-fn mutate<T>(
-    root: &Path,
-    change: impl FnOnce(&mut AbDoc) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    let canonical = validate_eval_root(root).map_err(|e| fail(400, e))?;
-    crate::evolution_ledger::mutate_locked_json_with(
-        &GATE,
-        LOCK_WAIT,
-        "eval ab store",
-        || try_open_eval_lock(&canonical),
-        || read_doc(&canonical),
-        |bytes| write_doc_bytes(&canonical, bytes),
-        |doc| {
-            let out = change(doc)?;
-            if doc.sessions.len() > MAX_SESSIONS {
-                let excess = doc.sessions.len() - MAX_SESSIONS;
-                doc.sessions.drain(0..excess);
-            }
-            Ok(out)
-        },
-    )
-}
-
 pub(crate) fn list_sessions(root: &Path, session_id: Option<&str>) -> Result<Value, Failure> {
     let canonical = validate_eval_root(root).map_err(|e| fail(400, e))?;
-    let _process = GATE.lock().unwrap_or_else(|p| p.into_inner());
-    let doc = read_doc(&canonical)?;
-    let stats = compute_stats(&doc.sessions);
+    let all = crate::evolution_store::list_ab_sessions(&canonical)?;
+    let stats = compute_stats(&all);
     let filter_id = session_id.map(str::trim).filter(|s| !s.is_empty());
-    let sessions: Vec<Value> = doc
-        .sessions
+    let sessions: Vec<Value> = all
         .iter()
         .filter(|s| filter_id.is_none_or(|wanted| s.id == wanted))
         .map(AbSessionStored::public_view)
@@ -363,17 +229,16 @@ pub(crate) fn create_session(root: &Path, input: NewAbSession) -> Result<Value, 
             "candidateAOutput and candidateBOutput are required",
         ));
     }
-    let session_view = mutate(root, |doc| {
-        let id = format!("ab{}", doc.next_id);
-        doc.next_id = doc.next_id.saturating_add(1);
+    let canonical = validate_eval_root(root).map_err(|e| fail(400, e))?;
+    let session = crate::evolution_store::create_ab_session(&canonical, |id| {
         let left_is_a = compute_left_is_a(
             input.seed,
-            &id,
+            id,
             &input.candidate_a_output,
             &input.candidate_b_output,
         );
-        let session = AbSessionStored {
-            id,
+        AbSessionStored {
+            id: id.to_string(),
             created_at_ms: now_ms(),
             title: if input.title.trim().is_empty() {
                 "blind-ab".to_string()
@@ -399,14 +264,11 @@ pub(crate) fn create_session(root: &Path, input: NewAbSession) -> Result<Value, 
             voted_at_ms: None,
             revealed: false,
             revealed_at_ms: None,
-        };
-        let view = session.public_view();
-        doc.sessions.push(session);
-        Ok(view)
+        }
     })?;
     Ok(json!({
         "ok": true,
-        "session": session_view,
+        "session": session.public_view(),
     }))
 }
 
@@ -415,20 +277,18 @@ pub(crate) fn vote_session(root: &Path, session_id: &str, vote: AbVote) -> Resul
     if target_id.is_empty() {
         return Err(fail(400, "sessionId is required"));
     }
-    let session_view = mutate(root, |doc| {
-        let Some(session) = doc.sessions.iter_mut().find(|s| s.id == target_id) else {
-            return Err(fail(404, "eval ab session not found"));
-        };
+    let canonical = validate_eval_root(root).map_err(|e| fail(400, e))?;
+    let (session, _) = crate::evolution_store::mutate_ab_session(&canonical, target_id, |session| {
         if session.revealed {
             return Err(fail(409, "cannot vote after session is revealed"));
         }
         session.vote = Some(vote);
         session.voted_at_ms = Some(now_ms());
-        Ok(session.public_view())
+        Ok(())
     })?;
     Ok(json!({
         "ok": true,
-        "session": session_view,
+        "session": session.public_view(),
     }))
 }
 
@@ -437,19 +297,17 @@ pub(crate) fn reveal_session(root: &Path, session_id: &str) -> Result<Value, Fai
     if target_id.is_empty() {
         return Err(fail(400, "sessionId is required"));
     }
-    let (session_view, stats) = mutate(root, |doc| {
-        let Some(session) = doc.sessions.iter_mut().find(|s| s.id == target_id) else {
-            return Err(fail(404, "eval ab session not found"));
-        };
-        session.revealed = true;
-        session.revealed_at_ms.get_or_insert_with(now_ms);
-        let view = session.public_view();
-        let stats = compute_stats(&doc.sessions);
-        Ok((view, stats))
-    })?;
+    let canonical = validate_eval_root(root).map_err(|e| fail(400, e))?;
+    let (session, all) =
+        crate::evolution_store::mutate_ab_session(&canonical, target_id, |session| {
+            session.revealed = true;
+            session.revealed_at_ms.get_or_insert_with(now_ms);
+            Ok(())
+        })?;
+    let stats = compute_stats(&all);
     Ok(json!({
         "ok": true,
-        "session": session_view,
+        "session": session.public_view(),
         "stats": stats,
     }))
 }
@@ -626,6 +484,7 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temp_root(label: &str) -> PathBuf {
         let root = crate::install_root::development_root(std::env::temp_dir().join(format!(

@@ -67,7 +67,7 @@ pub(crate) const SOCIAL_STATE_GATE: &str = "locks/social-v2.lock";
 ///    so no writer blocks on it, and `observation_wait_turn` only performs a non-blocking probe)
 /// 3. `SOCIAL_STATE_GATE` (`locks/social-v2.lock`)
 /// 4. Selected store/coordination locks and in-process leaf mutexes: `locks/authority.lock`,
-///    `locks/settings-store.lock`, `locks/sessions.lock`, `locks/personas.lock -> locks/persona-suggestions.lock`,
+///    `locks/settings-store.lock`, `locks/sessions.lock`, `locks/personas.lock`, `data/evolution.db`,
 ///    `locks/schedule.lock`, `wait_leases()` (inspected only as a non-I/O
 ///    leaf check via `WaitLease::still_current()` inside `WaitLease::publish`; `WaitLease::drop`
 ///    drops both `live` and the social gate before taking `wait_leases()`), and in-process agent

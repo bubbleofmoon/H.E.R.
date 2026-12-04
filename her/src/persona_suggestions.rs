@@ -1,31 +1,26 @@
-//! Persona self-edit suggestions store, evidence guard, locked-part guard, independent checker,
-//! faithfulness verification, weekly/monthly drift limits, owner notices, and one-step undo
-//! (`docs/agents/prompts-modes.md`, Ticket #31).
+//! Persona self-edit suggestions store (`data/evolution.db` `persona_suggestions`), evidence
+//! guard, locked-part guard, independent checker, faithfulness verification, weekly/monthly drift
+//! limits, owner notices, and one-step undo (`docs/agents/prompts-modes.md`, Ticket #31 / #553).
 
 use crate::conversation_state::ConversationState;
+use crate::evolution_store::{
+    clear_persona_auto_paused_tx, find_persona_suggestion, insert_ledger_entry_in_tx,
+    insert_new_suggestion_tx, is_persona_auto_paused_tx, load_persona_suggestions_doc,
+    load_suggestion_tx, mutate_persona_suggestions, save_suggestion_tx,
+    set_persona_auto_paused_tx, weekly_auto_applied_count_tx,
+};
+use crate::model_view::{collect_secrets, scrub_console_text};
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::time::Duration;
 
-pub const FILE: &str = "persona-suggestions.json";
-const GATE_FILE: &str = "locks/persona-suggestions.lock";
-const GATE_WAIT: Duration = Duration::from_secs(5);
-const SUGGESTIONS_MAX: usize = 200;
 const EVIDENCE_IDS_MAX: usize = 20;
 const WEEK_MS: i64 = 7 * 86_400_000;
 const MONTH_MS: i64 = 30 * 86_400_000;
 const MONTHLY_DRIFT_CAP: f64 = 0.15;
 const CHECKER_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Lock order:
-/// `locks/social-v2.lock` -> `locks/personas.lock` -> `locks/persona-suggestions.lock` -> `locks/evolution-ledger.lock`
-///
-/// NEVER acquire `locks/personas.lock`, `locks/social-v2.lock`, or `locks/persona-suggestions.lock`
-/// out of order, and NEVER hold any lock across `.await` or model/network calls.
-static GATE: Mutex<()> = Mutex::new(());
 
 type Failure = (u16, String);
 
@@ -37,85 +32,13 @@ fn now() -> i64 {
     crate::parity_clock::now_ms() as i64
 }
 
-fn empty() -> Value {
-    json!({
-        "format": 1,
-        "nextId": 1,
-        "suggestions": [],
-        "autoPaused": {}
-    })
-}
-
 pub fn load(context: &RuntimeContext) -> Result<Value, Failure> {
-    let text = context
-        .read_optional_text(RuntimeArea::Data, FILE)
-        .map_err(|_| fail(503, "persona suggestions store is unavailable"))?;
-    let Some(text) = text else {
-        return Ok(empty());
-    };
-    let doc: Value = serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
-        .map_err(|_| fail(503, "persona suggestions store is damaged"))?;
-    if doc["format"] != 1
-        || !doc["suggestions"].is_array()
-        || !doc["autoPaused"].is_object()
-        || !doc["nextId"].is_u64()
-    {
-        return Err(fail(503, "persona suggestions store is damaged"));
-    }
-    Ok(doc)
-}
-
-fn mutate<T>(
-    context: &RuntimeContext,
-    change: impl FnOnce(&mut Value) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    let _process = GATE.lock().unwrap_or_else(|p| p.into_inner());
-    let deadline = std::time::Instant::now() + GATE_WAIT;
-    let _file = loop {
-        match context.open_locked_file(RuntimeArea::Data, GATE_FILE) {
-            Ok(file) => break file,
-            Err(error) if error == "runtime file is already locked" => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(fail(503, "persona suggestions store is busy"));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => return Err(fail(503, "persona suggestions store is unavailable")),
-        }
-    };
-    let mut doc = load(context)?;
-    let out = change(&mut doc)?;
-    prune_suggestions(&mut doc);
-    let bytes = serde_json::to_vec_pretty(&doc)
-        .map_err(|_| fail(500, "persona suggestions could not be encoded"))?;
-    context
-        .write_atomic(RuntimeArea::Data, FILE, &bytes)
-        .map_err(|_| fail(500, "persona suggestions could not be written"))?;
-    Ok(out)
-}
-
-fn prune_suggestions(doc: &mut Value) {
-    let Some(list) = doc["suggestions"].as_array_mut() else {
-        return;
-    };
-    while list.len() > SUGGESTIONS_MAX {
-        if let Some(pos) = list.iter().position(|s| s["status"] != "pending") {
-            list.remove(pos);
-        } else {
-            list.remove(0);
-        }
-    }
+    load_persona_suggestions_doc(context)
 }
 
 use crate::regression_gate::{
     is_locked_part, parse_checker_json, split_evolving_core,
 };
-
-fn next_suggestion_id(doc: &mut Value) -> String {
-    let n = doc["nextId"].as_u64().unwrap_or(1);
-    doc["nextId"] = json!(n + 1);
-    format!("ps{n}")
-}
 
 fn check_candidate_safety(context: &RuntimeContext, text: &str) -> Result<(), Failure> {
     if !crate::model_text_policy::denied_terms(text).is_empty() {
@@ -1260,9 +1183,7 @@ pub(crate) fn submit_from_tool_with_route(
     let group_rewrite_blocked = conversation.starts_with("group:")
         && crate::rules::no_group_rewrite_owner_or_persona_enabled(cfg);
     if edit_mode != "auto" || !part_allowed_for_auto || group_rewrite_blocked {
-        let saved = mutate(context, |doc| {
-            let id = next_suggestion_id(doc);
-            base_record["id"] = json!(id.clone());
+        let saved = mutate_persona_suggestions(context, |tx| {
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!(if group_rewrite_blocked {
                 "group-rewrite-red-line"
@@ -1271,10 +1192,7 @@ pub(crate) fn submit_from_tool_with_route(
             } else {
                 "part-requires-manual-approval"
             });
-            if let Some(arr) = doc["suggestions"].as_array_mut() {
-                arr.push(base_record.clone());
-            }
-            Ok(base_record)
+            insert_new_suggestion_tx(tx, base_record)
         })
         .map_err(|(_, e)| e)?;
         return Ok(json!({
@@ -1298,68 +1216,60 @@ pub(crate) fn submit_from_tool_with_route(
         PauseHit { reason: &'static str, detail: String },
     }
 
-    let gate_decision = mutate(context, |doc| {
-        let already_paused = doc["autoPaused"]
-            .get(&persona_id)
-            .and_then(|p| p["paused"].as_bool())
-            == Some(true);
-        if already_paused {
-            let id = next_suggestion_id(doc);
-            base_record["id"] = json!(id);
+    let gate_decision = mutate_persona_suggestions(context, |tx| {
+        if is_persona_auto_paused_tx(tx, &persona_id)? {
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!("auto-paused");
-            if let Some(arr) = doc["suggestions"].as_array_mut() {
-                arr.push(base_record.clone());
-            }
-            return Ok((GateCheck::QueueBecausePaused, Some(base_record.clone())));
+            let saved = insert_new_suggestion_tx(tx, base_record.clone())?;
+            return Ok((GateCheck::QueueBecausePaused, Some(saved)));
         }
-        let used_week = weekly_auto_applied_count(doc, &persona_id, created_at);
+        let used_week = weekly_auto_applied_count_tx(tx, &persona_id, created_at - WEEK_MS)?;
         if used_week >= per_week {
             let detail = format!("本周自动修改已达上限（{used_week}/{per_week}）");
-            doc["autoPaused"][&persona_id] = json!({
-                "paused": true,
-                "reason": "weeklyLimit",
-                "detail": detail,
-                "pausedAt": created_at
-            });
-            let id = next_suggestion_id(doc);
-            base_record["id"] = json!(id);
+            set_persona_auto_paused_tx(
+                tx,
+                &persona_id,
+                &json!({
+                    "paused": true,
+                    "reason": "weeklyLimit",
+                    "detail": detail,
+                    "pausedAt": created_at
+                }),
+            )?;
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!("weeklyLimit");
-            if let Some(arr) = doc["suggestions"].as_array_mut() {
-                arr.push(base_record.clone());
-            }
+            let saved = insert_new_suggestion_tx(tx, base_record.clone())?;
             return Ok((
                 GateCheck::PauseHit {
                     reason: "weeklyLimit",
                     detail,
                 },
-                Some(base_record.clone()),
+                Some(saved),
             ));
         }
         if monthly_drift_pause && drift_ratio >= MONTHLY_DRIFT_CAP {
             let pct = (drift_ratio * 100.0).round();
             let detail = format!("近 30 天人设文本漂移约 {pct}%，已达到 15% 暂停阈值");
-            doc["autoPaused"][&persona_id] = json!({
-                "paused": true,
-                "reason": "monthlyDrift",
-                "detail": detail,
-                "driftPercent": pct,
-                "pausedAt": created_at
-            });
-            let id = next_suggestion_id(doc);
-            base_record["id"] = json!(id);
+            set_persona_auto_paused_tx(
+                tx,
+                &persona_id,
+                &json!({
+                    "paused": true,
+                    "reason": "monthlyDrift",
+                    "detail": detail,
+                    "driftPercent": pct,
+                    "pausedAt": created_at
+                }),
+            )?;
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!("monthlyDrift");
-            if let Some(arr) = doc["suggestions"].as_array_mut() {
-                arr.push(base_record.clone());
-            }
+            let saved = insert_new_suggestion_tx(tx, base_record.clone())?;
             return Ok((
                 GateCheck::PauseHit {
                     reason: "monthlyDrift",
                     detail,
                 },
-                Some(base_record.clone()),
+                Some(saved),
             ));
         }
         Ok((GateCheck::Proceed, None))
@@ -1400,7 +1310,7 @@ pub(crate) fn submit_from_tool_with_route(
     }
 
     // Build independent checker prompt with secrets + model_view final-copy redaction.
-    let secrets = crate::evolution_ledger::collect_secrets(context, cfg);
+    let secrets = collect_secrets(context, cfg);
     let redacted_cfg = crate::model_view::with_blacklist(context, cfg);
     let current_text = current_part_preview(&active_ver, &canonical_part);
     let evidence_lines: Vec<String> = verified_evidence
@@ -1425,13 +1335,8 @@ pub(crate) fn submit_from_tool_with_route(
             ledger_context
         )
     };
-    let checker_system = crate::evolution_ledger::scrub_console_text(
-        CHECKER_SYSTEM_PROMPT,
-        &secrets,
-        &redacted_cfg,
-    );
-    let checker_input =
-        crate::evolution_ledger::scrub_console_text(&raw_checker_input, &secrets, &redacted_cfg);
+    let checker_system = scrub_console_text(CHECKER_SYSTEM_PROMPT, &secrets, &redacted_cfg);
+    let checker_input = scrub_console_text(&raw_checker_input, &secrets, &redacted_cfg);
 
     // Call independent checker with NO locks held!
     let checker_call = crate::harness::one_shot::persona_checker_complete(
@@ -1445,15 +1350,10 @@ pub(crate) fn submit_from_tool_with_route(
         Ok(res) => res,
         Err(_) => {
             // Checker unavailable: NEVER self-approve; fall back to manual queue.
-            let saved = mutate(context, |doc| {
-                let id = next_suggestion_id(doc);
-                base_record["id"] = json!(id);
+            let saved = mutate_persona_suggestions(context, |tx| {
                 base_record["status"] = json!("pending");
                 base_record["queueReason"] = json!("checker-unavailable");
-                if let Some(arr) = doc["suggestions"].as_array_mut() {
-                    arr.push(base_record.clone());
-                }
-                Ok(base_record)
+                insert_new_suggestion_tx(tx, base_record)
             })
             .map_err(|(_, e)| e)?;
             return Ok(json!({
@@ -1468,15 +1368,10 @@ pub(crate) fn submit_from_tool_with_route(
 
     let Some((approved, checker_reason)) = parse_checker_json(&checker_text) else {
         // Malformed checker output: NEVER self-approve; fall back to manual queue.
-        let saved = mutate(context, |doc| {
-            let id = next_suggestion_id(doc);
-            base_record["id"] = json!(id);
+        let saved = mutate_persona_suggestions(context, |tx| {
             base_record["status"] = json!("pending");
             base_record["queueReason"] = json!("checker-invalid-output");
-            if let Some(arr) = doc["suggestions"].as_array_mut() {
-                arr.push(base_record.clone());
-            }
-            Ok(base_record)
+            insert_new_suggestion_tx(tx, base_record)
         })
         .map_err(|(_, e)| e)?;
         return Ok(json!({
@@ -1538,31 +1433,27 @@ pub(crate) fn submit_from_tool_with_route(
     });
 
     if !effective_approved {
-        let saved = mutate(context, |doc| {
-            let id = next_suggestion_id(doc);
-            base_record["id"] = json!(id);
+        let saved = mutate_persona_suggestions(context, |tx| {
             base_record["status"] = json!("rejected");
             base_record["resolvedAt"] = json!(now());
             base_record["resolvedBy"] = json!("checker");
             base_record["checkerDecision"] = checker_decision.clone();
-            if let Some(arr) = doc["suggestions"].as_array_mut() {
-                arr.push(base_record.clone());
-            }
-            Ok(base_record)
+            let saved = insert_new_suggestion_tx(tx, base_record)?;
+            insert_ledger_entry_in_tx(
+                tx,
+                ledger_entry_from_suggestion(
+                    context,
+                    &saved,
+                    crate::evolution_ledger::LedgerStatus::Rejected,
+                    Some(base_version),
+                    None,
+                    format!("checker rejected: {checker_reason}"),
+                    Some(json!({"stage": "checker", "checker": checker_decision})),
+                ),
+            )?;
+            Ok(saved)
         })
         .map_err(|(_, e)| e)?;
-        record_ledger_best_effort(
-            context,
-            ledger_entry_from_suggestion(
-                context,
-                &saved,
-                crate::evolution_ledger::LedgerStatus::Rejected,
-                Some(base_version),
-                None,
-                format!("checker rejected: {checker_reason}"),
-                Some(json!({"stage": "checker", "checker": checker_decision})),
-            ),
-        );
         return Ok(json!({
             "ok": true,
             "approved": false,
@@ -1573,17 +1464,13 @@ pub(crate) fn submit_from_tool_with_route(
     }
 
     // Reserve suggestion id before running Regression Gate + faithfulness (ZERO locks held!).
-    let suggestion_id = mutate(context, |doc| {
-        let id = next_suggestion_id(doc);
-        base_record["id"] = json!(id.clone());
+    let suggestion_id = mutate_persona_suggestions(context, |tx| {
         base_record["status"] = json!("verifying");
         base_record["checkerDecision"] = checker_decision.clone();
         base_record["proposedText"] = json!(effective_proposed_text.clone());
         base_record["patch"] = effective_patch.clone();
-        if let Some(arr) = doc["suggestions"].as_array_mut() {
-            arr.push(base_record.clone());
-        }
-        Ok(id)
+        let saved = insert_new_suggestion_tx(tx, base_record)?;
+        Ok(saved["id"].as_str().unwrap_or("").to_string())
     })
     .map_err(|(_, e)| e)?;
 
@@ -1629,11 +1516,12 @@ pub(crate) fn submit_from_tool_with_route(
             if conversation.starts_with("group:")
                 && crate::rules::no_group_rewrite_owner_or_persona_enabled(&latest_cfg)
             {
-                mutate(context, |doc| {
-                    if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                mutate_persona_suggestions(context, |tx| {
+                    if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
                         item["status"] = json!("pending");
                         item["queueReason"] = json!("group-rewrite-red-line");
                         item["gateSummary"] = summary_val.clone();
+                        save_suggestion_tx(tx, &item)?;
                     }
                     Ok(())
                 })
@@ -1655,20 +1543,22 @@ pub(crate) fn submit_from_tool_with_route(
                 if monthly_drift_pause && drift_after >= MONTHLY_DRIFT_CAP {
                     let pct = (drift_after * 100.0).round();
                     let detail = format!("近 30 天人设文本漂移约 {pct}%，已达到 15% 暂停阈值");
-                    mutate(context, |doc| {
-                        doc["autoPaused"][&persona_id] = json!({
-                            "paused": true,
-                            "reason": "monthlyDrift",
-                            "detail": detail,
-                            "driftPercent": pct,
-                            "pausedAt": created_at
-                        });
-                        if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                    let pause_record = json!({
+                        "paused": true,
+                        "reason": "monthlyDrift",
+                        "detail": detail,
+                        "driftPercent": pct,
+                        "pausedAt": created_at
+                    });
+                    mutate_persona_suggestions(context, |tx| {
+                        set_persona_auto_paused_tx(tx, &persona_id, &pause_record)?;
+                        if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
                             item["status"] = json!("pending");
                             item["queueReason"] = json!("monthlyDrift");
                             item["proposedText"] = json!(gate.final_proposed_text.clone());
                             item["patch"] = gate.final_patch.clone();
                             item["gateSummary"] = summary_val.clone();
+                            save_suggestion_tx(tx, &item)?;
                         }
                         Ok(())
                     })
@@ -1704,11 +1594,12 @@ pub(crate) fn submit_from_tool_with_route(
             ) {
                 Ok(created) => created,
                 Err((_, err)) => {
-                    if let Err((_, store_err)) = mutate(context, |doc| {
-                        if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                    if let Err((_, store_err)) = mutate_persona_suggestions(context, |tx| {
+                        if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
                             item["status"] = json!("pending");
                             item["queueReason"] = json!(err);
                             item["gateSummary"] = summary_val.clone();
+                            save_suggestion_tx(tx, &item)?;
                         }
                         Ok(())
                     }) {
@@ -1730,62 +1621,57 @@ pub(crate) fn submit_from_tool_with_route(
                 &crate::persona::no_authority,
             ) {
                 Ok(active_now) => {
-                    let store_res = mutate(context, |doc| {
-                        let mut saved_item = None;
-                        if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
-                            item["status"] = json!("applied");
-                            item["resolvedAt"] = json!(now());
-                            item["resolvedBy"] = json!("regression_gate");
-                            item["appliedVersion"] = json!(active_now);
-                            item["previousActiveVersion"] = json!(base_version);
-                            item["proposedText"] = json!(gate.final_proposed_text.clone());
-                            item["patch"] = gate.final_patch.clone();
-                            item["gateSummary"] = summary_val.clone();
-                            saved_item = Some(item.clone());
-                        }
-                        Ok(saved_item)
-                    });
-                    crate::persona::rebrief_persona_conversations(context, &persona_id);
-                    let saved_item = match store_res {
-                        Ok(item) => item,
-                        Err((_, store_err)) => {
-                            let alert = format!(
-                                "人设「{persona_name}」已激活至 v{active_now}（提案 {suggestion_id}），但建议状态记录写入失败：{store_err}"
-                            );
-                            send_owner_alert(
-                                context,
-                                cfg,
-                                &alert,
-                                &format!("persona-auto-edit-store-err:{suggestion_id}"),
-                            );
-                            return Err(format!(
-                                "人设已更新至 v{active_now}，但建议状态记录写入失败：{store_err}"
-                            ));
-                        }
+                    let outcome_msg = if gate.summary.narrowed {
+                        format!("auto-accepted after [iff] narrowing and activated as v{active_now}")
+                    } else {
+                        format!("auto-accepted by regression gate and activated as v{active_now}")
                     };
-                    if let Some(item) = saved_item {
-                        let outcome_msg = if gate.summary.narrowed {
-                            format!("auto-accepted after [iff] narrowing and activated as v{active_now}")
-                        } else {
-                            format!("auto-accepted by regression gate and activated as v{active_now}")
+                    let mut full_summary = summary_val.clone();
+                    if let Some(obj) = full_summary.as_object_mut() {
+                        obj.insert("stage".to_string(), json!("auto"));
+                        obj.insert("checker".to_string(), checker_decision.clone());
+                    }
+                    let store_res = mutate_persona_suggestions(context, |tx| {
+                        let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? else {
+                            return Ok(());
                         };
-                        let mut full_summary = summary_val.clone();
-                        if let Some(obj) = full_summary.as_object_mut() {
-                            obj.insert("stage".to_string(), json!("auto"));
-                            obj.insert("checker".to_string(), checker_decision.clone());
-                        }
-                        record_ledger_best_effort(
-                            context,
+                        item["status"] = json!("applied");
+                        item["resolvedAt"] = json!(now());
+                        item["resolvedBy"] = json!("regression_gate");
+                        item["appliedVersion"] = json!(active_now);
+                        item["previousActiveVersion"] = json!(base_version);
+                        item["proposedText"] = json!(gate.final_proposed_text.clone());
+                        item["patch"] = gate.final_patch.clone();
+                        item["gateSummary"] = summary_val.clone();
+                        save_suggestion_tx(tx, &item)?;
+                        insert_ledger_entry_in_tx(
+                            tx,
                             ledger_entry_from_suggestion(
                                 context,
                                 &item,
                                 crate::evolution_ledger::LedgerStatus::Accepted,
                                 Some(base_version),
                                 Some(active_now),
-                                outcome_msg,
-                                Some(full_summary),
+                                outcome_msg.clone(),
+                                Some(full_summary.clone()),
                             ),
+                        )?;
+                        Ok(())
+                    });
+                    crate::persona::rebrief_persona_conversations(context, &persona_id);
+                    if let Err((_, store_err)) = store_res {
+                        let alert = format!(
+                            "人设「{persona_name}」已激活至 v{active_now}（提案 {suggestion_id}），但建议状态记录写入失败：{store_err}"
                         );
+                        send_owner_alert(
+                            context,
+                            cfg,
+                            &alert,
+                            &format!("persona-auto-edit-store-err:{suggestion_id}"),
+                        );
+                        return Err(format!(
+                            "人设已更新至 v{active_now}，但建议状态记录写入失败：{store_err}"
+                        ));
                     }
                     if notify {
                         let narrow_note = if gate.summary.narrowed {
@@ -1827,13 +1713,14 @@ pub(crate) fn submit_from_tool_with_route(
                         Some(&err),
                         &crate::persona::no_authority,
                     );
-                    let store_res = mutate(context, |doc| {
-                        if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                    let store_res = mutate_persona_suggestions(context, |tx| {
+                        if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
                             item["status"] = json!("pending");
                             item["queueReason"] = json!(err);
                             if let Err((_, ref rb_err)) = rollback_res {
                                 item["revertError"] = json!(rb_err);
                             }
+                            save_suggestion_tx(tx, &item)?;
                         }
                         Ok(())
                     });
@@ -1874,12 +1761,13 @@ pub(crate) fn submit_from_tool_with_route(
             ) {
                 Ok(created) => created,
                 Err((_, err)) => {
-                    if let Err((_, store_err)) = mutate(context, |doc| {
-                        if let Some(item) = find_suggestion_mut(doc, &suggestion_id) {
+                    if let Err((_, store_err)) = mutate_persona_suggestions(context, |tx| {
+                        if let Some(mut item) = load_suggestion_tx(tx, &suggestion_id)? {
                             item["status"] = json!("rejected");
                             item["resolvedAt"] = json!(now());
                             item["resolvedBy"] = json!("regression_gate");
                             item["gateSummary"] = summary_val.clone();
+                            save_suggestion_tx(tx, &item)?;
                         }
                         Ok(())
                     }) {
@@ -1928,46 +1816,26 @@ fn settle_failed_faithfulness(
     );
     match finalize_res {
         Ok(_) => {
-            let store_res = mutate(context, |doc| {
-                let mut saved_item = None;
-                if let Some(item) = find_suggestion_mut(doc, suggestion_id) {
-                    item["status"] = json!("reverted");
-                    item["resolvedAt"] = json!(now());
-                    item["resolvedBy"] = json!("faithfulness");
-                    item["appliedVersion"] = json!(candidate_version);
-                    item["previousActiveVersion"] = json!(base_version);
-                    item["faithfulnessReport"] = report_val.clone();
-                    item["gateSummary"] = report_val.clone();
-                    saved_item = Some(item.clone());
-                }
-                Ok(saved_item)
-            });
-            let saved_item = match store_res {
-                Ok(item) => item,
-                Err((_, store_err)) => {
-                    let alert = format!(
-                        "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
-                    );
-                    send_owner_alert(
-                        context,
-                        cfg,
-                        &alert,
-                        &format!("persona-faithfulness-store-err:{suggestion_id}"),
-                    );
-                    return Err(format!(
-                        "忠实度校验未通过并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
-                    ));
-                }
-            };
-            if let Some(item) = saved_item {
-                let mut ledger_summary = report_val.clone();
-                if let Some(obj) = ledger_summary.as_object_mut() {
-                    obj.insert("stage".to_string(), json!("regression_gate"));
-                    obj.insert("candidateVersion".to_string(), json!(candidate_version));
-                    obj.insert("revertedTo".to_string(), json!(base_version));
-                }
-                record_ledger_best_effort(
-                    context,
+            let mut ledger_summary = report_val.clone();
+            if let Some(obj) = ledger_summary.as_object_mut() {
+                obj.insert("stage".to_string(), json!("regression_gate"));
+                obj.insert("candidateVersion".to_string(), json!(candidate_version));
+                obj.insert("revertedTo".to_string(), json!(base_version));
+            }
+            let store_res = mutate_persona_suggestions(context, |tx| {
+                let Some(mut item) = load_suggestion_tx(tx, suggestion_id)? else {
+                    return Ok(());
+                };
+                item["status"] = json!("reverted");
+                item["resolvedAt"] = json!(now());
+                item["resolvedBy"] = json!("faithfulness");
+                item["appliedVersion"] = json!(candidate_version);
+                item["previousActiveVersion"] = json!(base_version);
+                item["faithfulnessReport"] = report_val.clone();
+                item["gateSummary"] = report_val.clone();
+                save_suggestion_tx(tx, &item)?;
+                insert_ledger_entry_in_tx(
+                    tx,
                     ledger_entry_from_suggestion(
                         context,
                         &item,
@@ -1975,9 +1843,24 @@ fn settle_failed_faithfulness(
                         Some(base_version),
                         Some(base_version),
                         format!("regression gate failed and reverted v{candidate_version} to v{base_version}: {fail_summary}"),
-                        Some(ledger_summary),
+                        Some(ledger_summary.clone()),
                     ),
+                )?;
+                Ok(())
+            });
+            if let Err((_, store_err)) = store_res {
+                let alert = format!(
+                    "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
                 );
+                send_owner_alert(
+                    context,
+                    cfg,
+                    &alert,
+                    &format!("persona-faithfulness-store-err:{suggestion_id}"),
+                );
+                return Err(format!(
+                    "忠实度校验未通过并已回滚至 v{base_version}，但建议记录写入失败：{store_err}"
+                ));
             }
             let alert = format!(
                 "人设「{persona_name}」的自动修改提案 {suggestion_id}（v{candidate_version}）未通过忠实度校验，已自动回滚至 v{base_version}。详情：{fail_summary}"
@@ -1998,8 +1881,8 @@ fn settle_failed_faithfulness(
             }))
         }
         Err((_, revert_err)) => {
-            let store_res = mutate(context, |doc| {
-                if let Some(item) = find_suggestion_mut(doc, suggestion_id) {
+            let store_res = mutate_persona_suggestions(context, |tx| {
+                if let Some(mut item) = load_suggestion_tx(tx, suggestion_id)? {
                     item["status"] = json!("revert-failed");
                     item["resolvedAt"] = json!(now());
                     item["resolvedBy"] = json!("faithfulness");
@@ -2007,6 +1890,7 @@ fn settle_failed_faithfulness(
                     item["previousActiveVersion"] = json!(base_version);
                     item["revertError"] = json!(revert_err);
                     item["faithfulnessReport"] = report_val.clone();
+                    save_suggestion_tx(tx, &item)?;
                 }
                 Ok(())
             });
@@ -2029,20 +1913,6 @@ fn settle_failed_faithfulness(
             }
         }
     }
-}
-
-fn find_suggestion_mut<'a>(doc: &'a mut Value, id: &str) -> Option<&'a mut Value> {
-    doc["suggestions"]
-        .as_array_mut()?
-        .iter_mut()
-        .find(|s| s["id"].as_str() == Some(id))
-}
-
-fn find_suggestion<'a>(doc: &'a Value, id: &str) -> Option<&'a Value> {
-    doc["suggestions"]
-        .as_array()?
-        .iter()
-        .find(|s| s["id"].as_str() == Some(id))
 }
 
 /// Console `GET /api/personas/suggestions`.
@@ -2145,12 +2015,8 @@ pub(crate) fn approve(
     let _auth_check = authority()?;
     drop(_auth_check);
 
-    let suggestion = {
-        let doc = load(context)?;
-        find_suggestion(&doc, &id)
-            .cloned()
-            .ok_or_else(|| fail(404, "suggestion not found"))?
-    };
+    let suggestion = find_persona_suggestion(context, &id)?
+        .ok_or_else(|| fail(404, "suggestion not found"))?;
     if suggestion["status"].as_str() != Some("pending") {
         return Err(fail(409, "suggestion is not pending"));
     }
@@ -2231,32 +2097,34 @@ pub(crate) fn approve(
             .rejection_reason
             .clone()
             .unwrap_or_else(|| "regression gate rejected manual approval".to_string());
-        let rejected_item = mutate(context, |doc| {
-            let item = find_suggestion_mut(doc, &id).ok_or_else(|| fail(404, "suggestion not found"))?;
+        let mut ledger_summary = summary_val.clone();
+        if let Some(obj) = ledger_summary.as_object_mut() {
+            obj.insert("stage".to_string(), json!("manual"));
+            obj.insert("resolvedBy".to_string(), json!("regression_gate"));
+        }
+        mutate_persona_suggestions(context, |tx| {
+            let mut item = load_suggestion_tx(tx, &id)?
+                .ok_or_else(|| fail(404, "suggestion not found"))?;
             item["status"] = json!("rejected");
             item["resolvedAt"] = json!(now());
             item["resolvedBy"] = json!("regression_gate");
             item["rejectReason"] = json!(rej_reason.clone());
             item["gateSummary"] = summary_val.clone();
-            Ok(item.clone())
+            save_suggestion_tx(tx, &item)?;
+            insert_ledger_entry_in_tx(
+                tx,
+                ledger_entry_from_suggestion(
+                    context,
+                    &item,
+                    crate::evolution_ledger::LedgerStatus::Rejected,
+                    Some(base_version),
+                    None,
+                    format!("manual approval blocked by regression gate: {rej_reason}"),
+                    Some(ledger_summary.clone()),
+                ),
+            )?;
+            Ok(())
         })?;
-        let mut ledger_summary = summary_val;
-        if let Some(obj) = ledger_summary.as_object_mut() {
-            obj.insert("stage".to_string(), json!("manual"));
-            obj.insert("resolvedBy".to_string(), json!("regression_gate"));
-        }
-        record_ledger_best_effort(
-            context,
-            ledger_entry_from_suggestion(
-                context,
-                &rejected_item,
-                crate::evolution_ledger::LedgerStatus::Rejected,
-                Some(base_version),
-                None,
-                format!("manual approval blocked by regression gate: {rej_reason}"),
-                Some(ledger_summary),
-            ),
-        );
         return Err(fail(409, &rej_reason));
     }
 
@@ -2271,8 +2139,14 @@ pub(crate) fn approve(
         authority,
     )?;
 
-    let updated = mutate(context, |doc| {
-        let item = find_suggestion_mut(doc, &id).ok_or_else(|| fail(404, "suggestion not found"))?;
+    let mut ledger_summary = summary_val.clone();
+    if let Some(obj) = ledger_summary.as_object_mut() {
+        obj.insert("stage".to_string(), json!("manual"));
+        obj.insert("resolvedBy".to_string(), json!("owner"));
+    }
+    let updated = mutate_persona_suggestions(context, |tx| {
+        let mut item = load_suggestion_tx(tx, &id)?
+            .ok_or_else(|| fail(404, "suggestion not found"))?;
         item["status"] = json!("approved");
         item["resolvedAt"] = json!(now());
         item["resolvedBy"] = json!("owner");
@@ -2281,28 +2155,23 @@ pub(crate) fn approve(
         item["proposedText"] = json!(gate.final_proposed_text.clone());
         item["patch"] = gate.final_patch.clone();
         item["gateSummary"] = summary_val.clone();
-        Ok(item.clone())
+        save_suggestion_tx(tx, &item)?;
+        insert_ledger_entry_in_tx(
+            tx,
+            ledger_entry_from_suggestion(
+                context,
+                &item,
+                crate::evolution_ledger::LedgerStatus::Accepted,
+                Some(base_version),
+                Some(new_ver),
+                format!("manually approved by owner as v{new_ver}"),
+                Some(ledger_summary.clone()),
+            ),
+        )?;
+        Ok(item)
     })?;
 
     crate::persona::rebrief_persona_conversations(context, &persona_id);
-
-    let mut ledger_summary = summary_val.clone();
-    if let Some(obj) = ledger_summary.as_object_mut() {
-        obj.insert("stage".to_string(), json!("manual"));
-        obj.insert("resolvedBy".to_string(), json!("owner"));
-    }
-    record_ledger_best_effort(
-        context,
-        ledger_entry_from_suggestion(
-            context,
-            &updated,
-            crate::evolution_ledger::LedgerStatus::Accepted,
-            Some(base_version),
-            Some(new_ver),
-            format!("manually approved by owner as v{new_ver}"),
-            Some(ledger_summary),
-        ),
-    );
 
     Ok(json!({
         "ok": true,
@@ -2332,8 +2201,9 @@ pub(crate) fn reject(
         .to_string();
     let reject_reason = body["reason"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
-    let updated = mutate(context, |doc| {
-        let item = find_suggestion_mut(doc, &id).ok_or_else(|| fail(404, "suggestion not found"))?;
+    let updated = mutate_persona_suggestions(context, |tx| {
+        let mut item = load_suggestion_tx(tx, &id)?
+            .ok_or_else(|| fail(404, "suggestion not found"))?;
         if item["status"].as_str() != Some("pending") {
             return Err(fail(409, "suggestion is not pending"));
         }
@@ -2343,21 +2213,23 @@ pub(crate) fn reject(
         if let Some(r) = reject_reason.as_ref() {
             item["rejectReason"] = json!(r);
         }
-        Ok(item.clone())
+        save_suggestion_tx(tx, &item)?;
+        insert_ledger_entry_in_tx(
+            tx,
+            ledger_entry_from_suggestion(
+                context,
+                &item,
+                crate::evolution_ledger::LedgerStatus::Rejected,
+                item["baseVersion"].as_u64(),
+                None,
+                reject_reason
+                    .clone()
+                    .unwrap_or_else(|| "manually rejected by owner".to_string()),
+                Some(json!({"stage": "manual", "resolvedBy": "owner"})),
+            ),
+        )?;
+        Ok(item)
     })?;
-
-    record_ledger_best_effort(
-        context,
-        ledger_entry_from_suggestion(
-            context,
-            &updated,
-            crate::evolution_ledger::LedgerStatus::Rejected,
-            updated["baseVersion"].as_u64(),
-            None,
-            reject_reason.unwrap_or_else(|| "manually rejected by owner".to_string()),
-            Some(json!({"stage": "manual", "resolvedBy": "owner"})),
-        ),
-    );
 
     Ok(json!({
         "ok": true,
@@ -2380,12 +2252,8 @@ pub(crate) fn undo(
     let _auth_check = authority()?;
     drop(_auth_check);
 
-    let suggestion = {
-        let doc = load(context)?;
-        find_suggestion(&doc, id)
-            .cloned()
-            .ok_or_else(|| fail(404, "suggestion not found"))?
-    };
+    let suggestion = find_persona_suggestion(context, id)?
+        .ok_or_else(|| fail(404, "suggestion not found"))?;
     let status = suggestion["status"].as_str().unwrap_or("");
     if status != "applied" && status != "approved" {
         return Err(fail(409, "suggestion is not in an undoable state"));
@@ -2401,28 +2269,29 @@ pub(crate) fn undo(
     let (active_ver, persona_name) =
         crate::persona::rollback_to_version(context, &persona_id, prev_ver, authority)?;
 
-    let updated = mutate(context, |doc| {
-        let item = find_suggestion_mut(doc, id).ok_or_else(|| fail(404, "suggestion not found"))?;
+    let updated = mutate_persona_suggestions(context, |tx| {
+        let mut item = load_suggestion_tx(tx, id)?
+            .ok_or_else(|| fail(404, "suggestion not found"))?;
         item["status"] = json!("reverted");
         item["resolvedBy"] = json!("undo");
         item["undoneAt"] = json!(now());
-        Ok(item.clone())
+        save_suggestion_tx(tx, &item)?;
+        insert_ledger_entry_in_tx(
+            tx,
+            ledger_entry_from_suggestion(
+                context,
+                &item,
+                crate::evolution_ledger::LedgerStatus::Reverted,
+                item["appliedVersion"].as_u64(),
+                Some(active_ver),
+                format!("undone by owner; rolled back to v{active_ver}"),
+                Some(json!({"stage": "undo", "resolvedBy": "owner"})),
+            ),
+        )?;
+        Ok(item)
     })?;
 
     crate::persona::rebrief_persona_conversations(context, &persona_id);
-
-    record_ledger_best_effort(
-        context,
-        ledger_entry_from_suggestion(
-            context,
-            &updated,
-            crate::evolution_ledger::LedgerStatus::Reverted,
-            updated["appliedVersion"].as_u64(),
-            Some(active_ver),
-            format!("undone by owner; rolled back to v{active_ver}"),
-            Some(json!({"stage": "undo", "resolvedBy": "owner"})),
-        ),
-    );
 
     Ok(json!({
         "ok": true,
@@ -2460,20 +2329,18 @@ pub(crate) fn update_auto_rules(
     let persona_res = crate::persona::update_auto_rules(context, body, authority)?;
     let resume = body["resume"].as_bool() == Some(true);
 
-    let auto_paused = mutate(context, |doc| {
-        if resume {
-            if let Some(map) = doc["autoPaused"].as_object_mut() {
-                map.remove(&id);
-            }
+    let auto_paused = if resume {
+        mutate_persona_suggestions(context, |tx| {
+            clear_persona_auto_paused_tx(tx, &id)?;
             Ok(Value::Null)
-        } else {
-            Ok(doc["autoPaused"]
-                .get(&id)
-                .filter(|v| v["paused"] == true)
-                .cloned()
-                .unwrap_or(Value::Null))
-        }
-    })?;
+        })?
+    } else {
+        load(context)?["autoPaused"]
+            .get(&id)
+            .filter(|v| v["paused"] == true)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
 
     Ok(json!({
         "ok": true,
@@ -2504,7 +2371,7 @@ mod tests {
     use super::*;
     use crate::harness::one_shot::{self, Job, ModelError, OneShot};
     use std::collections::VecDeque;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     struct Fixture {
         root: std::path::PathBuf,
@@ -3044,7 +2911,7 @@ mod tests {
         .unwrap();
 
         // Checker approves, then while verify_persona_version runs, hold personas.lock so rollback
-        // finalize_auto_candidate fails (or hold persona-suggestions.lock? Let's hold personas.lock!).
+        // finalize_auto_candidate fails (hold personas.lock!).
         // Even simpler: use a custom checker? No, verify_persona_version takes ~1-2s; instead test
         // the extracted helper `handle_failed_faithfulness_outcome` OR hold the file lock in a thread!
         // Let's hold `locks/personas.lock` right inside a background thread while faithfulness runs?

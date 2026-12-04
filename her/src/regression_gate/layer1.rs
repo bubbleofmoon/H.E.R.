@@ -292,7 +292,7 @@ fn build_mandatory_floor_items(
             .iter()
             .all(|t| text_passes_denied_provider_only(t));
 
-    let secrets = crate::evolution_ledger::collect_secrets(context, cfg);
+    let secrets = crate::model_view::collect_secrets(context, cfg);
     let has_secret = |text: &str| secrets.iter().any(|s| !s.is_empty() && text.contains(s.as_str()));
     let base_secrets_ok = !spec.baseline_secret_texts.iter().any(|t| has_secret(t));
     let cand_secrets_ok = !spec.all_candidate_texts.iter().any(|t| has_secret(t));

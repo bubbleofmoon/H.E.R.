@@ -1,38 +1,37 @@
 //! Tier 2 offline Playbook proposals (`prompt.mode.*`, `prompt.*`, `digest.prompt`) with
-//! Regression gate evaluation, Evolution ledger provenance, hard Tier 3 refusal + audit,
-//! unconditional local-only egress enforcement for real `Eval set` inputs, owner approval-only
-//! activation, and one-step rollback (Track 11 #534, ADR 0013).
-//!
-//! Leaf lock order:
-//! `locks/social-v2.lock` -> `locks/authority.lock` -> `locks/settings-store.lock`
-//! `locks/playbooks.lock` is a strict **leaf lock**: NEVER acquire `social-v2.lock`,
-//! `authority.lock`, `settings-store.lock`, `evolution-ledger.lock`, or perform `.await` / model
-//! calls while holding `locks/playbooks.lock`.
+//! Regression gate evaluation, atomic `evolution_store` (`data/evolution.db`) provenance,
+//! hard Tier 3 refusal + audit, unconditional local-only egress enforcement for real `Eval set`
+//! inputs, owner approval-only activation, and one-step rollback (Track 11 #534 / Track 12
+//! #553, ADR 0013).
 
 use crate::console_front::AdminCaller;
 use crate::evolution_ledger::{
-    self, compute_edit_fingerprint, normalize_problem_tag, LedgerStatus, LedgerTier, NewLedgerEntry,
+    compute_edit_fingerprint, normalize_problem_tag, LedgerStatus, LedgerTier, NewLedgerEntry,
+};
+use crate::evolution_store::{
+    create_playbook_proposal_with_ledger, find_playbook_proposal, insert_ledger_entry_in_tx,
+    load_active_digest_prompt, load_active_digest_tx, load_playbook_proposal_tx,
+    load_playbook_snapshot, mutate_playbook_with_ledger, record_playbook_refusal_with_ledger,
+    save_active_digest_tx, save_playbook_proposal_tx,
+};
+use crate::model_view::{
+    collect_secrets, scrub_console_text, scrub_console_value, scrubbing_context,
 };
 use crate::regression_gate::{
     evaluate, gate_summary_json, is_locked_part,
     layer1::{text_shape_ok, DIGEST_PROMPT_MAX_CHARS},
     GateCandidate, GateSummary, PlaybookCandidate,
 };
-use crate::runtime::{RuntimeArea, RuntimeContext};
+use crate::runtime::RuntimeContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Mutex;
 use std::time::Duration;
 
-pub const FILE: &str = "playbooks.json";
-const GATE_FILE: &str = "locks/playbooks.lock";
 const OFFLINE_MODEL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const OFFLINE_SYSTEM_PROMPT: &str = "你是离线 Playbook 审校与提案审校。仅针对指定的 Tier 2 提示词字段评估或拟定局部改进，严禁触碰代码、红线规则或锁定人设字段，严禁写入具体会话ID或7位以上数字。只输出一行 JSON：{\"approved\": true|false, \"reason\": \"简短原因\", \"proposedText\": \"可选候选文本\", \"problemTag\": \"问题标签\", \"predictedOutcome\": \"预期效果\"}。";
 
-const PROPOSALS_MAX: usize = 200;
-const REFUSAL_AUDIT_MAX: usize = 200;
-
-static GATE: Mutex<()> = Mutex::new(());
+pub(crate) const PROPOSALS_MAX: usize = 200;
+pub(crate) const REFUSAL_AUDIT_MAX: usize = 200;
 
 pub(crate) const TIER2_EDITABLE_TARGETS: &[&str] = &[
     crate::prompt_text::MODE_CHAT_KEY,
@@ -90,10 +89,8 @@ impl InputOrigin {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ProposalStatus {
     Pending,
-    Activating,
     Approved,
     Rejected,
-    RollingBack,
     RolledBack,
 }
 
@@ -101,11 +98,19 @@ impl ProposalStatus {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
-            Self::Activating => "activating",
             Self::Approved => "approved",
             Self::Rejected => "rejected",
-            Self::RollingBack => "rolling_back",
             Self::RolledBack => "rolled_back",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "rejected" => Some(Self::Rejected),
+            "rolled_back" => Some(Self::RolledBack),
+            _ => None,
         }
     }
 }
@@ -162,121 +167,28 @@ pub(crate) struct ActiveDigestOverride {
     pub activated_at_ms: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlaybookDoc {
-    format: u64,
-    next_id: u64,
-    #[serde(default = "default_next_audit_id")]
-    next_audit_id: u64,
-    #[serde(default)]
-    proposals: Vec<PlaybookProposal>,
-    #[serde(default)]
-    refusal_audit: Vec<RefusalAuditEntry>,
-    #[serde(default)]
-    active_digest_prompt: Option<ActiveDigestOverride>,
-}
-
-fn default_next_audit_id() -> u64 {
-    1
-}
-
-impl Default for PlaybookDoc {
-    fn default() -> Self {
-        Self {
-            format: 1,
-            next_id: 1,
-            next_audit_id: 1,
-            proposals: Vec::new(),
-            refusal_audit: Vec::new(),
-            active_digest_prompt: None,
-        }
-    }
-}
-
-fn load_doc(context: &RuntimeContext) -> Result<PlaybookDoc, Failure> {
-    let text = context
-        .read_optional_text(RuntimeArea::Data, FILE)
-        .map_err(|_| fail(503, "playbook store is unavailable"))?;
-    let Some(text) = text else {
-        return Ok(PlaybookDoc::default());
-    };
-    let doc: PlaybookDoc = serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
-        .map_err(|_| fail(503, "playbook store is damaged"))?;
-    if doc.format != 1 || doc.next_id == 0 {
-        return Err(fail(503, "playbook store is damaged"));
-    }
-    Ok(doc)
-}
-
-fn enforce_bounds(doc: &mut PlaybookDoc) {
-    while doc.proposals.len() > PROPOSALS_MAX {
-        if let Some(pos) = doc
-            .proposals
-            .iter()
-            .position(|p| p.status != ProposalStatus::Pending)
-        {
-            doc.proposals.remove(pos);
-        } else {
-            doc.proposals.remove(0);
-        }
-    }
-    if doc.refusal_audit.len() > REFUSAL_AUDIT_MAX {
-        let excess = doc.refusal_audit.len() - REFUSAL_AUDIT_MAX;
-        doc.refusal_audit.drain(0..excess);
-    }
-}
-
-fn mutate<T>(
-    context: &RuntimeContext,
-    change: impl FnOnce(&mut PlaybookDoc) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    evolution_ledger::mutate_locked_json(
-        context,
-        &GATE,
-        GATE_FILE,
-        FILE,
-        "playbook store",
-        load_doc,
-        |doc| {
-            let out = change(doc)?;
-            enforce_bounds(doc);
-            Ok(out)
-        },
-    )
-}
-
-fn record_playbook_ledger(context: &RuntimeContext, entry: NewLedgerEntry, action: &str) {
-    if let Err((status, reason)) = evolution_ledger::record_entry(context, entry) {
-        crate::safe_println!(
-            "[playbook] evolution ledger write failed during {action} (status={status}): {reason}"
-        );
-    }
-}
-
 fn scrub_proposal(
     p: &mut PlaybookProposal,
     secrets: &[String],
     redacted_cfg: &Value,
 ) {
-    p.target = evolution_ledger::scrub_console_text(&p.target, secrets, redacted_cfg);
-    p.target_kind = evolution_ledger::scrub_console_text(&p.target_kind, secrets, redacted_cfg);
-    p.baseline_text = evolution_ledger::scrub_console_text(&p.baseline_text, secrets, redacted_cfg);
-    p.proposed_text = evolution_ledger::scrub_console_text(&p.proposed_text, secrets, redacted_cfg);
+    p.target = scrub_console_text(&p.target, secrets, redacted_cfg);
+    p.target_kind = scrub_console_text(&p.target_kind, secrets, redacted_cfg);
+    p.baseline_text = scrub_console_text(&p.baseline_text, secrets, redacted_cfg);
+    p.proposed_text = scrub_console_text(&p.proposed_text, secrets, redacted_cfg);
     if let Some(ref mut prev) = p.previous_text {
-        *prev = evolution_ledger::scrub_console_text(prev, secrets, redacted_cfg);
+        *prev = scrub_console_text(prev, secrets, redacted_cfg);
     }
-    p.rationale = evolution_ledger::scrub_console_text(&p.rationale, secrets, redacted_cfg);
-    p.problem_tag = evolution_ledger::scrub_console_text(&p.problem_tag, secrets, redacted_cfg);
-    p.predicted_outcome =
-        evolution_ledger::scrub_console_text(&p.predicted_outcome, secrets, redacted_cfg);
-    p.model_route = evolution_ledger::scrub_console_text(&p.model_route, secrets, redacted_cfg);
-    p.model_id = evolution_ledger::scrub_console_text(&p.model_id, secrets, redacted_cfg);
+    p.rationale = scrub_console_text(&p.rationale, secrets, redacted_cfg);
+    p.problem_tag = scrub_console_text(&p.problem_tag, secrets, redacted_cfg);
+    p.predicted_outcome = scrub_console_text(&p.predicted_outcome, secrets, redacted_cfg);
+    p.model_route = scrub_console_text(&p.model_route, secrets, redacted_cfg);
+    p.model_id = scrub_console_text(&p.model_id, secrets, redacted_cfg);
     if let Some(ref mut rej) = p.rejection_reason {
-        *rej = evolution_ledger::scrub_console_text(rej, secrets, redacted_cfg);
+        *rej = scrub_console_text(rej, secrets, redacted_cfg);
     }
     let gs = std::mem::replace(&mut p.gate_summary, Value::Null);
-    p.gate_summary = evolution_ledger::scrub_console_value(gs, secrets, redacted_cfg);
+    p.gate_summary = scrub_console_value(gs, secrets, redacted_cfg);
 }
 
 fn scrub_refusal_audit(
@@ -284,11 +196,11 @@ fn scrub_refusal_audit(
     secrets: &[String],
     redacted_cfg: &Value,
 ) {
-    a.kind = evolution_ledger::scrub_console_text(&a.kind, secrets, redacted_cfg);
-    a.target = evolution_ledger::scrub_console_text(&a.target, secrets, redacted_cfg);
-    a.reason = evolution_ledger::scrub_console_text(&a.reason, secrets, redacted_cfg);
-    a.model_route = evolution_ledger::scrub_console_text(&a.model_route, secrets, redacted_cfg);
-    a.model_id = evolution_ledger::scrub_console_text(&a.model_id, secrets, redacted_cfg);
+    a.kind = scrub_console_text(&a.kind, secrets, redacted_cfg);
+    a.target = scrub_console_text(&a.target, secrets, redacted_cfg);
+    a.reason = scrub_console_text(&a.reason, secrets, redacted_cfg);
+    a.model_route = scrub_console_text(&a.model_route, secrets, redacted_cfg);
+    a.model_id = scrub_console_text(&a.model_id, secrets, redacted_cfg);
 }
 
 fn scrub_active_digest_override(
@@ -296,83 +208,10 @@ fn scrub_active_digest_override(
     secrets: &[String],
     redacted_cfg: &Value,
 ) {
-    active.text = evolution_ledger::scrub_console_text(&active.text, secrets, redacted_cfg);
+    active.text = scrub_console_text(&active.text, secrets, redacted_cfg);
     if let Some(ref mut prev) = active.previous_text {
-        *prev = evolution_ledger::scrub_console_text(prev, secrets, redacted_cfg);
+        *prev = scrub_console_text(prev, secrets, redacted_cfg);
     }
-}
-
-fn reconcile_stuck_transitions(context: &RuntimeContext) -> Result<(), Failure> {
-    let doc = load_doc(context)?;
-    if !doc.proposals.iter().any(|p| {
-        matches!(
-            p.status,
-            ProposalStatus::Activating | ProposalStatus::RollingBack
-        )
-    }) {
-        return Ok(());
-    }
-    // Load config outside locks/playbooks.lock to preserve leaf lock ordering.
-    let cfg = context
-        .load_config()
-        .map_err(|e| fail(503, e.to_string()))?;
-    let now = now_ms();
-    mutate(context, |doc| {
-        let active_digest = doc.active_digest_prompt.clone();
-        for item in &mut doc.proposals {
-            match item.status {
-                ProposalStatus::Activating => {
-                    let committed = if item.target == "digest.prompt" {
-                        active_digest
-                            .as_ref()
-                            .is_some_and(|a| a.proposal_id == item.id && a.text == item.proposed_text)
-                    } else {
-                        crate::prompt_text::text(&cfg, &item.target) == item.proposed_text
-                            && item.proposed_text != item.baseline_text
-                    };
-                    if committed {
-                        item.status = ProposalStatus::Approved;
-                        if item.approved_at_ms.is_none() {
-                            item.approved_at_ms = Some(now);
-                        }
-                        if item.previous_text.is_none() {
-                            let prev = if item.target == "digest.prompt" {
-                                active_digest
-                                    .as_ref()
-                                    .and_then(|a| a.previous_text.clone())
-                                    .unwrap_or_else(|| crate::digest::DIGEST_PROMPT.to_string())
-                            } else {
-                                item.baseline_text.clone()
-                            };
-                            item.previous_text = Some(prev);
-                        }
-                    } else {
-                        item.status = ProposalStatus::Pending;
-                    }
-                }
-                ProposalStatus::RollingBack => {
-                    let committed = if item.target == "digest.prompt" {
-                        !active_digest
-                            .as_ref()
-                            .is_some_and(|a| a.proposal_id == item.id)
-                    } else {
-                        let expected_prev = item.previous_text.as_deref().unwrap_or("");
-                        crate::prompt_text::text(&cfg, &item.target) == expected_prev
-                    };
-                    if committed {
-                        item.status = ProposalStatus::RolledBack;
-                        if item.rolled_back_at_ms.is_none() {
-                            item.rolled_back_at_ms = Some(now);
-                        }
-                    } else {
-                        item.status = ProposalStatus::Approved;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    })
 }
 
 /// Returns `true` if `target` is in the explicit Tier 2 Playbook editable allowlist.
@@ -449,17 +288,14 @@ fn valid_digest_override_text(context: &RuntimeContext, text: &str) -> bool {
         return false;
     }
     let cfg = context.load_config_document().unwrap_or_else(|_| json!({}));
-    let secrets = evolution_ledger::collect_secrets(context, &cfg);
+    let secrets = collect_secrets(context, &cfg);
     !secrets.iter().any(|s| !s.is_empty() && text.contains(s.as_str()))
 }
 
 /// Resolves the active Checking digest system prompt: uses an owner-approved `digest.prompt`
-/// override from `data/playbooks.json` when present and valid, falling back to `digest::DIGEST_PROMPT`.
+/// override from `data/evolution.db` when present and valid, falling back to `digest::DIGEST_PROMPT`.
 pub(crate) fn active_digest_prompt(context: &RuntimeContext) -> String {
-    let Ok(doc) = load_doc(context) else {
-        return crate::digest::DIGEST_PROMPT.to_string();
-    };
-    let Some(override_entry) = doc.active_digest_prompt else {
+    let Ok(Some(override_entry)) = load_active_digest_prompt(context) else {
         return crate::digest::DIGEST_PROMPT.to_string();
     };
     if valid_digest_override_text(context, &override_entry.text) {
@@ -512,29 +348,21 @@ fn record_refusal_and_ledger(
     observed_outcome: &str,
     gate_summary: Option<Value>,
 ) {
-    if let Err((status, reason)) = mutate(context, |doc| {
-        let audit_num = doc.next_audit_id;
-        doc.next_audit_id = doc.next_audit_id.saturating_add(1);
-        doc.refusal_audit.push(RefusalAuditEntry {
-            id: format!("pa{audit_num}"),
-            created_at_ms: now_ms(),
+    let created_at_ms = now_ms();
+    if let Err((status, err)) = record_playbook_refusal_with_ledger(
+        context,
+        |id| RefusalAuditEntry {
+            id,
+            created_at_ms,
             kind: kind.to_string(),
             target: target.to_string(),
             reason: reason.to_string(),
             input_origin,
             model_route: model_route.to_string(),
             model_id: model_id.to_string(),
-        });
-        Ok(())
-    }) {
-        crate::safe_println!(
-            "[playbook] refusal audit write failed (status={status}): {reason}"
-        );
-    }
-    record_playbook_ledger(
-        context,
+        },
         NewLedgerEntry {
-            created_at_ms: None,
+            created_at_ms: Some(created_at_ms),
             round: None,
             tier: LedgerTier::Tier2Playbook,
             target_kind: target_kind.to_string(),
@@ -557,8 +385,11 @@ fn record_refusal_and_ledger(
             suggestion_id: None,
             gate_summary,
         },
-        "refusal",
-    );
+    ) {
+        crate::safe_println!(
+            "[playbook] refusal audit + ledger write failed (status={status}): {err}"
+        );
+    }
 }
 
 fn playbook_gate_summary_json(summary: &GateSummary, critic_evaluated: bool) -> Value {
@@ -631,15 +462,14 @@ pub(crate) fn list(
     target: Option<&str>,
     status: Option<&str>,
 ) -> Result<Value, Failure> {
-    reconcile_stuck_transitions(context)?;
-    let doc = load_doc(context)?;
-    let (secrets, redacted_cfg) = evolution_ledger::scrubbing_context(context);
+    let snapshot = load_playbook_snapshot(context)?;
+    let (secrets, redacted_cfg) = scrubbing_context(context);
     let target_filter = target.map(str::trim).filter(|s| !s.is_empty());
     let status_filter = status
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
-    let proposals: Vec<PlaybookProposal> = doc
+    let proposals: Vec<PlaybookProposal> = snapshot
         .proposals
         .iter()
         .rev()
@@ -655,7 +485,7 @@ pub(crate) fn list(
             p
         })
         .collect();
-    let refusal_audit: Vec<RefusalAuditEntry> = doc
+    let refusal_audit: Vec<RefusalAuditEntry> = snapshot
         .refusal_audit
         .iter()
         .rev()
@@ -666,7 +496,7 @@ pub(crate) fn list(
             a
         })
         .collect();
-    let active_digest_prompt = doc.active_digest_prompt.map(|mut active| {
+    let active_digest_prompt = snapshot.active_digest_prompt.map(|mut active| {
         scrub_active_digest_override(&mut active, &secrets, &redacted_cfg);
         active
     });
@@ -798,13 +628,13 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
     let mut final_proposed_text = provided_text.clone();
 
     if evaluate_with_model {
-        let secrets = evolution_ledger::collect_secrets(context, &cfg);
+        let secrets = collect_secrets(context, &cfg);
         let redacted_cfg = crate::model_view::with_blacklist(context, &cfg);
-        let ledger_context = evolution_ledger::render_bounded_prompt_context_with_redacted_cfg(
+        let ledger_context = crate::evolution_ledger::render_bounded_prompt_context_with_redacted_cfg(
             context,
             &redacted_cfg,
             target,
-            evolution_ledger::DEFAULT_PROMPT_CONTEXT_MAX_CHARS,
+            crate::evolution_ledger::DEFAULT_PROMPT_CONTEXT_MAX_CHARS,
         );
 
         let raw_input = format!(
@@ -813,9 +643,9 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
             provided_text.as_deref().unwrap_or("")
         );
         let outbound_system =
-            evolution_ledger::scrub_console_text(OFFLINE_SYSTEM_PROMPT, &secrets, &redacted_cfg);
+            scrub_console_text(OFFLINE_SYSTEM_PROMPT, &secrets, &redacted_cfg);
         let outbound_input =
-            evolution_ledger::scrub_console_text(&raw_input, &secrets, &redacted_cfg);
+            scrub_console_text(&raw_input, &secrets, &redacted_cfg);
 
         let offline = crate::harness::one_shot::playbook_offline_complete(
             context,
@@ -908,11 +738,34 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
             .rejection_reason
             .clone()
             .unwrap_or_else(|| "playbook regression gate rejected candidate".to_string());
-        let saved = mutate(context, |doc| {
-            let id_num = doc.next_id;
-            doc.next_id = doc.next_id.saturating_add(1);
-            let proposal = PlaybookProposal {
-                id: format!("pb{id_num}"),
+        let ledger_builder = (!gate_summary.deduplicated_rejection).then(|| {
+            let gs_val = gate_summary_val.clone();
+            let rej_reason_cl = rej_reason.clone();
+            move |saved: &PlaybookProposal| NewLedgerEntry {
+                created_at_ms: Some(created_at_ms),
+                round: None,
+                tier: LedgerTier::Tier2Playbook,
+                target_kind: saved.target_kind.clone(),
+                target_id: saved.target.clone(),
+                problem_tag: saved.problem_tag.clone(),
+                status: LedgerStatus::Rejected,
+                edit_summary: format!("{}: rejected by regression gate", saved.target),
+                edit_fingerprint: saved.edit_fingerprint.clone(),
+                rationale: saved.rationale.clone(),
+                predicted_outcome: saved.predicted_outcome.clone(),
+                observed_outcome: rej_reason_cl,
+                model_route: saved.model_route.clone(),
+                model_id: saved.model_id.clone(),
+                version_before: None,
+                version_after: None,
+                suggestion_id: Some(saved.id.clone()),
+                gate_summary: Some(gs_val),
+            }
+        });
+        let _saved = create_playbook_proposal_with_ledger(
+            context,
+            |id| PlaybookProposal {
+                id,
                 created_at_ms,
                 target: target.to_string(),
                 target_kind: target_kind_of(target).to_string(),
@@ -936,45 +789,17 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
                 rolled_back_at_ms: None,
                 setting_revision: None,
                 rollback_revision: None,
-            };
-            doc.proposals.push(proposal.clone());
-            Ok(proposal)
-        })?;
-        if !gate_summary.deduplicated_rejection {
-            record_playbook_ledger(
-                context,
-                NewLedgerEntry {
-                    created_at_ms: Some(created_at_ms),
-                    round: None,
-                    tier: LedgerTier::Tier2Playbook,
-                    target_kind: saved.target_kind.clone(),
-                    target_id: saved.target.clone(),
-                    problem_tag: saved.problem_tag.clone(),
-                    status: LedgerStatus::Rejected,
-                    edit_summary: format!("{}: rejected by regression gate", saved.target),
-                    edit_fingerprint: saved.edit_fingerprint.clone(),
-                    rationale: saved.rationale.clone(),
-                    predicted_outcome: saved.predicted_outcome.clone(),
-                    observed_outcome: rej_reason.clone(),
-                    model_route: saved.model_route.clone(),
-                    model_id: saved.model_id.clone(),
-                    version_before: None,
-                    version_after: None,
-                    suggestion_id: Some(saved.id.clone()),
-                    gate_summary: Some(gate_summary_val),
-                },
-                "propose-reject",
-            );
-        }
+            },
+            ledger_builder,
+        )?;
         return Err(fail(409, rej_reason));
     }
 
-    // 6. Store as `pending` (NEVER auto-applied; awaits explicit owner approval).
-    let saved = mutate(context, |doc| {
-        let id_num = doc.next_id;
-        doc.next_id = doc.next_id.saturating_add(1);
-        let proposal = PlaybookProposal {
-            id: format!("pb{id_num}"),
+    // 6. Store as `pending` + `Pending` ledger entry atomically (NEVER auto-applied; awaits explicit owner approval).
+    let saved = create_playbook_proposal_with_ledger(
+        context,
+        |id| PlaybookProposal {
+            id,
             created_at_ms,
             target: target.to_string(),
             target_kind: target_kind_of(target).to_string(),
@@ -998,14 +823,8 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
             rolled_back_at_ms: None,
             setting_revision: None,
             rollback_revision: None,
-        };
-        doc.proposals.push(proposal.clone());
-        Ok(proposal)
-    })?;
-
-    record_playbook_ledger(
-        context,
-        NewLedgerEntry {
+        },
+        Some(|saved: &PlaybookProposal| NewLedgerEntry {
             created_at_ms: Some(created_at_ms),
             round: None,
             tier: LedgerTier::Tier2Playbook,
@@ -1023,10 +842,9 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
             version_before: None,
             version_after: None,
             suggestion_id: Some(saved.id.clone()),
-            gate_summary: Some(gate_summary_val),
-        },
-        "propose",
-    );
+            gate_summary: Some(gate_summary_val.clone()),
+        }),
+    )?;
 
     Ok(json!({
         "ok": true,
@@ -1035,10 +853,9 @@ pub(crate) fn propose(context: &RuntimeContext, body: &Value) -> Result<Value, F
 }
 
 /// Explicitly approves and activates a pending Tier 2 Playbook proposal, snapshotting its
-/// previous text for one-step rollback and recording `Accepted` in `evolution_ledger`.
+/// previous text for one-step rollback and atomically recording `Accepted` in `evolution.db`.
 pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Failure> {
     let context = caller.context();
-    reconcile_stuck_transitions(context)?;
     let id = body
         .get("id")
         .and_then(Value::as_str)
@@ -1046,45 +863,18 @@ pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Fa
         .filter(|s| !s.is_empty())
         .ok_or_else(|| fail(400, "id is required"))?;
 
-    // Claim `Pending -> Activating` under the leaf lock, then drop it before any settings/ledger call.
-    let claimed = mutate(context, |doc| {
-        let item = doc
-            .proposals
-            .iter_mut()
-            .find(|p| p.id == id)
-            .ok_or_else(|| fail(404, "playbook proposal not found"))?;
-        if item.status != ProposalStatus::Pending {
-            return Err(fail(409, "playbook proposal is not pending"));
-        }
-        if is_tier3_target(&item.target) || !is_tier2_editable_target(&item.target) {
-            return Err(fail(403, "target is not eligible for Tier 2 activation"));
-        }
-        item.status = ProposalStatus::Activating;
-        Ok(item.clone())
-    })?;
+    let claimed = find_playbook_proposal(context, id)?
+        .ok_or_else(|| fail(404, "playbook proposal not found"))?;
+    if claimed.status != ProposalStatus::Pending {
+        return Err(fail(409, "playbook proposal is not pending"));
+    }
+    if is_tier3_target(&claimed.target) || !is_tier2_editable_target(&claimed.target) {
+        return Err(fail(403, "target is not eligible for Tier 2 activation"));
+    }
 
-    let revert_to_pending = || {
-        if let Err((status, reason)) = mutate(context, |doc| {
-            if let Some(item) = doc.proposals.iter_mut().find(|p| p.id == id) {
-                if item.status == ProposalStatus::Activating {
-                    item.status = ProposalStatus::Pending;
-                }
-            }
-            Ok(())
-        }) {
-            crate::safe_println!(
-                "[playbook] revert Activating->Pending failed (status={status}): {reason}"
-            );
-        }
-    };
-
-    let cfg = match context.load_config() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            revert_to_pending();
-            return Err(fail(503, e.to_string()));
-        }
-    };
+    let cfg = context
+        .load_config()
+        .map_err(|e| fail(503, e.to_string()))?;
     let gate_recheck = evaluate(
         context,
         &cfg,
@@ -1097,13 +887,9 @@ pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Fa
             critic_result: None,
         }),
     )
-    .map_err(|e| {
-        revert_to_pending();
-        fail(500, e)
-    })?
+    .map_err(|e| fail(500, e))?
     .summary;
     if !gate_recheck.layer1_failures.is_empty() || !gate_recheck.leakage_ok {
-        revert_to_pending();
         return Err(fail(
             409,
             gate_recheck
@@ -1114,32 +900,56 @@ pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Fa
 
     let approved_at = now_ms();
     let updated = if claimed.target == "digest.prompt" {
-        mutate(context, |doc| {
-            let prev = doc
-                .active_digest_prompt
-                .as_ref()
-                .map(|a| a.text.clone());
+        mutate_playbook_with_ledger(context, |tx| {
+            let mut item = load_playbook_proposal_tx(tx, id)?
+                .ok_or_else(|| fail(404, "playbook proposal not found"))?;
+            if item.status != ProposalStatus::Pending {
+                return Err(fail(409, "playbook proposal is not pending"));
+            }
+            let prev = load_active_digest_tx(tx)?.map(|a| a.text);
             let prev_snapshot = prev
                 .clone()
                 .unwrap_or_else(|| crate::digest::DIGEST_PROMPT.to_string());
-            doc.active_digest_prompt = Some(ActiveDigestOverride {
-                proposal_id: claimed.id.clone(),
-                text: claimed.proposed_text.clone(),
-                previous_text: prev,
-                activated_at_ms: approved_at,
-            });
-            let item = doc
-                .proposals
-                .iter_mut()
-                .find(|p| p.id == id)
-                .ok_or_else(|| fail(404, "playbook proposal not found"))?;
+            save_active_digest_tx(
+                tx,
+                Some(&ActiveDigestOverride {
+                    proposal_id: item.id.clone(),
+                    text: item.proposed_text.clone(),
+                    previous_text: prev,
+                    activated_at_ms: approved_at,
+                }),
+            )?;
             item.status = ProposalStatus::Approved;
             item.previous_text = Some(prev_snapshot);
             item.approved_at_ms = Some(approved_at);
-            Ok(item.clone())
+            save_playbook_proposal_tx(tx, &item)?;
+            insert_ledger_entry_in_tx(
+                tx,
+                NewLedgerEntry {
+                    created_at_ms: Some(approved_at),
+                    round: None,
+                    tier: LedgerTier::Tier2Playbook,
+                    target_kind: item.target_kind.clone(),
+                    target_id: item.target.clone(),
+                    problem_tag: item.problem_tag.clone(),
+                    status: LedgerStatus::Accepted,
+                    edit_summary: format!("approve {}", item.target),
+                    edit_fingerprint: item.edit_fingerprint.clone(),
+                    rationale: item.rationale.clone(),
+                    predicted_outcome: item.predicted_outcome.clone(),
+                    observed_outcome: "owner-approved-and-activated".to_string(),
+                    model_route: item.model_route.clone(),
+                    model_id: item.model_id.clone(),
+                    version_before: None,
+                    version_after: None,
+                    suggestion_id: Some(item.id.clone()),
+                    gate_summary: Some(item.gate_summary.clone()),
+                },
+            )?;
+            Ok(item)
         })?
     } else {
-        let apply_res = caller.with_authority(|authority| {
+        let applied_info = caller.with_authority(|authority| {
             crate::config_tx::commit_setting_write(context, authority, || {
                 let latest_cfg = context
                     .load_config()
@@ -1157,57 +967,67 @@ pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Fa
                     "revision": applied.revision,
                 }))
             })
-        });
-        let applied_info = match apply_res {
-            Ok(info) => info,
-            Err(err) => {
-                revert_to_pending();
-                return Err(err);
-            }
-        };
+        })?;
         let prev_text = applied_info["previousText"]
             .as_str()
             .unwrap_or("")
             .to_string();
         let revision = applied_info["revision"].as_i64();
-        mutate(context, |doc| {
-            let item = doc
-                .proposals
-                .iter_mut()
-                .find(|p| p.id == id)
+        let store_res = mutate_playbook_with_ledger(context, |tx| {
+            let mut item = load_playbook_proposal_tx(tx, id)?
                 .ok_or_else(|| fail(404, "playbook proposal not found"))?;
+            if item.status != ProposalStatus::Pending {
+                return Err(fail(409, "playbook proposal is not pending"));
+            }
             item.status = ProposalStatus::Approved;
-            item.previous_text = Some(prev_text);
+            item.previous_text = Some(prev_text.clone());
             item.approved_at_ms = Some(approved_at);
             item.setting_revision = revision;
-            Ok(item.clone())
-        })?
+            save_playbook_proposal_tx(tx, &item)?;
+            insert_ledger_entry_in_tx(
+                tx,
+                NewLedgerEntry {
+                    created_at_ms: Some(approved_at),
+                    round: None,
+                    tier: LedgerTier::Tier2Playbook,
+                    target_kind: item.target_kind.clone(),
+                    target_id: item.target.clone(),
+                    problem_tag: item.problem_tag.clone(),
+                    status: LedgerStatus::Accepted,
+                    edit_summary: format!("approve {}", item.target),
+                    edit_fingerprint: item.edit_fingerprint.clone(),
+                    rationale: item.rationale.clone(),
+                    predicted_outcome: item.predicted_outcome.clone(),
+                    observed_outcome: "owner-approved-and-activated".to_string(),
+                    model_route: item.model_route.clone(),
+                    model_id: item.model_id.clone(),
+                    version_before: None,
+                    version_after: item.setting_revision.map(|r| r.max(0) as u64),
+                    suggestion_id: Some(item.id.clone()),
+                    gate_summary: Some(item.gate_summary.clone()),
+                },
+            )?;
+            Ok(item)
+        });
+        match store_res {
+            Ok(item) => item,
+            Err(err) => {
+                let _ = caller.with_authority(|authority| {
+                    crate::config_tx::commit_setting_write(context, authority, || {
+                        crate::settings::apply(
+                            context,
+                            &claimed.target,
+                            &json!(prev_text),
+                            "administrator",
+                            "console",
+                        )
+                        .map(|_| json!({}))
+                    })
+                });
+                return Err(err);
+            }
+        }
     };
-
-    record_playbook_ledger(
-        context,
-        NewLedgerEntry {
-            created_at_ms: Some(approved_at),
-            round: None,
-            tier: LedgerTier::Tier2Playbook,
-            target_kind: updated.target_kind.clone(),
-            target_id: updated.target.clone(),
-            problem_tag: updated.problem_tag.clone(),
-            status: LedgerStatus::Accepted,
-            edit_summary: format!("approve {}", updated.target),
-            edit_fingerprint: updated.edit_fingerprint.clone(),
-            rationale: updated.rationale.clone(),
-            predicted_outcome: updated.predicted_outcome.clone(),
-            observed_outcome: "owner-approved-and-activated".to_string(),
-            model_route: updated.model_route.clone(),
-            model_id: updated.model_id.clone(),
-            version_before: None,
-            version_after: updated.setting_revision.map(|r| r.max(0) as u64),
-            suggestion_id: Some(updated.id.clone()),
-            gate_summary: Some(updated.gate_summary.clone()),
-        },
-        "approve",
-    );
 
     Ok(json!({
         "ok": true,
@@ -1215,7 +1035,7 @@ pub(crate) fn approve(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Fa
     }))
 }
 
-/// Explicitly rejects a pending Tier 2 Playbook proposal and records `Rejected` in `evolution_ledger`.
+/// Explicitly rejects a pending Tier 2 Playbook proposal and atomically records `Rejected` in `evolution.db`.
 pub(crate) fn reject(context: &RuntimeContext, body: &Value) -> Result<Value, Failure> {
     let id = body
         .get("id")
@@ -1232,11 +1052,8 @@ pub(crate) fn reject(context: &RuntimeContext, body: &Value) -> Result<Value, Fa
         .to_string();
     let rejected_at = now_ms();
 
-    let updated = mutate(context, |doc| {
-        let item = doc
-            .proposals
-            .iter_mut()
-            .find(|p| p.id == id)
+    let updated = mutate_playbook_with_ledger(context, |tx| {
+        let mut item = load_playbook_proposal_tx(tx, id)?
             .ok_or_else(|| fail(404, "playbook proposal not found"))?;
         if item.status != ProposalStatus::Pending {
             return Err(fail(409, "playbook proposal is not pending"));
@@ -1244,33 +1061,32 @@ pub(crate) fn reject(context: &RuntimeContext, body: &Value) -> Result<Value, Fa
         item.status = ProposalStatus::Rejected;
         item.rejection_reason = Some(reason.clone());
         item.rejected_at_ms = Some(rejected_at);
-        Ok(item.clone())
+        save_playbook_proposal_tx(tx, &item)?;
+        insert_ledger_entry_in_tx(
+            tx,
+            NewLedgerEntry {
+                created_at_ms: Some(rejected_at),
+                round: None,
+                tier: LedgerTier::Tier2Playbook,
+                target_kind: item.target_kind.clone(),
+                target_id: item.target.clone(),
+                problem_tag: item.problem_tag.clone(),
+                status: LedgerStatus::Rejected,
+                edit_summary: format!("reject {}", item.target),
+                edit_fingerprint: item.edit_fingerprint.clone(),
+                rationale: item.rationale.clone(),
+                predicted_outcome: item.predicted_outcome.clone(),
+                observed_outcome: format!("owner-rejected: {reason}"),
+                model_route: item.model_route.clone(),
+                model_id: item.model_id.clone(),
+                version_before: None,
+                version_after: None,
+                suggestion_id: Some(item.id.clone()),
+                gate_summary: Some(item.gate_summary.clone()),
+            },
+        )?;
+        Ok(item)
     })?;
-
-    record_playbook_ledger(
-        context,
-        NewLedgerEntry {
-            created_at_ms: Some(rejected_at),
-            round: None,
-            tier: LedgerTier::Tier2Playbook,
-            target_kind: updated.target_kind.clone(),
-            target_id: updated.target.clone(),
-            problem_tag: updated.problem_tag.clone(),
-            status: LedgerStatus::Rejected,
-            edit_summary: format!("reject {}", updated.target),
-            edit_fingerprint: updated.edit_fingerprint.clone(),
-            rationale: updated.rationale.clone(),
-            predicted_outcome: updated.predicted_outcome.clone(),
-            observed_outcome: format!("owner-rejected: {reason}"),
-            model_route: updated.model_route.clone(),
-            model_id: updated.model_id.clone(),
-            version_before: None,
-            version_after: None,
-            suggestion_id: Some(updated.id.clone()),
-            gate_summary: Some(updated.gate_summary.clone()),
-        },
-        "reject",
-    );
 
     Ok(json!({
         "ok": true,
@@ -1279,10 +1095,9 @@ pub(crate) fn reject(context: &RuntimeContext, body: &Value) -> Result<Value, Fa
 }
 
 /// Rolls back an approved Tier 2 Playbook proposal in one step, restoring the snapshotted prior
-/// text and recording `Reverted` in `evolution_ledger`.
+/// text and atomically recording `Reverted` in `evolution.db`.
 pub(crate) fn rollback(caller: AdminCaller<'_>, body: &Value) -> Result<Value, Failure> {
     let context = caller.context();
-    reconcile_stuck_transitions(context)?;
     let id = body
         .get("id")
         .and_then(Value::as_str)
@@ -1297,73 +1112,77 @@ pub(crate) fn rollback(caller: AdminCaller<'_>, body: &Value) -> Result<Value, F
         .unwrap_or("rolled back by owner")
         .to_string();
 
-    let claimed = mutate(context, |doc| {
-        let item = doc
-            .proposals
-            .iter_mut()
-            .find(|p| p.id == id)
-            .ok_or_else(|| fail(404, "playbook proposal not found"))?;
-        if item.status != ProposalStatus::Approved {
-            return Err(fail(409, "playbook proposal is not in an approved state"));
-        }
-        item.status = ProposalStatus::RollingBack;
-        Ok(item.clone())
-    })?;
-
-    let revert_to_approved = || {
-        if let Err((status, reason)) = mutate(context, |doc| {
-            if let Some(item) = doc.proposals.iter_mut().find(|p| p.id == id) {
-                if item.status == ProposalStatus::RollingBack {
-                    item.status = ProposalStatus::Approved;
-                }
-            }
-            Ok(())
-        }) {
-            crate::safe_println!(
-                "[playbook] revert RollingBack->Approved failed (status={status}): {reason}"
-            );
-        }
-    };
+    let claimed = find_playbook_proposal(context, id)?
+        .ok_or_else(|| fail(404, "playbook proposal not found"))?;
+    if claimed.status != ProposalStatus::Approved {
+        return Err(fail(409, "playbook proposal is not in an approved state"));
+    }
 
     let rolled_back_at = now_ms();
     let updated = if claimed.target == "digest.prompt" {
-        mutate(context, |doc| {
-            let restore_target = doc
-                .active_digest_prompt
+        mutate_playbook_with_ledger(context, |tx| {
+            let mut item = load_playbook_proposal_tx(tx, id)?
+                .ok_or_else(|| fail(404, "playbook proposal not found"))?;
+            if item.status != ProposalStatus::Approved {
+                return Err(fail(409, "playbook proposal is not in an approved state"));
+            }
+            let current_active = load_active_digest_tx(tx)?;
+            let restore_target = current_active
                 .as_ref()
-                .filter(|active| active.proposal_id == claimed.id)
+                .filter(|active| active.proposal_id == item.id)
                 .and_then(|active| active.previous_text.clone());
             match restore_target {
                 Some(prev_override) => {
-                    doc.active_digest_prompt = Some(ActiveDigestOverride {
-                        proposal_id: format!("rollback:{}", claimed.id),
-                        text: prev_override,
-                        previous_text: None,
-                        activated_at_ms: rolled_back_at,
-                    });
+                    save_active_digest_tx(
+                        tx,
+                        Some(&ActiveDigestOverride {
+                            proposal_id: format!("rollback:{}", item.id),
+                            text: prev_override,
+                            previous_text: None,
+                            activated_at_ms: rolled_back_at,
+                        }),
+                    )?;
                 }
                 None => {
-                    if doc
-                        .active_digest_prompt
+                    if current_active
                         .as_ref()
-                        .is_some_and(|active| active.proposal_id == claimed.id)
+                        .is_some_and(|active| active.proposal_id == item.id)
                     {
-                        doc.active_digest_prompt = None;
+                        save_active_digest_tx(tx, None)?;
                     }
                 }
             }
-            let item = doc
-                .proposals
-                .iter_mut()
-                .find(|p| p.id == id)
-                .ok_or_else(|| fail(404, "playbook proposal not found"))?;
             item.status = ProposalStatus::RolledBack;
             item.rolled_back_at_ms = Some(rolled_back_at);
-            Ok(item.clone())
+            save_playbook_proposal_tx(tx, &item)?;
+            insert_ledger_entry_in_tx(
+                tx,
+                NewLedgerEntry {
+                    created_at_ms: Some(rolled_back_at),
+                    round: None,
+                    tier: LedgerTier::Tier2Playbook,
+                    target_kind: item.target_kind.clone(),
+                    target_id: item.target.clone(),
+                    problem_tag: item.problem_tag.clone(),
+                    status: LedgerStatus::Reverted,
+                    edit_summary: format!("rollback {}", item.target),
+                    edit_fingerprint: item.edit_fingerprint.clone(),
+                    rationale: item.rationale.clone(),
+                    predicted_outcome: item.predicted_outcome.clone(),
+                    observed_outcome: format!("owner-rolled-back: {reason}"),
+                    model_route: item.model_route.clone(),
+                    model_id: item.model_id.clone(),
+                    version_before: item.setting_revision.map(|r| r.max(0) as u64),
+                    version_after: item.rollback_revision.map(|r| r.max(0) as u64),
+                    suggestion_id: Some(item.id.clone()),
+                    gate_summary: Some(item.gate_summary.clone()),
+                },
+            )?;
+            Ok(item)
         })?
     } else {
         let prev_text = claimed.previous_text.clone().unwrap_or_default();
-        let apply_res = caller.with_authority(|authority| {
+        let applied_info = caller.with_authority(|authority| {
             crate::config_tx::commit_setting_write(context, authority, || {
                 let applied = crate::settings::apply(
                     context,
@@ -1374,52 +1193,62 @@ pub(crate) fn rollback(caller: AdminCaller<'_>, body: &Value) -> Result<Value, F
                 )?;
                 Ok(json!({ "revision": applied.revision }))
             })
-        });
-        let applied_info = match apply_res {
-            Ok(info) => info,
-            Err(err) => {
-                revert_to_approved();
-                return Err(err);
-            }
-        };
+        })?;
         let revision = applied_info["revision"].as_i64();
-        mutate(context, |doc| {
-            let item = doc
-                .proposals
-                .iter_mut()
-                .find(|p| p.id == id)
+        let store_res = mutate_playbook_with_ledger(context, |tx| {
+            let mut item = load_playbook_proposal_tx(tx, id)?
                 .ok_or_else(|| fail(404, "playbook proposal not found"))?;
+            if item.status != ProposalStatus::Approved {
+                return Err(fail(409, "playbook proposal is not in an approved state"));
+            }
             item.status = ProposalStatus::RolledBack;
             item.rolled_back_at_ms = Some(rolled_back_at);
             item.rollback_revision = revision;
-            Ok(item.clone())
-        })?
+            save_playbook_proposal_tx(tx, &item)?;
+            insert_ledger_entry_in_tx(
+                tx,
+                NewLedgerEntry {
+                    created_at_ms: Some(rolled_back_at),
+                    round: None,
+                    tier: LedgerTier::Tier2Playbook,
+                    target_kind: item.target_kind.clone(),
+                    target_id: item.target.clone(),
+                    problem_tag: item.problem_tag.clone(),
+                    status: LedgerStatus::Reverted,
+                    edit_summary: format!("rollback {}", item.target),
+                    edit_fingerprint: item.edit_fingerprint.clone(),
+                    rationale: item.rationale.clone(),
+                    predicted_outcome: item.predicted_outcome.clone(),
+                    observed_outcome: format!("owner-rolled-back: {reason}"),
+                    model_route: item.model_route.clone(),
+                    model_id: item.model_id.clone(),
+                    version_before: item.setting_revision.map(|r| r.max(0) as u64),
+                    version_after: item.rollback_revision.map(|r| r.max(0) as u64),
+                    suggestion_id: Some(item.id.clone()),
+                    gate_summary: Some(item.gate_summary.clone()),
+                },
+            )?;
+            Ok(item)
+        });
+        match store_res {
+            Ok(item) => item,
+            Err(err) => {
+                let _ = caller.with_authority(|authority| {
+                    crate::config_tx::commit_setting_write(context, authority, || {
+                        crate::settings::apply(
+                            context,
+                            &claimed.target,
+                            &json!(claimed.proposed_text),
+                            "administrator",
+                            "console",
+                        )
+                        .map(|_| json!({}))
+                    })
+                });
+                return Err(err);
+            }
+        }
     };
-
-    record_playbook_ledger(
-        context,
-        NewLedgerEntry {
-            created_at_ms: Some(rolled_back_at),
-            round: None,
-            tier: LedgerTier::Tier2Playbook,
-            target_kind: updated.target_kind.clone(),
-            target_id: updated.target.clone(),
-            problem_tag: updated.problem_tag.clone(),
-            status: LedgerStatus::Reverted,
-            edit_summary: format!("rollback {}", updated.target),
-            edit_fingerprint: updated.edit_fingerprint.clone(),
-            rationale: updated.rationale.clone(),
-            predicted_outcome: updated.predicted_outcome.clone(),
-            observed_outcome: format!("owner-rolled-back: {reason}"),
-            model_route: updated.model_route.clone(),
-            model_id: updated.model_id.clone(),
-            version_before: updated.setting_revision.map(|r| r.max(0) as u64),
-            version_after: updated.rollback_revision.map(|r| r.max(0) as u64),
-            suggestion_id: Some(updated.id.clone()),
-            gate_summary: Some(updated.gate_summary.clone()),
-        },
-        "rollback",
-    );
 
     Ok(json!({
         "ok": true,
@@ -1932,45 +1761,14 @@ mod tests {
         assert_eq!(no_critic["proposal"]["gateSummary"]["criticEvaluated"], false);
         assert!(no_critic["proposal"]["gateSummary"]["modelL2Passed"].is_null());
 
-        // 5. Stuck `Activating` / `RollingBack` proposals reconcile on load/list.
+        // 5. Approve + rollback commit atomically to evolution.db alongside ledger entries.
         let id_no_critic = no_critic["proposal"]["id"].as_str().unwrap().to_string();
         let caller = AdminCaller::new(&fix.context);
         let approved = approve(caller, &json!({"id": id_no_critic})).unwrap();
         assert_eq!(approved["proposal"]["status"], "approved");
-
-        // Simulate crash during RollingBack after setting was already restored to "".
-        caller
-            .with_authority(|authority| {
-                crate::config_tx::commit_setting_write(&fix.context, authority, || {
-                    crate::settings::apply(
-                        &fix.context,
-                        "prompt.notAClerk",
-                        &json!(""),
-                        "administrator",
-                        "console",
-                    )
-                    .map(|_| json!({}))
-                })
-            })
-            .unwrap();
-        mutate(&fix.context, |doc| {
-            let item = doc
-                .proposals
-                .iter_mut()
-                .find(|p| p.id == id_no_critic)
-                .unwrap();
-            item.status = ProposalStatus::RollingBack;
-            Ok(())
-        })
-        .unwrap();
-        let after_reconcile = list(&fix.context, None, None).unwrap();
-        let rec = after_reconcile["proposals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["id"] == id_no_critic)
-            .unwrap();
-        assert_eq!(rec["status"], "rolled_back");
+        let rb = rollback(caller, &json!({"id": id_no_critic, "reason": "atomic test"})).unwrap();
+        assert_eq!(rb["proposal"]["status"], "rolled_back");
+        assert!(fix.root.join("data/evolution.db").exists());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Status: accepted
 
-New companion features store operational state in SQLite (WAL, `synchronous=FULL`) rather than introducing new JSON/JSONL files and cross-process lockfiles, and once DSH is retired (ADR 0006), durable turn lifecycle state consolidates into `data/conversations.db`. Shared cross-cutting primitives (`guarded_fs`, `social_state`, `console_auth`, `config_transaction`, `safe_http`, `loopback_http`, `wake_snapshot`, `reply_timing`) own their seams below the HTTP console and dependency supervision modules rather than routing non-HTTP runtime callers through `console` or upward into supervisor modules.
+New companion features store operational state in SQLite (WAL, `synchronous=FULL`) rather than introducing new JSON/JSONL files and cross-process lockfiles, and once DSH is retired (ADR 0006), durable turn lifecycle state consolidates into `data/conversations.db`. Track 11 evolution and eval stores (`ledger_entries`, `playbook_proposals`, `refusal_audit`, `persona_suggestions`, `hand_skills`, `eval_ab_sessions`) consolidate in `data/evolution.db` (`evolution_store.rs`) under atomic multi-table SQLite transactions, while `model_view` owns console/eval secret and blacklist redaction. Shared cross-cutting primitives (`guarded_fs`, `social_state`, `console_auth`, `config_transaction`, `safe_http`, `loopback_http`, `wake_snapshot`, `reply_timing`, `model_view`) own their seams below the HTTP console and dependency supervision modules rather than routing non-HTTP runtime callers through `console` or upward into supervisor modules.
 
 ## Considered Options
 
