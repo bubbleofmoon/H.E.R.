@@ -8,7 +8,7 @@ fn reply_quiet_batch_is_atomic_and_validates_reset_and_undo() {
     let (status, reply) = page(json!({"reply": {"quietMinMs": 30_000, "quietMedianMs": 30_000, "quietMaxMs": 30_000}}));
     assert_eq!(status, 200, "{reply}");
     let cfg = context.load_config().unwrap();
-    let window = reply_timing::QuietWindow::configured(&cfg, false);
+    let window = crate::reply_timing::QuietWindow::configured(&cfg, false);
     assert_eq!((window.min, window.median, window.max), (30_000, 30_000, 30_000), "the next send reads all three values");
     let before = stored_config(&root);
     let rows = audit_rows(&root);
@@ -26,7 +26,7 @@ fn reply_quiet_batch_is_atomic_and_validates_reset_and_undo() {
     }
     let (status, reply) = page(json!({"reply": {"urgentQuietMinMs": 1, "urgentQuietMedianMs": 1, "urgentQuietMaxMs": 1}}));
     assert_eq!(status, 200, "{reply}");
-    let urgent = reply_timing::QuietWindow::configured(&context.load_config().unwrap(), true);
+    let urgent = crate::reply_timing::QuietWindow::configured(&context.load_config().unwrap(), true);
     assert_eq!((urgent.min, urgent.median, urgent.max), (1, 1, 1), "the urgent hold is live");
 }
 
@@ -279,8 +279,8 @@ fn send_settings_feed_the_next_quota_reservation_and_automatic_gap() {
     let now = now_ms();
     reserve_send_quota(&context, &cfg, key, 1, now, &epoch).unwrap();
     assert_eq!(reserve_send_quota(&context, &cfg, key, 1, now, &epoch).unwrap_err().0, 429, "the next reservation uses the stored minute limit");
-    assert_eq!(agent::automatic_gap(&cfg, 0.5, 0.75), 5467, "automatic gaps use the stored long range");
-    assert_eq!(agent::first_typing_delay(&cfg, "😂"), 4813, "the next typing budget counts UTF-16 units");
+    assert_eq!(crate::reply_timing::automatic_gap(&cfg, 0.5, 0.75), 5467, "automatic gaps use the stored long range");
+    assert_eq!(crate::reply_timing::first_typing_delay(&cfg, "😂"), 4813, "the next typing budget counts UTF-16 units");
     let reply = chat(&context, "settings-set", json!({"settingKey": "sendDelayMs", "value": 543})).unwrap();
     assert_eq!(reply["value"], 543);
     assert_eq!(crate::chat::send_delay_ms(&context.load_config().unwrap()), 543);

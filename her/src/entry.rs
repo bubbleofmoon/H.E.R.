@@ -37,6 +37,8 @@ mod regression_gate;
 mod faithfulness_eval;
 mod faithfulness;
 mod wake_words;
+mod wake_snapshot;
+mod reply_timing;
 mod activity;
 mod feedback;
 mod wake;

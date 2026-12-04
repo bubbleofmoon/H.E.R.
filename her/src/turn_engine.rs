@@ -512,6 +512,7 @@ pub(crate) struct TurnEngine {
     live: bool,
     secrets: Vec<String>,
     owner_interactions: Option<Arc<crate::harness::interactions::Mailbox>>,
+    use_preview_wake_snapshot: bool,
     #[cfg(test)]
     scripted: Option<Script>,
     #[cfg(test)]
@@ -560,6 +561,7 @@ impl TurnEngine {
             live,
             secrets,
             owner_interactions: None,
+            use_preview_wake_snapshot: false,
             #[cfg(test)]
             scripted: None,
             #[cfg(test)]
@@ -578,6 +580,11 @@ impl TurnEngine {
         owner_interactions: Option<Arc<crate::harness::interactions::Mailbox>>,
     ) -> Self {
         self.owner_interactions = owner_interactions;
+        self
+    }
+
+    pub(crate) fn with_preview_wake_snapshot(mut self) -> Self {
+        self.use_preview_wake_snapshot = true;
         self
     }
 
@@ -2198,10 +2205,23 @@ impl TurnEngine {
                     .lines()
                     .find(|line| line.starts_with("【你的身份】"))
                     .map(str::to_string);
+                let use_preview_snapshot = self.use_preview_wake_snapshot;
                 let (wake, record) = tokio::task::spawn_blocking(move || {
-                    let snapshot = crate::briefing::ConsoleHttpWakeSnapshot {
-                        context: &context,
-                        cfg: &config,
+                    let http_snapshot;
+                    let preview_snapshot;
+                    let snapshot: &dyn crate::briefing::WakeSnapshot = if use_preview_snapshot {
+                        preview_snapshot = crate::briefing::PreviewWakeSnapshot {
+                            context: &context,
+                            cfg: &config,
+                            conversation: None,
+                        };
+                        &preview_snapshot
+                    } else {
+                        http_snapshot = crate::briefing::ConsoleHttpWakeSnapshot {
+                            context: &context,
+                            cfg: &config,
+                        };
+                        &http_snapshot
                     };
                     let wake = crate::briefing::assemble_wake(
                         &crate::briefing::WakeRequest {
@@ -2216,7 +2236,7 @@ impl TurnEngine {
                             reason: &reason,
                             prebuilt: &prebuilt,
                             include_token: false,
-                            snapshot: &snapshot,
+                            snapshot,
                             memory_store: Some(&wake_store),
                         },
                         &mut record,

@@ -7,9 +7,10 @@
 //!   · 响应必须带 `no-store`，否则管理台改完配置刷新看不到新值
 
 use crate::console_auth::{credential_digest, credential_eq};
-use crate::conversation_state::{Conversation, ConversationState, SocialDocument};
+use crate::conversation_state::{js_safe_integer, Conversation, ConversationState, SocialDocument};
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 use crate::settings::tool_enabled;
+use crate::wake_snapshot::read_through_seq;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -22,12 +23,9 @@ const DEFAULT_PORT: u16 = 3101;
 #[path = "console_agent.rs"]
 mod agent;
 #[path = "console_reply.rs"]
-mod reply_timing;
+mod console_reply;
 #[path = "console_send_guard.rs"]
 mod repeat_guard;
-pub(crate) use agent::build_wake_snapshot_conv;
-pub(crate) use agent::first_typing_delay;
-pub(crate) use reply_timing::{sample_quiet_window_ms, QuietWindow, TimingRandom};
 #[path = "console_feedback.rs"]
 mod feedback_routes;
 #[path = "console_voice.rs"]
@@ -1089,7 +1087,10 @@ fn handle_prompt_for(
     // The copied config sections pass the settings redaction: a secret in them reads as the marker.
     let recommended = redact_setting("socialV2", recommended);
 
-    let reply_window = reply_timing::QuietWindow::configured(cfg, reply_timing::urgent(cfg, key, &st));
+    let reply_window = crate::reply_timing::QuietWindow::configured(
+        cfg,
+        crate::reply_timing::urgent(cfg, key, &st),
+    );
 
     let slang_entries = crate::slang::load_entries_for_runtime(context);
     let slang_max = cfg.get("slang").and_then(|v| v.get("injectMax"));
@@ -1167,72 +1168,6 @@ fn now_iso() -> String {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     crate::local_time::iso_utc(ms)
-}
-
-/// 已读到哪一条（对应 JS 的 `readThroughSeqV2`）。
-///
-/// 这不是「最后一个未读 seq」那么简单。规则是：从上次水位往后推，**下一格必须是
-/// 可达的**才算读到 —— 可达 = 模型看过（`modelSeenSeqs`）或者这条已经被
-/// unread 缓冲挤掉（`seq < 最低在缓冲里的 seq` 且 `<= lastUnreadSeq`）。
-///
-/// 为什么要这么绕：如果只按「最后未读」推进，中间那条还没给模型看过的消息会被
-/// 直接跳过、永远读不到。把跳过范围限制在「确实已不在缓冲里」的区间，
-/// 才不会越过还在排队的消息。
-fn read_through_seq(st: &Value) -> i64 {
-    use std::collections::HashSet;
-    const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-    let seen: HashSet<i64> = st
-        .get("modelSeenSeqs")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_i64().or_else(|| js_safe_integer(x)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let unread: Vec<i64> = Conversation::from_value(st)
-        .map(|conv| {
-            conv.unread()
-                .iter()
-                .filter_map(|m| m.safe_seq())
-                .filter(|s| *s > 0 && *s <= MAX_SAFE_INTEGER)
-                .collect()
-        })
-        .unwrap_or_default();
-    let lowest_buffered = unread.iter().copied().min().unwrap_or(i64::MAX);
-    let last_unread = st
-        .get("lastUnreadSeq")
-        .and_then(js_safe_integer)
-        .unwrap_or(0);
-    let mut through = st
-        .get("lastReadThroughSeq")
-        .and_then(js_safe_integer)
-        .unwrap_or(0);
-    let reachable =
-        |seq: i64| seen.contains(&seq) || (seq < lowest_buffered && seq <= last_unread);
-    while through < last_unread && reachable(through + 1) {
-        through += 1;
-    }
-    through
-}
-
-fn js_safe_integer(value: &Value) -> Option<i64> {
-    const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-    if let Some(integer) = value.as_i64() {
-        return (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER)
-            .contains(&integer)
-            .then_some(integer);
-    }
-    if let Some(integer) = value.as_u64() {
-        return (integer <= MAX_SAFE_INTEGER as u64).then_some(integer as i64);
-    }
-    value.as_f64().and_then(|number| {
-        (number.is_finite()
-            && number.fract() == 0.0
-            && number >= -(MAX_SAFE_INTEGER as f64)
-            && number <= MAX_SAFE_INTEGER as f64)
-            .then_some(number as i64)
-    })
 }
 
 /// `/api/socialV2/unread?key=&limit=&afterSeq=`：未读消息。
@@ -6533,7 +6468,7 @@ fn run_send_items(
                 report.stop = Some(stop);
             }
             if report.stop.is_none() {
-                match reply_timing::hold(context,cfg,ob,key,kind,id_s,epoch,policy,tool_flag,&item.text,&baseline,previous_sent) {
+                match console_reply::hold(context,cfg,ob,key,kind,id_s,epoch,policy,tool_flag,&item.text,&baseline,previous_sent) {
                     Ok(Some(packet)) => {
                         report.revision = Some(packet);
                         report.stop = Some((409,"对方又说了… 待发内容已取消，请修改或重新发送".into()));
@@ -6771,7 +6706,7 @@ fn resume_send_batch(
         revision["batchId"] = json!(batch_id);
         revision["sent"] = json!(newly_sent.len());
         revision["progress"] = out;
-        reply_timing::publish_revision(context, key, &epoch, &mut revision)?;
+        console_reply::publish_revision(context, key, &epoch, &mut revision)?;
         return Ok((200,revision));
     }
     out["ok"] = json!(full);

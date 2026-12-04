@@ -424,19 +424,19 @@ mod hf119 {
         }
         test_clock::install(HF94_T0, |_| {});
         let _clock = Hf94Clock;
-        reply_timing::TEST_SEED.with(|s| s.set(Some(119)));
+        console_reply::TEST_SEED.with(|s| s.set(Some(119)));
         send(&context, &cfg, HF94_KEY, &["🙂"]);
         let first = now_ms() - HF94_T0;
         assert!(
             (500..=1100).contains(&first),
             "1200 ms UTF-16 budget * [0.75,1.25] minus 400 thinking = [500,1100], got {first}"
         );
-        reply_timing::TEST_SEED.with(|s| s.set(Some(119)));
+        console_reply::TEST_SEED.with(|s| s.set(Some(119)));
         test_clock::set(HF94_T0 + 10000);
         // A later response counts time spent thinking since the previous successful send.
         send(&context, &cfg, HF94_KEY, &["🙂"]);
         assert_eq!(now_ms(), HF94_T0 + 10000);
-        reply_timing::TEST_SEED.with(|s| s.set(None));
+        console_reply::TEST_SEED.with(|s| s.set(None));
         assert_eq!(gateway.join().unwrap().len(), 2);
     }
 
@@ -845,10 +845,10 @@ mod hf119 {
         struct SeedReset(Option<u64>);
         impl Drop for SeedReset {
             fn drop(&mut self) {
-                reply_timing::TEST_SEED.with(|s| s.set(self.0));
+                console_reply::TEST_SEED.with(|s| s.set(self.0));
             }
         }
-        let _seed = SeedReset(reply_timing::TEST_SEED.with(|s| s.replace(Some(9))));
+        let _seed = SeedReset(console_reply::TEST_SEED.with(|s| s.replace(Some(9))));
         let (_, out) = send(&context, &cfg, HF94_KEY, &["first", "second"]);
         assert_eq!(out["sent"], 2, "{out}");
         // An explicit zero per-character delay leaves both nominal budgets at 2000 ms.
@@ -897,7 +897,7 @@ mod hf119 {
 
     #[test]
     fn hf119_seeded_distributions_and_invalid_overrides() {
-        use reply_timing::{QuietWindow, TimingRandom};
+        use crate::reply_timing::{QuietWindow, TimingRandom};
         let defaults = QuietWindow {
             median: 10000,
             min: 4000,

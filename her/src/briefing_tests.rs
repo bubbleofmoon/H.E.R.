@@ -507,7 +507,7 @@ fn preview_wake_shares_delta_fallback_alert_and_recall_rules_without_receipts_or
     assert!(preview.text.contains("deepseek-v4.1-flash 【已隐藏】"));
     assert_eq!(hits(), 0, "preview must never count recall hits");
     assert_eq!(
-        agent::receipts_for(&context, KEY, &context.read_social_state().unwrap()["conversations"][KEY]),
+        crate::wake_snapshot::receipts_for(&context, KEY, &context.read_social_state().unwrap()["conversations"][KEY]),
         Vec::<i64>::new(),
         "preview must never grant snapshot receipts"
     );
