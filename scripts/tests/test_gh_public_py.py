@@ -297,12 +297,12 @@ class ResolveGhCommandTests(unittest.TestCase):
         bash_dir = str(Path(BASH).parent)
         path_env = os.pathsep.join([str(first), str(later), bash_dir])
 
-        sh_cmd = mod.resolve_gh_command("sh", path_env)
+        sh_cmd = mod.resolve_gh_command(mod.LAUNCHERS["sh"], path_env)
         self.assertIsNotNone(sh_cmd)
         self.assertEqual(len(sh_cmd), 2)
         self.assertEqual(Path(sh_cmd[1]), first / "gh")
 
-        ps1_cmd = mod.resolve_gh_command("ps1", path_env)
+        ps1_cmd = mod.resolve_gh_command(mod.LAUNCHERS["ps1"], path_env)
         self.assertEqual(ps1_cmd, [str(first / "gh.cmd")])
 
     @unittest.skipUnless(os.name != "nt", "POSIX path check")
@@ -315,7 +315,7 @@ class ResolveGhCommandTests(unittest.TestCase):
         fake = bin_dir / "gh"
         fake.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
         fake.chmod(0o755)
-        self.assertEqual(mod.resolve_gh_command("sh", str(bin_dir)), [str(fake)])
+        self.assertEqual(mod.resolve_gh_command(mod.LAUNCHERS["sh"], str(bin_dir)), [str(fake)])
 
 
 class LauncherAndEndToEndTests(unittest.TestCase):

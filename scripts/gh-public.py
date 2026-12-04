@@ -35,17 +35,16 @@ class Refusal(Exception):
 class LauncherSpec:
     """Entrypoint mode controlling multiline handling, usage text, and Windows gh stub lookup."""
 
-    name: str
     usage_script: str
     allow_multiline: bool
     prefer_bash_stub: bool
 
 
 LAUNCHERS: dict[str, LauncherSpec] = {
-    "sh": LauncherSpec(name="sh", usage_script="scripts/gh-public.sh", allow_multiline=True, prefer_bash_stub=True),
+    "sh": LauncherSpec(usage_script="scripts/gh-public.sh", allow_multiline=True, prefer_bash_stub=True),
     # PowerShell 5.1 cannot pass a newline inside one native argument, so keep parity across PS callers.
-    "ps1": LauncherSpec(name="ps1", usage_script="scripts/gh-public.ps1", allow_multiline=False, prefer_bash_stub=False),
-    "py": LauncherSpec(name="py", usage_script="scripts/gh-public.py", allow_multiline=True, prefer_bash_stub=False),
+    "ps1": LauncherSpec(usage_script="scripts/gh-public.ps1", allow_multiline=False, prefer_bash_stub=False),
+    "py": LauncherSpec(usage_script="scripts/gh-public.py", allow_multiline=True, prefer_bash_stub=False),
 }
 
 
@@ -230,9 +229,8 @@ def _find_windows_bash(path_env: str | None) -> str | None:
     return None
 
 
-def resolve_gh_command(launcher: LauncherSpec | str, path_env: str | None = None) -> list[str] | None:
+def resolve_gh_command(spec: LauncherSpec, path_env: str | None = None) -> list[str] | None:
     """Resolve the gh executable (or Windows bash stub for the sh launcher) along PATH."""
-    spec = launcher if isinstance(launcher, LauncherSpec) else LAUNCHERS[launcher]
     effective_path = os.environ.get("PATH", "") if path_env is None else path_env
     if os.name != "nt":
         found = shutil.which("gh", path=effective_path)

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 export function parseDevToolsPort(profile, browserStderr) {
   try {
@@ -109,6 +109,7 @@ async function runOriginFixture() {
           lastProbeError = `HTTP ${response.status}`;
           return undefined;
         }
+        lastProbeError = '';
         return (await response.json()).find(tab => tab.type === 'page')?.webSocketDebuggerUrl;
       } catch (err) {
         lastProbeError = err?.message || String(err);
@@ -147,7 +148,13 @@ async function runOriginFixture() {
   }
 }
 
-const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (isMain) {
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  const entry = path.resolve(process.argv[1]);
+  const self = path.resolve(fileURLToPath(import.meta.url));
+  return process.platform === 'win32' ? entry.toLowerCase() === self.toLowerCase() : entry === self;
+}
+
+if (isMainEntry()) {
   await runOriginFixture();
 }
