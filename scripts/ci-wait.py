@@ -814,7 +814,17 @@ def wait(argv):
     return combined([code for _, code, _ in results])
 
 
+def _configure_utf8_streams():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_streams()
     try:
         return wait(argv)
     except SystemExit:

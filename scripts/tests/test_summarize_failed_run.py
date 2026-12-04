@@ -201,6 +201,31 @@ class SummarizeFailedRunTests(unittest.TestCase):
         )
         self.assertEqual(conflict.returncode, 2)
 
+    def test_main_reconfigures_narrow_console_streams_to_utf8_for_emoji_logs(self):
+        import contextlib
+        import io
+
+        mod = load_module()
+        tmp = Path(tempfile.mkdtemp(prefix="summarize-utf8-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        log_path = tmp / "emoji.log"
+        log_path.write_text(
+            '2026-12-04T06:20:00Z thread \'x\' panicked at a.rs:1:1:\n'
+            '2026-12-04T06:20:00Z   got [("group:1", "\U0001f914 收到，正在思考…")]\n',
+            encoding="utf-8",
+        )
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        narrow_out = io.TextIOWrapper(raw_out, encoding="ascii", errors="strict")
+        narrow_err = io.TextIOWrapper(raw_err, encoding="ascii", errors="strict")
+        with contextlib.redirect_stdout(narrow_out), contextlib.redirect_stderr(narrow_err):
+            rc = mod.main(["--log-file", str(log_path)])
+        narrow_out.flush()
+        narrow_err.flush()
+        self.assertEqual(rc, 0)
+        rendered = raw_out.getvalue().decode("utf-8")
+        self.assertIn("\U0001f914 收到，正在思考…", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
