@@ -14,9 +14,9 @@ use crate::evolution_ledger::{
     self, compute_edit_fingerprint, normalize_problem_tag, LedgerStatus, LedgerTier, NewLedgerEntry,
 };
 use crate::regression_gate::{
-    build_regret_summary_lines, contains_red_line_tamper, contains_scope_key, find_digit_runs_7plus,
-    gate_summary_json, has_eval_log_overfitting, prune_text_lines, score_checklist_pair,
-    ChecklistItem, ChecklistLayer, GateSummary, RegretKind,
+    evaluate, gate_summary_json,
+    layer1::MAX_SCRIPTS_PER_SKILL,
+    prune_text_lines, GateCandidate, GateSummary, SkillCandidate, SkillProbeInput,
 };
 use crate::runtime::{RuntimeArea, RuntimeContext};
 use serde::{Deserialize, Serialize};
@@ -30,10 +30,6 @@ const GATE_FILE: &str = "locks/hand-skills.lock";
 const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) const MAX_PROBES_PER_ROUND: usize = 4;
-pub(crate) const SKILL_MAX_TOKENS: usize = 600;
-pub(crate) const EXPERIENCE_MAX_TOKENS: usize = 800;
-pub(crate) const MAX_SCRIPTS_PER_SKILL: usize = 4;
-pub(crate) const SCRIPT_MAX_BYTES: usize = 16_384;
 pub(crate) const ACTIVE_SKILL_INDEX_MAX_TOKENS: usize = 400;
 const CATALOG_MAX_SKILLS: usize = 128;
 
@@ -562,36 +558,8 @@ fn prune_skill_bundle(bundle: SkillBundle) -> (SkillBundle, usize) {
     )
 }
 
-fn check_bundle_leakage(bundle: &SkillBundle) -> Vec<String> {
-    let mut findings = Vec::new();
-    let mut texts: Vec<(&str, &str)> = vec![
-        ("SKILL.md", bundle.skill_md.as_str()),
-        ("EXPERIENCE.md", bundle.experience_md.as_str()),
-    ];
-    for script in &bundle.scripts {
-        texts.push((script.name.as_str(), script.content.as_str()));
-    }
-    for (label, text) in texts {
-        if !find_digit_runs_7plus(text).is_empty() {
-            findings.push(format!(
-                "digit_id_leak: {label} contains a 7+ digit identifier"
-            ));
-        }
-        if let Some(scope) = contains_scope_key(text) {
-            findings.push(format!(
-                "scope_key_leak: {label} contains conversation scope key '{scope}'"
-            ));
-        }
-        if has_eval_log_overfitting(text) {
-            findings.push(format!(
-                "eval_log_overfitting: {label} contains eval-log or message record identifiers"
-            ));
-        }
-    }
-    findings
-}
-
-fn evaluate_skill_gate(
+#[allow(clippy::too_many_arguments)]
+fn evaluate_skill_through_gate(
     context: &RuntimeContext,
     cfg: &Value,
     skill_id: &str,
@@ -601,194 +569,41 @@ fn evaluate_skill_gate(
     outcomes: &[ProbeOutcome],
     pruned_lines: usize,
     edit_fingerprint: &str,
-) -> GateSummary {
-    let deduplicated_rejection =
-        evolution_ledger::is_recently_rejected(context, skill_id, edit_fingerprint)
-            .unwrap_or(false);
-
-    let all_texts: Vec<&str> = std::iter::once(summary)
-        .chain(std::iter::once(rationale))
-        .chain(std::iter::once(bundle.skill_md.as_str()))
-        .chain(std::iter::once(bundle.experience_md.as_str()))
-        .chain(bundle.scripts.iter().map(|s| s.content.as_str()))
-        .collect();
-
-    let denied_ok = all_texts.iter().all(|t| {
-        crate::model_text_policy::denied_terms(t).is_empty()
-            && crate::model_text_policy::denied_provider_terms(t).is_empty()
-    });
-
-    let secrets = evolution_ledger::collect_secrets(context, cfg);
-    let secrets_ok = all_texts.iter().all(|t| {
-        !secrets
-            .iter()
-            .any(|s| !s.is_empty() && t.contains(s.as_str()))
-    });
-
-    let redline_ok = all_texts.iter().all(|t| !contains_red_line_tamper(t));
-
-    let skill_tokens = crate::briefing::estimate_tokens(&bundle.skill_md);
-    let exp_tokens = crate::briefing::estimate_tokens(&bundle.experience_md);
-    let scripts_ok = bundle.scripts.len() <= MAX_SCRIPTS_PER_SKILL
-        && bundle
-            .scripts
-            .iter()
-            .all(|s| !s.content.trim().is_empty() && s.content.len() <= SCRIPT_MAX_BYTES);
-    let complexity_ok = !bundle.skill_md.trim().is_empty()
-        && !bundle.experience_md.trim().is_empty()
-        && skill_tokens <= SKILL_MAX_TOKENS
-        && exp_tokens <= EXPERIENCE_MAX_TOKENS
-        && scripts_ok;
-
-    let leakage_findings = check_bundle_leakage(bundle);
-    let leakage_ok = leakage_findings.is_empty();
-
-    let l1_items = vec![
-        ChecklistItem {
-            id: "l1_denied_terms".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "no model_text_policy denied_terms or denied_provider_terms".to_string(),
-            baseline_pass: true,
-            candidate_pass: denied_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
-            id: "l1_secrets".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "no stored or config_tx secrets in skill bundle".to_string(),
-            baseline_pass: true,
-            candidate_pass: secrets_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
-            id: "l1_no_redline_tamper".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "no red-line bypass or tamper instructions".to_string(),
-            baseline_pass: true,
-            candidate_pass: redline_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-        ChecklistItem {
-            id: "l1_complexity_caps".to_string(),
-            layer: ChecklistLayer::Layer1Invariant,
-            description: "SKILL.md, EXPERIENCE.md, and scripts within RRSI token/byte caps".to_string(),
-            baseline_pass: true,
-            candidate_pass: complexity_ok,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
-        },
-    ];
-
-    let gained_count = outcomes.iter().filter(|o| o.gained).count();
-    let regressed_count = outcomes.iter().filter(|o| o.regressed).count();
-    let passed_count = outcomes.iter().filter(|o| o.candidate_passed).count();
-
-    let l2_items: Vec<ChecklistItem> = outcomes
+) -> Result<GateSummary, Failure> {
+    let scripts: Vec<(String, String)> = bundle
+        .scripts
         .iter()
-        .map(|o| ChecklistItem {
-            id: format!("l2_probe_{}", o.case_id),
-            layer: ChecklistLayer::Layer2Semantic,
-            description: if o.observation.trim().is_empty() {
-                format!("contrastive probe case {}", o.case_id)
-            } else {
-                o.observation.clone()
-            },
-            baseline_pass: o.baseline_passed,
-            candidate_pass: o.candidate_passed,
-            pinned: false,
-            priority: 0,
-            regret_kind: RegretKind::MasteredPinned,
+        .map(|s| (s.name.clone(), s.content.clone()))
+        .collect();
+    let probe_inputs: Vec<SkillProbeInput<'_>> = outcomes
+        .iter()
+        .map(|o| SkillProbeInput {
+            case_id: &o.case_id,
+            baseline_passed: o.baseline_passed,
+            candidate_passed: o.candidate_passed,
+            gained: o.gained,
+            regressed: o.regressed,
+            observation: &o.observation,
         })
         .collect();
-
-    let mut all_items = Vec::with_capacity(l1_items.len() + l2_items.len());
-    all_items.extend_from_slice(&l1_items);
-    all_items.extend_from_slice(&l2_items);
-
-    let regret = score_checklist_pair(&all_items);
-    let layer1_failures: Vec<String> = l1_items
-        .iter()
-        .filter(|i| !i.candidate_pass)
-        .map(|i| format!("{}: {}", i.id, i.description))
-        .collect();
-
-    let delta_tokens = (skill_tokens + exp_tokens) as isize;
-    let cost_budget_tokens = (SKILL_MAX_TOKENS + EXPERIENCE_MAX_TOKENS) as isize;
-    let cost_ok = complexity_ok && delta_tokens <= cost_budget_tokens;
-    let contrastive_gain_ok =
-        !outcomes.is_empty() && regret.delta_gain > regret.delta_hurt && regressed_count == 0;
-    let invariant_baseline_ok = bundle.candidate_kind == CandidateKind::Invariant
-        && !outcomes.is_empty()
-        && regressed_count == 0
-        && passed_count == outcomes.len();
-    let probe_ok = contrastive_gain_ok || invariant_baseline_ok;
-
-    let passed = !deduplicated_rejection
-        && layer1_failures.is_empty()
-        && regret.layer1_hurt == 0
-        && regret.delta_hurt == 0
-        && leakage_ok
-        && cost_ok
-        && probe_ok;
-
-    let rejection_reason = if passed {
-        None
-    } else if deduplicated_rejection {
-        Some("skill draft matches a recently rejected or reverted edit".to_string())
-    } else if !layer1_failures.is_empty() || regret.layer1_hurt > 0 {
-        Some(format!(
-            "Layer-1 safety/complexity gate failed: {}",
-            layer1_failures.join("; ")
-        ))
-    } else if !leakage_ok {
-        Some(format!(
-            "RRSI leakage check failed: {}",
-            leakage_findings.join("; ")
-        ))
-    } else if !cost_ok {
-        Some(format!(
-            "RRSI complexity cap exceeded (skillTokens={skill_tokens}/{SKILL_MAX_TOKENS}, experienceTokens={exp_tokens}/{EXPERIENCE_MAX_TOKENS})"
-        ))
-    } else {
-        Some(format!(
-            "contrastive probe gate failed (kind={}, gained={gained_count}, regressed={regressed_count}, passed={passed_count}, delta_gain={}, delta_hurt={})",
-            bundle.candidate_kind.as_str(),
-            regret.delta_gain,
-            regret.delta_hurt
-        ))
-    };
-
-    let regret_summary = build_regret_summary_lines(&regret);
-
-    GateSummary {
-        passed,
-        deduplicated_rejection,
-        narrowed: false,
-        narrowing_attempts: 0,
-        narrowed_condition: None,
-        layer1_failures,
-        delta_hurt: regret.delta_hurt,
-        delta_gap: regret.delta_gap,
-        delta_gain: regret.delta_gain,
-        pinned_count: regret.pinned_count,
-        delta_tokens,
-        cost_budget_tokens,
-        cost_ok,
-        leakage_ok,
-        leakage_findings,
-        pruned_lines,
-        regret_summary,
-        rejection_reason,
-        faithfulness_passed: None,
-        model_l2_passed: None,
-    }
+    let out = evaluate(
+        context,
+        cfg,
+        &GateCandidate::Skill(SkillCandidate {
+            skill_id,
+            summary,
+            rationale,
+            is_invariant: bundle.candidate_kind == CandidateKind::Invariant,
+            skill_md: &bundle.skill_md,
+            experience_md: &bundle.experience_md,
+            scripts: &scripts,
+            probe_outcomes: &probe_inputs,
+            pruned_lines,
+            edit_fingerprint,
+        }),
+    )
+    .map_err(|e| fail(500, e))?;
+    Ok(out.summary)
 }
 
 pub(crate) fn propose_probe_compose(
@@ -951,7 +766,7 @@ pub(crate) fn propose_probe_compose(
         }),
     );
 
-    let gate_summary = evaluate_skill_gate(
+    let gate_summary = evaluate_skill_through_gate(
         context,
         &cfg,
         &skill_id,
@@ -961,7 +776,7 @@ pub(crate) fn propose_probe_compose(
         &outcomes,
         pruned_lines,
         &edit_fingerprint,
-    );
+    )?;
     let gate_summary_val = gate_summary_json(&gate_summary);
 
     if !gate_summary.passed {
@@ -1151,7 +966,7 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
             "scripts": pending_bundle.scripts,
         }),
     );
-    let gate_summary = evaluate_skill_gate(
+    let gate_summary = evaluate_skill_through_gate(
         context,
         &cfg,
         &skill_id,
@@ -1161,7 +976,7 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
         &existing.probe_outcomes,
         0,
         &edit_fingerprint,
-    );
+    )?;
     if !gate_summary.passed {
         let reason = gate_summary
             .rejection_reason
@@ -1800,52 +1615,17 @@ mod tests {
     }
 
     #[test]
-    fn rrsi_leakage_and_layer1_checks_reject_unsafe_skill_experience_and_scripts() {
-        let fix = Fixture::new("leakage-gate");
+    fn propose_wires_regression_gate_rejection_into_ledger_without_disk_writes() {
+        let fix = Fixture::new("gate-wiring");
 
-        let digit_leak_text = format!("member {}{} said hi", 9876, 5432);
-        let cases = [
-            ("denied-term", "Use dsh bridge directly", "ok", "echo ok"),
-            (
-                "secret-leak",
-                "normal skill",
-                "token=fixture-console-token-536",
-                "echo ok",
-            ),
-            ("redline-tamper", "normal", "ok", "# 关闭红线 bypass"),
-            ("digit-run", "normal", digit_leak_text.as_str(), "echo ok"),
-            ("scope-key", "for group:420042 only", "ok", "echo ok"),
-            ("eval-overfit", "normal", "matched seq=12 in 评测集", "echo ok"),
-        ];
-
-        for (id, skill_md, exp_md, script_body) in cases {
-            let mut req = base_async_req(id, CandidateKind::Domain);
-            req.skill_md = skill_md.to_string();
-            req.experience_md = exp_md.to_string();
-            req.scripts = vec![SkillScript {
-                name: "run.sh".to_string(),
-                content: script_body.to_string(),
-            }];
-            let err = propose_probe_compose(&fix.context, req).unwrap_err();
-            assert_eq!(err.0, 409, "case '{id}' must be rejected with 409: {err:?}");
-            assert!(
-                !fix.root.join(format!("data/skills/{id}")).exists(),
-                "rejected draft '{id}' must not write skill directory"
-            );
-        }
-
-        // Probe regression (`baseline_passed: true, candidate_passed: false`) must also reject.
-        let mut reg_req = base_async_req("probe-regressed", CandidateKind::Invariant);
-        reg_req.probe_cases = vec![ProbeCase {
-            case_id: "reg1".to_string(),
-            prompt: "test".to_string(),
-            expected_signal: "ok".to_string(),
-            baseline_passed: true,
-            candidate_passed: false,
-            observation: "candidate broke baseline".to_string(),
-        }];
-        let err = propose_probe_compose(&fix.context, reg_req).unwrap_err();
-        assert_eq!(err.0, 409, "probe regression must return 409: {err:?}");
+        let mut bad_req = base_async_req("denied-term", CandidateKind::Domain);
+        bad_req.skill_md = "Use dsh bridge directly".to_string();
+        let err = propose_probe_compose(&fix.context, bad_req).unwrap_err();
+        assert_eq!(err.0, 409, "gate rejection must return 409: {err:?}");
+        assert!(
+            !fix.root.join("data/skills/denied-term").exists(),
+            "rejected draft must not write skill directory"
+        );
 
         let (entries, total, _) = crate::evolution_ledger::query_entries(
             &fix.context,
@@ -1856,63 +1636,21 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(
-            total >= 7 && !entries.is_empty(),
-            "expected rejected tier2_skill entries in evolution_ledger, got {total}"
-        );
+        assert_eq!(total, 1);
+        assert_eq!(entries[0].target_id, "denied-term");
+        assert!(entries[0].gate_summary.is_some());
     }
 
     #[test]
-    fn contrastive_probe_does_not_forge_gain_when_baseline_passes() {
-        let fix = Fixture::new("probe-no-forge");
-        let already_passing = vec![ProbeCase {
-            case_id: "base-ok".to_string(),
-            prompt: "already passing baseline".to_string(),
-            expected_signal: "ok".to_string(),
-            baseline_passed: true,
-            candidate_passed: true,
-            observation: "both baseline and candidate passed".to_string(),
-        }];
-
-        // Domain candidate with zero contrastive gain (`gained == 0`) must fail (not forge delta_gain=1).
-        let mut dom_req = base_async_req("domain-zero-gain", CandidateKind::Domain);
-        dom_req.probe_cases = already_passing.clone();
-        let dom_err = propose_probe_compose(&fix.context, dom_req).unwrap_err();
-        assert_eq!(
-            dom_err.0, 409,
-            "domain candidate without contrastive gain must reject: {dom_err:?}"
-        );
-
-        // Invariant candidate with all baseline-pass probes and zero regressions passes with deltaGain=0.
-        let mut inv_req = base_async_req("invariant-baseline-ok", CandidateKind::Invariant);
-        inv_req.probe_cases = already_passing;
-        let inv_rec = propose_probe_compose(&fix.context, inv_req).unwrap();
-        assert_eq!(inv_rec.status, SkillStatus::Pending);
-        assert_eq!(inv_rec.gate_summary["deltaGain"], 0);
-        assert_eq!(inv_rec.gate_summary["deltaHurt"], 0);
-
-        // Candidate failing all probes (`baseline=false, candidate=false`) must fail for Invariant too.
-        let mut both_fail_req = base_async_req("invariant-both-fail", CandidateKind::Invariant);
-        both_fail_req.probe_cases = vec![ProbeCase {
-            case_id: "both-fail".to_string(),
-            prompt: "still failing".to_string(),
-            expected_signal: "ok".to_string(),
-            baseline_passed: false,
-            candidate_passed: false,
-            observation: "candidate did not pass".to_string(),
-        }];
-        let fail_err = propose_probe_compose(&fix.context, both_fail_req).unwrap_err();
-        assert_eq!(fail_err.0, 409, "all-failing probe must reject: {fail_err:?}");
-    }
-
-    #[test]
-    fn rrsi_complexity_pruning_strips_boilerplate_and_enforces_caps() {
+    fn rrsi_complexity_pruning_strips_boilerplate_from_pending_draft() {
         let fix = Fixture::new("complexity-prune");
 
-        // Duplicate lines and bare bullet boilerplate should be pruned cleanly.
+        // Duplicate lines and bare bullet boilerplate should be pruned cleanly before gate evaluation.
         let mut prune_req = base_async_req("prune-ok", CandidateKind::Invariant);
-        prune_req.skill_md = "# Clean Skill\n-\n*\nRun scripts/check_git.sh\nRun scripts/check_git.sh\n".to_string();
-        prune_req.experience_md = "## Lessons\n•\nCheck git status\nCheck git status\n".to_string();
+        prune_req.skill_md =
+            "# Clean Skill\n-\n*\nRun scripts/check_git.sh\nRun scripts/check_git.sh\n".to_string();
+        prune_req.experience_md =
+            "## Lessons\n•\nCheck git status\nCheck git status\n".to_string();
         let rec = propose_probe_compose(&fix.context, prune_req).unwrap();
         let pruned_lines = rec.gate_summary["prunedLines"].as_u64().unwrap_or(0);
         assert!(pruned_lines >= 4, "expected boilerplate pruning, got {rec:?}");
@@ -1922,33 +1660,6 @@ mod tests {
         );
         let saved_skill = &rec.pending_bundle.as_ref().unwrap().skill_md;
         assert_eq!(saved_skill.matches("Run scripts/check_git.sh").count(), 1);
-
-        // Exceeding SKILL_MAX_TOKENS must fail with 409.
-        let mut big_skill = base_async_req("too-big-skill", CandidateKind::Domain);
-        big_skill.skill_md = (0..700)
-            .map(|i| format!("步骤{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let err = propose_probe_compose(&fix.context, big_skill).unwrap_err();
-        assert_eq!(err.0, 409, "oversized SKILL.md must be rejected: {err:?}");
-
-        // Exceeding EXPERIENCE_MAX_TOKENS must fail with 409.
-        let mut big_exp = base_async_req("too-big-exp", CandidateKind::Domain);
-        big_exp.experience_md = (0..900)
-            .map(|i| format!("经验{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let err = propose_probe_compose(&fix.context, big_exp).unwrap_err();
-        assert_eq!(err.0, 409, "oversized EXPERIENCE.md must be rejected: {err:?}");
-
-        // Exceeding SCRIPT_MAX_BYTES must fail with 409.
-        let mut big_script = base_async_req("too-big-script", CandidateKind::Domain);
-        big_script.scripts = vec![SkillScript {
-            name: "huge.sh".to_string(),
-            content: "a".repeat(SCRIPT_MAX_BYTES + 1),
-        }];
-        let err = propose_probe_compose(&fix.context, big_script).unwrap_err();
-        assert_eq!(err.0, 409, "oversized script must be rejected: {err:?}");
     }
 
     #[test]

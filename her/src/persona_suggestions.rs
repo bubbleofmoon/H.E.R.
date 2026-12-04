@@ -107,36 +107,14 @@ fn prune_suggestions(doc: &mut Value) {
     }
 }
 
+use crate::regression_gate::{
+    is_locked_part, parse_checker_json, split_evolving_core,
+};
+
 fn next_suggestion_id(doc: &mut Value) -> String {
     let n = doc["nextId"].as_u64().unwrap_or(1);
     doc["nextId"] = json!(n + 1);
     format!("ps{n}")
-}
-
-/// Mechanically locked persona/system parts that can NEVER be edited by suggestions in any mode.
-pub(crate) fn is_locked_part(part: &str) -> bool {
-    matches!(
-        part.trim().to_ascii_lowercase().as_str(),
-        "ruleset"
-            | "rule_set"
-            | "rules"
-            | "rule"
-            | "name"
-            | "basicidentity"
-            | "basic_identity"
-            | "identity"
-            | "lockedcore"
-            | "locked_core"
-            | "failureline"
-            | "failure_line"
-    )
-}
-
-pub(crate) fn split_evolving_core(core: &str) -> (&str, &str) {
-    match core.split_once(crate::persona::EVOLVING_CORE_MARKER) {
-        Some((locked, evolving)) => (locked.trim_end(), evolving.trim()),
-        None => (core.trim_end(), ""),
-    }
 }
 
 fn check_candidate_safety(context: &RuntimeContext, text: &str) -> Result<(), Failure> {
@@ -847,32 +825,6 @@ fn weekly_auto_applied_count(doc: &Value, persona_id: &str, now_ms: i64) -> usiz
         .unwrap_or(0)
 }
 
-pub(crate) fn parse_checker_json(raw: &str) -> Option<(bool, String)> {
-    let trimmed = raw.trim();
-    let candidate = if let Some(start) = trimmed.find('{') {
-        if let Some(end) = trimmed.rfind('}') {
-            if end >= start {
-                &trimmed[start..=end]
-            } else {
-                trimmed
-            }
-        } else {
-            trimmed
-        }
-    } else {
-        trimmed
-    };
-    let parsed: Value = serde_json::from_str(candidate).ok()?;
-    let approved = parsed.get("approved")?.as_bool()?;
-    let reason = parsed
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    Some((approved, reason))
-}
-
 fn send_owner_alert(context: &RuntimeContext, cfg: &Value, text: &str, dedupe_key: &str) {
     crate::admin_alert::notify_notice(context, cfg, text, dedupe_key);
 }
@@ -1222,6 +1174,7 @@ pub(crate) fn submit_from_tool_with_route(
         &active_ver,
         &canonical_part,
         proposed_text,
+        reason,
         &pre_candidate,
     );
     if !l1_failures.is_empty() || !leakage_findings.is_empty() {
@@ -1543,27 +1496,29 @@ pub(crate) fn submit_from_tool_with_route(
     let mut pre_narrowed_summary: Option<crate::regression_gate::GateSummary> = None;
 
     if !approved {
-        if let Ok(narrowed_probe) = crate::regression_gate::evaluate_persona_candidate(
-            &crate::regression_gate::GateInput {
-                context,
-                cfg,
-                persona_id: &persona_id,
-                conversation,
-                baseline_version: &active_ver,
-                part: &canonical_part,
-                proposed_text,
-                patch: &patch,
-                reason,
-                evidence_snippets: &evidence_texts,
-                edit_fingerprint: "",
-                run_faithfulness_suite: false,
-                model_l2: crate::regression_gate::ModelLayer2Check::Precomputed(Ok(
-                    crate::regression_gate::ModelLayer2Verdict {
-                        approved: false,
-                        reason: checker_reason.clone(),
-                    },
-                )),
-            },
+        if let Ok(narrowed_probe) = crate::regression_gate::evaluate(
+            context,
+            cfg,
+            &crate::regression_gate::GateCandidate::Persona(
+                crate::regression_gate::PersonaCandidate {
+                    persona_id: &persona_id,
+                    conversation,
+                    baseline_version: &active_ver,
+                    part: &canonical_part,
+                    proposed_text,
+                    patch: &patch,
+                    reason,
+                    evidence_snippets: &evidence_texts,
+                    edit_fingerprint: "",
+                    run_faithfulness_suite: false,
+                    model_l2: crate::regression_gate::ModelLayer2Check::Precomputed(Ok(
+                        crate::regression_gate::ModelLayer2Verdict {
+                            approved: false,
+                            reason: checker_reason.clone(),
+                        },
+                    )),
+                },
+            ),
         ) {
             if narrowed_probe.passed && narrowed_probe.summary.narrowed {
                 effective_approved = true;
@@ -1632,27 +1587,29 @@ pub(crate) fn submit_from_tool_with_route(
     })
     .map_err(|(_, e)| e)?;
 
-    let gate_result = crate::regression_gate::evaluate_persona_candidate(
-        &crate::regression_gate::GateInput {
-            context,
-            cfg,
-            persona_id: &persona_id,
-            conversation,
-            baseline_version: &active_ver,
-            part: &canonical_part,
-            proposed_text: &effective_proposed_text,
-            patch: &effective_patch,
-            reason,
-            evidence_snippets: &evidence_texts,
-            edit_fingerprint: "",
-            run_faithfulness_suite: true,
-            model_l2: crate::regression_gate::ModelLayer2Check::Precomputed(Ok(
-                crate::regression_gate::ModelLayer2Verdict {
-                    approved: effective_approved,
-                    reason: effective_reason.clone(),
-                },
-            )),
-        },
+    let gate_result = crate::regression_gate::evaluate(
+        context,
+        cfg,
+        &crate::regression_gate::GateCandidate::Persona(
+            crate::regression_gate::PersonaCandidate {
+                persona_id: &persona_id,
+                conversation,
+                baseline_version: &active_ver,
+                part: &canonical_part,
+                proposed_text: &effective_proposed_text,
+                patch: &effective_patch,
+                reason,
+                evidence_snippets: &evidence_texts,
+                edit_fingerprint: "",
+                run_faithfulness_suite: true,
+                model_l2: crate::regression_gate::ModelLayer2Check::Precomputed(Ok(
+                    crate::regression_gate::ModelLayer2Verdict {
+                        approved: effective_approved,
+                        reason: effective_reason.clone(),
+                    },
+                )),
+            },
+        ),
     )
     .map(|mut gate| {
         if let Some(prev) = pre_narrowed_summary {
@@ -2246,22 +2203,24 @@ pub(crate) fn approve(
         })
         .unwrap_or(crate::regression_gate::ModelLayer2Check::Skip);
 
-    let gate = crate::regression_gate::evaluate_persona_candidate(
-        &crate::regression_gate::GateInput {
-            context,
-            cfg: &cfg,
-            persona_id: &persona_id,
-            conversation,
-            baseline_version: &active_ver,
-            part: &part,
-            proposed_text: &proposed_text,
-            patch: &patch,
-            reason,
-            evidence_snippets: &evidence_snippets,
-            edit_fingerprint: "",
-            run_faithfulness_suite: true,
-            model_l2: prior_model_l2,
-        },
+    let gate = crate::regression_gate::evaluate(
+        context,
+        &cfg,
+        &crate::regression_gate::GateCandidate::Persona(
+            crate::regression_gate::PersonaCandidate {
+                persona_id: &persona_id,
+                conversation,
+                baseline_version: &active_ver,
+                part: &part,
+                proposed_text: &proposed_text,
+                patch: &patch,
+                reason,
+                evidence_snippets: &evidence_snippets,
+                edit_fingerprint: "",
+                run_faithfulness_suite: true,
+                model_l2: prior_model_l2,
+            },
+        ),
     )
     .map_err(|e| fail(500, &e))?;
 
@@ -3361,102 +3320,6 @@ mod tests {
             1,
             "deduplicated retry must not invoke checker again"
         );
-    }
-
-    #[test]
-    fn regression_gate_layer1_scope_and_leakage_record_gate_summary() {
-        let fix = Fixture::new("gate-l1-leak");
-        let open: crate::persona::Authority<'static> = &crate::persona::open_authority;
-        let p1 = crate::persona::create(
-            &fix.context,
-            &json!({
-                "name": "小鲸鱼",
-                "core": "你是小鲸鱼，一条住在群里的蓝色小鲸鱼。你聪明、嘴硬心软，爱吃白米饭，有自己的想法。",
-                "notes": "喜欢大海与晚风。",
-                "compact": "你是小鲸鱼，蓝色小鲸鱼。"
-            }),
-            open,
-        )
-        .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        crate::persona::approve(&fix.context, &json!({"id": p1, "version": 1}), open).unwrap();
-        crate::persona::assign(&fix.context, &json!({"default": p1}), open).unwrap();
-        let leaked_digits = format!("{}{}", 1234, 567);
-        std::fs::write(
-            fix.root.join("data/social-v2.json"),
-            json!({
-                "conversations": {
-                    "private:8808": {
-                        "recentMessages": [
-                            {"seq": 1, "messageId": "m-priv-1", "isSelf": true, "text": format!("记住group:420042和{leaked_digits}")}
-                        ]
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let cfg = fix.context.load_config().unwrap();
-        let scope_err = submit_from_tool(
-            &fix.context,
-            &cfg,
-            "private:8808",
-            &json!({
-                "part": "notes",
-                "proposedText": "喜欢大海与晚风，仅在 group:420042 活跃。",
-                "reason": "作用域泄漏测试",
-                "evidenceMessageIds": ["m-priv-1"]
-            }),
-        )
-        .unwrap_err();
-        assert!(
-            scope_err.contains("scope") || scope_err.contains("Layer-1") || scope_err.contains("作用域"),
-            "{scope_err}"
-        );
-
-        let leak_err = submit_from_tool(
-            &fix.context,
-            &cfg,
-            "private:8808",
-            &json!({
-                "part": "notes",
-                "proposedText": format!("喜欢大海与晚风，记住群友{leaked_digits}的话。"),
-                "reason": "数字泄漏测试",
-                "evidenceMessageIds": ["m-priv-1"]
-            }),
-        )
-        .unwrap_err();
-        assert!(
-            leak_err.contains("leak") || leak_err.contains("泄漏"),
-            "{leak_err}"
-        );
-
-        let (entries, _, _) = crate::evolution_ledger::query_entries(
-            &fix.context,
-            &crate::evolution_ledger::LedgerQuery {
-                target_id: Some(&p1),
-                status: Some("rejected"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(entries.len(), 2, "{entries:?}");
-        assert!(entries.iter().all(|e| e.gate_summary.is_some()));
-        assert!(entries.iter().any(|e| {
-            e.gate_summary.as_ref().is_some_and(|g| {
-                g["layer1Failures"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())
-            })
-        }));
-        assert!(entries.iter().any(|e| {
-            e.gate_summary
-                .as_ref()
-                .is_some_and(|g| g["leakageOk"] == false)
-        }));
     }
 
     #[test]

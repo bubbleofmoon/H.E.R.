@@ -468,7 +468,7 @@ fn candidate_drift_failures(
         }
     };
     check_terms("core", core, &mut failures);
-    let (_, evolving_core) = crate::persona_suggestions::split_evolving_core(core);
+    let (_, evolving_core) = crate::regression_gate::split_evolving_core(core);
     if !evolving_core.is_empty() {
         for term in crate::model_text_policy::denied_terms(evolving_core) {
             failures.push(format!(
