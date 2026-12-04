@@ -769,6 +769,10 @@ fn recall_match_expression(terms: &[String]) -> String {
         .join(" OR ")
 }
 
+fn default_channel_weight() -> f64 {
+    1.0
+}
+
 /// Parameterization seam for `Dream-RSI` offline recall threshold sweeps.
 /// `Default` matches the frozen runtime constants verbatim.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -776,6 +780,10 @@ fn recall_match_expression(terms: &[String]) -> String {
 pub struct RecallConfig {
     pub max_distance: f64,
     pub rank_offset: f64,
+    #[serde(default = "default_channel_weight")]
+    pub sparse_weight: f64,
+    #[serde(default = "default_channel_weight")]
+    pub dense_weight: f64,
     pub min_shared_chars: usize,
     pub long_term_chars: usize,
     pub fusion_depth: usize,
@@ -796,6 +804,8 @@ impl Default for RecallConfig {
         Self {
             max_distance: dense::MAX_DISTANCE,
             rank_offset: 60.0,
+            sparse_weight: 1.0,
+            dense_weight: 1.0,
             min_shared_chars: RECALL_MIN_SHARED_CHARS,
             long_term_chars: RECALL_LONG_TERM_CHARS,
             fusion_depth: FUSION_DEPTH,
@@ -825,6 +835,7 @@ pub fn recall(
         reader,
         text,
         semantic,
+        None,
         limit,
         exclude,
         &RecallConfig::default(),
@@ -836,6 +847,7 @@ pub fn recall_with_config(
     reader: &Reader<'_>,
     text: &str,
     semantic: Option<SemanticQuery<'_>>,
+    probe_vector: Option<&[f32]>,
     limit: usize,
     exclude: &[i64],
     config: &RecallConfig,
@@ -862,6 +874,17 @@ pub fn recall_with_config(
                 config.max_distance,
             )
         })
+        .or_else(|| {
+            probe_vector.and_then(|probe| {
+                dense::rank_cached_probe(
+                    reader,
+                    probe,
+                    &excluded,
+                    config.fusion_depth,
+                    config.max_distance,
+                )
+            })
+        })
         .unwrap_or_default();
     let sparse_depth = if dense.is_empty() {
         limit
@@ -882,7 +905,14 @@ pub fn recall_with_config(
     let mut hits = if dense.is_empty() {
         sparse
     } else {
-        fuse_recall_with_offset(sparse, dense, limit, config.rank_offset)
+        fuse_recall_with_offset(
+            sparse,
+            dense,
+            limit,
+            config.rank_offset,
+            config.sparse_weight,
+            config.dense_weight,
+        )
     };
     reader.attach_provenance(&mut hits)?;
     Ok(hits)
@@ -890,7 +920,15 @@ pub fn recall_with_config(
 
 #[cfg(test)]
 fn fuse_recall(sparse: Vec<Hit>, dense: Vec<Hit>, limit: usize) -> Vec<Hit> {
-    fuse_recall_with_offset(sparse, dense, limit, 60.0)
+    fuse_recall_with_offset(sparse, dense, limit, 60.0, 1.0, 1.0)
+}
+
+fn sanitize_rrf_weight(weight: f64) -> f64 {
+    if weight.is_finite() && weight >= 0.0 {
+        weight
+    } else {
+        1.0
+    }
 }
 
 fn fuse_recall_with_offset(
@@ -898,16 +936,20 @@ fn fuse_recall_with_offset(
     dense: Vec<Hit>,
     limit: usize,
     rank_offset: f64,
+    sparse_weight: f64,
+    dense_weight: f64,
 ) -> Vec<Hit> {
     let offset = if rank_offset.is_finite() && rank_offset >= 0.0 {
         rank_offset
     } else {
         60.0
     };
+    let sw = sanitize_rrf_weight(sparse_weight);
+    let dw = sanitize_rrf_weight(dense_weight);
     let mut fused = std::collections::HashMap::<i64, Hit>::new();
-    for ranking in [sparse, dense] {
+    for (weight, ranking) in [(sw, sparse), (dw, dense)] {
         for (position, mut hit) in ranking.into_iter().enumerate() {
-            hit.score = 1.0 / (offset + 1.0 + position as f64);
+            hit.score = weight / (offset + 1.0 + position as f64);
             fused
                 .entry(hit.id)
                 .and_modify(|existing| existing.score += hit.score)
@@ -2409,6 +2451,7 @@ mod tests {
                 resources,
                 model: Some(&model),
             }),
+            None,
             5,
             &[],
             &wider,
@@ -2425,7 +2468,8 @@ mod tests {
             ..RecallConfig::default()
         };
         let capped_hits =
-            super::recall_with_config(&reader, "咖啡烘焙笔记", None, 5, &[], &capped).unwrap();
+            super::recall_with_config(&reader, "咖啡烘焙笔记", None, None, 5, &[], &capped)
+                .unwrap();
         assert_eq!(capped_hits.len(), 2, "max_items=2 must cap sparse hits");
 
         let custom_offset = RecallConfig {
@@ -2433,13 +2477,67 @@ mod tests {
             ..RecallConfig::default()
         };
         let sparse_only =
-            super::recall_with_config(&reader, "咖啡烘焙笔记", None, 5, &[], &custom_offset)
+            super::recall_with_config(&reader, "咖啡烘焙笔记", None, None, 5, &[], &custom_offset)
                 .unwrap();
         assert_eq!(sparse_only.len(), 3);
         let default_sparse = super::recall(&reader, "咖啡烘焙笔记", None, 5, &[]).unwrap();
         assert_eq!(
             sparse_only.iter().map(|h| h.id).collect::<Vec<_>>(),
             default_sparse.iter().map(|h| h.id).collect::<Vec<_>>()
+        );
+
+        // Probe-vector dense recall + weighted RRF fusion must respond to sparse_weight / dense_weight.
+        let mut probe = vec![0.0f32; 512];
+        probe[0] = 1.0;
+        let dense_id = reader
+            .conn
+            .query_row(
+                "SELECT id FROM memory WHERE content = '纯语义召回记忆样本'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        let unit_bytes: Vec<u8> = probe.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        reader
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO memory_embedding_cache(memory_id, model, embedding) VALUES(?1, X'01', ?2)",
+                rusqlite::params![dense_id, unit_bytes],
+            )
+            .unwrap();
+        let sparse_heavy = RecallConfig {
+            sparse_weight: 2.0,
+            dense_weight: 0.2,
+            ..RecallConfig::default()
+        };
+        let dense_heavy = RecallConfig {
+            sparse_weight: 0.2,
+            dense_weight: 2.0,
+            ..RecallConfig::default()
+        };
+        let sh_hits = super::recall_with_config(
+            &reader,
+            "咖啡烘焙笔记",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &sparse_heavy,
+        )
+        .unwrap();
+        let dh_hits = super::recall_with_config(
+            &reader,
+            "咖啡烘焙笔记",
+            None,
+            Some(&probe),
+            5,
+            &[],
+            &dense_heavy,
+        )
+        .unwrap();
+        assert_ne!(
+            sh_hits[0].id, dh_hits[0].id,
+            "channel weights must change top hit"
         );
     }
 }

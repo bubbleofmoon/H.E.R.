@@ -64,7 +64,10 @@ pub struct MemorySweepPoint {
     pub label: String,
     pub max_distance: f64,
     pub rank_offset: f64,
+    pub sparse_weight: f64,
+    pub dense_weight: f64,
     pub max_items: usize,
+    pub dense_evaluated: bool,
     pub query_count: usize,
     pub queries_with_hits: usize,
     pub total_hits: usize,
@@ -84,6 +87,7 @@ pub struct DreamSweepReport {
     pub timing_samples_replayed: usize,
     pub memory_queries_replayed: usize,
     pub memory_db_present: bool,
+    pub dense_evaluated: bool,
     pub wake_sweep: Vec<WakeSweepPoint>,
     pub timing_sweep: Vec<TimingSweepPoint>,
     pub memory_sweep: Vec<MemorySweepPoint>,
@@ -227,13 +231,105 @@ fn load_replay_events(root: &Path, social: &Value, cfg: &Value) -> Result<Vec<Re
                     });
                 }
             }
-            events.sort_by(|a, b| {
-                a.received_ms
-                    .cmp(&b.received_ms)
-                    .then(a.conversation.cmp(&b.conversation))
-            });
         }
     }
+
+    if let Some(conn) = open_sqlite_read_only(root, "data", "conversations.db")? {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT t.conversation, e.created_ms, e.payload
+             FROM events e
+             JOIN turns t ON e.turn_id = t.id
+             WHERE e.kind IN ('user', 'user_reassembled')
+               AND (t.conversation LIKE 'group:%' OR t.conversation LIKE 'private:%')
+             ORDER BY e.created_ms, e.seq",
+        ) {
+            let mut seen_conv_events: BTreeSet<(String, i64, String)> = events
+                .iter()
+                .map(|e| (e.conversation.clone(), e.received_ms, e.text.clone()))
+                .collect();
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (conversation, created_ms, raw_payload) = row;
+                    let Ok(payload) = serde_json::from_str::<Value>(&raw_payload) else {
+                        continue;
+                    };
+                    let extracted = payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            payload
+                                .get("message")
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_array)
+                                .map(|parts| {
+                                    parts
+                                        .iter()
+                                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string()
+                        });
+                    if extracted.is_empty() {
+                        continue;
+                    }
+                    if !seen_conv_events.insert((
+                        conversation.clone(),
+                        created_ms,
+                        extracted.clone(),
+                    )) {
+                        continue;
+                    }
+                    let (message_type, group_id, user_id) = if let Some(gid) =
+                        conversation.strip_prefix("group:").and_then(|s| s.parse::<i64>().ok())
+                    {
+                        ("group".to_string(), Some(gid), None)
+                    } else if let Some(uid) =
+                        conversation.strip_prefix("private:").and_then(|s| s.parse::<i64>().ok())
+                    {
+                        ("private".to_string(), None, Some(uid))
+                    } else {
+                        continue;
+                    };
+                    let event = Event {
+                        post_type: "message".to_string(),
+                        message_type,
+                        group_id,
+                        user_id,
+                        raw_message: extracted.clone(),
+                        message: Value::String(extracted.clone()),
+                        ..Event::default()
+                    };
+                    let is_private = conversation.starts_with("private:");
+                    events.push(ReplayEvent {
+                        conversation,
+                        received_ms: created_ms,
+                        event,
+                        text: extracted,
+                        at_self: false,
+                        urgent: is_private,
+                    });
+                }
+            }
+        }
+    }
+
+    events.sort_by(|a, b| {
+        a.received_ms
+            .cmp(&b.received_ms)
+            .then(a.conversation.cmp(&b.conversation))
+    });
 
     Ok(events)
 }
@@ -542,84 +638,157 @@ fn collect_memory_queries(events: &[ReplayEvent], social: &Value) -> Vec<(String
     queries
 }
 
+fn normalize_unit_f32(vec: &[f32]) -> Option<Vec<f32>> {
+    if vec.is_empty() || vec.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let norm_sq: f64 = vec.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    if norm_sq <= 0.0 || !norm_sq.is_finite() {
+        return None;
+    }
+    let inv = (1.0 / norm_sq.sqrt()) as f32;
+    Some(vec.iter().map(|&v| v * inv).collect())
+}
+
+fn load_cached_embeddings(conn: &rusqlite::Connection) -> Vec<Vec<f32>> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT e.embedding
+         FROM memory_embedding_cache e
+         JOIN memory m ON m.id = e.memory_id
+         WHERE length(e.embedding) >= 4 AND length(e.embedding) % 4 = 0
+         ORDER BY e.memory_id ASC
+         LIMIT 64",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)) else {
+        return Vec::new();
+    };
+    let mut expected_dim: Option<usize> = None;
+    let mut out = Vec::new();
+    for blob in rows.flatten() {
+        if blob.len() < 4 || blob.len() % 4 != 0 {
+            continue;
+        }
+        let raw: Vec<f32> = blob
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
+            .collect();
+        let Some(unit) = normalize_unit_f32(&raw) else {
+            continue;
+        };
+        match expected_dim {
+            None => {
+                expected_dim = Some(unit.len());
+                out.push(unit);
+            }
+            Some(dim) if unit.len() == dim => out.push(unit),
+            Some(_) => {}
+        }
+    }
+    out
+}
+
 fn sweep_memory(
     root: &Path,
     queries: &[(String, String)],
     cfg: &Value,
     events: &[ReplayEvent],
-) -> Result<(bool, Vec<MemorySweepPoint>), String> {
+) -> Result<(bool, bool, Vec<MemorySweepPoint>), String> {
     let Some(conn) = crate::memory::open_read_only_at_root(root)? else {
-        return Ok((false, Vec::new()));
+        return Ok((false, false, Vec::new()));
     };
     let max_mem_created: i64 = conn
         .query_row("SELECT COALESCE(MAX(created_at), 0) FROM memory", [], |r| r.get(0))
         .unwrap_or(0);
+    let cached_embeddings = load_cached_embeddings(&conn);
+    let dense_evaluated = !cached_embeddings.is_empty();
     let max_event_ts = events.iter().map(|e| e.received_ms).max().unwrap_or(0);
     let reference_now_ms = max_mem_created.max(max_event_ts);
     let owner = crate::social_state::owner_conversation(cfg);
     let store = MemoryStore::from_connection(conn, owner);
 
     let distances = [0.18, 0.22, 0.28];
-    let rank_offsets = [30.0, 60.0];
+    let rank_offsets = [10.0, 60.0];
+    let weight_pairs = [(1.0, 1.0), (1.0, 0.25), (0.25, 1.0)];
     let max_items_grid = [3usize, 5usize];
 
-    let mut out = Vec::with_capacity(distances.len() * rank_offsets.len() * max_items_grid.len());
+    let mut out = Vec::with_capacity(
+        distances.len() * rank_offsets.len() * weight_pairs.len() * max_items_grid.len(),
+    );
     for &max_distance in &distances {
         for &rank_offset in &rank_offsets {
-            for &max_items in &max_items_grid {
-                let config = RecallConfig {
-                    max_distance,
-                    rank_offset,
-                    max_items,
-                    reference_now_ms: Some(reference_now_ms),
-                    ..RecallConfig::default()
-                };
-                let mut queries_with_hits = 0usize;
-                let mut total_hits = 0usize;
-                let mut top_score_sum = 0.0f64;
-                let mut unique_ids = BTreeSet::new();
+            for &(sparse_weight, dense_weight) in &weight_pairs {
+                for &max_items in &max_items_grid {
+                    let config = RecallConfig {
+                        max_distance,
+                        rank_offset,
+                        sparse_weight,
+                        dense_weight,
+                        max_items,
+                        reference_now_ms: Some(reference_now_ms),
+                        ..RecallConfig::default()
+                    };
+                    let mut queries_with_hits = 0usize;
+                    let mut total_hits = 0usize;
+                    let mut top_score_sum = 0.0f64;
+                    let mut unique_ids = BTreeSet::new();
 
-                for (conv_key, query) in queries {
-                    let reader = store.for_reader(conv_key);
-                    let hits = recall_with_config(&reader, query, None, max_items, &[], &config)
-                        .map_err(|e| format!("memory recall sweep failed: {e}"))?;
-                    if let Some(first) = hits.first() {
-                        queries_with_hits += 1;
-                        top_score_sum += first.score;
+                    for (q_idx, (conv_key, query)) in queries.iter().enumerate() {
+                        let reader = store.for_reader(conv_key);
+                        let probe = if dense_evaluated {
+                            Some(cached_embeddings[q_idx % cached_embeddings.len()].as_slice())
+                        } else {
+                            None
+                        };
+                        let hits =
+                            recall_with_config(&reader, query, None, probe, max_items, &[], &config)
+                                .map_err(|e| format!("memory recall sweep failed: {e}"))?;
+                        if let Some(first) = hits.first() {
+                            queries_with_hits += 1;
+                            top_score_sum += first.score;
+                        }
+                        total_hits += hits.len();
+                        for hit in hits {
+                            unique_ids.insert(hit.id);
+                        }
                     }
-                    total_hits += hits.len();
-                    for hit in hits {
-                        unique_ids.insert(hit.id);
-                    }
+
+                    let q_count = queries.len();
+                    let avg_hits_per_query = if q_count > 0 {
+                        total_hits as f64 / q_count as f64
+                    } else {
+                        0.0
+                    };
+                    let mean_top_score = if queries_with_hits > 0 {
+                        top_score_sum / queries_with_hits as f64
+                    } else {
+                        0.0
+                    };
+                    out.push(MemorySweepPoint {
+                        label: format!(
+                            "d{max_distance:.2}_rrf{rank_offset:.0}_sw{sparse_weight:.2}_dw{dense_weight:.2}_k{max_items}"
+                        ),
+                        max_distance,
+                        rank_offset,
+                        sparse_weight,
+                        dense_weight,
+                        max_items,
+                        dense_evaluated,
+                        query_count: q_count,
+                        queries_with_hits,
+                        total_hits,
+                        avg_hits_per_query,
+                        mean_top_score,
+                        unique_memory_ids: unique_ids.len(),
+                    });
                 }
-
-                let q_count = queries.len();
-                let avg_hits_per_query = if q_count > 0 {
-                    total_hits as f64 / q_count as f64
-                } else {
-                    0.0
-                };
-                let mean_top_score = if queries_with_hits > 0 {
-                    top_score_sum / queries_with_hits as f64
-                } else {
-                    0.0
-                };
-                out.push(MemorySweepPoint {
-                    label: format!("d{max_distance:.2}_rrf{rank_offset:.0}_k{max_items}"),
-                    max_distance,
-                    rank_offset,
-                    max_items,
-                    query_count: q_count,
-                    queries_with_hits,
-                    total_hits,
-                    avg_hits_per_query,
-                    mean_top_score,
-                    unique_memory_ids: unique_ids.len(),
-                });
             }
         }
     }
-    Ok((true, out))
+    Ok((true, dense_evaluated, out))
 }
 
 /// Executes deterministic offline parameter sweeps read-only over the snapshot at `root`.
@@ -642,11 +811,11 @@ pub fn run_sweep(root: &Path, scope: SweepScope, seed: u64) -> Result<DreamSweep
     } else {
         Vec::new()
     };
-    let (memory_db_present, memory_sweep) =
+    let (memory_db_present, dense_evaluated, memory_sweep) =
         if matches!(scope, SweepScope::All | SweepScope::Memory) {
             sweep_memory(&canonical, &memory_queries, &cfg, &events)?
         } else {
-            (false, Vec::new())
+            (false, false, Vec::new())
         };
 
     Ok(DreamSweepReport {
@@ -658,6 +827,7 @@ pub fn run_sweep(root: &Path, scope: SweepScope, seed: u64) -> Result<DreamSweep
         timing_samples_replayed: timing_samples.len(),
         memory_queries_replayed: memory_queries.len(),
         memory_db_present,
+        dense_evaluated,
         wake_sweep,
         timing_sweep,
         memory_sweep,
@@ -866,6 +1036,7 @@ mod tests {
         assert!(first.timing_samples_replayed >= 5);
         assert!(first.memory_queries_replayed >= 1);
         assert!(first.memory_db_present);
+        assert!(!first.dense_evaluated, "empty embedding cache must report dense_evaluated=false");
         assert!(!first.wake_sweep.is_empty());
         assert!(!first.timing_sweep.is_empty());
         assert!(!first.memory_sweep.is_empty());
@@ -896,6 +1067,181 @@ mod tests {
             .expect("max_items=5 point");
         assert!(cap5.total_hits >= cap3.total_hits);
         assert!(cap3.avg_hits_per_query <= 3.0 + 1e-9);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dream_rsi_reads_conversations_db_and_varies_by_dense_thresholds() {
+        let root = snapshot_fixture("dense-convdb");
+        // Seed conversations.db with a recorded user message on a separate private conversation.
+        {
+            let conn = Connection::open(root.join("data/conversations.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation TEXT NOT NULL, UNIQUE(conversation,generation));
+                 CREATE TABLE turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, conversation TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, begun_ms INTEGER NOT NULL, ended_ms INTEGER, result TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, turn_id TEXT NOT NULL, attempt_id TEXT, kind TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL);
+                 PRAGMA user_version=3;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions(id,conversation,generation) VALUES('s-conv','private:8808','g1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turns(id,session_id,conversation,profile,state,begun_ms,ended_ms) \
+                 VALUES('t-conv','s-conv','private:8808','reserved2','completed',170000*10000+20000,170000*10000+21000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events(session_id,turn_id,kind,payload,created_ms) \
+                 VALUES('s-conv','t-conv','user',?1,170000*10000+20500)",
+                [json!({"text": "只有会话库里的独特查询词条"}).to_string()],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+
+        // Seed memory_embedding_cache with normalized 512-d vectors at distinct cosine distances
+        // from e0 = (1, 0, ...) so max_distance 0.18 vs 0.28 must admit different memories.
+        {
+            let conn = her_memory::prepare_connection(
+                Connection::open(root.join("data/memory.db")).unwrap(),
+            )
+            .unwrap();
+            let mut extra_ids = Vec::new();
+            for (idx, content) in [
+                "纯向量邻近记忆一号完全不重叠词汇",
+                "纯向量边界记忆二号完全不重叠词汇",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let id = write_memory(
+                    &conn,
+                    &MemoryInput {
+                        owner_type: "session",
+                        owner_id: "group:420042",
+                        scope: "group",
+                        kind: "fact",
+                        subject: Some(&format!("向量-{idx}")),
+                        content,
+                        tags: Some("向量"),
+                        source: "fixture",
+                        importance: 0.7,
+                    },
+                )
+                .unwrap();
+                extra_ids.push(id);
+            }
+            let model = [1u8; 32];
+            let encode_unit = |cos_theta: f32| -> Vec<u8> {
+                let mut v = vec![0.0f32; 512];
+                v[0] = cos_theta;
+                v[1] = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+                v.into_iter().flat_map(f32::to_ne_bytes).collect()
+            };
+            // Distance 0.0 -> admitted by 0.18, 0.22, 0.28.
+            conn.execute(
+                "INSERT INTO memory_embedding_cache(memory_id, model, embedding) VALUES(?1, ?2, ?3)",
+                rusqlite::params![extra_ids[0], model.as_slice(), encode_unit(1.0)],
+            )
+            .unwrap();
+            // Distance 1 - 0.76 = 0.24 -> excluded by 0.18 & 0.22, admitted by 0.28.
+            conn.execute(
+                "INSERT INTO memory_embedding_cache(memory_id, model, embedding) VALUES(?1, ?2, ?3)",
+                rusqlite::params![extra_ids[1], model.as_slice(), encode_unit(0.76)],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+
+        let report = run_sweep(&root, SweepScope::All, 777).unwrap();
+        // 5 inbound events + 1 conversations.db event => >= 6.
+        assert!(
+            report.wake_events_replayed >= 6,
+            "expected conversations.db user message to be replayed, got {}",
+            report.wake_events_replayed
+        );
+
+        let tight_dist = report
+            .memory_sweep
+            .iter()
+            .filter(|p| (p.max_distance - 0.18).abs() < 1e-6 && p.max_items == 5)
+            .map(|p| p.total_hits)
+            .max()
+            .unwrap_or(0);
+        let wide_dist = report
+            .memory_sweep
+            .iter()
+            .filter(|p| (p.max_distance - 0.28).abs() < 1e-6 && p.max_items == 5)
+            .map(|p| p.total_hits)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            wide_dist > tight_dist,
+            "expected max_distance=0.28 ({wide_dist}) to admit more dense hits than 0.18 ({tight_dist})"
+        );
+        assert!(report.dense_evaluated, "expected dense_evaluated=true when embeddings exist");
+
+        let sparse_heavy = report
+            .memory_sweep
+            .iter()
+            .find(|p| {
+                (p.max_distance - 0.28).abs() < 1e-6
+                    && (p.rank_offset - 10.0).abs() < 1e-6
+                    && (p.sparse_weight - 1.0).abs() < 1e-6
+                    && (p.dense_weight - 0.25).abs() < 1e-6
+                    && p.max_items == 5
+            })
+            .expect("sparse-heavy point");
+        let dense_heavy = report
+            .memory_sweep
+            .iter()
+            .find(|p| {
+                (p.max_distance - 0.28).abs() < 1e-6
+                    && (p.rank_offset - 10.0).abs() < 1e-6
+                    && (p.sparse_weight - 0.25).abs() < 1e-6
+                    && (p.dense_weight - 1.0).abs() < 1e-6
+                    && p.max_items == 5
+            })
+            .expect("dense-heavy point");
+        let rrf60 = report
+            .memory_sweep
+            .iter()
+            .find(|p| {
+                (p.max_distance - 0.28).abs() < 1e-6
+                    && (p.rank_offset - 60.0).abs() < 1e-6
+                    && (p.sparse_weight - 1.0).abs() < 1e-6
+                    && (p.dense_weight - 1.0).abs() < 1e-6
+                    && p.max_items == 5
+            })
+            .expect("rrf60 point");
+        let rrf10 = report
+            .memory_sweep
+            .iter()
+            .find(|p| {
+                (p.max_distance - 0.28).abs() < 1e-6
+                    && (p.rank_offset - 10.0).abs() < 1e-6
+                    && (p.sparse_weight - 1.0).abs() < 1e-6
+                    && (p.dense_weight - 1.0).abs() < 1e-6
+                    && p.max_items == 5
+            })
+            .expect("rrf10 point");
+        assert!(
+            (sparse_heavy.mean_top_score - dense_heavy.mean_top_score).abs() > 1e-6,
+            "expected distinct mean_top_score for sparse_weight vs dense_weight ({} vs {})",
+            sparse_heavy.mean_top_score,
+            dense_heavy.mean_top_score
+        );
+        assert!(
+            (rrf10.mean_top_score - rrf60.mean_top_score).abs() > 1e-6,
+            "expected distinct mean_top_score for rank_offset 10 vs 60 ({} vs {})",
+            rrf10.mean_top_score,
+            rrf60.mean_top_score
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

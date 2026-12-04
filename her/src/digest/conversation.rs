@@ -7,8 +7,8 @@ use super::hygiene::{
 use crate::conversation_state::ConversationState;
 use crate::harness::one_shot::OneShot;
 use crate::memory::{
-    CardEvidenceInput, DigestCardWrite, DigestCursor, EventSourceLink, MemoryStore, NewDatedEvent,
-    NewMemory, VisibleCard,
+    ActiveMemoryRecord, CardEvidenceInput, DigestCardWrite, DigestCursor, DigestMemorySupersession,
+    EventSourceLink, MemoryStore, NewDatedEvent, NewMemory, VisibleCard,
 };
 use crate::runtime::RuntimeContext;
 use serde_json::Value;
@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The one digest prompt (system message); the conversation evidence follows as the user message.
-pub(crate) const PROMPT: &str = "你在整理自己对这个会话里的人和事的记忆。下面是这个会话自上次整理以来的新消息（#序号 发言人：内容；“我”是你自己说过的话），后面可能附有当前人物印象参考。用你自己的判断，挑出以后和他们相处还会用得上的东西：这个人是谁、他在意什么、约定和承诺、发生过的事。你写下的都是你的推断，不是原话，也不能覆盖或修改管理员事实。输出 JSON：如果只需记录一般记忆，输出数组 [{\"subject\":\"人名或话题名\",\"content\":\"一句话，200 字以内\",\"seq\":消息序号,\"quote\":\"引用的消息原话片段\",\"scope\":\"可选适用范围或[iff 条件]\",\"supersedes\":\"可选被替代的旧推断\"}]（最多 8 项，没有就输出 []）；如果要更新人物印象卡或记录带日期的重要共同经历事件，输出对象 {\"memories\":[...],\"cards\":[{\"personId\":\"对方ID或称呼\",\"summary\":\"简短分条总结\",\"evidence\":[{\"seq\":消息序号,\"quote\":\"引用的消息原话片段\"}],\"supersedes\":[\"可选被替代的旧推断行\"],\"notes\":[{\"subject\":\"细节主题\",\"content\":\"补充细节\"}]}],\"events\":[{\"occurredAt\":\"YYYY-MM-DD\",\"participants\":[\"参与者\"],\"summary\":\"事件摘要\",\"sourceSeqs\":[消息序号],\"quote\":\"原话片段\"}]}。每条记忆、印象卡结论和事件都必须引用真实消息序号与原话片段，不要编造，不要混入其他会话的内容；如新消息替代了旧推断，请填写 supersedes 并只保留更新后的结论，不要把相互矛盾的旧推断和新推断并列写出；没有值得记的就输出 []。不要输出其他内容。";
+pub(crate) const PROMPT: &str = "你在整理自己对这个会话里的人和事的记忆。下面是这个会话自上次整理以来的新消息（#序号 发言人：内容；“我”是你自己说过的话），后面可能附有当前人物印象参考。用你自己的判断，挑出以后和他们相处还会用得上的东西：这个人是谁、他在意什么、约定和承诺、发生过的事。你写下的都是你的推断，不是原话，也不能覆盖或修改管理员事实。输出 JSON：如果只需记录一般记忆，输出数组 [{\"subject\":\"人名或话题名\",\"content\":\"一句话，200 字以内\",\"seq\":消息序号,\"quote\":\"引用的消息原话片段\",\"scope\":\"可选适用范围或[iff 条件]\",\"supersedes\":\"可选被替代的旧推断\"}]（最多 8 项，没有就输出 []）；如果要更新人物印象卡或记录带日期的重要共同经历事件，输出对象 {\"memories\":[...],\"cards\":[{\"personId\":\"对方ID或称呼\",\"summary\":\"简短分条总结\",\"evidence\":[{\"seq\":消息序号,\"quote\":\"引用的消息原话片段\"}],\"supersedes\":[\"可选被替代的旧推断行\"],\"notes\":[{\"subject\":\"细节主题\",\"content\":\"补充细节\",\"seq\":消息序号,\"quote\":\"引用的消息原话片段\"}]}],\"events\":[{\"occurredAt\":\"YYYY-MM-DD\",\"participants\":[\"参与者\"],\"summary\":\"事件摘要\",\"sourceSeqs\":[消息序号],\"quote\":\"原话片段\"}]}。每条记忆、印象卡结论、补充细节和事件都必须引用真实消息序号与原话片段，不要编造，不要混入其他会话的内容；如新消息替代了旧推断，请填写 supersedes 并只保留更新后的结论，不要把相互矛盾的旧推断和新推断并列写出；没有值得记的就输出 []。不要输出其他内容。";
 
 const MAX_ITEMS: usize = 8;
 const MAX_CONTENT_CHARS: usize = 200;
@@ -189,7 +189,16 @@ impl<'a> Digest<'a> {
             .into_iter()
             .map(|m| (m.subject, m.content, m.kind))
             .collect();
-        let card_plans = self.build_card_plans(key, &batch.evidence_messages, &verified_cards, &parsed.cards, &mut owned_notes)?;
+        let mut superseded_memories = verified_memories.superseded;
+        let card_plans = self.build_card_plans(
+            key,
+            &batch.evidence_messages,
+            &verified_cards,
+            &parsed.cards,
+            &existing_memories,
+            &mut owned_notes,
+            &mut superseded_memories,
+        )?;
         let event_plans = self.build_event_plans(key, &batch.evidence_messages, &parsed.events, now);
         let conv_scope = conv_scope_kind(key);
         let memories: Vec<NewMemory<'_>> = owned_notes
@@ -241,7 +250,7 @@ impl<'a> Digest<'a> {
                 &memories,
                 &card_writes,
                 &event_writes,
-                &verified_memories.superseded,
+                &superseded_memories,
             )
             .map_err(|_| DigestError::Storage)?
         {
@@ -415,7 +424,9 @@ impl Digest<'_> {
         batch_messages: &[evidence::EvidenceMessage],
         verified_cards: &[VerifiedCardState],
         parsed_cards: &[ParsedCard],
+        existing_memories: &[ActiveMemoryRecord],
         notes_out: &mut Vec<(Option<String>, String, Option<&'static str>)>,
+        superseded_out: &mut Vec<DigestMemorySupersession>,
     ) -> Result<Vec<CardWritePlan>, DigestError> {
         let conv_scope = conv_scope_kind(key);
         let is_owner_private = crate::config::owner_id(self.cfg)
@@ -483,22 +494,43 @@ impl Digest<'_> {
 
             let (summary, overflow_lines) = cap_card_summary(&owner_fact_lines, &inference_lines, max_card_tokens);
             for line in overflow_lines {
-                notes_out.push((Some(person_id.clone()), line, Some("impression")));
+                if !hygiene::conflicts_with_fact_or_owner_fact(
+                    existing_memories,
+                    &owner_fact_lines,
+                    &line,
+                    &card.supersedes,
+                ) {
+                    push_note_with_hygiene(
+                        notes_out,
+                        superseded_out,
+                        existing_memories,
+                        Some(person_id.clone()),
+                        line,
+                        Some("impression"),
+                        &card.supersedes,
+                    );
+                }
             }
             for note in &card.notes {
-                if let Some(verified_note) = hygiene::verify_card_note(
+                if let Some((verified_note, note_supersedes)) = hygiene::verify_card_note(
                     self.context,
                     self.cfg,
                     key,
                     conv_scope,
                     batch_messages,
+                    existing_memories,
+                    &owner_fact_lines,
                     note,
                 ) {
-                    notes_out.push((
+                    push_note_with_hygiene(
+                        notes_out,
+                        superseded_out,
+                        existing_memories,
                         verified_note.subject.or_else(|| Some(person_id.clone())),
                         verified_note.content,
                         verified_note.kind,
-                    ));
+                        &note_supersedes,
+                    );
                 }
             }
 
@@ -726,6 +758,58 @@ impl Digest<'_> {
     }
 }
 
+fn push_note_with_hygiene(
+    notes_out: &mut Vec<(Option<String>, String, Option<&'static str>)>,
+    superseded_out: &mut Vec<DigestMemorySupersession>,
+    existing_memories: &[ActiveMemoryRecord],
+    subject: Option<String>,
+    content: String,
+    kind: Option<&'static str>,
+    supersedes: &[String],
+) {
+    // Drop earlier in-batch inferences superseded or contradicted by this note, remapping any
+    // replacement indices in `superseded_out`.
+    let mut idx = 0usize;
+    while idx < notes_out.len() {
+        let prev_content = &notes_out[idx].1;
+        let explicit = supersedes
+            .iter()
+            .any(|t| hygiene::matches_supersedes_target(prev_content, t));
+        if explicit || hygiene::lines_contradict_or_supersede(prev_content, &content) {
+            notes_out.remove(idx);
+            let new_target_idx = notes_out.len();
+            for sup in superseded_out.iter_mut() {
+                if let Some(rep) = sup.replacement_memory_index {
+                    if rep == idx {
+                        sup.replacement_memory_index = Some(new_target_idx);
+                    } else if rep > idx {
+                        sup.replacement_memory_index = Some(rep - 1);
+                    }
+                }
+            }
+        } else {
+            idx += 1;
+        }
+    }
+
+    let note_idx = notes_out.len();
+    notes_out.push((subject, content.clone(), kind));
+
+    for old in existing_memories.iter().filter(|m| !m.is_fact) {
+        let explicit = supersedes.iter().any(|t| {
+            t.trim().parse::<i64>().ok() == Some(old.id)
+                || hygiene::matches_supersedes_target(&old.content, t)
+        });
+        let implicit = hygiene::lines_contradict_or_supersede(&old.content, &content);
+        if (explicit || implicit) && !superseded_out.iter().any(|s| s.old_memory_id == old.id) {
+            superseded_out.push(DigestMemorySupersession {
+                old_memory_id: old.id,
+                replacement_memory_index: Some(note_idx),
+            });
+        }
+    }
+}
+
 fn cap_card_summary(
     owner_facts: &[String],
     inference_lines: &[String],
@@ -884,12 +968,22 @@ fn parse_card_notes(values: &[Value]) -> Vec<ParsedCardNote> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.chars().take(MAX_SUBJECT_CHARS).collect());
+            let quote = parse_optional_str(value, &["quote"]).or_else(|| {
+                value
+                    .get("evidence")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|ev| parse_optional_str(ev, &["quote"]))
+            });
+            let supersedes =
+                parse_string_list(value.get("supersedes").or_else(|| value.get("replaces")));
             Some(ParsedCardNote {
                 subject,
                 content,
                 source_seqs: parse_seq_list(value),
-                quote: parse_optional_str(value, &["quote"]),
+                quote,
                 scope: parse_optional_str(value, &["scope", "conversation"]),
+                supersedes,
             })
         })
         .take(MAX_ITEMS)
