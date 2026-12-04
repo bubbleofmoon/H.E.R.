@@ -267,7 +267,17 @@ def load_and_summarize(
     return 0, summarize_log(done.stdout or "", max_lines=max_lines)
 
 
+def _configure_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(description="Summarize failures from a failed GitHub Actions run log.")
     parser.add_argument("run_id", nargs="?", help="Numeric GitHub Actions run ID")
     parser.add_argument("--log-file", type=Path, help="Read saved `--log-failed` file instead of calling gh")

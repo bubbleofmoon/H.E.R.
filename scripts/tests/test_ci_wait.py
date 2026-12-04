@@ -864,6 +864,43 @@ class CiWait(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertIn('switching from quick.yml', out)
 
+    def test_main_reconfigures_narrow_stdout_to_utf8_for_emoji_panic_lines(self):
+        import contextlib
+        import io
+        from unittest import mock
+
+        module = load_module()
+        self.server.runs = lambda: [self.make_run(12, sha=SHA_B, conclusion='failure')]
+        self.server.jobs = [{'id': 22, 'name': 'quick (windows, chat_mode_e2e)', 'conclusion': 'failure'}]
+        self.server.log = (
+            STAMPED
+            + "thread 'x' panicked at tests\\a.rs:1:1:\n"
+            + STAMPED
+            + "  got [(\"group:1\", \"\U0001f914 收到，正在思考…\")]\n"
+            + STAMPED
+            + 'EXIT chat_mode_e2e: 101\n'
+        )
+
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        narrow_out = io.TextIOWrapper(raw_out, encoding='ascii', errors='strict')
+        narrow_err = io.TextIOWrapper(raw_err, encoding='ascii', errors='strict')
+        env = {
+            'HER_GITHUB_API': self.server.api,
+            'HER_CI_WAIT_DIR': str(self.cache),
+            'HER_CI_WAIT_REFRESH': str(REFRESH),
+            'HER_CI_WAIT_TEST_TOKEN': 'dummy',
+        }
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(narrow_out), contextlib.redirect_stderr(narrow_err):
+            rc = module.main(['--branch', 'her/1-x', '--sha', SHA_B, '--target', 'unit', '--once'])
+        narrow_out.flush()
+        narrow_err.flush()
+        self.assertEqual(rc, 1)
+        rendered = raw_out.getvalue().decode('utf-8')
+        self.assertIn('CI failure', rendered)
+        self.assertIn('\U0001f914 收到，正在思考…', rendered)
+        self.assertNotIn('UnicodeEncodeError', rendered)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

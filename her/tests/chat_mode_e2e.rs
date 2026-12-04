@@ -3124,14 +3124,19 @@ fn t249_e2e_voice_helper_failure_falls_back_and_replay_uses_persisted_transcript
         ) else {
             return false;
         };
-        db.query_row(
-            "SELECT stage FROM inbound_events WHERE event_key = ?1",
-            [format!("{GROUP_KEY}|message:24920")],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-        .as_deref()
-            == Some("handled")
+        let is_handled = |id: &str| {
+            db.query_row(
+                "SELECT stage FROM inbound_events WHERE event_key = ?1",
+                [format!("{GROUP_KEY}|message:{id}")],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .as_deref()
+                == Some("handled")
+        };
+        is_handled("24920")
+            && is_handled("24921")
+            && rig.ledger().iter().filter(|r| r["k"] == "ended").count() >= 2
     }));
 
     // Stop candidate, mark 24920 back to `received` to simulate a pre-settlement restart replay,
