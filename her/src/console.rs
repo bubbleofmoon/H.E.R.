@@ -1157,7 +1157,7 @@ fn handle_prompt_for(
             "context": sticker_context,
             "strategy": strategy,
         },
-        "voices": voice_http::prompt_summary(context, cfg),
+        "voices": crate::voice_delivery::prompt_summary(context, cfg),
     })
 }
 
@@ -3632,7 +3632,7 @@ fn note_engagement_ended(out: &mut Value) {
 
 /// #46: a send to a group where QQ has muted her is refused here, before quota, quote or gateway
 /// work. The result says until when; an open turn is marked ended so it closes as a clean sleep.
-pub(super) fn mute_send_denial(context: &RuntimeContext, cfg: &Value, key: &str, token: &str) -> Result<(), (u16, String)> {
+pub(crate) fn mute_send_denial(context: &RuntimeContext, cfg: &Value, key: &str, token: &str) -> Result<(), (u16, String)> {
     let Some(mute) = crate::group_mute::active(context, key) else { return Ok(()) };
     if !token.is_empty() {
         let epoch = crate::conversation_state::token_epoch(token);
@@ -3748,89 +3748,6 @@ fn face_entry(index: usize, face_id: &str, text: &str, img: Option<(&[u8], &str)
 /// Configured JS source-count/byte budgets apply before shared normalization.
 fn build_media_images(context: &RuntimeContext, cfg: &Value, media_list: &[Value]) -> Vec<Value> {
     crate::media::images(context, cfg, media_list)
-}
-
-/// Numeric coercion for the legacy voice configuration.
-pub(crate) fn voice_config_number(value: &Value) -> f64 {
-    agent::js_number(Some(value))
-}
-
-/// Checked numeric coercion for live voice settings and duration warnings: rejects `null`,
-/// booleans, empty/whitespace strings, non-scalar values, and non-finite numbers.
-pub(crate) fn checked_voice_config_number(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(_) => {
-            let number = voice_config_number(value);
-            number.is_finite().then_some(number)
-        }
-        Value::String(text) if !text.trim_matches(social_policy_js_trim_char).is_empty() => {
-            let number = voice_config_number(value);
-            number.is_finite().then_some(number)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn warn_configured_voice_duration(cfg: &Value) {
-    static WARNED_SECONDS: std::sync::Mutex<Option<HashSet<u64>>> = std::sync::Mutex::new(None);
-
-    let Some(raw) = crate::settings::VOICE_MAX_SECONDS.found_in(cfg) else { return };
-    let Some(seconds) = checked_voice_config_number(raw) else { return };
-    let ceiling = crate::voice::QQ_MAX_SECONDS;
-    if seconds.is_finite() && seconds > ceiling {
-        let Ok(mut warned_seconds) = WARNED_SECONDS.try_lock() else { return };
-        let first_warning = warned_seconds.get_or_insert_with(HashSet::new).insert(seconds.to_bits());
-        drop(warned_seconds);
-        if first_warning {
-            crate::safe_println!("[voice] socialV2.voice.maxSeconds={seconds} exceeds QQ limit; clamped to {ceiling}s");
-        }
-    }
-}
-
-/// JS `listAudioFiles` on a selected runtime: hidden names are skipped, only four directory levels
-/// below the root are read, and anything that cannot be read is skipped instead of failing the list
-/// (`readdir` errors are swallowed; only regular files count, so links are skipped). Every directory
-/// and file still passes the contained resolver, which rejects links and escapes.
-fn list_audio_files_for_runtime(context: &RuntimeContext, relative_dir: &str) -> Vec<(String, u64)> {
-    let contained = |relative: &str, intent: PathIntent| {
-        let path = context.resolve_path(RuntimeArea::Resources, relative, intent).ok()?;
-        let checked = context.resolve_path(RuntimeArea::Resources, relative, intent).ok()?;
-        (checked == path).then_some(path)
-    };
-    let mut files = Vec::new();
-    let mut stack = vec![(relative_dir.to_string(), 0usize)];
-    while let Some((directory, depth)) = stack.pop() {
-        if depth > 4 {
-            continue;
-        }
-        let Some(path) = contained(&directory, PathIntent::ReadDirectory) else { continue };
-        let Ok(entries) = std::fs::read_dir(&path) else { continue };
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else { continue };
-            if name.starts_with('.') {
-                continue;
-            }
-            let child = if directory.is_empty() { name.clone() } else { format!("{directory}/{name}") };
-            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else { continue };
-            if metadata.is_dir() {
-                stack.push((child, depth + 1));
-            } else if metadata.is_file() && crate::voice::is_audio_file(&name) {
-                let Some(file_path) = contained(&child, PathIntent::ReadFile) else { continue };
-                let Ok(size) = std::fs::metadata(file_path).map(|m| m.len()) else { continue };
-                let name = if relative_dir.is_empty() {
-                    child
-                } else {
-                    match child.strip_prefix(relative_dir).and_then(|rest| rest.strip_prefix('/')) {
-                        Some(rest) => rest.to_string(),
-                        None => continue,
-                    }
-                };
-                files.push((name, size));
-            }
-        }
-    }
-    files.sort_by(|left, right| crate::voice::compare_names(&left.0, &right.0));
-    files
 }
 
 /// 数值字段归一化：非数字时回落到当前值，其余按 (min, max) 取整/夹紧。
@@ -4177,7 +4094,7 @@ fn handle_social_config_post_tx(
             merged.insert("agentPreset".into(), json!(s));
         }
         let mut merged_v = Value::Object(merged);
-        voice_http::clamp_config_max_seconds(&mut merged_v);
+        crate::voice_delivery::clamp_config_max_seconds(&mut merged_v);
         file["socialV2"] = merged_v.clone();
         for setting in [
             crate::settings::wake_timing::HARD_CAP,
@@ -6350,7 +6267,7 @@ fn send_guard_for(context: &RuntimeContext, _cfg: &Value, key: &str, epoch: &str
     let conv = doc.conversation(key).ok_or_else(cancelled)?;
     if doc.paused()
         || !crate::config::social_v2_enabled(cfg)
-        || !(if tool_flag == "sendVoice" { voice_http::send_voice_tool_enabled(cfg) } else { tool_enabled(cfg, tool_flag) })
+        || !(if tool_flag == "sendVoice" { crate::voice_delivery::send_voice_tool_enabled(cfg) } else { tool_enabled(cfg, tool_flag) })
         || !conversation_matches_epoch(&conv, epoch) {
         return Err(cancelled());
     }
@@ -7062,12 +6979,42 @@ fn onebot_for_runtime(
     context: &RuntimeContext,
     cfg: &Value,
 ) -> Result<crate::onebot::OneBot, String> {
-    let token = crate::onebot::access_token_from_config(cfg);
-    let url = context
-        .dependency_url("onebot")
-        .ok_or_else(|| "selected OneBot dependency is unavailable".to_string())?;
-    crate::onebot::OneBot::try_new_url(url, token)
-        .map_err(|error| format!("selected OneBot dependency is invalid: {error}"))
+    crate::voice_delivery::onebot_for_runtime(context, cfg)
+}
+
+/// Recorded text fallback for `voice_delivery::say_voice` (used by both console HTTP and in-process Harness).
+pub(crate) fn say_voice_fallback_text(
+    context: &RuntimeContext,
+    cfg: &Value,
+    req: &crate::voice_delivery::TextFallbackRequest<'_>,
+) -> (u16, Value) {
+    let messages = match agent::prepare_text_batch(
+        cfg,
+        vec![req.canonical_text.to_string()],
+        "say-voice-fallback",
+    ) {
+        Ok(messages) => messages,
+        Err((status, msg)) => return (status, json!({ "ok": false, "error": msg })),
+    };
+    let empty_body = json!({});
+    let call = agent::SendCall {
+        key: req.storage_key,
+        kind: req.kind,
+        id_s: req.id_s,
+        token: req.token,
+        messages,
+        reply_ref: String::new(),
+        at_user: None,
+        gap_mode: "auto",
+        body: &empty_body,
+        flavor: agent::SendFlavor::Message,
+        policy: GuardPolicy::Reserved2,
+        resolved_quote: None,
+    };
+    match agent::execute_send(context, cfg, &call) {
+        Ok((status, out)) => (status, out),
+        Err((status, msg)) => (status, json!({ "ok": false, "error": msg })),
+    }
 }
 
 /// The quoted message's own words (JS `resolveReplyInfo`: `segmentsToText(raw.message ?? [], {resolveAtName:
@@ -7555,7 +7502,7 @@ fn effective_social_v2(file_section: Option<&Value>) -> Value {
     let prompt_chars = if prompt_chars.is_finite() && prompt_chars > 0.0 { prompt_chars.round().clamp(100.0, 8000.0) } else { 2000.0 };
     section.insert("initialPromptMaxChars".to_string(), json!(prompt_chars as i64));
     let mut section = Value::Object(section);
-    voice_http::apply_config_defaults(&mut section);
+    crate::voice_delivery::apply_config_defaults(&mut section);
     let mut document = json!({"socialV2": section});
     crate::settings::complete_timing(&mut document);
     let wake = crate::wake::effective_wake_defaults(&document);

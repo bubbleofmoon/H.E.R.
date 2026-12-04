@@ -27,7 +27,7 @@ impl SettingKind for VoiceNumber {
     }
 
     fn read(&self, found: &Value) -> Option<Value> {
-        let number = crate::console::checked_voice_config_number(found)?;
+        let number = crate::voice_delivery::checked_voice_config_number(found)?;
         self.valid_lower_bound(number).then(|| crate::voice::json_number(number.min(self.max)))
     }
 

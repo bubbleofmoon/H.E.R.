@@ -79,6 +79,7 @@ mod media;
 mod subprocess;
 mod process_tree;
 mod voice;
+mod voice_delivery;
 mod voice_stt;
 mod voice_tts;
 mod forward_fmt;
