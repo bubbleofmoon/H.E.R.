@@ -17,7 +17,7 @@ messages of the objects it publishes (`--objects-from-stdin`). `.githooks/pre-pu
 tree scan, then the blob scan and the message scan for every ref being pushed, so a clean
 checkout does not excuse a dirty branch, tag or ancestor, and a clean tree does not excuse a
 dirty commit or annotated-tag message. Every issue, comment or pull-request body
-goes through `scripts/gh-public.ps1` or `scripts/gh-public.sh`, which scan the body file and
+goes through `scripts/gh-public.ps1` or `scripts/gh-public.sh` (thin launchers over `scripts/gh-public.py`), which scan the body file and
 any published title or label and call `gh` only when all of it is clean; they accept only
 `gh issue create|comment` and `gh pr create|comment|edit` on the public repository with one real body-file option, and
 refuse an inline body, a stdin body, a second body file, `-F`/`-f` fields, attachments,
@@ -33,7 +33,7 @@ never a supplied value.
 Install Python 3, Node.js 24 with its bundled npm and pinned gitleaks 8.30.0 for local tooling. Install Rust stable for native Cargo checks. See [Rust build and validation](docs/agents/rust-validation.md) for the hosted job matrix, native checks and isolated fixtures.
 
 The guard tests itself: `python -I scripts/tests/test_scan_public.py`,
-`python -I scripts/tests/test_pre_push_hook.py`, `python -I scripts/tests/test_gh_public.py` and `python -I scripts/tests/test_check_repo.py`
+`python -I scripts/tests/test_pre_push_hook.py`, `python -I scripts/tests/test_gh_public.py`, `python -I scripts/tests/test_gh_public_py.py` and `python -I scripts/tests/test_check_repo.py`
 run against synthetic samples and a stub `gh`, and need gitleaks on `PATH` or `HER_GITLEAKS`. `.githooks/pre-push` and `scripts/gh-public` need it too; without it they refuse with `scanner-missing` (exit 3), not with a finding. After a clean scan, `scripts/gh-public` exits 4 when `gh` itself fails (`gh-failed`). Install the pinned version with `python -I scripts/ci/install-gitleaks.py <dir>` and point `HER_GITLEAKS` at it (host paths: `docs/agents/rust-validation.md`).
 
 Agents and scripts share one GitHub API limit (5,000 REST calls an hour per account, plus secondary limits on bursts). `scripts/ci-wait.py` is the one CI waiter, run by coordinators. It keeps one cached run list per machine and workflow file (`~/.cache/her-ci-wait`, Windows `%LOCALAPPDATA%\her-ci-wait`) and refreshes it at most every 100 s with conditional requests. It slows down when the budget runs low and makes no call before the reset after a rate-limit 403 or a 429. Its exits 4 and 5 are never a result. Against a local test server it uses its own cache folder and never sends a real token. Rules: `docs/agents/coordinator.md` "GitHub API budget". `python -I scripts/tests/test_ci_wait.py` tests the waiter without contacting GitHub.
