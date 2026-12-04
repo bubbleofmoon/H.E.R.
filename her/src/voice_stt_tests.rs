@@ -16,17 +16,9 @@ pub(crate) fn silk(packets: usize) -> Vec<u8> {
     bytes
 }
 
-/// One request the fake helper read: its request line, its `Content-Type` and its body.
-#[derive(Clone, Debug)]
-pub(crate) struct Request {
-    pub(crate) line: String,
-    pub(crate) content_type: String,
-    pub(crate) body: Vec<u8>,
-}
-
 pub(crate) struct FakeEngine {
     pub(crate) origin: String,
-    pub(crate) requests: Arc<Mutex<Vec<Request>>>,
+    pub(crate) requests: Arc<Mutex<Vec<String>>>,
 }
 
 /// A loopback transcription helper. Each connection's request (head and `Content-Length` body) is read and recorded,
@@ -62,7 +54,7 @@ fn header(head: &str, name: &str) -> Option<String> {
     })
 }
 
-fn read_request(stream: &mut std::net::TcpStream) -> Request {
+fn read_request(stream: &mut std::net::TcpStream) -> String {
     let mut data = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -70,15 +62,11 @@ fn read_request(stream: &mut std::net::TcpStream) -> Request {
             let head = String::from_utf8_lossy(&data[..end]).to_string();
             let length = header(&head, "content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
             if data.len() >= end + 4 + length {
-                return Request {
-                    line: head.split("\r\n").next().unwrap_or("").to_string(),
-                    content_type: header(&head, "content-type").unwrap_or_default(),
-                    body: data[end + 4..end + 4 + length].to_vec(),
-                };
+                return head.split("\r\n").next().unwrap_or("").to_string();
             }
         }
         match stream.read(&mut buf) {
-            Ok(0) | Err(_) => return Request { line: String::new(), content_type: String::new(), body: data },
+            Ok(0) | Err(_) => return String::new(),
             Ok(n) => data.extend_from_slice(&buf[..n]),
         }
     }
@@ -120,39 +108,6 @@ fn record_message(url: &str) -> Value {
 /// Set the notice clock of `context`'s runtime (the test stand-in for the notice limiter's time).
 fn notice_clock(context: &RuntimeContext, ms: i64) {
     NOTICE_CLOCK.lock().unwrap().insert(context.runtime_root().to_path_buf(), ms);
-}
-
-/// A SILK record of about `bytes` bytes in 32 KB packets (1500 of them fit one minute).
-fn big_silk(bytes: usize) -> Vec<u8> {
-    let mut record = vec![0x02];
-    record.extend_from_slice(b"#!SILK_V3");
-    while record.len() < bytes {
-        record.extend_from_slice(&32_000i16.to_le_bytes());
-        record.extend(std::iter::repeat_n(0xA5u8, 32_000));
-    }
-    record
-}
-
-/// A loopback helper that reads its request a kilobyte at a time, 20 ms apart, and hangs up after three seconds.
-fn slow_reading_engine() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            std::thread::spawn(move || {
-                let started = Instant::now();
-                let mut buf = [0u8; 1024];
-                while started.elapsed() < Duration::from_secs(3) {
-                    match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => std::thread::sleep(Duration::from_millis(20)),
-                    }
-                }
-            });
-        }
-    });
-    origin
 }
 
 /// The owner notices admitted for `context`'s runtime.
@@ -362,27 +317,68 @@ fn the_helper_must_be_a_loopback_ip_origin() {
 
 #[test]
 fn the_helper_gets_the_record_bytes_and_its_text_is_read() {
-    let engine = fake_engine(Some(ok_reply(r#"{"text":"你好","lang":"zh","emotion":"NEUTRAL"}"#)));
-    let helper = HttpTranscriber::new(&engine.origin).unwrap();
+    use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+
+    let transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(ok_reply(
+            r#"{"text":"你好","lang":"zh","emotion":"NEUTRAL"}"#,
+        )),
+    )]));
+    let helper = HttpTranscriber::with_transport(
+        "http://127.0.0.1:9000",
+        Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>,
+    )
+    .unwrap();
     let audio = silk(3);
     let text = helper.transcribe(&audio, Instant::now() + Duration::from_secs(5));
-    let requests = engine.requests.lock().unwrap().clone();
     assert_eq!(text, Ok("你好".to_string()));
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].line, "POST /v1/transcribe HTTP/1.1");
-    assert_eq!(requests[0].content_type, "application/octet-stream");
-    assert_eq!(requests[0].body, audio, "the record goes as it is");
+    let raw_requests = transport.written_bytes();
+    assert_eq!(raw_requests.len(), 1);
+    let sep = raw_requests[0]
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap();
+    let head = std::str::from_utf8(&raw_requests[0][..sep]).unwrap();
+    let body = &raw_requests[0][sep + 4..];
+    assert!(head.starts_with("POST /v1/transcribe HTTP/1.1\r\n"));
+    assert_eq!(header(head, "content-type").as_deref(), Some("application/octet-stream"));
+    assert_eq!(body, audio.as_slice(), "the record goes as it is");
 }
 
 #[test]
 fn helper_failures_are_classified_and_bounded_by_the_deadline() {
-    let ask = |reply: Vec<u8>| {
-        let engine = fake_engine(Some(reply));
-        HttpTranscriber::new(&engine.origin).unwrap().transcribe(&silk(2), Instant::now() + Duration::from_secs(5))
+    use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+    use std::collections::VecDeque;
+
+    let ask_step = |step: Step, timeout: Duration| {
+        let transport = Arc::new(MemoryTransport::new(vec![step]));
+        HttpTranscriber::with_transport("http://127.0.0.1:9000", transport)
+            .unwrap()
+            .transcribe(&silk(2), Instant::now() + timeout)
     };
-    assert_eq!(ask(b"HTTP/1.1 500 Internal\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec()), Err(Failure::Refused), "a 500 is a refusal");
+    let ask = |reply: Vec<u8>| {
+        ask_step(
+            Step::Stream(ScriptedStreamConfig::reply_bytes(reply)),
+            Duration::from_secs(5),
+        )
+    };
+    assert_eq!(
+        ask(b"HTTP/1.1 500 Internal\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec()),
+        Err(Failure::Refused),
+        "a 500 is a refusal"
+    );
+    assert_eq!(
+        ask(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9000/other\r\nContent-Length: 0\r\n\r\n".to_vec()),
+        Err(Failure::Refused),
+        "redirects are refused without following"
+    );
     assert_eq!(ask(ok_reply("not json")), Err(Failure::InvalidReply));
     assert_eq!(ask(ok_reply(r#"{"lang":"zh"}"#)), Err(Failure::InvalidReply), "no text");
+    assert_eq!(
+        ask(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"text\":\"hi\"}".to_vec()),
+        Err(Failure::InvalidReply),
+        "missing Content-Length is rejected"
+    );
     assert_eq!(
         ask(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec()),
         Err(Failure::InvalidReply),
@@ -405,40 +401,51 @@ fn helper_failures_are_classified_and_bounded_by_the_deadline() {
     let over = format!(r#"{{"text":"{}"}}"#, "a".repeat(REPLY_MAX_BYTES - 10));
     assert_eq!(ask(ok_reply(&over)), Err(Failure::InvalidReply), "one byte more is refused");
 
-    let silent = fake_engine(None);
-    let started = Instant::now();
-    let held = HttpTranscriber::new(&silent.origin).unwrap().transcribe(&silk(2), started + Duration::from_millis(300));
-    let waited = started.elapsed();
-    assert_eq!(held, Err(Failure::TimedOut));
-    assert!(waited < Duration::from_secs(2), "the deadline bounds a silent helper: {waited:?}");
+    assert_eq!(
+        ask_step(
+            Step::Stream(ScriptedStreamConfig {
+                write_plan: Vec::new(),
+                read_plan: VecDeque::from([Ok(b"HTTP/1.1 200 OK\r\n".to_vec())]),
+                delay_per_read: Duration::from_millis(120),
+                delay_per_write: Duration::ZERO,
+            }),
+            Duration::from_millis(80),
+        ),
+        Err(Failure::TimedOut)
+    );
 
-    // Port 1: nothing listens there and no test fake can bind it (a privileged port), so the refusal is certain.
-    let closed = HttpTranscriber::new("http://127.0.0.1:1").unwrap();
-    assert_eq!(closed.transcribe(&silk(2), Instant::now() + Duration::from_secs(5)), Err(Failure::Unreachable));
+    assert_eq!(
+        ask_step(
+            Step::ConnectError(std::io::ErrorKind::ConnectionRefused, "refused"),
+            Duration::from_secs(5),
+        ),
+        Err(Failure::Unreachable)
+    );
 
     // A helper that reads its request slowly cannot stretch the deadline: the write is bounded, not only each step of
     // it, and the runtime's one transcription slot is free again afterwards.
     let (root, context) = runtime("slow-reader", Value::Null);
     let url = "https://voice.fixture.test/slow-reader";
-    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), big_silk(48 << 20));
-    let helper = HttpTranscriber::new(&slow_reading_engine()).unwrap();
+    DOWNLOAD_FIXTURES.lock().unwrap().insert(url.to_string(), silk(10));
+    let slow_transport = Arc::new(MemoryTransport::new(vec![Step::Stream(ScriptedStreamConfig {
+        write_plan: vec![Ok(4); 8],
+        read_plan: VecDeque::new(),
+        delay_per_read: Duration::ZERO,
+        delay_per_write: Duration::from_millis(100),
+    })]));
+    let helper = HttpTranscriber::with_transport("http://127.0.0.1:9000", slow_transport).unwrap();
     let limits = Limits { max_bytes: 64 << 20, max_seconds: 60 };
     let slot = context.runtime_root().to_path_buf();
     let permit = Running::claim(&slot).expect("the slot is free");
-    let started = Instant::now();
-    let deadline = started + Duration::from_millis(600);
-    let task_context = context.clone();
-    let task = std::thread::spawn(move || {
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let slow = {
         let _permit = permit;
-        transcribe_record(&task_context, url, limits, &helper, deadline)
-    });
-    let slow = task.join().unwrap();
-    let waited = started.elapsed();
+        transcribe_record(&context, url, limits, &helper, deadline)
+    };
     let freed = Running::claim(&slot).is_some();
     DOWNLOAD_FIXTURES.lock().unwrap().remove(url);
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(slow, Err(Failure::TimedOut), "a helper that takes the record too slowly is a timeout");
-    assert!(waited < Duration::from_secs(2), "the deadline bounds a slow reader: {waited:?}");
     assert!(freed, "the transcription slot is released");
 }
 

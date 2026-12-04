@@ -13,4 +13,5 @@ New companion features store operational state in SQLite (WAL, `synchronous=FULL
 
 - `console` and `console_access` become thin HTTP adapters over `social_state`, `console_auth` and `config_transaction`; non-HTTP modules stop calling into `console::*`.
 - Protected file and Windows DACL primitives live in `guarded_fs` with no upward dependency on relay/DSH supervision or `console_auth`.
+- `loopback_http` owns the single synchronous loopback HTTP `Transport` seam (`TcpTransport` in production, `MemoryTransport` in unit tests) across `onebot`, `qq_tools`, `qq_login`, `aux_mcp`, `inbound`, `voice_stt`, `voice_tts`, `supervisor_voice`, and `supervisor_relay` (with no `reqwest::blocking` helper slab or raw `TcpStream` probe parsers), plus the shared loopback URL/origin validation policy core used by `local_egress`.
 - Deepening tickets replace obsolete hook-coupled unit tests with interface-level tests and delete retired `#[cfg(test)]` hooks.

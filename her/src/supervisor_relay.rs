@@ -70,107 +70,119 @@ impl Settings {
     }
 
     pub(super) fn probe(&self, endpoint: SocketAddr, deadline: Instant) -> Result<(), ProbeError> {
-        probe_loopback_http_get(
+        self.probe_with(endpoint, deadline, &crate::loopback_http::TcpTransport)
+    }
+
+    pub(super) fn probe_with(
+        &self,
+        endpoint: SocketAddr,
+        deadline: Instant,
+        transport: &dyn crate::loopback_http::Transport,
+    ) -> Result<(), ProbeError> {
+        let key = self.key().map_err(ProbeError::Request)?;
+        let auth = format!("Bearer {key}");
+        let head = probe_http_head(
             "relay",
             endpoint,
             "/v1/models",
+            &[("Authorization", auth.as_str())],
             deadline,
-            || Ok(format!("Authorization: Bearer {}\r\n", self.key()?)),
-            |stream, remaining| {
-                read_probe_status(|buffer| loop {
-                    stream
-                        .set_read_timeout(Some(
-                            remaining().map_err(|_| "relay health request timed out")?,
-                        ))
-                        .map_err(|_| "relay health timeout is unavailable")?;
-                    match stream.read(buffer) {
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return Err("relay health response failed or timed out"),
-                        Ok(count) => {
-                            remaining().map_err(|_| "relay health request timed out")?;
-                            return Ok(count);
-                        }
-                    }
-                })
-                .map_err(str::to_string)
-            },
-        )
-    }
-}
-
-/// Only inspect the bounded status line, even when a read includes headers or body bytes.
-fn read_probe_status(
-    mut read_chunk: impl FnMut(&mut [u8]) -> Result<usize, &'static str>,
-) -> Result<(), &'static str> {
-    let mut line = [0; 512];
-    let mut used = 0;
-    while used < line.len() {
-        let count = read_chunk(&mut line[used..])?;
-        if count == 0 {
-            return Err("relay health response failed or timed out");
+            crate::loopback_http::DEFAULT_MAX_HEAD_BYTES,
+            transport,
+        )?;
+        if head.status == 200 {
+            Ok(())
+        } else {
+            Err(ProbeError::Request(
+                "relay models health request was refused".into(),
+            ))
         }
-        let end = used + count;
-        if let Some(newline) = line[used..end].iter().position(|&byte| byte == b'\n') {
-            let status = std::str::from_utf8(&line[..used + newline + 1])
-                .ok()
-                .and_then(|line| {
-                    let mut fields = line.split_whitespace();
-                    matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1"))
-                        .then(|| fields.next())
-                        .flatten()
-                });
-            return if status == Some("200") {
-                Ok(())
-            } else {
-                Err("relay models health request was refused")
-            };
-        }
-        used = end;
     }
-    Err("relay health response is invalid")
 }
 
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+    use crate::loopback_http::test_support::{MemoryTransport, ScriptedStreamConfig, Step};
+    use std::collections::VecDeque;
 
-    #[test]
-    fn relay_reads_a_buffered_status_line_at_the_byte_limit() {
-        let mut status = String::from("HTTP/1.1 200 ");
-        status.extend(std::iter::repeat_n('x', 511 - status.len()));
-        status.push('\n');
-        let mut response = std::io::Cursor::new(status.as_bytes());
-        let mut reads = 0;
-        assert_eq!(
-            read_probe_status(|buffer| {
-                reads += 1;
-                Ok(response.read(buffer).unwrap())
-            }),
-            Ok(())
-        );
-        assert_eq!(reads, 1, "read a complete status line in one chunk");
-
-        status.insert(511, 'x');
-        let mut response = std::io::Cursor::new(status.as_bytes());
-        assert_eq!(
-            read_probe_status(|buffer| Ok(response.read(buffer).unwrap())),
-            Err("relay health response is invalid")
-        );
+    fn relay_settings_with_key(dir: &Path, key: &str) -> Settings {
+        let key_file = dir.join("client.key");
+        std::fs::write(&key_file, key).unwrap();
+        Settings {
+            arguments: Vec::new(),
+            folder: dir.to_path_buf(),
+            key_file,
+        }
     }
 
     #[test]
-    fn relay_assembles_split_status_and_ignores_bytes_after_the_line() {
-        let mut chunks = [&b"HTTP/1.1 2"[..], &b"00 OK\r\n\xff"[..]].into_iter();
-        assert_eq!(
-            read_probe_status(|buffer| {
-                let chunk = chunks
-                    .next()
-                    .expect("status line should already be complete");
-                buffer[..chunk.len()].copy_from_slice(chunk);
-                Ok(chunk.len())
-            }),
-            Ok(())
+    fn relay_probe_routes_through_loopback_http_and_verifies_auth_and_failures() {
+        let dir = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-relay-probe-{}", std::process::id())),
         );
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = relay_settings_with_key(&dir, "synthetic-relay-key");
+        let endpoint: SocketAddr = "127.0.0.1:43105".parse().unwrap();
+
+        let transport = MemoryTransport::new(vec![
+            Step::Stream(ScriptedStreamConfig::reply_chunks(vec![
+                b"HTTP/1.1 200 ".to_vec(),
+                b"OK\r\nContent-Type: application/json\r\n\r\n{\"data\":[]}".to_vec(),
+            ])),
+            Step::Stream(ScriptedStreamConfig::reply_bytes(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\nno".to_vec(),
+            )),
+            Step::Stream(ScriptedStreamConfig::reply_bytes(
+                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:43105/other\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            )),
+            Step::Stream(ScriptedStreamConfig::reply_bytes(
+                b"NOTHTTP\r\n\r\n".to_vec(),
+            )),
+            Step::Stream(ScriptedStreamConfig {
+                write_plan: Vec::new(),
+                read_plan: VecDeque::from([Ok(b"HTTP/1.1 200 OK\r\n".to_vec())]),
+                delay_per_read: Duration::from_millis(120),
+                delay_per_write: Duration::ZERO,
+            }),
+            Step::ConnectError(std::io::ErrorKind::ConnectionRefused, "refused"),
+        ]);
+
+        assert!(settings
+            .probe_with(endpoint, Instant::now() + Duration::from_secs(2), &transport)
+            .is_ok());
+        assert_eq!(transport.connect_count(), 1);
+        let sent = &transport.written_requests()[0];
+        assert!(sent.starts_with("GET /v1/models HTTP/1.1\r\n"));
+        assert!(sent.contains("Authorization: Bearer synthetic-relay-key\r\n"));
+
+        assert!(matches!(
+            settings.probe_with(endpoint, Instant::now() + Duration::from_secs(2), &transport),
+            Err(ProbeError::Request(reason)) if reason == "relay models health request was refused"
+        ));
+
+        assert!(matches!(
+            settings.probe_with(endpoint, Instant::now() + Duration::from_secs(2), &transport),
+            Err(ProbeError::Request(reason)) if reason == "relay models health request was refused"
+        ));
+        assert_eq!(transport.connect_count(), 3, "redirect must not be followed");
+
+        assert!(matches!(
+            settings.probe_with(endpoint, Instant::now() + Duration::from_secs(2), &transport),
+            Err(ProbeError::Request(reason)) if reason == "relay health response is invalid"
+        ));
+
+        assert!(matches!(
+            settings.probe_with(endpoint, Instant::now() + Duration::from_millis(80), &transport),
+            Err(ProbeError::Request(reason)) if reason == "relay health response failed or timed out"
+        ));
+
+        assert!(matches!(
+            settings.probe_with(endpoint, Instant::now() + Duration::from_secs(2), &transport),
+            Err(ProbeError::Connect(std::io::ErrorKind::ConnectionRefused))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

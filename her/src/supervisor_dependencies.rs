@@ -35,64 +35,59 @@ impl ProbeError {
     }
 }
 
-/// Connects to a literal loopback TCP endpoint, writes an HTTP/1.1 GET request within `deadline`,
-/// and delegates response reading/validation to `read_response`.
-fn probe_loopback_http_get(
+/// Connects to a literal loopback endpoint through `loopback_http::Transport`, sends an HTTP/1.1
+/// GET request within `deadline`, and returns the bounded response head.
+fn probe_http_head(
     label: &str,
     endpoint: SocketAddr,
     path: &str,
+    headers: &[(&str, &str)],
     deadline: Instant,
-    extra_headers: impl FnOnce() -> Result<String, String>,
-    read_response: impl FnOnce(
-        &mut std::net::TcpStream,
-        &dyn Fn() -> Result<Duration, String>,
-    ) -> Result<(), String>,
-) -> Result<(), ProbeError> {
-    let connect_timeout = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
+    max_head_bytes: usize,
+    transport: &dyn crate::loopback_http::Transport,
+) -> Result<crate::loopback_http::HttpResponseHead, ProbeError> {
+    let endpoint = crate::loopback_http::LoopbackEndpoint::from_socket_addr(endpoint)
+        .map_err(|_| ProbeError::Request(format!("{label} health endpoint is invalid")))?;
+    let timeout = crate::loopback_http::remaining_timeout(deadline)
         .ok_or(ProbeError::Connect(std::io::ErrorKind::TimedOut))?;
-    // Strict literal loopback IP connection without proxies or DNS resolution.
-    let stream = std::net::TcpStream::connect_timeout(&endpoint, connect_timeout)
-        .map_err(|err| ProbeError::Connect(err.kind()))?;
-    probe_connected_get(stream, label, endpoint, path, deadline, extra_headers, read_response)
-        .map_err(ProbeError::Request)
+    let req = crate::loopback_http::HttpRequest {
+        method: "GET",
+        path,
+        headers,
+        body: None,
+    };
+    crate::loopback_http::transmit(
+        transport,
+        &endpoint,
+        &req,
+        crate::loopback_http::Deadlines::within(timeout, timeout),
+    )
+    .and_then(|pending| pending.read_head(max_head_bytes))
+    .map_err(|err| probe_http_error(label, err))
 }
 
-fn probe_connected_get(
-    mut stream: std::net::TcpStream,
-    label: &str,
-    endpoint: SocketAddr,
-    path: &str,
-    deadline: Instant,
-    extra_headers: impl FnOnce() -> Result<String, String>,
-    read_response: impl FnOnce(
-        &mut std::net::TcpStream,
-        &dyn Fn() -> Result<Duration, String>,
-    ) -> Result<(), String>,
-) -> Result<(), String> {
-    let extra = extra_headers()?;
-    let remaining = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| format!("{label} health request timed out"))
-    };
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {endpoint}\r\n{extra}Connection: close\r\n\r\n"
-    );
-    let mut pending = request.as_bytes();
-    while !pending.is_empty() {
-        stream
-            .set_write_timeout(Some(remaining()?))
-            .map_err(|_| format!("{label} health timeout is unavailable"))?;
-        match std::io::Write::write(&mut stream, pending) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) | Ok(0) => return Err(format!("{label} health request failed")),
-            Ok(count) => pending = &pending[count..],
+fn probe_http_error(label: &str, err: crate::loopback_http::HttpError) -> ProbeError {
+    match err.kind {
+        crate::loopback_http::HttpErrorKind::Connect(kind) => ProbeError::Connect(kind),
+        crate::loopback_http::HttpErrorKind::Write => {
+            if err.timed_out {
+                ProbeError::Request(format!("{label} health request timed out"))
+            } else {
+                ProbeError::Request(format!("{label} health request failed"))
+            }
+        }
+        crate::loopback_http::HttpErrorKind::Read => {
+            ProbeError::Request(format!("{label} health response failed or timed out"))
+        }
+        crate::loopback_http::HttpErrorKind::InvalidRequest => {
+            ProbeError::Request(format!("{label} health request failed"))
+        }
+        crate::loopback_http::HttpErrorKind::InvalidResponse
+        | crate::loopback_http::HttpErrorKind::BodyTooLarge
+        | crate::loopback_http::HttpErrorKind::Other => {
+            ProbeError::Request(format!("{label} health response is invalid"))
         }
     }
-    read_response(&mut stream, &remaining)
 }
 
 /// A dependency's pinned version from runtime config: `None` when unpinned. A pin is one exact
