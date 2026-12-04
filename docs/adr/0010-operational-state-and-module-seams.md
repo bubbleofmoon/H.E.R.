@@ -2,7 +2,7 @@
 
 Status: accepted
 
-New companion features store operational state in SQLite (WAL, `synchronous=FULL`) rather than introducing new JSON/JSONL files and cross-process lockfiles, and once DSH is retired (ADR 0006), durable turn lifecycle state consolidates into `data/conversations.db`. Shared cross-cutting primitives (`guarded_fs`, `social_state`, `console_auth`, `config_transaction`, `safe_http`, `loopback_http`) own their seams below the HTTP console and dependency supervision modules rather than routing non-HTTP runtime callers through `console` or upward into supervisor modules.
+New companion features store operational state in SQLite (WAL, `synchronous=FULL`) rather than introducing new JSON/JSONL files and cross-process lockfiles, and once DSH is retired (ADR 0006), durable turn lifecycle state consolidates into `data/conversations.db`. Shared cross-cutting primitives (`guarded_fs`, `social_state`, `console_auth`, `config_transaction`, `safe_http`, `loopback_http`, `wake_snapshot`, `reply_timing`) own their seams below the HTTP console and dependency supervision modules rather than routing non-HTTP runtime callers through `console` or upward into supervisor modules.
 
 ## Considered Options
 
@@ -11,7 +11,7 @@ New companion features store operational state in SQLite (WAL, `synchronous=FULL
 
 ## Consequences
 
-- `console` and `console_access` become thin HTTP adapters over `social_state`, `console_auth` and `config_transaction`; non-HTTP modules stop calling into `console::*`.
+- `console` and `console_access` become thin HTTP adapters over `social_state`, `console_auth` and `config_transaction`; non-HTTP modules stop calling into `console::*` (`briefing`, `faithfulness`, and `eval::dream_rsi` consume `wake_snapshot`, `reply_timing`, and `PreviewWakeSnapshot` directly in-process).
 - Protected file and Windows DACL primitives live in `guarded_fs` with no upward dependency on relay/DSH supervision or `console_auth`.
 - `loopback_http` owns the single synchronous loopback HTTP `Transport` seam (`TcpTransport` in production, `MemoryTransport` in unit tests) across `onebot`, `qq_tools`, `qq_login`, `aux_mcp`, `inbound`, `voice_stt`, `voice_tts`, `supervisor_voice`, and `supervisor_relay` (with no `reqwest::blocking` helper slab or raw `TcpStream` probe parsers), plus the shared loopback URL/origin validation policy core used by `local_egress`.
 - Deepening tickets replace obsolete hook-coupled unit tests with interface-level tests and delete retired `#[cfg(test)]` hooks.

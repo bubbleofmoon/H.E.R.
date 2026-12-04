@@ -7,129 +7,15 @@
 
 use super::*;
 use crate::conversation_state::{Conversation, ConversationState, SocialDocument};
+pub(super) use crate::wake_snapshot::{
+    attach_receipts_conv, build_wake_snapshot_conv, clear_snapshot_grant, epoch_of_conv,
+    grant_snapshot, note_receipts, note_receipts_conv, note_urgent_delivery, receipt_scope,
+    receipts_of_conv, through_of, through_of_conv, urgent_delivered_seqs, write_state_receipts,
+};
+#[cfg(test)]
+pub(super) use crate::wake_snapshot::receipts_for;
 use std::collections::{BTreeSet, HashMap as StdHashMap};
 use std::sync::Mutex;
-
-// ----- read receipts (JS `modelSeenSeqs`) -----------------------------------------------------------------
-
-/// Receipts of one conversation, valid only for the session token (epoch) they were given under.
-type ReceiptMap = StdHashMap<(String, String), (String, BTreeSet<i64>)>;
-
-fn receipt_store() -> &'static Mutex<ReceiptMap> {
-    static STORE: std::sync::OnceLock<Mutex<ReceiptMap>> = std::sync::OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(StdHashMap::new()))
-}
-
-fn receipt_scope(context: &RuntimeContext) -> String {
-    context.data_dir().to_string_lossy().to_string()
-}
-
-/// Token epoch of a conversation record ("" when it has no token).
-fn epoch_of_conv(conv: &Conversation) -> String {
-    conv.generation().unwrap_or_default()
-}
-
-/// Token epoch of a raw conversation JSON value ("" when it has no token).
-fn epoch_of(conv: &Value) -> String {
-    Conversation::from_value(conv)
-        .and_then(|c| c.generation())
-        .unwrap_or_default()
-}
-
-pub(super) fn receipts_of_conv(context: &RuntimeContext, key: &str, conv: &Conversation) -> Vec<i64> {
-    let epoch = epoch_of_conv(conv);
-    let mut seen: BTreeSet<_> = tool_receipts(context, key, &epoch).into_iter().collect();
-    let mut grants = snapshot_grants().lock().unwrap_or_else(|p| p.into_inner());
-    let slot = (receipt_scope(context), key.to_owned());
-    if let Some(grant) = grants.get(&slot) {
-        if grant.epoch == epoch && !grant.budget.expired(&conv.to_value()) {
-            seen.extend(&grant.seqs);
-        } else if grant.epoch == epoch {
-            grants.remove(&slot);
-        }
-    }
-    seen.into_iter().collect()
-}
-
-/// Seqs already delivered to the model under the conversation's active token. Deliberately kept
-/// in memory rather than `social-v2.json` so a process restart forces unread messages to be fetched
-/// anew instead of letting stale receipts skip unseen messages. Token rotation clears them too.
-fn tool_receipts(context: &RuntimeContext, key: &str, epoch: &str) -> Vec<i64> {
-    let store = receipt_store().lock().unwrap_or_else(|p| p.into_inner());
-    match store.get(&(receipt_scope(context), key.to_string())) {
-        Some((stored_epoch, set)) if stored_epoch == epoch => set.iter().copied().collect(),
-        _ => Vec::new(),
-    }
-}
-
-struct SnapshotGrant {
-    epoch: String,
-    budget: crate::pipeline::Reserved2Budget,
-    seqs: BTreeSet<i64>,
-}
-
-type SnapshotGrants = StdHashMap<(String, String), SnapshotGrant>;
-
-// The social-state gate orders snapshot replacement with acknowledgement. Take this mutex
-// last and release it before consulting any other store or acquiring the tool receipt mutex.
-fn snapshot_grants() -> &'static Mutex<SnapshotGrants> {
-    static GRANTS: std::sync::OnceLock<Mutex<SnapshotGrants>> = std::sync::OnceLock::new();
-    GRANTS.get_or_init(|| Mutex::new(StdHashMap::new()))
-}
-
-fn receipts_of(context: &RuntimeContext, key: &str, conv: &Value) -> Vec<i64> {
-    let epoch = epoch_of(conv);
-    let mut seen: BTreeSet<_> = tool_receipts(context, key, &epoch).into_iter().collect();
-    let mut grants = snapshot_grants().lock().unwrap_or_else(|p| p.into_inner());
-    let slot = (receipt_scope(context), key.to_owned());
-    if let Some(grant) = grants.get(&slot) {
-        if grant.epoch == epoch && !grant.budget.expired(conv) {
-            seen.extend(&grant.seqs);
-        } else if grant.epoch == epoch {
-            grants.remove(&slot);
-        }
-    }
-    seen.into_iter().collect()
-}
-
-fn set_receipts(context: &RuntimeContext, key: &str, epoch: &str, seqs: Vec<i64>) {
-    let mut store = receipt_store().lock().unwrap_or_else(|p| p.into_inner());
-    let slot = (receipt_scope(context), key.to_string());
-    if seqs.is_empty() {
-        store.remove(&slot);
-    } else {
-        store.insert(slot, (epoch.to_string(), seqs.into_iter().collect()));
-    }
-}
-
-/// Exact urgent receipts belong to one turn; a new turn replaces the small seq set.
-fn urgent_delivery_store() -> &'static Mutex<ReceiptMap> {
-    static STORE: std::sync::OnceLock<Mutex<ReceiptMap>> = std::sync::OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(StdHashMap::new()))
-}
-
-fn receipt_turn_epoch(context: &RuntimeContext, key: &str, epoch: &str) -> Option<String> {
-    // A late old-turn read cannot acquire the replacement conversation's reused seqs.
-    crate::turn_ledger::open_turn_for_epoch_since_reset(context, key, epoch)
-        .ok()
-        .flatten()
-}
-
-fn note_urgent_delivery_epoch(context: &RuntimeContext, key: &str, epoch: &str, offered: &[Value]) {
-    let urgent: BTreeSet<_> = offered.iter()
-        .filter(|m| m["atSelf"] == true || m["isOwner"] == true)
-        .filter_map(|m| js_safe_integer(&m["seq"]).filter(|seq| *seq > 0)).collect();
-    if urgent.is_empty() { return; }
-    let Some(turn) = receipt_turn_epoch(context, key, epoch) else { return };
-    let mut store = urgent_delivery_store().lock().unwrap_or_else(|p| p.into_inner());
-    let slot = store.entry((receipt_scope(context), key.to_string())).or_default();
-    if slot.0 != turn { *slot = (turn, BTreeSet::new()); }
-    slot.1.extend(urgent);
-}
-
-fn note_urgent_delivery(context: &RuntimeContext, key: &str, conv: &Value, offered: &[Value]) {
-    note_urgent_delivery_epoch(context, key, &epoch_of(conv), offered);
-}
 
 /// The live bridge and console share state, but delivery receipts belong to the console process.
 pub(super) fn wake_snapshot(context: &RuntimeContext, cfg: &Value, body: &str) -> Result<Value, (u16, String)> {
@@ -155,10 +41,7 @@ pub(super) fn wake_snapshot(context: &RuntimeContext, cfg: &Value, body: &str) -
     let conv = &conv_val;
     if evidence_only {
         let turn = body_text(&input, "turnId");
-        let store = urgent_delivery_store().lock().unwrap_or_else(|p|p.into_inner());
-        let delivered: Vec<_> = store.get(&(receipt_scope(context), key.clone()))
-            .filter(|(id, _)| !turn.is_empty() && id == &turn)
-            .map(|(_, seqs)| seqs.iter().copied().collect()).unwrap_or_default();
+        let delivered = urgent_delivered_seqs(context, &key, &turn);
         return Ok(json!({"urgentDeliveredSeqs":delivered}));
     }
     let epoch = epoch_of_conv(&conv_typed);
@@ -166,140 +49,22 @@ pub(super) fn wake_snapshot(context: &RuntimeContext, cfg: &Value, body: &str) -
     let (_, mut budget) = captured_turn_budget(context, cfg, &key, &epoch, conv, false)?
         .filter(|(id, _)| !turn.is_empty() && id == &turn)
         .ok_or_else(|| (409, "wake snapshot turn changed".to_owned()))?;
-    let slot = (receipt_scope(context), key.clone());
-    snapshot_grants().lock().unwrap_or_else(|p| p.into_inner()).remove(&slot);
+    clear_snapshot_grant(context, &key);
     let Some(mut packet) = build_wake_snapshot_conv(context, cfg, &key, &conv_typed) else {
         return Ok(Value::Null);
     };
     // A later engagement cannot extend authority beyond the deadline of this offer.
     budget.ceiling = budget.deadline_for(conv);
     if budget.expired(conv) { return Err((409, "wake snapshot expired".into())); }
-    let seqs = packet["messages"].as_array().unwrap().iter()
-        .filter_map(|message| js_safe_integer(&message["seq"]).filter(|seq| *seq > 0)).collect();
-    let grant = SnapshotGrant { epoch, budget, seqs };
-    snapshot_grants().lock().unwrap_or_else(|p| p.into_inner()).insert(slot, grant);
+    let seqs: BTreeSet<i64> = packet["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| js_safe_integer(&message["seq"]).filter(|seq| *seq > 0))
+        .collect();
+    grant_snapshot(context, &key, epoch, budget, seqs);
     packet["readThroughSeq"] = json!(through_of_conv(context, &key, &conv_typed));
     Ok(packet)
-}
-
-#[cfg(test)]
-pub(crate) fn build_wake_snapshot(context: &RuntimeContext, cfg: &Value, key: &str, conv: &Value) -> Option<Value> {
-    let conv_typed = Conversation::from_value(conv).unwrap_or_default();
-    build_wake_snapshot_conv(context, cfg, key, &conv_typed)
-}
-
-pub(crate) fn build_wake_snapshot_conv(
-    context: &RuntimeContext,
-    cfg: &Value,
-    key: &str,
-    conv_typed: &Conversation,
-) -> Option<Value> {
-    let context_cfg = crate::config::social_v2(cfg).context;
-    if !context_cfg.inline_wake_messages
-        || (!tool_enabled(cfg, "getUnread") && !tool_enabled(cfg, "getRecent")) {
-        return None;
-    }
-    let unread = conv_typed.unread_values();
-    let conv_val = conv_typed.to_value();
-    let conv = &conv_val;
-    let max_chars = context_cfg.wake_max_chars;
-    let max_unread = context_cfg.wake_message_limit;
-    let max_recent = context_cfg.wake_recent_limit;
-    let mut packet = json!({"messages":[],"recent":[],"unreadCount":unread.len(),"includedUnreadCount":0,"readThroughSeq":through_of_conv(context,key,conv_typed),"partial":!unread.is_empty()});
-    let seen_before = receipts_of(context, key, conv);
-    let candidate_through = |packet: &Value| {
-        let mut offered = conv.clone();
-        let mut seen = seen_before.clone();
-        for field in ["messages", "recent"] {
-            seen.extend(packet[field].as_array().unwrap().iter().filter_map(|m| js_safe_integer(&m["seq"])));
-        }
-        offered["modelSeenSeqs"] = json!(seen);
-        read_through_seq(&offered)
-    };
-    let add = |field: &str, message: &Value, packet: &mut Value| {
-        let previous = packet["readThroughSeq"].clone();
-        packet[field].as_array_mut().unwrap().push(crate::model_view::compact_model_message(message));
-        packet["includedUnreadCount"] = json!(packet["messages"].as_array().unwrap().len());
-        packet["partial"] = json!(packet["messages"].as_array().unwrap().len() < unread.len());
-        packet["readThroughSeq"] = json!(candidate_through(packet));
-        if packet.to_string().encode_utf16().count() <= max_chars { return true; }
-        packet[field].as_array_mut().unwrap().pop();
-        packet["includedUnreadCount"] = json!(packet["messages"].as_array().unwrap().len());
-        packet["partial"] = json!(packet["messages"].as_array().unwrap().len() < unread.len());
-        packet["readThroughSeq"] = previous;
-        false
-    };
-    if tool_enabled(cfg, "getUnread") {
-        for message in unread.iter().take(max_unread) { if !add("messages", message, &mut packet) { break; } }
-    }
-    if tool_enabled(cfg, "getRecent") {
-        let recent: Vec<_> = conv["recentMessages"].as_array().into_iter().flatten()
-            .filter(|m| js_safe_integer(&m["seq"]).is_none() || !unread.iter().any(|u| u["seq"] == m["seq"]))
-            .collect();
-        for message in recent.iter().rev().take(max_recent) { if !add("recent", message, &mut packet) { break; } }
-        packet["recent"].as_array_mut().unwrap().reverse();
-    }
-    Some(packet)
-}
-
-/// Put this process's receipts into a conversation value (replacing anything the file carried).
-pub(super) fn attach_receipts_conv(context: &RuntimeContext, key: &str, conv: &Conversation, target: &mut Value) {
-    let seen = receipts_of_conv(context, key, conv);
-    if let Some(obj) = target.as_object_mut() {
-        obj.insert("modelSeenSeqs".to_string(), json!(seen));
-    }
-}
-
-/// Put this process's receipts into a conversation value (replacing anything the file carried).
-pub(super) fn attach_receipts(context: &RuntimeContext, key: &str, conv: &mut Value) {
-    let seen = receipts_of(context, key, conv);
-    if let Some(obj) = conv.as_object_mut() {
-        obj.insert("modelSeenSeqs".to_string(), json!(seen));
-    }
-}
-
-/// Write precomputed volatile process receipts onto `conversations[key]` in a projection `Value`.
-pub(super) fn write_state_receipts(state: &mut Value, key: &str, seen: Vec<i64>) {
-    if let Some(conv) = state
-        .get_mut("conversations")
-        .and_then(|c| c.get_mut(key))
-        .and_then(Value::as_object_mut)
-    {
-        conv.insert("modelSeenSeqs".to_string(), json!(seen));
-    }
-}
-
-/// JS `noteModelMessagesV2` bookkeeping using a typed `Conversation` record.
-pub(super) fn note_receipts_conv(context: &RuntimeContext, key: &str, conv: &Conversation, unread: &[Value], offered: &[Value]) {
-    let epoch = epoch_of_conv(conv);
-    note_urgent_delivery_epoch(context, key, &epoch, offered);
-    note_offered_receipts_epoch(context, key, &epoch, unread, offered);
-}
-
-/// JS `noteModelMessagesV2` bookkeeping: receipts are bounded by the unread buffer, only seqs that
-/// are in it count. `conv` is the conversation record (its token decides which session the receipts
-/// belong to).
-pub(super) fn note_receipts(context: &RuntimeContext, key: &str, conv: &Value, unread: &[Value], offered: &[Value]) {
-    let epoch = epoch_of(conv);
-    note_urgent_delivery_epoch(context, key, &epoch, offered);
-    note_offered_receipts_epoch(context, key, &epoch, unread, offered);
-}
-
-fn note_offered_receipts_epoch(context: &RuntimeContext, key: &str, epoch: &str, unread: &[Value], offered: &[Value]) {
-    // JS bounds existing receipts by raw unread membership, even for a legacy unsafe i64.
-    // Safe-integer validation applies only when adding a newly offered receipt below.
-    let unread_seqs: BTreeSet<i64> = unread.iter().filter_map(|m| {
-        m.get("seq").and_then(|seq| seq.as_i64().or_else(|| js_safe_integer(seq)))
-    }).collect();
-    let mut seen: BTreeSet<i64> = tool_receipts(context, key, epoch).into_iter().filter(|s| unread_seqs.contains(s)).collect();
-    for message in offered {
-        if let Some(seq) = message.get("seq").and_then(js_safe_integer) {
-            if seq > 0 && unread_seqs.contains(&seq) {
-                seen.insert(seq);
-            }
-        }
-    }
-    set_receipts(context, key, epoch, seen.into_iter().collect());
 }
 
 // ----- the central agent gate -------------------------------------------------------------------------------
@@ -841,7 +606,7 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
             }
             _ => {
                 for _ in 0..count - 1 {
-                    delays.push(clamp_gap(automatic_gap(cfg, rand01(), rand01())));
+                    delays.push(clamp_gap(crate::reply_timing::automatic_gap(cfg, rand01(), rand01())));
                 }
             }
         }
@@ -951,7 +716,7 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         revision["batchId"] = json!(batch_id);
         revision["sent"] = json!(sent);
         revision["progress"] = crate::send_outbox::progress_json(&batch_id, &states);
-        reply_timing::publish_revision(context, key, &epoch, &mut revision)?;
+        console_reply::publish_revision(context, key, &epoch, &mut revision)?;
         return Ok((200,revision));
     }
     if !full {
@@ -996,26 +761,6 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         },
     );
     Ok((200, out))
-}
-
-pub(super) fn automatic_gap(cfg: &Value, choose: f64, position: f64) -> i64 {
-    use crate::settings::send::{BURST_MAX_MS, BURST_MIN_MS, LONG_CHANCE, LONG_MAX, LONG_MIN};
-    let (min, max) = if choose < LONG_CHANCE.probability(cfg) {
-        (LONG_MIN.integer(cfg), LONG_MAX.integer(cfg))
-    } else {
-        (BURST_MIN_MS.integer(cfg), BURST_MAX_MS.integer(cfg))
-    };
-    let (min, max) = (min.min(max), min.max(max));
-    min + ((position * (max - min + 1) as f64) as i64).min(max - min)
-}
-
-pub(crate) fn first_typing_delay(cfg: &Value, text: &str) -> i64 {
-    use crate::settings::send::{first_gap_setting, BURST_MIN_MS, FIRST_BASE, FIRST_PER_CHAR, GAP_BASE, GAP_MAX, GAP_PER_CHAR};
-    let base = first_gap_setting(cfg, &FIRST_BASE, &GAP_BASE);
-    let per = first_gap_setting(cfg, &FIRST_PER_CHAR, &GAP_PER_CHAR);
-    let min = BURST_MIN_MS.integer(cfg).max(100);
-    let max = GAP_MAX.integer(cfg).max(min);
-    base.saturating_add((text.encode_utf16().count() as i64).saturating_mul(per)).clamp(min, max)
 }
 
 /// Validate the text parts and the final bubbles before running any send.
@@ -1244,18 +989,6 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
 }
 
 // ----- read marks and wake configuration -----------------------------------------------------------------
-
-/// JS `readThroughSeqV2` for a conversation read from the file: the receipts of this process are put in
-/// first (the file never carries them).
-pub(super) fn through_of(context: &RuntimeContext, key: &str, conv: &Value) -> i64 {
-    let mut with_receipts = conv.clone();
-    attach_receipts(context, key, &mut with_receipts);
-    read_through_seq(&with_receipts)
-}
-
-pub(super) fn through_of_conv(context: &RuntimeContext, key: &str, conv: &Conversation) -> i64 {
-    through_of(context, key, &conv.to_value())
-}
 
 fn pre_sleep_error(context: &RuntimeContext, key: &str, cfg: &Value, conv: &Conversation, conv_val: &Value, now: i64, what: &str) -> Option<(u16, String)> {
     let remaining = crate::wake::pre_sleep_remaining(conv_val, cfg, key, now)?;
@@ -1651,12 +1384,6 @@ pub(super) fn finish_status(caller: &front::VerifiedCaller, mut payload: Value) 
     payload
 }
 
-/// Receipts this process holds for a conversation record (token epoch taken from the record itself).
-#[cfg(test)]
-pub(super) fn receipts_for(context: &RuntimeContext, key: &str, conv: &Value) -> Vec<i64> {
-    receipts_of(context, key, conv)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1690,153 +1417,6 @@ mod tests {
         one.end("completed", "ok").unwrap();
         let two = begin();
         assert_eq!(query(&two.id)["urgentDeliveredSeqs"],json!([]),"prior tool evidence cannot cover a later turn");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    fn runtime_fixture(label: &str) -> (std::path::PathBuf, RuntimeContext) {
-        let root = std::env::temp_dir().join(crate::turn_ledger::mint_id(label));
-        for dir in ["config", "data", "resources", "user/dsh"] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
-        }
-        std::fs::write(
-            root.join("config/config.json"),
-            r#"{"consoleToken":"fixture-agent-test-token"}"#,
-        )
-        .unwrap();
-        std::fs::write(root.join("data/social-v2.json"), "{}").unwrap();
-        std::fs::write(
-            root.join("dependencies.json"),
-            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
-        )
-        .unwrap();
-        let context = RuntimeContext::from_root(&root).unwrap();
-        (root, context)
-    }
-
-    #[test]
-    fn wake_snapshot_count_limits_follow_js_number_coercion() {
-        let (root, context) = runtime_fixture("rbridge-wake-count-");
-        let conv = json!({
-            "agentToken": "wake-number-count-test",
-            "unread": (1..=105).map(|seq| json!({"seq":seq})).collect::<Vec<_>>(),
-            "recentMessages": (201..=225).map(|seq| json!({"seq":seq})).collect::<Vec<_>>(),
-            "lastUnreadSeq":105, "lastReadThroughSeq":0
-        });
-        // Expected counts from bridge.js buildWakeSnapshotV2's bounded/Number expression.
-        for (value, unread_count, recent_count) in [
-            (json!("2"), 2, 2),
-            (json!("0"), 1, 0),
-            (json!(""), 1, 0),
-            (json!(" 12 "), 12, 12),
-            (json!("abc"), 12, 4),
-            (json!("NaN"), 12, 4),
-            (json!("Infinity"), 12, 4),
-            (json!("-Infinity"), 12, 4),
-            (json!("1e309"), 12, 4),
-            (json!(null), 12, 4),
-            (json!(true), 1, 1),
-            (json!(false), 1, 0),
-            (json!("1.5"), 2, 2),
-            (json!("-2"), 1, 0),
-            (json!("250"), 100, 20),
-            (json!("0x10"), 16, 16),
-            (json!("0b10"), 2, 2),
-            (json!("0o10"), 8, 8),
-            (json!("1.2e1"), 12, 12),
-            (json!("\u{feff}\u{2028}12\u{a0}"), 12, 12),
-            (json!([]), 1, 0),
-            (json!(["2"]), 2, 2),
-            (json!({}), 12, 4),
-        ] {
-            let cfg = json!({"socialV2":{"context":{
-                "wakeMessageLimit":value, "wakeRecentLimit":value, "wakeMaxChars":20000
-            }}});
-            let packet = build_wake_snapshot(&context, &cfg, "private:wake-number-count", &conv).unwrap();
-            assert_eq!(packet["messages"].as_array().unwrap().len(), unread_count, "unread limit {value}");
-            assert_eq!(packet["recent"].as_array().unwrap().len(), recent_count, "recent limit {value}");
-            assert_eq!(packet["messages"][0]["seq"], 1);
-            assert_eq!(packet["readThroughSeq"], unread_count);
-            assert_eq!(packet["partial"], true);
-            if recent_count > 0 {
-                assert_eq!(packet["recent"][0]["seq"], 226 - recent_count);
-                assert_eq!(packet["recent"][recent_count - 1]["seq"], 225);
-            }
-        }
-        let missing = build_wake_snapshot(&context, &json!({}), "private:wake-number-count", &conv).unwrap();
-        assert_eq!(missing["includedUnreadCount"], 12);
-        assert_eq!(missing["recent"].as_array().unwrap().len(), 4);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn wake_snapshot_character_limit_follows_js_number_coercion() {
-        let (root, context) = runtime_fixture("rbridge-wake-chars-");
-        let conv = json!({
-            "agentToken":"wake-number-budget-test",
-            "unread": (1..=3).map(|seq| json!({"seq":seq,"text":"x".repeat(200)})).collect::<Vec<_>>(),
-            "recentMessages":[], "lastUnreadSeq":3, "lastReadThroughSeq":0
-        });
-        for (value, included, budget) in [
-            (json!("500"), 1, 500),
-            (json!("0"), 1, 500),
-            (json!(""), 1, 500),
-            (json!(" 12 "), 1, 500),
-            (json!(" 700 "), 2, 700),
-            (json!("abc"), 3, 6000),
-            (json!("NaN"), 3, 6000),
-            (json!("Infinity"), 3, 6000),
-            (json!("-Infinity"), 3, 6000),
-            (json!("1e309"), 3, 6000),
-            (json!(null), 3, 6000),
-            (json!(true), 1, 500),
-            (json!(false), 1, 500),
-        ] {
-            let cfg = json!({"socialV2":{"context":{"wakeMaxChars":value,"wakeRecentLimit":"0"}}});
-            let packet = build_wake_snapshot(&context, &cfg, "private:wake-number-budget", &conv).unwrap();
-            assert_eq!(packet["includedUnreadCount"], included, "character limit {value}");
-            assert_eq!(packet["readThroughSeq"], included, "character limit {value}");
-            assert_eq!(packet["partial"], included < 3, "character limit {value}");
-            assert!(packet.to_string().encode_utf16().count() <= budget, "character limit {value}");
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn note_receipts_retains_buffered_unsafe_process_receipts() {
-        let (root, context) = runtime_fixture("rbridge-receipts-unsafe-");
-        let key = "private:14";
-        let unsafe_seq = 9_007_199_254_740_992_i64;
-        let mut conv = json!({
-            "agentToken": "ticket-14-in-memory-numeric-receipt-test",
-            "unread": [{ "seq": 1.0 }, { "seq": unsafe_seq }, { "seq": 2 }],
-            "lastUnreadSeq": 2,
-            "lastReadThroughSeq": 0
-        });
-        let epoch = epoch_of(&conv);
-        set_receipts(&context, key, &epoch, vec![1, unsafe_seq, 3]);
-        let unread = conv["unread"].as_array().unwrap();
-        note_receipts(&context, key, &conv, unread, &[
-            json!({ "seq": unsafe_seq }), json!({ "seq": 1.5 }),
-            json!({ "seq": 0 }), json!({ "seq": 4 }),
-        ]);
-        assert_eq!(receipts_for(&context, key, &conv), vec![1, unsafe_seq],
-            "JS retains matching existing process receipts, including unsafe ones, and prunes evicted receipts");
-        attach_receipts(&context, key, &mut conv);
-        assert_eq!(read_through_seq(&conv), 1, "an unseen buffered safe seq stops the cursor");
-
-        let unread = conv["unread"].as_array().unwrap();
-        note_receipts(&context, key, &conv, unread, &[json!({ "seq": 2.0 })]);
-        attach_receipts(&context, key, &mut conv);
-        assert_eq!(receipts_for(&context, key, &conv), vec![1, 2, unsafe_seq]);
-        assert_eq!(read_through_seq(&conv), 2);
-
-        note_receipts(&context, key, &conv, &[json!({ "seq": 2 })], &[]);
-        assert_eq!(receipts_for(&context, key, &conv), vec![2]);
-        conv["agentToken"] = json!("ticket-14-rotated-numeric-receipt-test");
-        assert_eq!(receipts_for(&context, key, &conv), Vec::<i64>::new());
-        note_receipts(&context, key, &conv, &[json!({ "seq": unsafe_seq })], &[json!({ "seq": unsafe_seq })]);
-        assert_eq!(receipts_for(&context, key, &conv), Vec::<i64>::new(),
-            "an unsafe seq cannot create a new receipt, including after token rotation");
         std::fs::remove_dir_all(root).unwrap();
     }
 
