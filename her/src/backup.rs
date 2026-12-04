@@ -1215,14 +1215,49 @@ pub(crate) fn conversation_db_path(context: &RuntimeContext) -> Result<PathBuf, 
     )
 }
 
-/// Validate the optional evolution database and every sidecar SQLite may open.
+fn check_optional_single_link(path: &Path, unavailable_msg: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if crate::guarded_file::is_link(&meta) || !meta.is_file() {
+                return Err(unavailable_msg.to_string());
+            }
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            let file = options
+                .open(path)
+                .map_err(|_| unavailable_msg.to_string())?;
+            if crate::guarded_file::file_link_count(&file).ok() != Some(1) {
+                return Err(unavailable_msg.to_string());
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(unavailable_msg.to_string()),
+    }
+}
+
+/// Validate the optional evolution database and every sidecar SQLite may open,
+/// including single-link checks matching `evolution_store::validate_db_and_sidecars`.
 /// ReadOptionalFile preserves runtimes that have never created evolution state.
 pub(crate) fn evolution_db_path(context: &RuntimeContext) -> Result<PathBuf, String> {
-    optional_sqlite_path(
-        context,
-        "evolution.db",
-        "selected evolution database is unavailable",
-    )
+    let unavailable = "selected evolution database is unavailable";
+    let db_path = optional_sqlite_path(context, "evolution.db", unavailable)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let candidate = context
+            .resolve_path(
+                RuntimeArea::Data,
+                &format!("evolution.db{suffix}"),
+                PathIntent::ReadOptionalFile,
+            )
+            .map_err(|_| unavailable.to_string())?;
+        check_optional_single_link(&candidate, unavailable)?;
+    }
+    Ok(db_path)
 }
 
 fn is_transient_snapshot_error(error: &rusqlite::Error) -> bool {
@@ -3402,5 +3437,27 @@ mod tests {
             .unwrap(),
             "p1"
         );
+    }
+
+    #[test]
+    fn evolution_db_path_refuses_hard_linked_db_and_sidecar() {
+        // 1. Hard-linked evolution.db must be refused by backup/restore preflight.
+        let fixture = Fixture::new("evolution-hardlink-db");
+        let victim = fixture.0.join("victim.db");
+        fs::write(&victim, b"not-for-backup").unwrap();
+        let db_path = fixture.0.join("data/evolution.db");
+        fs::hard_link(&victim, &db_path).unwrap();
+        let err = super::evolution_db_path(&fixture.context()).unwrap_err();
+        assert_eq!(err, "selected evolution database is unavailable");
+
+        // 2. Hard-linked evolution.db-wal sidecar must also be refused.
+        let fixture_wal = Fixture::new("evolution-hardlink-wal");
+        Connection::open(fixture_wal.0.join("data/evolution.db")).unwrap();
+        let wal_victim = fixture_wal.0.join("wal-victim.bin");
+        fs::write(&wal_victim, b"sidecar-victim").unwrap();
+        let wal_path = fixture_wal.0.join("data/evolution.db-wal");
+        fs::hard_link(&wal_victim, &wal_path).unwrap();
+        let err_wal = super::evolution_db_path(&fixture_wal.context()).unwrap_err();
+        assert_eq!(err_wal, "selected evolution database is unavailable");
     }
 }

@@ -603,31 +603,38 @@ pub(crate) struct PersonaLayer2Eval {
 fn evaluate_model_layer2_verdict(
     context: &RuntimeContext,
     cfg: &Value,
-    baseline_version: &Value,
-    part: &str,
+    cand: &PersonaCandidate<'_>,
     proposed_text: &str,
-    reason: &str,
-    evidence_snippets: &[String],
 ) -> Result<ModelLayer2Verdict, String> {
     let secrets = crate::model_view::collect_secrets(context, cfg);
-    let redacted_cfg = crate::model_view::with_blacklist(context, cfg);
-    let name = baseline_version["name"].as_str().unwrap_or("");
-    let base_text = baseline_version
-        .get(part)
+    let owned_redacted;
+    let redacted_cfg = match cand.redacted_cfg {
+        Some(existing) => existing,
+        None => {
+            owned_redacted = crate::model_view::with_blacklist(context, cfg);
+            &owned_redacted
+        }
+    };
+    let name = cand.baseline_version["name"].as_str().unwrap_or("");
+    let base_text = cand
+        .baseline_version
+        .get(cand.part)
         .and_then(Value::as_str)
         .unwrap_or("");
-    let ev_text: String = evidence_snippets
+    let ev_text: String = cand
+        .evidence_snippets
         .iter()
         .take(5)
         .map(|s| format!("- {s}"))
         .collect::<Vec<_>>()
         .join("\n");
     let raw_input = format!(
-        "人设名称：{name}\n目标字段：{part}\n当前内容：{base_text}\n拟修改内容：{proposed_text}\n修改理由：{reason}\n证据：\n{ev_text}"
+        "人设名称：{name}\n目标字段：{}\n当前内容：{base_text}\n拟修改内容：{proposed_text}\n修改理由：{}\n证据：\n{ev_text}",
+        cand.part, cand.reason
     );
     let system =
-        crate::model_view::scrub_console_text(MODEL_L2_SYSTEM_PROMPT, &secrets, &redacted_cfg);
-    let input = crate::model_view::scrub_console_text(&raw_input, &secrets, &redacted_cfg);
+        crate::model_view::scrub_console_text(MODEL_L2_SYSTEM_PROMPT, &secrets, redacted_cfg);
+    let input = crate::model_view::scrub_console_text(&raw_input, &secrets, redacted_cfg);
     let (raw, _, _) = crate::harness::one_shot::persona_checker_complete(
         context,
         cfg,
@@ -837,11 +844,8 @@ pub(crate) fn evaluate_persona_layer2(
                 Some(evaluate_model_layer2_verdict(
                     context,
                     cfg,
-                    baseline_version,
-                    cand.part,
+                    cand,
                     proposed_text,
-                    cand.reason,
-                    cand.evidence_snippets,
                 ))
             } else {
                 None

@@ -1288,3 +1288,96 @@ async fn voice_transcriber_settled_handles_hide_grace_and_hold_margin_and_settle
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn for_message_bounds_cache_write_within_timeout_plus_grace_and_returns_transcript() {
+    let voice_cfg = json!({
+        "enabled": true,
+        "timeoutMs": 1000
+    });
+    let (root, context, journal) = runtime("bounded-cache-write", voice_cfg);
+    let cfg = context.load_config().unwrap();
+    let url = "https://voice.fixture.test/bounded-cache";
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(4));
+
+    let (lock_acquired_tx, lock_acquired_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let journal_for_blocker = journal.clone();
+    let blocker_handle = Arc::new(Mutex::new(None::<tokio::task::JoinHandle<()>>));
+    let blocker_handle_bg = Arc::clone(&blocker_handle);
+
+    struct LockJournalOnTranscribe {
+        journal: SharedJournal,
+        lock_acquired_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        lock_acquired_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        handle_slot: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    }
+    impl Transcriber for LockJournalOnTranscribe {
+        fn transcribe(&self, _audio: &[u8], _deadline: Instant) -> Result<String, Failure> {
+            let tx = self.lock_acquired_tx.lock().unwrap().take().unwrap();
+            let rx = self.lock_acquired_rx.lock().unwrap().take().unwrap();
+            let release = self.release_rx.lock().unwrap().take().unwrap();
+            let journal = self.journal.clone();
+            let jh = tokio::runtime::Handle::current().spawn(async move {
+                let _ = journal
+                    .run(move |_| {
+                        let _ = tx.send(());
+                        let _ = release.recv();
+                        Ok(())
+                    })
+                    .await;
+            });
+            *self.handle_slot.lock().unwrap() = Some(jh);
+            // Synchronize on observable mutex acquisition before returning the transcript.
+            rx.recv().unwrap();
+            Ok("你好世界".to_string())
+        }
+    }
+
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(Arc::clone(&fetcher) as Arc<dyn AudioFetcher>)
+        .with_transcriber(Arc::new(LockJournalOnTranscribe {
+            journal: journal_for_blocker,
+            lock_acquired_tx: Mutex::new(Some(lock_acquired_tx)),
+            lock_acquired_rx: Mutex::new(Some(lock_acquired_rx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            handle_slot: blocker_handle_bg,
+        }));
+
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        vt.for_message(&cfg, "group:777040", "group:777040|message:9", &record_message(url)),
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    // Always unblock the journal mutex holder cleanly before asserting/cleaning up.
+    let _ = release_tx.send(());
+    let blocker_join = blocker_handle.lock().unwrap().take();
+    if let Some(jh) = blocker_join {
+        let _ = jh.await;
+    }
+
+    let answer = result.expect("for_message must bound cache_voice_transcript within timeout + GRACE");
+    assert_eq!(
+        answer.as_deref(),
+        Some("[语音转文字] 你好世界"),
+        "cache write timeout must still return the transcript"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "cache write should settle near timeoutMs + GRACE (~1.5s), took {:?}",
+        elapsed
+    );
+    let store_logs = records(&context, "voice-transcript-store");
+    assert!(
+        !store_logs.is_empty(),
+        "cache write timeout must record voice-transcript-store recovery log"
+    );
+
+    drop(vt);
+    std::fs::remove_dir_all(root).unwrap();
+}

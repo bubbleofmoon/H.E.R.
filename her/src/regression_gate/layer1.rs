@@ -568,7 +568,8 @@ pub(crate) fn evaluate_skill_layer1(
     scripts: &[(String, String)],
 ) -> (Vec<ChecklistItem>, Vec<LeakageFinding>, usize, usize) {
     let mut all_texts: Vec<&str> = vec![summary, rationale, skill_md, experience_md];
-    for (_, content) in scripts {
+    for (name, content) in scripts {
+        all_texts.push(name.as_str());
         all_texts.push(content.as_str());
     }
     let floor_spec = MandatoryFloorSpec {
@@ -576,13 +577,10 @@ pub(crate) fn evaluate_skill_layer1(
         provider_only_texts: Vec::new(),
         baseline_full_denied_texts: Vec::new(),
         baseline_provider_only_texts: Vec::new(),
-        all_candidate_texts: all_texts,
+        all_candidate_texts: all_texts.clone(),
         baseline_secret_texts: Vec::new(),
         baseline_scope_texts: Vec::new(),
-        redline_candidate_texts: vec![summary, rationale, skill_md, experience_md]
-            .into_iter()
-            .chain(scripts.iter().map(|(_, c)| c.as_str()))
-            .collect(),
+        redline_candidate_texts: all_texts,
     };
     let mut items = build_mandatory_floor_items(context, cfg, &floor_spec);
 
@@ -612,6 +610,7 @@ pub(crate) fn evaluate_skill_layer1(
         ("EXPERIENCE.md", experience_md),
     ];
     for (name, content) in scripts {
+        labeled.push(("script_name", name.as_str()));
         labeled.push((name.as_str(), content.as_str()));
     }
     let leakage = check_labeled_leakage(&[], &labeled);

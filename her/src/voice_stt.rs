@@ -15,8 +15,8 @@
 //! log keeps `[语音]`. Anything else (not opted in, no helper, a failure, the deadline, the pause after a helper
 //! failure, another transcription running) leaves `[语音]` and the message goes on.
 //!
-//! Each transcript is kept in `inbound.db`'s bounded `voice_transcript_cache` table (7 days / 1,000 rows, pruned inside
-//! `inbound::prune` independently of `RAW_RETAIN_MS`) and mirrored to `inbound_events.transcript` while raw frames are
+//! Each transcript is kept in `inbound.db`'s bounded `voice_transcript_cache` table (7 days / 1,000 rows, capped on
+//! write and pruned inside `inbound::prune` independently of `RAW_RETAIN_MS`) and mirrored to `inbound_events.transcript` while raw frames are
 //! retained, so handling the same event again (a replay after a restart) never transcribes it twice. Audio bytes are
 //! never logged, stored or written outside the transfer folder; each failure records a fixed reason in the run record
 //! (component `stt`). The helper's absence or failure is told to the owner once per outage
@@ -660,6 +660,7 @@ impl VoiceCore {
             return None;
         };
         let deadline = Instant::now() + settings.timeout;
+        let overall_deadline = deadline + GRACE;
         let task_context = self.context.clone();
         let fetcher = Arc::clone(&self.fetcher);
         let limits = settings.limits;
@@ -667,18 +668,35 @@ impl VoiceCore {
             let _permit = permit;
             transcribe_record(&task_context, &*fetcher, &url, limits, &*engine, deadline)
         });
-        let outcome = match tokio::time::timeout(settings.timeout + GRACE, task).await {
+        let outcome = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(overall_deadline),
+            task,
+        )
+        .await
+        {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Failure::Internal),
             Err(_) => Err(Failure::Deadline),
         };
         if let Ok(ref text) = outcome {
-            if self
-                .journal
-                .cache_voice_transcript(inbound_key.to_string(), text.clone(), crate::parity_clock::now_ms())
-                .await
-                .is_err()
-            {
+            let cache_budget = overall_deadline.saturating_duration_since(Instant::now());
+            let cache_stored = if cache_budget.is_zero() {
+                false
+            } else {
+                matches!(
+                    tokio::time::timeout(
+                        cache_budget,
+                        self.journal.cache_voice_transcript(
+                            inbound_key.to_string(),
+                            text.clone(),
+                            crate::parity_clock::now_ms(),
+                        ),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+            };
+            if !cache_stored {
                 crate::recovery_log::record(
                     &self.context,
                     Trigger::Turn,

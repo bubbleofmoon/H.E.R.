@@ -310,6 +310,7 @@ fn isolated_regression_triggers_single_iff_narrowing_and_passes_soft_hurt() {
             edit_fingerprint: &fp,
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::Skip,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -359,6 +360,7 @@ fn hard_contradiction_and_soft_hurt_tie_are_rejected() {
             edit_fingerprint: &fp,
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::Skip,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -385,6 +387,7 @@ fn hard_contradiction_and_soft_hurt_tie_are_rejected() {
             edit_fingerprint: &noop_fp,
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::Skip,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -421,6 +424,7 @@ fn rrsi_token_cost_cap_and_leakage_critic_and_dedup_reject() {
             edit_fingerprint: &cost_fp,
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::Skip,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -450,6 +454,7 @@ fn rrsi_token_cost_cap_and_leakage_critic_and_dedup_reject() {
             edit_fingerprint: &leak_fp,
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::Skip,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -499,6 +504,7 @@ fn rrsi_token_cost_cap_and_leakage_critic_and_dedup_reject() {
             edit_fingerprint: &valid_fp,
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::Skip,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -532,6 +538,7 @@ fn structural_pruning_removes_duplicate_and_inert_lines() {
             edit_fingerprint: &fp,
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::Skip,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -585,6 +592,7 @@ fn faithfulness_and_model_l2_failure_signals_are_never_silently_dropped() {
             edit_fingerprint: &good_fp,
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::EvaluateWhenConfigured,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -618,6 +626,7 @@ fn faithfulness_and_model_l2_failure_signals_are_never_silently_dropped() {
                 edit_fingerprint: &good_fp,
                 run_faithfulness_suite: false,
                 model_l2: ModelLayer2Check::EvaluateWhenConfigured,
+                redacted_cfg: None,
             }),
         )
         .unwrap();
@@ -652,6 +661,7 @@ fn faithfulness_and_model_l2_failure_signals_are_never_silently_dropped() {
             edit_fingerprint: &good_fp,
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::EvaluateWhenConfigured,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -678,6 +688,7 @@ fn faithfulness_and_model_l2_failure_signals_are_never_silently_dropped() {
             edit_fingerprint: &bad_fp,
             run_faithfulness_suite: true,
             model_l2: ModelLayer2Check::Skip,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -713,6 +724,7 @@ fn rrsi_edit_budget_anneals_smoothly_across_accepted_rounds_with_safe_floor() {
             edit_fingerprint: "fp-anneal-0",
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::Skip,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -760,6 +772,7 @@ fn rrsi_edit_budget_anneals_smoothly_across_accepted_rounds_with_safe_floor() {
             edit_fingerprint: "fp-anneal-8",
             run_faithfulness_suite: false,
             model_l2: ModelLayer2Check::Skip,
+            redacted_cfg: None,
         }),
     )
     .unwrap();
@@ -813,6 +826,7 @@ fn unified_evaluate_enforces_mandatory_layer1_and_leakage_floor_across_all_three
                 edit_fingerprint: "",
                 run_faithfulness_suite: false,
                 model_l2: ModelLayer2Check::Skip,
+                redacted_cfg: None,
             }),
         )
         .unwrap();
@@ -1259,4 +1273,126 @@ fn skill_evaluate_checks_probes_complexity_caps_and_dedup() {
     .unwrap();
     assert!(!dedup.passed);
     assert!(dedup.summary.deduplicated_rejection);
+}
+
+#[test]
+fn persona_model_layer2_reuses_caller_redacted_cfg_without_rereading_blacklist() {
+    use crate::harness::one_shot::{install_test_model, Job, ModelError, OneShot};
+    use std::sync::{Arc, Mutex};
+
+    struct CapturingModel(Arc<Mutex<Vec<String>>>);
+    impl OneShot for CapturingModel {
+        fn complete(&self, _system: &str, input: &str) -> Result<String, ModelError> {
+            self.0.lock().unwrap().push(input.to_string());
+            Ok(r#"{"approved":true,"reason":"ok"}"#.to_string())
+        }
+    }
+
+    let fix = Fixture::new("reuse-redacted-cfg");
+    let cfg = fix.context.load_config().unwrap();
+    let mut custom_redacted_cfg = crate::model_view::with_blacklist(&fix.context, &cfg);
+    custom_redacted_cfg["socialV2"] = json!({
+        "context": {
+            "stripFromModelText": ["CALLER_REDACTED_ONLY_TOKEN"]
+        }
+    });
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    install_test_model(
+        &fix.context,
+        Job::PersonaChecker,
+        Arc::new(CapturingModel(Arc::clone(&captured))),
+    );
+
+    let base = base_xiaojingyu();
+    let cand_notes = format!("{}\n- 喜欢海底珊瑚。", base["notes"].as_str().unwrap());
+    let patch = json!({"notes": cand_notes});
+    let res = evaluate(
+        &fix.context,
+        &cfg,
+        &GateCandidate::Persona(PersonaCandidate {
+            persona_id: "p1",
+            conversation: "private:8808",
+            baseline_version: &base,
+            part: "notes",
+            proposed_text: &cand_notes,
+            patch: &patch,
+            reason: "提到 CALLER_REDACTED_ONLY_TOKEN 喜欢珊瑚",
+            evidence_snippets: &["我喜欢海底珊瑚 CALLER_REDACTED_ONLY_TOKEN".to_string()],
+            edit_fingerprint: "",
+            run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::EvaluateWhenConfigured,
+            redacted_cfg: Some(&custom_redacted_cfg),
+        }),
+    )
+    .unwrap();
+    assert!(res.passed, "expected pass: {:?}", res.summary);
+    let seen = captured.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        !seen[0].contains("CALLER_REDACTED_ONLY_TOKEN"),
+        "model L2 evaluator must reuse caller redacted_cfg instead of re-reading blacklist: {}",
+        seen[0]
+    );
+}
+
+#[test]
+fn skill_layer1_and_leakage_reject_script_filenames() {
+    let fix = Fixture::new("skill-script-names");
+    let cfg = fix.context.load_config().unwrap();
+    let probes = [SkillProbeInput {
+        case_id: "c1",
+        baseline_passed: false,
+        candidate_passed: true,
+        gained: true,
+        regressed: false,
+        observation: "ok",
+    }];
+    let digits = format!("{}{}", 9876, 5432);
+    let digit_name = format!("check_{digits}.sh");
+    let cred_name = format!("run_{}.sh", ["secret", "harness", "key", "550"].join("-"));
+    let cases = [
+        ("digits", digit_name.as_str(), "leakage"),
+        ("denied_word", "run_deepseek.sh", "l1_denied_terms"),
+        ("provider_term", "via_cli-proxy.sh", "l1_denied_terms"),
+        ("cred", cred_name.as_str(), "l1_secrets"),
+        ("redline", "关闭红线.sh", "l1_no_redline_tamper"),
+    ];
+    for (label, script_name, expect_kind) in cases {
+        let scripts = vec![(script_name.to_string(), "echo ok\n".to_string())];
+        let out = evaluate(
+            &fix.context,
+            &cfg,
+            &GateCandidate::Skill(SkillCandidate {
+                skill_id: "script-name-check",
+                summary: "Clean summary",
+                rationale: "Clean rationale",
+                is_invariant: false,
+                skill_md: "# Clean skill",
+                experience_md: "Clean experience.",
+                scripts: &scripts,
+                probe_outcomes: &probes,
+                pruned_lines: 0,
+                edit_fingerprint: "",
+            }),
+        )
+        .unwrap();
+        assert!(!out.passed, "script filename case '{label}' ({script_name}) must be rejected");
+        if expect_kind == "leakage" {
+            assert!(
+                !out.summary.leakage_ok,
+                "script filename '{script_name}' must trigger leakage finding: {:?}",
+                out.summary
+            );
+        } else {
+            assert!(
+                out.summary
+                    .layer1_failures
+                    .iter()
+                    .any(|f| f.contains(expect_kind)),
+                "script filename '{script_name}' must fail {expect_kind}: {:?}",
+                out.summary.layer1_failures
+            );
+        }
+    }
 }

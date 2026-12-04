@@ -140,6 +140,7 @@ pub(crate) struct PersonaCandidate<'a> {
     pub edit_fingerprint: &'a str,
     pub run_faithfulness_suite: bool,
     pub model_l2: ModelLayer2Check,
+    pub redacted_cfg: Option<&'a Value>,
 }
 
 pub(crate) struct PlaybookCandidate<'a> {

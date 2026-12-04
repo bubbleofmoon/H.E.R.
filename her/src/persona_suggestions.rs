@@ -41,7 +41,9 @@ use crate::regression_gate::{
 };
 
 fn check_candidate_safety(context: &RuntimeContext, text: &str) -> Result<(), Failure> {
-    if !crate::model_text_policy::denied_terms(text).is_empty() {
+    if !crate::model_text_policy::denied_terms(text).is_empty()
+        || !crate::model_text_policy::denied_provider_terms(text).is_empty()
+    {
         return Err(fail(400, "proposed text contains forbidden terms"));
     }
     if let Ok(mut secrets) = crate::settings::stored_secrets(context) {
@@ -1412,6 +1414,7 @@ pub(crate) fn submit_from_tool_with_route(
                             reason: checker_reason.clone(),
                         },
                     )),
+                    redacted_cfg: Some(&redacted_cfg),
                 },
             ),
         ) {
@@ -1495,6 +1498,7 @@ pub(crate) fn submit_from_tool_with_route(
                         reason: effective_reason.clone(),
                     },
                 )),
+                redacted_cfg: Some(&redacted_cfg),
             },
         ),
     )
@@ -2085,6 +2089,7 @@ pub(crate) fn approve(
                 edit_fingerprint: "",
                 run_faithfulness_suite: true,
                 model_l2: prior_model_l2,
+                redacted_cfg: None,
             },
         ),
     )
@@ -3417,5 +3422,15 @@ mod tests {
             "second checker call must inspect narrowed [iff ...] text: {}",
             inputs[1]
         );
+    }
+
+    #[test]
+    fn check_candidate_safety_rejects_denied_provider_terms() {
+        let fix = Fixture::new("safety-provider-terms");
+        for payload in ["通过 cli-proxy 转发", "使用 深度求索 模型", "调用 deepseek 接口"] {
+            let err = check_candidate_safety(&fix.context, payload).unwrap_err();
+            assert_eq!(err.0, 400, "provider term '{payload}' must be rejected: {err:?}");
+        }
+        assert!(check_candidate_safety(&fix.context, "平时聊天喜欢轻松自然的语气").is_ok());
     }
 }

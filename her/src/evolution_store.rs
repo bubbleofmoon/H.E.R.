@@ -81,6 +81,14 @@ const META_NEXT_SUGGESTION_ID: &str = "next_suggestion_id";
 const META_NEXT_AB_ID: &str = "next_ab_id";
 const META_ACTIVE_DIGEST_PROMPT: &str = "active_digest_prompt";
 
+/// Leaf process-local guard serializing one-shot legacy JSON -> `evolution.db` imports within this process.
+///
+/// Lock acquisition order:
+/// `restore-writers.lock` -> `social-v2.lock` -> `authority.lock` -> `personas.lock`
+/// -> `settings-store.lock` -> `IMPORT_GATE` -> `evolution.db` (`BEGIN IMMEDIATE`).
+///
+/// Always acquired strictly after any caller-held store/authority lock and strictly before opening
+/// `evolution.db`; never held across `.await`, channel receives, or I/O to any other store.
 static IMPORT_GATE: Mutex<()> = Mutex::new(());
 
 pub(crate) type Failure = (u16, String);
@@ -197,6 +205,23 @@ fn open_read_only_raw(root: &Path) -> Result<Option<Connection>, Failure> {
     if version > SCHEMA_VERSION {
         return Err(fail(503, NEWER_SCHEMA_ERROR));
     }
+    if version == 0 {
+        // A crash immediately after file creation and before schema commit leaves an empty
+        // user_version == 0 database with zero user tables; treat it as uninitialized so
+        // open_write_raw can finish schema init and legacy import. Non-empty version-0 DBs
+        // still fail closed as damaged.
+        let user_tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| fail(503, DAMAGED_ERROR))?;
+        if user_tables == 0 {
+            return Ok(None);
+        }
+        return Err(fail(503, DAMAGED_ERROR));
+    }
     if version < SCHEMA_VERSION {
         return Err(fail(503, DAMAGED_ERROR));
     }
@@ -214,6 +239,16 @@ fn ensure_schema_in_tx(tx: &Transaction<'_>) -> Result<(), Failure> {
         return Err(fail(503, DAMAGED_ERROR));
     }
     if version == 0 {
+        let user_tables: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| fail(503, DAMAGED_ERROR))?;
+        if user_tables != 0 {
+            return Err(fail(503, DAMAGED_ERROR));
+        }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS evolution_meta (
                 key TEXT PRIMARY KEY,
@@ -436,17 +471,6 @@ enum LegacyProposalStatus {
     RolledBack,
 }
 
-impl From<LegacyProposalStatus> for ProposalStatus {
-    fn from(val: LegacyProposalStatus) -> Self {
-        match val {
-            LegacyProposalStatus::Pending | LegacyProposalStatus::Activating => Self::Pending,
-            LegacyProposalStatus::Approved | LegacyProposalStatus::RollingBack => Self::Approved,
-            LegacyProposalStatus::Rejected => Self::Rejected,
-            LegacyProposalStatus::RolledBack => Self::RolledBack,
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacyPlaybookProposal {
@@ -477,35 +501,76 @@ struct LegacyPlaybookProposal {
     rollback_revision: Option<i64>,
 }
 
-impl From<LegacyPlaybookProposal> for PlaybookProposal {
-    fn from(p: LegacyPlaybookProposal) -> Self {
-        Self {
-            id: p.id,
-            created_at_ms: p.created_at_ms,
-            target: p.target,
-            target_kind: p.target_kind,
-            status: p.status.into(),
-            input_origin: p.input_origin,
-            baseline_text: p.baseline_text,
-            proposed_text: p.proposed_text,
-            previous_text: p.previous_text,
-            rationale: p.rationale,
-            problem_tag: p.problem_tag,
-            predicted_outcome: p.predicted_outcome,
-            edit_fingerprint: p.edit_fingerprint,
-            model_route: p.model_route,
-            model_id: p.model_id,
-            used_local_planner: p.used_local_planner,
-            critic_evaluated: p.critic_evaluated,
-            gate_summary: p.gate_summary,
-            rejection_reason: p.rejection_reason,
-            approved_at_ms: p.approved_at_ms,
-            rejected_at_ms: p.rejected_at_ms,
-            rolled_back_at_ms: p.rolled_back_at_ms,
-            setting_revision: p.setting_revision,
-            rollback_revision: p.rollback_revision,
+fn resolve_legacy_proposal(
+    p: LegacyPlaybookProposal,
+    active_digest: Option<&ActiveDigestOverride>,
+) -> Result<PlaybookProposal, Failure> {
+    let mut approved_at_ms = p.approved_at_ms;
+    let status = match p.status {
+        LegacyProposalStatus::Pending => ProposalStatus::Pending,
+        LegacyProposalStatus::Approved => ProposalStatus::Approved,
+        LegacyProposalStatus::Rejected => ProposalStatus::Rejected,
+        LegacyProposalStatus::RolledBack => ProposalStatus::RolledBack,
+        LegacyProposalStatus::Activating => {
+            if p.target == "digest.prompt" {
+                if let Some(active) = active_digest.filter(|a| a.proposal_id == p.id) {
+                    if approved_at_ms.is_none() {
+                        approved_at_ms = Some(active.activated_at_ms);
+                    }
+                    ProposalStatus::Approved
+                } else {
+                    ProposalStatus::Pending
+                }
+            } else {
+                return Err(fail(503, "playbook store has interrupted transition"));
+            }
         }
-    }
+        LegacyProposalStatus::RollingBack => {
+            if p.target == "digest.prompt" {
+                if active_digest.is_some_and(|a| a.proposal_id == p.id) {
+                    ProposalStatus::Approved
+                } else {
+                    ProposalStatus::RolledBack
+                }
+            } else {
+                return Err(fail(503, "playbook store has interrupted transition"));
+            }
+        }
+    };
+    Ok(PlaybookProposal {
+        id: p.id,
+        created_at_ms: p.created_at_ms,
+        target: p.target,
+        target_kind: p.target_kind,
+        status,
+        input_origin: p.input_origin,
+        baseline_text: p.baseline_text,
+        proposed_text: p.proposed_text,
+        previous_text: p.previous_text,
+        rationale: p.rationale,
+        problem_tag: p.problem_tag,
+        predicted_outcome: p.predicted_outcome,
+        edit_fingerprint: p.edit_fingerprint,
+        model_route: p.model_route,
+        model_id: p.model_id,
+        used_local_planner: p.used_local_planner,
+        critic_evaluated: p.critic_evaluated,
+        gate_summary: p.gate_summary,
+        rejection_reason: p.rejection_reason,
+        approved_at_ms,
+        rejected_at_ms: p.rejected_at_ms,
+        rolled_back_at_ms: p.rolled_back_at_ms,
+        setting_revision: p.setting_revision,
+        rollback_revision: p.rollback_revision,
+    })
+}
+
+struct ResolvedLegacyPlaybookDoc {
+    next_id: u64,
+    next_audit_id: u64,
+    proposals: Vec<PlaybookProposal>,
+    refusal_audit: Vec<RefusalAuditEntry>,
+    active_digest_prompt: Option<ActiveDigestOverride>,
 }
 
 #[derive(Deserialize)]
@@ -592,7 +657,7 @@ struct LegacySuggestionsDoc {
 
 struct ParsedLegacyBundle {
     ledger: Option<(PathBuf, LegacyLedgerDoc)>,
-    playbook: Option<(PathBuf, LegacyPlaybookDoc)>,
+    playbook: Option<(PathBuf, ResolvedLegacyPlaybookDoc)>,
     suggestions: Option<(PathBuf, LegacySuggestionsDoc)>,
     skills: Option<(PathBuf, LegacyCatalogDoc)>,
     ab: Option<(PathBuf, LegacyAbDoc)>,
@@ -665,11 +730,56 @@ fn rename_to_migrated(path: &Path) -> Result<(), Failure> {
     let mut target_os = OsString::from(path.as_os_str());
     target_os.push(".migrated");
     let target = PathBuf::from(target_os);
-    if fs::symlink_metadata(&target).is_ok() {
-        let _ = fs::remove_file(&target);
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(&target).is_ok() {
+                return Ok(());
+            }
+            return Err(fail(
+                503,
+                format!("failed to retire migrated legacy file: {e}"),
+            ));
+        }
+        Err(e) => {
+            return Err(fail(
+                503,
+                format!("failed to retire migrated legacy file: {e}"),
+            ));
+        }
     }
-    fs::rename(path, &target)
-        .map_err(|e| fail(503, format!("failed to retire migrated legacy file: {e}")))
+    match fs::rename(path, &target) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(&target).is_ok() =>
+        {
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(path).is_err() && fs::symlink_metadata(&target).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&target);
+            match fs::rename(path, &target) {
+                Ok(()) => Ok(()),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        && fs::symlink_metadata(&target).is_ok() =>
+                {
+                    Ok(())
+                }
+                Err(err) => Err(fail(
+                    503,
+                    format!("failed to retire migrated legacy file: {err}"),
+                )),
+            }
+        }
+        Err(e) => Err(fail(
+            503,
+            format!("failed to retire migrated legacy file: {e}"),
+        )),
+    }
 }
 
 fn parse_legacy_bundle(
@@ -727,7 +837,21 @@ fn parse_legacy_bundle(
                 if doc.format != 1 || doc.next_id == 0 || doc.next_audit_id == 0 {
                     return Err(fail(503, "playbook store is damaged"));
                 }
-                bundle.playbook = Some((path, doc));
+                let mut resolved_proposals = Vec::with_capacity(doc.proposals.len());
+                for item in doc.proposals {
+                    resolved_proposals
+                        .push(resolve_legacy_proposal(item, doc.active_digest_prompt.as_ref())?);
+                }
+                bundle.playbook = Some((
+                    path,
+                    ResolvedLegacyPlaybookDoc {
+                        next_id: doc.next_id,
+                        next_audit_id: doc.next_audit_id,
+                        proposals: resolved_proposals,
+                        refusal_audit: doc.refusal_audit,
+                        active_digest_prompt: doc.active_digest_prompt,
+                    },
+                ));
             }
             LEGACY_SUGGESTIONS_KEY => {
                 let doc = parse_legacy_suggestions(&text)?;
@@ -805,9 +929,8 @@ pub(crate) fn ensure_imported_at_root(root: &Path) -> Result<bool, Failure> {
             if meta_get(&tx, &meta_k)?.as_deref() != Some("1") {
                 bump_counter_at_least_in_tx(&tx, META_NEXT_PROPOSAL_ID, doc.next_id)?;
                 bump_counter_at_least_in_tx(&tx, META_NEXT_AUDIT_ID, doc.next_audit_id)?;
-                for item in doc.proposals {
-                    let converted: PlaybookProposal = item.into();
-                    insert_raw_playbook_proposal_in_tx(&tx, &converted)?;
+                for proposal in doc.proposals {
+                    insert_raw_playbook_proposal_in_tx(&tx, &proposal)?;
                 }
                 for audit in doc.refusal_audit {
                     insert_raw_refusal_audit_in_tx(&tx, &audit)?;
@@ -2755,7 +2878,7 @@ mod tests {
                     "createdAtMs": 100,
                     "target": "prompt.notAClerk",
                     "targetKind": "prompt_text",
-                    "status": "activating",
+                    "status": "pending",
                     "inputOrigin": "synthetic_fixture",
                     "baselineText": "a",
                     "proposedText": "b",
@@ -3014,5 +3137,216 @@ mod tests {
         })
         .unwrap();
         assert_eq!(next["id"], "ps3");
+    }
+
+    #[test]
+    fn recovers_empty_version_zero_db_during_legacy_import_and_rejects_non_empty_v0() {
+        // 1. Empty 0-byte evolution.db (crash right after creation before schema commit) recovers cleanly.
+        let fix_empty = Fixture::new("v0-empty-recover");
+        fs::write(fix_empty.root.join("data/evolution.db"), b"").unwrap();
+        fs::write(
+            fix_empty.root.join("data/evolution-ledger.json"),
+            json!({
+                "format": 1,
+                "nextId": 2,
+                "entries": [{
+                    "id": "el1",
+                    "created_at_ms": 100,
+                    "round": 1,
+                    "tier": "tier1_persona",
+                    "target_kind": "persona",
+                    "target_id": "p1",
+                    "problem_tag": "tone",
+                    "status": "accepted",
+                    "edit_summary": "recover v0",
+                    "edit_fingerprint": "fp-v0",
+                    "rationale": "r",
+                    "predicted_outcome": "p",
+                    "observed_outcome": "o",
+                    "model_route": "local",
+                    "model_id": "m1",
+                    "version_before": 1,
+                    "version_after": 2,
+                    "suggestion_id": null,
+                    "gate_summary": null
+                }],
+                "recentRejections": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(import_legacy_if_present(&fix_empty.context).unwrap());
+        let (entries, _) = load_ledger_all(&fix_empty.context).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "el1");
+        assert!(fix_empty.root.join("data/evolution-ledger.json.migrated").exists());
+
+        // 2. Non-empty version-0 DB (has user tables but user_version == 0) must still fail closed as damaged.
+        let fix_non_empty = Fixture::new("v0-non-empty-damaged");
+        {
+            let conn = Connection::open(fix_non_empty.root.join("data/evolution.db")).unwrap();
+            conn.execute_batch("CREATE TABLE stray_table (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        let err = load_ledger_all(&fix_non_empty.context).unwrap_err();
+        assert_eq!(err.0, 503);
+        assert!(
+            err.1.contains("damaged"),
+            "non-empty version-0 DB must fail closed as damaged: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rename_to_migrated_is_idempotent_when_source_already_retired() {
+        let fix = Fixture::new("rename-migrated-race");
+        let source = fix.root.join("data/evolution-ledger.json");
+        let target = fix.root.join("data/evolution-ledger.json.migrated");
+        fs::write(&target, b"{\"already\":\"retired\"}").unwrap();
+        // Source is already gone (retired by another process); must succeed and preserve target.
+        rename_to_migrated(&source).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "{\"already\":\"retired\"}"
+        );
+    }
+
+    #[test]
+    fn legacy_playbook_interrupted_non_digest_transition_fails_closed_and_digest_resolves() {
+        // 1. Non-digest Activating / RollingBack must fail closed without creating evolution.db or renaming file.
+        for status in ["activating", "rolling_back"] {
+            let fix = Fixture::new(&format!("interrupted-{status}"));
+            fs::write(
+                fix.root.join("data/playbooks.json"),
+                json!({
+                    "format": 1,
+                    "nextId": 2,
+                    "nextAuditId": 1,
+                    "proposals": [{
+                        "id": "pb1",
+                        "createdAtMs": 100,
+                        "target": "prompt.groupConduct",
+                        "targetKind": "settings_prompt",
+                        "status": status,
+                        "inputOrigin": "synthetic_fixture",
+                        "baselineText": "",
+                        "proposedText": "自然接话",
+                        "rationale": "r",
+                        "problemTag": "t",
+                        "predictedOutcome": "p",
+                        "editFingerprint": "fp1",
+                        "modelRoute": "local",
+                        "modelId": "m1",
+                        "usedLocalPlanner": true,
+                        "gateSummary": {"passed": true}
+                    }],
+                    "refusalAudit": []
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let err = import_legacy_if_present(&fix.context).unwrap_err();
+            assert_eq!(err.0, 503);
+            assert!(
+                err.1.contains("interrupted transition"),
+                "expected interrupted transition error for {status}: {err:?}"
+            );
+            assert!(
+                !fix.root.join("data/evolution.db").exists(),
+                "fail-closed import must not create evolution.db"
+            );
+            assert!(
+                fix.root.join("data/playbooks.json").exists(),
+                "fail-closed import must keep playbooks.json untouched"
+            );
+        }
+
+        // 2. digest.prompt Activating / RollingBack resolves cleanly against activeDigestPrompt.
+        let fix = Fixture::new("interrupted-digest-resolve");
+        fs::write(
+            fix.root.join("data/playbooks.json"),
+            json!({
+                "format": 1,
+                "nextId": 5,
+                "nextAuditId": 1,
+                "activeDigestPrompt": {
+                    "proposalId": "pb1",
+                    "text": "活跃摘要提示词",
+                    "previousText": null,
+                    "activatedAtMs": 200
+                },
+                "proposals": [
+                    {
+                        "id": "pb1",
+                        "createdAtMs": 100,
+                        "target": "digest.prompt",
+                        "targetKind": "digest_prompt",
+                        "status": "activating",
+                        "inputOrigin": "synthetic_fixture",
+                        "baselineText": "",
+                        "proposedText": "活跃摘要提示词",
+                        "rationale": "r",
+                        "problemTag": "t",
+                        "predictedOutcome": "p",
+                        "editFingerprint": "fp1",
+                        "modelRoute": "local",
+                        "modelId": "m1",
+                        "usedLocalPlanner": true,
+                        "gateSummary": {"passed": true}
+                    },
+                    {
+                        "id": "pb2",
+                        "createdAtMs": 110,
+                        "target": "digest.prompt",
+                        "targetKind": "digest_prompt",
+                        "status": "activating",
+                        "inputOrigin": "synthetic_fixture",
+                        "baselineText": "",
+                        "proposedText": "未生效摘要提示词",
+                        "rationale": "r",
+                        "problemTag": "t",
+                        "predictedOutcome": "p",
+                        "editFingerprint": "fp2",
+                        "modelRoute": "local",
+                        "modelId": "m1",
+                        "usedLocalPlanner": true,
+                        "gateSummary": {"passed": true}
+                    },
+                    {
+                        "id": "pb3",
+                        "createdAtMs": 120,
+                        "target": "digest.prompt",
+                        "targetKind": "digest_prompt",
+                        "status": "rolling_back",
+                        "inputOrigin": "synthetic_fixture",
+                        "baselineText": "",
+                        "proposedText": "已回滚摘要提示词",
+                        "rationale": "r",
+                        "problemTag": "t",
+                        "predictedOutcome": "p",
+                        "editFingerprint": "fp3",
+                        "modelRoute": "local",
+                        "modelId": "m1",
+                        "usedLocalPlanner": true,
+                        "gateSummary": {"passed": true}
+                    }
+                ],
+                "refusalAudit": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(import_legacy_if_present(&fix.context).unwrap());
+        let state = load_playbook_snapshot(&fix.context).unwrap();
+        let status_of = |id: &str| {
+            state
+                .proposals
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.status)
+                .unwrap()
+        };
+        assert_eq!(status_of("pb1"), ProposalStatus::Approved);
+        assert_eq!(status_of("pb2"), ProposalStatus::Pending);
+        assert_eq!(status_of("pb3"), ProposalStatus::RolledBack);
     }
 }

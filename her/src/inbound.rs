@@ -658,13 +658,21 @@ impl Journal {
     }
 
     pub fn cache_voice_transcript(&self, cache_key: &str, transcript: &str, now: i64) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO voice_transcript_cache (cache_key, transcript, updated_ms)
-                 VALUES (?1, ?2, ?3)",
-                params![cache_key, transcript, now],
-            )
-            .map_err(db_err)?;
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO voice_transcript_cache (cache_key, transcript, updated_ms)
+             VALUES (?1, ?2, ?3)",
+            params![cache_key, transcript, now],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM voice_transcript_cache WHERE seq IN (
+               SELECT seq FROM voice_transcript_cache
+               ORDER BY updated_ms DESC, seq DESC LIMIT -1 OFFSET ?1)",
+            params![VOICE_CACHE_MAX_ROWS as i64],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -2212,6 +2220,43 @@ mod tests {
             journal.cached_voice_transcript("k-tie", now).unwrap().as_deref(),
             Some("最近写入"),
             "newest seq at oldest timestamp survives count cap"
+        );
+    }
+
+    #[test]
+    fn voice_cache_enforces_max_rows_cap_immediately_on_insert() {
+        let dir = TempDb::new("voice-cache-cap-on-insert");
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        let now = 50 * DAY_MS;
+
+        for index in 0..VOICE_CACHE_MAX_ROWS {
+            journal
+                .cache_voice_transcript(&format!("row-{index}"), "v", now - 5_000 + index as i64)
+                .unwrap();
+        }
+        journal
+            .cache_voice_transcript("row-newest", "newest", now)
+            .unwrap();
+
+        // Without calling prune(), row count must already be capped at VOICE_CACHE_MAX_ROWS.
+        let count: i64 = journal
+            .conn
+            .query_row("SELECT COUNT(*) FROM voice_transcript_cache", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            count, VOICE_CACHE_MAX_ROWS as i64,
+            "cache_voice_transcript must enforce VOICE_CACHE_MAX_ROWS inside the write transaction"
+        );
+        assert_eq!(
+            journal.cached_voice_transcript("row-0", now).unwrap(),
+            None,
+            "oldest row must be evicted immediately on insert"
+        );
+        assert_eq!(
+            journal.cached_voice_transcript("row-newest", now).unwrap().as_deref(),
+            Some("newest")
         );
     }
 }

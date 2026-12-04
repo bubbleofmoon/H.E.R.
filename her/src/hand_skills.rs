@@ -12,7 +12,7 @@ use crate::evolution_store::{
     find_hand_skill, insert_ledger_entry_in_tx, load_hand_skill_tx, load_hand_skills,
     mutate_hand_skills_with_ledger, save_hand_skill_tx,
 };
-use crate::model_view::{collect_secrets, scrub_console_value};
+use crate::model_view::{collect_secrets, scrub_console_text, scrub_console_value};
 use crate::regression_gate::{
     evaluate, gate_summary_json,
     layer1::MAX_SCRIPTS_PER_SKILL,
@@ -883,12 +883,13 @@ pub(crate) fn list(
                 && !matches!(s.status, SkillStatus::RolledBack | SkillStatus::Rejected)
         })
         .count();
+    let secrets = collect_secrets(context, redacted_cfg);
     let active_skill_index = render_active_skill_index_from_records(
         &records,
+        &secrets,
         redacted_cfg,
         ACTIVE_SKILL_INDEX_MAX_TOKENS,
     );
-    let secrets = collect_secrets(context, redacted_cfg);
     let scrubbed_skills = scrub_console_value(
         serde_json::to_value(&skills).map_err(|_| fail(500, "skill list encode failed"))?,
         &secrets,
@@ -1198,11 +1199,13 @@ pub(crate) fn render_active_skill_index(
     let Ok(records) = load_hand_skills(context) else {
         return String::new();
     };
-    render_active_skill_index_from_records(&records, redacted_cfg, max_tokens)
+    let secrets = collect_secrets(context, redacted_cfg);
+    render_active_skill_index_from_records(&records, &secrets, redacted_cfg, max_tokens)
 }
 
 fn render_active_skill_index_from_records(
     records: &[SkillRecord],
+    secrets: &[String],
     redacted_cfg: &Value,
     max_tokens: usize,
 ) -> String {
@@ -1238,13 +1241,12 @@ fn render_active_skill_index_from_records(
             .chars()
             .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
             .collect();
-        let scrubbed_summary =
-            crate::model_view::strip_from_model_text(clean_summary.trim(), redacted_cfg);
-        let scrubbed_id = crate::model_view::strip_from_model_text(&rec.skill_id, redacted_cfg);
+        let scrubbed_summary = scrub_console_text(clean_summary.trim(), secrets, redacted_cfg);
+        let scrubbed_id = scrub_console_text(&rec.skill_id, secrets, redacted_cfg);
         let script_names: Vec<String> = bundle
             .scripts
             .iter()
-            .map(|s| crate::model_view::strip_from_model_text(&s.name, redacted_cfg))
+            .map(|s| scrub_console_text(&s.name, secrets, redacted_cfg))
             .collect();
         let scripts_part = if script_names.is_empty() {
             String::new()
@@ -1273,7 +1275,7 @@ fn render_active_skill_index_from_records(
     if !added_entry {
         return String::new();
     }
-    let out = crate::model_view::strip_from_model_text(&lines.join("\n"), redacted_cfg);
+    let out = scrub_console_text(&lines.join("\n"), secrets, redacted_cfg);
     if crate::briefing::estimate_tokens(&out) <= max_tokens {
         out
     } else {
@@ -1863,6 +1865,56 @@ mod tests {
         assert!(
             !sent.contains(&fixture_cred) && !sent.contains(&fixture_console),
             "probe payload leaked secret: {sent}"
+        );
+    }
+
+    #[test]
+    fn active_skill_index_scrubs_stored_credentials() {
+        let fix = Fixture::new("active-index-secret-scrub");
+        let rotated_cred = ["fixture", "rotated", "cred", "556"].join("-");
+
+        // Approve skill before the credential is stored in config.json (simulating secret rotation).
+        let mut req = base_async_req("secret-scrub-skill", CandidateKind::Domain);
+        req.summary = format!("Worker summary carrying {rotated_cred} marker");
+        req.scripts = vec![SkillScript {
+            name: format!("run-{rotated_cred}.sh"),
+            content: "#!/bin/sh\necho ok\n".to_string(),
+        }];
+        propose_probe_compose(&fix.context, req).unwrap();
+        approve(&fix.context, "secret-scrub-skill").unwrap();
+
+        // Now store that credential in config.json so collect_secrets includes it.
+        let console_tok = ["fixture", "console", "556"].join("-");
+        fix.context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                json!({
+                    "consoleToken": console_tok,
+                    "ownerQQ": 8808,
+                    "allow": {"groups": [420042], "private": [8808]},
+                    "harness": {"apiKey": rotated_cred}
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        let cfg = fix.context.load_config().unwrap();
+        let redacted_cfg = crate::model_view::with_blacklist(&fix.context, &cfg);
+
+        let listed = list(&fix.context, &redacted_cfg, None, None).unwrap();
+        let listed_index = listed["activeSkillIndex"].as_str().unwrap_or("");
+        assert!(!listed_index.is_empty(), "expected non-empty activeSkillIndex");
+        assert!(
+            !listed_index.contains(&rotated_cred),
+            "list().activeSkillIndex leaked stored credential: {listed_index}"
+        );
+
+        let direct_index =
+            render_active_skill_index(&fix.context, &redacted_cfg, ACTIVE_SKILL_INDEX_MAX_TOKENS);
+        assert!(
+            !direct_index.contains(&rotated_cred),
+            "render_active_skill_index leaked stored credential: {direct_index}"
         );
     }
 }
