@@ -444,18 +444,13 @@ def _iter_non_test_rust_files(root: Path) -> list[tuple[str, Path]]:
     return collected
 
 
-def _collect_file_ratchet_lines(raw_text: str) -> dict[str, list[int]]:
-    """Return 1-based line numbers for each ratchet metric in non-test Rust code."""
-    code_only, comments_only = _split_code_and_comments(raw_text)
-    non_test_code = _strip_cfg_test_items(code_only)
-    masked = mask_literals_preserving_lines(non_test_code)
-    comment_lines = comments_only.splitlines()
-
-    unwrap_lines = [masked.count("\n", 0, m.start()) + 1 for m in UNWRAP_RE.finditer(masked)]
-    expect_lines = [masked.count("\n", 0, m.start()) + 1 for m in EXPECT_RE.finditer(masked)]
+def _count_ratchet_from_masked(masked_code: str, comment_lines: list[str]) -> dict[str, list[int]]:
+    """Return 1-based line numbers for each ratchet metric given pre-masked code and comments."""
+    unwrap_lines = [masked_code.count("\n", 0, m.start()) + 1 for m in UNWRAP_RE.finditer(masked_code)]
+    expect_lines = [masked_code.count("\n", 0, m.start()) + 1 for m in EXPECT_RE.finditer(masked_code)]
     undocumented_unsafe_lines: list[int] = []
-    for m in UNSAFE_BLOCK_RE.finditer(masked):
-        lineno = masked.count("\n", 0, m.start()) + 1
+    for m in UNSAFE_BLOCK_RE.finditer(masked_code):
+        lineno = masked_code.count("\n", 0, m.start()) + 1
         start_idx = max(0, lineno - 1 - SAFETY_LOOKBACK_LINES)
         window = "\n".join(comment_lines[start_idx:lineno])
         if not SAFETY_COMMENT_RE.search(window):
@@ -466,6 +461,14 @@ def _collect_file_ratchet_lines(raw_text: str) -> dict[str, list[int]]:
         "expect": expect_lines,
         "undocumented_unsafe": undocumented_unsafe_lines,
     }
+
+
+def _collect_file_ratchet_lines(raw_text: str) -> dict[str, list[int]]:
+    """Return 1-based line numbers for each ratchet metric in non-test Rust code."""
+    code_only, comments_only = _split_code_and_comments(raw_text)
+    non_test_code = _strip_cfg_test_items(code_only)
+    masked = mask_literals_preserving_lines(non_test_code)
+    return _count_ratchet_from_masked(masked, comments_only.splitlines())
 
 
 def load_ratchet(root: Path) -> dict[str, dict[str, int]]:
@@ -556,21 +559,7 @@ def scan_repository(root: Path = ROOT) -> list[str]:
                         )
 
         file_baseline = baseline.get(rel, {})
-        comment_lines = comments_only.splitlines()
-        unwrap_lines = [masked_code.count("\n", 0, m.start()) + 1 for m in UNWRAP_RE.finditer(masked_code)]
-        expect_lines = [masked_code.count("\n", 0, m.start()) + 1 for m in EXPECT_RE.finditer(masked_code)]
-        undocumented_unsafe_lines: list[int] = []
-        for m in UNSAFE_BLOCK_RE.finditer(masked_code):
-            lineno = masked_code.count("\n", 0, m.start()) + 1
-            start_idx = max(0, lineno - 1 - SAFETY_LOOKBACK_LINES)
-            window = "\n".join(comment_lines[start_idx:lineno])
-            if not SAFETY_COMMENT_RE.search(window):
-                undocumented_unsafe_lines.append(lineno)
-        metric_lines = {
-            "unwrap": unwrap_lines,
-            "expect": expect_lines,
-            "undocumented_unsafe": undocumented_unsafe_lines,
-        }
+        metric_lines = _count_ratchet_from_masked(masked_code, comments_only.splitlines())
         for metric in RATCHET_METRICS:
             occur_lines = metric_lines[metric]
             actual = len(occur_lines)

@@ -291,7 +291,7 @@ fn digest_walk_stays_within_the_digest_timeout() {
     let begun = Instant::now();
     assert_eq!(fixture.walk(Duration::from_millis(1000)).complete("system", "input"), Err(ModelError("timeout")));
     let took = begun.elapsed();
-    assert!(took < Duration::from_millis(2500), "the walk took {took:?}, past its 1000 ms bound");
+    assert!(took < Duration::from_millis(2500), "the walk took {took:?}, past its 2500 ms wall bound");
     assert_eq!(relay.asked(), ["model-a", "model-b"]);
     // The second request had only the time left: the walk's bound cut it, which is no route failure.
     assert_eq!(fixture.health(), ["a=failed", "b=unknown"]);

@@ -1138,21 +1138,15 @@ mod tests {
 
     #[test]
     fn scrubbing_context_from_root_fallback_enforces_blacklist_caps() {
-        let root = std::env::temp_dir().join(format!(
-            "her-scrub-fallback-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         std::fs::create_dir_all(root.join("config")).unwrap();
         let cfg = json!({"consoleToken":"fallback-secret-token","socialV2":{"context":{"stripFromModelText":["CFGWORD"]}}});
         std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
         let file = root.join("config/model-text-blacklist.json");
 
         std::fs::write(&file, r#"{"strip":["BADWORD"]}"#).unwrap();
-        let (secrets, redacted_cfg) = scrubbing_context_from_root(&root);
+        let (secrets, redacted_cfg) = scrubbing_context_from_root(root);
         assert_eq!(
             scrub_console_text("fallback-secret-token CFGWORD BADWORD", &secrets, &redacted_cfg),
             "【已隐藏】 【已隐藏】 【已隐藏】"
@@ -1171,14 +1165,12 @@ mod tests {
             ("non_string_entry", non_string_entry),
         ] {
             std::fs::write(&file, invalid).unwrap();
-            let (_, cfg_out) = scrubbing_context_from_root(&root);
+            let (_, cfg_out) = scrubbing_context_from_root(root);
             assert_eq!(
                 cfg_out["socialV2"]["context"]["stripFromModelText"],
                 json!(["CFGWORD"]),
                 "fallback path must reject {label} blacklist file"
             );
         }
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

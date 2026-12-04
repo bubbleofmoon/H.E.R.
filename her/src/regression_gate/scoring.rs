@@ -178,14 +178,14 @@ pub(crate) fn prune_text_lines(text: &str, forbidden_dups: &HashSet<String>) -> 
 }
 
 /// Reassembles a `core` update around `EVOLVING_CORE_MARKER` or builds a direct
-/// `notes`/`compact` patch and updated candidate object from `base_version`.
-pub(super) fn build_evolving_core_patch(
-    base_version: &Value,
+/// `notes`/`compact` patch and updated candidate object from `version`.
+pub(super) fn build_part_patch(
+    version: &Value,
     part: &str,
     new_part_text: &str,
 ) -> (Value, Value) {
     let value_str = if part == "core" {
-        let base_core = base_version["core"].as_str().unwrap_or("");
+        let base_core = version["core"].as_str().unwrap_or("");
         let (locked_prefix, _) = split_evolving_core(base_core);
         let trimmed_prefix = locked_prefix.trim_end();
         if new_part_text.is_empty() {
@@ -204,7 +204,7 @@ pub(super) fn build_evolving_core_patch(
         new_part_text.to_string()
     };
     let patch = json!({ part: value_str });
-    let mut new_cand = base_version.clone();
+    let mut new_cand = version.clone();
     new_cand[part] = json!(value_str);
     (patch, new_cand)
 }
@@ -238,7 +238,7 @@ pub(crate) fn apply_structural_pruning(
                 );
             }
             let (new_patch, new_cand) =
-                build_evolving_core_patch(candidate_version, "core", &pruned_evolving);
+                build_part_patch(candidate_version, "core", &pruned_evolving);
             (pruned_evolving, new_patch, new_cand, count)
         }
         "notes" | "compact" => {
@@ -253,7 +253,7 @@ pub(crate) fn apply_structural_pruning(
                 );
             }
             let (new_patch, new_cand) =
-                build_evolving_core_patch(candidate_version, part, &pruned_text);
+                build_part_patch(candidate_version, part, &pruned_text);
             (pruned_text, new_patch, new_cand, count)
         }
         _ => {

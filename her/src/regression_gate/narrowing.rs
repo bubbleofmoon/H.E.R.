@@ -2,7 +2,7 @@
 //! on `Persona` candidates (`MAX_NARROWING_PASSES = 1`).
 
 use super::layer1::{added_segments, split_evolving_core};
-use super::scoring::build_evolving_core_patch;
+use super::scoring::build_part_patch;
 use serde_json::Value;
 
 pub(crate) const MAX_NARROWING_PASSES: u8 = 1;
@@ -98,7 +98,7 @@ pub(crate) fn try_build_iff_narrowed(
                 return None;
             }
             let (new_patch, new_cand) =
-                build_evolving_core_patch(candidate_version, "core", &narrowed_evolving);
+                build_part_patch(candidate_version, "core", &narrowed_evolving);
             Some((narrowed_evolving, new_patch, new_cand))
         }
         "notes" | "compact" => {
@@ -108,7 +108,7 @@ pub(crate) fn try_build_iff_narrowed(
                 return None;
             }
             let (new_patch, new_cand) =
-                build_evolving_core_patch(candidate_version, part, &narrowed_text);
+                build_part_patch(candidate_version, part, &narrowed_text);
             Some((narrowed_text, new_patch, new_cand))
         }
         _ => None,
