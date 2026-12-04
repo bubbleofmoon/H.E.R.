@@ -211,18 +211,32 @@ fn hand_skills_lifecycle_gate_leakage_approve_and_rollback_e2e() {
         2,
         "must execute strictly <= maxProbes (2) requests"
     );
-    assert!(root
-        .path()
-        .join("data/skills/vm-git-clean/SKILL.md")
-        .exists());
-    assert!(root
-        .path()
-        .join("data/skills/vm-git-clean/EXPERIENCE.md")
-        .exists());
-    assert!(root
-        .path()
-        .join("data/skills/vm-git-clean/scripts/check_git.sh")
-        .exists());
+    // Pending draft MUST stay in catalog.json and NEVER write files before approve.
+    assert!(!root.path().join("data/skills/vm-git-clean").exists());
+
+    // Missing both probeCases and probeEndpoint must fail closed with 400.
+    let (st_no_probe, no_probe_body) = admin_call(
+        port,
+        "POST",
+        "/api/skills/probe",
+        Some(&json!({
+            "executionContext": {
+                "kind": "async_worker_hand",
+                "taskId": "task-vm-no-probe",
+                "sandboxKind": "linux_worker_vm"
+            },
+            "skillId": "no-probes-draft",
+            "candidateKind": "domain",
+            "maxProbes": 1,
+            "summary": "Missing probes must fail closed",
+            "skillMd": "# Missing Probes\nNone.",
+            "experienceMd": "None."
+        })),
+    );
+    assert_eq!(
+        st_no_probe, 400,
+        "missing probes must return 400: {no_probe_body}"
+    );
 
     // Pending skill MUST be excluded from active index until owner approve.
     let (st_l0, l0_body) = admin_call(port, "GET", "/api/skills", None);
@@ -246,7 +260,8 @@ fn hand_skills_lifecycle_gate_leakage_approve_and_rollback_e2e() {
             "maxProbes": 1,
             "summary": "Leaky draft",
             "skillMd": format!("Only for group:420042 and user {}{}", 9876, 5432),
-            "experienceMd": "ok"
+            "experienceMd": "ok",
+            "probeCases": [{ "caseId": "c1", "prompt": "leak", "expectedSignal": "ok", "baselinePassed": false, "candidatePassed": true }]
         })),
     );
     assert_eq!(st_leak, 409, "{leak_body}");
@@ -271,12 +286,13 @@ fn hand_skills_lifecycle_gate_leakage_approve_and_rollback_e2e() {
             "maxProbes": 1,
             "summary": "Oversized draft",
             "skillMd": oversized_md,
-            "experienceMd": "ok"
+            "experienceMd": "ok",
+            "probeCases": [{ "caseId": "c1", "prompt": "big", "expectedSignal": "ok", "baselinePassed": false, "candidatePassed": true }]
         })),
     );
     assert_eq!(st_big, 409, "{big_body}");
 
-    // 6. Owner approve makes v1 visible in active index.
+    // 6. Owner approve makes v1 visible in active index and writes bundle files on disk.
     let (st_app1, app1_body) = admin_call(
         port,
         "POST",
@@ -285,6 +301,18 @@ fn hand_skills_lifecycle_gate_leakage_approve_and_rollback_e2e() {
     );
     assert_eq!(st_app1, 200, "{app1_body}");
     assert_eq!(app1_body["skill"]["status"], "approved");
+    assert!(root
+        .path()
+        .join("data/skills/vm-git-clean/SKILL.md")
+        .exists());
+    assert!(root
+        .path()
+        .join("data/skills/vm-git-clean/EXPERIENCE.md")
+        .exists());
+    assert!(root
+        .path()
+        .join("data/skills/vm-git-clean/scripts/check_git.sh")
+        .exists());
 
     let (st_l1, l1_body) = admin_call(port, "GET", "/api/skills", None);
     assert_eq!(st_l1, 200, "{l1_body}");
@@ -314,7 +342,8 @@ fn hand_skills_lifecycle_gate_leakage_approve_and_rollback_e2e() {
             "scripts": [
                 { "name": "check_git.sh", "content": "#!/bin/sh\ngit status --short --branch\n" },
                 { "name": "v2_only.sh", "content": "#!/bin/sh\necho v2\n" }
-            ]
+            ],
+            "probeCases": [{ "caseId": "c-v2", "prompt": "branch", "expectedSignal": "ok", "baselinePassed": false, "candidatePassed": true }]
         })),
     );
     assert_eq!(st_v2, 200, "{v2_body}");
@@ -386,7 +415,8 @@ fn hand_skills_lifecycle_gate_leakage_approve_and_rollback_e2e() {
             "maxProbes": 1,
             "summary": "Tap retry on phone",
             "skillMd": "# Phone Tap\nRetry once.",
-            "experienceMd": "## Experience\nSingle retry suffices."
+            "experienceMd": "## Experience\nSingle retry suffices.",
+            "probeCases": [{ "caseId": "c-tap", "prompt": "tap", "expectedSignal": "ok", "baselinePassed": false, "candidatePassed": true }]
         })),
     );
     assert_eq!(st_rej_probe, 200);

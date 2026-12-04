@@ -27,7 +27,6 @@ use std::time::Duration;
 
 pub(crate) const CATALOG_FILE: &str = "skills/catalog.json";
 const GATE_FILE: &str = "locks/hand-skills.lock";
-const GATE_WAIT: Duration = Duration::from_secs(5);
 const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) const MAX_PROBES_PER_ROUND: usize = 4;
@@ -179,6 +178,7 @@ pub(crate) struct SkillRecord {
     pub approved_at_ms: Option<i64>,
     pub rejected_at_ms: Option<i64>,
     pub rolled_back_at_ms: Option<i64>,
+    #[serde(alias = "draftBundle")]
     pub pending_bundle: Option<SkillBundle>,
     pub approved_bundle: Option<SkillBundle>,
     pub previous_approved_bundle: Option<SkillBundle>,
@@ -238,41 +238,39 @@ fn mutate_catalog<T>(
     context: &RuntimeContext,
     change: impl FnOnce(&mut CatalogDoc) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let _process = GATE.lock().unwrap_or_else(|p| p.into_inner());
-    let deadline = std::time::Instant::now() + GATE_WAIT;
-    let _file = loop {
-        match context.open_locked_file(RuntimeArea::Data, GATE_FILE) {
-            Ok(file) => break file,
-            Err(error) if error == "runtime file is already locked" => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(fail(503, "hand skills store is busy"));
+    evolution_ledger::mutate_locked_json(
+        context,
+        &GATE,
+        GATE_FILE,
+        CATALOG_FILE,
+        "hand skills catalog",
+        load_catalog,
+        |doc| {
+            let out = change(doc)?;
+            if doc.skills.len() > CATALOG_MAX_SKILLS {
+                while doc.skills.len() > CATALOG_MAX_SKILLS {
+                    if let Some(pos) = doc
+                        .skills
+                        .iter()
+                        .position(|s| s.approved_bundle.is_none() && s.status != SkillStatus::Pending)
+                    {
+                        doc.skills.remove(pos);
+                    } else {
+                        break;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(5));
             }
-            Err(_) => return Err(fail(503, "hand skills store is unavailable")),
-        }
-    };
-    let mut doc = load_catalog(context)?;
-    let out = change(&mut doc)?;
-    if doc.skills.len() > CATALOG_MAX_SKILLS {
-        while doc.skills.len() > CATALOG_MAX_SKILLS {
-            if let Some(pos) = doc
-                .skills
-                .iter()
-                .position(|s| s.approved_bundle.is_none() && s.status != SkillStatus::Pending)
-            {
-                doc.skills.remove(pos);
-            } else {
-                break;
-            }
-        }
+            Ok(out)
+        },
+    )
+}
+
+fn record_skill_ledger(context: &RuntimeContext, entry: NewLedgerEntry, action: &str) {
+    if let Err((status, reason)) = evolution_ledger::record_entry(context, entry) {
+        crate::safe_println!(
+            "[hand_skills] evolution ledger write failed during {action} (status={status}): {reason}"
+        );
     }
-    let bytes = serde_json::to_vec_pretty(&doc)
-        .map_err(|_| fail(500, "hand skills catalog could not be encoded"))?;
-    context
-        .write_atomic(RuntimeArea::Data, CATALOG_FILE, &bytes)
-        .map_err(|_| fail(500, "hand skills catalog could not be written"))?;
-    Ok(out)
 }
 
 pub(crate) fn validate_skill_id(raw: &str) -> Result<String, Failure> {
@@ -370,6 +368,7 @@ fn write_skill_bundle_files(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_loopback_probe(
     endpoint: &str,
     skill_id: &str,
@@ -378,10 +377,13 @@ fn run_loopback_probe(
     task_id: &str,
     probe_index: usize,
     case: &ProbeCase,
+    require_explicit_booleans: bool,
     skill_md: &str,
     experience_md: &str,
+    secrets: &[String],
+    redacted_cfg: &Value,
 ) -> Result<ProbeOutcome, Failure> {
-    let payload = json!({
+    let raw_payload = json!({
         "skillId": skill_id,
         "candidateKind": candidate_kind.as_str(),
         "sandboxKind": sandbox_kind.as_str(),
@@ -393,6 +395,7 @@ fn run_loopback_probe(
         "skillMd": skill_md,
         "experienceMd": experience_md,
     });
+    let payload = evolution_ledger::scrub_console_value(raw_payload, secrets, redacted_cfg);
     let endpoint_owned = endpoint.to_string();
     let client = crate::local_egress::loopback_reqwest_client()
         .map_err(|e| fail(503, e.to_string()))?;
@@ -417,14 +420,26 @@ fn run_loopback_probe(
     })
     .map_err(|_| fail(503, "loopback probe runtime is unavailable"))??;
 
-    let baseline_passed = resp_val
-        .get("baselinePassed")
-        .and_then(Value::as_bool)
-        .unwrap_or(case.baseline_passed);
-    let candidate_passed = resp_val
-        .get("candidatePassed")
-        .and_then(Value::as_bool)
-        .unwrap_or(case.candidate_passed);
+    let baseline_passed = match resp_val.get("baselinePassed").and_then(Value::as_bool) {
+        Some(v) => v,
+        None if !require_explicit_booleans => case.baseline_passed,
+        None => {
+            return Err(fail(
+                502,
+                "loopback probe server response missing boolean baselinePassed",
+            ))
+        }
+    };
+    let candidate_passed = match resp_val.get("candidatePassed").and_then(Value::as_bool) {
+        Some(v) => v,
+        None if !require_explicit_booleans => case.candidate_passed,
+        None => {
+            return Err(fail(
+                502,
+                "loopback probe server response missing boolean candidatePassed",
+            ))
+        }
+    };
     let observation = resp_val
         .get("observation")
         .and_then(Value::as_str)
@@ -846,23 +861,26 @@ pub(crate) fn propose_probe_compose(
     let cfg = context
         .load_config()
         .map_err(|e| fail(503, e.to_string()))?;
+    let secrets = evolution_ledger::collect_secrets(context, &cfg);
+    let redacted_cfg = crate::model_view::with_blacklist(context, &cfg);
 
     // 4. Bounded contrastive Probe loop (strictly <= max_probes <= MAX_PROBES_PER_ROUND).
+    // Fail closed when neither probeCases nor probeEndpoint is supplied.
+    if req.probe_cases.is_empty() && probe_endpoint.is_none() {
+        return Err(fail(400, "probeCases or probeEndpoint is required"));
+    }
     let probe_budget = req.max_probes.min(MAX_PROBES_PER_ROUND);
-    let default_cases = vec![ProbeCase {
-        case_id: format!("default-{}-1", req.candidate_kind.as_str()),
+    let endpoint_only_case = vec![ProbeCase {
+        case_id: "probe-1".to_string(),
         prompt: req.summary.clone(),
-        expected_signal: "ok".to_string(),
+        expected_signal: String::new(),
         baseline_passed: false,
-        candidate_passed: true,
-        observation: format!(
-            "verified {} candidate in {}",
-            req.candidate_kind.as_str(),
-            sandbox_kind.as_str()
-        ),
+        candidate_passed: false,
+        observation: String::new(),
     }];
+    let require_explicit_booleans = req.probe_cases.is_empty();
     let cases = if req.probe_cases.is_empty() {
-        &default_cases
+        &endpoint_only_case
     } else {
         &req.probe_cases
     };
@@ -878,8 +896,11 @@ pub(crate) fn propose_probe_compose(
                 &task_id,
                 idx + 1,
                 case,
+                require_explicit_booleans,
                 &req.skill_md,
                 &req.experience_md,
+                &secrets,
+                &redacted_cfg,
             )?
         } else {
             ProbeOutcome {
@@ -949,7 +970,7 @@ pub(crate) fn propose_probe_compose(
             .clone()
             .unwrap_or_else(|| "hand skill regression gate rejected draft".to_string());
         if !gate_summary.deduplicated_rejection {
-            let _ = evolution_ledger::record_entry(
+            record_skill_ledger(
                 context,
                 NewLedgerEntry {
                     created_at_ms: Some(now),
@@ -971,23 +992,17 @@ pub(crate) fn propose_probe_compose(
                     suggestion_id: None,
                     gate_summary: Some(gate_summary_val),
                 },
+                "propose-reject",
             );
         }
         return Err(fail(409, rej_reason));
     }
 
-    // 6. Persist as `Pending` (NEVER active until explicit owner approve).
+    // 6. Persist `Pending` draft bundle strictly inside `catalog.json` (NEVER write unapproved
+    // files under `data/skills/<id>/` before explicit owner `approve`).
     let saved = mutate_catalog(context, |doc| {
         if let Some(existing) = doc.skills.iter_mut().find(|s| s.skill_id == skill_id) {
             let has_approved = existing.approved_bundle.is_some();
-            if !has_approved {
-                let old_scripts = existing
-                    .pending_bundle
-                    .as_ref()
-                    .map(|b| b.scripts.clone())
-                    .unwrap_or_default();
-                write_skill_bundle_files(context, &skill_id, &bundle, &old_scripts)?;
-            }
             existing.status = SkillStatus::Pending;
             if !has_approved {
                 existing.candidate_kind = req.candidate_kind;
@@ -1006,7 +1021,6 @@ pub(crate) fn propose_probe_compose(
             existing.pending_bundle = Some(bundle.clone());
             Ok(existing.clone())
         } else {
-            write_skill_bundle_files(context, &skill_id, &bundle, &[])?;
             let rec = SkillRecord {
                 skill_id: skill_id.clone(),
                 status: SkillStatus::Pending,
@@ -1034,7 +1048,7 @@ pub(crate) fn propose_probe_compose(
         }
     })?;
 
-    let _ = evolution_ledger::record_entry(
+    record_skill_ledger(
         context,
         NewLedgerEntry {
             created_at_ms: Some(now),
@@ -1056,6 +1070,7 @@ pub(crate) fn propose_probe_compose(
             suggestion_id: Some(saved.skill_id.clone()),
             gate_summary: Some(gate_summary_val),
         },
+        "propose",
     );
 
     Ok(saved)
@@ -1100,7 +1115,7 @@ pub(crate) fn list(
         })
         .count();
     let active_skill_index =
-        render_active_skill_index(context, redacted_cfg, ACTIVE_SKILL_INDEX_MAX_TOKENS);
+        render_active_skill_index_from_doc(&doc, redacted_cfg, ACTIVE_SKILL_INDEX_MAX_TOKENS);
 
     Ok(json!({
         "ok": true,
@@ -1176,7 +1191,15 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
             .unwrap_or_default();
         if let Err(err) = write_skill_bundle_files(context, &skill_id, &pending, &old_scripts) {
             if let Some(ref prev_bundle) = prev_approved {
-                let _ = write_skill_bundle_files(context, &skill_id, prev_bundle, &pending.scripts);
+                if let Err((_, rb_err)) =
+                    write_skill_bundle_files(context, &skill_id, prev_bundle, &pending.scripts)
+                {
+                    crate::safe_println!(
+                        "[hand_skills] failed to restore prior approved bundle on approve rollback: {rb_err}"
+                    );
+                }
+            } else {
+                remove_skill_bundle_files(context, &skill_id, &pending.scripts);
             }
             item.approved_bundle = prev_approved;
             item.pending_bundle = Some(pending);
@@ -1196,7 +1219,7 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
         Ok(item.clone())
     })?;
 
-    let _ = evolution_ledger::record_entry(
+    record_skill_ledger(
         context,
         NewLedgerEntry {
             created_at_ms: Some(now),
@@ -1218,6 +1241,7 @@ pub(crate) fn approve(context: &RuntimeContext, skill_id: &str) -> Result<SkillR
             suggestion_id: Some(saved.skill_id.clone()),
             gate_summary: Some(saved.gate_summary.clone()),
         },
+        "approve",
     );
 
     Ok(saved)
@@ -1282,7 +1306,7 @@ pub(crate) fn reject(
             "scripts": rejected_bundle.scripts,
         }),
     );
-    let _ = evolution_ledger::record_entry(
+    record_skill_ledger(
         context,
         NewLedgerEntry {
             created_at_ms: Some(now),
@@ -1304,6 +1328,7 @@ pub(crate) fn reject(
             suggestion_id: Some(saved.skill_id.clone()),
             gate_summary: Some(saved.gate_summary.clone()),
         },
+        "reject",
     );
 
     Ok(saved)
@@ -1328,7 +1353,13 @@ pub(crate) fn rollback(context: &RuntimeContext, skill_id: &str) -> Result<Skill
             if let Err(err) =
                 write_skill_bundle_files(context, &skill_id, prev_bundle, &current.scripts)
             {
-                let _ = write_skill_bundle_files(context, &skill_id, &current, &prev_bundle.scripts);
+                if let Err((_, rb_err)) =
+                    write_skill_bundle_files(context, &skill_id, &current, &prev_bundle.scripts)
+                {
+                    crate::safe_println!(
+                        "[hand_skills] failed to restore current approved bundle on rollback failure: {rb_err}"
+                    );
+                }
                 item.approved_bundle = Some(current);
                 item.previous_approved_bundle = prev;
                 return Err(err);
@@ -1366,7 +1397,7 @@ pub(crate) fn rollback(context: &RuntimeContext, skill_id: &str) -> Result<Skill
     } else {
         "deactivated-from-production"
     };
-    let _ = evolution_ledger::record_entry(
+    record_skill_ledger(
         context,
         NewLedgerEntry {
             created_at_ms: Some(now),
@@ -1388,6 +1419,7 @@ pub(crate) fn rollback(context: &RuntimeContext, skill_id: &str) -> Result<Skill
             suggestion_id: Some(saved.skill_id.clone()),
             gate_summary: Some(saved.gate_summary.clone()),
         },
+        "rollback",
     );
 
     Ok(saved)
@@ -1396,6 +1428,7 @@ pub(crate) fn rollback(context: &RuntimeContext, skill_id: &str) -> Result<Skill
 /// Renders a bounded index of owner-approved worker `Hand` skills. Returns an empty string
 /// (zero tokens/overhead) whenever no approved skills exist or `max_tokens` cannot fit any entry.
 /// Expects `redacted_cfg` from `model_view::with_blacklist` so callers avoid redundant blacklist reads.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_active_skill_index(
     context: &RuntimeContext,
     redacted_cfg: &Value,
@@ -1404,14 +1437,18 @@ pub(crate) fn render_active_skill_index(
     if max_tokens == 0 {
         return String::new();
     }
-    let Ok(Some(text)) = context.read_optional_text(RuntimeArea::Data, CATALOG_FILE) else {
+    let Ok(doc) = load_catalog(context) else {
         return String::new();
     };
-    let Ok(doc) = serde_json::from_str::<CatalogDoc>(text.strip_prefix('\u{FEFF}').unwrap_or(&text))
-    else {
-        return String::new();
-    };
-    if doc.format != 1 {
+    render_active_skill_index_from_doc(&doc, redacted_cfg, max_tokens)
+}
+
+fn render_active_skill_index_from_doc(
+    doc: &CatalogDoc,
+    redacted_cfg: &Value,
+    max_tokens: usize,
+) -> String {
+    if max_tokens == 0 {
         return String::new();
     }
 
@@ -1682,6 +1719,11 @@ mod tests {
         assert_eq!(record.candidate_kind, CandidateKind::Invariant);
         assert_eq!(record.sandbox_kind, SandboxKind::LinuxWorkerVm);
         assert_eq!(record.probes_executed, 2, "must stop at max_probes=2");
+        assert!(
+            !fix.root.join("data/skills/vm-git-hygiene").exists(),
+            "Pending draft must remain strictly in catalog.json until owner approve"
+        );
+        approve(&fix.context, "vm-git-hygiene").unwrap();
         assert!(fix
             .context
             .read_optional_text(RuntimeArea::Data, "skills/vm-git-hygiene/SKILL.md")
@@ -1874,11 +1916,11 @@ mod tests {
         let rec = propose_probe_compose(&fix.context, prune_req).unwrap();
         let pruned_lines = rec.gate_summary["prunedLines"].as_u64().unwrap_or(0);
         assert!(pruned_lines >= 4, "expected boilerplate pruning, got {rec:?}");
-        let saved_skill = fix
-            .context
-            .read_optional_text(RuntimeArea::Data, "skills/prune-ok/SKILL.md")
-            .unwrap()
-            .unwrap();
+        assert!(
+            !fix.root.join("data/skills/prune-ok").exists(),
+            "Pending pruned draft must stay in catalog.json before approve"
+        );
+        let saved_skill = &rec.pending_bundle.as_ref().unwrap().skill_md;
         assert_eq!(saved_skill.matches("Run scripts/check_git.sh").count(), 1);
 
         // Exceeding SKILL_MAX_TOKENS must fail with 409.
@@ -2083,5 +2125,91 @@ mod tests {
         )
         .unwrap();
         assert!(total_rev >= 2);
+    }
+
+    #[test]
+    fn propose_fails_closed_without_probes_keeps_pending_in_catalog_and_scrubs_loopback_payload() {
+        let fix = Fixture::new("fail-closed-pending-scrub");
+        let fixture_cred = ["fixture", "cred", "536"].join("-");
+        let fixture_console = ["fixture", "console", "536"].join("-");
+        fix.context
+            .write_atomic(
+                RuntimeArea::Config,
+                "config.json",
+                json!({
+                    "consoleToken": fixture_console,
+                    "ownerQQ": 8808,
+                    "allow": {"groups": [420042], "private": [8808]},
+                    "socialV2": {"context": {"stripFromModelText": ["BLACKLISTED_CHAT_536"]}},
+                    "harness": {"apiKey": fixture_cred}
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+
+        // 1. Neither probeCases nor probeEndpoint supplied => must fail closed (400).
+        let mut missing_probes = base_async_req("no-probes", CandidateKind::Domain);
+        missing_probes.probe_cases.clear();
+        missing_probes.probe_endpoint = None;
+        let err = propose_probe_compose(&fix.context, missing_probes).unwrap_err();
+        assert_eq!(err.0, 400, "missing probes must fail closed 400: {err:?}");
+
+        // 2. Pending draft must NOT write files under data/skills/<id>/ before approve.
+        let pending_req = base_async_req("pending-only-catalog", CandidateKind::Invariant);
+        let rec = propose_probe_compose(&fix.context, pending_req).unwrap();
+        assert_eq!(rec.status, SkillStatus::Pending);
+        assert!(rec.pending_bundle.is_some());
+        assert!(
+            !fix.root.join("data/skills/pending-only-catalog").exists(),
+            "Pending draft must not write unapproved files under data/skills/<id>/"
+        );
+
+        // 3. Loopback probe endpoint payload must scrub secrets and blacklisted literals.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_payload = Arc::new(std::sync::Mutex::new(String::new()));
+        let cap_bg = Arc::clone(&captured_payload);
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                *cap_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = json!({
+                    "baselinePassed": false,
+                    "candidatePassed": true,
+                    "observation": "scrubbed ok"
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let mut scrub_req = base_async_req("scrub-probe", CandidateKind::Invariant);
+        scrub_req.max_probes = 1;
+        scrub_req.probe_endpoint = Some(format!("http://127.0.0.1:{}/probe", addr.port()));
+        scrub_req.probe_cases = vec![ProbeCase {
+            case_id: "c1".to_string(),
+            prompt: format!("check BLACKLISTED_CHAT_536 with {fixture_cred}"),
+            expected_signal: "ok".to_string(),
+            baseline_passed: false,
+            candidate_passed: true,
+            observation: "clean".to_string(),
+        }];
+        let _ = propose_probe_compose(&fix.context, scrub_req);
+        srv.join().unwrap();
+        let sent = captured_payload.lock().unwrap().clone();
+        assert!(
+            !sent.contains("BLACKLISTED_CHAT_536"),
+            "probe payload leaked blacklisted term: {sent}"
+        );
+        assert!(
+            !sent.contains(&fixture_cred) && !sent.contains(&fixture_console),
+            "probe payload leaked secret: {sent}"
+        );
     }
 }

@@ -269,6 +269,61 @@ class AffectedTargetsTests(unittest.TestCase):
         )
         self.assertEqual(bad_cap.returncode, 2)
 
+    def test_track11_and_voice_tts_rules(self):
+        mod = load_module()
+        expected = {
+            "her/src/evolution_ledger.rs": {
+                "unit",
+                "persona_suggestions_e2e",
+                "playbook_proposals_e2e",
+                "hand_skills_e2e",
+                "console_runtime_routes",
+            },
+            "her/src/console_evolution.rs": {
+                "unit",
+                "console_runtime_routes",
+                "persona_suggestions_e2e",
+                "playbook_proposals_e2e",
+                "hand_skills_e2e",
+            },
+            "her/src/regression_gate.rs": {
+                "unit",
+                "persona_suggestions_e2e",
+                "companion_faithfulness_e2e",
+                "playbook_proposals_e2e",
+                "hand_skills_e2e",
+            },
+            "her/src/local_egress.rs": {
+                "unit",
+                "offline_eval_cli_e2e",
+                "playbook_proposals_e2e",
+                "hand_skills_e2e",
+                "harness_e2e",
+            },
+            "her/src/playbook.rs": {
+                "unit",
+                "playbook_proposals_e2e",
+                "offline_eval_cli_e2e",
+                "memory_digest_e2e",
+                "harness_e2e",
+            },
+            "her/src/console_playbook.rs": {"unit", "console_runtime_routes", "playbook_proposals_e2e"},
+            "her/src/eval/ab.rs": {"unit", "offline_eval_cli_e2e"},
+            "her/src/console_eval.rs": {"unit", "console_runtime_routes", "offline_eval_cli_e2e"},
+            "her/src/hand_skills.rs": {"unit", "hand_skills_e2e"},
+            "her/src/console_skills.rs": {"unit", "console_runtime_routes", "hand_skills_e2e"},
+            "her/src/voice_tts.rs": {"unit", "voice_e2e", "console_runtime_routes"},
+        }
+        valid = mod.valid_targets(ROOT)
+        for path, targets in expected.items():
+            got = set(mod.affected_targets([path], root=ROOT))
+            self.assertTrue(targets.issubset(got), f"{path}: expected {targets} in {got}")
+            self.assertTrue(got.issubset(valid), f"{path}: unknown targets {got - valid}")
+
+        weights = mod._load_ci_suite().WEIGHTS
+        for target in ("playbook_proposals_e2e", "offline_eval_cli_e2e", "hand_skills_e2e"):
+            self.assertIn(target, weights)
+
 
 if __name__ == "__main__":
     unittest.main()

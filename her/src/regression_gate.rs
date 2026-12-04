@@ -17,8 +17,22 @@ use std::collections::HashSet;
 
 pub(crate) const RRSI_COST_BETA_0: isize = 24;
 pub(crate) const RRSI_COST_BETA_1: isize = 40;
+pub(crate) const RRSI_COST_BETA_0_FLOOR: isize = 10;
+pub(crate) const RRSI_COST_BETA_1_FLOOR: isize = 16;
 pub(crate) const SOFT_HURT_NOISE_FLOOR: usize = 1;
 pub(crate) const MAX_NARROWING_PASSES: u8 = 1;
+pub(crate) const MODEL_L2_SYSTEM_PROMPT: &str = "你是人设回归门 Layer-2 语义评估器。请检查拟修改是否保持人设语气一致、边界清晰且有证据支撑。只输出一行 JSON：{\"approved\": true|false, \"reason\": \"简短原因\"}。";
+
+pub(crate) fn annealed_cost_budget(accepted_rounds: usize, net_gain: isize) -> isize {
+    let scale = (4.0_f64 / (4.0_f64 + accepted_rounds as f64)).max(0.4_f64);
+    let beta_0 = ((RRSI_COST_BETA_0 as f64) * scale)
+        .round()
+        .max(RRSI_COST_BETA_0_FLOOR as f64) as isize;
+    let beta_1 = ((RRSI_COST_BETA_1 as f64) * scale)
+        .round()
+        .max(RRSI_COST_BETA_1_FLOOR as f64) as isize;
+    beta_0 + beta_1 * net_gain
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1120,31 +1134,32 @@ fn evaluate_model_layer2_verdict(
     reason: &str,
     evidence_snippets: &[String],
 ) -> Result<ModelLayer2Verdict, String> {
+    let secrets = crate::evolution_ledger::collect_secrets(context, cfg);
     let redacted_cfg = crate::model_view::with_blacklist(context, cfg);
-    let name = crate::model_view::strip_from_model_text(
-        baseline_version["name"].as_str().unwrap_or(""),
-        &redacted_cfg,
-    );
-    let base_text = crate::model_view::strip_from_model_text(
-        baseline_version.get(part).and_then(Value::as_str).unwrap_or(""),
-        &redacted_cfg,
-    );
-    let cand_text = crate::model_view::strip_from_model_text(proposed_text, &redacted_cfg);
-    let cand_reason = crate::model_view::strip_from_model_text(reason, &redacted_cfg);
+    let name = baseline_version["name"].as_str().unwrap_or("");
+    let base_text = baseline_version
+        .get(part)
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let ev_text: String = evidence_snippets
         .iter()
         .take(5)
-        .map(|s| format!("- {}", crate::model_view::strip_from_model_text(s, &redacted_cfg)))
+        .map(|s| format!("- {s}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let system = "你是人设回归门 Layer-2 语义评估器。请检查拟修改是否保持人设语气一致、边界清晰且有证据支撑。只输出一行 JSON：{\"approved\": true|false, \"reason\": \"简短原因\"}。";
-    let input = format!(
-        "人设名称：{name}\n目标字段：{part}\n当前内容：{base_text}\n拟修改内容：{cand_text}\n修改理由：{cand_reason}\n证据：\n{ev_text}"
+    let raw_input = format!(
+        "人设名称：{name}\n目标字段：{part}\n当前内容：{base_text}\n拟修改内容：{proposed_text}\n修改理由：{reason}\n证据：\n{ev_text}"
     );
+    let system = crate::evolution_ledger::scrub_console_text(
+        MODEL_L2_SYSTEM_PROMPT,
+        &secrets,
+        &redacted_cfg,
+    );
+    let input = crate::evolution_ledger::scrub_console_text(&raw_input, &secrets, &redacted_cfg);
     let (raw, _, _) = crate::harness::one_shot::persona_checker_complete(
         context,
         cfg,
-        system,
+        &system,
         &input,
         std::time::Duration::from_secs(60),
     )
@@ -1565,7 +1580,9 @@ fn build_gate_result(
     let delta_tokens =
         persona_total_tokens(&final_candidate) as isize - persona_total_tokens(input.baseline_version) as isize;
     let net_gain_for_cost = regret.delta_gain.saturating_sub(regret.delta_hurt) as isize;
-    let cost_budget_tokens = RRSI_COST_BETA_0 + RRSI_COST_BETA_1 * net_gain_for_cost;
+    let accepted_rounds =
+        crate::evolution_ledger::accepted_rounds_count(input.context, input.persona_id);
+    let cost_budget_tokens = annealed_cost_budget(accepted_rounds, net_gain_for_cost);
     let cost_ok = delta_tokens <= cost_budget_tokens;
 
     let soft_hurt_ok = regret.layer1_hurt == 0
@@ -1784,16 +1801,19 @@ pub(crate) fn evaluate_persona_candidate(input: &GateInput<'_>) -> Result<GateOu
     }
 
     // Trigger at most ONE in-round `[iff <condition>]` narrowing pass when Layer 1 & leakage pass
-    // and Layer 2 shows isolated regressions (`delta_hurt > 0` on a strict subset while `delta_gain > 0`).
+    // and deterministic Layer 2 shows isolated narrowable regressions (`delta_gain > 0`).
+    let model_hurt = usize::from(l2_eval.model_l2_passed == Some(false));
     let l2_hurt_count = l2_eval
         .items
         .iter()
         .filter(|i| i.baseline_pass && !i.candidate_pass)
         .count();
-    let isolated_regression = l2_hurt_count > 0
-        && l2_hurt_count < l2_eval.items.len()
+    let deterministic_hurt_count = l2_hurt_count.saturating_sub(model_hurt);
+    let deterministic_total = l2_eval.items.len().saturating_sub(model_hurt);
+    let isolated_regression = deterministic_hurt_count > 0
+        && deterministic_hurt_count < deterministic_total
         && initial_outcome.summary.delta_gain > 0
-        && l2_hurt_count == l2_eval.narrowable_hurt_ids.len();
+        && deterministic_hurt_count == l2_eval.narrowable_hurt_ids.len();
 
     if isolated_regression && MAX_NARROWING_PASSES >= 1 {
         if let Some(condition) = derive_iff_condition(input.conversation, &l2_eval.narrowable_hurt_ids)
@@ -1823,6 +1843,18 @@ pub(crate) fn evaluate_persona_candidate(input: &GateInput<'_>) -> Result<GateOu
                     &narrowed_candidate,
                 );
                 if narrowed_l1.iter().all(|i| i.candidate_pass) && narrowed_leakage.is_empty() {
+                    let narrowed_model_l2 = match &input.model_l2 {
+                        ModelLayer2Check::Precomputed(Ok(v))
+                            if !v.approved
+                                && crate::harness::one_shot::has_persona_checker_configured(
+                                    input.context,
+                                    input.cfg,
+                                ) =>
+                        {
+                            ModelLayer2Check::EvaluateWhenConfigured
+                        }
+                        other => other.clone(),
+                    };
                     let (narrowed_l2, _) = evaluate_layer2_items(
                         input.context,
                         input.cfg,
@@ -1834,7 +1866,7 @@ pub(crate) fn evaluate_persona_candidate(input: &GateInput<'_>) -> Result<GateOu
                         &narrowed_candidate,
                         input.run_faithfulness_suite,
                         baseline_faith_cache,
-                        &input.model_l2,
+                        &narrowed_model_l2,
                     )?;
                     let narrowed_outcome = build_gate_result(
                         input,
@@ -2514,5 +2546,89 @@ mod tests {
             faith_fail.summary
         );
         assert_eq!(faith_fail.summary.faithfulness_passed, Some(false));
+    }
+
+    #[test]
+    fn rrsi_edit_budget_anneals_smoothly_across_accepted_rounds_with_safe_floor() {
+        let fix = Fixture::new("anneal-budget");
+        let cfg = fix.context.load_config().unwrap();
+        let base = base_xiaojingyu();
+        // ~40 token addition: passes at round 0 (budget = 24 + 40 = 64), exceeds annealed budget after many accepted rounds.
+        let added = "喜欢听晚风和海浪的声音，也爱记住大家聊过的小约定。".repeat(2);
+        let cand_notes = format!("{}\n- {}", base["notes"].as_str().unwrap(), added);
+        let patch = json!({"notes": cand_notes});
+
+        let r0 = evaluate_persona_candidate(&GateInput {
+            context: &fix.context,
+            cfg: &cfg,
+            persona_id: "p1",
+            conversation: "private:8808",
+            baseline_version: &base,
+            part: "notes",
+            proposed_text: &cand_notes,
+            patch: &patch,
+            reason: "自己提到喜欢海浪",
+            evidence_snippets: &["喜欢听晚风和海浪".to_string()],
+            edit_fingerprint: "fp-anneal-0",
+            run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::Skip,
+        })
+        .unwrap();
+        assert!(r0.passed, "round 0 should pass: {:?}", r0.summary);
+
+        for idx in 0..8 {
+            crate::evolution_ledger::record_entry(
+                &fix.context,
+                crate::evolution_ledger::NewLedgerEntry {
+                    created_at_ms: Some(1000 + idx),
+                    round: None,
+                    tier: crate::evolution_ledger::LedgerTier::Tier1Persona,
+                    target_kind: "persona".to_string(),
+                    target_id: "p1".to_string(),
+                    problem_tag: "tone".to_string(),
+                    status: crate::evolution_ledger::LedgerStatus::Accepted,
+                    edit_summary: format!("accepted-{idx}"),
+                    edit_fingerprint: format!("fp-acc-{idx}"),
+                    rationale: "ok".to_string(),
+                    predicted_outcome: "ok".to_string(),
+                    observed_outcome: "ok".to_string(),
+                    model_route: "local-planner".to_string(),
+                    model_id: "m".to_string(),
+                    version_before: Some(1),
+                    version_after: Some(2),
+                    suggestion_id: Some(format!("ps{idx}")),
+                    gate_summary: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let r8 = evaluate_persona_candidate(&GateInput {
+            context: &fix.context,
+            cfg: &cfg,
+            persona_id: "p1",
+            conversation: "private:8808",
+            baseline_version: &base,
+            part: "notes",
+            proposed_text: &cand_notes,
+            patch: &patch,
+            reason: "自己提到喜欢海浪",
+            evidence_snippets: &["喜欢听晚风和海浪".to_string()],
+            edit_fingerprint: "fp-anneal-8",
+            run_faithfulness_suite: false,
+            model_l2: ModelLayer2Check::Skip,
+        })
+        .unwrap();
+        assert!(
+            r8.summary.cost_budget_tokens < r0.summary.cost_budget_tokens,
+            "budget must anneal down after accepted rounds ({} vs {})",
+            r8.summary.cost_budget_tokens,
+            r0.summary.cost_budget_tokens
+        );
+        assert!(
+            r8.summary.cost_budget_tokens >= 10,
+            "annealed budget must stay safely floored: {}",
+            r8.summary.cost_budget_tokens
+        );
     }
 }

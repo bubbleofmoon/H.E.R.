@@ -469,35 +469,33 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         1,
         "config_tx.rs writes config.json once"
     );
-    let social_state = include_str!("../../social_state.rs")
-        .split("mod tests {")
-        .next()
-        .unwrap();
-    let console = include_str!("../../console.rs")
-        .split("mod tests {")
-        .next()
-        .unwrap();
-    for (name, source) in [
-        ("social_state.rs", social_state),
-        ("console.rs", console),
-        ("console_access.rs", include_str!("../../console_access.rs")),
-        ("console_agent.rs", include_str!("../../console_agent.rs")),
-        ("console_feedback.rs", include_str!("../../console_feedback.rs")),
-        ("console_front.rs", include_str!("../../console_front.rs")),
-        ("console_persona.rs", include_str!("../../console_persona.rs")),
-        ("console_evolution.rs", include_str!("../../console_evolution.rs")),
-        ("console_playbook.rs", include_str!("../../console_playbook.rs")),
-        ("console_skills.rs", include_str!("../../console_skills.rs")),
-        ("console_eval.rs", include_str!("../../console_eval.rs")),
-        ("console_reply.rs", include_str!("../../console_reply.rs")),
-        ("console_rules.rs", include_str!("../../console_rules.rs")),
-        ("console_schedule.rs", include_str!("../../console_schedule.rs")),
-        ("console_send_guard.rs", include_str!("../../console_send_guard.rs")),
-        ("console_settings.rs", include_str!("../../console_settings.rs")),
-        ("console_voice.rs", include_str!("../../console_voice.rs")),
-        ("memory_actions.rs", include_str!("../../memory_actions.rs")),
-    ] {
-        assert!(!source.contains("write_atomic(RuntimeArea::Config"), "{name} writes config.json itself");
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut entries = std::fs::read_dir(&src_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let is_target = name == "console.rs"
+                || (name.starts_with("console_") && name.ends_with(".rs"))
+                || name == "social_state.rs"
+                || name == "memory_actions.rs";
+            // `console_auth.rs` reconciles `consoleToken` rotation directly in `config.json`.
+            (is_target && name != "console_auth.rs").then(|| (name, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        entries.len() >= 15,
+        "expected at least 15 console/writer files, found {}",
+        entries.len()
+    );
+    for (name, path) in entries {
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let source = raw.split("mod tests {").next().unwrap();
+        assert!(
+            !source.contains("write_atomic(RuntimeArea::Config"),
+            "{name} writes config.json itself"
+        );
     }
 }
 

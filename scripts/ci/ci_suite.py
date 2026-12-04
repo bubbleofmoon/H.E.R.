@@ -78,6 +78,7 @@ WEIGHTS = {'session_turn_recovery_e2e': 17, 'unit': 18, 'chat_mode_e2e': 12, 'su
            'dependency_versions': 1.5, 'persona_prompt_e2e': 1.5, 'companion_faithfulness_e2e': 1.5,
            'memory_migration_e2e': 1.5, 'memory_digest_e2e': 1.5, 'install_root': 1.5,
            'lifecycle_cli': 1.5, 'scheduled_task': 1.5, 'backup_restore_cli': 1.5,
+           'playbook_proposals_e2e': 1.5, 'offline_eval_cli_e2e': 1.5, 'hand_skills_e2e': 1.5,
            'voice_helper': 1.0}
 DEFAULT_WEIGHT = 0.5
 

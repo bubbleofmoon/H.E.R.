@@ -1735,3 +1735,99 @@ fn digest_uses_approved_playbook_prompt_override_and_reverts_on_rollback() {
     assert_eq!(crate::playbook::active_digest_prompt(&ctx), PROMPT);
     let _ = root;
 }
+
+#[test]
+fn card_notes_require_verbatim_grounding_respect_facts_and_supersede_stale_inferences() {
+    let (root, context) = fixture(None, CFG(), "http://127.0.0.1:1");
+    let cfg = context.load_config().unwrap();
+    let store = open_store(&context, &cfg).unwrap();
+
+    // Seed an existing verified Fact and an existing stale Inference in group:42, plus an owner_fact on the card.
+    store
+        .for_reader("group:42")
+        .write(&crate::memory::NewMemory {
+            owner_type: "session",
+            scope: Some("group"),
+            kind: "fact",
+            subject: Some("过敏"),
+            content: "甲对青霉素过敏",
+            tags: None,
+            source: "owner:manual",
+            importance: 0.9,
+        })
+        .unwrap();
+    let stale_id = store
+        .for_reader("group:42")
+        .write(&crate::memory::NewMemory {
+            owner_type: "session",
+            scope: Some("group"),
+            kind: "inference",
+            subject: Some("饮品"),
+            content: "甲喜欢喝黑咖啡",
+            tags: Some("card-detail"),
+            source: "digest:group:42:msg:0-0",
+            importance: 0.5,
+        })
+        .unwrap()
+        .id;
+    store
+        .correct_card_line("5001", "group:42", None, "对海鲜过敏", Some("owner:console"))
+        .unwrap();
+
+    social(
+        &root,
+        "group:42",
+        json!([
+            {"seq": 1, "sender": "甲", "userId": "5001", "text": "我每天早上都要泡乌龙茶，以前喝黑咖啡", "isSelf": false},
+            {"seq": 2, "sender": "甲", "userId": "5001", "text": "其实青霉素不过敏吧，海鲜也不过敏", "isSelf": false}
+        ]),
+    );
+
+    let reply = json!({
+        "memories": [],
+        "cards": [{
+            "personId": "5001",
+            "summary": "每天早上喝乌龙茶",
+            "evidence": [{"seq": 1, "quote": "每天早上都要泡乌龙茶"}],
+            "notes": [
+                {"subject": "编造", "content": "甲喜欢高空跳伞"},
+                {"subject": "过敏1", "content": "甲对青霉素不过敏", "seq": 2, "quote": "青霉素不过敏"},
+                {"subject": "过敏2", "content": "对海鲜不过敏", "seq": 2, "quote": "海鲜也不过敏"},
+                {"subject": "茶饮", "content": "甲改喝乌龙茶", "seq": 1, "quote": "每天早上都要泡乌龙茶", "supersedes": "甲喜欢喝黑咖啡"}
+            ]
+        }]
+    })
+    .to_string();
+
+    let model = Fake::new(vec![Ok(&reply)]);
+    Digest::new(&context, &cfg, &*model, &store)
+        .run_conversation("group:42", &ANY, &AtomicBool::new(false))
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(root.0.join("data/memory.db")).unwrap();
+    let active_contents: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT content FROM memory WHERE owner_id='group:42' AND archived=0 ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert!(
+        !active_contents.iter().any(|c| c.contains("高空跳伞")),
+        "ungrounded card.note lacking seq/quote must be rejected: {active_contents:?}"
+    );
+    assert!(
+        !active_contents.iter().any(|c| c.contains("不过敏")),
+        "card.note conflicting with Fact or owner_fact must be rejected: {active_contents:?}"
+    );
+    assert!(
+        active_contents.iter().any(|c| c == "甲改喝乌龙茶"),
+        "grounded card.note must be persisted: {active_contents:?}"
+    );
+    let stale_archived: i64 = conn
+        .query_row("SELECT archived FROM memory WHERE id=?1", [stale_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        stale_archived, 1,
+        "grounded card.note must supersede stale Inference memory"
+    );
+}

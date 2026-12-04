@@ -392,7 +392,7 @@ export const walks = {
     create: async ({ page, state }) => {
       await page.getByRole('button', { name: '新建人设', exact: true }).click();
       await page.getByPlaceholder('人设名称（单行，≤ 40 字符）*').fill('Fixture persona');
-      await page.getByPlaceholder('人设核心 (core, ≤ 20000 字符) *').fill('A synthetic persona for V3 UI walk.');
+      await page.getByPlaceholder('人设核心 (core, ≤ 20000 字符) *').fill('Fixture persona: a synthetic persona for V3 UI walk.');
       const created = await click(page, page.getByRole('button', { name: '创建人设' }), 'POST', '/api/personas/create');
       state.persona = created.id;
       const drawer = inspectorDrawer(page);
@@ -408,7 +408,7 @@ export const walks = {
     },
     'save-version': async ({ page }) => {
       const drawer = inspectorDrawer(page);
-      await drawer.locator('textarea').first().fill('Updated core persona for V3 UI walk.');
+      await drawer.locator('textarea').first().fill('Fixture persona: updated core persona for V3 UI walk.');
       await click(page, drawer.getByRole('button', { name: '保存为新版本' }), 'POST', '/api/personas/update');
     },
     versions: async ({ page }) => {
