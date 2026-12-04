@@ -1424,4 +1424,359 @@ mod tests {
             "Tools::prepare must report unavailable instead of changed on corrupt mode.json: {prep_text}"
         );
     }
+
+    #[test]
+    fn harness_qq_say_voice_runs_in_process_without_console_http() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn pcm_wav() -> Vec<u8> {
+            let data_bytes = 16_000usize;
+            let riff_size = 36 + data_bytes;
+            let mut out = Vec::with_capacity(8 + riff_size);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(riff_size as u32).to_le_bytes());
+            out.extend_from_slice(b"WAVE");
+            out.extend_from_slice(b"fmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&16_000u32.to_le_bytes());
+            out.extend_from_slice(&32_000u32.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+            out.resize(out.len() + data_bytes, 0);
+            out
+        }
+
+        let bot_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let bot_port = bot_listener.local_addr().unwrap().port();
+        let bot_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let bot_calls_bg = bot_calls.clone();
+        let (bot_stop_tx, bot_stop_rx) = std::sync::mpsc::channel::<()>();
+        bot_listener.set_nonblocking(true).unwrap();
+        let bot_thread = std::thread::spawn(move || loop {
+            if !matches!(bot_stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                break;
+            }
+            let Ok((mut stream, _)) = bot_listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+            let body_val = req.split("\r\n\r\n").nth(1).and_then(|b| serde_json::from_str::<Value>(b).ok()).unwrap_or(Value::Null);
+            bot_calls_bg.lock().unwrap().push((path, body_val));
+            let resp = json!({"status":"ok","retcode":0,"data":{"message_id":4242}}).to_string();
+            let wire = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp);
+            let _ = stream.write_all(wire.as_bytes());
+        });
+
+        let tts_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let tts_port = tts_listener.local_addr().unwrap().port();
+        let (tts_stop_tx, tts_stop_rx) = std::sync::mpsc::channel::<()>();
+        tts_listener.set_nonblocking(true).unwrap();
+        let wav = pcm_wav();
+        let tts_thread = std::thread::spawn(move || loop {
+            if !matches!(tts_stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                break;
+            }
+            let Ok((mut stream, _)) = tts_listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav.len());
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&wav);
+            break;
+        });
+
+        let mut fixture = Fixture::new("say-voice-in-process", "reserved2");
+        std::fs::create_dir_all(fixture.root.join("resources/audio")).unwrap();
+        std::fs::write(fixture.root.join("resources/audio/ref.wav"), pcm_wav()).unwrap();
+        std::fs::write(
+            fixture.root.join("dependencies.json"),
+            json!({
+                "dsh": "http://127.0.0.1:43161",
+                "model": "http://127.0.0.1:43162",
+                "onebot": format!("http://127.0.0.1:{bot_port}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fixture.context = RuntimeContext::from_root(&fixture.root).unwrap();
+        fixture.edit_config(|cfg| {
+            cfg["socialV2"] = json!({
+                "tools": { "sendMessage": true, "sendVoice": true },
+                "voice": {
+                    "enabled": true,
+                    "dir": "audio",
+                    "maxSeconds": 10,
+                    "maxBytes": 262_144,
+                    "tts": {
+                        "enabled": true,
+                        "endpoint": format!("http://127.0.0.1:{tts_port}"),
+                        "refAudioPath": "ref.wav",
+                        "maxChars": 100,
+                        "timeoutMs": 5000
+                    }
+                }
+            });
+        });
+
+        let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
+        let tool_call = call("qq_say_voice", json!({"key": GROUP_KEY, "text": "你好世界", "token": ""}));
+        let prepared = tools.prepare(&tool_call).unwrap();
+        let outcome = tools.dispatch(&tool_call, &prepared);
+        let _ = bot_stop_tx.send(());
+        let _ = tts_stop_tx.send(());
+        let _ = bot_thread.join();
+        let _ = tts_thread.join();
+        assert_ne!(
+            outcome["isError"], true,
+            "Harness qq_say_voice must run in-process via voice_delivery without console HTTP: {outcome}"
+        );
+        let calls = bot_calls.lock().unwrap();
+        assert!(
+            calls.iter().any(|(p, b)| p == "/send_group_msg" && b["message"].as_array().is_some_and(|a| a.iter().any(|s| s["type"] == "record"))),
+            "expected OneBot record delivery: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn harness_qq_say_voice_enforces_confinement_mute_red_line_fallback_and_unknown_guard() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn pcm_wav() -> Vec<u8> {
+            let data_bytes = 16_000usize;
+            let riff_size = 36 + data_bytes;
+            let mut out = Vec::with_capacity(8 + riff_size);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(riff_size as u32).to_le_bytes());
+            out.extend_from_slice(b"WAVE");
+            out.extend_from_slice(b"fmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&16_000u32.to_le_bytes());
+            out.extend_from_slice(&32_000u32.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+            out.resize(out.len() + data_bytes, 0);
+            out
+        }
+
+        let bot_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let bot_port = bot_listener.local_addr().unwrap().port();
+        let bot_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let bot_calls_bg = bot_calls.clone();
+        let drop_next_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drop_flag = drop_next_send.clone();
+        let (bot_stop_tx, bot_stop_rx) = std::sync::mpsc::channel::<()>();
+        bot_listener.set_nonblocking(true).unwrap();
+        let bot_thread = std::thread::spawn(move || loop {
+            if !matches!(bot_stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                break;
+            }
+            let Ok((mut stream, _)) = bot_listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..split]);
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= split + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+            let head = String::from_utf8_lossy(&raw[..split]);
+            let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+            let body_val = raw
+                .get(split + 4..)
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                .unwrap_or(Value::Null);
+            bot_calls_bg.lock().unwrap().push((path.clone(), body_val));
+            if path == "/send_group_msg" && drop_flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                drop(stream);
+                continue;
+            }
+            let resp = if path.contains("history") {
+                json!({"status":"ok","retcode":0,"data":{"messages":[]}})
+            } else {
+                json!({"status":"ok","retcode":0,"data":{"message_id":4242}})
+            }
+            .to_string();
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            let _ = stream.write_all(wire.as_bytes());
+        });
+
+        let tts_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let tts_port = tts_listener.local_addr().unwrap().port();
+        let tts_status = Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let tts_status_bg = tts_status.clone();
+        let tts_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tts_calls_bg = tts_calls.clone();
+        let (tts_stop_tx, tts_stop_rx) = std::sync::mpsc::channel::<()>();
+        tts_listener.set_nonblocking(true).unwrap();
+        let wav = pcm_wav();
+        let tts_thread = std::thread::spawn(move || loop {
+            if !matches!(tts_stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                break;
+            }
+            let Ok((mut stream, _)) = tts_listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            tts_calls_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if tts_status_bg.load(std::sync::atomic::Ordering::SeqCst) == 200 {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&wav);
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 500 Err\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
+            }
+        });
+
+        let mut fixture = Fixture::new("say-voice-parity", "reserved2");
+        std::fs::create_dir_all(fixture.root.join("resources/audio")).unwrap();
+        std::fs::write(fixture.root.join("resources/audio/ref.wav"), pcm_wav()).unwrap();
+        std::fs::write(
+            fixture.root.join("dependencies.json"),
+            json!({
+                "dsh": "http://127.0.0.1:43161",
+                "model": "http://127.0.0.1:43162",
+                "onebot": format!("http://127.0.0.1:{bot_port}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fixture.context = RuntimeContext::from_root(&fixture.root).unwrap();
+        fixture.edit_config(|cfg| {
+            cfg["allow"] = json!({"groups": [420042], "private": [8808]});
+            cfg["socialV2"] = json!({
+                "tools": { "sendMessage": true, "sendVoice": true },
+                "send": { "maxSendPerMinute": 0, "maxSendPerHour": 0, "firstGapEnabled": false, "duplicateWindowMs": 0 },
+                "voice": {
+                    "enabled": true,
+                    "dir": "audio",
+                    "maxSeconds": 10,
+                    "maxBytes": 262_144,
+                    "tts": {
+                        "enabled": true,
+                        "endpoint": format!("http://127.0.0.1:{tts_port}"),
+                        "refAudioPath": "../outside.wav",
+                        "maxChars": 100,
+                        "timeoutMs": 5000
+                    }
+                }
+            });
+        });
+
+        let tools = fixture.capture(crate::config::Mode::Reserved2, GROUP_KEY).unwrap();
+        let dispatch_say = |text: &str| {
+            let c = call("qq_say_voice", json!({"key": GROUP_KEY, "text": text, "verify": false, "token": ""}));
+            let prep = tools.prepare(&c).unwrap();
+            tools.dispatch(&c, &prep)
+        };
+
+        // 1. Ref-audio traversal -> safe text fallback, zero TTS calls.
+        let out = dispatch_say("越界回退文字");
+        assert_ne!(out["isError"], true, "{out}");
+        let parsed: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["fallback"], "text");
+        assert_eq!(parsed["reason"], "ref_audio_invalid");
+        assert_eq!(tts_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Red-line / secret leak guard -> 403 refusal, zero TTS calls, zero fallback.
+        let token = crate::social_state::token(&fixture.context, GROUP_KEY).unwrap().unwrap();
+        let out = dispatch_say(&format!("secret {token}"));
+        assert_eq!(out["isError"], true, "{out}");
+        assert!(out.get("_meta").is_none(), "{out}");
+        assert_eq!(tts_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. Mute guard -> 403 refusal, zero TTS calls, zero fallback.
+        let cfg_now = fixture.context.load_config().unwrap();
+        crate::group_mute::record(
+            &fixture.context,
+            &cfg_now,
+            GROUP_KEY,
+            crate::group_mute::Change::Banned(crate::parity_clock::now_ms() + 60_000),
+            None,
+        );
+        let out = dispatch_say("禁言不发");
+        assert_eq!(out["isError"], true, "{out}");
+        assert!(out.get("_meta").is_none(), "{out}");
+        assert_eq!(tts_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        crate::group_mute::record(&fixture.context, &cfg_now, GROUP_KEY, crate::group_mute::Change::Lifted, None);
+
+        // 4. Valid refAudioPath + TTS 500 -> safe text fallback.
+        fixture.edit_config(|cfg| cfg["socialV2"]["voice"]["tts"]["refAudioPath"] = json!("ref.wav"));
+        let out = dispatch_say("合成出错改发文字");
+        assert_ne!(out["isError"], true, "{out}");
+        let parsed: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["fallback"], "text");
+        assert_eq!(parsed["reason"], "refused");
+
+        // 5. TTS 200 + OneBot drop -> ItemState::Unknown -> _meta.herDelivery == "unknown", NEVER fallback text!
+        tts_status.store(200, std::sync::atomic::Ordering::SeqCst);
+        drop_next_send.store(true, std::sync::atomic::Ordering::SeqCst);
+        let before_unknown = bot_calls.lock().unwrap().len();
+        let out = dispatch_say("未知投递禁止回退");
+        assert_eq!(out["isError"], true, "{out}");
+        assert_eq!(out["_meta"]["herDelivery"], "unknown", "{out}");
+
+        let _ = bot_stop_tx.send(());
+        let _ = tts_stop_tx.send(());
+        let _ = bot_thread.join();
+        let _ = tts_thread.join();
+
+        let after_unknown: Vec<_> = bot_calls.lock().unwrap().drain(before_unknown..).collect();
+        assert!(
+            !after_unknown.iter().any(|(_, b)| {
+                b["message"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|s| s["type"] == "text"))
+            }),
+            "unknown delivery must never double-send text: {after_unknown:?}"
+        );
+    }
 }

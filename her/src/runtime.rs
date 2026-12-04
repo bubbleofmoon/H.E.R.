@@ -1285,7 +1285,7 @@ impl RuntimeContext {
             }
         }
         crate::settings::complete_timing(&mut config);
-        crate::console::warn_configured_voice_duration(&config);
+        crate::voice_delivery::warn_configured_voice_duration(&config);
         crate::settings::resolve_live_batch(&mut config);
         Ok(config)
     }
