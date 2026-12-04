@@ -30,7 +30,6 @@ HEAVY_TEST_SUITES: tuple[str, ...] = (
 )
 
 FAST_TEST_SUITES: tuple[str, ...] = (
-    "test_affected_targets.py",
     "test_cargo_slot.py",
     "test_check_invariants.py",
     "test_check_repo.py",
@@ -53,6 +52,7 @@ TEST_SUITES: tuple[str, ...] = HEAVY_TEST_SUITES + FAST_TEST_SUITES
 REPO_CHECK_SUITES: tuple[str, ...] = (
     "scripts/check-repo.py",
     "scripts/check-invariants.py",
+    "scripts/tests/test_affected_targets.py",
 )
 
 # Longest-Processing-Time-First order so heavy subprocess suites start immediately.
@@ -84,8 +84,9 @@ def check_completeness(
     root: Path,
     test_suites: Sequence[str] = TEST_SUITES,
     heavy_suites: Sequence[str] = HEAVY_TEST_SUITES,
+    repo_check_suites: Sequence[str] = REPO_CHECK_SUITES,
 ) -> list[str]:
-    """Return problem descriptions if TEST_SUITES, HEAVY_TEST_SUITES, and disk test_*.py diverge."""
+    """Return problem descriptions if TEST_SUITES, REPO_CHECK_SUITES, HEAVY_TEST_SUITES, and disk test_*.py diverge."""
     problems: list[str] = []
     seen: set[str] = set()
     for name in test_suites:
@@ -101,11 +102,26 @@ def check_completeness(
         if name not in seen:
             problems.append(f"scripts/tests/{name}: listed in HEAVY_TEST_SUITES but missing from TEST_SUITES")
 
+    repo_seen: set[str] = set()
+    repo_test_seen: set[str] = set()
+    for rel in repo_check_suites:
+        if rel in repo_seen:
+            problems.append(f"{rel}: listed more than once in REPO_CHECK_SUITES")
+        repo_seen.add(rel)
+        if rel.startswith("scripts/tests/"):
+            name = rel[len("scripts/tests/"):]
+            if name in seen:
+                problems.append(f"{rel}: listed in both TEST_SUITES and REPO_CHECK_SUITES")
+            repo_test_seen.add(name)
+
+    combined = seen | repo_test_seen
     on_disk = set(discover_test_suites(root / "scripts" / "tests"))
-    for name in sorted(on_disk - seen):
-        problems.append(f"scripts/tests/{name}: not in TEST_SUITES")
+    for name in sorted(on_disk - combined):
+        problems.append(f"scripts/tests/{name}: not in TEST_SUITES or REPO_CHECK_SUITES")
     for name in sorted(seen - on_disk):
         problems.append(f"scripts/tests/{name}: listed in TEST_SUITES but missing")
+    for name in sorted(repo_test_seen - on_disk):
+        problems.append(f"scripts/tests/{name}: listed in REPO_CHECK_SUITES but missing")
     return problems
 
 
@@ -250,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--repo-only",
         action="store_true",
-        help="Run only repository tree checks (check-repo.py, check-invariants.py)",
+        help="Run only repository tree checks (check-repo.py, check-invariants.py, test_affected_targets.py)",
     )
     parser.add_argument("--jobs", type=int, default=None, help="Maximum concurrent suites")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-suite timeout in seconds")

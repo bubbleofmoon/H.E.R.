@@ -132,11 +132,6 @@ impl SharedJournal {
         .map_err(|e| format!("入站数据库任务失败：{e}"))?
     }
 
-    #[cfg(test)]
-    pub fn strong_count(&self) -> usize {
-        Arc::strong_count(&self.0)
-    }
-
     pub async fn record_received(&self, event_key: String, conversation: String, raw: String, now: i64) -> Result<Receipt, String> {
         self.run(move |j| j.record_received(&event_key, &conversation, &raw, now)).await
     }
@@ -305,8 +300,20 @@ fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, String> 
     names.collect::<Result<Vec<_>, _>>().map_err(db_err)
 }
 
+#[cfg(test)]
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+#[cfg(test)]
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 pub struct Journal {
     conn: Connection,
+    #[cfg(test)]
+    _drop_notify: NotifyOnDrop,
 }
 
 impl Journal {
@@ -378,7 +385,16 @@ impl Journal {
             ).map_err(db_err)?;
             tx.commit().map_err(db_err)?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            #[cfg(test)]
+            _drop_notify: NotifyOnDrop(Arc::new(tokio::sync::Notify::new())),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn drop_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self._drop_notify.0)
     }
 
     fn record(

@@ -1243,7 +1243,7 @@ async fn voice_transcriber_settled_handles_hide_grace_and_hold_margin_and_settle
     vt.expire_cooldown();
     struct SlowWaitTranscriber {
         stop: Arc<AtomicBool>,
-        exited: Arc<AtomicBool>,
+        exited: Arc<tokio::sync::Notify>,
     }
     impl Transcriber for SlowWaitTranscriber {
         fn transcribe(&self, _audio: &[u8], _deadline: Instant) -> Result<String, Failure> {
@@ -1255,11 +1255,11 @@ async fn voice_transcriber_settled_handles_hide_grace_and_hold_margin_and_settle
     }
     impl Drop for SlowWaitTranscriber {
         fn drop(&mut self) {
-            self.exited.store(true, Ordering::Release);
+            self.exited.notify_one();
         }
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let exited = Arc::new(AtomicBool::new(false));
+    let exited = Arc::new(tokio::sync::Notify::new());
     let mut vt_abort = VoiceTranscriber::new(context.clone(), journal)
         .with_fetcher(Arc::clone(&fetcher) as Arc<dyn AudioFetcher>)
         .with_transcriber(Arc::new(SlowWaitTranscriber {
@@ -1282,9 +1282,9 @@ async fn voice_transcriber_settled_handles_hide_grace_and_hold_margin_and_settle
     stop.store(true, Ordering::Relaxed);
     drop(vt_abort);
     drop(vt);
-    while !exited.load(Ordering::Acquire) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), exited.notified())
+        .await
+        .expect("SlowWaitTranscriber must exit promptly");
 
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1381,11 +1381,13 @@ async fn for_message_bounds_cache_write_within_timeout_plus_grace_and_returns_tr
 
     drop(vt);
     // Drain any timed-out cache_voice_transcript spawn_blocking task so inbound.db closes before cleanup on Windows.
-    let _ = journal_cleanup.run(|_| Ok(())).await;
-    let close_deadline = Instant::now() + Duration::from_secs(5);
-    while journal_cleanup.strong_count() > 1 && Instant::now() < close_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let closed = journal_cleanup
+        .run(|j| Ok(j.drop_notify()))
+        .await
+        .unwrap();
     drop(journal_cleanup);
+    tokio::time::timeout(Duration::from_secs(5), closed.notified())
+        .await
+        .expect("Journal background task must drop its handle before directory removal");
     std::fs::remove_dir_all(root).unwrap();
 }

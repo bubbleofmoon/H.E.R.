@@ -372,6 +372,99 @@ class InvariantCheckTests(unittest.TestCase):
         self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
         self.assertIn("Invariant scan: 0 findings", verify.stdout)
 
+    def test_flags_evolution_db_direct_open_outside_allowlist(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/other.rs",
+            "\n".join([
+                'fn open_evo(root: &Path) {',
+                '    let p = root.join("data/evolution.db");',
+                '    let _ = rusqlite::Connection::open(&p);',
+                '}',
+                'fn open_evo_by_helper(ctx: &RuntimeContext) {',
+                '    let p = evolution_db_path(ctx).unwrap_or_default();',
+                '    let _ = Connection::open_with_flags(&p, flags);',
+                '}',
+            ]) + "\n",
+        )
+        self.write_src(
+            "her/src/evolution_store.rs",
+            'fn open(p: &Path) { /* evolution.db */ let _ = Connection::open(p.join("evolution.db")); }\n',
+        )
+        self.write_src(
+            "her/src/backup.rs",
+            'fn open(ctx: &RuntimeContext) { let p = evolution_db_path(ctx); let _ = Connection::open(p); }\n',
+        )
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertEqual(len(findings), 2, joined)
+        self.assertIn("her/src/other.rs:3: evolution-db-direct-open:", joined)
+        self.assertIn("her/src/other.rs:7: evolution-db-direct-open:", joined)
+
+    def test_flags_reqwest_blocking_across_workspace_crates(self):
+        mod = load_module()
+        self.write_src("her/src/net.rs", "fn f() { let _ = reqwest::blocking::Client::new(); }\n")
+        self.write_src("her-memory/src/net.rs", "use reqwest::blocking::get;\n")
+        self.write_src("her-voice/src/net.rs", "fn f() { let _ = reqwest :: blocking::Client::new(); }\n")
+        self.write_src(
+            "her/src/clean.rs",
+            "\n".join([
+                "// reqwest::blocking::Client::new()",
+                'fn ok() -> &\'static str { "reqwest::blocking" }',
+                "#[cfg(test)]",
+                "mod tests { fn t() { let _ = reqwest::blocking::Client::new(); } }",
+            ]) + "\n",
+        )
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertEqual(len(findings), 3, joined)
+        self.assertIn("her/src/net.rs:1: no-reqwest-blocking:", joined)
+        self.assertIn("her-memory/src/net.rs:1: no-reqwest-blocking:", joined)
+        self.assertIn("her-voice/src/net.rs:1: no-reqwest-blocking:", joined)
+
+    def test_flags_upward_console_imports_in_lower_layers(self):
+        mod = load_module()
+        self.write_src("her/src/briefing.rs", "fn f() { let _ = crate::console::state(); }\n")
+        self.write_src("her/src/faithfulness.rs", "use crate::console_agent::helper;\n")
+        self.write_src("her/src/eval/ab.rs", "use crate::console_reply;\n")
+        self.write_src("her/src/runtime.rs", "fn f() { crate::console_voice::ping(); }\n")
+        self.write_src("her/src/voice_delivery.rs", "//! Sits below `console` and `console_voice.rs`\n")
+        self.write_src("her/src/wake_snapshot.rs", 'fn s() -> &\'static str { "console::status console_agent" }\n')
+        self.write_src("her/src/reply_timing.rs", "#[cfg(test)]\nmod tests { fn t() { crate::console_reply::x(); } }\n")
+        self.write_src("her/src/console_routes.rs", "fn f() { crate::console::ok(); }\n")
+
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertEqual(len(findings), 4, joined)
+        self.assertIn("her/src/briefing.rs:1: no-upward-console-import:", joined)
+        self.assertIn("her/src/faithfulness.rs:1: no-upward-console-import:", joined)
+        self.assertIn("her/src/eval/ab.rs:1: no-upward-console-import:", joined)
+        self.assertIn("her/src/runtime.rs:1: no-upward-console-import:", joined)
+
+    def test_flags_regression_gate_caller_cycle(self):
+        mod = load_module()
+        self.write_src(
+            "her/src/regression_gate/mod.rs",
+            "\n".join([
+                "//! zero imports into `persona_suggestions`, `playbook`, or `hand_skills`.",
+                "use crate::persona_suggestions;",
+                "fn evaluate_playbook() -> &\'static str {",
+                '    "candidate introduces a non-redundant playbook update"',
+                "}",
+                "fn bad1() { crate::playbook::check(); }",
+                "fn bad2() { crate::hand_skills::load(); }",
+                "#[cfg(test)]",
+                "mod tests { fn t() { crate::persona_suggestions::ok(); } }",
+            ]) + "\n",
+        )
+        self.write_src("her/src/regression_gate/tests.rs", "fn t() { crate::playbook::ok(); }\n")
+        findings = mod.scan_repository(self.tmp)
+        joined = "\n".join(findings)
+        self.assertEqual(len(findings), 3, joined)
+        self.assertIn("her/src/regression_gate/mod.rs:2: no-regression-gate-caller-cycle:", joined)
+        self.assertIn("her/src/regression_gate/mod.rs:6: no-regression-gate-caller-cycle:", joined)
+        self.assertIn("her/src/regression_gate/mod.rs:7: no-regression-gate-caller-cycle:", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

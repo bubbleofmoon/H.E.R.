@@ -27,7 +27,8 @@ mod tests;
 pub(crate) use layer1::{is_locked_part, split_evolving_core};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use scoring::{
-    parse_checker_json, prune_text_lines, score_checklist_pair, MODEL_L2_SYSTEM_PROMPT,
+    parse_checker_json, prune_text_lines, run_persona_checker, score_checklist_pair,
+    PersonaCheckerRequest, MODEL_L2_SYSTEM_PROMPT,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,9 +185,53 @@ pub(crate) fn gate_summary_json(summary: &GateSummary) -> Value {
     serde_json::to_value(summary).unwrap_or_else(|_| json!({ "passed": summary.passed }))
 }
 
+fn minimal_rejected_summary(
+    deduplicated_rejection: bool,
+    layer1_failures: Vec<String>,
+    delta_hurt: usize,
+    leakage_findings: Vec<String>,
+    regret_summary: Vec<String>,
+    rejection_reason: String,
+) -> GateSummary {
+    let leakage_ok = leakage_findings.is_empty();
+    GateSummary {
+        passed: false,
+        deduplicated_rejection,
+        narrowed: false,
+        narrowing_attempts: 0,
+        narrowed_condition: None,
+        layer1_failures,
+        delta_hurt,
+        delta_gap: 0,
+        delta_gain: 0,
+        pinned_count: 0,
+        delta_tokens: 0,
+        cost_budget_tokens: 0,
+        cost_ok: true,
+        leakage_ok,
+        leakage_findings,
+        pruned_lines: 0,
+        regret_summary,
+        rejection_reason: Some(rejection_reason),
+        faithfulness_passed: None,
+        model_l2_passed: None,
+    }
+}
+
+pub(crate) fn rejected_patch_summary(err: &str) -> GateSummary {
+    minimal_rejected_summary(
+        false,
+        vec![err.to_string()],
+        1,
+        Vec::new(),
+        vec!["[p4:hurt] l1_patch_validation".to_string()],
+        err.to_string(),
+    )
+}
+
 /// Fast pre-screen of mandatory Layer-1 invariants (`h_max = 0`) and diff-level leakage critic
 /// for `Persona` proposals without invoking Layer-2, faithfulness, or model checks.
-pub(crate) fn check_layer1_and_leakage(
+fn check_layer1_and_leakage(
     context: &RuntimeContext,
     cfg: &Value,
     baseline_version: &Value,
@@ -212,34 +257,69 @@ pub(crate) fn check_layer1_and_leakage(
     (l1_failures, leakage)
 }
 
+/// Pre-screens a `Persona` candidate against Layer-1 invariants (`h_max = 0`) and diff-level
+/// leakage before queuing or invoking the independent checker, returning `(reason, GateSummary)`
+/// when rejected.
+pub(crate) fn prescreen_persona(
+    context: &RuntimeContext,
+    cfg: &Value,
+    baseline_version: &Value,
+    part: &str,
+    proposed_text: &str,
+    patch: &Value,
+    reason: &str,
+) -> Result<(), Box<(String, GateSummary)>> {
+    let pre_candidate = overlay_patch(baseline_version, patch);
+    let (l1_failures, leakage_findings) = check_layer1_and_leakage(
+        context,
+        cfg,
+        baseline_version,
+        part,
+        proposed_text,
+        reason,
+        &pre_candidate,
+    );
+    if l1_failures.is_empty() && leakage_findings.is_empty() {
+        return Ok(());
+    }
+    let leakage_msgs: Vec<String> = leakage_findings
+        .iter()
+        .map(|f| format!("{}: {}", f.kind, f.detail))
+        .collect();
+    let reason_text = if !l1_failures.is_empty() {
+        format!(
+            "Layer-1 不变量校验未通过（作用域/红线/锁定字段）：{}",
+            l1_failures.join("; ")
+        )
+    } else {
+        format!("差异泄露审查未通过（leakage）：{}", leakage_msgs.join("; "))
+    };
+    let delta_hurt = l1_failures.len();
+    let summary = minimal_rejected_summary(
+        false,
+        l1_failures,
+        delta_hurt,
+        leakage_msgs,
+        Vec::new(),
+        reason_text.clone(),
+    );
+    Err(Box::new((reason_text, summary)))
+}
+
 fn deduplicated_outcome(
     proposed_text: String,
     patch: Value,
     candidate: Value,
     reason: &str,
 ) -> GateOutcome {
-    let summary = GateSummary {
-        passed: false,
-        deduplicated_rejection: true,
-        narrowed: false,
-        narrowing_attempts: 0,
-        narrowed_condition: None,
-        layer1_failures: Vec::new(),
-        delta_hurt: 0,
-        delta_gap: 0,
-        delta_gain: 0,
-        pinned_count: 0,
-        delta_tokens: 0,
-        cost_budget_tokens: 0,
-        cost_ok: true,
-        leakage_ok: true,
-        leakage_findings: Vec::new(),
-        pruned_lines: 0,
-        regret_summary: Vec::new(),
-        rejection_reason: Some(reason.to_string()),
-        faithfulness_passed: None,
-        model_l2_passed: None,
-    };
+    let summary = minimal_rejected_summary(
+        true,
+        Vec::new(),
+        0,
+        Vec::new(),
+        Vec::new(),
+        reason.to_string(),
+    );
     GateOutcome {
         passed: false,
         final_proposed_text: proposed_text,

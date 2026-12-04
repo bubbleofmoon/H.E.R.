@@ -488,7 +488,11 @@ fn slow_dribbling_client_times_out_with_408_and_frees_worker() {
         stop.store(true, Ordering::Release);
         let _ = writer_thread.join();
 
-        read_res.expect("read timeout response");
+        match read_res {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+            Err(err) => panic!("read timeout response: {err}"),
+        }
         let resp = parse_http_response(&raw);
         assert_eq!(
             resp.status, 408,

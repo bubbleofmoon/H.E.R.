@@ -32,12 +32,18 @@ class RunScansTests(unittest.TestCase):
     def test_repo_completeness_matches_test_suites_on_disk(self):
         mod = load_run_scans()
         discovered = mod.discover_test_suites(ROOT / "scripts" / "tests")
-        self.assertEqual(discovered, sorted(mod.TEST_SUITES))
+        repo_test_suites = [
+            Path(rel).name
+            for rel in mod.REPO_CHECK_SUITES
+            if rel.startswith("scripts/tests/")
+        ]
+        self.assertEqual(discovered, sorted([*mod.TEST_SUITES, *repo_test_suites]))
         self.assertEqual(len(set(mod.SUITES)), len(mod.SUITES))
         self.assertLessEqual(set(mod.HEAVY_TEST_SUITES), set(mod.TEST_SUITES))
         self.assertEqual(mod.check_completeness(ROOT), [])
         self.assertIn("scripts/check-repo.py", mod.SUITES)
         self.assertIn("scripts/check-invariants.py", mod.SUITES)
+        self.assertIn("scripts/tests/test_affected_targets.py", mod.SUITES)
         self.assertIn("scripts/tests/test_run_scans.py", mod.SUITES)
         self.assertIn("scripts/tests/test_checks_workflow.py", mod.SUITES)
 
@@ -54,6 +60,7 @@ class RunScansTests(unittest.TestCase):
             tmp,
             test_suites=("test_alpha.py", "test_missing.py"),
             heavy_suites=(),
+            repo_check_suites=(),
         )
         joined = "\n".join(problems)
         self.assertIn("test_unlisted.py", joined)
@@ -72,10 +79,29 @@ class RunScansTests(unittest.TestCase):
             tmp,
             test_suites=("test_alpha.py",),
             heavy_suites=("test_alpha.py", "test_alpha.py", "test_unknown.py"),
+            repo_check_suites=(),
         )
         joined = "\n".join(problems)
         self.assertIn("test_alpha.py: listed more than once in HEAVY_TEST_SUITES", joined)
         self.assertIn("test_unknown.py: listed in HEAVY_TEST_SUITES but missing from TEST_SUITES", joined)
+
+    def test_completeness_rejects_overlap_between_test_and_repo_check_suites(self):
+        mod = load_run_scans()
+        tmp = Path(tempfile.mkdtemp(prefix="run-scans-overlap-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        tests_dir = tmp / "scripts" / "tests"
+        tests_dir.mkdir(parents=True)
+        (tests_dir / "test_alpha.py").write_text("print('ok')\n", encoding="utf-8")
+
+        problems = mod.check_completeness(
+            tmp,
+            test_suites=("test_alpha.py",),
+            heavy_suites=(),
+            repo_check_suites=("scripts/tests/test_alpha.py", "scripts/tests/test_alpha.py"),
+        )
+        joined = "\n".join(problems)
+        self.assertIn("scripts/tests/test_alpha.py: listed more than once in REPO_CHECK_SUITES", joined)
+        self.assertIn("scripts/tests/test_alpha.py: listed in both TEST_SUITES and REPO_CHECK_SUITES", joined)
 
     def test_run_suites_executes_passing_suites_in_parallel_and_returns_zero(self):
         mod = load_run_scans()
@@ -232,7 +258,11 @@ class RunScansTests(unittest.TestCase):
         self.assertEqual(repo_only.returncode, 0, repo_only.stderr)
         self.assertEqual(
             repo_only.stdout.splitlines(),
-            ["scripts/check-repo.py", "scripts/check-invariants.py"],
+            [
+                "scripts/check-repo.py",
+                "scripts/check-invariants.py",
+                "scripts/tests/test_affected_targets.py",
+            ],
         )
 
         combined = subprocess.run(
