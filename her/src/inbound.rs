@@ -132,6 +132,11 @@ impl SharedJournal {
         .map_err(|e| format!("入站数据库任务失败：{e}"))?
     }
 
+    #[cfg(test)]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
     pub async fn record_received(&self, event_key: String, conversation: String, raw: String, now: i64) -> Result<Receipt, String> {
         self.run(move |j| j.record_received(&event_key, &conversation, &raw, now)).await
     }

@@ -1296,6 +1296,7 @@ async fn for_message_bounds_cache_write_within_timeout_plus_grace_and_returns_tr
         "timeoutMs": 1000
     });
     let (root, context, journal) = runtime("bounded-cache-write", voice_cfg);
+    let journal_cleanup = journal.clone();
     let cfg = context.load_config().unwrap();
     let url = "https://voice.fixture.test/bounded-cache";
     let fetcher = FakeFetcher::new();
@@ -1379,5 +1380,12 @@ async fn for_message_bounds_cache_write_within_timeout_plus_grace_and_returns_tr
     );
 
     drop(vt);
+    // Drain any timed-out cache_voice_transcript spawn_blocking task so inbound.db closes before cleanup on Windows.
+    let _ = journal_cleanup.run(|_| Ok(())).await;
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    while journal_cleanup.strong_count() > 1 && Instant::now() < close_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(journal_cleanup);
     std::fs::remove_dir_all(root).unwrap();
 }
