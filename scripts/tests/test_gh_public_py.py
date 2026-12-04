@@ -26,33 +26,6 @@ DIRTY_TITLE = "ticket " + "987654" + "321"
 FLAG_SHAPED = "--body-file=" + "body.md"
 
 
-def find_bash() -> str | None:
-    if os.name != "nt":
-        return shutil.which("bash") or shutil.which("sh")
-    candidates = []
-    git_exe = shutil.which("git")
-    if git_exe:
-        for parent in Path(git_exe).resolve().parents:
-            candidates.append(parent / "usr" / "bin" / "bash.exe")
-    for env_var, default in (("ProgramFiles", r"C:\Program Files"), ("ProgramFiles(x86)", r"C:\Program Files (x86)")):
-        base = Path(os.environ.get(env_var, default))
-        candidates.append(base / "Git" / "usr" / "bin" / "bash.exe")
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    for name in ("bash", "sh"):
-        found = shutil.which(name)
-        if found:
-            lowered = found.replace("/", "\\").lower()
-            if "\\windows\\system32\\" not in lowered and "\\windowsapps\\" not in lowered:
-                return found
-    return None
-
-
-BASH = find_bash()
-POWERSHELL = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
-
-
 def gitleaks() -> str | None:
     override = os.environ.get("HER_GITLEAKS")
     if override and Path(override).is_file():
@@ -74,6 +47,16 @@ def load_guard():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def find_bash() -> str | None:
+    if os.name == "nt":
+        return load_guard()._find_windows_bash(None)
+    return shutil.which("bash") or shutil.which("sh")
+
+
+BASH = find_bash()
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
 
 
 def make_gh_stub_dir(tmp: Path) -> tuple[Path, Path]:
@@ -350,6 +333,21 @@ class LauncherAndEndToEndTests(unittest.TestCase):
         if gitleaks():
             self.env["HER_GITLEAKS"] = gitleaks()
 
+    def run_cmd(self, cmd: list[str], *, env: dict[str, str] | None = None, input_text: str | None = None) -> tuple[int, str, str]:
+        self.mark.unlink(missing_ok=True)
+        done = subprocess.run(
+            cmd,
+            cwd=str(self.tmp),
+            input=input_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self.env if env is None else env,
+            timeout=120,
+        )
+        return done.returncode, done.stdout or "", done.stderr or ""
+
     def test_launchers_are_thin_delegates_to_gh_public_py(self):
         sh_text = SH_LAUNCHER.read_text(encoding="utf-8")
         ps1_text = PS1_LAUNCHER.read_text(encoding="utf-8")
@@ -360,8 +358,7 @@ class LauncherAndEndToEndTests(unittest.TestCase):
 
     @unittest.skipUnless(POWERSHELL, "needs PowerShell")
     def test_ps1_preserves_empty_string_argument_and_never_shifts_flags(self):
-        self.mark.unlink(missing_ok=True)
-        done = subprocess.run(
+        code, stdout, stderr = self.run_cmd(
             [
                 POWERSHELL,
                 "-NoProfile",
@@ -378,26 +375,18 @@ class LauncherAndEndToEndTests(unittest.TestCase):
                 "--title",
                 "",
                 "--draft",
-            ],
-            cwd=str(self.tmp),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=self.env,
-            timeout=120,
+            ]
         )
-        out = (done.stdout or "") + (done.stderr or "")
-        self.assertEqual(done.returncode, 2, out)
+        out = stdout + stderr
+        self.assertEqual(code, 2, out)
         self.assertIn("refusal=unsupported-argument argument-position=8", out)
         self.assertFalse(self.mark.exists(), f"gh was invoked: {out}")
 
     @unittest.skipUnless(POWERSHELL, "needs PowerShell")
     @REQUIRES_SCANNER
     def test_ps1_preserves_embedded_quotes_in_title(self):
-        self.mark.unlink(missing_ok=True)
         quoted_title = 'say "hello" world'
-        done = subprocess.run(
+        code, stdout, stderr = self.run_cmd(
             [
                 POWERSHELL,
                 "-NoProfile",
@@ -413,84 +402,60 @@ class LauncherAndEndToEndTests(unittest.TestCase):
                 PUBLIC_REPO,
                 "--title",
                 quoted_title,
-            ],
-            cwd=str(self.tmp),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=self.env,
-            timeout=120,
+            ]
         )
-        out = (done.stdout or "") + (done.stderr or "")
-        self.assertEqual(done.returncode, 0, out)
+        out = stdout + stderr
+        self.assertEqual(code, 0, out)
         self.assertTrue(self.mark.exists(), out)
         self.assertIn(quoted_title, self.mark.read_text(encoding="utf-8"))
 
     @REQUIRES_SCANNER
     def test_direct_py_end_to_end_clean_dirty_and_gh_failed(self):
-        self.mark.unlink(missing_ok=True)
-        clean = subprocess.run(
-            [sys.executable, "-I", str(GUARD_PY), "--body-file", str(self.body), "issue", "comment", "166", "-R", PUBLIC_REPO],
-            cwd=str(self.tmp),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=self.env,
-            timeout=120,
+        code, stdout, stderr = self.run_cmd(
+            [sys.executable, "-I", str(GUARD_PY), "--body-file", str(self.body), "issue", "comment", "166", "-R", PUBLIC_REPO]
         )
-        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        self.assertEqual(code, 0, stdout + stderr)
         self.assertTrue(self.mark.exists())
 
-        self.mark.unlink(missing_ok=True)
-        dirty = subprocess.run(
-            [sys.executable, "-I", str(GUARD_PY), "--body-file", str(self.dirty), "issue", "comment", "166", "-R", PUBLIC_REPO],
-            cwd=str(self.tmp),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=self.env,
-            timeout=120,
+        code, stdout, stderr = self.run_cmd(
+            [sys.executable, "-I", str(GUARD_PY), "--body-file", str(self.dirty), "issue", "comment", "166", "-R", PUBLIC_REPO]
         )
-        dirty_out = dirty.stdout + dirty.stderr
-        self.assertEqual(dirty.returncode, 1, dirty_out)
+        dirty_out = stdout + stderr
+        self.assertEqual(code, 1, dirty_out)
         self.assertIn("refusal=scan-findings", dirty_out)
         self.assertNotIn("123456" + "789", dirty_out)
         self.assertFalse(self.mark.exists())
 
-        self.mark.unlink(missing_ok=True)
         fail_env = dict(self.env, GH_STUB_EXIT="1")
-        gh_fail = subprocess.run(
+        code, stdout, stderr = self.run_cmd(
             [sys.executable, "-I", str(GUARD_PY), "--body-file", str(self.body), "issue", "comment", "166", "-R", PUBLIC_REPO],
-            cwd=str(self.tmp),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=fail_env,
-            timeout=120,
         )
-        self.assertEqual(gh_fail.returncode, 4, gh_fail.stdout + gh_fail.stderr)
-        self.assertIn("refusal=gh-failed", gh_fail.stderr)
+        self.assertEqual(code, 4, stdout + stderr)
+        self.assertIn("refusal=gh-failed", stderr)
 
     def test_direct_py_missing_scanner_exits_3(self):
-        self.mark.unlink(missing_ok=True)
         env = dict(self.env, HER_GITLEAKS=str(self.tmp / "missing-gitleaks"))
-        done = subprocess.run(
+        code, stdout, stderr = self.run_cmd(
             [sys.executable, "-I", str(GUARD_PY), "--body-file", str(self.body), "issue", "comment", "166", "-R", PUBLIC_REPO],
-            cwd=str(self.tmp),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=env,
-            timeout=120,
         )
-        self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
-        self.assertIn("refusal=scanner-missing", done.stderr)
+        self.assertEqual(code, 3, stdout + stderr)
+        self.assertIn("refusal=scanner-missing", stderr)
         self.assertFalse(self.mark.exists())
+
+    def test_ps1_malformed_json_stdin_reports_ps1_usage(self):
+        for payload in (b"not-json", b'{"a":1}'):
+            with self.subTest(payload=payload):
+                code, stdout, stderr = self.run_cmd(
+                    [sys.executable, "-I", str(GUARD_PY), "--launcher", "ps1", "--argv-json-stdin"],
+                    input_text=payload.decode("utf-8"),
+                )
+                out = stdout + stderr
+                self.assertEqual(code, 2, out)
+                self.assertIn("refusal=usage argument-position=0", out)
+                self.assertIn("usage: scripts/gh-public.ps1", out)
+                self.assertFalse(self.mark.exists())
 
 
 if __name__ == "__main__":
