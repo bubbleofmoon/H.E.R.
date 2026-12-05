@@ -723,6 +723,12 @@ fn stage_disposable_runtime(
         fs::write(&dst_social, json!({"conversations": {}}).to_string())
             .map_err(|e| format!("failed to write shadow social-v2.json: {e}"))?;
     }
+    let src_initial = src_root.join("data").join("initial-prompts.json");
+    if fs::symlink_metadata(&src_initial).is_ok() {
+        let plain = ensure_plain_file(&src_initial, "initial-prompts.json")?;
+        fs::copy(&plain, dst_root.join("data").join("initial-prompts.json"))
+            .map_err(|e| format!("failed to copy initial-prompts.json for shadow run: {e}"))?;
+    }
 
     let ctx = RuntimeContext::from_root(dst_root).map_err(|e| e.to_string())?;
     let created = crate::persona::create(&ctx, persona_doc, &crate::persona::no_authority)
@@ -816,7 +822,8 @@ fn read_wake_briefing_state(
     key: &str,
     token: &str,
 ) -> (u64, Vec<i64>) {
-    let Ok(Some(rec)) = crate::harness::Harness::wake_briefing_if_present(context, key, token)
+    let epoch = crate::conversation_state::token_epoch(token);
+    let Ok(Some(rec)) = crate::harness::Harness::wake_briefing_if_present(context, key, &epoch)
     else {
         return (0, Vec::new());
     };
@@ -975,7 +982,43 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
         let stop = AtomicBool::new(false);
         let mig_status = crate::memory::run_migration_once(&ctx, &stop, None)?;
 
-        let (migrated_cards, owner_key, owner_has_card, leak_patterns) = {
+        let owner_key =
+            crate::config::owner_id(&disposable_cfg).map(|id| format!("private:{}", id.as_i64()));
+        let source_has_owner_initial = match owner_key.as_deref() {
+            Some(owner_priv_key) => {
+                let src_initial = runtime_root.join("data").join("initial-prompts.json");
+                if fs::symlink_metadata(&src_initial).is_ok() {
+                    let plain = ensure_plain_file(&src_initial, "initial-prompts.json")?;
+                    let raw = fs::read_to_string(&plain)
+                        .map_err(|e| format!("failed to read source initial-prompts.json: {e}"))?;
+                    let body = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+                    serde_json::from_str::<Value>(body)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .is_some_and(|map| {
+                            map.iter().any(|(k, v)| {
+                                crate::initial_prompts::canonical_key(k).as_deref()
+                                    == Some(owner_priv_key)
+                                    && v.get("text")
+                                        .or(Some(v))
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|t| {
+                                            !crate::initial_prompts::normalize_text(t).is_empty()
+                                        })
+                            })
+                        })
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        let owner_initial_injection = owner_key
+            .as_deref()
+            .map(|k| crate::initial_prompts::format_injection(&ctx, &disposable_cfg, k))
+            .filter(|s| !s.is_empty());
+
+        let (migrated_cards, owner_has_card, leak_patterns) = {
             let store = crate::memory::open_store(&ctx, &disposable_cfg)?;
             let migrated_cards = store
                 .admin()
@@ -983,8 +1026,6 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
                 .map_err(|e| format!("failed to count migrated cards: {e}"))?
                 .len();
 
-            let owner_key = crate::config::owner_id(&disposable_cfg)
-                .map(|id| format!("private:{}", id.as_i64()));
             let owner_has_card = match owner_key.as_deref() {
                 Some(owner_priv_key) => store
                     .admin()
@@ -998,8 +1039,11 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
             let group_turns_ref: Vec<&HistoryTurn> =
                 selected_turns.iter().filter(|t| !t.is_private).collect();
             let leak_patterns = collect_private_only_leaks(&store, &group_turns_ref)?;
-            (migrated_cards, owner_key, owner_has_card, leak_patterns)
+            (migrated_cards, owner_has_card, leak_patterns)
         };
+
+        let mut owner_turn_ran = false;
+        let mut owner_initial_seen = !source_has_owner_initial && owner_initial_injection.is_none();
 
         let limit = crate::prompt::role_inject_limit(&disposable_cfg);
         let expected_core = format!(
@@ -1134,6 +1178,12 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
                 unexpected_deferrals += 1;
             }
 
+            let is_owner_turn =
+                turn.is_private && owner_key.as_deref() == Some(turn.conv.as_str());
+            if is_owner_turn {
+                owner_turn_ran = true;
+            }
+
             let captured = servers.captured_since(req_start);
             if captured.is_empty() {
                 identity_drops += 1;
@@ -1147,12 +1197,18 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
                     if !has_core && !has_compact {
                         turn_identity_ok = false;
                     }
-                    if turn.is_private
+                    if is_owner_turn
                         && owner_has_card
-                        && owner_key.as_deref() == Some(turn.conv.as_str())
                         && !req_text.contains("【对管理员的印象】")
                     {
                         turn_identity_ok = false;
+                    }
+                    if is_owner_turn {
+                        if let Some(expected_init) = owner_initial_injection.as_deref() {
+                            if req_text.contains(expected_init) {
+                                owner_initial_seen = true;
+                            }
+                        }
                     }
                     if !turn.is_private {
                         for leak in &leak_patterns {
@@ -1190,9 +1246,14 @@ pub fn run_shadow(opts: &ShadowOptions) -> Result<ShadowRunReport, String> {
             }
         }
 
+        if owner_turn_ran && !owner_initial_seen {
+            identity_drops += 1;
+        }
+
+        tokio::time::sleep(Duration::from_millis(75)).await;
         let qq_sends = servers.qq_sends.load(Ordering::SeqCst);
         servers.stop.store(true, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(75)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
 
         let report = ShadowRunReport {
             ok: false,
@@ -1634,6 +1695,10 @@ mod tests {
         assert_eq!(report.identity_drops, 0);
         assert_eq!(report.unexpected_deferrals, 0);
         assert_eq!(report.duplicate_recalls_per_gen, 0);
+        assert!(
+            report.max_recalled_items_seen >= 1,
+            "expected persisted wake_briefing recall hits"
+        );
         assert!(report.max_recalled_items_seen <= 5);
         assert!(report.strict_recall_gain_over_legacy);
         assert!(report.new_hit_turns > report.legacy_hit_turns);
@@ -1674,6 +1739,47 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.turns_replayed, 10);
         assert!(report.failures.iter().any(|f| f.contains("minTurns")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shadow_eval_stages_initial_prompts_for_owner_relationship_layer() {
+        let root = temp_fixture_dir("initial-prompts");
+        fs::write(
+            root.join("config/config.json"),
+            json!({"ownerQQ": 8808, "allow": {"groups": [420042], "private": [8808]}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("data/initial-prompts.json"),
+            json!({
+                "private:8808": {
+                    "text": "管理员是长期测试伙伴",
+                    "createdAt": 1,
+                    "updatedAt": 1
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let history = root.join("history.jsonl");
+        write_synthetic_history(&history, 2, 0);
+
+        let report = run_shadow(&ShadowOptions {
+            runtime_root: root.clone(),
+            history_path: history,
+            persona_path: None,
+            thresholds_path: None,
+            turns: 2,
+            private_target: 2,
+            group_target: 0,
+            spot_check_out: None,
+        })
+        .unwrap();
+
+        assert_eq!(report.migrated_cards, 0);
+        assert_eq!(report.qq_sends, 0);
+        assert_eq!(report.identity_drops, 0);
         let _ = fs::remove_dir_all(&root);
     }
 }
