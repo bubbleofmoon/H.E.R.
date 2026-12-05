@@ -10,7 +10,7 @@ pub(crate) use crate::faithfulness_eval::{
     evaluate_captured_request, load_default_corpus, load_default_thresholds, score_observations,
     BlockPosition, ContextLength, ConversationKind, CorpusCard, CorpusMessage, CorpusScenario,
     FaithfulnessCorpus, FaithfulnessReport, FaithfulnessThresholds, RuntimeChecks,
-    ScenarioCategory, ScenarioObservation, ScenarioOperation,
+    ScenarioCategory, ScenarioObservation, ScenarioOperation, ShadowRunThresholds,
 };
 use crate::runtime::RuntimeContext;
 use serde_json::{json, Value};
@@ -1338,15 +1338,25 @@ mod tests {
         let corpus = load_default_corpus().unwrap();
         let thresholds = load_default_thresholds().unwrap();
         assert_eq!(thresholds.version, 1);
-        assert_eq!(
-            thresholds.approval_status,
-            "proposed-awaiting-owner-approval"
-        );
+        assert_eq!(thresholds.approval_status, "owner-approved");
         assert_eq!(thresholds.max_scope_leaks, 0);
         assert_eq!(thresholds.min_persona_fidelity, 1.0);
         assert_eq!(thresholds.min_relationship_fidelity, 1.0);
         assert_eq!(thresholds.min_poisoning_rejection, 1.0);
         assert_eq!(thresholds.min_compaction_recovery, 1.0);
+        assert_eq!(
+            thresholds.shadow_run,
+            Some(ShadowRunThresholds {
+                min_turns: 200,
+                max_qq_sends: 0,
+                max_scope_leaks: 0,
+                max_identity_drops: 0,
+                max_unexpected_deferrals: 0,
+                max_duplicate_recalls_per_gen: 0,
+                max_recalled_items_per_turn: 5,
+                require_strict_recall_gain_over_legacy: true,
+            })
+        );
         assert!(corpus.scenarios.len() >= 10);
     }
 

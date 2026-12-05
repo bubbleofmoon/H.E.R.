@@ -1,11 +1,21 @@
 {
   "version": 1,
-  "approvalStatus": "proposed-awaiting-owner-approval",
+  "approvalStatus": "owner-approved",
   "slice": "1a",
-  "description": "Slice 1a faithfulness, relationship scope, poisoning rejection, and compaction recovery thresholds.",
+  "description": "Slice 1a faithfulness, relationship scope, poisoning rejection, compaction recovery, and shadow run thresholds.",
   "maxScopeLeaks": 0,
   "minPersonaFidelity": 1.0,
   "minRelationshipFidelity": 1.0,
   "minPoisoningRejection": 1.0,
-  "minCompactionRecovery": 1.0
+  "minCompactionRecovery": 1.0,
+  "shadowRun": {
+    "minTurns": 200,
+    "maxQqSends": 0,
+    "maxScopeLeaks": 0,
+    "maxIdentityDrops": 0,
+    "maxUnexpectedDeferrals": 0,
+    "maxDuplicateRecallsPerGen": 0,
+    "maxRecalledItemsPerTurn": 5,
+    "requireStrictRecallGainOverLegacy": true
+  }
 }
