@@ -7613,6 +7613,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[tokio::test]
+    async fn offline_inbound_ingress_applies_persona_wake_names_and_clears_drop_names_on_switch() {
+        let (root, mut hub) = queued_hub("offline-wake-names").await;
+        hub.ready.clear();
+        let mut cfg = hub.context.load_config().unwrap();
+        cfg["socialV2"]["wake"]["preSleepWaitEnabled"] = json!(false);
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        let open = &crate::persona::open_authority;
+        let p1 = crate::persona::create(
+            &hub.context,
+            &json!({"name": "小鲸鱼", "core": "核心一。", "names": ["小鲸鱼", "共享名"]}),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&hub.context, &json!({"id": p1, "version": 1}), open).unwrap();
+        let p2 = crate::persona::create(
+            &hub.context,
+            &json!({"name": "新鲸鱼", "core": "核心二。", "names": ["新鲸鱼", "共享名"]}),
+            open,
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        crate::persona::approve(&hub.context, &json!({"id": p2, "version": 1}), open).unwrap();
+        crate::persona::assign(&hub.context, &json!({"default": p1}), open).unwrap();
+
+        let make_group_msg = |msg_id: i64, text: &str| -> (crate::Event, String) {
+            let frame = json!({
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 420042,
+                "user_id": 1001,
+                "message_id": msg_id,
+                "message": [{"type": "text", "data": {"text": text}}]
+            });
+            let raw = frame.to_string();
+            let ev: crate::Event = serde_json::from_value(frame).unwrap();
+            (ev, raw)
+        };
+
+        let (ev, raw) = make_group_msg(31001, "无关话题");
+        hub.handle(&ev, &raw, false, 9001, "bot", &HashMap::new()).await.unwrap();
+        assert_eq!(hub.drivers["group:420042"].sched.pending_wake_reason, None);
+
+        let (ev, raw) = make_group_msg(31002, "小鲸鱼你好");
+        hub.handle(&ev, &raw, false, 9001, "bot", &HashMap::new()).await.unwrap();
+        assert_eq!(
+            hub.drivers["group:420042"].sched.pending_wake_reason.as_deref(),
+            Some("keyword:小鲸鱼")
+        );
+
+        let (ev, raw) = make_group_msg(31003, "共享名在吗");
+        hub.handle(&ev, &raw, false, 9001, "bot", &HashMap::new()).await.unwrap();
+        assert_eq!(
+            crate::persona::wake_names_parse_count(&hub.context),
+            1,
+            "repeated inbound messages must reuse cached personas.json parse"
+        );
+
+        // Dropping 共享名 suppresses it under p1.
+        let (status, _) = console::admin_request(
+            &hub.context,
+            "POST",
+            "/api/socialV2/wake-config",
+            Some(&json!({"key": "group:420042", "config": {"mode": "diving", "infinite": true, "triggers": {"atMention": true, "dropNames": ["共享名"]}}})),
+        );
+        assert_eq!(status, 200);
+        let (ev, raw) = make_group_msg(31004, "共享名还在吗");
+        hub.handle(&ev, &raw, false, 9001, "bot", &HashMap::new()).await.unwrap();
+
+        // Switching to p2 clears dropNames so 共享名 wakes again.
+        crate::persona::assign(
+            &hub.context,
+            &json!({"conversation": "group:420042", "persona": p2}),
+            open,
+        )
+        .unwrap();
+        let (ev, raw) = make_group_msg(31005, "共享名换人设后还在吗");
+        hub.handle(&ev, &raw, false, 9001, "bot", &HashMap::new()).await.unwrap();
+
+        let decisions: Vec<(bool, String)> = std::fs::read_to_string(root.join("data/logs/rbridge-live.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v["key"] == "group:420042" && v.get("shouldWake").is_some())
+            .map(|v| {
+                (
+                    v["shouldWake"] == json!(true),
+                    v["reason"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            decisions,
+            vec![
+                (false, "no-trigger".to_string()),
+                (true, "keyword:小鲸鱼".to_string()),
+                (true, "keyword:共享名".to_string()),
+                (false, "no-trigger".to_string()),
+                (true, "keyword:共享名".to_string()),
+            ]
+        );
+
+        for active in hub.active.values() {
+            active.task.abort();
+        }
+        drop(hub);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     mod ticket24_base { include!("reserved2_ticket24_base_tests.rs"); }
     mod ticket24 { include!("reserved2_ticket24_tests.rs"); }
 }
