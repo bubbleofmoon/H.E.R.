@@ -341,6 +341,45 @@ fn is_reserved2_mode(context: &runtime::RuntimeContext) -> bool {
     social_state::mode_checked(context) == Ok(crate::config::Mode::Reserved2)
 }
 
+fn mute_group_admitted(context: &runtime::RuntimeContext, cfg: &Value, key: &str) -> bool {
+    match social_state::mode_checked(context) {
+        Ok(crate::config::Mode::Reserved2) => social_state::inbound_admitted(cfg, key),
+        Ok(mode) => crate::chat::allowed_in_mode(cfg, mode, key),
+        Err(_) => false,
+    }
+}
+
+fn connect_mute_refresh(
+    context: &runtime::RuntimeContext,
+    http_base: &str,
+    http_token: &str,
+    self_id: i64,
+) {
+    let (Ok(now_cfg), Ok(mode)) = (context.load_config(), social_state::mode_checked(context)) else {
+        return;
+    };
+    match crate::chat::admitted_group_ids_or_all(&now_cfg, mode) {
+        Some(ids) => {
+            let groups: Vec<(i64, Option<i64>)> = ids.into_iter().map(|g| (g, None)).collect();
+            group_mute::spawn_refresh(
+                context.clone(),
+                http_base.to_string(),
+                http_token.to_string(),
+                self_id,
+                groups,
+            );
+        }
+        None => {
+            group_mute::spawn_connect_refresh_all(
+                context.clone(),
+                http_base.to_string(),
+                http_token.to_string(),
+                self_id,
+            );
+        }
+    }
+}
+
 /// #192 (F3): events refused while the configuration cannot be read (outside reserved2, which holds them) go to the
 /// run record at most once a minute, also across a recovery, with the number refused since the previous record.
 #[derive(Default)]
@@ -1474,7 +1513,7 @@ pub(crate) async fn run(
                     if !replayed && self_id > 0 {
                         if let Some((gid, operator)) = group_mute::whole_group_notice(&text) {
                             if runtime_context.load_config().is_ok_and(|now_cfg| {
-                                social_state::inbound_admitted(&now_cfg, &format!("group:{gid}"))
+                                mute_group_admitted(runtime_context, &now_cfg, &format!("group:{gid}"))
                             }) {
                                 let (context, key) =
                                     (runtime_context.clone(), format!("group:{gid}"));
@@ -1519,22 +1558,7 @@ pub(crate) async fn run(
                 };
                 if me > 0 {
                     mute_refresh_armed = true;
-                    let admitted = runtime_context
-                        .load_config()
-                        .map(|now_cfg| social_state::admitted_ids(&now_cfg, "group"))
-                        .unwrap_or_default();
-                    let groups: Vec<(i64, Option<i64>)> = admitted
-                        .iter()
-                        .filter_map(|g| g.parse().ok())
-                        .map(|g| (g, None))
-                        .collect();
-                    group_mute::spawn_refresh(
-                        runtime_context.clone(),
-                        http_base.clone(),
-                        http_token.clone(),
-                        me,
-                        groups,
-                    );
+                    connect_mute_refresh(runtime_context, &http_base, &http_token, me);
                 }
             }
 
@@ -1662,7 +1686,7 @@ pub(crate) async fn run(
                     if me > 0
                         && ev.user_id == Some(me)
                         && runtime_context.load_config().is_ok_and(|now_cfg| {
-                            social_state::inbound_admitted(&now_cfg, &format!("group:{gid}"))
+                            mute_group_admitted(runtime_context, &now_cfg, &format!("group:{gid}"))
                         })
                     {
                         let operator = ev
@@ -3132,5 +3156,71 @@ mod tests {
             decide(&poke_ev(Some(111), Some(7004), Some(7004)), "", false, "", &cards, &tr_json, false),
             (true, "poke".into())
         );
+    }
+
+    #[test]
+    fn t113_mute_admission_supports_chat_allow_all_when_empty_and_preserves_reserved2() {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-113-live-admit-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "consoleToken": "fixture-token-113-live",
+            "allow": {"groups": []},
+            "deny": {"groups": [999]},
+            "allowAllWhenEmpty": true
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+
+        // Chat mode with empty allow.groups + allowAllWhenEmpty: true admits non-denied groups.
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
+        let context = runtime::RuntimeContext::from_root(&root).unwrap();
+        assert!(mute_group_admitted(&context, &cfg, "group:420042"));
+        assert!(!mute_group_admitted(&context, &cfg, "group:999"));
+        assert_eq!(
+            crate::chat::admitted_group_ids_or_all(&cfg, crate::config::Mode::Chat),
+            None,
+            "chat mode with empty allow.groups + allowAllWhenEmpty uses gateway discovery"
+        );
+
+        // Chat mode with explicit allow.groups ignores allowAllWhenEmpty.
+        let listed_cfg = json!({
+            "consoleToken": "fixture-token-113-live",
+            "allow": {"groups": [420042]},
+            "deny": {"groups": [999]},
+            "allowAllWhenEmpty": true
+        });
+        assert!(mute_group_admitted(&context, &listed_cfg, "group:420042"));
+        assert!(!mute_group_admitted(&context, &listed_cfg, "group:420043"));
+        assert_eq!(
+            crate::chat::admitted_group_ids_or_all(&listed_cfg, crate::config::Mode::Chat),
+            Some(vec![420042])
+        );
+
+        // Reserved2 preserves intentional non-use of allowAllWhenEmpty.
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        assert!(!mute_group_admitted(&context, &cfg, "group:420042"));
+        assert_eq!(
+            crate::chat::admitted_group_ids_or_all(&cfg, crate::config::Mode::Reserved2),
+            Some(Vec::new())
+        );
+
+        // Closed-agent admits no group mutes.
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"closed-agent"}"#).unwrap();
+        assert!(!mute_group_admitted(&context, &cfg, "group:420042"));
+        assert_eq!(
+            crate::chat::admitted_group_ids_or_all(&cfg, crate::config::Mode::ClosedAgent),
+            Some(Vec::new())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

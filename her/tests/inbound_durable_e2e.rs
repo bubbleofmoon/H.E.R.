@@ -116,6 +116,8 @@ enum Step {
     Frame(Value),
     /// Make the fake `get_group_info` answer this `group_all_shut` from now on.
     AllShut(i64),
+    /// Make the fake `get_group_member_info` answer this `shut_up_timestamp` from now on.
+    ShutUp(i64),
     /// Wait (in the script) until the fixture group's mute entry satisfies this check.
     AwaitMute(fn(&Value) -> bool),
     /// Wait until the fake OneBot has received at least `count` requests on `path`.
@@ -159,11 +161,14 @@ struct FakeGateway {
     sends: Vec<(String, Value)>,
     slow_history: Arc<SlowHistory>,
     send_retcode: Option<i64>,
+    send_muted: bool,
     held_send: Option<Arc<SlowHistory>>,
     /// `get_group_member_info` answers this `shut_up_timestamp` (seconds) for her own id when set.
     shut_up_timestamp: Option<i64>,
     /// `get_group_info` answers this `group_all_shut` when set.
     group_all_shut: Option<i64>,
+    /// `get_group_list` answers `[GROUP_ID]` when true.
+    group_list: bool,
     /// Her role in the fixture group (default `member`).
     self_role: Option<&'static str>,
 }
@@ -293,6 +298,9 @@ fn serve_ws(
                 }
                 Step::AllShut(value) => {
                     gateway.lock().expect("gateway state").group_all_shut = Some(value)
+                }
+                Step::ShutUp(value) => {
+                    gateway.lock().expect("gateway state").shut_up_timestamp = Some(value)
                 }
                 Step::AwaitMute(check) => {
                     let reached = wait_for(Duration::from_secs(20), || {
@@ -461,6 +469,12 @@ fn serve_onebot(listener: TcpListener, gateway: Arc<Mutex<FakeGateway>>) {
                     );
                 }
             }
+        } else if path == "/get_group_list" && gateway.lock().unwrap().group_list {
+            write_http_json(
+                &mut stream,
+                "200 OK",
+                &json!({"status":"ok","retcode":0,"data":[{"group_id": GROUP_ID, "group_name": "fixture"}]}),
+            );
         } else if path == "/get_group_member_info"
             && gateway.lock().unwrap().shut_up_timestamp.is_some()
         {
@@ -484,6 +498,20 @@ fn serve_onebot(listener: TcpListener, gateway: Arc<Mutex<FakeGateway>>) {
                 "200 OK",
                 &json!({"status":"ok","retcode":0,"data":{
                 "group_id": GROUP_ID, "group_all_shut": value}}),
+            );
+        } else if path == "/get_group_member_list" {
+            write_http_json(
+                &mut stream,
+                "200 OK",
+                &json!({"status":"ok","retcode":0,"data":[{"user_id": 1001, "nickname": "tester"}, {"user_id": SELF_ID, "nickname": "bot"}]}),
+            );
+        } else if (path == "/send_group_msg" || path == "/group_poke")
+            && gateway.lock().unwrap().send_muted
+        {
+            write_http_json(
+                &mut stream,
+                "200 OK",
+                &json!({"status":"failed","retcode":100,"message":"sendMsg failed: result=120","wording":"fixture muted","data":null}),
             );
         } else if path.contains("send") && gateway.lock().unwrap().send_retcode.is_some() {
             let code = gateway.lock().unwrap().send_retcode.unwrap();

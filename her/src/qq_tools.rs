@@ -375,6 +375,41 @@ impl From<String> for ApiFailure {
     fn from(message: String) -> Self { Self { message, delivery_unknown: false } }
 }
 
+fn is_mute_send_response(body: &Value) -> bool {
+    body.get("muted") == Some(&Value::Bool(true))
+        || body.get("error").and_then(Value::as_str).is_some_and(|e| {
+            crate::onebot::is_mute_refusal(e)
+                || e.contains("muted until")
+                || e.contains("muted end unknown")
+        })
+}
+
+fn format_burst_send_progress(message: String, parsed: Option<&Value>) -> String {
+    let Some(body) = parsed else { return message };
+    let sent = body.get("sent").and_then(Value::as_u64);
+    let pending = body.get("pending").and_then(Value::as_array);
+    let (Some(sent), Some(pending)) = (sent, pending) else {
+        return message;
+    };
+    if sent == 0 && pending.is_empty() {
+        return message;
+    }
+    let pending_indices: Vec<String> = pending
+        .iter()
+        .filter_map(|v| v.as_u64().map(|n| n.to_string()))
+        .collect();
+    let pending_detail = if pending_indices.is_empty() {
+        format!("未发 {} 条", pending.len())
+    } else {
+        format!("未发 {} 条（待发索引：[{}]）", pending.len(), pending_indices.join(", "))
+    };
+    if message.contains(&format!("已发 {sent} 条")) {
+        format!("{message}（{pending_detail}）")
+    } else {
+        format!("{message}（已发 {sent} 条，{pending_detail}）")
+    }
+}
+
 impl Api<'_> {
     /// JS `agentApi` / `agentApiLongPoll`: Ok(parsed body, `null` when it is not JSON), Err(message).
     fn call(&self, call: ApiCall) -> Result<Value, String> {
@@ -387,16 +422,25 @@ impl Api<'_> {
         // Only a parsed refusal or complete outbox progress proves non-delivery. A lost,
         // malformed or truncated response cannot give the model permission to send again.
         let progress = parsed.as_ref().and_then(|b| b["unknown"].as_array());
+        let is_mute = send && parsed.as_ref().is_some_and(is_mute_send_response);
         let unknown = send && (progress.is_some_and(|items| !items.is_empty())
-            || (progress.is_some() && parsed.as_ref().is_some_and(|b|
+            || (!is_mute && progress.is_some() && parsed.as_ref().is_some_and(|b|
                 b["sent"].as_u64().unwrap_or(0) > 0 && b["pending"].as_array().is_some_and(|p| !p.is_empty())))
             || (progress.is_none() && (parsed.is_none() || reply.status == 408 || reply.status >= 500)));
         if !(200..300).contains(&reply.status) {
-            return Err(ApiFailure { message: error_text(parsed.as_ref().and_then(|b| b.get("error")), &format!("桥接 API HTTP {}", reply.status)), delivery_unknown: unknown });
+            let mut message = error_text(parsed.as_ref().and_then(|b| b.get("error")), &format!("桥接 API HTTP {}", reply.status));
+            if is_mute && !unknown {
+                message = format_burst_send_progress(message, parsed.as_ref());
+            }
+            return Err(ApiFailure { message, delivery_unknown: unknown });
         }
         if let Some(body) = &parsed {
             if body.get("ok") == Some(&Value::Bool(false)) {
-                return Err(ApiFailure { message: error_text(body.get("error"), "桥接接口返回 ok:false，未附说明"), delivery_unknown: unknown });
+                let mut message = error_text(body.get("error"), "桥接接口返回 ok:false，未附说明");
+                if is_mute && !unknown {
+                    message = format_burst_send_progress(message, parsed.as_ref());
+                }
+                return Err(ApiFailure { message, delivery_unknown: unknown });
             }
         }
         if send && parsed.as_ref().is_none_or(|b| b["ok"] != true) {
@@ -1737,5 +1781,163 @@ mod tests {
         assert!(outcome.is_error);
         let err_text = outcome.content[0]["text"].as_str().unwrap();
         assert!(!err_text.contains("SECRET"), "result Err(e) leaked stripped term: {err_text}");
+    }
+
+    #[test]
+    fn t113_mid_burst_mute_returns_definite_refusal_with_sent_and_pending() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = json!({
+            "ok": false,
+            "muted": true,
+            "batchId": "b-113",
+            "total": 3,
+            "sent": 1,
+            "failed": 2,
+            "unknown": [],
+            "pending": [1, 2],
+            "notCommitted": [1],
+            "cancelled": [2],
+            "superseded": [],
+            "error": "发送失败（已发 1 条）：OneBot 网关退回并拒绝了此次发信请求（被禁言 result=120）；当前群内正处于禁言状态且解禁时间未明（muted end unknown）"
+        })
+        .to_string();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                write!(
+                    stream,
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-113-burst-")),
+        );
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({
+                "consoleToken": "tok-113-burst",
+                "socialV2": {"tools": {"sendBurst": true, "sendMessage": true}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+
+        let context = RuntimeContext::from_root(&root).unwrap().with_console_port(port);
+        for (tool, args) in [
+            ("qq_send_burst", json!({"groupId": "70001", "token": "t", "messages": ["a", "b", "c"]})),
+            ("qq_send_message", json!({"key": "group:70001", "token": "t", "messages": ["a", "b", "c"]})),
+        ] {
+            let outcome = call_tool(tool, &args, &context);
+            assert!(outcome.is_error, "{tool} must report error");
+            assert!(
+                !outcome.delivery_unknown,
+                "{tool} mid-burst mute refusal must not report delivery_unknown=true"
+            );
+            let text = outcome.content[0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("已发 1") && text.contains("未发 2"),
+                "{tool} must report sent and pending counts accurately: {text}"
+            );
+            assert!(
+                text.contains("禁言"),
+                "{tool} must report mute refusal: {text}"
+            );
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn t113_poke_first_refusal_returns_definite_refusal() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = json!({
+            "ok": false,
+            "error": "拍一拍失败：当前群内正处于禁言状态且解禁时间未明（muted end unknown），消息没有发出，也不会重发。禁言结束前不要再在这个群发消息。[END_TURN]"
+        })
+        .to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            write!(
+                stream,
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-113-poke-")),
+        );
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for dir in ["config", "data", "resources", "user/dsh"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            json!({
+                "consoleToken": "tok-113-poke",
+                "socialV2": {"tools": {"sendPoke": true}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+
+        let context = RuntimeContext::from_root(&root).unwrap().with_console_port(port);
+        let outcome = call_tool(
+            "qq_send_poke",
+            &json!({"key": "group:70001", "token": "t", "targetUserId": "822"}),
+            &context,
+        );
+        server.join().unwrap();
+        assert!(outcome.is_error);
+        assert!(
+            !outcome.delivery_unknown,
+            "qq_send_poke mute refusal must not report delivery_unknown"
+        );
+        let text = outcome.content[0]["text"].as_str().unwrap();
+        assert!(text.contains("禁言") && text.contains("END_TURN"), "{text}");
     }
 }

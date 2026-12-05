@@ -367,3 +367,211 @@ fn a_ban_inside_the_batch_window_cancels_the_armed_wake() {
         "no wake was dispatched: {wakes}"
     );
 }
+
+#[test]
+fn t113_chat_mode_allow_all_when_empty_learns_mute_on_connect_refresh_and_notices() {
+    let root = TempRoot::new("t113-chat-allowall-mute");
+    let until_s = now_seconds() + 600;
+    let ws_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake gateway WebSocket");
+    let ws_url = format!(
+        "ws://127.0.0.1:{}",
+        ws_listener.local_addr().expect("ws address").port()
+    );
+    let onebot_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake OneBot HTTP");
+    let onebot_url = format!(
+        "http://127.0.0.1:{}",
+        onebot_listener.local_addr().expect("http address").port()
+    );
+    write_fixture(root.path(), &ws_url, &onebot_url, Some(OWNER_ID));
+    // Override mode to chat and set allow.groups = [] with allowAllWhenEmpty: true.
+    fs::write(root.path().join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
+    let mut cfg: Value =
+        serde_json::from_slice(&fs::read(root.path().join("config/config.json")).unwrap()).unwrap();
+    cfg["allow"] = json!({"groups": [], "private": []});
+    cfg["allowAllWhenEmpty"] = json!(true);
+    fs::write(root.path().join("config/config.json"), cfg.to_string()).unwrap();
+
+    let gateway = Arc::new(Mutex::new(FakeGateway {
+        shut_up_timestamp: Some(until_s),
+        group_all_shut: Some(0),
+        group_list: true,
+        ..FakeGateway::default()
+    }));
+    let scripts = vec![vec![
+        Step::Frame(heartbeat_frame()),
+        Step::AwaitMute(|entry| entry["personalUntil"].as_i64().unwrap_or(0) > 0),
+        Step::ShutUp(0),
+        Step::Frame(ban_frame(SELF_ID, "lift_ban", 0)),
+        Step::AwaitMute(|entry| entry["personalUntil"] == json!(0)),
+        Step::AllShut(-1),
+        Step::Frame(ban_frame(0, "ban", 0)),
+        Step::AwaitMute(|entry| entry["wholeGroup"] == json!(true)),
+        Step::AllShut(0),
+        Step::Frame(ban_frame(0, "lift_ban", 0)),
+        Step::AwaitMute(|entry| entry["wholeGroup"] == json!(false)),
+        Step::ShutUp(until_s),
+        Step::Frame(ban_frame(SELF_ID, "ban", 600)),
+        Step::AwaitMute(|entry| {
+            entry["personalUntil"].as_i64().unwrap_or(0) > 0 && entry["rev"] == json!(3)
+        }),
+        Step::Wait(60_000),
+    ]];
+    {
+        let gateway = gateway.clone();
+        let root_path = root.path().to_path_buf();
+        thread::spawn(move || serve_ws(ws_listener, scripts, gateway, root_path));
+    }
+    {
+        let gateway = gateway.clone();
+        thread::spawn(move || serve_onebot(onebot_listener, gateway));
+    }
+    let (console, console_port) =
+        crate::support::ports::start_console(Duration::from_secs(20), |port| {
+            spawn_console(root.path(), port)
+        });
+    let console = crate::support::ports::OwnedChild(console);
+    let child = spawn_candidate(root.path(), console_port);
+    let harness = Harness {
+        child,
+        console,
+        console_port,
+        gateway,
+        root: root.path().to_path_buf(),
+    };
+
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            let entry = mute_entry(root.path());
+            entry["rev"] == json!(3) && entry["personalUntil"].as_i64().unwrap_or(0) > 0
+        }),
+        "chat mode with allowAllWhenEmpty did not process connect refresh + ban/whole-group notices: {}",
+        mute_entry(root.path())
+    );
+    assert!(
+        wait_for(Duration::from_secs(30), || {
+            owner_texts(&harness, "禁言").len() >= 3
+        }),
+        "expected owner notices for connect refresh, whole-group, and self-ban episodes: {:?}",
+        owner_texts(&harness, "禁言")
+    );
+}
+
+#[test]
+fn t113_armed_wake_cancels_on_poke_first_refusal() {
+    let root = TempRoot::new("t113-armed-poke-mute");
+    let ws_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake gateway WebSocket");
+    let ws_url = format!(
+        "ws://127.0.0.1:{}",
+        ws_listener.local_addr().expect("ws address").port()
+    );
+    let onebot_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake OneBot HTTP");
+    let onebot_url = format!(
+        "http://127.0.0.1:{}",
+        onebot_listener.local_addr().expect("http address").port()
+    );
+    write_fixture(root.path(), &ws_url, &onebot_url, Some(OWNER_ID));
+    // Widen batchWindowMs so we have ample time to trigger poke first-refusal while the wake is armed.
+    let mut cfg: Value =
+        serde_json::from_slice(&fs::read(root.path().join("config/config.json")).unwrap()).unwrap();
+    cfg["socialV2"]["wake"]["batchWindowMs"] = json!(4000);
+    cfg["socialV2"]["tools"]["sendPoke"] = json!(true);
+    fs::write(root.path().join("config/config.json"), cfg.to_string()).unwrap();
+
+    let agent_token = "t113-armed-poke-token-abcdefghij";
+    fs::write(
+        root.path().join("data/social-v2.json"),
+        json!({
+            "conversations": {
+                "group:420042": {
+                    "agentToken": agent_token,
+                    "unread": [],
+                    "recentMessages": [],
+                    "wakeConfig": {"triggers": {"atMention": true}}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let gateway = Arc::new(Mutex::new(FakeGateway {
+        send_muted: true,
+        ..FakeGateway::default()
+    }));
+    let scripts = vec![vec![
+        Step::Ordinary {
+            message_id: 7901,
+            text: "armed before poke refusal",
+        },
+        Step::Wait(60_000),
+    ]];
+    {
+        let gateway = gateway.clone();
+        let root_path = root.path().to_path_buf();
+        thread::spawn(move || serve_ws(ws_listener, scripts, gateway, root_path));
+    }
+    {
+        let gateway = gateway.clone();
+        thread::spawn(move || serve_onebot(onebot_listener, gateway));
+    }
+    let (console, console_port) =
+        crate::support::ports::start_console(Duration::from_secs(20), |port| {
+            spawn_console(root.path(), port)
+        });
+    let console = crate::support::ports::OwnedChild(console);
+    let child = spawn_candidate(root.path(), console_port);
+    let _harness = Harness {
+        child,
+        console,
+        console_port,
+        gateway,
+        root: root.path().to_path_buf(),
+    };
+
+    // Wait until the ordinary first-contact message has armed a wake inside the batch window.
+    assert!(
+        wait_for(Duration::from_secs(20), || {
+            decisions(root.path())
+                .iter()
+                .any(|d| d["shouldWake"] == json!(true))
+        }),
+        "ordinary message never armed a wake"
+    );
+
+    // Trigger a poke first-refusal (result=120) against the console while the wake is armed.
+    let poke_body = json!({"key": "group:420042", "targetUserId": "1001"}).to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", console_port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let req = format!(
+        "POST /api/socialV2/send-poke HTTP/1.1\r\nHost: 127.0.0.1:{console_port}\r\nContent-Type: application/json\r\nx-console-token: {CONSOLE_TOKEN}\r\nx-agent-token: {agent_token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{poke_body}",
+        poke_body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let resp_text = String::from_utf8_lossy(&raw);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 403") && resp_text.contains("禁言"),
+        "poke first refusal must return 403 mute refusal: {resp_text}"
+    );
+
+    // When the batch window fires, the armed wake must be skipped because the poke taught the mute.
+    assert!(
+        wait_for(Duration::from_secs(20), || {
+            fs::read_to_string(root.path().join("candidate-out.log"))
+                .unwrap_or_default()
+                .contains("唤醒调度已自动跳过")
+        }),
+        "armed wake was not skipped after poke first refusal"
+    );
+    let wakes = fs::read_to_string(root.path().join("data/logs/rbridge-live-wakes.jsonl"))
+        .unwrap_or_default();
+    assert!(
+        !wakes
+            .lines()
+            .any(|line| line.contains("\"key\":\"group:420042\"")),
+        "no wake was dispatched after poke taught mute: {wakes}"
+    );
+}

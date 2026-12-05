@@ -55,7 +55,7 @@ fn id_list(value: Option<&Value>) -> Vec<String> {
 
 /// The two alias spellings of the allow/deny lists, in JS precedence (`private ?? privates`,
 /// `groups ?? group`).
-fn policy_list(cfg: &Value, root: &str, kind: &str) -> Vec<String> {
+pub(crate) fn policy_list(cfg: &Value, root: &str, kind: &str) -> Vec<String> {
     let table = cfg.get(root);
     let pick = |first: &str, second: &str| -> Vec<String> {
         let v = table.and_then(|t| t.get(first)).filter(|v| !v.is_null()).or_else(|| table.and_then(|t| t.get(second)));
@@ -106,6 +106,36 @@ pub fn allowed_in_mode(cfg: &Value, mode: crate::config::Mode, key: &str) -> boo
         is_owner_key(cfg, key)
     } else {
         allowed_key(cfg, key)
+    }
+}
+
+/// Admitted numeric group IDs for `mode` when statically listed (`Some(ids)`), or `None` when
+/// `chat` mode uses `allowAllWhenEmpty` with an empty allow list (requiring gateway discovery).
+pub(crate) fn admitted_group_ids_or_all(cfg: &Value, mode: crate::config::Mode) -> Option<Vec<i64>> {
+    match mode {
+        crate::config::Mode::ClosedAgent => Some(Vec::new()),
+        crate::config::Mode::Reserved2 => Some(
+            crate::social_state::admitted_ids(cfg, "group")
+                .into_iter()
+                .filter_map(|id| id.parse::<i64>().ok())
+                .collect(),
+        ),
+        crate::config::Mode::Chat => {
+            let allow = policy_list(cfg, "allow", "group");
+            if !allow.is_empty() {
+                Some(
+                    allow
+                        .into_iter()
+                        .filter(|id| allowed_in_mode(cfg, mode, &format!("group:{id}")))
+                        .filter_map(|id| id.parse::<i64>().ok())
+                        .collect(),
+                )
+            } else if cfg.get("allowAllWhenEmpty").and_then(Value::as_bool) == Some(true) {
+                None
+            } else {
+                Some(Vec::new())
+            }
+        }
     }
 }
 
@@ -1362,6 +1392,9 @@ fn stale_job(context: &RuntimeContext, cfg: &Value, key: &str, job: &Job) -> Opt
         || !allowed_in_mode(cfg, job.mode, key)
     {
         return Some("");
+    }
+    if key.starts_with("group:") && crate::group_mute::active(context, key).is_some() {
+        return Some("群聊当前处于禁言状态，丢弃排队的指令");
     }
     // Fail closed: a job whose epoch cannot be proven current (not read at dispatch, or not
     // readable now) is dropped like a stale one.
@@ -2972,5 +3005,51 @@ mod tests {
             prompts[0]
         );
         assert!(activity.contains("[语音]") && !activity.contains("我想死"), "activity log leaked transcript: {activity}");
+    }
+
+    #[test]
+    fn t113_armed_chat_job_is_dropped_when_group_becomes_muted() {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-113-chat-mute-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("config/config.json"),
+            r#"{"consoleToken":"fixture-token-113-chat","allow":{"groups":[420042]}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
+        std::fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let cfg = context.load_config().unwrap();
+        let key = "group:420042";
+        let job = Job {
+            prompt: Prompt::default(),
+            media: Vec::new(),
+            ack: None,
+            inbound: Vec::new(),
+            mode: crate::config::Mode::Chat,
+            owner: false,
+            resets: crate::turn_ledger::reset_count(&context, key).ok(),
+            mode_stamp: crate::social_state::mode_stamp(&context).ok(),
+            admission_retries: 0,
+        };
+        assert_eq!(stale_job(&context, &cfg, key, &job), None);
+        let now = crate::parity_clock::now_ms();
+        crate::group_mute::apply_at(&context, key, crate::group_mute::Change::Learned, None, now)
+            .unwrap();
+        let verdict = stale_job(&context, &cfg, key, &job);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            verdict.is_some(),
+            "armed/queued chat job must drop once the group is muted"
+        );
     }
 }

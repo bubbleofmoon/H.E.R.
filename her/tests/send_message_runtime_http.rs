@@ -3012,6 +3012,101 @@ fn a_muted_group_refuses_direct_and_poke_without_any_gateway_request() {
 }
 
 #[test]
+fn t113_mid_burst_result_120_learns_mute_and_surfaces_definite_refusal() {
+    let onebot = FakeOneBot::start_with(
+        70001,
+        Behavior {
+            steps: [Step::Ok, Step::Muted].into_iter().collect(),
+            ..Behavior::default()
+        },
+    );
+    let root = fixture_root(
+        "t113-mid-burst",
+        CONSOLE_A,
+        AGENT_A,
+        ONEBOT_A,
+        &onebot.url,
+        "group:70001",
+        &[70001],
+        &[],
+        20,
+        json!([]),
+    );
+    hf123_config(&root, |cfg| {
+        cfg["socialV2"]["tools"]["sendBurst"] = json!(true);
+    });
+    let console = ConsoleProcess::start(&root);
+    let burst = http_request(
+        console.port,
+        "POST",
+        "/api/socialV2/send-burst",
+        Some(CONSOLE_A),
+        Some(AGENT_A),
+        &json!({
+            "key": "group:70001",
+            "messages": ["甲", "乙", "丙"],
+            "gapMode": "fixed",
+            "gaps": [0, 0]
+        }),
+    )
+    .unwrap();
+    assert_eq!(burst.status, 500, "{}", burst.body);
+    assert_eq!(burst.body["ok"], false, "{}", burst.body);
+    assert_eq!(burst.body["muted"], true, "{}", burst.body);
+    assert_eq!(burst.body["sent"], 1, "{}", burst.body);
+    assert_eq!(burst.body["pending"], json!([1, 2]), "{}", burst.body);
+    assert_eq!(burst.body["notCommitted"], json!([1]), "{}", burst.body);
+    assert_eq!(burst.body["cancelled"], json!([2]), "{}", burst.body);
+    assert_eq!(burst.body["unknown"], json!([]), "{}", burst.body);
+    let error = burst.body["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("已发 1 条") && error.contains("muted end unknown"),
+        "unexpected mid-burst mute error: {error}"
+    );
+
+    let store: Value = serde_json::from_slice(
+        &fs::read(root.join("data/group-mutes.json")).expect("mid-burst refusal wrote mute state"),
+    )
+    .unwrap();
+    assert_eq!(store["groups"]["group:70001"]["personalUntil"], json!(-1));
+    assert_eq!(
+        read_selected_state(&root)["conversations"]["group:70001"]["sendTimes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "only the confirmed bubble kept its quota reservation"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while onebot
+        .private_request_count
+        .load(std::sync::atomic::Ordering::SeqCst)
+        < 1
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let requests = onebot.finish();
+    let groups: Vec<String> = requests
+        .iter()
+        .filter(|r| r.path == "/send_group_msg")
+        .map(segment_text)
+        .collect();
+    assert_eq!(
+        groups,
+        vec!["甲".to_string(), "乙".to_string()],
+        "the third bubble must be cancelled locally after result=120"
+    );
+    let notices: Vec<String> = requests
+        .iter()
+        .filter(|r| r.path == "/send_private_msg")
+        .map(segment_text)
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+}
+
+#[test]
 fn identical_message_from_before_the_attempt_does_not_confirm_an_unknown_item() {
     let now_s = now_seconds();
     let onebot = FakeOneBot::start_with(
