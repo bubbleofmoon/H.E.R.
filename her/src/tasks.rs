@@ -12,7 +12,7 @@
 
 use crate::lifecycle::Effective;
 use crate::task_runs::{Claim, Finish, RunHandle, RunSource, RunView, TaskStore};
-use jiff::{tz::{AmbiguousOffset, TimeZone}, Timestamp};
+use jiff::{tz::{AmbiguousOffset, AmbiguousTimestamp, TimeZone}, Timestamp};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,21 +46,39 @@ impl Schedule {
     }
 }
 
-/// The first slot strictly after `after_ms`, using the offset in force at the slot.
+/// Resolves a daily wall-clock time to its UTC instant: a fold uses its first occurrence and a DST gap
+/// shifts forward to the post-gap valid time (`compatible()`).
+fn resolve_daily_slot(slot: AmbiguousTimestamp) -> Option<Timestamp> {
+    slot.compatible().ok()
+}
+
+/// The first slot strictly after `after_ms` (`stamp > after_ms`), using the offset in force at the slot.
+///
+/// Daily schedules resolve DST gaps (`AmbiguousOffset::Gap`) to the shifted post-gap valid time and folds
+/// to their first occurrence. Monthly schedules continue to skip DST gaps until `#335`.
 pub fn next_due(schedule: Schedule, after_ms: i64, zone: &TimeZone) -> Option<i64> {
     let after = Timestamp::from_millisecond(after_ms).ok()?;
     match schedule {
         Schedule::Manual => None,
-        Schedule::Daily { hour, minute } | Schedule::Monthly { hour, minute }
-            if hour < 24 && minute < 60 =>
-        {
+        Schedule::Daily { hour, minute } if hour < 24 && minute < 60 => {
             let mut date = after.to_zoned(zone.clone()).date();
             loop {
                 let civil = date.at(hour as i8, minute as i8, 0, 0);
                 let slot = zone.to_ambiguous_timestamp(civil);
-                // A missing wall time is skipped. A repeated wall time runs only on its first occurrence.
-                let is_scheduled_day = !matches!(schedule, Schedule::Monthly { .. }) || date.day() == 1;
-                if is_scheduled_day && !matches!(slot.offset(), AmbiguousOffset::Gap { .. }) {
+                let stamp = resolve_daily_slot(slot)?;
+                if stamp > after {
+                    return Some(stamp.as_millisecond());
+                }
+                date = date.tomorrow().ok()?;
+            }
+        }
+        Schedule::Monthly { hour, minute } if hour < 24 && minute < 60 => {
+            let mut date = after.to_zoned(zone.clone()).date();
+            loop {
+                let civil = date.at(hour as i8, minute as i8, 0, 0);
+                let slot = zone.to_ambiguous_timestamp(civil);
+                // Monthly DST-gap shifting is tracked in #335. A repeated wall time runs only on its first occurrence.
+                if date.day() == 1 && !matches!(slot.offset(), AmbiguousOffset::Gap { .. }) {
                     let stamp = slot.earlier().ok()?;
                     if stamp > after {
                         return Some(stamp.as_millisecond());
@@ -347,6 +365,8 @@ impl Scheduler {
         self.entries.iter().find(|e| e.task == task).map(|e| e.schedule)
     }
 
+    /// Changes the civil time zone and recomputes each enabled entry strictly after `now` (`stamp > now`).
+    /// A slot due at or before `now` (including the exact update second) is not caught up.
     pub(crate) fn set_zone(&mut self, zone: TimeZone, now: i64) {
         if self.zone == zone {
             return;
@@ -363,7 +383,8 @@ impl Scheduler {
         }
     }
 
-    /// Unchanged refreshes preserve pending slots, including when already due.
+    /// Unchanged refreshes preserve pending slots, including when already due. When `schedule` changes,
+    /// the next slot is recomputed strictly after `now` (`stamp > now`), so a slot at or before `now` is dropped.
     pub fn set_schedule(&mut self, task: TaskId, schedule: Schedule, now: i64) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.task == task && e.schedule != schedule) {
             entry.schedule = schedule;

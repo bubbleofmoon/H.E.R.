@@ -157,10 +157,10 @@ pub struct WakeCfg {
     pub directed_max_wake_per_hour: i64,
 }
 
-impl Default for WakeCfg {
-    fn default() -> Self {
+impl WakeCfg {
+    pub(crate) fn default_for_host_zone(host: jiff::tz::TimeZone) -> Self {
         Self {
-            zone: jiff::tz::TimeZone::system(),
+            zone: crate::local_time::fallback_zone(host),
             enabled: true,
             reply_wake_quiet_ms: None,
             batch_window_ms: 1500,
@@ -183,6 +183,12 @@ impl Default for WakeCfg {
             directed_max_wake_per_minute: 4,
             directed_max_wake_per_hour: 60,
         }
+    }
+}
+
+impl Default for WakeCfg {
+    fn default() -> Self {
+        Self::default_for_host_zone(jiff::tz::TimeZone::system())
     }
 }
 
@@ -2308,5 +2314,16 @@ mod tests {
         assert_eq!(s.schedule_reply_check(now, &[]), Outcome::Armed);
         assert_eq!(s.reply_check_at, Some(now + 30_000));
         assert_eq!(s.fire_due(now + 30_000), vec!["replyCheck".to_string()]);
+    }
+
+    #[test]
+    fn wake_cfg_default_falls_back_to_utc_on_unknown_system_zone() {
+        assert!(!WakeCfg::default().zone.is_unknown());
+        assert_eq!(
+            WakeCfg::default_for_host_zone(jiff::tz::TimeZone::unknown()).zone,
+            jiff::tz::TimeZone::UTC
+        );
+        let shanghai = jiff::tz::TimeZone::get("Asia/Shanghai").unwrap();
+        assert_eq!(WakeCfg::default_for_host_zone(shanghai.clone()).zone, shanghai);
     }
 }

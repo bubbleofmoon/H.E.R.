@@ -3523,6 +3523,49 @@ pub(crate) fn apply_changes(
     actor: &str,
     source: &str,
 ) -> Result<Option<String>, (u16, String)> {
+    store_batch(context, &changes, actor, source).map(|(_, mirror_error)| mirror_error)
+}
+
+/// Validates and applies multiple schedule timing settings (`memory.digest.time`, `backup.time`,
+/// `memory.digest.checkMinute`) in one store transaction so a 3-way collision can be repaired atomically.
+pub(crate) fn apply_schedule(
+    context: &RuntimeContext,
+    updates: &[(&str, &Value)],
+    actor: &str,
+    source: &str,
+) -> Result<(Vec<(&'static str, Applied)>, Option<String>), (u16, String)> {
+    if updates.is_empty() {
+        return Err((400, "at least one schedule setting is required".to_string()));
+    }
+    let mut seen = HashSet::new();
+    let mut changes = Vec::with_capacity(updates.len());
+    for (key, raw_value) in updates {
+        let setting = generic_setting(key)?;
+        if !super::registry::checks_schedule(setting.key) {
+            return Err((400, format!("{} is not a schedule timing setting", setting.key)));
+        }
+        if !seen.insert(setting.key) {
+            return Err((400, format!("duplicate setting {}", setting.key)));
+        }
+        let value = setting
+            .normalize(raw_value)
+            .ok_or_else(|| (400, setting.refusal(raw_value)))?;
+        changes.push((setting, value));
+    }
+    let (applied, mirror_error) = store_batch(context, &changes, actor, source)?;
+    let results = applied
+        .into_iter()
+        .map(|(setting, item)| (setting.key, item))
+        .collect();
+    Ok((results, mirror_error))
+}
+
+fn store_batch(
+    context: &RuntimeContext,
+    changes: &[(&'static Setting, Value)],
+    actor: &str,
+    source: &str,
+) -> Result<(Vec<(&'static Setting, Applied)>, Option<String>), (u16, String)> {
     if changes.iter().any(|(setting, _)| setting.key == ADMINISTRATOR_PASSWORD.key) {
         return Err((409, MANAGED_PASSWORD_ERROR.to_string()));
     }
@@ -3530,7 +3573,7 @@ pub(crate) fn apply_changes(
         return Err((400, "credentials require the settings route".to_string()));
     }
     if changes.is_empty() {
-        return Ok(None);
+        return Ok((Vec::new(), None));
     }
     if changes.iter().any(|(setting, _)| super::registry::checks_schedule(setting.key)) {
         let unavailable = |error| (503, error);
@@ -3542,27 +3585,48 @@ pub(crate) fn apply_changes(
     }
     let written: Vec<&'static str> = changes.iter().map(|(setting, _)| setting.key).collect();
     let harness_key = harness_credential(context);
-    let ((), mirror_error) = write_store_scrubbable(context, false, &written, false, None, |conn, document| {
+    let (applied, mirror_error) = write_store_scrubbable(context, false, &written, false, None, |conn, document| {
         validate_rollout_change(conn, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         let mut scrubbed = false;
-        for (setting, value) in &changes {
+        let mut applied = Vec::with_capacity(changes.len());
+        for (setting, value) in changes {
             reject_credential_text(conn, setting, Some(value), value, harness_key.as_deref())?;
             let text = value.to_string();
             let mut old = stored_row(conn, setting.key)?;
-            if old.as_ref().is_some_and(|(old_text, _)| *old_text == text) {
-                continue;
+            if let Some((old_text, revision)) = old.as_ref() {
+                if *old_text == text {
+                    applied.push((
+                        *setting,
+                        Applied {
+                            value: value.clone(),
+                            revision: *revision,
+                            changed: false,
+                            mirror_error: None,
+                        },
+                    ));
+                    continue;
+                }
             }
             if setting.key == HARNESS_API_BASE_URL.key
                 && scrub_old_endpoint_before_write(conn, &mut old, harness_key.as_deref(), actor)?
             {
                 scrubbed = true;
             }
-            record_change(conn, setting, old, Some(&text), actor, source)?;
+            let revision = record_change(conn, setting, old, Some(&text), actor, source)?;
+            applied.push((
+                *setting,
+                Applied {
+                    value: value.clone(),
+                    revision,
+                    changed: true,
+                    mirror_error: None,
+                },
+            ));
         }
         validate_timing(conn, document, &written, None)?;
-        Ok(((), scrubbed))
+        Ok((applied, scrubbed))
     })?;
-    Ok(mirror_error)
+    Ok((applied, mirror_error))
 }
 
 /// The refusal of a console write that would change a registry setting's member in `config.json` itself

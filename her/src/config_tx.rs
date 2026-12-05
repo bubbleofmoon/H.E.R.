@@ -63,12 +63,14 @@ pub(crate) struct CommitOutcome<T> {
     pub(crate) config_diff: Option<ConfigDiff>,
 }
 
-/// Transactional commit error, retaining any already-published `config.json` diff for audit.
+/// Transactional commit error, retaining any already-published `config.json` diff for audit
+/// and any settings already committed to `settings.db` before a subsequent write failed.
 #[derive(Clone, Debug)]
 pub(crate) struct CommitError {
     pub(crate) status: u16,
     pub(crate) message: String,
     pub(crate) config_diff: Option<ConfigDiff>,
+    pub(crate) committed: Option<Box<serde_json::Map<String, Value>>>,
 }
 
 impl CommitError {
@@ -77,6 +79,7 @@ impl CommitError {
             status,
             message: message.into(),
             config_diff: None,
+            committed: None,
         }
     }
 
@@ -89,7 +92,32 @@ impl CommitError {
             status,
             message: message.into(),
             config_diff,
+            committed: None,
         }
+    }
+
+    pub(crate) fn with_committed(
+        mut self,
+        committed: serde_json::Map<String, Value>,
+        mirror_error: Option<&str>,
+    ) -> Self {
+        if !committed.is_empty() {
+            let summary = committed
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if let Some(mirror) = mirror_error.filter(|m| !m.is_empty() && *m != self.message) {
+                self.message = format!(
+                    "{}; mirror: {mirror}; committed in settings store: {summary}",
+                    self.message
+                );
+            } else {
+                self.message = format!("{}; committed in settings store: {summary}", self.message);
+            }
+            self.committed = Some(Box::new(committed));
+        }
+        self
     }
 
     pub(crate) fn from_social(error: SocialError) -> Self {
@@ -256,18 +284,30 @@ pub(crate) fn commit_page_config<T>(
     if has_changes && plan.check_canonical_before_store {
         raw_config_for_write(context)?;
     }
-    crate::settings::apply_changes(context, changes, "administrator", "console")?;
+    let committed_settings: serde_json::Map<String, Value> = changes
+        .iter()
+        .filter(|(s, _)| !s.secret)
+        .map(|(s, v)| (s.key.to_string(), v.clone()))
+        .collect();
+    let mirror_error =
+        crate::settings::apply_changes(context, changes, "administrator", "console")?;
+    let mirror_ref = mirror_error.as_deref();
     if has_changes || plan.keep_stored_always {
-        let latest = raw_config_object(context)?;
-        crate::settings::keep_registry_values(&latest, &mut plan.file)
-            .map_err(|key| CommitError::from((plan.keep_error_fmt)(key)))?;
+        let latest = raw_config_object(context).map_err(|err| {
+            CommitError::from(err).with_committed(committed_settings.clone(), mirror_ref)
+        })?;
+        crate::settings::keep_registry_values(&latest, &mut plan.file).map_err(|key| {
+            CommitError::from((plan.keep_error_fmt)(key))
+                .with_committed(committed_settings.clone(), mirror_ref)
+        })?;
     }
     let mut config_diff = write_config_json(context, &plan.file).map_err(|error| {
-        if plan.isolated_write_error_503 {
+        let base = if plan.isolated_write_error_503 {
             CommitError::from(config_write_error())
         } else {
             CommitError::plain(500, error)
-        }
+        };
+        base.with_committed(committed_settings.clone(), mirror_ref)
     })?;
     if let Some(diff) = &mut config_diff {
         diff.before = pre_store_before;
@@ -280,10 +320,13 @@ pub(crate) fn commit_page_config<T>(
                 format!("{}{message}", plan.wake_error_prefix),
                 config_diff.clone(),
             )
+            .with_committed(committed_settings.clone(), mirror_ref)
         })?;
     }
-    let value = (plan.finish)(context, &plan.file)
-        .map_err(|(status, message)| CommitError::with_diff(status, message, config_diff.clone()))?;
+    let value = (plan.finish)(context, &plan.file).map_err(|(status, message)| {
+        CommitError::with_diff(status, message, config_diff.clone())
+            .with_committed(committed_settings, mirror_ref)
+    })?;
     Ok(CommitOutcome { value, config_diff })
 }
 

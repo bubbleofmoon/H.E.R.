@@ -96,7 +96,7 @@ pub(crate) use store::{
     FAIL_UNDO_LOOK, FAIL_WRITE_BACK, NEWER_SCHEMA_ERROR, PANIC_BEFORE_COMMIT, WAL_SWITCH_BUSY,
 };
 pub(crate) use store::{
-    apply, apply_changes, apply_checked_endpoint, apply_conversation,
+    apply, apply_changes, apply_checked_endpoint, apply_conversation, apply_schedule,
     archive_effective_model_endpoint, archive_known_secrets, archive_model_endpoint_override,
     backup_source,
     canonical_conversation, check_store_schema, classify_archive_model_endpoint_override,
