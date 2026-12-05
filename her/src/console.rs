@@ -9414,6 +9414,10 @@ pub fn serve(
         initialized = true;
     }
     let startup = std::sync::Arc::new(std::sync::Mutex::new(initialized));
+    let _revocation_maintenance = spawn_pending_revocation_maintenance(
+        context.clone(),
+        PENDING_REVOCATION_MAINTENANCE_EVERY,
+    );
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
@@ -9445,6 +9449,97 @@ fn selected_startup_config(context: &RuntimeContext) -> Result<Option<Value>, St
     }
 }
 
+const PENDING_REVOCATION_MAINTENANCE_EVERY: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Background handle that wakes and joins the periodic revocation-repair thread on drop.
+struct PendingRevocationMaintenanceHandle {
+    /// Leaf stop signal (never held across any other lock or I/O).
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PendingRevocationMaintenanceHandle {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.stop;
+        let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *stopped = true;
+        cv.notify_all();
+        drop(stopped);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn log_pending_revocations_once(context: &RuntimeContext, last_warning: &mut Option<String>) {
+    match social_state::finish_pending_revocations(context) {
+        Ok((revoked, failures)) => {
+            if !revoked.is_empty() {
+                crate::safe_println!(
+                    "[console] finished the revocation an earlier access change left pending: {}",
+                    revoked.join(",")
+                );
+            }
+            if !failures.is_empty() {
+                let warning = format!(
+                    "[console] ⚠️ a pending access revocation did not finish (background maintenance and the next access change retry it): {}",
+                    failures.join("; ")
+                );
+                if last_warning.as_ref() != Some(&warning) {
+                    crate::safe_println!("{warning}");
+                    *last_warning = Some(warning);
+                }
+            } else {
+                *last_warning = None;
+            }
+        }
+        Err(error) => {
+            let warning = format!(
+                "[console] ⚠️ pending access revocations were not checked (background maintenance and the next access change retry them): {error}"
+            );
+            if last_warning.as_ref() != Some(&warning) {
+                crate::safe_println!("{warning}");
+                *last_warning = Some(warning);
+            }
+        }
+    }
+}
+
+/// Periodically finish pending access revocations while the console runs without waiting for
+/// restart or another access change. No-op when nothing is pending or restore recovery is active.
+fn spawn_pending_revocation_maintenance(
+    context: RuntimeContext,
+    interval: std::time::Duration,
+) -> PendingRevocationMaintenanceHandle {
+    let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let thread_stop = std::sync::Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name("pending-revocations".into())
+        .spawn(move || {
+            let mut last_warning = None;
+            loop {
+                let (lock, cv) = &*thread_stop;
+                let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+                if !*stopped {
+                    let (guard, _) = cv
+                        .wait_timeout(stopped, interval)
+                        .unwrap_or_else(|p| p.into_inner());
+                    stopped = guard;
+                }
+                if *stopped {
+                    break;
+                }
+                drop(stopped);
+                if !crate::restore::recovery_pending(&context) {
+                    log_pending_revocations_once(&context, &mut last_warning);
+                }
+            }
+        })
+        .ok();
+    PendingRevocationMaintenanceHandle { stop, thread }
+}
+
 fn initialize_console(context: &RuntimeContext, cfg: &Value) {
     crate::backup::sweep_stale_scratch(context, cfg);
     access::harden_selected_state_dir(context);
@@ -9453,20 +9548,8 @@ fn initialize_console(context: &RuntimeContext, cfg: &Value) {
     access::note_config_start(context);
     // #192: an access change cut off between its configuration write and its revocation is finished before the
     // console answers any request.
-    match social_state::finish_pending_revocations(context) {
-        Ok((revoked, failures)) => {
-            if !revoked.is_empty() {
-                crate::safe_println!("[console] finished the revocation an earlier access change left pending: {}", revoked.join(","));
-            }
-            if !failures.is_empty() {
-                crate::safe_println!(
-                    "[console] ⚠️ a pending access revocation did not finish (the next access change retries it first): {}",
-                    failures.join("; ")
-                );
-            }
-        }
-        Err(error) => crate::safe_println!("[console] ⚠️ pending access revocations were not checked (the next access change retries them first): {error}"),
-    }
+    let mut warning = None;
+    log_pending_revocations_once(context, &mut warning);
     // Warm the local sticker cache once at startup without blocking on transient errors.
     if crate::sticker::enabled(cfg) {
         let (cfg, context) = (cfg.clone(), context.clone());

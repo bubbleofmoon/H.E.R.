@@ -281,6 +281,9 @@ pub fn record(context: &RuntimeContext, cfg: &Value, key: &str, change: Change, 
             });
             if !sent {
                 clear_notice_claim(context, key, rev);
+                if crate::config::owner_id(cfg).is_none() {
+                    mark_deferred_notice_retry(context);
+                }
             }
         }
         Ok(None) => {}
@@ -297,7 +300,12 @@ pub fn note_whole_group_notice(context: &RuntimeContext, key: &str) {
 
 /// A `group_ban` notice that names her own id.
 pub fn on_self_notice(context: &RuntimeContext, cfg: &Value, key: &str, sub_type: &str, duration: Option<&Value>, operator: Option<i64>) {
-    if let Some(change) = change_from_notice(sub_type, duration, crate::parity_clock::now_ms()) {
+    on_self_notice_at(context, cfg, key, sub_type, duration, operator, crate::parity_clock::now_ms());
+}
+
+/// A `group_ban` notice that names her own id, evaluated at arrival timestamp `now`.
+pub fn on_self_notice_at(context: &RuntimeContext, cfg: &Value, key: &str, sub_type: &str, duration: Option<&Value>, operator: Option<i64>, now: i64) {
+    if let Some(change) = change_from_notice(sub_type, duration, now) {
         record(context, cfg, key, change, operator);
     }
 }
@@ -305,8 +313,69 @@ pub fn on_self_notice(context: &RuntimeContext, cfg: &Value, key: &str, sub_type
 /// A send to `key` was refused with result=120.
 pub fn learn_from_refusal(context: &RuntimeContext, key: &str) {
     if !key.starts_with("group:") { return; }
-    let Ok(cfg) = context.load_config() else { return };
+    let cfg = match context.load_config() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            crate::safe_println!("[mute] ⚠️ 读取配置失败（{error}），{key} 拒发禁言状态先本地记录，管理员提醒待配置恢复后补发");
+            json!({})
+        }
+    };
     record(context, &cfg, key, Change::Learned, None);
+}
+
+/// Retry sending owner mute notices for active mute episodes whose notice claim was deferred
+/// (for example while `config.json` was unreadable).
+pub fn flush_pending_notices(context: &RuntimeContext, cfg: &Value) {
+    clear_deferred_notice_retry(context);
+    let now = crate::parity_clock::now_ms();
+    let Ok(store) = read(context) else { return };
+    let has_pending = store["groups"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(_, entry)| {
+            effective(entry, now).is_some()
+                && entry["rev"].as_i64().unwrap_or(0) > entry["noticedRev"].as_i64().unwrap_or(0)
+        });
+    if !has_pending {
+        return;
+    }
+    let claimed = {
+        let Ok(_gate) = gate(context) else { return };
+        let Ok(Some(text)) = context.read_optional_text(RuntimeArea::Data, FILE) else { return };
+        let Ok(mut store) = serde_json::from_str::<Value>(&text) else { return };
+        let Some(groups) = store["groups"].as_object_mut() else { return };
+        let mut claimed = Vec::new();
+        for (key, entry) in groups.iter_mut() {
+            let Some(mute) = effective(entry, now) else { continue };
+            let rev = entry["rev"].as_i64().unwrap_or(0);
+            let noticed = entry["noticedRev"].as_i64().unwrap_or(0);
+            if rev > 0 && noticed < rev {
+                let operator = entry["operator"].as_i64().filter(|id| *id > 0);
+                entry["noticedRev"] = json!(rev);
+                claimed.push((key.clone(), rev, mute, operator));
+            }
+        }
+        if claimed.is_empty() {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&store) else { return };
+        if context.write_atomic(RuntimeArea::Data, FILE, &bytes).is_err() {
+            return;
+        }
+        claimed
+    };
+    for (key, rev, mute, operator) in claimed {
+        let sent = crate::admin_alert::notify_notice(
+            context,
+            cfg,
+            &notice_text(&key, mute, operator, now, cfg),
+            &format!("group-mute:{key}:{rev}"),
+        );
+        if !sent {
+            clear_notice_claim(context, &key, rev);
+        }
+    }
 }
 
 fn integer(value: &Value) -> Option<i64> {
@@ -366,7 +435,61 @@ struct PendingBatch {
 
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 /// Queued refresh batches keyed by runtime root, carrying each caller's latest endpoint/token.
+/// Leaf mutex (never held across I/O or any other lock).
 static PENDING: Mutex<Vec<PendingBatch>> = Mutex::new(Vec::new());
+/// Runtime roots whose connect-time `chat` group discovery could not read `config.json`.
+/// Leaf mutex (never held across I/O or any other lock).
+static CONNECT_DISCOVERY_RETRY: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+/// Runtime roots with deferred owner mute notices (for example recorded while `config.json` was unreadable).
+/// Leaf mutex (never held across I/O or any other lock).
+static DEFERRED_NOTICE_RETRY: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+fn mark_deferred_notice_retry(context: &RuntimeContext) {
+    let target = context.runtime_root().to_path_buf();
+    let mut roots = DEFERRED_NOTICE_RETRY.lock().unwrap_or_else(|p| p.into_inner());
+    if !roots.iter().any(|existing| existing == &target) {
+        roots.push(target);
+    }
+}
+
+fn clear_deferred_notice_retry(context: &RuntimeContext) {
+    let target = context.runtime_root();
+    let mut roots = DEFERRED_NOTICE_RETRY.lock().unwrap_or_else(|p| p.into_inner());
+    roots.retain(|existing| existing.as_path() != target);
+}
+
+/// Returns true if an earlier mute update deferred its owner notice because config had no readable owner.
+pub fn has_deferred_notice_retry(context: &RuntimeContext) -> bool {
+    let target = context.runtime_root();
+    DEFERRED_NOTICE_RETRY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|existing| existing.as_path() == target)
+}
+
+fn mark_connect_discovery_retry(context: &RuntimeContext) {
+    let target = context.runtime_root().to_path_buf();
+    let mut roots = CONNECT_DISCOVERY_RETRY.lock().unwrap_or_else(|p| p.into_inner());
+    if !roots.iter().any(|existing| existing == &target) {
+        roots.push(target);
+    }
+}
+
+/// Returns true once if an earlier connect-time `chat` group discovery failed because `config.json`
+/// was unreadable, clearing the retry marker only when `consume` is true.
+pub fn needs_connect_discovery_retry(context: &RuntimeContext, consume: bool) -> bool {
+    let target = context.runtime_root();
+    let mut roots = CONNECT_DISCOVERY_RETRY.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(pos) = roots.iter().position(|existing| existing.as_path() == target) {
+        if consume {
+            roots.remove(pos);
+        }
+        true
+    } else {
+        false
+    }
+}
 
 /// Clears `REFRESHING` when the worker stops, including by panic.
 struct Running;
@@ -445,9 +568,20 @@ pub fn spawn_connect_refresh_all(context: RuntimeContext, http_base: String, tok
 
 fn refresh_batch(batch: &PendingBatch) {
     let Ok(ob) = crate::onebot::OneBot::try_new_url(&batch.http_base, batch.token.clone()) else { return };
-    let Ok(cfg) = batch.context.load_config() else { return };
+    let loaded_cfg = batch.context.load_config();
+    let cfg_readable = loaded_cfg.is_ok();
+    if let Err(error) = &loaded_cfg {
+        crate::safe_println!(
+            "[mute] ⚠️ 读取配置失败（{error}），禁言刷新继续更新已知群的本地状态，管理员提醒待配置恢复后补发"
+        );
+        if batch.discover_chat_groups {
+            mark_connect_discovery_retry(&batch.context);
+        }
+    }
+    let cfg = loaded_cfg.unwrap_or_else(|_| json!({}));
     let mut groups = batch.groups.clone();
-    if batch.discover_chat_groups
+    if cfg_readable
+        && batch.discover_chat_groups
         && crate::social_state::mode_checked(&batch.context) == Ok(crate::config::Mode::Chat)
     {
         let list_reply = ob
@@ -1058,5 +1192,121 @@ mod tests {
         server.join().unwrap();
         assert!(active(&ctx, "group:1138").is_some());
         assert!(active(&ctx, "group:1139").is_none());
+    }
+
+    #[test]
+    fn t198_spawn_refresh_updates_mute_state_when_config_unreadable() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (root, ctx) = fixture("t198-refresh-unreadable");
+        let until_s = (crate::parity_clock::now_ms() / 1000) + 600;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("get_group_member_info") {
+                    json!({"status":"ok","retcode":0,"data":{"shut_up_timestamp":until_s,"role":"member"}}).to_string()
+                } else {
+                    json!({"status":"ok","retcode":0,"data":{"group_all_shut":0}}).to_string()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        // Break config.json before refresh runs.
+        fs::write(root.0.join("config/config.json"), "{ unreadable").unwrap();
+        spawn_refresh(ctx.clone(), base, "tok".into(), 9001, vec![(1981, None)]);
+        let wait_done = Instant::now() + Duration::from_secs(2);
+        while active(&ctx, "group:1981").is_none() && Instant::now() < wait_done {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            active(&ctx, "group:1981").is_some(),
+            "spawn_refresh must still record mute state when config.json is unreadable; store={}",
+            store(&root)
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn t198_learn_from_refusal_records_mute_when_config_unreadable() {
+        let (root, ctx) = fixture("t198-refusal-unreadable");
+        fs::write(root.0.join("config/config.json"), "{ unreadable").unwrap();
+        learn_from_refusal(&ctx, "group:1982");
+        assert!(
+            active(&ctx, "group:1982").is_some(),
+            "learn_from_refusal must record mute state even when config.json is unreadable"
+        );
+        assert!(has_deferred_notice_retry(&ctx));
+    }
+
+    #[test]
+    fn t198_flush_pending_notices_delivers_deferred_owner_notice_on_recovery() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (root, _ctx) = fixture("t198-flush-deferred");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec = received.clone();
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            rec.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let body = r#"{"status":"ok","retcode":0,"data":{"message_id":1}}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+
+        let saved_cfg = json!({
+            "consoleToken": "synthetic-review-token-abcdefghij",
+            "ownerQQ": 8808,
+            "onebotHttp": base
+        });
+        fs::write(
+            root.0.join("dependencies.json"),
+            json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":base}).to_string(),
+        )
+        .unwrap();
+        let ctx = RuntimeContext::from_root(&root.0).unwrap();
+        // Record mute while config.json is unreadable -> noticedRev stays 0 < rev 1.
+        fs::write(root.0.join("config/config.json"), "{ unreadable").unwrap();
+        learn_from_refusal(&ctx, "group:1983");
+        assert_eq!(store(&root)["groups"]["group:1983"]["rev"], json!(1));
+        assert_eq!(store(&root)["groups"]["group:1983"]["noticedRev"], json!(0));
+        assert!(has_deferred_notice_retry(&ctx));
+
+        // Restore config.json and flush deferred notices.
+        fs::write(root.0.join("config/config.json"), saved_cfg.to_string()).unwrap();
+        flush_pending_notices(&ctx, &saved_cfg);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            received.lock().unwrap().iter().any(|r| r.contains("1983")),
+            "expected deferred owner notice for group:1983"
+        );
+        server.join().unwrap();
+        let notice_done = Instant::now() + Duration::from_secs(2);
+        while has_deferred_notice_retry(&ctx) && Instant::now() < notice_done {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!has_deferred_notice_retry(&ctx));
+        assert_eq!(store(&root)["groups"]["group:1983"]["noticedRev"], json!(1));
     }
 }

@@ -125,6 +125,8 @@ enum Step {
         path: &'static str,
         count: usize,
     },
+    /// Wait until `candidate-out.log` contains `needle`.
+    AwaitLog(&'static str),
     /// #192: make `config/config.json` unreadable (invalid JSON), keeping its bytes for `RestoreConfig`.
     BreakConfig,
     /// #192: put back the bytes `BreakConfig` kept.
@@ -171,6 +173,8 @@ struct FakeGateway {
     group_list: bool,
     /// Her role in the fixture group (default `member`).
     self_role: Option<&'static str>,
+    /// Optional group card returned by `get_group_member_info`.
+    group_card: Option<&'static str>,
 }
 
 fn mention_event(message_id: i64, text: &str, time_s: i64) -> Value {
@@ -327,6 +331,18 @@ fn serve_ws(
                         "the fake gateway did not see {count} {path} requests"
                     );
                 }
+                Step::AwaitLog(needle) => {
+                    let reached = wait_for(Duration::from_secs(20), || {
+                        fs::read_to_string(root.join("candidate-out.log"))
+                            .unwrap_or_default()
+                            .contains(needle)
+                    });
+                    assert!(
+                        reached,
+                        "candidate-out.log did not contain {needle:?}:\n{}",
+                        fs::read_to_string(root.join("candidate-out.log")).unwrap_or_default()
+                    );
+                }
                 Step::BreakConfig => {
                     let path = root.join("config/config.json");
                     kept_config = Some(fs::read(&path).expect("read the config to break"));
@@ -476,20 +492,22 @@ fn serve_onebot(listener: TcpListener, gateway: Arc<Mutex<FakeGateway>>) {
                 &json!({"status":"ok","retcode":0,"data":[{"group_id": GROUP_ID, "group_name": "fixture"}]}),
             );
         } else if path == "/get_group_member_info"
-            && gateway.lock().unwrap().shut_up_timestamp.is_some()
+            && (gateway.lock().unwrap().shut_up_timestamp.is_some()
+                || gateway.lock().unwrap().group_card.is_some())
         {
-            let (ts, role) = {
+            let (ts, role, card) = {
                 let state = gateway.lock().unwrap();
                 (
-                    state.shut_up_timestamp.unwrap(),
+                    state.shut_up_timestamp.unwrap_or(0),
                     state.self_role.unwrap_or("member"),
+                    state.group_card.unwrap_or(""),
                 )
             };
             write_http_json(
                 &mut stream,
                 "200 OK",
                 &json!({"status":"ok","retcode":0,"data":{
-                "user_id": SELF_ID, "card": "", "nickname": "tester", "shut_up_timestamp": ts, "role": role}}),
+                "user_id": SELF_ID, "card": card, "nickname": "tester", "shut_up_timestamp": ts, "role": role}}),
             );
         } else if path == "/get_group_info" && gateway.lock().unwrap().group_all_shut.is_some() {
             let value = gateway.lock().unwrap().group_all_shut.unwrap();
