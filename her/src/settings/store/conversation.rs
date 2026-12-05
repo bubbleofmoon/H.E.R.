@@ -411,8 +411,9 @@ pub(super) fn clear_unadmitted(conn: &Connection, context: &RuntimeContext) -> R
 /// when it applies (its global setting's), type and options (`SettingKind::view`), default and global setting; and
 /// each conversation that is admitted (`admitted`, which the caller works out from the configuration) or holds a
 /// stored value, sorted by key. Per conversation: whether it is admitted, and per setting the stored value (`null` when
-/// none) and `value`, the stored value or else the global setting's value on the loader's document. `storeError` says
-/// why stored values cannot be read.
+/// none), `storedNone` (`true` when `null` is explicitly stored to override the global default rather than unset), and
+/// `value`, the stored value or else the global setting's value on the loader's document. `storeError` says why stored
+/// values cannot be read.
 pub(super) fn build_view(
     document: &Value,
     values: &[Stored],
@@ -447,8 +448,12 @@ pub(super) fn build_view(
                     .iter()
                     .find(|stored| stored.setting.key == setting.key && stored.conversation == *conversation)
                     .map(|stored| stored.value.clone());
+                let stored_none = stored.as_ref().is_some_and(Value::is_null);
                 let value = stored.clone().unwrap_or_else(|| setting.global.read(document));
-                entries.insert(setting.key.to_string(), json!({"stored": stored, "value": value}));
+                entries.insert(
+                    setting.key.to_string(),
+                    json!({"stored": stored, "storedNone": stored_none, "value": value}),
+                );
             }
             json!({"conversation": conversation, "admitted": admitted.contains(conversation), "settings": entries})
         })

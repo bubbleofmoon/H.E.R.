@@ -319,7 +319,7 @@ export interface ConversationSettingsListResponse {
   conversations: {
     conversation: string;
     admitted: boolean;
-    settings: Record<string, { stored: unknown; value: unknown }>;
+    settings: Record<string, { stored: unknown; storedNone?: boolean; value: unknown }>;
   }[];
 }
 
@@ -342,6 +342,7 @@ export interface ModelRoutesResponse {
     conversation: string;
     admitted: boolean;
     stored: string | null;
+    storedNone?: boolean;
     route: string | null;
     inChain: boolean;
     order: string[];
@@ -602,7 +603,9 @@ export interface SettingsHistoryEntry {
   setting: string;
   conversation?: string | null;
   old: unknown;
+  oldStoredNone?: boolean;
   new: unknown;
+  newStoredNone?: boolean;
   source?: string;
   actor?: string;
 }

@@ -3335,9 +3335,10 @@ pub(crate) const HISTORY_PAGE: usize = 100;
 /// the newest when `None`), only `setting`'s when given (a key of either scope; an unknown setting is 400), and only
 /// `conversation`'s when given (#218: a canonical conversation key, the audit `scope` of its values; anything else is
 /// 400). Each entry has its id (`entry`, what undo takes), `atMs`, `actor`, `source`, `scope` (`global`, or the
-/// conversation), `setting` and `old` and `new` (`null`: no stored value; text that is not JSON is shown as a string).
-/// `next` is the `before` of the next page, `null` on the last. Read through the inspection's read-only connection: no
-/// store yet is an empty history, a store this release cannot read is 503.
+/// conversation), `setting`, `old` and `new` (`null`: no stored value or stored JSON `null`; text that is not JSON is
+/// shown as a string), and `oldStoredNone` / `newStoredNone` (`true` when the recorded value is an explicit stored JSON
+/// `null`, `false` when absent or non-null). `next` is the `before` of the next page, `null` on the last. Read through
+/// the inspection's read-only connection: no store yet is an empty history, a store this release cannot read is 503.
 pub(crate) fn history(
     context: &RuntimeContext,
     setting: Option<&str>,
@@ -3364,8 +3365,8 @@ pub(crate) fn history(
             let secrets = secrets_in_checked(tx)?;
             let known_secrets = collect_known_secrets(&secrets, harness_disk_key.as_deref());
             let scrubbed_hashes = read_scrubbed_endpoint_hashes(tx)?;
-            let shown = |entry_key: &str, text: Option<String>| {
-                text.map_or(Value::Null, |raw_text| {
+            let shown = |entry_key: &str, text: Option<String>| -> (Value, bool) {
+                text.map_or((Value::Null, false), |raw_text| {
                     let parsed = serde_json::from_str::<Value>(&raw_text)
                         .unwrap_or_else(|_| Value::String(raw_text.clone()));
                     if entry_key == HARNESS_API_BASE_URL.key
@@ -3379,9 +3380,10 @@ pub(crate) fn history(
                             Some(&scrubbed_hashes),
                         ))
                     {
-                        json!(SECRET_MARKER)
+                        (json!(SECRET_MARKER), false)
                     } else {
-                        parsed
+                        let stored_none = parsed.is_null();
+                        (parsed, stored_none)
                     }
                 })
             };
@@ -3405,19 +3407,22 @@ pub(crate) fn history(
                         let key: String = row.get(5)?;
                         let old: Option<String> = row.get(6)?;
                         let new: Option<String> = row.get(7)?;
-                        let (old, new) = if find(&key).is_some_and(|setting| setting.secret) {
-                            (json!(SECRET_MARKER), json!(SECRET_MARKER))
-                        } else {
-                            let (mut old, mut new) = (shown(&key, old), shown(&key, new));
-                            if key == HARNESS_ROUTES.key {
-                                redact_route_array(&mut old, Some(&known_secrets));
-                                redact_route_array(&mut new, Some(&known_secrets));
-                            }
-                            (old, new)
-                        };
+                        let (old, old_stored_none, new, new_stored_none) =
+                            if find(&key).is_some_and(|setting| setting.secret) {
+                                (json!(SECRET_MARKER), false, json!(SECRET_MARKER), false)
+                            } else {
+                                let ((mut old, old_stored_none), (mut new, new_stored_none)) =
+                                    (shown(&key, old), shown(&key, new));
+                                if key == HARNESS_ROUTES.key {
+                                    redact_route_array(&mut old, Some(&known_secrets));
+                                    redact_route_array(&mut new, Some(&known_secrets));
+                                }
+                                (old, old_stored_none, new, new_stored_none)
+                            };
                         Ok(json!({
                             "entry": id, "atMs": at, "actor": actor, "source": source, "scope": scope,
-                            "setting": key, "old": old, "new": new,
+                            "setting": key, "old": old, "oldStoredNone": old_stored_none,
+                            "new": new, "newStoredNone": new_stored_none,
                         }))
                     },
                 )

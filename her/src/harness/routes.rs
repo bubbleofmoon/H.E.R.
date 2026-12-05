@@ -171,11 +171,24 @@ fn route_spec(entry: &Value) -> Result<RouteSpec, &'static str> {
     })
 }
 
+#[cfg(test)]
+static SELECTED_TEST_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_selected_hook_for_test(hook: impl FnOnce() + Send + 'static) {
+    *SELECTED_TEST_HOOK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
+}
+
 /// The route conversation `conversation`'s turns ask first (#162), read when each turn starts: the conversation's own
 /// model route in the settings store (`settings::CONVERSATION_ROUTE`, through `settings::conversation_value`; a reset
 /// stored none), else the global setting `harness.firstRoute` on `cfg`, the loader's document. `None` for none. Whether
 /// it names a route of the chain is `conversation_order`'s to decide.
 pub(crate) fn selected(context: &RuntimeContext, cfg: &Value, conversation: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(hook) = SELECTED_TEST_HOOK.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        hook();
+    }
     let stored = crate::settings::conversation_value(context, conversation, crate::settings::CONVERSATION_ROUTE.key);
     let value = stored.unwrap_or_else(|| crate::settings::HARNESS_FIRST_ROUTE.read(cfg));
     value.as_str().map(str::to_string)

@@ -378,4 +378,137 @@ describe('ConversationInspector per-conversation voiceTranscription settings', (
     expect(screen.getAllByText(/需先接入会话才可修改此项/).length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText(/reserved2）、chat 和 closed-agent 会话/)).toBeInTheDocument();
   });
+
+  it('displays out-of-chain stored route in the selector and distinguishes storedNone from global firstRoute', async () => {
+    let mode: 'out-of-chain' | 'stored-none' | 'unset-global' = 'out-of-chain';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/status') {
+          return jsonResponse({ ok: true, passwordSet: true, authenticated: true, authKind: 'browser' });
+        }
+        if (url === '/api/settings') {
+          return jsonResponse({ ok: true, settings: [] });
+        }
+        if (url === '/api/settings/conversations') {
+          return jsonResponse({
+            ok: true,
+            note: 'note',
+            settings: [],
+            conversations: [
+              {
+                conversation: 'group:10001',
+                admitted: true,
+                settings: {
+                  'conversation.route':
+                    mode === 'out-of-chain'
+                      ? { stored: 'retired-route', storedNone: false, value: 'retired-route' }
+                      : mode === 'stored-none'
+                        ? { stored: null, storedNone: true, value: null }
+                        : { stored: null, storedNone: false, value: 'backup' },
+                  'conversation.voiceTranscription': { stored: null, storedNone: false, value: false },
+                  'conversation.voiceTts': { stored: null, storedNone: false, value: false },
+                },
+              },
+            ],
+          });
+        }
+        if (url === '/api/settings/models') {
+          return jsonResponse({
+            ok: true,
+            setting: 'conversation.route',
+            firstRoute: 'backup',
+            routes: [
+              { id: 'primary', model: 'gpt-5', health: { state: 'ok' } },
+              { id: 'backup', model: 'gpt-4.1', health: { state: 'ok' } },
+            ],
+            conversations: [
+              mode === 'out-of-chain'
+                ? {
+                    conversation: 'group:10001',
+                    admitted: true,
+                    stored: 'retired-route',
+                    storedNone: false,
+                    route: 'retired-route',
+                    inChain: false,
+                    order: ['primary', 'backup'],
+                  }
+                : mode === 'stored-none'
+                  ? {
+                      conversation: 'group:10001',
+                      admitted: true,
+                      stored: null,
+                      storedNone: true,
+                      route: null,
+                      inChain: false,
+                      order: ['primary', 'backup'],
+                    }
+                  : {
+                      conversation: 'group:10001',
+                      admitted: true,
+                      stored: null,
+                      storedNone: false,
+                      route: 'backup',
+                      inChain: true,
+                      order: ['backup', 'primary'],
+                    },
+            ],
+          });
+        }
+        if (url.startsWith('/api/socialV2/state?')) {
+          return jsonResponse({ ok: true, key: 'group:10001', unreadCount: 0, recentCount: 0 });
+        }
+        if (url.startsWith('/api/socialV2/initial-prompt')) {
+          return jsonResponse({ ok: true, exists: false, text: '', maxChars: 2000, writable: true });
+        }
+        if (url.startsWith('/api/socialV2/memory?')) {
+          return jsonResponse({ ok: true, raw: { activeTopics: [], pendingThoughts: [], memberImpressions: {} } });
+        }
+        if (url === '/api/personas') {
+          return jsonResponse({ ok: true, personas: [], overrides: {} });
+        }
+        return jsonResponse({ ok: true, sessions: [], turns: [], paused: [], gaps: [], batches: [], conversations: [], pending: [] });
+      }),
+    );
+
+    const user = userEvent.setup();
+    const { unmount } = render(
+      <ConsoleProvider>
+        <ConversationInspector conversationKey="group:10001" />
+      </ConsoleProvider>,
+    );
+    await user.click(await screen.findByRole('tab', { name: '单会话设置' }));
+
+    const selectOut = (await screen.findByLabelText('单会话模型路由')) as HTMLSelectElement;
+    expect(selectOut.value).toBe('retired-route');
+    expect(selectOut.selectedOptions[0].text).toContain('retired-route（不在当前路由链中）');
+    expect(screen.getByText(/本会话指定.*不在当前路由链中/)).toBeInTheDocument();
+    unmount();
+
+    mode = 'stored-none';
+    const { unmount: unmountNone } = render(
+      <ConsoleProvider>
+        <ConversationInspector conversationKey="group:10001" />
+      </ConsoleProvider>,
+    );
+    await user.click(await screen.findByRole('tab', { name: '单会话设置' }));
+    const selectNone = (await screen.findByLabelText('单会话模型路由')) as HTMLSelectElement;
+    expect(selectNone.value).toBe('');
+    expect(selectNone.options[0].text).toContain('已设为空');
+    expect(screen.getByText(/本会话已设为空.*覆盖全局首选/)).toBeInTheDocument();
+    unmountNone();
+
+    mode = 'unset-global';
+    render(
+      <ConsoleProvider>
+        <ConversationInspector conversationKey="group:10001" />
+      </ConsoleProvider>,
+    );
+    await user.click(await screen.findByRole('tab', { name: '单会话设置' }));
+    const selectGlobal = (await screen.findByLabelText('单会话模型路由')) as HTMLSelectElement;
+    expect(selectGlobal.value).toBe('');
+    expect(selectGlobal.options[0].text).toContain('跟随全局首选：backup');
+    expect(screen.getByText(/当前生效来源：全局首选（harness\.firstRoute = backup）/)).toBeInTheDocument();
+  });
 });

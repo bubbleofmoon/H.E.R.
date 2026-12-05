@@ -933,10 +933,17 @@ export const ModelRoutesTab: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-hairline">
                 {modelsData.conversations.map((conv) => {
-                  const hasExplicitRoute = Boolean(conv.route);
+                  const hasStoredRoute = Boolean(conv.stored);
+                  const hasStoredNone = Boolean(conv.storedNone);
+                  const isFromGlobalFirst = !hasStoredRoute && !hasStoredNone && Boolean(conv.route);
                   const fallbackOrderFirst = conv.order?.[0] || null;
                   const effectiveRoute =
                     conv.inChain && conv.route ? conv.route : fallbackOrderFirst || conv.route || null;
+                  const sourceLabel = hasStoredRoute
+                    ? '会话指定'
+                    : isFromGlobalFirst
+                      ? '全局首选'
+                      : null;
                   return (
                     <tr key={conv.conversation} className="hover:bg-hover/60">
                       <td className="px-3 py-2">
@@ -955,23 +962,46 @@ export const ModelRoutesTab: React.FC = () => {
                         </Badge>
                       </td>
                       <td className="px-3 py-2 font-mono text-micro text-fg-secondary">
-                        {conv.stored || '跟随全局'}
+                        {conv.stored
+                          ? conv.stored
+                          : hasStoredNone
+                            ? '已设为空（按链顺序）'
+                            : '跟随全局'}
                       </td>
                       <td className="px-3 py-2 font-mono text-micro font-semibold text-fg">
-                        {effectiveRoute
-                          ? conv.inChain
-                            ? effectiveRoute
-                            : `顺位: ${effectiveRoute}`
-                          : '—'}
+                        {effectiveRoute ? (
+                          conv.inChain ? (
+                            <>
+                              <span>{effectiveRoute}</span>
+                              {sourceLabel && (
+                                <span className="ml-1.5 font-sans font-normal text-fg-muted">
+                                  ({sourceLabel})
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            `顺位: ${effectiveRoute}`
+                          )
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td className="px-3 py-2">
-                        {!hasExplicitRoute ? (
+                        {hasStoredRoute ? (
+                          <Badge tone={conv.inChain ? 'accent' : 'warn'}>
+                            {conv.inChain ? '在链内（会话指定）' : '链外已回落（会话指定）'}
+                          </Badge>
+                        ) : hasStoredNone ? (
                           <Badge tone="neutral">
-                            {fallbackOrderFirst ? '默认顺位' : '未指定'}
+                            {fallbackOrderFirst ? '配置顺序（已设为空）' : '已设为空'}
+                          </Badge>
+                        ) : isFromGlobalFirst ? (
+                          <Badge tone={conv.inChain ? 'accent' : 'warn'}>
+                            {conv.inChain ? '在链内（全局首选）' : '链外已回落（全局首选）'}
                           </Badge>
                         ) : (
-                          <Badge tone={conv.inChain ? 'accent' : 'warn'}>
-                            {conv.inChain ? '在链内' : '链外（已回落）'}
+                          <Badge tone="neutral">
+                            {fallbackOrderFirst ? '默认顺位（跟随全局）' : '未指定'}
                           </Badge>
                         )}
                       </td>

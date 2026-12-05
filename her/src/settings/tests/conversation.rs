@@ -72,9 +72,9 @@ fn conversation_settings_set_is_stored_for_that_conversation_only() {
         json!({"ok": true, "conversation": OWNER_CHAT, "setting": ROUTE, "value": "primary", "revision": 1, "changed": true})
     );
     let owner = conversation_entry(&context, OWNER_CHAT).expect("the owner's private chat is listed");
-    assert_eq!(owner["settings"][ROUTE], json!({"stored": "primary", "value": "primary"}), "the stored choice is listed");
+    assert_eq!(owner["settings"][ROUTE], json!({"stored": "primary", "storedNone": false, "value": "primary"}), "the stored choice is listed");
     let group = conversation_entry(&context, "group:101").expect("an admitted group is listed");
-    assert_eq!(group["settings"][ROUTE], json!({"stored": null, "value": null}), "another conversation keeps the default");
+    assert_eq!(group["settings"][ROUTE], json!({"stored": null, "storedNone": false, "value": null}), "another conversation keeps the default");
     assert_eq!(std::fs::read(root.0.join("config/config.json")).unwrap(), before, "a conversation's value is never written into config.json");
     let rows = audit_rows(&root);
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -105,14 +105,14 @@ fn conversation_settings_global_default_applies_to_conversations_without_their_o
     let (status, body) = post(&context, "/api/settings/set", json!({"setting": FIRST_ROUTE_KEY, "value": "primary"}));
     assert_eq!(status, 200, "{body}");
     let entry = conversation_entry(&context, "group:101").unwrap();
-    assert_eq!(entry["settings"][ROUTE], json!({"stored": null, "value": "primary"}), "a conversation without a choice uses the global default");
+    assert_eq!(entry["settings"][ROUTE], json!({"stored": null, "storedNone": false, "value": "primary"}), "a conversation without a choice uses the global default");
     let (status, body) = set_route(&context, "group:101", json!("backup"));
     assert_eq!(status, 200, "{body}");
     assert_eq!(conversation_entry(&context, "group:101").unwrap()["settings"][ROUTE]["value"], "backup", "its own choice wins");
     assert_eq!(conversation_entry(&context, OWNER_CHAT).unwrap()["settings"][ROUTE]["value"], "primary");
     let (status, body) = reset_route(&context, OWNER_CHAT);
     assert_eq!((status, body["value"].clone(), body["changed"].clone()), (200, Value::Null, json!(true)), "{body}");
-    assert_eq!(conversation_entry(&context, OWNER_CHAT).unwrap()["settings"][ROUTE], json!({"stored": null, "value": null}));
+    assert_eq!(conversation_entry(&context, OWNER_CHAT).unwrap()["settings"][ROUTE], json!({"stored": null, "storedNone": true, "value": null}));
     assert_eq!(stored_config(&root)["harness"]["firstRoute"], "primary");
 }
 
@@ -129,7 +129,7 @@ fn conversation_settings_global_writes_keep_a_version_one_store() {
     );
     assert_eq!(store.objects_named("conversation_settings"), 0, "and has no part of version 2");
     let entry = conversation_entry(&context, OWNER_CHAT).expect("the owner's private chat is listed");
-    assert_eq!(entry["settings"][ROUTE], json!({"stored": null, "value": null}), "a version-1 store is readable");
+    assert_eq!(entry["settings"][ROUTE], json!({"stored": null, "storedNone": false, "value": null}), "a version-1 store is readable");
     // An entry of a conversation scope in a version-1 store (a hand edit or a later release's row) cannot be undone.
     let id = store.insert_audit(&[AuditRow {
         at_ms: 1,
@@ -655,9 +655,9 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
     assert_eq!(
         body["conversations"],
         json!([{"conversation": OWNER_CHAT, "admitted": true, "settings": {
-            ROUTE: {"stored": null, "value": null},
-            "conversation.voiceTranscription": {"stored": null, "value": false},
-            "conversation.voiceTts": {"stored": null, "value": false},
+            ROUTE: {"stored": null, "storedNone": false, "value": null},
+            "conversation.voiceTranscription": {"stored": null, "storedNone": false, "value": false},
+            "conversation.voiceTts": {"stored": null, "storedNone": false, "value": false},
         }}])
     );
     assert!(body["note"].as_str().unwrap().contains("harness"), "the page explains the setting: {body}");
@@ -665,7 +665,7 @@ fn conversation_settings_page_lists_and_sets_through_the_routes() {
     let (status, body) = set_route(&context, OWNER_CHAT, json!("primary"));
     assert_eq!(status, 200, "{body}");
     let entry = conversation_entry(&context, OWNER_CHAT).unwrap();
-    assert_eq!(entry["settings"][ROUTE], json!({"stored": "primary", "value": "primary"}), "the next list shows the new value");
+    assert_eq!(entry["settings"][ROUTE], json!({"stored": "primary", "storedNone": false, "value": "primary"}), "the next list shows the new value");
     let routes = include_str!("../../console_settings/conversation.rs");
     assert!(!routes.contains("write_atomic(RuntimeArea::Config"), "console_settings/conversation.rs writes config.json itself");
 }
@@ -838,7 +838,7 @@ fn model_route_list_shows_the_chain_health_prices_and_each_conversations_order_w
     assert_eq!((body["allFailed"].clone(), body["firstRoute"].clone(), body["setting"].clone()), (json!(false), Value::Null, json!(ROUTE)));
     assert_eq!(
         model_row(&body, OWNER_CHAT),
-        json!({"conversation": OWNER_CHAT, "admitted": true, "stored": null, "route": null, "inChain": false, "order": ["a", "b"]})
+        json!({"conversation": OWNER_CHAT, "admitted": true, "stored": null, "storedNone": false, "route": null, "inChain": false, "order": ["a", "b"]})
     );
     // A conversation's route is set through the settings routes and listed with the order its next turn walks.
     let (status, reply) = post(&context, "/api/settings/conversation/set", json!({"conversation": "group:101", "setting": ROUTE, "value": "b"}));
@@ -846,7 +846,7 @@ fn model_route_list_shows_the_chain_health_prices_and_each_conversations_order_w
     let (_, body) = admin_request(&context, "GET", "/api/settings/models", None);
     assert_eq!(
         model_row(&body, "group:101"),
-        json!({"conversation": "group:101", "admitted": true, "stored": "b", "route": "b", "inChain": true, "order": ["b", "a"]})
+        json!({"conversation": "group:101", "admitted": true, "stored": "b", "storedNone": false, "route": "b", "inChain": true, "order": ["b", "a"]})
     );
     assert_eq!(model_row(&body, OWNER_CHAT)["order"], json!(["a", "b"]), "another conversation keeps the configured order");
     // The global first route applies to a conversation without its own.
@@ -944,13 +944,13 @@ fn conversation_voice_transcription_inherits_global_resets_to_inherit_and_clears
     // Unset conversation inherits global switch (default false, then true when global enabled).
     assert_eq!(
         conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][stt_key],
-        json!({"stored": null, "value": false})
+        json!({"stored": null, "storedNone": false, "value": false})
     );
     let (status, body) = post(&context, "/api/settings/set", json!({"setting": global_key, "value": true}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][stt_key],
-        json!({"stored": null, "value": true})
+        json!({"stored": null, "storedNone": false, "value": true})
     );
 
     // Explicit false overrides global true; reset removes override so it inherits global true again.
@@ -958,7 +958,7 @@ fn conversation_voice_transcription_inherits_global_resets_to_inherit_and_clears
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][stt_key],
-        json!({"stored": false, "value": false})
+        json!({"stored": false, "storedNone": false, "value": false})
     );
     assert_eq!(crate::settings::conversation_value(&context, KEPT_GROUP, stt_key), Some(json!(false)));
 
@@ -966,7 +966,7 @@ fn conversation_voice_transcription_inherits_global_resets_to_inherit_and_clears
     assert_eq!((status, body["value"].clone(), body["changed"].clone()), (200, Value::Null, json!(true)), "{body}");
     assert_eq!(
         conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][stt_key],
-        json!({"stored": null, "value": true})
+        json!({"stored": null, "storedNone": false, "value": true})
     );
     assert_eq!(crate::settings::conversation_value(&context, KEPT_GROUP, stt_key), None);
 
@@ -1014,13 +1014,13 @@ fn voice_tts_settings_conversation_override_inherits_global_resets_and_clears_on
 
     assert_eq!(
         conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][tts_key],
-        json!({"stored": null, "value": false})
+        json!({"stored": null, "storedNone": false, "value": false})
     );
     let (status, body) = post(&context, "/api/settings/set", json!({"setting": global_key, "value": true}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][tts_key],
-        json!({"stored": null, "value": true})
+        json!({"stored": null, "storedNone": false, "value": true})
     );
 
     let (status, body) = set_tts(KEPT_GROUP, json!(false));
@@ -1048,3 +1048,161 @@ fn voice_tts_settings_conversation_override_inherits_global_resets_and_clears_on
     assert_eq!(crate::settings::conversation_value(&context, LOST_GROUP, tts_key), None);
     let _ = root;
 }
+
+#[test]
+fn conversation_settings_and_models_distinguish_unset_from_stored_none() {
+    let (root, context) = access_fixture("stored-none markers");
+    write_config(&root, |config| {
+        config["harness"] = json!({
+            "firstRoute": "b",
+            "routes": [
+                {"id": "a", "model": "deepseek-v4-pro"},
+                {"id": "b", "model": "gpt-5"},
+            ]
+        });
+    });
+
+    // Unset conversation: stored is null, storedNone is false, inherits global firstRoute ("b").
+    assert_eq!(
+        conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][ROUTE],
+        json!({"stored": null, "storedNone": false, "value": "b"})
+    );
+    let (status, body) = admin_request(&context, "GET", "/api/settings/models", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        model_row(&body, KEPT_GROUP),
+        json!({
+            "conversation": KEPT_GROUP,
+            "admitted": true,
+            "stored": null,
+            "storedNone": false,
+            "route": "b",
+            "inChain": true,
+            "order": ["b", "a"]
+        })
+    );
+
+    // First set ("a"): history records absent old (oldStoredNone=false) -> "a" (newStoredNone=false).
+    let (status, body) = set_route(&context, KEPT_GROUP, json!("a"));
+    assert_eq!(status, 200, "{body}");
+    let (entries, _) = history_page(&context, &format!("?conversation={KEPT_GROUP}&setting={ROUTE}"));
+    assert_eq!(
+        (
+            entries[0]["old"].clone(),
+            entries[0]["oldStoredNone"].clone(),
+            entries[0]["new"].clone(),
+            entries[0]["newStoredNone"].clone()
+        ),
+        (Value::Null, json!(false), json!("a"), json!(false)),
+        "{entries:?}"
+    );
+
+    // Reset stores JSON null (storedNone=true), overriding harness.firstRoute to walk configured order.
+    let (status, body) = reset_route(&context, KEPT_GROUP);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][ROUTE],
+        json!({"stored": null, "storedNone": true, "value": null})
+    );
+    let (_, body) = admin_request(&context, "GET", "/api/settings/models", None);
+    assert_eq!(
+        model_row(&body, KEPT_GROUP),
+        json!({
+            "conversation": KEPT_GROUP,
+            "admitted": true,
+            "stored": null,
+            "storedNone": true,
+            "route": null,
+            "inChain": false,
+            "order": ["a", "b"]
+        })
+    );
+    let (entries, _) = history_page(&context, &format!("?conversation={KEPT_GROUP}&setting={ROUTE}"));
+    assert_eq!(
+        (
+            entries[0]["old"].clone(),
+            entries[0]["oldStoredNone"].clone(),
+            entries[0]["new"].clone(),
+            entries[0]["newStoredNone"].clone()
+        ),
+        (json!("a"), json!(false), Value::Null, json!(true)),
+        "{entries:?}"
+    );
+
+    // Setting after reset shows oldStoredNone=true on the audit entry.
+    let (status, body) = set_route(&context, KEPT_GROUP, json!("b"));
+    assert_eq!(status, 200, "{body}");
+    let (entries, _) = history_page(&context, &format!("?conversation={KEPT_GROUP}&setting={ROUTE}"));
+    assert_eq!(
+        (
+            entries[0]["old"].clone(),
+            entries[0]["oldStoredNone"].clone(),
+            entries[0]["new"].clone(),
+            entries[0]["newStoredNone"].clone()
+        ),
+        (Value::Null, json!(true), json!("b"), json!(false)),
+        "{entries:?}"
+    );
+
+    // A non-null-default setting reset removes the row (newStoredNone=false, storedNone=false).
+    let stt_key = crate::settings::CONVERSATION_VOICE_TRANSCRIPTION.key;
+    let (status, body) = post(&context, "/api/settings/conversation/set", json!({"conversation": KEPT_GROUP, "setting": stt_key, "value": true}));
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(&context, "/api/settings/conversation/reset", json!({"conversation": KEPT_GROUP, "setting": stt_key}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        conversation_entry(&context, KEPT_GROUP).unwrap()["settings"][stt_key],
+        json!({"stored": null, "storedNone": false, "value": false})
+    );
+    let (entries, _) = history_page(&context, &format!("?conversation={KEPT_GROUP}&setting={stt_key}"));
+    assert_eq!(
+        (
+            entries[0]["old"].clone(),
+            entries[0]["oldStoredNone"].clone(),
+            entries[0]["new"].clone(),
+            entries[0]["newStoredNone"].clone()
+        ),
+        (json!(true), json!(false), Value::Null, json!(false)),
+        "{entries:?}"
+    );
+}
+
+#[test]
+fn conversation_settings_undo_restoring_stored_none_refuses_unadmitted_conversation_with_409() {
+    let (root, context) = access_fixture("undo stored-none unadmitted");
+    let (status, body) = set_route(&context, LOST_GROUP, json!("primary"));
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = reset_route(&context, LOST_GROUP);
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = set_route(&context, LOST_GROUP, json!("backup"));
+    assert_eq!(status, 200, "{body}");
+
+    let (entries, _) = history_page(&context, &format!("?conversation={LOST_GROUP}&setting={ROUTE}"));
+    let entry_id = entries[0]["entry"].clone();
+
+    // Unadmit LOST_GROUP without clearing stored rows (deny list).
+    write_config(&root, |config| config["deny"]["groups"] = json!([7002]));
+    let audit_before = audit_rows(&root).len();
+
+    let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entry_id}));
+    assert_eq!(
+        (status, body["error"].clone()),
+        (409, json!(NOT_ADMITTED)),
+        "undo restoring stored-none must refuse unadmitted conversation: {body}"
+    );
+    assert_eq!(
+        crate::settings::conversation_value(&context, LOST_GROUP, ROUTE),
+        Some(json!("backup"))
+    );
+    assert_eq!(audit_rows(&root).len(), audit_before);
+
+    // Re-admitting allows the same undo to restore stored-none (Some(Value::Null)).
+    write_config(&root, |config| config["deny"]["groups"] = json!([]));
+    let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entry_id}));
+    assert_eq!((status, body["stored"].clone()), (200, Value::Null), "{body}");
+    assert_eq!(
+        crate::settings::conversation_value(&context, LOST_GROUP, ROUTE),
+        Some(Value::Null)
+    );
+}
+

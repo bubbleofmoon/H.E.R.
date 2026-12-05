@@ -194,6 +194,9 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
   const [savedPersona, setSavedPersona] = useState<string>('');
   const [draftPersona, setDraftPersona] = useState<string>('');
   const [routes, setRoutes] = useState<ModelRoutesResponse['routes']>([]);
+  const [globalFirstRoute, setGlobalFirstRoute] = useState<string | null>(null);
+  const [routeStoredNone, setRouteStoredNone] = useState(false);
+  const [routeRow, setRouteRow] = useState<ModelRoutesResponse['conversations'][number] | null>(null);
   const [savedRoute, setSavedRoute] = useState<string>('');
   const [draftRoute, setDraftRoute] = useState<string>('');
   const [savedVoiceOverrides, setSavedVoiceOverrides] = useState<
@@ -441,7 +444,10 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
 
       if (modelsRes.status === 'fulfilled') {
         setRoutes(modelsRes.value.routes || []);
+        setGlobalFirstRoute(modelsRes.value.firstRoute ?? null);
         const row = modelsRes.value.conversations.find((c) => c.conversation === conversationKey);
+        setRouteRow(row ?? null);
+        setRouteStoredNone(Boolean(row?.storedNone));
         const storedRoute = row?.stored || '';
         const prevSaved = savedRef.current.route;
         const wasLoaded = hasLoadedRef.current.route;
@@ -875,10 +881,17 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
     }
   };
 
+  const formatHistoryValue = (val: unknown, storedNone?: boolean): string => {
+    if (val === undefined) return '（未定义）';
+    if (val === null) return storedNone ? 'null（已设为空）' : 'null（无存储值）';
+    if (typeof val === 'string') return val;
+    return JSON.stringify(val);
+  };
+
   const handleUndoSettingEntry = (entry: SettingsHistoryEntry) => {
     openConfirm({
       title: `撤销配置变更 ${entry.setting}？`,
-      description: `将回退至修改前的值（${JSON.stringify(entry.old)}）。`,
+      description: `将回退至修改前的值（${formatHistoryValue(entry.old, entry.oldStoredNone)}）。`,
       confirmLabel: '确认撤销',
       danger: true,
       onConfirm: async () => {
@@ -1511,13 +1524,35 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                   }}
                   disabled={!admitted}
                 >
-                  <option value="">（使用全局配置顺序）</option>
+                  <option value="">
+                    {savedRoute
+                      ? '（设为空：按路由链配置顺序，不跟随全局首选）'
+                      : routeStoredNone
+                        ? '（已设为空：按路由链配置顺序）'
+                        : globalFirstRoute
+                          ? `（跟随全局首选：${globalFirstRoute}）`
+                          : '（跟随全局配置顺序）'}
+                  </option>
+                  {savedRoute && !routes.some((r) => r.id === savedRoute) && (
+                    <option value={savedRoute}>{savedRoute}（不在当前路由链中）</option>
+                  )}
                   {routes.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.id} — {r.model} ({r.health.state})
                     </option>
                   ))}
                 </Select>
+                <p className="text-micro text-fg-muted">
+                  {savedRoute
+                    ? routeRow && !routeRow.inChain
+                      ? `当前生效来源：本会话指定（${savedRoute}，不在当前路由链中，已回落${routeRow.order[0] ? `至 ${routeRow.order[0]}` : ''}）。`
+                      : `当前生效来源：本会话指定（${savedRoute}）。`
+                    : routeStoredNone
+                      ? `当前生效来源：本会话已设为空（覆盖全局首选，按路由链配置顺序${routeRow?.order[0] ? `：${routeRow.order[0]}` : ''}）。`
+                      : globalFirstRoute
+                        ? `当前生效来源：全局首选（harness.firstRoute = ${globalFirstRoute}）${routeRow && !routeRow.inChain ? `（不在当前路由链中，已回落${routeRow.order[0] ? `至 ${routeRow.order[0]}` : ''}）` : ''}。`
+                        : `当前生效来源：全局配置顺序${routeRow?.order[0] ? `（首条：${routeRow.order[0]}）` : ''}。`}
+                </p>
               </div>
 
               {VOICE_TOGGLE_FIELDS.map((field) => {
@@ -1585,7 +1620,8 @@ export const ConversationInspector: React.FC<{ conversationKey: string }> = ({
                         <div className="min-w-0">
                           <div className="font-mono text-fg">{entry.setting}</div>
                           <div className="truncate text-fg-muted">
-                            {JSON.stringify(entry.old)} → {JSON.stringify(entry.new)}
+                            {formatHistoryValue(entry.old, entry.oldStoredNone)} →{' '}
+                            {formatHistoryValue(entry.new, entry.newStoredNone)}
                           </div>
                         </div>
                         <Button

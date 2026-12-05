@@ -28,6 +28,7 @@ interface MergedConversationRow {
   admitted: boolean;
   served: boolean;
   route: string | null;
+  routeStoredNone: boolean;
   routeWarning: boolean;
   personaName: string;
   isDefaultPersona: boolean;
@@ -137,7 +138,10 @@ export const ConversationsPage: React.FC = () => {
       warnings.push('单会话设置读取失败');
     }
 
-    const modelsMap = new Map<string, { route: string | null; inChain: boolean; order: string[] }>();
+    const modelsMap = new Map<
+      string,
+      { route: string | null; storedNone: boolean; inChain: boolean; order: string[] }
+    >();
     if (modelsRes.status === 'fulfilled') {
       if (modelsRes.value.error) warnings.push(`模型链配置异常：${modelsRes.value.error}`);
       if (modelsRes.value.storeError) warnings.push(`路由存储异常：${modelsRes.value.storeError}`);
@@ -145,6 +149,7 @@ export const ConversationsPage: React.FC = () => {
         keySet.add(item.conversation);
         modelsMap.set(item.conversation, {
           route: item.route,
+          storedNone: Boolean(item.storedNone),
           inChain: item.inChain,
           order: item.order,
         });
@@ -238,6 +243,7 @@ export const ConversationsPage: React.FC = () => {
           admitted: settingRow?.admitted ?? false,
           served: Boolean(modelRow || stateRow || sessionKeys.has(key)),
           route,
+          routeStoredNone: Boolean(modelRow?.storedNone),
           routeWarning: Boolean(route !== null && modelRow && !modelRow.inChain),
           personaName,
           isDefaultPersona: !overrideId,
@@ -629,7 +635,7 @@ export const ConversationsPage: React.FC = () => {
                       )}
                     </td>
                     <td className="px-3 py-2.5 font-mono">
-                      <span>{row.route || '默认顺序'}</span>
+                      <span>{row.route || (row.routeStoredNone ? '已设为空（默认顺序）' : '默认顺序')}</span>
                       {row.routeWarning && (
                         <Badge tone="warn" className="ml-1.5">
                           不在链内

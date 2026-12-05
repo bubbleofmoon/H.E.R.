@@ -86,6 +86,7 @@ export interface ConversationRouteBinding {
   conversation: string;
   admitted?: boolean;
   stored?: string | null;
+  storedNone?: boolean;
   route?: string | null;
   inChain?: boolean;
   order?: string[];
@@ -311,7 +312,9 @@ export interface SettingsHistoryEntry {
   scope: string;
   setting: string;
   old: unknown;
+  oldStoredNone?: boolean;
   new: unknown;
+  newStoredNone?: boolean;
 }
 
 export interface SettingsHistoryResponse {

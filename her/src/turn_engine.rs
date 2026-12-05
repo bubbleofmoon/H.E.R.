@@ -2043,10 +2043,22 @@ impl TurnEngine {
     ) -> TurnOutcome {
         match adapter {
             Adapter::Harness => {
-                let fresh = match self.context.load_config() {
-                    Ok(c) => c,
-                    Err(e) => {
+                let ctx = self.context.clone();
+                let fresh = match tokio::task::spawn_blocking(move || ctx.load_config()).await {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => {
                         let msg = e.to_string();
+                        self.finish_turn(active, "failed", &msg);
+                        return TurnOutcome::bridge_failure(
+                            adapter.id(),
+                            active.turn_id(),
+                            Some(active.turn_token.clone()),
+                            active.unsubmitted,
+                            msg,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("harness config worker stopped: {e}");
                         self.finish_turn(active, "failed", &msg);
                         return TurnOutcome::bridge_failure(
                             adapter.id(),
@@ -2125,30 +2137,39 @@ impl TurnEngine {
             Ok(false) => {}
         }
 
-        let route = match ModelRoute::for_conversation(&self.context, cfg, &key) {
-            Ok(r) => r,
-            Err(e) => {
-                self.finish_turn(active, "failed", &e);
-                return TurnOutcome::bridge_failure(
-                    "harness",
-                    active.turn_id(),
-                    Some(active.turn_token.clone()),
-                    active.unsubmitted,
-                    e,
-                );
-            }
-        };
-        let harness = match Harness::open(&self.context) {
-            Ok(h) => h,
-            Err(e) => {
-                self.finish_turn(active, "failed", &e);
-                return TurnOutcome::bridge_failure(
-                    "harness",
-                    active.turn_id(),
-                    Some(active.turn_token.clone()),
-                    active.unsubmitted,
-                    e,
-                );
+        let (route, harness) = {
+            let context = self.context.clone();
+            let config = cfg.clone();
+            let conv_key = key.clone();
+            match tokio::task::spawn_blocking(move || {
+                let route = ModelRoute::for_conversation(&context, &config, &conv_key)?;
+                let harness = Harness::open(&context)?;
+                Ok::<_, String>((route, harness))
+            })
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    self.finish_turn(active, "failed", &e);
+                    return TurnOutcome::bridge_failure(
+                        "harness",
+                        active.turn_id(),
+                        Some(active.turn_token.clone()),
+                        active.unsubmitted,
+                        e,
+                    );
+                }
+                Err(e) => {
+                    let msg = format!("harness preparation worker stopped: {e}");
+                    self.finish_turn(active, "failed", &msg);
+                    return TurnOutcome::bridge_failure(
+                        "harness",
+                        active.turn_id(),
+                        Some(active.turn_token.clone()),
+                        active.unsubmitted,
+                        msg,
+                    );
+                }
             }
         };
         let Some(recorder) = active.recorder.clone() else {
@@ -5786,6 +5807,73 @@ mod tests {
             sent_messages.lock().unwrap().as_slice(),
             ["offline fallback"],
             "policy refusal and dispatched timeout must stay silent"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_harness_offloads_route_and_store_preparation_on_current_thread_runtime() {
+        let fix = EngineFixture::new(
+            "run-harness-offload",
+            "chat",
+            json!({
+                "consoleToken": "synthetic-console-token-269",
+                "ownerQQ": 8808,
+                "allow": {"groups": [42]}
+            }),
+        );
+        crate::settings::apply(
+            &fix.context,
+            "harness.model",
+            &json!("fake-chat"),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        let cfg = fix.cfg();
+        let engine = TurnEngine::new(&fix.context, &cfg, true).unwrap();
+        crate::harness::routes::set_selected_hook_for_test(|| {
+            std::thread::sleep(Duration::from_millis(250));
+        });
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_ref = ticks.clone();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let ticker = tokio::spawn(async move {
+            while done_rx.try_recv().is_err() {
+                ticks_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let outcome = engine
+            .run(TurnRequest {
+                key: "group:42".into(),
+                reason: "chat".into(),
+                inbound: vec![],
+                prompt_refs: vec![],
+                cfg,
+                control: TurnControl::default_harness(),
+                payload: TurnPayload::Chat {
+                    prompt: crate::chat::Prompt::from("hi"),
+                    mode: Mode::Chat,
+                    media: vec![],
+                    ack: None,
+                    before_turn: None,
+                },
+            })
+            .await;
+
+        let _ = done_tx.send(());
+        ticker.await.unwrap();
+
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Failed { .. }),
+            "expected fast config/key failure after store read: {outcome:?}"
+        );
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::SeqCst) >= 5,
+            "run_harness blocked current_thread tokio reactor while waiting in routes::selected (ticks={})",
+            ticks.load(std::sync::atomic::Ordering::SeqCst)
         );
     }
 }

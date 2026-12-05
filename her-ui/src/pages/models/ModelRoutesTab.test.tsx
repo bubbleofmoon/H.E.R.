@@ -203,4 +203,100 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
       },
     ]);
   });
+
+  it('distinguishes storedNone from unset global firstRoute and shows route source in the conversation table', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        let payload: Record<string, unknown> = { ok: true };
+        if (url === '/api/auth/status') {
+          payload = { ok: true, passwordSet: true, authenticated: true, authKind: 'browser' };
+        } else if (url === '/api/settings') {
+          payload = { ok: true, settings: [] };
+        } else if (url === '/api/settings/models') {
+          payload = {
+            ok: true,
+            setting: 'conversation.route',
+            firstRoute: 'backup',
+            routes: [
+              { id: 'primary', model: 'gpt-5', reasoningEffort: null, maxOutputTokens: null, retry429: false },
+              { id: 'backup', model: 'gpt-4.1', reasoningEffort: null, maxOutputTokens: null, retry429: true },
+            ],
+            conversations: [
+              {
+                conversation: 'group:101',
+                admitted: true,
+                stored: null,
+                storedNone: true,
+                route: null,
+                inChain: false,
+                order: ['primary', 'backup'],
+              },
+              {
+                conversation: 'group:102',
+                admitted: true,
+                stored: null,
+                storedNone: false,
+                route: 'backup',
+                inChain: true,
+                order: ['backup', 'primary'],
+              },
+              {
+                conversation: 'group:103',
+                admitted: true,
+                stored: 'primary',
+                storedNone: false,
+                route: 'primary',
+                inChain: true,
+                order: ['primary', 'backup'],
+              },
+              {
+                conversation: 'group:104',
+                admitted: true,
+                stored: 'retired',
+                storedNone: false,
+                route: 'retired',
+                inChain: false,
+                order: ['primary', 'backup'],
+              },
+            ],
+          };
+        } else if (url === '/api/socialV2/states') {
+          payload = { ok: true, conversations: [] };
+        } else if (url === '/api/pending') {
+          payload = { ok: true, pending: [] };
+        } else if (url === '/api/qq/login') {
+          payload = { ok: true, state: 'ready' };
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <ConsoleProvider>
+          <ModelRoutesTab />
+        </ConsoleProvider>,
+      );
+    });
+
+    const row101 = (await screen.findByText('group:101')).closest('tr')!;
+    expect(row101).toHaveTextContent('已设为空（按链顺序）');
+    expect(row101).toHaveTextContent('配置顺序（已设为空）');
+    expect(row101).not.toHaveTextContent('跟随全局');
+
+    const row102 = screen.getByText('group:102').closest('tr')!;
+    expect(row102).toHaveTextContent('跟随全局');
+    expect(row102).toHaveTextContent('在链内（全局首选）');
+
+    const row103 = screen.getByText('group:103').closest('tr')!;
+    expect(row103).toHaveTextContent('在链内（会话指定）');
+
+    const row104 = screen.getByText('group:104').closest('tr')!;
+    expect(row104).toHaveTextContent('链外已回落（会话指定）');
+  });
 });

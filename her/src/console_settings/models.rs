@@ -1,7 +1,7 @@
 //! #162: the model route list (`GET /api/settings/models`), which replaces the DSH model
 //! catalog views for harness conversations: the selected runtime's harness chain in configured order, each route with
 //! its settings, its health (`harness::route_health::report`) and its price now (`pricing::rates_at`), and per
-//! conversation the route its harness turns ask first and the order they walk (the rules of `harness::routes::selected`
+//! conversation the selected route (asked first only when in the chain) and the order they walk (the rules of `harness::routes::selected`
 //! on the stored values, `harness::routes::conversation_order`). It reads only the configuration, the settings store and
 //! the route health file, never DSH or a model. A conversation's route is the conversation setting `conversation.route`:
 //! set, reset, undone and listed in history through the settings routes, which check admission under the configuration
@@ -47,10 +47,11 @@ pub(super) fn redact_route_settings(context: &RuntimeContext, reply: &mut Value)
 /// `harness.firstRoute`, `null` for none), `routes` in configured order (`id`, `model`, `reasoningEffort`,
 /// `maxOutputTokens`, `retry429`, `health` with `state` `ok`, `failed` or `unknown` and, when known, `since` and `class`,
 /// `price` with its label, currency, symbol, unit, tier, whether it is an estimate and its four rates), `allFailed`, and
-/// `conversations` (each admitted conversation or one with a stored value: `conversation`, `admitted`, `stored`, `route`,
-/// the route its next turn asks first or `null`, `inChain`, and `order`, the route ids its next turn walks). A chain that
-/// is not configured or invalid gives `error` and no routes; `healthError` and `storeError` say why route health or
-/// stored values cannot be read. Route ids and models are shown with credentials redacted.
+/// `conversations` (each admitted conversation or one with a stored value: `conversation`, `admitted`, `stored`,
+/// `storedNone` (`true` when `null` is explicitly stored rather than unset), `route`, the selected route—asked first
+/// only when `inChain`—or `null`, `inChain`, and `order`, the route ids its next turn walks). A chain that is not
+/// configured or invalid gives `error` and no routes; `healthError` and `storeError` say why route health or stored
+/// values cannot be read. Route ids and models are shown with credentials redacted.
 pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     let models_snap = crate::settings::models_snapshot(context, super::conversation::admitted_conversations)?;
     let cfg = &models_snap.cfg;
@@ -139,6 +140,7 @@ pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                         "conversation": row["conversation"],
                         "admitted": row["admitted"],
                         "stored": entry["stored"].as_str().map(shown),
+                        "storedNone": entry["storedNone"].as_bool().unwrap_or(false),
                         "route": route.map(shown),
                         "inChain": route.is_some_and(|id| chain.iter().any(|known| known.id == id)),
                         "order": order,
