@@ -9201,7 +9201,21 @@ fn audit_snapshot(context: &RuntimeContext) -> Result<Vec<(String, String)>, Str
 /// None when the text is not JSON.
 pub(crate) fn config_registry_free_sha(text: &str) -> Option<String> {
     let document: Value = serde_json::from_str(text).ok()?;
-    Some(sha256_hex(&crate::settings::registry_free(&document).to_string()))
+    Some(sha256_hex(
+        &crate::settings::registry_free(&document).to_string(),
+    ))
+}
+
+/// The digest of a configuration with the specified ordinary registry pointers removed;
+/// None when the text is not JSON.
+pub(crate) fn config_registry_free_sha_for<'a>(
+    text: &str,
+    pointers: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let document: Value = serde_json::from_str(text).ok()?;
+    Some(sha256_hex(
+        &crate::settings::registry_free_for(&document, pointers).to_string(),
+    ))
 }
 
 pub(crate) fn sha256_hex(s: &str) -> String {
@@ -9329,6 +9343,8 @@ fn audit_write(
         if path == "config/config.json" {
             if let Some(sha) = config_registry_free_sha(now) {
                 record["afterRegistryFreeSha"] = json!(sha);
+                record["afterRegistryPointers"] =
+                    json!(crate::settings::ordinary_registry_pointers());
             }
         }
         changed.push(record);

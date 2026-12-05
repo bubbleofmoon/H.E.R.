@@ -14,30 +14,29 @@ use serde_json::{json, Value};
 /// The global settings API applies the same credential masking as the model route list. This changes only response
 /// fields. The settings view marks a masked effective value so the editor can require a full replacement.
 pub(super) fn redact_route_settings(context: &RuntimeContext, reply: &mut Value) {
-    let credentials = crate::settings::stored_secrets(context).map(|mut keys| {
-        keys.extend(crate::settings::harness_credential(context));
-        keys.sort_unstable_by_key(|key| std::cmp::Reverse(key.len()));
-        keys
-    });
-    let creds_ref = credentials.as_deref().ok();
+    let material = crate::settings::route_redaction_material(context);
+    let (creds_ref, hashes_ref): (Option<&[String]>, &[(usize, String)]) = match &material {
+        Ok((keys, hashes)) => (Some(keys.as_slice()), hashes.as_slice()),
+        Err(_) => (None, &[]),
+    };
     if let Some(settings) = reply.get_mut("settings").and_then(Value::as_array_mut) {
         if let Some(entry) = settings.iter_mut().find(|entry| entry["key"] == HARNESS_ROUTES.key) {
-            crate::settings::redact_route_array(&mut entry["stored"], creds_ref);
-            if crate::settings::redact_route_array(&mut entry["value"], creds_ref) {
+            crate::settings::redact_route_array_with_hashes(&mut entry["stored"], creds_ref, hashes_ref);
+            if crate::settings::redact_route_array_with_hashes(&mut entry["value"], creds_ref, hashes_ref) {
                 entry["redacted"] = json!(true);
             }
         }
     }
     if let Some(entries) = reply.get_mut("entries").and_then(Value::as_array_mut) {
         for entry in entries.iter_mut().filter(|entry| entry["setting"] == HARNESS_ROUTES.key) {
-            crate::settings::redact_route_array(&mut entry["old"], creds_ref);
-            crate::settings::redact_route_array(&mut entry["new"], creds_ref);
+            crate::settings::redact_route_array_with_hashes(&mut entry["old"], creds_ref, hashes_ref);
+            crate::settings::redact_route_array_with_hashes(&mut entry["new"], creds_ref, hashes_ref);
         }
     }
     if reply["setting"] == HARNESS_ROUTES.key {
         for field in ["value", "stored"] {
             if let Some(value) = reply.get_mut(field) {
-                crate::settings::redact_route_array(value, creds_ref);
+                crate::settings::redact_route_array_with_hashes(value, creds_ref, hashes_ref);
             }
         }
     }
@@ -61,9 +60,11 @@ pub(super) fn list(context: &RuntimeContext) -> Result<Value, (u16, String)> {
         .then(|| models_snap.endpoint_snapshot.as_ref().map(|snap| snap.all_secrets.as_slice()))
         .flatten();
     let shown = |text: &str| match route_credentials {
-        Some(keys) => keys
-            .iter()
-            .fold(text.to_string(), |acc, key| crate::harness::redact_credential(&acc, key)),
+        Some(keys) => crate::harness::routes::redact_credentials_and_hashes(
+            text,
+            keys,
+            &models_snap.known_secret_hashes,
+        ),
         None => "[REDACTED]".to_string(),
     };
     let mut reply = json!({"ok": true, "setting": CONVERSATION_ROUTE.key});

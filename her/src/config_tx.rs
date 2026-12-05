@@ -1194,6 +1194,120 @@ fn validate_isolated_audit_backups(
     Ok(pending)
 }
 
+fn matches_legacy_registry_free(current: &str, expected: &str) -> bool {
+    const ADDED_BATCHES: &[&[&str]] = &[
+        // #237 route-list addition (targeted pre-upgrade case)
+        &["/harness/routes"],
+        // #560 / #193 / #527 recent ordinary registry additions
+        &[
+            "/harness/contextTokens",
+            "/harness/historyShare",
+            "/harness/maxTokens",
+            "/harness/summaries",
+            "/voice/autoReadback",
+            "/voice/stt/enabled",
+            "/voice/stt/helper",
+            "/voice/stt/maxBytes",
+            "/voice/stt/maxSeconds",
+            "/voice/stt/timeoutMs",
+            "/voice/tts/enabled",
+            "/voice/tts/endpoint",
+            "/voice/tts/maxChars",
+            "/voice/tts/promptLang",
+            "/voice/tts/promptText",
+            "/voice/tts/refAudio",
+            "/voice/tts/textLang",
+            "/voice/tts/timeoutMs",
+        ],
+        // #23 / #26 / #22 / #458 / #443 additions
+        &[
+            "/gateway/kind",
+            "/harness/apiBaseUrl",
+            "/memory/autoFlush/contextPct",
+            "/memory/autoFlush/enabled",
+            "/memory/autoFlush/maxSessionsPerDay",
+            "/memory/autoFlush/minIntervalMinutes",
+            "/memory/cards/maxTokens",
+            "/memory/cards/privateApproval",
+            "/memory/digest/dailyTokenCap",
+            "/memory/digest/maxInputChars",
+            "/memory/inject/relatedTopK",
+            "/memory/layers/conversationTokens",
+            "/memory/layers/identityTokens",
+            "/memory/layers/materialItems",
+            "/memory/layers/materialTokens",
+            "/memory/layers/relationshipTokens",
+            "/rules/boundary/encourageOtherRelationships",
+            "/rules/boundary/pushBack",
+            "/rules/triggered/admitAi",
+            "/rules/triggered/crisis",
+            "/rules/triggered/crisisAlert",
+        ],
+        // #162 / #34 additions
+        &[
+            "/harness/firstRoute",
+            "/reminders/maxAheadDays",
+            "/reminders/maxPerConversation",
+            "/reminders/maxTotal",
+            "/reminders/minRepeatMinutes",
+        ],
+    ];
+    let current_pointers = crate::settings::ordinary_registry_pointers();
+    // Check excluding `/harness/routes` alone first, then cumulative historical batches.
+    let mut excluded: Vec<&str> = Vec::new();
+    for (idx, batch) in ADDED_BATCHES.iter().enumerate() {
+        excluded.extend_from_slice(batch);
+        let pointers = current_pointers
+            .iter()
+            .copied()
+            .filter(|ptr| !excluded.contains(ptr));
+        if crate::console::config_registry_free_sha_for(current, pointers).as_deref()
+            == Some(expected)
+        {
+            return true;
+        }
+        // Pre-#527 registries also stripped `/engineDefault`.
+        if idx >= 1 {
+            let pointers_with_legacy_engine = current_pointers
+                .iter()
+                .copied()
+                .filter(|ptr| !excluded.contains(ptr))
+                .chain(std::iter::once("/engineDefault"));
+            if crate::console::config_registry_free_sha_for(current, pointers_with_legacy_engine)
+                .as_deref()
+                == Some(expected)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn config_matches_audit_digest(f: &Value, current: &str) -> bool {
+    let after_sha_matches = || {
+        f.get("afterSha").and_then(Value::as_str)
+            == Some(crate::console::sha256_hex(current).as_str())
+    };
+    let Some(expected) = f.get("afterRegistryFreeSha").and_then(Value::as_str) else {
+        return after_sha_matches();
+    };
+    if let Some(recorded_pointers) = f
+        .get("afterRegistryPointers")
+        .and_then(Value::as_array)
+        .filter(|arr| arr.iter().all(Value::is_string))
+    {
+        let pointers = recorded_pointers.iter().filter_map(Value::as_str);
+        return crate::console::config_registry_free_sha_for(current, pointers).as_deref()
+            == Some(expected)
+            || crate::console::config_registry_free_sha(current).as_deref() == Some(expected)
+            || after_sha_matches();
+    }
+    crate::console::config_registry_free_sha(current).as_deref() == Some(expected)
+        || after_sha_matches()
+        || matches_legacy_registry_free(current, expected)
+}
+
 fn snapshot_isolated_undo_targets(
     context: &RuntimeContext,
     files: &[Value],
@@ -1208,14 +1322,11 @@ fn snapshot_isolated_undo_targets(
         })?;
         let snapshot = current_opt.as_ref().map(|text| text.as_bytes().to_vec());
         let current = current_opt.unwrap_or_default();
-        let unchanged = match f.get("afterRegistryFreeSha").and_then(Value::as_str) {
-            Some(expected) if file == "config/config.json" => {
-                crate::console::config_registry_free_sha(&current).as_deref() == Some(expected)
-            }
-            _ => {
-                f.get("afterSha").and_then(Value::as_str)
-                    == Some(crate::console::sha256_hex(&current).as_str())
-            }
+        let unchanged = if file == "config/config.json" {
+            config_matches_audit_digest(f, &current)
+        } else {
+            f.get("afterSha").and_then(Value::as_str)
+                == Some(crate::console::sha256_hex(&current).as_str())
         };
         if !unchanged {
             return Err(CommitError::plain(

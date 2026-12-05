@@ -728,3 +728,140 @@ fn harness_route_list_view_fails_closed_and_redacts_invalid_non_null_routes() {
     assert_eq!(set_quiet(&context, json!(4500)).0, 200);
     assert!(history_page(&context, "?setting=harness.routes").0.is_empty(), "invalid routes must not seed");
 }
+
+#[test]
+fn harness_route_list_undo_preserves_fail_closed_over_unseeded_invalid_file_value() {
+    // Part A: When config.json originally held an invalid (never seeded) harness.routes,
+    // undoing the first valid set must refuse with 409 rather than deleting /harness/routes
+    // and silently falling back to harness.model.
+    let (root, context) = model_fixture("undo over unseeded invalid routes");
+    let invalid = json!([{"id": "first", "model": "model-a", "retry429": "bad-input"}]);
+    write_config(&root, |config| {
+        config["harness"] = json!({"model": "fallback", "routes": invalid});
+    });
+    assert!(next_turn_model(&context).is_err(), "invalid file routes must fail closed");
+
+    let valid = json!([{"id": "valid", "model": "model-valid"}]);
+    let (status, reply) = set_setting(&context, ROUTES_KEY, valid.clone());
+    assert_eq!(status, 200, "{reply}");
+    let (entries, _) = history_page(&context, "?setting=harness.routes");
+    assert_eq!(entries.len(), 1, "invalid file routes must not seed: {entries:?}");
+    assert!(entries[0]["old"].is_null());
+
+    let (status, reply) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
+    assert_eq!(status, 409, "undo over unseeded invalid routes must refuse: {reply}");
+    assert_ne!(
+        next_turn_model(&context).as_deref(),
+        Ok("fallback"),
+        "undo must never silently fall back to harness.model"
+    );
+    assert_eq!(next_turn_model(&context).as_deref(), Ok("model-valid"));
+    assert_eq!(stored_config(&root)["harness"]["routes"][0]["id"], "valid");
+
+    // Explicit reset intentionally clears routes to fall back to harness.model.
+    let (status, reply) = post(&context, "/api/settings/reset", json!({"setting": ROUTES_KEY}));
+    assert_eq!((status, &reply["value"]), (200, &Value::Null), "{reply}");
+    assert_eq!(next_turn_model(&context).as_deref(), Ok("fallback"));
+
+    // Part B: When config.json originally had NO harness.routes, undoing the first set still succeeds.
+    let (root_clean, ctx_clean) = model_fixture("undo over absent routes");
+    write_config(&root_clean, |config| {
+        config["harness"] = json!({"model": "fallback"});
+    });
+    let (status, reply) = set_setting(&ctx_clean, ROUTES_KEY, valid);
+    assert_eq!(status, 200, "{reply}");
+    let (entries_clean, _) = history_page(&ctx_clean, "?setting=harness.routes");
+    let (status, reply) = post(
+        &ctx_clean,
+        "/api/settings/undo",
+        json!({"entry": entries_clean[0]["entry"]}),
+    );
+    assert_eq!(status, 200, "undo over absent routes must still restore fallback: {reply}");
+    assert_eq!(next_turn_model(&ctx_clean).as_deref(), Ok("fallback"));
+    assert!(stored_config(&root_clean)["harness"].get("routes").is_none());
+}
+
+#[test]
+fn harness_route_list_history_redacts_rotated_credentials() {
+    // Part A: Disk credential (`config/harness-api-key`) rotated to a new key (and later removed).
+    let (disk_root, disk_ctx) = settings_fixture("route history disk key rotation");
+    let old_disk = "fixture-old-disk-tok-277";
+    let new_disk = "fixture-new-disk-tok-277";
+    std::fs::write(disk_root.0.join("config/harness-api-key"), old_disk).unwrap();
+    let initial_routes = json!([
+        {"id": format!("r-{old_disk}"), "model": format!("m-{old_disk}")}
+    ]);
+    write_config(&disk_root, |cfg| cfg["harness"] = json!({"routes": initial_routes}));
+    assert_eq!(set_quiet(&disk_ctx, json!(4500)).0, 200, "seed routes while old_disk is active");
+    let updated_routes = json!([
+        {"id": "clean-route", "model": "clean-model"}
+    ]);
+    assert_eq!(set_setting(&disk_ctx, ROUTES_KEY, updated_routes).0, 200);
+
+    // Rotate config/harness-api-key on disk to new_disk.
+    std::fs::write(disk_root.0.join("config/harness-api-key"), new_disk).unwrap();
+    let (entries, _) = history_page(&disk_ctx, "?setting=harness.routes");
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(
+        !json!(entries).to_string().contains(old_disk),
+        "history must redact rotated disk key: {entries:?}"
+    );
+    assert_eq!(entries[0]["old"][0]["model"], "m-[REDACTED]");
+    assert_eq!(entries[1]["new"][0]["id"], "r-[REDACTED]");
+
+    // Removing config/harness-api-key completely must still keep the historical key masked.
+    std::fs::remove_file(disk_root.0.join("config/harness-api-key")).unwrap();
+    let (entries_removed, _) = history_page(&disk_ctx, "?setting=harness.routes");
+    assert!(
+        !json!(entries_removed).to_string().contains(old_disk),
+        "history must still redact removed disk key: {entries_removed:?}"
+    );
+    let (undo_st, undo_reply) = post(
+        &disk_ctx,
+        "/api/settings/undo",
+        json!({"entry": entries_removed[0]["entry"]}),
+    );
+    assert_eq!(undo_st, 200, "{undo_reply}");
+    assert!(
+        !undo_reply.to_string().contains(old_disk),
+        "undo reply must redact historical rotated disk key: {undo_reply}"
+    );
+
+    // Part B: DB secret (`harness.apiKey`) rotated to a new key and then reset.
+    let (db_root, db_ctx) = settings_fixture("route history db key rotation");
+    let old_db = "fixture-old-db-tok-277";
+    let new_db = "fixture-new-db-tok-277";
+    let routes_with_db_key = json!([
+        {"id": format!("r-{old_db}"), "model": format!("m-{old_db}")}
+    ]);
+    let (st, reply) = set_setting(&db_ctx, ROUTES_KEY, routes_with_db_key);
+    assert_eq!(st, 200, "{reply}");
+    let (st, reply) = set_setting(&db_ctx, "harness.apiKey", json!(old_db));
+    assert_eq!(st, 200, "{reply}");
+    let (st, reply) = set_setting(&db_ctx, "harness.apiKey", json!(new_db));
+    assert_eq!(st, 200, "{reply}");
+    let (st, reply) = post(&db_ctx, "/api/settings/reset", json!({"setting": "harness.apiKey"}));
+    assert_eq!(st, 200, "{reply}");
+
+    let (db_entries, _) = history_page(&db_ctx, "?setting=harness.routes");
+    assert!(
+        !json!(db_entries).to_string().contains(old_db),
+        "history must redact rotated and reset DB key: {db_entries:?}"
+    );
+    let view = setting_view(&db_ctx, ROUTES_KEY);
+    assert!(
+        !view.to_string().contains(old_db),
+        "settings view must redact rotated DB key: {view}"
+    );
+    let (m_st, models_reply) = admin_request(&db_ctx, "GET", "/api/settings/models", None);
+    assert_eq!(m_st, 200, "{models_reply}");
+    assert!(
+        !models_reply.to_string().contains(old_db),
+        "models API must redact rotated DB key: {models_reply}"
+    );
+    let raw_db = std::fs::read(db_root.0.join("data/settings.db")).unwrap();
+    assert!(
+        !raw_db.windows(old_db.len()).any(|w| w == old_db.as_bytes()),
+        "raw settings.db must retain zero bytes of rotated DB secret"
+    );
+}
