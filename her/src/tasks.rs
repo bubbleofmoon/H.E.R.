@@ -12,7 +12,7 @@
 
 use crate::lifecycle::Effective;
 use crate::task_runs::{Claim, Finish, RunHandle, RunSource, RunView, TaskStore};
-use jiff::{tz::{AmbiguousOffset, AmbiguousTimestamp, TimeZone}, Timestamp};
+use jiff::{tz::{AmbiguousTimestamp, TimeZone}, Timestamp};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,40 +46,30 @@ impl Schedule {
     }
 }
 
-/// Resolves a daily wall-clock time to its UTC instant: a fold uses its first occurrence and a DST gap
+/// Resolves a civil wall-clock time to its UTC instant: a fold uses its first occurrence and a DST gap
 /// shifts forward to the post-gap valid time (`compatible()`).
-fn resolve_daily_slot(slot: AmbiguousTimestamp) -> Option<Timestamp> {
+fn resolve_civil_slot(slot: AmbiguousTimestamp) -> Option<Timestamp> {
     slot.compatible().ok()
 }
 
 /// The first slot strictly after `after_ms` (`stamp > after_ms`), using the offset in force at the slot.
 ///
-/// Daily schedules resolve DST gaps (`AmbiguousOffset::Gap`) to the shifted post-gap valid time and folds
-/// to their first occurrence. Monthly schedules continue to skip DST gaps until `#335`.
+/// Daily and monthly schedules resolve DST gaps (`AmbiguousOffset::Gap`) to the shifted post-gap valid time
+/// and folds to their first occurrence.
 pub fn next_due(schedule: Schedule, after_ms: i64, zone: &TimeZone) -> Option<i64> {
     let after = Timestamp::from_millisecond(after_ms).ok()?;
     match schedule {
         Schedule::Manual => None,
-        Schedule::Daily { hour, minute } if hour < 24 && minute < 60 => {
+        Schedule::Daily { hour, minute } | Schedule::Monthly { hour, minute }
+            if hour < 24 && minute < 60 =>
+        {
             let mut date = after.to_zoned(zone.clone()).date();
             loop {
-                let civil = date.at(hour as i8, minute as i8, 0, 0);
-                let slot = zone.to_ambiguous_timestamp(civil);
-                let stamp = resolve_daily_slot(slot)?;
-                if stamp > after {
-                    return Some(stamp.as_millisecond());
-                }
-                date = date.tomorrow().ok()?;
-            }
-        }
-        Schedule::Monthly { hour, minute } if hour < 24 && minute < 60 => {
-            let mut date = after.to_zoned(zone.clone()).date();
-            loop {
-                let civil = date.at(hour as i8, minute as i8, 0, 0);
-                let slot = zone.to_ambiguous_timestamp(civil);
-                // Monthly DST-gap shifting is tracked in #335. A repeated wall time runs only on its first occurrence.
-                if date.day() == 1 && !matches!(slot.offset(), AmbiguousOffset::Gap { .. }) {
-                    let stamp = slot.earlier().ok()?;
+                let is_scheduled_day = !matches!(schedule, Schedule::Monthly { .. }) || date.day() == 1;
+                if is_scheduled_day {
+                    let civil = date.at(hour as i8, minute as i8, 0, 0);
+                    let slot = zone.to_ambiguous_timestamp(civil);
+                    let stamp = resolve_civil_slot(slot)?;
                     if stamp > after {
                         return Some(stamp.as_millisecond());
                     }
@@ -657,6 +647,25 @@ mod tests {
 
         assert_eq!(next_due(schedule, october, &zone), Some(november));
         assert_eq!(next_due(schedule, november, &zone), Some(december));
+    }
+
+    #[test]
+    fn next_due_monthly_shifts_dst_gap_to_valid_time_on_the_first() {
+        let zone = TimeZone::posix("PST8PDT,M3.1.0/05:00:00,M11.1.0/02:00:00").unwrap();
+        let ms = |utc: &str| utc.parse::<Timestamp>().unwrap().as_millisecond();
+        let schedule = task_def(TaskId::MemoryRestoreTest).schedule;
+        assert_eq!(schedule, Schedule::Monthly { hour: 5, minute: 30 });
+
+        // 2026-03-01 is the first Sunday of March: 05:00-08:00 jumps to 06:00-07:00.
+        // 05:30 falls in the gap and must run at 06:30-07:00 (13:30Z), not skip to April.
+        let before = ms("2026-03-01T12:00:00Z");
+        let mid_gap_after_jump = ms("2026-03-01T13:15:00Z");
+        let shifted = ms("2026-03-01T13:30:00Z");
+        let april = ms("2026-04-01T12:30:00Z");
+
+        assert_eq!(next_due(schedule, before, &zone), Some(shifted));
+        assert_eq!(next_due(schedule, mid_gap_after_jump, &zone), Some(shifted));
+        assert_eq!(next_due(schedule, shifted, &zone), Some(april));
     }
 
     #[test]

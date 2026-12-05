@@ -1058,6 +1058,7 @@ pub(crate) async fn run(
     let mut lock_touched = std::time::Instant::now();
 
     let mut cfg_raw = runtime_context.load_config().map_err(|e| e.to_string())?;
+    crate::backup::sweep_stale_scratch(runtime_context, &cfg_raw);
     gateway_health::with(|h| h.configure(&cfg_raw));
     let mut token = Some(onebot::ws_token_from_config(&cfg_raw)).filter(|t| !t.is_empty());
 
