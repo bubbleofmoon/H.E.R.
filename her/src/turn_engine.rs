@@ -5577,4 +5577,215 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t327_historical_intent_without_batch_does_not_block_persona_failure_line_and_refusal_timeout_stay_silent() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent_messages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_ref = sent_messages.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        while let Ok(n) = stream.read(&mut tmp) {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_end = hdr_end + 4;
+                                let headers = String::from_utf8_lossy(&buf[..hdr_end]).to_ascii_lowercase();
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                                    .unwrap_or(0);
+                                if buf.len() >= hdr_end + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf).into_owned();
+                        if req.contains("send_group_msg") {
+                            if let Some(idx) = req.find("\r\n\r\n") {
+                                let body_str = &req[idx + 4..];
+                                if let Ok(val) = serde_json::from_str::<Value>(body_str) {
+                                    if let Some(msg) = val.get("message").and_then(Value::as_str) {
+                                        sent_ref.lock().unwrap().push(msg.to_string());
+                                    } else if let Some(segs) = val.get("message").and_then(Value::as_array) {
+                                        let text: String = segs
+                                            .iter()
+                                            .filter_map(|s| s.pointer("/data/text").and_then(Value::as_str))
+                                            .collect();
+                                        if !text.is_empty() {
+                                            sent_ref.lock().unwrap().push(text);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let body = r#"{"status":"ok","retcode":0,"data":{"message_id":777}}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let fix = EngineFixture::new(
+            "327-outbox-scope",
+            "chat",
+            json!({"consoleToken": "synthetic-console-token-327", "ownerQQ": 8808, "allow": {"groups": [42]}, "socialV2": {"turnTimeoutSecs": 1}}),
+        );
+        std::fs::write(
+            fix.root.join("dependencies.json"),
+            json!({"model": "http://127.0.0.1:1", "onebot": format!("http://127.0.0.1:{port}")}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            fix.root.join("data/personas.json"),
+            json!({
+                "format": 1, "nextId": 2, "default": "p1", "overrides": {},
+                "personas": {"p1": {"id": "p1", "activeVersion": 1, "versions": [
+                    {"version": 1, "approved": true, "name": "Fixture", "core": "Speak.", "failureLine": "offline fallback"}
+                ]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ctx = RuntimeContext::from_root(&fix.root).unwrap();
+        // Pre-mint the conversation token so we can seed a same-epoch historical intent before turn_began
+        // as well as a prior-epoch historical intent, both lacking `batch`.
+        let token = crate::social_state::ensure_or_rotate(&ctx, "group:42", false).unwrap();
+        let cur_epoch = crate::send_outbox::token_epoch(&token);
+        crate::send_outbox::append_record(
+            &ctx,
+            &json!({"k": "intent", "key": "group:42", "epoch": "prior-epoch", "messages": ["legacy1"], "t": 100}),
+        )
+        .unwrap();
+        crate::send_outbox::append_record(
+            &ctx,
+            &json!({"k": "intent", "key": "group:42", "epoch": cur_epoch, "messages": ["legacy2"], "t": 200}),
+        )
+        .unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let timeout_release = Arc::new(tokio::sync::Notify::new());
+        let engine = TurnEngine::new(&ctx, &ctx.load_config().unwrap(), true)
+            .unwrap()
+            .with_scripted(Script::sequence(vec![
+                // 1) Terminal route exhaustion -> must send persona failureLine despite historical missing-batch intents.
+                ScriptTurn::failing("model/backend boom", true),
+                // 2) Upstream policy refusal -> must stay silent (no persona failureLine).
+                ScriptTurn {
+                    route_failures: vec![ScriptRouteFailure {
+                        route: "primary".into(),
+                        model: "model-a".into(),
+                        provider: "openai".into(),
+                        summary: "model/backend refusal (SAFETY)".into(),
+                        model_call: 1,
+                        message_refs: vec![],
+                        rpc_id: None,
+                    }],
+                    result: ScriptResult::Fail {
+                        message: "model/backend refusal (SAFETY)".into(),
+                        route_chain_exhausted: true,
+                    },
+                    ..Default::default()
+                },
+                // 3) Dispatched timeout (cancelled by turnTimeout while in flight) -> must stay silent.
+                ScriptTurn {
+                    started_tx: Some(Arc::new(Mutex::new(Some(started_tx)))),
+                    release_rx: Some(timeout_release.clone()),
+                    result: ScriptResult::Fail {
+                        message: "model/backend timeout (TIMEOUT)".into(),
+                        route_chain_exhausted: false,
+                    },
+                    ..Default::default()
+                },
+                // 4) Non-exhausted dispatched timeout -> must stay silent.
+                ScriptTurn {
+                    result: ScriptResult::Fail {
+                        message: "model/backend timeout (TIMEOUT)".into(),
+                        route_chain_exhausted: false,
+                    },
+                    ..Default::default()
+                },
+            ]));
+
+        let make_req = |control: TurnControl| TurnRequest {
+            key: "group:42".into(),
+            reason: "chat".into(),
+            inbound: vec![],
+            prompt_refs: vec![],
+            cfg: fix.cfg(),
+            control,
+            payload: TurnPayload::Chat {
+                prompt: crate::chat::Prompt::from("hi"),
+                mode: Mode::Chat,
+                media: vec![],
+                ack: None,
+                before_turn: None,
+            },
+        };
+
+        let failed = engine.run(make_req(TurnControl::default_harness())).await;
+        assert!(matches!(failed.disposition, TurnDisposition::Failed { .. }), "{failed:?}");
+        assert_eq!(
+            sent_messages.lock().unwrap().as_slice(),
+            ["offline fallback"],
+            "historical intents lacking batch must not block persona failureLine on later turns"
+        );
+
+        let refused = engine.run(make_req(TurnControl::default_harness())).await;
+        assert!(matches!(
+            refused.disposition,
+            TurnDisposition::Failed {
+                attribution: FailureAttribution::PolicyRefusal { .. },
+                ..
+            }
+        ));
+
+        let timeout_ctl = TurnControl::default_harness();
+        let ctl_clone = timeout_ctl.clone();
+        let canceler = tokio::spawn(async move {
+            started_rx.await.unwrap();
+            let _ = ctl_clone.cancel("turnTimeout");
+        });
+        let timed_out = engine.run(make_req(timeout_ctl)).await;
+        canceler.await.unwrap();
+        assert!(
+            matches!(timed_out.disposition, TurnDisposition::Cancelled { .. }),
+            "dispatched timeout must cancel without persona failureLine: {timed_out:?}"
+        );
+
+        let unexhausted_timeout = engine.run(make_req(TurnControl::default_harness())).await;
+        assert!(matches!(
+            unexhausted_timeout.disposition,
+            TurnDisposition::Failed { .. }
+        ));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+
+        assert_eq!(
+            sent_messages.lock().unwrap().as_slice(),
+            ["offline fallback"],
+            "policy refusal and dispatched timeout must stay silent"
+        );
+    }
 }
