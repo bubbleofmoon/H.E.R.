@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       dry_run:
-        description: 'Non-publishable dry-run build (skips checks.yml and placeholder checks)'
+        description: 'Non-publishable dry-run build (skips checks.yml gate only)'
         required: false
         default: false
         type: boolean

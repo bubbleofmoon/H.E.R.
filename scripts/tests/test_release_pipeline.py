@@ -88,8 +88,8 @@ class VerifyReleaseBuildTests(unittest.TestCase):
         repo_bad = make_fake_repo(self.tmp / "bad", primary=retired)
         with self.assertRaises(ValueError):
             _vb.validate_source(repo_bad, "v0.1.0")
-        dry = _vb.validate_source(repo_bad, "v0.1.0", dry_run=True)
-        self.assertTrue(dry["dryRun"])
+        with self.assertRaises(ValueError):
+            _vb.validate_source(repo_bad, "v0.1.0", dry_run=True)
 
     def test_verify_checks_requires_green_gate_and_all_windows_shards(self):
         sha = "a" * 40
@@ -190,6 +190,12 @@ class ReleasePipelineTests(unittest.TestCase):
             res = _rp.check_rotation(self.repo, curr, prev_sums)
             self.assertFalse(res["rotated"])
 
+        # Same keys with bumped generation -> refused.
+        repo_same_bump = make_fake_repo(self.tmp / "same-bump", version="0.1.1", primary=KEY_A, backup=KEY_B, generation="2")
+        _rp.build_sums(repo_same_bump, "v0.1.1", curr, curr / "SHA256SUMS")
+        with self.assertRaises(ValueError):
+            _rp.check_rotation(repo_same_bump, curr, prev_sums)
+
         # Rotated key without generation bump -> refused.
         repo_rot_bad = make_fake_repo(self.tmp / "rot-bad", version="0.1.1", primary=KEY_C, backup=KEY_B, generation="1")
         _rp.build_sums(repo_rot_bad, "v0.1.1", curr, curr / "SHA256SUMS")
@@ -266,6 +272,44 @@ class ReleasePipelineTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             _rp.verify_go_ahead(receipt, "v0.1.0", sha, sums_sha, vault, allow_dirty=True)
+
+        # JSON null values for smokeEvidence / securityReview fail identically to missing.
+        receipt.write_text(
+            json.dumps({
+                "tag": "v0.1.0",
+                "commitSha": sha,
+                "sumsSha256": sums_sha,
+                "smokeEvidence": None,
+                "securityReview": "security/pre-v0.1.0-review.md",
+            }),
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError):
+            _rp.verify_go_ahead(receipt, "v0.1.0", sha, sums_sha, vault, allow_dirty=True)
+
+        receipt.write_text(
+            json.dumps({
+                "tag": "v0.1.0",
+                "commitSha": sha,
+                "sumsSha256": sums_sha,
+                "smokeEvidence": "smoke/v0.1.0.md",
+                "securityReview": None,
+            }),
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError):
+            _rp.verify_go_ahead(receipt, "v0.1.0", sha, sums_sha, vault, allow_dirty=True)
+
+    def test_select_latest_published_tag_orders_semver_and_skips_non_semver(self):
+        tags = [
+            {"tagName": "main-deadbeef"},
+            {"tagName": "v0.2.0"},
+            {"tagName": "v0.10.0"},
+            {"tagName": "v0.1.9"},
+            {"tagName": "v01.0.0"},
+        ]
+        self.assertEqual(_rp.select_latest_published_tag(tags), "v0.10.0")
+        self.assertIsNone(_rp.select_latest_published_tag([{"tagName": "nightly"}]))
 
 
 if __name__ == "__main__":

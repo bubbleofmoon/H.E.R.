@@ -5,6 +5,7 @@ param(
   [string]$Action,
 
   [Parameter(Mandatory = $true)]
+  [ValidatePattern('^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')]
   [string]$Tag,
 
   [string]$RunId,
@@ -65,6 +66,21 @@ function Invoke-PythonJson([string[]]$PyArgs) {
   return ($out | Out-String | ConvertFrom-Json)
 }
 
+function Invoke-PythonStdin([string]$InputText, [string[]]$PyArgs) {
+  $prevEncoding = $OutputEncoding
+  $OutputEncoding = $Utf8NoBom
+  try {
+    $out = $InputText | & python -I @PyArgs
+    $code = $LASTEXITCODE
+  } finally {
+    $OutputEncoding = $prevEncoding
+  }
+  if ($code -ne 0) {
+    throw "Python stdin step failed ($code): $($PyArgs -join ' ')"
+  }
+  return ($out | Out-String)
+}
+
 function Get-GitHubReleaseState([string]$ReleaseTag) {
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
@@ -88,8 +104,8 @@ function Assert-ValidSignedImages([string]$Dir, [string]$Signtool, [switch]$Allo
     if (-not (Test-Path -LiteralPath $exe)) { throw "Missing executable: $exe" }
     if ($AllowSelfSigned) {
       $sig = Get-AuthenticodeSignature -FilePath $exe
-      if ($sig.Status -eq 'NotSigned' -or $null -eq $sig.SignerCertificate) {
-        throw "Authenticode signature missing on $exe"
+      if ($null -eq $sig.SignerCertificate -or $sig.Status -in @('NotSigned', 'HashMismatch', 'NotSupportedFileFormat')) {
+        throw "Authenticode signature invalid or missing on $exe (status=$($sig.Status))"
       }
     } else {
       & $Signtool verify /pa /v $exe | Out-Null
@@ -113,7 +129,7 @@ function Invoke-Stage {
   if ($DryRun -and -not $CertThumbprint) {
     $dryThumb = 'C:\her-keys\authenticode-dryrun\thumbprint.txt'
     if (Test-Path -LiteralPath $dryThumb) {
-      $CertThumbprint = (Get-Content -LiteralPath $dryThumb -Raw).Trim()
+      $CertThumbprint = ([IO.File]::ReadAllText($dryThumb, $Utf8NoBom)).Trim()
     }
   }
   if (-not $CertThumbprint) {
@@ -139,14 +155,11 @@ function Invoke-Stage {
     if (-not (Test-Path -LiteralPath $NotesFile)) {
       throw "NotesFile not found: $NotesFile"
     }
-    $notesText = [IO.File]::ReadAllText($NotesFile)
+    $notesText = [IO.File]::ReadAllText($NotesFile, $Utf8NoBom)
     if ([string]::IsNullOrWhiteSpace($notesText)) {
       throw "NotesFile is empty: $NotesFile"
     }
-    $notesText | & python -I $ScanPublicPy --stdin
-    if ($LASTEXITCODE -ne 0) {
-      throw "Public scan refused release notes in $NotesFile"
-    }
+    $null = Invoke-PythonStdin $notesText @($ScanPublicPy, '--stdin')
   }
 
   $stageName = if ($DryRun) { "$Tag-dryrun" } else { $Tag }
@@ -156,6 +169,12 @@ function Invoke-Stage {
   New-Item -ItemType Directory -Force -Path $workDir | Out-Null
 
   if ($RunId) {
+    $runViewRaw = & gh run view $RunId --repo $RepoSlug --json workflowName,status,conclusion,headSha
+    if ($LASTEXITCODE -ne 0) { throw "gh run view $RunId failed" }
+    $runInfo = $runViewRaw | Out-String | ConvertFrom-Json
+    if ($runInfo.workflowName -ne 'release-build' -or $runInfo.status -ne 'completed' -or $runInfo.conclusion -ne 'success') {
+      throw "Run $RunId is not a completed successful release-build run (workflow=$($runInfo.workflowName) status=$($runInfo.status) conclusion=$($runInfo.conclusion))"
+    }
     $dlDir = Join-Path $stageDir 'artifact-download'
     if (Test-Path -LiteralPath $dlDir) { Remove-Item -LiteralPath $dlDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
@@ -177,7 +196,7 @@ function Invoke-Stage {
   if (-not (Test-Path -LiteralPath $manifestPath)) {
     throw "Missing build-manifest.json in $sourceDir"
   }
-  $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+  $manifest = ([IO.File]::ReadAllText($manifestPath, $Utf8NoBom)) | ConvertFrom-Json
   if ($manifest.tag -ne $Tag) {
     throw "build-manifest.json tag ($($manifest.tag)) does not match $Tag"
   }
@@ -187,9 +206,15 @@ function Invoke-Stage {
   $commitSha = [string]$manifest.commitSha
   $checksUrl = [string]$manifest.checksUrl
 
+  $srcMeta = Invoke-PythonJson @($Verifier, 'validate-source', '--repo', $RepoRoot, '--tag', $Tag)
+  if ([int]$manifest.trustGeneration -ne [int]$srcMeta.trustGeneration -or (@($manifest.keys) -join ',') -ne (@($srcMeta.keys) -join ',')) {
+    throw 'build-manifest.json keys/trustGeneration do not match local her/release-signing/'
+  }
   if (-not $DryRun) {
-    $null = Invoke-PythonJson @($Verifier, 'validate-source', '--repo', $RepoRoot, '--tag', $Tag)
-    $null = Invoke-PythonJson @($Verifier, 'verify-checks', '--repo-slug', $RepoSlug, '--sha', $commitSha)
+    $checksMeta = Invoke-PythonJson @($Verifier, 'verify-checks', '--repo-slug', $RepoSlug, '--sha', $commitSha)
+    if ($checksUrl -ne [string]$checksMeta.checksUrl) {
+      throw "build-manifest.json checksUrl ($checksUrl) does not match verified checks.yml run ($($checksMeta.checksUrl))"
+    }
   }
 
   foreach ($name in @('her.exe', 'her-cli.exe', 'herupdate.exe')) {
@@ -223,12 +248,14 @@ function Invoke-Stage {
 
   $null = Invoke-PythonJson @($PipelinePy, 'verify-manifest', '--repo', $RepoRoot, '--tag', $Tag, '--dir', $workDir, '--minisign', $minisign)
 
-  $prevReleaseJson = & gh release list --repo $RepoSlug --exclude-drafts --exclude-pre-releases --limit 5 --json tagName
-  if ($LASTEXITCODE -eq 0 -and $prevReleaseJson) {
-    $parsedPrev = $prevReleaseJson | Out-String | ConvertFrom-Json
-    $publishedList = @($parsedPrev | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace($_.tagName) })
-    if ($publishedList.Count -gt 0) {
-      $prevTag = [string]$publishedList[0].tagName
+  if (-not $DryRun) {
+    $prevReleaseRaw = & gh release list --repo $RepoSlug --exclude-drafts --exclude-pre-releases --limit 100 --json tagName
+    if ($LASTEXITCODE -ne 0) {
+      throw "gh release list failed; cannot verify rotation compatibility against prior published releases"
+    }
+    $latestInfo = (Invoke-PythonStdin ($prevReleaseRaw | Out-String) @($PipelinePy, 'latest-published-tag')) | ConvertFrom-Json
+    if ($null -ne $latestInfo.tag -and -not [string]::IsNullOrWhiteSpace([string]$latestInfo.tag)) {
+      $prevTag = [string]$latestInfo.tag
       $prevDir = Join-Path $stageDir 'prev-release'
       if (Test-Path -LiteralPath $prevDir) { Remove-Item -LiteralPath $prevDir -Recurse -Force }
       New-Item -ItemType Directory -Force -Path $prevDir | Out-Null
@@ -307,11 +334,12 @@ function Resolve-VaultChild([string]$InputPath, [string]$Label) {
 }
 
 function Invoke-Approve {
+  if ($DryRun) { throw '-DryRun is only supported with -Action Stage' }
   $stageReceiptPath = Join-Path $OrchRoot "$Tag\stage-receipt.json"
   if (-not (Test-Path -LiteralPath $stageReceiptPath)) {
     throw "Missing stage receipt: $stageReceiptPath (run Stage first)"
   }
-  $stage = Get-Content -LiteralPath $stageReceiptPath -Raw | ConvertFrom-Json
+  $stage = ([IO.File]::ReadAllText($stageReceiptPath, $Utf8NoBom)) | ConvertFrom-Json
   if ($stage.dryRun) { throw 'Cannot approve a -DryRun receipt' }
   $smokeRel = Resolve-VaultChild $SmokeEvidence 'SmokeEvidence'
 
@@ -371,18 +399,26 @@ function Invoke-Approve {
 }
 
 function Invoke-Publish {
+  if ($DryRun) { throw '-DryRun is only supported with -Action Stage' }
   $signtool = Find-Signtool
   $minisign = Find-Minisign
 
   $release = Get-GitHubReleaseState $Tag
   if ($null -eq $release) { throw "Release $Tag does not exist on GitHub; run Stage first." }
   if (-not $release.isDraft) { throw "Release $Tag is already published and immutable." }
+  if ($release.isPrerelease) { throw "Release $Tag must not be marked prerelease." }
+
+  $expectedAssetNames = @('her-cli.exe', 'her.exe', 'herupdate.exe', 'SHA256SUMS', 'SHA256SUMS.minisig')
+  $actualAssetNames = @($release.assets | ForEach-Object { [string]$_.name } | Sort-Object)
+  if ($actualAssetNames.Count -ne 5 -or ($actualAssetNames -join ',') -ne (($expectedAssetNames | Sort-Object) -join ',')) {
+    throw "Draft release $Tag assets ($($actualAssetNames -join ', ')) do not match the exact 5-asset manifest"
+  }
 
   $receiptPath = Join-Path $VaultRoot "releases\$Tag\go-ahead.json"
   if (-not (Test-Path -LiteralPath $receiptPath)) {
     throw "Missing vault Release go-ahead receipt: $receiptPath"
   }
-  $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+  $receipt = ([IO.File]::ReadAllText($receiptPath, $Utf8NoBom)) | ConvertFrom-Json
   $commitSha = [string]$receipt.commitSha
   $expectedSumsSha = [string]$receipt.sumsSha256
   if ($release.targetCommitish -ne $commitSha) {

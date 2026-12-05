@@ -252,6 +252,10 @@ def check_rotation(
         raise ValueError(
             f"keys changed from previous release {prev['tag']} but trust generation stayed at {curr_gen}"
         )
+    if not rotated and curr_gen != prev_gen:
+        raise ValueError(
+            f"trust-generation.txt must stay at {prev_gen} when signing keys did not change (got {curr_gen})"
+        )
 
     exe_path = resolve_minisign(Path(minisign_exe) if minisign_exe else None)
     prev_signer = verify_minisig_any(sums_path, sig_path, list(prev["keys"]), exe_path)  # type: ignore[arg-type]
@@ -433,10 +437,38 @@ def rehearse_feed(release_dir: Path, tag: str) -> dict[str, object]:
             server.server_close()
 
 
-def _resolve_vault_file(vault_root: Path, raw_path: str, label: str) -> Path:
-    if not raw_path.strip():
+def select_latest_published_tag(releases: object) -> str | None:
+    """Return the highest vX.Y.Z semver tag from a list of GitHub release dicts."""
+    if not isinstance(releases, list):
+        raise ValueError("published releases list must be a JSON array")
+    versions: list[tuple[tuple[int, int, int], str]] = []
+    for item in releases:
+        if not isinstance(item, dict):
+            continue
+        raw_tag = item.get("tagName")
+        if not isinstance(raw_tag, str) or not raw_tag:
+            continue
+        try:
+            ver = _vb.parse_version_tag(raw_tag)
+        except ValueError:
+            continue
+        versions.append((ver, raw_tag))
+    if not versions:
+        return None
+    versions.sort(key=lambda pair: pair[0])
+    return versions[-1][1]
+
+
+def _resolve_vault_file(vault_root: Path, raw_path: object, label: str) -> Path:
+    if raw_path is None:
+        raw_str = ""
+    elif isinstance(raw_path, str):
+        raw_str = raw_path
+    else:
+        raise ValueError(f"{label} must be a string path")
+    if not raw_str.strip():
         raise ValueError(f"missing {label} path")
-    candidate = Path(raw_path)
+    candidate = Path(raw_str)
     resolved = candidate.resolve() if candidate.is_absolute() else (vault_root / candidate).resolve()
     vault_resolved = vault_root.resolve()
     if resolved != vault_resolved and vault_resolved not in resolved.parents:
@@ -464,15 +496,25 @@ def verify_go_ahead(
 
     if data.get("tag") != tag:
         raise ValueError(f"go-ahead tag ({data.get('tag')}) does not match {tag}")
-    if str(data.get("commitSha", "")).lower() != sha.lower():
-        raise ValueError(f"go-ahead commitSha ({data.get('commitSha')}) does not match {sha}")
-    if str(data.get("sumsSha256", "")).lower() != sums_sha256.lower():
+    commit_val = data.get("commitSha")
+    if not isinstance(commit_val, str) or commit_val.lower() != sha.lower():
+        raise ValueError(f"go-ahead commitSha ({commit_val}) does not match {sha}")
+    sums_val = data.get("sumsSha256")
+    if not isinstance(sums_val, str) or sums_val.lower() != sums_sha256.lower():
         raise ValueError("go-ahead sumsSha256 does not match staged/draft SHA256SUMS")
 
-    smoke = _resolve_vault_file(vault_root, str(data.get("smokeEvidence", "")), "smokeEvidence")
+    smoke = _resolve_vault_file(vault_root, data.get("smokeEvidence"), "smokeEvidence")
+    security_raw = data.get("securityReview")
+    if security_raw is None:
+        security_str = ""
+    elif isinstance(security_raw, str):
+        security_str = security_raw
+    else:
+        raise ValueError("securityReview must be a string path")
+
     security_path: str | None = None
-    if tag == "v0.1.0" or data.get("securityReview"):
-        sec = _resolve_vault_file(vault_root, str(data.get("securityReview", "")), "securityReview")
+    if tag == "v0.1.0" or security_str.strip():
+        sec = _resolve_vault_file(vault_root, security_str, "securityReview")
         security_path = str(sec)
 
     if not allow_dirty:
@@ -539,6 +581,9 @@ def main(argv: list[str] | None = None) -> int:
     p_go.add_argument("--vault-root", type=Path, required=True)
     p_go.add_argument("--allow-dirty", action="store_true")
 
+    p_lat = sub.add_parser("latest-published-tag")
+    p_lat.add_argument("--tags-json", type=Path, default=None)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "build-sums":
@@ -558,6 +603,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.vault_root,
                 allow_dirty=args.allow_dirty,
             )
+        elif args.command == "latest-published-tag":
+            raw_json = args.tags_json.read_text(encoding="utf-8") if args.tags_json else sys.stdin.read()
+            res = {"tag": select_latest_published_tag(json.loads(raw_json))}
         else:
             raise ValueError(f"unknown command: {args.command}")
         print(json.dumps(res))

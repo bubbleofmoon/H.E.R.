@@ -100,15 +100,14 @@ def validate_source(repo: Path, tag: str, *, dry_run: bool = False) -> dict[str,
         for pub in fixture_dir.glob("*.pub"):
             fixture_keys.add(pub.read_text(encoding="utf-8").strip())
 
-    if not dry_run:
-        placeholder_marker = "PLACEHOLDER_" + "PRIMARY_REPLACE_BEFORE"
-        if placeholder_marker in sig_text or "REPLACE_BEFORE_V0_1_0" in sig_text:
-            raise ValueError("release_signature.rs still contains placeholder key symbols")
-        for key in keys:
-            if key in RETIRED_PLACEHOLDERS:
-                raise ValueError("her/release-signing contains a retired placeholder key")
-            if key in fixture_keys:
-                raise ValueError("her/release-signing contains a test fixture key")
+    placeholder_marker = "PLACEHOLDER_" + "PRIMARY_REPLACE_BEFORE"
+    if placeholder_marker in sig_text or "REPLACE_BEFORE_V0_1_0" in sig_text:
+        raise ValueError("release_signature.rs still contains placeholder key symbols")
+    for key in keys:
+        if key in RETIRED_PLACEHOLDERS:
+            raise ValueError("her/release-signing contains a retired placeholder key")
+        if key in fixture_keys:
+            raise ValueError("her/release-signing contains a test fixture key")
 
     return {
         "tag": tag,
