@@ -309,27 +309,29 @@ fn seed_gaps(root: &Path) {
         CREATE TABLE inbound_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);",
     )
     .unwrap();
-    for (conversation, count, status, reason) in [
+    for (conversation, count, status, reason, recovered) in [
         (
             "private:8808",
             5,
             "unrecovered",
             "private-history-unverified",
+            0,
         ),
         (
             "private:8810",
             2,
             "unrecovered",
             "private-history-unverified",
+            0,
         ),
-        ("group:42", 1, "recovered", "covered"),
-        ("group:42", 1, "unknown", "history-empty"),
-        ("group:43", 1, "recovered", "covered"),
+        ("group:42", 1, "recovered", "covered", 1),
+        ("group:42", 1, "unknown", "history-empty", 0),
+        ("group:43", 1, "recovered", "covered", 1),
     ] {
         for i in 0..count {
-            db.execute("INSERT INTO inbound_gaps (conversation, from_ms, to_ms, status, reason, detail, opened_ms, updated_ms)
-                VALUES (?1, ?2, ?3, ?4, ?5, 'SECRET-DETAIL', ?6, ?6)",
-                rusqlite::params![conversation, EVENT_MS + i * 60_000, EVENT_MS + (i + 1) * 60_000, status, reason, now_ms()]).unwrap();
+            db.execute("INSERT INTO inbound_gaps (conversation, from_ms, to_ms, status, reason, detail, recovered, opened_ms, updated_ms)
+                VALUES (?1, ?2, ?3, ?4, ?5, 'SECRET-DETAIL', ?6, ?7, ?7)",
+                rusqlite::params![conversation, EVENT_MS + i * 60_000, EVENT_MS + (i + 1) * 60_000, status, reason, recovered, now_ms()]).unwrap();
         }
     }
     db.execute(
@@ -396,7 +398,7 @@ fn private_gap_windows_are_grouped_and_only_new_windows_are_announced_after_rest
                 "only new windows: {text}"
             );
             assert!(
-                !text.contains("group:42"),
+                !text.contains("group:42：") && !text.contains("group:43："),
                 "old results must not repeat: {text}"
             );
         }
@@ -414,7 +416,12 @@ fn private_gap_windows_are_grouped_and_only_new_windows_are_announced_after_rest
             wait_for(Duration::from_secs(10), || sent(&harness, "group:420042")
                 .len()
                 == run + 1),
-            "new group results must still be announced after the immediate private notice"
+            "new group results must be coalesced into the reconnect private notice"
+        );
+        assert_eq!(
+            sent(&harness, "private:8808").len(),
+            run + 1,
+            "one coalesced notice per reconnect, not separate open and backfill notices"
         );
         if run < 2 {
             harness.child.kill().unwrap();
