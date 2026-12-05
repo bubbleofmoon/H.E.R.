@@ -5764,7 +5764,7 @@ mod tests {
         let ctl_clone = timeout_ctl.clone();
         let canceler = tokio::spawn(async move {
             started_rx.await.unwrap();
-            let _ = ctl_clone.cancel("turnTimeout");
+            ctl_clone.cancel("turnTimeout");
         });
         let timed_out = engine.run(make_req(timeout_ctl)).await;
         canceler.await.unwrap();
