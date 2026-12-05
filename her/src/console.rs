@@ -5769,8 +5769,6 @@ pub(crate) fn send_approved_group(
         return Err((403, "approved group send refused".into()));
     }
     let (_, id_s, _) = social_state::parse_key(key).ok_or((400, "invalid group".into()))?;
-    let token = social_state::ensure_or_rotate(context, key, false)
-        .map_err(|e| (503, e.to_string()))?;
     agent::execute_send(
         context,
         &cfg,
@@ -5778,7 +5776,7 @@ pub(crate) fn send_approved_group(
             key,
             kind: "group",
             id_s,
-            token: &token,
+            token: "",
             messages: vec![message.into()],
             reply_ref: String::new(),
             at_user: None,
@@ -6080,14 +6078,43 @@ fn reserve_send_quota(
     now: i64,
     epoch: &str,
 ) -> Result<(), (u16, String)> {
+    reserve_send_quota_with_init(context, cfg, key, count, now, epoch, false).map(|_| ())
+}
+
+/// Atomically reserve quota and ensure the group conversation entry + token for an approved group
+/// send only once the quota check admits it.
+fn reserve_approved_group_send_quota(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    count: usize,
+    now: i64,
+) -> Result<String, (u16, String)> {
+    reserve_send_quota_with_init(context, cfg, key, count, now, "", true)
+}
+
+fn reserve_send_quota_with_init(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    count: usize,
+    now: i64,
+    epoch: &str,
+    init_and_ensure_token: bool,
+) -> Result<String, (u16, String)> {
     let max_min = crate::settings::send::RATE_MIN.integer(cfg);
     let max_hour = crate::settings::send::RATE_HOUR.integer(cfg);
     let n = count as i64;
     ConversationState::for_runtime(context).update_document(|doc| {
-        let conv_typed = doc.conversation(key).ok_or((404, format!("会话不存在：{key}")))?;
-        if !conversation_matches_epoch(&conv_typed, epoch) {
-            return Err((403, "agent token 无效".to_string()));
-        }
+        let conv_typed = if init_and_ensure_token {
+            doc.conversation_or_new_default(context, key)?
+        } else {
+            let conv = doc.conversation(key).ok_or((404, format!("会话不存在：{key}")))?;
+            if !conversation_matches_epoch(&conv, epoch) {
+                return Err((403, "agent token 无效".to_string()));
+            }
+            conv
+        };
         let mut conv_val = conv_typed.to_value();
         let fields = conv_val
             .as_object_mut()
@@ -6120,8 +6147,14 @@ fn reserve_send_quota(
             let keep = times.len() - 500;
             times.drain(0..keep);
         }
-        doc.set_conversation(key, Conversation::from_value(&conv_val).unwrap_or(conv_typed));
-        Ok(())
+        let mut updated = Conversation::from_value(&conv_val).unwrap_or(conv_typed);
+        let token = if init_and_ensure_token {
+            updated.ensure_token()
+        } else {
+            updated.token().unwrap_or("").to_string()
+        };
+        doc.set_conversation(key, updated);
+        Ok(token)
     })
 }
 
@@ -22257,6 +22290,250 @@ pub(super) mod tests {
         let (st, log) = admin_request(&context, "GET", &format!("/api/schedule/runs/{run_id}/log"), None);
         assert_eq!(st, 200, "GET /api/schedule/runs/{run_id}/log failed: {log}");
         assert_eq!(log["runId"], json!(run_id));
+    }
+
+    fn ticket288_fixture(
+        group_id: u64,
+        onebot: &str,
+        send_cfg: Value,
+        initial_conv: Option<Value>,
+    ) -> (FixtureRoot, RuntimeContext, String) {
+        let key = format!("group:{group_id}");
+        let (root, _) = fixture_runtime(&format!("t288-{group_id}"), "t288-console-token");
+        let cfg = json!({
+            "consoleToken": "t288-console-token",
+            "ownerQQ": 8808,
+            "allow": { "groups": [group_id], "private": ["8808"] },
+            "socialV2": { "enabled": true, "send": send_cfg }
+        });
+        std::fs::write(root.0.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.0.join("data/mode.json"), br#"{"mode":"closed-agent"}"#).unwrap();
+        std::fs::write(
+            root.0.join("dependencies.json"),
+            json!({"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":onebot})
+                .to_string(),
+        )
+        .unwrap();
+        let conversations = match initial_conv {
+            Some(conv) => json!({ (key.clone()): conv }),
+            None => json!({}),
+        };
+        std::fs::write(
+            root.0.join("data/social-v2.json"),
+            json!({ "conversations": conversations }).to_string(),
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        (root, context, key)
+    }
+
+    #[test]
+    fn ticket288_refused_muted_approved_group_send_creates_no_entry_or_token() {
+        let (endpoint, done, gateway) = start_scenario_fake_onebot();
+        let (root_a, ctx_a, key_a) = ticket288_fixture(28801, &endpoint, json!({}), None);
+        let until = crate::parity_clock::now_ms() + 600_000;
+        std::fs::write(
+            root_a.0.join("data/group-mutes.json"),
+            json!({"v":1,"groups":{(key_a.clone()):{"personalUntil":until,"wholeGroup":false,"rev":1,"noticedRev":1,"seq":1}}})
+                .to_string(),
+        )
+        .unwrap();
+        let err_a = send_approved_group(&ctx_a, &key_a, "muted send", "turn-288-mute-a", &|| true)
+            .unwrap_err();
+        assert_eq!(err_a.0, 403, "muted approved send must refuse: {err_a:?}");
+        let state_a = load_social_state_for(&ctx_a).unwrap();
+        assert!(
+            state_a["conversations"].get(&key_a).is_none(),
+            "refused muted send must not create a group entry: {state_a}"
+        );
+
+        let (root_b, ctx_b, key_b) =
+            ticket288_fixture(28802, &endpoint, json!({}), Some(json!({"recentMessages":[]})));
+        std::fs::write(
+            root_b.0.join("data/group-mutes.json"),
+            json!({"v":1,"groups":{(key_b.clone()):{"personalUntil":until,"wholeGroup":false,"rev":1,"noticedRev":1,"seq":1}}})
+                .to_string(),
+        )
+        .unwrap();
+        let err_b = send_approved_group(&ctx_b, &key_b, "muted send", "turn-288-mute-b", &|| true)
+            .unwrap_err();
+        assert_eq!(err_b.0, 403, "muted approved send must refuse: {err_b:?}");
+        let state_b = load_social_state_for(&ctx_b).unwrap();
+        assert!(
+            state_b["conversations"][&key_b]["agentToken"].is_null(),
+            "refused muted send must not mint an agentToken: {state_b}"
+        );
+
+        done.send(()).unwrap();
+        assert!(
+            !gateway
+                .join()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/send_group_msg"),
+            "refused muted send must not send a group message"
+        );
+    }
+
+    #[test]
+    fn ticket288_refused_repeat_approved_group_send_creates_no_entry_or_token() {
+        let (endpoint, done, gateway) = start_scenario_fake_onebot();
+        let now = now_ms();
+
+        let (root_a, ctx_a, key_a) = ticket288_fixture(
+            28803,
+            &endpoint,
+            json!({"repeatLimit": 1, "repeatWindowSends": 5}),
+            None,
+        );
+        std::fs::write(
+            root_a.0.join("data/send-outbox.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"k":"intent","batch":"b-288-r1","key":key_a,"epoch":"ep1","kind":"text","messages":["repeated text"],"turnScope":"ep1:prior-turn","t":now}),
+                json!({"k":"confirmed","batch":"b-288-r1","idx":0,"messageId":1,"t":now})
+            ),
+        )
+        .unwrap();
+        let err_a =
+            send_approved_group(&ctx_a, &key_a, "repeated text", "turn-288-rep-a", &|| true)
+                .unwrap_err();
+        assert_eq!(err_a.0, 429, "repeat approved send must refuse: {err_a:?}");
+        let state_a = load_social_state_for(&ctx_a).unwrap();
+        assert!(
+            state_a["conversations"].get(&key_a).is_none(),
+            "refused repeat send must not create a group entry: {state_a}"
+        );
+
+        let (root_b, ctx_b, key_b) = ticket288_fixture(
+            28804,
+            &endpoint,
+            json!({"maxPerTurn": 1}),
+            Some(json!({"recentMessages":[]})),
+        );
+        std::fs::write(
+            root_b.0.join("data/send-outbox.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"k":"intent","batch":"b-288-r2","key":key_b,"epoch":"ep2","kind":"text","messages":["first"],"turnScope":"ep2:turn-288-cap","t":now}),
+                json!({"k":"confirmed","batch":"b-288-r2","idx":0,"messageId":2,"t":now})
+            ),
+        )
+        .unwrap();
+        let err_b =
+            send_approved_group(&ctx_b, &key_b, "second", "turn-288-cap", &|| true)
+                .unwrap_err();
+        assert_eq!(err_b.0, 429, "turn-cap approved send must refuse: {err_b:?}");
+        let state_b = load_social_state_for(&ctx_b).unwrap();
+        assert!(
+            state_b["conversations"][&key_b]["agentToken"].is_null(),
+            "refused turn-cap send must not mint an agentToken: {state_b}"
+        );
+
+        done.send(()).unwrap();
+        assert!(
+            !gateway
+                .join()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/send_group_msg"),
+            "refused repeat send must not send a group message"
+        );
+    }
+
+    #[test]
+    fn ticket288_refused_quota_approved_group_send_creates_no_token() {
+        let (endpoint, done, gateway) = start_scenario_fake_onebot();
+        let now = now_ms();
+        let (_root, ctx, key) = ticket288_fixture(
+            28805,
+            &endpoint,
+            json!({"maxSendPerMinute": 1}),
+            Some(json!({"sendTimes": [now]})),
+        );
+        let err = send_approved_group(&ctx, &key, "quota blocked", "turn-288-quota", &|| true)
+            .unwrap_err();
+        assert_eq!(err.0, 429, "quota-exhausted approved send must refuse: {err:?}");
+        let state = load_social_state_for(&ctx).unwrap();
+        assert!(
+            state["conversations"][&key]["agentToken"].is_null(),
+            "refused quota send must not mint an agentToken: {state}"
+        );
+        assert_eq!(state["conversations"][&key]["sendTimes"], json!([now]));
+
+        done.send(()).unwrap();
+        assert!(
+            !gateway
+                .join()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/send_group_msg"),
+            "refused quota send must not send a group message"
+        );
+    }
+
+    #[test]
+    fn ticket288_admitted_approved_group_send_creates_entry_and_delivers() {
+        let (endpoint, done, gateway) = start_scenario_fake_onebot();
+        let (_root, ctx, key) = ticket288_fixture(28806, &endpoint, json!({}), None);
+
+        let (status, out) =
+            send_approved_group(&ctx, &key, "approved hello", "turn-288-ok1", &|| true).unwrap();
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["sent"], 1, "{out}");
+
+        let state = load_social_state_for(&ctx).unwrap();
+        let token = state["conversations"][&key]["agentToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .expect("admitted send must create group entry with agentToken")
+            .to_string();
+        assert_eq!(
+            state["conversations"][&key]["sendTimes"].as_array().unwrap().len(),
+            1
+        );
+        assert!(
+            state["conversations"][&key]["recentMessages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == "approved hello")
+        );
+
+        let records = crate::send_outbox::read_records(&ctx).unwrap();
+        let expected_epoch = crate::send_outbox::token_epoch(&token);
+        let expected_scope = format!("{expected_epoch}:turn-288-ok1");
+        assert!(
+            records.iter().any(|r| {
+                r["k"] == "intent"
+                    && r["key"] == key
+                    && r["purpose"] == "approved-group"
+                    && r["epoch"] == expected_epoch
+                    && r["turnScope"] == expected_scope
+            }),
+            "intent must use ensured group epoch and turnScope: {records:?}"
+        );
+
+        let (status2, out2) =
+            send_approved_group(&ctx, &key, "approved follow-up", "turn-288-ok2", &|| true)
+                .unwrap();
+        assert_eq!(status2, 200, "{out2}");
+        let state2 = load_social_state_for(&ctx).unwrap();
+        assert_eq!(
+            state2["conversations"][&key]["agentToken"],
+            json!(token),
+            "subsequent admitted send preserves the existing token"
+        );
+
+        done.send(()).unwrap();
+        let sent_msgs: Vec<_> = gateway
+            .join()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.path == "/send_group_msg")
+            .collect();
+        assert_eq!(sent_msgs.len(), 2);
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

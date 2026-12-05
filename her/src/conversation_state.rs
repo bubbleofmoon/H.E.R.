@@ -1500,6 +1500,18 @@ impl SocialDocument {
             .and_then(Conversation::from_value)
     }
 
+    pub(crate) fn conversation_or_new_default(
+        &self,
+        context: &RuntimeContext,
+        key: &str,
+    ) -> Result<Conversation, Failure> {
+        match self.conversations.get(key) {
+            None | Some(Value::Null) => Ok(Conversation::new_default(context)),
+            Some(existing) => Conversation::from_value(existing)
+                .ok_or_else(|| (503, "selected runtime social state is invalid".to_string())),
+        }
+    }
+
     pub(crate) fn conversations(&self) -> impl Iterator<Item = (&str, Conversation)> {
         self.conversations
             .iter()

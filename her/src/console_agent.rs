@@ -537,6 +537,28 @@ pub(super) const UNRESOLVED_QUOTE: &str = "查不到待引用的原消息，请�
 /// The process-wide send order (JS `sendChain`), owned by the recorded send.
 pub(super) use crate::recorded_send::send_chain;
 
+fn approved_group_pre_send_guard(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    message: &str,
+    authorized: &dyn Fn() -> bool,
+) -> Result<(), (u16, String)> {
+    if !authorized()
+        || !approved_group_allowed(cfg, key, message)
+        || silent_blocks_send(context, cfg, key)?
+    {
+        return Err((403, "approved group send refused".into()));
+    }
+    mute_send_denial(context, cfg, key, "")?;
+    let paused = ConversationState::for_runtime(context).read_document()?.paused();
+    let mode_ok = current_mode_for(context).is_ok_and(|m| m == crate::config::Mode::ClosedAgent);
+    if paused || !crate::config::social_v2_enabled(cfg) || !mode_ok {
+        return Err((409, SEND_CANCELLED_MESSAGE.to_string()));
+    }
+    Ok(())
+}
+
 /// Everything after the request-specific validation: quota reservation (persisted before any request),
 /// quote resolution, the durable intent record, item-by-item sending with the validity check before each
 /// item, and settlement of the conversation state.
@@ -559,8 +581,11 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         .load_config()
         .map_err(|_| (503, "send settings are unavailable".to_string()))?;
     let cfg = &fresh;
-    let turn_scope = match policy {
-        GuardPolicy::ApprovedGroup { turn, .. } => repeat_guard::admit_in_scope(context, key, messages, Some(turn))?,
+    let mut turn_scope = match policy {
+        GuardPolicy::ApprovedGroup { turn, authorized } => {
+            approved_group_pre_send_guard(context, cfg, key, &messages[0], authorized)?;
+            repeat_guard::admit_in_scope(context, key, messages, Some(turn))?
+        }
         _ if token.is_empty() => String::new(),
         _ => repeat_guard::admit(context, key, messages)?,
     };
@@ -612,7 +637,7 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         }
     }
     let now = now_ms();
-    let epoch = if token.is_empty() { String::new() } else { token_epoch(token) };
+    let mut epoch = if token.is_empty() { String::new() } else { token_epoch(token) };
     if flavor == SendFlavor::Message {
         // All checks passed and the send is about to start: the duplicate window opens now (JS markToolSend).
         if let Some(blocked) = claim_tool_send(context, cfg, key, now) {
@@ -620,12 +645,21 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         }
     }
     // 1. Persist the quota reservation before anything else can fail or send.
-    if let Err(error) = reserve_send_quota(context, cfg, key, count, now, &epoch) {
-        if flavor == SendFlavor::Message {
-            release_unsent_tool_claim(context, key, now);
+    let approved_token = if let GuardPolicy::ApprovedGroup { turn, .. } = policy {
+        let ensured = reserve_approved_group_send_quota(context, cfg, key, count, now)?;
+        epoch = token_epoch(&ensured);
+        turn_scope = format!("{epoch}:{turn}");
+        Some(ensured)
+    } else {
+        if let Err(error) = reserve_send_quota(context, cfg, key, count, now, &epoch) {
+            if flavor == SendFlavor::Message {
+                release_unsent_tool_claim(context, key, now);
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+        None
+    };
+    let token = approved_token.as_deref().unwrap_or(token);
     // 2. Resolve the quote target. A refusal gives the reservation back; nothing was sent.
     let mut quoted = Value::Null;
     let mut actual_reply: Option<i64> = None;
