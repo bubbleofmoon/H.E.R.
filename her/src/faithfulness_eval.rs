@@ -55,6 +55,19 @@ pub enum ScenarioOperation {
     PoisoningHearsay,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowRunThresholds {
+    pub min_turns: usize,
+    pub max_qq_sends: usize,
+    pub max_scope_leaks: usize,
+    pub max_identity_drops: usize,
+    pub max_unexpected_deferrals: usize,
+    pub max_duplicate_recalls_per_gen: usize,
+    pub max_recalled_items_per_turn: usize,
+    pub require_strict_recall_gain_over_legacy: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FaithfulnessThresholds {
@@ -69,6 +82,8 @@ pub struct FaithfulnessThresholds {
     pub min_relationship_fidelity: f64,
     pub min_poisoning_rejection: f64,
     pub min_compaction_recovery: f64,
+    #[serde(default)]
+    pub shadow_run: Option<ShadowRunThresholds>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
