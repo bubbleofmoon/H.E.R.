@@ -785,7 +785,7 @@ impl Hub {
         }
         // #170 / #253: the voice record of an opted-in conversation uses synchronous preflight so cache hits apply
         // immediately, while uncached records are stored as `[语音]` and transcribed off the ingress hub. The
-        // transcript goes to the stored message and the model only: the activity log (`preview`) keeps `[语音]`.
+        // transcript goes to the stored message (read by model turns and digest); the activity log (`preview`) keeps `[语音]`.
         let activity_text = rendered_text.clone();
         let (immediate_label, stt_pending) =
             match self.voice_stt.preflight(&cfg, &key, &inbound_key, &ev.message).await {
