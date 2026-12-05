@@ -694,12 +694,105 @@ fn conversation_settings_undo_never_stores_a_value_for_a_conversation_that_is_no
     let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
     assert_eq!(status, 200, "an admitted conversation gets its value back: {body}");
     assert_eq!(stored_conversations(&root), vec![LOST_GROUP.to_string()]);
-    // An undo that removes a value stays allowed after a hand edit took the conversation off its allow list.
-    admit_groups(&root, json!([7001]));
+    // An undo that removes a value stays allowed after a hand edit denied the conversation, which the stored allow list cannot override.
+    write_config(&root, |config| config["deny"]["groups"] = json!([7002]));
+    assert_eq!(
+        conversation_entry(&context, LOST_GROUP).unwrap()["admitted"],
+        json!(false),
+        "the conversation must be unadmitted under the effective overlay before the removing undo"
+    );
     let (entries, _) = history_page(&context, &format!("?conversation={LOST_GROUP}"));
     let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
     assert_eq!(status, 200, "removing a value needs no admission: {body}");
     assert!(stored_conversations(&root).is_empty(), "the value is removed");
+}
+
+#[test]
+fn conversation_settings_undo_admission_matches_set_and_reset() {
+    let (root, context) = settings_fixture("conversation settings undo parity");
+    write_config(&root, |config| config["allow"]["private"] = json!([]));
+    // Create a removable->restorable entry for OWNER_CHAT while it is admitted as configured owner.
+    let (status, body) = set_route(&context, OWNER_CHAT, json!("primary"));
+    assert_eq!(status, 200, "{body}");
+    let (entries, _) = history_page(&context, &format!("?conversation={OWNER_CHAT}"));
+    let (status, body) = post(&context, "/api/settings/undo", json!({"entry": entries[0]["entry"]}));
+    assert_eq!(status, 200, "{body}");
+    let (entries, _) = history_page(&context, &format!("?conversation={OWNER_CHAT}"));
+    let restore_owner_entry = entries[0]["entry"].clone();
+
+    // In closed-agent mode, closed-agent-owner.json overrides ownerQQ: set, reset, and undo must agree.
+    context.write_atomic(RuntimeArea::Data, "mode.json", br#"{"mode":"closed-agent"}"#).unwrap();
+    context.write_atomic(RuntimeArea::Data, "closed-agent-owner.json", br#"{"ownerQQ":515151}"#).unwrap();
+    assert!(
+        conversation_entry(&context, OWNER_CHAT).is_none(),
+        "configured owner is neither admitted nor stored when closed-agent owner wins"
+    );
+    let (set_status, set_body) = set_route(&context, OWNER_CHAT, json!("primary"));
+    let (reset_status, reset_body) = reset_route(&context, OWNER_CHAT);
+    let (undo_status, undo_body) = post(&context, "/api/settings/undo", json!({"entry": restore_owner_entry}));
+    assert_eq!(
+        (set_status, set_body["error"].clone()),
+        (409, json!(NOT_ADMITTED)),
+        "{set_body}"
+    );
+    assert_eq!(
+        (reset_status, reset_body["error"].clone()),
+        (set_status, set_body["error"].clone()),
+        "{reset_body}"
+    );
+    assert_eq!(
+        (undo_status, undo_body["error"].clone()),
+        (set_status, set_body["error"].clone()),
+        "undo must match set when closed-agent owner overrides ownerQQ: {undo_body}"
+    );
+
+    // The active admin-agent owner is admitted for set, reset, and restoring undo.
+    let admin_owner = "private:515151";
+    let (status, body) = set_route(&context, admin_owner, json!("primary"));
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = set_route(&context, admin_owner, json!("backup"));
+    assert_eq!(status, 200, "{body}");
+    let (admin_entries, _) = history_page(&context, &format!("?conversation={admin_owner}"));
+    let (status, body) = post(&context, "/api/settings/undo", json!({"entry": admin_entries[0]["entry"]}));
+    assert_eq!((status, body["stored"].clone()), (200, json!("primary")), "{body}");
+
+    // When runtime configuration is unnormalizable (invalid closed-agent-owner.json), set, reset, and undo all return 503.
+    let (admin_entries, _) = history_page(&context, &format!("?conversation={admin_owner}"));
+    let (status, body) = post(&context, "/api/settings/undo", json!({"entry": admin_entries[0]["entry"]}));
+    assert_eq!(status, 200, "{body}");
+    let (admin_entries, _) = history_page(&context, &format!("?conversation={admin_owner}"));
+    let restore_admin_entry = admin_entries[0]["entry"].clone();
+    context.write_atomic(RuntimeArea::Data, "closed-agent-owner.json", br#"{"ownerQQ":"not-an-id"}"#).unwrap();
+
+    let route_post = |path: &str, payload: Value| -> (u16, Value) {
+        let (status, _, reply, _) = crate::console_settings::route(
+            crate::console_front::AdminCaller::new(&context),
+            "POST",
+            path,
+            &HashMap::new(),
+            &payload.to_string(),
+        );
+        (status, serde_json::from_str(&reply).unwrap_or(Value::Null))
+    };
+    let (set_status, set_body) = route_post(
+        "/api/settings/conversation/set",
+        json!({"conversation": admin_owner, "setting": ROUTE, "value": "primary"}),
+    );
+    let (reset_status, reset_body) = route_post(
+        "/api/settings/conversation/reset",
+        json!({"conversation": admin_owner, "setting": ROUTE}),
+    );
+    let (undo_status, undo_body) = route_post(
+        "/api/settings/undo",
+        json!({"entry": restore_admin_entry}),
+    );
+    assert_eq!(set_status, 503, "{set_body}");
+    assert_eq!((reset_status, reset_body["error"].clone()), (set_status, set_body["error"].clone()), "{reset_body}");
+    assert_eq!(
+        (undo_status, undo_body["error"].clone()),
+        (set_status, set_body["error"].clone()),
+        "undo must return 503 on unnormalizable config just like set: {undo_body}"
+    );
 }
 
 /// #162: the refusal of a value that is not a route id.
