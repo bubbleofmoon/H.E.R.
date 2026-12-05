@@ -80,8 +80,17 @@ describe('validateSettingDraft', () => {
         validateSettingDraft(routeItem, [{ id: 'a', model: 'm', maxOutputTokens: 0 }]),
       ).not.toBeNull();
       expect(
-        validateSettingDraft(routeItem, [{ id: 'a', model: 'm', maxOutputTokens: 32769 }]),
+        validateSettingDraft(routeItem, [{ id: 'a', model: 'm', maxOutputTokens: 1 }]),
+      ).toBeNull();
+      expect(
+        validateSettingDraft(routeItem, [{ id: 'a', model: 'm', maxOutputTokens: 524_289 }]),
       ).not.toBeNull();
+      expect(
+        validateSettingDraft(routeItem, [{ id: 'a', model: 'm', maxOutputTokens: 524_288 }]),
+      ).toBeNull();
+      expect(
+        validateSettingDraft(routeItem, [{ id: 'a', model: 'm', maxOutputTokens: 393_216 }]),
+      ).toBeNull();
       expect(
         validateSettingDraft(routeItem, [{ id: 'a', model: 'm', maxOutputTokens: 1.5 }]),
       ).not.toBeNull();
