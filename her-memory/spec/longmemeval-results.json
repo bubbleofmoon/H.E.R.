@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "dataset": {
+    "repo": "xiaowu0162/longmemeval-cleaned",
+    "file": "longmemeval_s_cleaned.json",
+    "revision": "98d7416c24c778c2fee6e6f3006e7a073259d48f",
+    "answerable": 470,
+    "abstentions": 30
+  },
+  "model": {
+    "repo": "Xenova/bge-small-zh-v1.5",
+    "revision": "75c43b069aac4d136ba6bc1122f995fedcfd2781",
+    "onnxRuntime": "Microsoft.ML.OnnxRuntime 1.24.4 (CPU win-x64)"
+  },
+  "crates": {
+    "herMemory": "0.1.0",
+    "fastembed": "7.7.1",
+    "ort": "2.0.0-rc.15",
+    "sqliteVec": "0.1.9"
+  },
+  "gate": {
+    "minRecallGainPp": 2.0,
+    "maxAbstentionNoisePp": 5.0,
+    "ceilings": [0.16, 0.18, 0.20, 0.22, 0.24, 0.26, 0.28, 0.30, 0.32]
+  },
+  "outcome": {
+    "calibrationGate": "FAIL",
+    "selectedCeiling": null,
+    "holdoutPass": false,
+    "slice1aRecallMode": "sparse-only",
+    "runtimeMaxDistance": 0.22,
+    "runtimeMaxDistanceStatus": "uncalibrated-provisional"
+  },
+  "folds": {
+    "calibration": {
+      "answerable": 94,
+      "abstentions": 6,
+      "queryCalls": 100,
+      "embedBatches": 441,
+      "legacy": { "recallAt5": 0.1413, "abstentionRetrieved": 6 },
+      "legacyFts": { "recallAt5": 0.0638, "abstentionRetrieved": 0 },
+      "slice1": { "recallAt5": 0.8979, "abstentionRetrieved": 6 },
+      "hybrid": {
+        "0.16": { "recallAt5": 0.8979, "abstentionRetrieved": 6 },
+        "0.18": { "recallAt5": 0.8979, "abstentionRetrieved": 6 },
+        "0.20": { "recallAt5": 0.8979, "abstentionRetrieved": 6 },
+        "0.22": { "recallAt5": 0.8979, "abstentionRetrieved": 6 },
+        "0.24": { "recallAt5": 0.8979, "abstentionRetrieved": 6 },
+        "0.26": { "recallAt5": 0.8979, "abstentionRetrieved": 6 },
+        "0.28": { "recallAt5": 0.8979, "abstentionRetrieved": 6 },
+        "0.30": { "recallAt5": 0.8979, "abstentionRetrieved": 6 },
+        "0.32": { "recallAt5": 0.8979, "abstentionRetrieved": 6 }
+      }
+    },
+    "holdout": {
+      "answerable": 376,
+      "abstentions": 24,
+      "queryCalls": 400,
+      "embedBatches": 1759,
+      "legacy": { "recallAt5": 0.1427, "abstentionRetrieved": 24 },
+      "legacyFts": { "recallAt5": 0.0715, "abstentionRetrieved": 2 },
+      "slice1": { "recallAt5": 0.8760, "abstentionRetrieved": 24 },
+      "hybrid": {
+        "0.16": { "recallAt5": 0.8760, "abstentionRetrieved": 24 },
+        "0.18": { "recallAt5": 0.8760, "abstentionRetrieved": 24 },
+        "0.20": { "recallAt5": 0.8760, "abstentionRetrieved": 24 },
+        "0.22": { "recallAt5": 0.8760, "abstentionRetrieved": 24 },
+        "0.24": { "recallAt5": 0.8760, "abstentionRetrieved": 24 },
+        "0.26": { "recallAt5": 0.8760, "abstentionRetrieved": 24 },
+        "0.28": { "recallAt5": 0.8760, "abstentionRetrieved": 24 },
+        "0.30": { "recallAt5": 0.8786, "abstentionRetrieved": 24 },
+        "0.32": { "recallAt5": 0.8786, "abstentionRetrieved": 24 }
+      }
+    },
+    "overall": {
+      "answerable": 470,
+      "abstentions": 30,
+      "queryCalls": 500,
+      "embedBatches": 2200,
+      "legacy": { "recallAt5": 0.1424, "abstentionRetrieved": 30 },
+      "legacyFts": { "recallAt5": 0.0700, "abstentionRetrieved": 2 },
+      "slice1": { "recallAt5": 0.8804, "abstentionRetrieved": 30 },
+      "hybrid": {
+        "0.16": { "recallAt5": 0.8804, "abstentionRetrieved": 30 },
+        "0.18": { "recallAt5": 0.8804, "abstentionRetrieved": 30 },
+        "0.20": { "recallAt5": 0.8804, "abstentionRetrieved": 30 },
+        "0.22": { "recallAt5": 0.8804, "abstentionRetrieved": 30 },
+        "0.24": { "recallAt5": 0.8804, "abstentionRetrieved": 30 },
+        "0.26": { "recallAt5": 0.8804, "abstentionRetrieved": 30 },
+        "0.28": { "recallAt5": 0.8804, "abstentionRetrieved": 30 },
+        "0.30": { "recallAt5": 0.8825, "abstentionRetrieved": 30 },
+        "0.32": { "recallAt5": 0.8825, "abstentionRetrieved": 30 }
+      }
+    }
+  }
+}

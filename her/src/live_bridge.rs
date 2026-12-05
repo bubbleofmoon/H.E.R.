@@ -1261,40 +1261,40 @@ pub(crate) async fn run(
             if let Err(error) = opened {
                 println!("[her] ❌ 断线缺口记录失败：{error}");
             }
-            let (notice_context, notice_cfg) = (runtime_context.clone(), cfg_raw.clone());
-            tokio::task::spawn_blocking(move || {
-                dependency_watch::report_unresolved_gaps(
-                    &notice_context,
-                    &notice_cfg,
-                    "inbound-gap-opened",
-                );
-            })
-            .await?;
             let history_ob = http_ob.clone();
             let recovery_context = runtime_context.clone();
+            let (gap_context, gap_cfg) = (runtime_context.clone(), cfg_raw.clone());
             let spawned = inbound::spawn_gap_recovery(
                 move || inbound::Journal::open(&recovery_context),
                 move |group_id, seq| inbound::fetch_group_history(&history_ob, group_id, seq),
                 now_ms() as i64,
-                {
-                    let (gap_context, gap_cfg) = (runtime_context.clone(), cfg_raw.clone());
-                    move |result| match result {
+                move |result| {
+                    match result {
                         Ok(report) => {
                             if !report.is_empty() {
                                 println!("[her] 断线缺口补收结果：{}", report.join("；"));
                             }
-                            dependency_watch::report_unresolved_gaps(
-                                &gap_context,
-                                &gap_cfg,
-                                "inbound-gap",
-                            );
                         }
                         Err(error) => println!("[her] ❌ 断线缺口补收失败：{error}"),
                     }
+                    dependency_watch::report_unresolved_gaps(
+                        &gap_context,
+                        &gap_cfg,
+                        "inbound-gap",
+                    );
                 },
             );
             if spawned.is_none() {
                 println!("[her] 上一次缺口补收仍在进行，本次只记录缺口");
+                let (notice_context, notice_cfg) = (runtime_context.clone(), cfg_raw.clone());
+                tokio::task::spawn_blocking(move || {
+                    dependency_watch::report_unresolved_gaps(
+                        &notice_context,
+                        &notice_cfg,
+                        "inbound-gap-opened",
+                    );
+                })
+                .await?;
             }
         }
         let mut seen = inbound::SeenTracker::default();

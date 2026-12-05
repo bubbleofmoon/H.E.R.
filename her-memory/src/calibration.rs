@@ -90,11 +90,48 @@ impl Scores {
 
 #[derive(Default)]
 struct Comparison {
+    legacy: Scores,
+    legacy_fts: Scores,
     baseline: Scores,
     hybrid: [Scores; CEILINGS.len()],
+    query_calls: usize,
+    embed_batches: usize,
+}
+
+impl Scores {
+    fn merge(&mut self, other: Self) {
+        self.evidence_recall_sum += other.evidence_recall_sum;
+        self.answerable += other.answerable;
+        self.abstention_retrieved += other.abstention_retrieved;
+        self.abstentions += other.abstentions;
+    }
 }
 
 impl Comparison {
+    fn merge(&mut self, other: &Self) {
+        self.legacy.merge(other.legacy);
+        self.legacy_fts.merge(other.legacy_fts);
+        self.baseline.merge(other.baseline);
+        for (dst, src) in self.hybrid.iter_mut().zip(other.hybrid.iter()) {
+            dst.merge(*src);
+        }
+        self.query_calls += other.query_calls;
+        self.embed_batches += other.embed_batches;
+    }
+
+    fn print_summary(&self, fold: &str) {
+        self.legacy.print(fold, "legacy");
+        self.legacy_fts.print(fold, "legacy-fts");
+        self.baseline.print(fold, "slice-1");
+        for (ceiling, score) in CEILINGS.iter().zip(self.hybrid) {
+            score.print(fold, &format!("hybrid-{ceiling:.2}"));
+        }
+        println!(
+            "{fold} calls query_calls={} embed_batches={}",
+            self.query_calls, self.embed_batches
+        );
+    }
+
     fn observe(
         &mut self,
         case: &Case,
@@ -143,6 +180,17 @@ impl Comparison {
         let store = memory::MemoryStore::from_connection(conn, None);
         let reader = store.for_reader(CONVERSATION);
         let query: String = case.question.chars().take(200).collect();
+        self.query_calls += 1;
+        let legacy_hits = match memory::legacy_search(&reader, &query, RECALL_MAX_ITEMS) {
+            Ok(hits) => hits,
+            Err(err) => panic!("run legacy baseline: {err}"),
+        };
+        self.legacy.observe(case, &legacy_hits);
+        let legacy_fts_hits = match memory::legacy_fts_search(&reader, &query, RECALL_MAX_ITEMS) {
+            Ok(hits) => hits,
+            Err(err) => panic!("run legacy-fts baseline: {err}"),
+        };
+        self.legacy_fts.observe(case, &legacy_fts_hits);
         let baseline = memory::recall(&reader, &query, None, RECALL_MAX_ITEMS, &[])
             .expect("run sparse baseline");
         self.baseline.observe(case, &baseline);
@@ -163,6 +211,7 @@ impl Comparison {
                 break;
             }
             let texts: Vec<_> = pending.iter().map(PendingRow::text).collect();
+            self.embed_batches += 1;
             let vectors = guarded(|| embed(&texts)).expect("embed benchmark sessions");
             assert_eq!(vectors.len(), pending.len());
             let vectors = vectors
@@ -172,6 +221,7 @@ impl Comparison {
             publish(&reader, model, &pending, vectors).expect("backfill benchmark session vectors");
         }
 
+        self.embed_batches += 1;
         let vector = encode_query(embed, &query).expect("embed benchmark query");
         let sparse = memory::sparse_recall(&reader, &query, "", FUSION_DEPTH)
             .expect("run sparse candidate search");
@@ -203,7 +253,10 @@ impl Comparison {
 }
 
 fn public_file(dir: &Path, name: &str, sha256: &str) -> Vec<u8> {
-    let path = dir.join(name);
+    let mut path = dir.to_path_buf();
+    for part in name.split('/') {
+        path.push(part);
+    }
     assert_eq!(
         path.canonicalize().expect("resolve public benchmark input"),
         path,
@@ -243,9 +296,14 @@ impl ModelResources for DirResources {
     }
 }
 
-#[test]
-#[ignore = "requires owner-approved thresholds and staged public benchmark inputs"]
-fn longmemeval_recall_calibration() {
+struct PinnedInputs {
+    _root: TempRoot,
+    strata: [Vec<Case>; 2],
+    fingerprint: [u8; 32],
+    embed: super::EmbeddingFn,
+}
+
+fn load_pinned_inputs() -> PinnedInputs {
     let inputs = PathBuf::from(
         std::env::var_os("HER_LONGMEMEVAL_DIR")
             .expect("set HER_LONGMEMEVAL_DIR to the public inputs"),
@@ -262,9 +320,10 @@ fn longmemeval_recall_calibration() {
     // Inside each stratum, reserve every fifth question by hash for calibration.
     cases.sort_by_cached_key(|case| (case.abstains(), Sha256::digest(case.question_id.as_bytes())));
     let split = cases.partition_point(|case| !case.abstains());
-    let (answerable, abstentions) = cases.split_at(split);
-    let strata = [answerable, abstentions];
+    let abstentions = cases.split_off(split);
+    let answerable = cases;
     assert_eq!((answerable.len(), abstentions.len()), (470, 30));
+    let strata = [answerable, abstentions];
 
     let root =
         TempRoot(std::env::temp_dir().join(format!("her-longmemeval-{}", std::process::id())));
@@ -297,19 +356,31 @@ fn longmemeval_recall_calibration() {
             .expect("stage verified benchmark artifact");
     }
     let resources = DirResources(resources_dir);
-    let LocalModel {
+    let LocalModel { fingerprint, embed } =
+        guarded(|| LocalModel::load(&resources)).expect("load local CPU benchmark model");
+    PinnedInputs {
+        _root: root,
+        strata,
+        fingerprint,
+        embed,
+    }
+}
+
+#[test]
+#[ignore = "requires owner-approved thresholds and staged public benchmark inputs"]
+fn longmemeval_recall_calibration() {
+    let PinnedInputs {
+        _root,
+        strata,
         fingerprint,
         mut embed,
-    } = guarded(|| LocalModel::load(&resources)).expect("load local CPU benchmark model");
+    } = load_pinned_inputs();
 
     let mut calibration = Comparison::default();
     for case in strata.iter().flat_map(|cases| cases.iter().step_by(5)) {
         calibration.observe(case, &fingerprint, &mut embed, 0..CEILINGS.len());
     }
-    calibration.baseline.print("calibration", "slice-1");
-    for (ceiling, score) in CEILINGS.iter().zip(calibration.hybrid) {
-        score.print("calibration", &format!("hybrid-{ceiling:.2}"));
-    }
+    calibration.print_summary("calibration");
 
     let selected = calibration
         .select_ceiling()
@@ -318,19 +389,70 @@ fn longmemeval_recall_calibration() {
     println!("selected ceiling {ceiling:.2}");
 
     let mut holdout = Comparison::default();
-    for cases in strata {
+    for cases in &strata {
         for (index, case) in cases.iter().enumerate() {
             if index % 5 != 0 {
                 holdout.observe(case, &fingerprint, &mut embed, selected..selected + 1);
             }
         }
     }
+    holdout.legacy.print("holdout", "legacy");
+    holdout.legacy_fts.print("holdout", "legacy-fts");
     holdout.baseline.print("holdout", "slice-1");
     holdout.hybrid[selected].print("holdout", &format!("hybrid-{ceiling:.2}"));
+    println!(
+        "holdout calls query_calls={} embed_batches={}",
+        holdout.query_calls, holdout.embed_batches
+    );
     assert!(
         holdout.hybrid[selected].passes(holdout.baseline),
         "selected ceiling must meet both holdout criteria"
     );
+}
+
+#[test]
+#[ignore = "requires staged public benchmark inputs"]
+fn longmemeval_retrieval_comparison() {
+    let PinnedInputs {
+        _root,
+        strata,
+        fingerprint,
+        mut embed,
+    } = load_pinned_inputs();
+
+    let mut calibration = Comparison::default();
+    let mut holdout = Comparison::default();
+    for cases in &strata {
+        for (index, case) in cases.iter().enumerate() {
+            let target = if index % 5 == 0 {
+                &mut calibration
+            } else {
+                &mut holdout
+            };
+            target.observe(case, &fingerprint, &mut embed, 0..CEILINGS.len());
+        }
+    }
+
+    let mut overall = Comparison::default();
+    overall.merge(&calibration);
+    overall.merge(&holdout);
+
+    calibration.print_summary("calibration");
+    holdout.print_summary("holdout");
+    overall.print_summary("overall");
+
+    match calibration.select_ceiling() {
+        Some(selected) => {
+            let ceiling = CEILINGS[selected];
+            let holdout_pass = holdout.hybrid[selected].passes(holdout.baseline);
+            println!(
+                "calibration_gate=PASS selected_ceiling={ceiling:.2} holdout_pass={holdout_pass}"
+            );
+        }
+        None => {
+            println!("calibration_gate=FAIL selected_ceiling=none holdout_pass=false");
+        }
+    }
 }
 
 #[test]
@@ -421,4 +543,59 @@ fn recall_calibration_requires_recall_gain_and_limits_abstention_noise() {
         !noisy.passes(baseline),
         "reject excess retrieval on abstention questions"
     );
+}
+
+#[test]
+fn comparison_distinguishes_legacy_fallback_from_legacy_fts_and_slice_1() {
+    use super::DIMENSIONS;
+
+    let answerable = Case {
+        question_id: "partial".into(),
+        question: "阿青昨天买的白桃乌龙茶放哪里".into(),
+        haystack_session_ids: vec!["evidence".into(), "decoy".into()],
+        haystack_sessions: vec![
+            vec![Turn {
+                content: "白桃乌龙茶已经收在北边茶柜里".into(),
+            }],
+            vec![Turn {
+                content: "周末整理书柜".into(),
+            }],
+        ],
+        answer_session_ids: vec!["evidence".into()],
+    };
+    let abstention = Case {
+        question_id: "partial_abs".into(),
+        question: "我们养的橘猫叫什么名字".into(),
+        haystack_session_ids: vec!["decoy".into()],
+        haystack_sessions: vec![vec![Turn {
+            content: "周末整理书柜".into(),
+        }]],
+        answer_session_ids: vec![],
+    };
+    let mut comparison = Comparison::default();
+    let mut dummy_embed = |texts: &[String]| {
+        Some(
+            texts
+                .iter()
+                .map(|_| {
+                    let mut v = vec![0.0; DIMENSIONS];
+                    v[0] = 1.0;
+                    v
+                })
+                .collect(),
+        )
+    };
+    comparison.observe(&answerable, &[0; 32], &mut dummy_embed, 0..1);
+    comparison.observe(&abstention, &[0; 32], &mut dummy_embed, 0..1);
+
+    // `legacy` falls back to recent rows on misses (so it retrieves on abstention too),
+    // whereas `legacy-fts` requires all terms and misses the partial match, and `slice-1`
+    // matches partial terms while abstaining cleanly on unrelated queries.
+    assert_eq!(comparison.legacy.recall(), 1.0);
+    assert_eq!(comparison.legacy.abstention_retrieved, 1);
+    assert_eq!(comparison.legacy_fts.recall(), 0.0);
+    assert_eq!(comparison.legacy_fts.abstention_retrieved, 0);
+    assert_eq!(comparison.baseline.recall(), 1.0);
+    assert_eq!(comparison.baseline.abstention_retrieved, 0);
+    assert_eq!(comparison.query_calls, 2);
 }

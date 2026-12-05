@@ -44,8 +44,8 @@ const TOOL_RESULT_CHARS: u64 = 8_000;
 /// Captured per turn, independent of later configuration changes.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    max_steps: usize,
-    max_tokens: u32,
+    pub(crate) max_steps: usize,
+    pub(crate) max_tokens: u32,
     /// `harness.imageInput` (default true): the route accepts image parts. When false, every image
     /// part of a delivered request becomes `NO_IMAGE_INPUT` text (`model_messages`).
     image_input: bool,
@@ -1255,7 +1255,7 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                 Ok(cfg) => cfg,
                 Err(reason) => return abort(Failure::Failed(reason.into())),
             };
-            let limit = budget::limit(&cfg, &ctx.route.spec.id);
+            let limit = budget::turn_limit(&cfg, &ctx.route.spec.id, self.request.limits);
             let fit = |messages| -> Result<_, String> {
                 Ok(budget::fit(
                     filter_model_messages(self.context, messages)?,
