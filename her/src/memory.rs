@@ -72,14 +72,17 @@ fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, St
     // existing leaf immediately before opening, then ask SQLite not to follow a reparse
     // point at the database itself. The runtime directory remains a trusted local root;
     // this preflight does not pin Windows directory handles against a concurrent replacer.
-    for suffix in ["-wal", "-shm", "-journal"] {
-        context
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let candidate = context
             .resolve_path(
                 RuntimeArea::Memory,
                 &format!("memory.db{suffix}"),
                 PathIntent::WriteFile,
             )
             .map_err(|_| "selected memory database is unavailable".to_string())?;
+        if crate::guarded_file::open_no_follow_regular(&candidate, true).is_err() {
+            return Err("selected memory database is unavailable".to_string());
+        }
     }
     Ok(path)
 }
@@ -863,5 +866,32 @@ mod tests {
         );
         assert_eq!(std::fs::read(&sentinel).unwrap(), expected);
         drop((root, outside_root));
+    }
+
+    #[test]
+    fn validated_db_path_refuses_hard_linked_memory_db_and_sidecar() {
+        // 1. Hard-linked memory.db must be refused before opening or backing up.
+        let (root, context) = isolated_fixture();
+        let victim = root.0.join("victim.db");
+        std::fs::write(&victim, b"not-memory-db").unwrap();
+        std::fs::hard_link(&victim, root.0.join("data/memory.db")).unwrap();
+        let err = open_read_only_for_runtime(&context).unwrap_err();
+        assert_eq!(err, "selected memory database is unavailable");
+        assert_eq!(
+            open_for_runtime(&context).unwrap_err(),
+            "selected memory database is unavailable"
+        );
+
+        // 2. Hard-linked memory.db-wal sidecar must also be refused.
+        let (root_wal, context_wal) = isolated_fixture();
+        {
+            let conn = Connection::open(root_wal.0.join("data/memory.db")).unwrap();
+            conn.execute("CREATE TABLE memory(content TEXT)", []).unwrap();
+        }
+        let wal_victim = root_wal.0.join("wal-victim.bin");
+        std::fs::write(&wal_victim, b"sidecar-victim").unwrap();
+        std::fs::hard_link(&wal_victim, root_wal.0.join("data/memory.db-wal")).unwrap();
+        let err_wal = open_read_only_for_runtime(&context_wal).unwrap_err();
+        assert_eq!(err_wal, "selected memory database is unavailable");
     }
 }

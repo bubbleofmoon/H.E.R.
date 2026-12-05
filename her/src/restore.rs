@@ -50,6 +50,7 @@ struct Prepared {
     zip: PathBuf,
     scrubbed_settings_db: Option<PathBuf>,
     files: BTreeMap<String, (RuntimeArea, String)>,
+    sizes: BTreeMap<String, u64>,
     state_included: bool,
     config: Option<Vec<u8>>,
     configured_token: Option<String>,
@@ -190,12 +191,11 @@ impl Prepared {
         if !memory_only {
             let mut archive = zip::ZipArchive::new(File::open(&zip).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-            let mut bytes = Vec::new();
-            archive
-                .by_name("config.json")
-                .map_err(|e| e.to_string())?
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
+            let mut bytes = crate::backup::read_bounded_zip_entry(
+                archive.by_name("config.json").map_err(|e| e.to_string())?,
+                crate::backup::MAX_CONFIG_BYTES,
+                "backup config",
+            )?;
             let mut raw = crate::backup::parse_archive_config(&bytes)?;
             let live_snap = crate::settings::resolve_model_endpoint_and_key(context);
             let host_disk_key = live_snap
@@ -241,12 +241,19 @@ impl Prepared {
                 bytes = serde_json::to_vec_pretty(&raw)
                     .map_err(|e| format!("backup config is invalid: {e}"))?;
             }
-            if manifest.files.contains_key("settings.db") {
+            if let Some(expected) = manifest.files.get("settings.db") {
                 let staged_db = staging.0.join("settings.db");
                 {
-                    let mut source = archive.by_name("settings.db").map_err(|e| e.to_string())?;
+                    let source = archive.by_name("settings.db").map_err(|e| e.to_string())?;
                     let mut out = File::create(&staged_db).map_err(|e| e.to_string())?;
-                    std::io::copy(&mut source, &mut out).map_err(|e| e.to_string())?;
+                    crate::backup::stream_bounded_zip_entry(
+                        source,
+                        expected.size,
+                        crate::backup::MAX_TOTAL_ARCHIVE_BYTES,
+                        "settings.db",
+                        &|| Ok(()),
+                        |chunk| out.write_all(chunk).map_err(|e| e.to_string()),
+                    )?;
                     out.sync_all().map_err(|e| e.to_string())?;
                 }
                 let known_secrets = crate::settings::archive_known_secrets(
@@ -280,11 +287,13 @@ impl Prepared {
             config_bytes = Some(bytes);
         }
         let mut files = BTreeMap::new();
-        for name in manifest.files.keys() {
+        let mut sizes = BTreeMap::new();
+        for (name, digest) in &manifest.files {
             let entry = crate::backup::archive_location(name)?;
             if !memory_only || name == "memory.db" {
                 context.resolve_path(entry.0, &entry.1, PathIntent::ReadOptionalFile)?;
                 files.insert(name.clone(), entry);
+                sizes.insert(name.clone(), digest.size);
             }
         }
         let mut replacements = crate::backup::runtime_inventory(
@@ -336,6 +345,7 @@ impl Prepared {
             zip,
             scrubbed_settings_db,
             files,
+            sizes,
             state_included,
             config: config_bytes,
             configured_token,
@@ -1130,9 +1140,21 @@ fn apply(
                 continue;
             }
         }
-        let mut source = archive.by_name(name).map_err(|e| e.to_string())?;
+        let source = archive.by_name(name).map_err(|e| e.to_string())?;
+        if source.is_symlink() || source.is_dir() {
+            return Err("backup contains unsafe or duplicate paths".into());
+        }
+        let expected_size = prepared
+            .sizes
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("backup file is not in manifest: {name}"))?;
+        if source.size() != expected_size {
+            return Err(format!("backup size mismatch: {name}"));
+        }
+        let mut bounded = source.take(expected_size.saturating_add(1));
         control
-            .replace(context, *area, relative, &mut source, authority)
+            .replace(context, *area, relative, &mut bounded, authority)
             .map_err(|e| {
                 format!(
                     "restore replacement failed for {}: {e}",
@@ -4131,6 +4153,47 @@ mod tests {
         )
         .unwrap();
         assert!(!f.0.join("data/evolution.db").exists());
+    }
+
+    #[test]
+    fn prepared_open_rejects_oversized_config_json() {
+        let f = Fixture::new();
+        let ctx = f.context();
+        let base_archive = f.backup();
+
+        let mut source = zip::ZipArchive::new(fs::File::open(&base_archive).unwrap()).unwrap();
+        let mut entries = Vec::new();
+        for i in 0..source.len() {
+            let mut entry = source.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+            entries.push((name, data));
+        }
+        let mut big_cfg = br#"{"consoleToken":"fixture","backup":{},"rustGroups":["fixture"],"mcpRustBridge":true}"#.to_vec();
+        big_cfg.resize(4 * 1024 * 1024 + 1, b' ');
+        entries.iter_mut().find(|(n, _)| n == "config.json").unwrap().1 = big_cfg.clone();
+        let (_, manifest_raw) = entries.iter_mut().find(|(n, _)| n == "manifest.json").unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(manifest_raw).unwrap();
+        manifest["files"]["config.json"] = json!({
+            "size": big_cfg.len(),
+            "sha256": format!("{:x}", sha2::Sha256::digest(&big_cfg)),
+        });
+        *manifest_raw = serde_json::to_vec(&manifest).unwrap();
+
+        let oversized = f.0.join("oversized-config.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&oversized).unwrap());
+        for (name, data) in entries {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut writer, &data).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let err = preview(&ctx, &oversized, false)
+            .expect_err("oversized config.json in archive must be rejected");
+        assert!(err.contains("size limit"), "unexpected error: {err}");
     }
 
     include!("restore_settings_tests.rs");

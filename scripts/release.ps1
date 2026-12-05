@@ -169,11 +169,14 @@ function Invoke-Stage {
   New-Item -ItemType Directory -Force -Path $workDir | Out-Null
 
   if ($RunId) {
-    $runViewRaw = & gh run view $RunId --repo $RepoSlug --json workflowName,status,conclusion,headSha
+    $runViewRaw = & gh run view $RunId --repo $RepoSlug --json workflowName,status,conclusion,headSha,headBranch
     if ($LASTEXITCODE -ne 0) { throw "gh run view $RunId failed" }
     $runInfo = $runViewRaw | Out-String | ConvertFrom-Json
     if ($runInfo.workflowName -ne 'release-build' -or $runInfo.status -ne 'completed' -or $runInfo.conclusion -ne 'success') {
       throw "Run $RunId is not a completed successful release-build run (workflow=$($runInfo.workflowName) status=$($runInfo.status) conclusion=$($runInfo.conclusion))"
+    }
+    if (-not $DryRun -and $runInfo.headBranch -ne 'main') {
+      throw "Run $RunId headBranch ($($runInfo.headBranch)) must be 'main' for non-DryRun Stage"
     }
     $dlDir = Join-Path $stageDir 'artifact-download'
     if (Test-Path -LiteralPath $dlDir) { Remove-Item -LiteralPath $dlDir -Recurse -Force }

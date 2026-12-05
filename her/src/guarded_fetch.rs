@@ -468,7 +468,7 @@ pub(crate) struct Validated {
 pub(crate) fn validate_and_resolve_with(
     raw: &str,
     policy: FetchPolicy,
-    initial_is_loopback: Option<bool>,
+    seen_non_loopback: bool,
     resolver: &dyn DnsResolver,
     #[cfg(test)] allow_loopback_pin_for_test: bool,
 ) -> Result<Validated, String> {
@@ -482,7 +482,7 @@ pub(crate) fn validate_and_resolve_with(
     let is_loopback = is_loopback_host_str(&h);
 
     if policy == FetchPolicy::ReleaseHttpsOrLoopbackFixture && is_loopback {
-        if initial_is_loopback == Some(false) {
+        if seen_non_loopback {
             return Err("redirect to loopback address is refused".to_string());
         }
         let addresses = if let Ok(ip) = h.parse::<IpAddr>() {
@@ -508,7 +508,7 @@ pub(crate) fn validate_and_resolve_with(
     }
 
     // For non-loopback targets (and all PublicHttpOrHttps targets):
-    if initial_is_loopback == Some(false)
+    if seen_non_loopback
         && policy == FetchPolicy::ReleaseHttpsOrLoopbackFixture
         && url.scheme() != "https"
     {
@@ -545,7 +545,7 @@ pub(crate) fn validate_fetch_url_with(
     validate_and_resolve_with(
         raw,
         FetchPolicy::PublicHttpOrHttps,
-        None,
+        false,
         resolver,
         #[cfg(test)]
         false,
@@ -1012,7 +1012,7 @@ pub(crate) fn fetch_bytes_with(
 
     let overall_start = Instant::now();
     let mut current = raw_url.trim().to_string();
-    let mut initial_is_loopback: Option<bool> = None;
+    let mut seen_non_loopback = false;
 
     for hop in 0..=options.max_redirects {
         let hop_deadline = match options.budget {
@@ -1030,14 +1030,12 @@ pub(crate) fn fetch_bytes_with(
         let validated = validate_and_resolve_with(
             &current,
             options.policy,
-            initial_is_loopback,
+            seen_non_loopback,
             resolver,
             #[cfg(test)]
             options.allow_loopback_pin_for_test,
         )?;
-        if initial_is_loopback.is_none() {
-            initial_is_loopback = Some(validated.is_loopback);
-        }
+        seen_non_loopback |= !validated.is_loopback;
         let host = bare_host(&validated.url);
         let attempts = validated.addresses.len().min(options.max_addresses);
         let mut last_error: Option<String> = None;
@@ -1507,6 +1505,91 @@ mod tests {
                 "public release origin must refuse redirect to {target}"
             );
         }
+    }
+
+    #[test]
+    fn release_fetch_refuses_loopback_to_public_to_loopback_redirect_chain() {
+        struct MultiHopTransfer(std::collections::HashMap<String, (u16, Option<String>, Vec<u8>)>);
+        impl HttpTransfer for MultiHopTransfer {
+            fn transfer(
+                &self,
+                request: &TransferRequest<'_>,
+                on_head: &mut dyn FnMut(&Head) -> Flow,
+                on_body: &mut dyn FnMut(&[u8]) -> Flow,
+            ) -> Result<(Head, bool), TransferError> {
+                let (status, location, body) = self
+                    .0
+                    .get(request.url.as_str())
+                    .cloned()
+                    .unwrap_or((404, None, Vec::new()));
+                let head = Head { status, location };
+                if let Flow::Stop = on_head(&head) {
+                    return Ok((head, false));
+                }
+                for chunk in body.chunks(4) {
+                    match on_body(chunk) {
+                        Flow::Continue => {}
+                        Flow::Stop => return Ok((head, false)),
+                        Flow::Abort(msg) => return Err(TransferError::Other(msg)),
+                    }
+                }
+                Ok((head, true))
+            }
+        }
+
+        let release_opts = FetchOptions {
+            policy: FetchPolicy::ReleaseHttpsOrLoopbackFixture,
+            ..public_options(1024, 5, Duration::from_secs(5))
+        };
+        let chain = MultiHopTransfer(std::collections::HashMap::from([
+            (
+                "http://127.0.0.1:3100/feed".into(),
+                (302, Some("https://public.test/feed".into()), Vec::new()),
+            ),
+            (
+                "https://public.test/feed".into(),
+                (302, Some("http://127.0.0.1:3999/secret".into()), Vec::new()),
+            ),
+            (
+                "http://127.0.0.1:3999/secret".into(),
+                (200, None, b"loopback-secret".to_vec()),
+            ),
+            (
+                "http://127.0.0.1:3100/local-start".into(),
+                (302, Some("http://127.0.0.1:3100/local-end".into()), Vec::new()),
+            ),
+            (
+                "http://127.0.0.1:3100/local-end".into(),
+                (200, None, b"local-ok".to_vec()),
+            ),
+        ]));
+
+        // Loopback-to-loopback redirects remain allowed for local test fixtures.
+        assert_eq!(
+            fetch_bytes_with(
+                "http://127.0.0.1:3100/local-start",
+                &release_opts,
+                &ScriptedResolver,
+                &chain
+            )
+            .unwrap()
+            .bytes,
+            b"local-ok"
+        );
+
+        // Once a hop leaves loopback for a public host, redirecting back to loopback must fail.
+        let err = fetch_bytes_with(
+            "http://127.0.0.1:3100/feed",
+            &release_opts,
+            &ScriptedResolver,
+            &chain,
+        )
+        .err()
+        .expect("loopback -> public -> loopback redirect chain must be refused");
+        assert!(
+            err.contains("loopback"),
+            "unexpected error for multi-hop loopback redirect: {err}"
+        );
     }
 
     #[test]

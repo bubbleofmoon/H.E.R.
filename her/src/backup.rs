@@ -17,6 +17,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_ENTRIES: usize = 8_192;
+pub(crate) const MAX_TOTAL_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct ArchiveLimits {
+    max_manifest_bytes: u64,
+    max_config_bytes: u64,
+    max_entries: usize,
+    max_total_bytes: u64,
+}
+
+impl ArchiveLimits {
+    const DEFAULT: Self = Self {
+        max_manifest_bytes: MAX_MANIFEST_BYTES,
+        max_config_bytes: MAX_CONFIG_BYTES,
+        max_entries: MAX_ARCHIVE_ENTRIES,
+        max_total_bytes: MAX_TOTAL_ARCHIVE_BYTES,
+    };
+}
+
 type Check<'a> = &'a dyn Fn() -> Result<(), String>;
 
 #[derive(Clone, Copy)]
@@ -1331,13 +1353,14 @@ fn optional_sqlite_path(
     unavailable_msg: &str,
 ) -> Result<PathBuf, String> {
     for suffix in ["", "-wal", "-shm", "-journal"] {
-        context
+        let candidate = context
             .resolve_path(
                 RuntimeArea::Data,
                 &format!("{name}{suffix}"),
                 PathIntent::ReadOptionalFile,
             )
             .map_err(|_| unavailable_msg)?;
+        check_optional_single_link(&candidate, unavailable_msg)?;
     }
     context
         .resolve_path(RuntimeArea::Data, name, PathIntent::ReadOptionalFile)
@@ -1355,27 +1378,8 @@ pub(crate) fn conversation_db_path(context: &RuntimeContext) -> Result<PathBuf, 
 }
 
 fn check_optional_single_link(path: &Path, unavailable_msg: &str) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if crate::guarded_file::is_link(&meta) || !meta.is_file() {
-                return Err(unavailable_msg.to_string());
-            }
-            let mut options = OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW);
-            }
-            let file = options
-                .open(path)
-                .map_err(|_| unavailable_msg.to_string())?;
-            if crate::guarded_file::file_link_count(&file).ok() != Some(1) {
-                return Err(unavailable_msg.to_string());
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    match crate::guarded_file::open_no_follow_regular(path, true) {
+        Ok(_) => Ok(()),
         Err(_) => Err(unavailable_msg.to_string()),
     }
 }
@@ -1384,19 +1388,11 @@ fn check_optional_single_link(path: &Path, unavailable_msg: &str) -> Result<(), 
 /// including single-link checks matching `evolution_store::validate_db_and_sidecars`.
 /// ReadOptionalFile preserves runtimes that have never created evolution state.
 pub(crate) fn evolution_db_path(context: &RuntimeContext) -> Result<PathBuf, String> {
-    let unavailable = "selected evolution database is unavailable";
-    let db_path = optional_sqlite_path(context, "evolution.db", unavailable)?;
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let candidate = context
-            .resolve_path(
-                RuntimeArea::Data,
-                &format!("evolution.db{suffix}"),
-                PathIntent::ReadOptionalFile,
-            )
-            .map_err(|_| unavailable.to_string())?;
-        check_optional_single_link(&candidate, unavailable)?;
-    }
-    Ok(db_path)
+    optional_sqlite_path(
+        context,
+        "evolution.db",
+        "selected evolution database is unavailable",
+    )
 }
 
 fn is_transient_snapshot_error(error: &rusqlite::Error) -> bool {
@@ -1532,6 +1528,16 @@ pub(crate) fn runtime_inventory(
     check: Check<'_>,
 ) -> Result<BTreeMap<String, (RuntimeArea, String)>, String> {
     check()?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let candidate = context
+            .resolve_path(
+                RuntimeArea::Memory,
+                &format!("memory.db{suffix}"),
+                PathIntent::ReadOptionalFile,
+            )
+            .map_err(|_| "selected memory database is unavailable")?;
+        check_optional_single_link(&candidate, "selected memory database is unavailable")?;
+    }
     let mut files = BTreeMap::from([("memory.db".into(), archive_location("memory.db")?)]);
     let ArchiveScope::Full { include_state } = scope else {
         return Ok(files);
@@ -1555,6 +1561,12 @@ pub(crate) fn runtime_inventory(
     {
         files.insert("evolution.db".into(), archive_location("evolution.db")?);
     }
+    let config_path = context.resolve_path(
+        RuntimeArea::Config,
+        "config.json",
+        PathIntent::ReadOptionalFile,
+    )?;
+    check_optional_single_link(&config_path, "selected config is unavailable")?;
     files.insert("config.json".into(), archive_location("config.json")?);
     if include_state {
         let data = context.resolve_path(RuntimeArea::Data, "", PathIntent::ReadDirectory)?;
@@ -1566,7 +1578,13 @@ pub(crate) fn runtime_inventory(
                 .into_string()
                 .map_err(|_| "state filename is not UTF-8")?;
             if name.ends_with(".json") {
-                context.resolve_path(RuntimeArea::Data, &name, PathIntent::ReadFile)?;
+                let path = context.resolve_path(RuntimeArea::Data, &name, PathIntent::ReadFile)?;
+                if crate::guarded_file::open_no_follow_regular(&path, true)
+                    .map_err(|_| "selected state file is unavailable".to_string())?
+                    .is_none()
+                {
+                    return Err("selected state file is unavailable".into());
+                }
                 files.insert(format!("state/{name}"), (RuntimeArea::Data, name));
             }
         }
@@ -1602,7 +1620,14 @@ pub(crate) fn runtime_inventory(
                     tree(context, &child, true, out, check)?;
                 }
             } else {
-                context.resolve_path(RuntimeArea::Resources, &child, PathIntent::ReadFile)?;
+                let path =
+                    context.resolve_path(RuntimeArea::Resources, &child, PathIntent::ReadFile)?;
+                if crate::guarded_file::open_no_follow_regular(&path, true)
+                    .map_err(|_| "selected resource file is unavailable".to_string())?
+                    .is_none()
+                {
+                    return Err("selected resource file is unavailable".into());
+                }
                 out.insert(child.clone(), (RuntimeArea::Resources, child));
             }
         }
@@ -1616,7 +1641,10 @@ pub(crate) fn runtime_inventory(
         "说明.md",
         PathIntent::ReadOptionalFile,
     )?;
-    if readme.try_exists().map_err(|e| e.to_string())? {
+    if crate::guarded_file::open_no_follow_regular(&readme, true)
+        .map_err(|_| "selected resource file is unavailable".to_string())?
+        .is_some()
+    {
         files.insert("说明.md".into(), archive_location("说明.md")?);
     }
     Ok(files)
@@ -1742,13 +1770,10 @@ fn create_snapshot(
             continue;
         }
         let path = context.resolve_path(*area, relative, PathIntent::ReadFile)?;
-        add(
-            &mut archive,
-            &mut manifest,
-            name,
-            File::open(path).map_err(|e| e.to_string())?,
-            check,
-        )?;
+        let file = crate::guarded_file::open_no_follow_regular(&path, true)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("backup source missing: {name}"))?;
+        add(&mut archive, &mut manifest, name, file, check)?;
     }
     finish_archive(archive, &manifest)?;
     verify_file_inner(
@@ -1869,21 +1894,99 @@ fn verify_file_inner(
     verify_payload(file, check, verification, &scratch.0)
 }
 
+/// Read a small ZIP entry into memory with strict symlink/dir and byte caps.
+pub(crate) fn read_bounded_zip_entry(
+    file: zip::read::ZipFile<'_, File>,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if file.is_symlink() || file.is_dir() {
+        return Err("backup contains unsafe or duplicate paths".into());
+    }
+    if file.size() > max_bytes {
+        return Err(format!("{label} exceeds size limit"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{label} invalid: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("{label} exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
+/// Stream a ZIP entry in chunks, aborting immediately if actual decompressed bytes exceed
+/// either the entry's declared `expected_size` or the remaining archive total byte budget.
+pub(crate) fn stream_bounded_zip_entry(
+    mut file: zip::read::ZipFile<'_, File>,
+    expected_size: u64,
+    total_remaining: u64,
+    label: &str,
+    check: Check<'_>,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u64, String> {
+    if file.is_symlink() || file.is_dir() {
+        return Err("backup contains unsafe or duplicate paths".into());
+    }
+    let allowed = expected_size.min(total_remaining);
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        check()?;
+        let remaining = allowed.saturating_sub(size);
+        let to_read = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+        let count = file
+            .read(&mut buffer[..to_read])
+            .map_err(|e| format!("backup ZIP read failed: {e}"))?;
+        if count == 0 {
+            break;
+        }
+        let next = size.saturating_add(count as u64);
+        if next > expected_size {
+            return Err(format!("backup entry exceeds declared size: {label}"));
+        }
+        if next > total_remaining {
+            return Err("backup archive exceeds total size limit".into());
+        }
+        on_chunk(&buffer[..count])?;
+        size = next;
+    }
+    Ok(size)
+}
+
 fn verify_payload(
     file: File,
     check: Check<'_>,
     verification: Verification,
     restored: &Path,
 ) -> Result<VerifiedArchive, String> {
+    verify_payload_with_limits(file, check, verification, restored, ArchiveLimits::DEFAULT)
+}
+
+fn verify_payload_with_limits(
+    file: File,
+    check: Check<'_>,
+    verification: Verification,
+    restored: &Path,
+    limits: ArchiveLimits,
+) -> Result<VerifiedArchive, String> {
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
     if archive.has_duplicate_names() {
         return Err("backup contains unsafe or duplicate paths".into());
     }
-    let manifest: Manifest = {
+    if archive.len() > limits.max_entries {
+        return Err("backup archive has too many entries".into());
+    }
+    let (manifest, manifest_bytes_len): (Manifest, u64) = {
         let file = archive
             .by_name("manifest.json")
             .map_err(|_| "backup manifest missing")?;
-        serde_json::from_reader(file).map_err(|e| format!("backup manifest invalid: {e}"))?
+        let bytes = read_bounded_zip_entry(file, limits.max_manifest_bytes, "backup manifest")?;
+        let len = bytes.len() as u64;
+        let parsed =
+            serde_json::from_slice(&bytes).map_err(|e| format!("backup manifest invalid: {e}"))?;
+        (parsed, len)
     };
     let has_config = manifest.files.contains_key("config.json");
     let memory_only_manifest =
@@ -1898,10 +2001,24 @@ fn verify_payload(
     if manifest.version != 1 || !manifest.files.contains_key("memory.db") || !valid_scope {
         return Err("backup manifest incomplete or unsupported".into());
     }
+    let mut total_declared = manifest_bytes_len;
+    for (name, expected) in &manifest.files {
+        if name == "config.json" && expected.size > limits.max_config_bytes {
+            return Err("backup config exceeds size limit".into());
+        }
+        total_declared = total_declared
+            .checked_add(expected.size)
+            .filter(|&sum| sum <= limits.max_total_bytes)
+            .ok_or_else(|| "backup archive exceeds total size limit".to_string())?;
+    }
+    let mut total_decompressed = manifest_bytes_len;
     let mut seen = BTreeSet::new();
     for index in 0..archive.len() {
         check()?;
-        let mut file = archive.by_index(index).map_err(|e| e.to_string())?;
+        let file = archive.by_index(index).map_err(|e| e.to_string())?;
+        if file.is_symlink() || file.is_dir() {
+            return Err("backup contains unsafe or duplicate paths".into());
+        }
         let name = file.name().map_err(|e| e.to_string())?.into_owned();
         if !safe_name(&name) || !seen.insert(name.clone()) {
             return Err("backup contains unsafe or duplicate paths".into());
@@ -1926,6 +2043,9 @@ fn verify_payload(
             .files
             .get(&name)
             .ok_or("backup file is not in manifest")?;
+        if name == "config.json" && expected.size > limits.max_config_bytes {
+            return Err("backup config exceeds size limit".into());
+        }
         if file.size() != expected.size {
             return Err(format!("backup size mismatch: {name}"));
         }
@@ -1935,23 +2055,23 @@ fn verify_payload(
         } else {
             None
         };
+        let remaining_total = limits.max_total_bytes.saturating_sub(total_decompressed);
         let mut hash = Sha256::new();
-        let mut size = 0;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            check()?;
-            let count = file
-                .read(&mut buffer)
-                .map_err(|e| format!("backup ZIP read failed: {e}"))?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&buffer[..count]);
-            size += count as u64;
-            if let Some(db) = &mut db {
-                db.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
-            }
-        }
+        let size = stream_bounded_zip_entry(
+            file,
+            expected.size,
+            remaining_total,
+            &name,
+            check,
+            |chunk| {
+                hash.update(chunk);
+                if let Some(db) = &mut db {
+                    db.write_all(chunk).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            },
+        )?;
+        total_decompressed = total_decompressed.saturating_add(size);
         if size != expected.size || format!("{:x}", hash.finalize()) != expected.sha256 {
             return Err(format!("backup hash mismatch: {name}"));
         }
@@ -2036,8 +2156,10 @@ mod tests {
     use crate::tasks::{TaskId, Trigger};
     use rusqlite::Connection;
     use serde_json::json;
+    use sha2::{Digest, Sha256};
     use std::{
         fs,
+        io::Write,
         path::PathBuf,
         time::{Duration, Instant},
     };
@@ -3778,5 +3900,424 @@ mod tests {
             let unc_cfg = json!({"consoleToken":"backup-fixture","backup":{"dir":r"\\backup-fixture.invalid\share\HER backups"}});
             assert_eq!(super::sweep_stale_scratch(&context, &unc_cfg), 0);
         }
+    }
+
+    fn read_archive_entries(path: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut source = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+        let mut entries = Vec::new();
+        for i in 0..source.len() {
+            let mut entry = source.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+            entries.push((name, data));
+        }
+        entries
+    }
+
+    fn write_archive_entries(path: &std::path::Path, entries: &[(String, Vec<u8>)]) {
+        let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, data) in entries {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn verify_payload_rejects_oversized_manifest_and_config_and_entry_count() {
+        let fixture = Fixture::new("zip-bounds");
+        let context = fixture.context();
+        Connection::open(fixture.0.join("data/memory.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE memory(content TEXT); INSERT INTO memory VALUES('ok');")
+            .unwrap();
+        let valid_zip = super::create(&context, &|| Ok(())).unwrap();
+        let base_entries = read_archive_entries(&valid_zip);
+
+        // 1. Oversized manifest.json (> 4 MiB, compressed small via trailing JSON whitespace) must fail with size limit.
+        let mut oversized_manifest = base_entries.clone();
+        let (_, mraw) = oversized_manifest
+            .iter_mut()
+            .find(|(n, _)| n == "manifest.json")
+            .unwrap();
+        mraw.resize(4 * 1024 * 1024 + 1, b' ');
+        let manifest_zip = fixture.0.join("oversized-manifest.zip");
+        write_archive_entries(&manifest_zip, &oversized_manifest);
+        let err = super::verify_archive(&manifest_zip, &|| Ok(())).unwrap_err();
+        assert!(err.contains("size limit"), "expected size limit error, got: {err}");
+
+        // 2. Oversized config.json (> 4 MiB) must fail with size limit even with matching manifest digest.
+        let mut oversized_config = base_entries.clone();
+        let mut big_cfg = fs::read(fixture.0.join("config/config.json")).unwrap();
+        big_cfg.resize(4 * 1024 * 1024 + 1, b' ');
+        oversized_config
+            .iter_mut()
+            .find(|(n, _)| n == "config.json")
+            .unwrap()
+            .1 = big_cfg.clone();
+        let (_, mraw) = oversized_config
+            .iter_mut()
+            .find(|(n, _)| n == "manifest.json")
+            .unwrap();
+        let mut mval: serde_json::Value = serde_json::from_slice(mraw).unwrap();
+        mval["files"]["config.json"] = json!({
+            "size": big_cfg.len(),
+            "sha256": format!("{:x}", Sha256::digest(&big_cfg)),
+        });
+        *mraw = serde_json::to_vec(&mval).unwrap();
+        let config_zip = fixture.0.join("oversized-config.zip");
+        write_archive_entries(&config_zip, &oversized_config);
+        let err_cfg = super::verify_archive(&config_zip, &|| Ok(())).unwrap_err();
+        assert!(err_cfg.contains("size limit"), "expected config size limit error, got: {err_cfg}");
+
+        // 3. Excessive entry count (> 8192 entries) must fail before scanning every entry.
+        let mut many_entries: Vec<(String, Vec<u8>)> = base_entries
+            .iter()
+            .filter(|(n, _)| n != "manifest.json")
+            .cloned()
+            .collect();
+        let m_orig = base_entries
+            .iter()
+            .find(|(n, _)| n == "manifest.json")
+            .unwrap()
+            .1
+            .clone();
+        let mut mval_many: serde_json::Value = serde_json::from_slice(&m_orig).unwrap();
+        let empty_sha = format!("{:x}", Sha256::digest(b"{}"));
+        for i in 0..8200usize {
+            let name = format!("state/extra-{i}.json");
+            many_entries.push((name.clone(), b"{}".to_vec()));
+            mval_many["files"][name] = json!({"size": 2, "sha256": empty_sha});
+        }
+        many_entries.push(("manifest.json".into(), serde_json::to_vec(&mval_many).unwrap()));
+        let many_zip = fixture.0.join("many-entries.zip");
+        write_archive_entries(&many_zip, &many_entries);
+        let err_many = super::verify_archive(&many_zip, &|| Ok(())).unwrap_err();
+        assert!(err_many.contains("too many entries"), "expected entry count error, got: {err_many}");
+    }
+
+    #[test]
+    fn backup_refuses_hard_linked_conversations_and_inventory_files() {
+        // 1. Hard-linked conversations.db must be refused.
+        let f_conv = Fixture::new("hardlink-conv");
+        let victim = f_conv.0.join("victim.db");
+        fs::write(&victim, b"victim-conv").unwrap();
+        fs::hard_link(&victim, f_conv.0.join("data/conversations.db")).unwrap();
+        let err_conv = super::conversation_db_path(&f_conv.context()).unwrap_err();
+        assert_eq!(err_conv, "selected conversation database is unavailable");
+
+        // 2. Hard-linked conversations.db-wal sidecar must be refused.
+        let f_conv_wal = Fixture::new("hardlink-conv-wal");
+        Connection::open(f_conv_wal.0.join("data/conversations.db")).unwrap();
+        let wal_victim = f_conv_wal.0.join("wal-victim.bin");
+        fs::write(&wal_victim, b"wal-victim").unwrap();
+        fs::hard_link(&wal_victim, f_conv_wal.0.join("data/conversations.db-wal")).unwrap();
+        let err_conv_wal = super::conversation_db_path(&f_conv_wal.context()).unwrap_err();
+        assert_eq!(err_conv_wal, "selected conversation database is unavailable");
+
+        // 3. Hard-linked state/*.json and resources/patches/* inventory files must be refused.
+        let f_inv = Fixture::new("hardlink-inventory");
+        Connection::open(f_inv.0.join("data/memory.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE memory(content TEXT);")
+            .unwrap();
+        let state_victim = f_inv.0.join("outside-state.txt");
+        fs::write(&state_victim, br#"{"secret":"do-not-backup"}"#).unwrap();
+        fs::hard_link(&state_victim, f_inv.0.join("data/leaked.json")).unwrap();
+        assert!(
+            super::runtime_inventory(
+                &f_inv.context(),
+                super::ArchiveScope::Full { include_state: true },
+                &|| Ok(()),
+            )
+            .is_err(),
+            "runtime_inventory must refuse hard-linked state JSON file"
+        );
+        assert!(
+            super::create(&f_inv.context(), &|| Ok(())).is_err(),
+            "backup create must refuse hard-linked state JSON file"
+        );
+        fs::remove_file(f_inv.0.join("data/leaked.json")).unwrap();
+
+        let res_dir = f_inv.0.join("resources/patches");
+        fs::create_dir_all(&res_dir).unwrap();
+        let res_victim = f_inv.0.join("outside-patch.txt");
+        fs::write(&res_victim, b"secret-patch").unwrap();
+        fs::hard_link(&res_victim, res_dir.join("leaked.txt")).unwrap();
+        assert!(
+            super::runtime_inventory(
+                &f_inv.context(),
+                super::ArchiveScope::Full { include_state: true },
+                &|| Ok(()),
+            )
+            .is_err(),
+            "runtime_inventory must refuse hard-linked resource file"
+        );
+    }
+
+    #[test]
+    fn verify_payload_rejects_zip_symlink_and_directory_entries() {
+        let fixture = Fixture::new("zip-symlink");
+        let context = fixture.context();
+        Connection::open(fixture.0.join("data/memory.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE memory(content TEXT); INSERT INTO memory VALUES('ok');")
+            .unwrap();
+        let valid_zip = super::create(&context, &|| Ok(())).unwrap();
+        let base_entries = read_archive_entries(&valid_zip);
+
+        // Add a symlink entry under resources/docs/link.md with a matching manifest digest.
+        let link_target = b"../outside/secret.txt";
+        let symlink_zip = fixture.0.join("symlink-entry.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&symlink_zip).unwrap());
+        let mut mval: serde_json::Value = serde_json::from_slice(
+            &base_entries
+                .iter()
+                .find(|(n, _)| n == "manifest.json")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        for (name, data) in &base_entries {
+            if name == "manifest.json" {
+                continue;
+            }
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer
+            .add_symlink(
+                "resources/docs/link.md",
+                "../outside/secret.txt",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        mval["files"]["resources/docs/link.md"] = json!({
+            "size": link_target.len(),
+            "sha256": format!("{:x}", Sha256::digest(link_target)),
+        });
+        writer
+            .start_file("manifest.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&serde_json::to_vec(&mval).unwrap()).unwrap();
+        writer.finish().unwrap();
+
+        let err = super::verify_archive(&symlink_zip, &|| Ok(())).unwrap_err();
+        assert!(
+            err.contains("unsafe"),
+            "ZIP symlink entry must be refused as unsafe, got: {err}"
+        );
+
+        // Directory entry (even without trailing slash, marked with Unix dir mode) must be refused.
+        let dir_zip = fixture.0.join("dir-entry.zip");
+        let mut dir_writer = zip::ZipWriter::new(fs::File::create(&dir_zip).unwrap());
+        let mut mval_dir: serde_json::Value = serde_json::from_slice(
+            &base_entries
+                .iter()
+                .find(|(n, _)| n == "manifest.json")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        for (name, data) in &base_entries {
+            if name == "manifest.json" {
+                continue;
+            }
+            dir_writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            dir_writer.write_all(data).unwrap();
+        }
+        dir_writer
+            .add_directory("resources/docs/dir_entry", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        mval_dir["files"]["resources/docs/dir_entry"] = json!({
+            "size": 0,
+            "sha256": format!("{:x}", Sha256::digest(b"")),
+        });
+        dir_writer
+            .start_file("manifest.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        dir_writer
+            .write_all(&serde_json::to_vec(&mval_dir).unwrap())
+            .unwrap();
+        dir_writer.finish().unwrap();
+
+        let err_dir = super::verify_archive(&dir_zip, &|| Ok(())).unwrap_err();
+        assert!(
+            err_dir.contains("unsafe"),
+            "ZIP directory entry must be refused as unsafe, got: {err_dir}"
+        );
+    }
+
+    #[test]
+    fn verify_payload_enforces_streaming_entry_and_total_byte_limits() {
+        let fixture = Fixture::new("zip-streaming-bounds");
+        let context = fixture.context();
+        Connection::open(fixture.0.join("data/memory.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE memory(content TEXT); INSERT INTO memory VALUES('ok');")
+            .unwrap();
+        let valid_zip = super::create(&context, &|| Ok(())).unwrap();
+        let base_entries = read_archive_entries(&valid_zip);
+
+        // 1. Declared total size exceeding max_total_bytes fails before decompressing payloads.
+        let mut total_exceeded = base_entries.clone();
+        let big_payload = vec![b'a'; 16 * 1024];
+        total_exceeded.push(("state/big.json".into(), big_payload.clone()));
+        let (_, mraw) = total_exceeded
+            .iter_mut()
+            .find(|(n, _)| n == "manifest.json")
+            .unwrap();
+        let mut mval: serde_json::Value = serde_json::from_slice(mraw).unwrap();
+        mval["files"]["state/big.json"] = json!({
+            "size": big_payload.len(),
+            "sha256": format!("{:x}", Sha256::digest(&big_payload)),
+        });
+        *mraw = serde_json::to_vec(&mval).unwrap();
+        let total_zip = fixture.0.join("total-limit.zip");
+        write_archive_entries(&total_zip, &total_exceeded);
+
+        let tight_limits = super::ArchiveLimits {
+            max_total_bytes: 16 * 1024,
+            ..super::ArchiveLimits::DEFAULT
+        };
+        let scratch = super::Scratch::new(&fixture.0).unwrap();
+        let checks = std::cell::Cell::new(0usize);
+        let err_total = super::verify_payload_with_limits(
+            fs::File::open(&total_zip).unwrap(),
+            &|| {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            super::Verification::FullBackup,
+            &scratch.0,
+            tight_limits,
+        )
+        .err()
+        .expect("archive exceeding total size limit must fail");
+        assert!(
+            err_total.contains("total size limit"),
+            "expected total size limit error, got: {err_total}"
+        );
+        assert_eq!(checks.get(), 0, "total size pre-check must abort before entry loop");
+
+        // 2. Streaming reader aborts immediately if a ZIP stream emits more bytes than expected.size.
+        let mut bomb_entries_manifest = base_entries;
+        let fake_bytes = b"{}";
+        bomb_entries_manifest.push(("state/bomb.json".into(), vec![0u8; 512 * 1024]));
+        let (_, mraw2) = bomb_entries_manifest
+            .iter_mut()
+            .find(|(n, _)| n == "manifest.json")
+            .unwrap();
+        let mut mval2: serde_json::Value = serde_json::from_slice(mraw2).unwrap();
+        mval2["files"]["state/bomb.json"] = json!({
+            "size": 16,
+            "sha256": format!("{:x}", Sha256::digest(fake_bytes)),
+        });
+        *mraw2 = serde_json::to_vec(&mval2).unwrap();
+        let bomb_zip2 = fixture.0.join("bomb2.zip");
+        write_archive_entries(&bomb_zip2, &bomb_entries_manifest);
+        let real_len = (512 * 1024u32).to_le_bytes();
+        let claimed_len = 16u32.to_le_bytes();
+        let mut raw2 = fs::read(&bomb_zip2).unwrap();
+        let mut patched2 = 0usize;
+        for pos in 0..raw2.len().saturating_sub(4) {
+            if raw2[pos..pos + 4] == real_len
+                && ((pos >= 22 && &raw2[pos - 22..pos - 18] == b"PK\x03\x04")
+                    || (pos >= 24 && &raw2[pos - 24..pos - 20] == b"PK\x01\x02"))
+            {
+                raw2[pos..pos + 4].copy_from_slice(&claimed_len);
+                patched2 += 1;
+            }
+        }
+        assert_eq!(patched2, 2, "expected local and central uncompressed_size fields");
+        fs::write(&bomb_zip2, raw2).unwrap();
+
+        let bomb_file = fs::File::open(&bomb_zip2).unwrap();
+        let mut zip_reader = zip::ZipArchive::new(bomb_file).unwrap();
+        let entry = zip_reader.by_name("state/bomb.json").unwrap();
+        let stream_checks = std::cell::Cell::new(0usize);
+        let mut streamed_bytes = 0usize;
+        let err_stream = super::stream_bounded_zip_entry(
+            entry,
+            16,
+            1024 * 1024,
+            "state/bomb.json",
+            &|| {
+                stream_checks.set(stream_checks.get() + 1);
+                Ok(())
+            },
+            |chunk| {
+                streamed_bytes += chunk.len();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err_stream.contains("exceeds declared size")
+                || err_stream.contains("larger than its declared uncompressed size"),
+            "streaming bounded reader must abort on declared-size overflow, got: {err_stream}"
+        );
+        assert_eq!(stream_checks.get(), 1, "must abort on the very first read chunk");
+        assert_eq!(streamed_bytes, 0, "must abort before emitting oversized chunk");
+
+        // 3. stream_bounded_zip_entry aborts when entry exceeds expected_size or total_remaining
+        // even when ZIP header size matches the actual stream.
+        let mut normal_entries = read_archive_entries(&valid_zip);
+        normal_entries.push(("state/oversized.json".into(), vec![b'z'; 4096]));
+        let oversized_entry_zip = fixture.0.join("oversized-entry.zip");
+        write_archive_entries(&oversized_entry_zip, &normal_entries);
+
+        let mut zip_r1 = zip::ZipArchive::new(fs::File::open(&oversized_entry_zip).unwrap()).unwrap();
+        let entry1 = zip_r1.by_name("state/oversized.json").unwrap();
+        let checks1 = std::cell::Cell::new(0usize);
+        let mut bytes1 = 0usize;
+        let err1 = super::stream_bounded_zip_entry(
+            entry1,
+            10,
+            4096,
+            "state/oversized.json",
+            &|| {
+                checks1.set(checks1.get() + 1);
+                Ok(())
+            },
+            |c| {
+                bytes1 += c.len();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err1.contains("exceeds declared size"), "{err1}");
+        assert_eq!(checks1.get(), 1);
+        assert_eq!(bytes1, 0);
+
+        let mut zip_r2 = zip::ZipArchive::new(fs::File::open(&oversized_entry_zip).unwrap()).unwrap();
+        let entry2 = zip_r2.by_name("state/oversized.json").unwrap();
+        let checks2 = std::cell::Cell::new(0usize);
+        let mut bytes2 = 0usize;
+        let err2 = super::stream_bounded_zip_entry(
+            entry2,
+            4096,
+            100,
+            "state/oversized.json",
+            &|| {
+                checks2.set(checks2.get() + 1);
+                Ok(())
+            },
+            |c| {
+                bytes2 += c.len();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err2.contains("total size limit"), "{err2}");
+        assert_eq!(checks2.get(), 1);
+        assert_eq!(bytes2, 0);
     }
 }

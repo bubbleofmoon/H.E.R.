@@ -695,17 +695,31 @@ fn ledger_idle(context: &RuntimeContext) -> Result<bool, String> {
 /// (or outside all gates for manual), drops (2), then holds `(1) -> (3)` to publish and pass
 /// the held `update-restore.lock` directly into `handover_with_policy_gate`.
 fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
+    let root = approval_installation(context)?;
+    apply_approval_with(
+        &root,
+        context,
+        || Ok(()),
+        |tag, automatic, gate| handover_with_policy_gate(context, tag, automatic, Some(gate)),
+    )
+}
+
+fn apply_approval_with(
+    root: &InstallRoot,
+    context: &RuntimeContext,
+    before_step_e: impl FnOnce() -> Result<(), String>,
+    launch_handover: impl FnOnce(&str, bool, fs::File) -> Result<u32, String>,
+) -> Result<(), String> {
     // Step A (Peek): check whether a manual approval or eligible auto candidate exists.
     let need_auto_fence = {
         let _gate = release_check_gate(context)?;
-        let state = read_state(context)?;
+        let state = read_state_for(root, context)?;
         let cfg = context.load_config().map_err(str::to_string)?;
         let settings = settings(&cfg)?;
         if let Some(approval) = &state.approval {
             approval.automatic
         } else if settings["policy"] == "auto" && settings["feedUrl"] == state.feed_url {
-            let root = approval_installation(context)?;
-            let current = current(&root).ok_or("current release unavailable")?;
+            let current = current(root).ok_or("current release unavailable")?;
             if state.available.as_ref().is_some_and(|release| {
                 newer(release, Some(&current))
                     && state.auto_attempted.as_deref() != Some(&release.tag)
@@ -722,8 +736,7 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
     // Step B (Auto restore + turn fence): acquire update-restore.lock (1) BEFORE
     // turn-update.lock (2), both outside release-check.lock (3).
     let (mut update_gate, mut idle) = if need_auto_fence {
-        let root = approval_installation(context)?;
-        let gate = match restore_gate(&root) {
+        let gate = match restore_gate(root) {
             Ok(gate) => gate,
             Err(error) if error == "another release installation or restore is running" => {
                 return Ok(());
@@ -748,11 +761,10 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
     // Step C (Confirm & Claim): re-read and claim under release-check.lock (strictly 1 -> 2 -> 3).
     let (approval, settings, orig_lost_alerted) = {
         let _gate = release_check_gate(context)?;
-        let mut state = read_state(context)?;
+        let mut state = read_state_for(root, context)?;
         let cfg = context.load_config().map_err(str::to_string)?;
         let settings = settings(&cfg)?;
-        let root = approval_installation(context)?;
-        let current_tag = current(&root);
+        let current_tag = current(root);
         if let Some(existing) = state.approval.clone() {
             if current_tag.as_deref() != Some(&existing.current)
                 || settings["policy"] == "off"
@@ -763,7 +775,7 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
                     "approved release or update settings changed; approve again".to_string();
                 state.approval = None;
                 state.update_error = Some(reason.clone());
-                save_state(context, &state)?;
+                save_state_for(root, context, &state)?;
                 return Err(reason);
             }
             if existing.automatic {
@@ -772,7 +784,7 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
                 }
                 state.approval = None;
                 state.auto_attempted = Some(existing.release.tag.clone());
-                save_state(context, &state)?;
+                save_state_for(root, context, &state)?;
             }
             let orig = state.lost_alerted.clone();
             (existing, settings, orig)
@@ -799,7 +811,7 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
             // Persist only auto_attempted (never state.approval) so a failed auto attempt cannot
             // remain stuck as pending approval across retries.
             state.auto_attempted = Some(approval.release.tag.clone());
-            save_state(context, &state)?;
+            save_state_for(root, context, &state)?;
             let orig = state.lost_alerted.clone();
             (approval, settings, orig)
         }
@@ -813,12 +825,11 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
     // manual runs outside both (1) and (3).
     let mut lost_alerted = orig_lost_alerted.clone();
     let install_result: Result<(), String> = (|| {
-        let root = approval_installation(context)?;
         let path = root.root().join("releases").join(&approval.release.tag);
         if fs::symlink_metadata(&path).is_ok() {
-            crate::update::verify_staged(&root, &approval.release.tag, update_gate.as_ref())?;
+            crate::update::verify_staged(root, &approval.release.tag, update_gate.as_ref())?;
         } else if let Some(gate) = update_gate.as_ref() {
-            install_with_gate(context, &root, &approval.release, &mut lost_alerted, gate)?;
+            install_with_gate(context, root, &approval.release, &mut lost_alerted, gate)?;
         } else {
             install(context, &approval.release, &mut lost_alerted)?;
         }
@@ -836,7 +847,7 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
     // verify manual approval still stands, then pass the held gate directly to launcher.
     let record_error = |error: &str, lost: &Option<String>| -> Result<(), String> {
         let _gate = release_check_gate(context)?;
-        let mut state = read_state(context)?;
+        let mut state = read_state_for(root, context)?;
         if lost != &orig_lost_alerted {
             state.lost_alerted = lost.clone();
         }
@@ -844,7 +855,7 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
             state.approval = None;
         }
         state.update_error = Some(error.to_string());
-        save_state(context, &state)
+        save_state_for(root, context, &state)
     };
     if let Err(error) = install_result {
         record_error(&error, &lost_alerted)?;
@@ -852,7 +863,7 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
     }
     let gate = match update_gate {
         Some(gate) => gate,
-        None => match approval_installation(context).and_then(|root| restore_gate(&root)) {
+        None => match restore_gate(root) {
             Ok(gate) => gate,
             Err(error) => {
                 record_error(&error, &lost_alerted)?;
@@ -860,12 +871,33 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
             }
         },
     };
+    before_step_e()?;
     let should_handover = {
         let _gate = release_check_gate(context)?;
-        let mut state = read_state(context)?;
+        let mut state = read_state_for(root, context)?;
         let lost_changed = lost_alerted != orig_lost_alerted;
         if lost_changed {
             state.lost_alerted = lost_alerted.clone();
+        }
+        let latest = match settings_of_context(context) {
+            Ok(latest) => latest,
+            Err(error) => {
+                if !approval.automatic {
+                    state.approval = None;
+                }
+                state.update_error = Some(error.clone());
+                save_state_for(root, context, &state)?;
+                return Err(error);
+            }
+        };
+        if latest != settings {
+            let reason = "update settings changed during installation; approve again".to_string();
+            if !approval.automatic {
+                state.approval = None;
+            }
+            state.update_error = Some(reason.clone());
+            save_state_for(root, context, &state)?;
+            return Err(reason);
         }
         if !approval.automatic
             && !state.approval.as_ref().is_some_and(|pending| {
@@ -875,26 +907,24 @@ fn apply_approval(context: &RuntimeContext) -> Result<(), String> {
         {
             // Concurrent poll() cleared pending approval (e.g. on feed failure) during download.
             if lost_changed {
-                save_state(context, &state)?;
+                save_state_for(root, context, &state)?;
             }
             false
         } else {
             state.approval = None;
             state.update_error = None;
-            save_state(context, &state)?;
+            save_state_for(root, context, &state)?;
             true
         }
     };
     if !should_handover {
         return Ok(());
     }
-    if let Err(error) =
-        handover_with_policy_gate(context, &approval.release.tag, approval.automatic, Some(gate))
-    {
+    if let Err(error) = launch_handover(&approval.release.tag, approval.automatic, gate) {
         let _gate = release_check_gate(context)?;
-        let mut state = read_state(context)?;
+        let mut state = read_state_for(root, context)?;
         state.update_error = Some(error.clone());
-        save_state(context, &state)?;
+        save_state_for(root, context, &state)?;
         return Err(error);
     }
     Ok(())
@@ -1947,5 +1977,121 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(450));
         assert!(!root.root().join("herupdate.exe").exists());
         drop(held);
+    }
+
+    #[test]
+    fn apply_approval_rechecks_settings_inside_step_e_before_handover() {
+        let (_guard, root, context) = TempInstall::new("step-e-settings-recheck");
+        write_signed_release(&root.root().join("releases/v0.0.0"), "v0.0.0");
+        write_signed_release(&root.root().join("releases/v1.2.3"), "v1.2.3");
+
+        let seed_approval = |policy: &str| {
+            fs::write(
+                root.root().join("runtime/config/config.json"),
+                json!({
+                    "consoleToken": "fixture-token",
+                    "update": {
+                        "policy": policy,
+                        "feedUrl": "http://127.0.0.1:9999/feed"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let state = CheckState {
+                version: 3,
+                trust: cache_authority_for(&root).unwrap(),
+                feed_url: "http://127.0.0.1:9999/feed".into(),
+                last_checked_at: Some(1),
+                available: Some(Release {
+                    tag: "v1.2.3".into(),
+                    assets: Vec::new(),
+                }),
+                notified: Vec::new(),
+                error: None,
+                approval: Some(Approval {
+                    current: "v0.0.0".into(),
+                    release: Release {
+                        tag: "v1.2.3".into(),
+                        assets: Vec::new(),
+                    },
+                    feed_url: "http://127.0.0.1:9999/feed".into(),
+                    automatic: false,
+                }),
+                update_error: None,
+                auto_attempted: None,
+                lost_alerted: None,
+            };
+            save_state_for(&root, &context, &state).unwrap();
+        };
+
+        // 1. Turning policy to "off" between Step D and Step E must abort before handover.
+        seed_approval("notify");
+        let mut before_step_e_called = false;
+        let mut handover_called = false;
+        let err = apply_approval_with(
+            &root,
+            &context,
+            || {
+                before_step_e_called = true;
+                fs::write(
+                    root.root().join("runtime/config/config.json"),
+                    json!({
+                        "consoleToken": "fixture-token",
+                        "update": {
+                            "policy": "off",
+                            "feedUrl": "http://127.0.0.1:9999/feed"
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                Ok(())
+            },
+            |_tag, _automatic, _gate| {
+                handover_called = true;
+                Ok(0)
+            },
+        )
+        .unwrap_err();
+        assert!(before_step_e_called, "test must reach Step D->E boundary");
+        assert!(!handover_called, "handover must not run after Step D->E policy change");
+        assert!(err.contains("update settings changed"), "{err}");
+        let after = read_state_for(&root, &context).unwrap();
+        assert!(after.approval.is_none());
+        assert_eq!(after.update_error.as_deref(), Some(err.as_str()));
+
+        // 2. Changing feedUrl between Step D and Step E must also abort before handover.
+        seed_approval("notify");
+        let mut before_step_e_feed_called = false;
+        let mut handover_called_feed = false;
+        let err_feed = apply_approval_with(
+            &root,
+            &context,
+            || {
+                before_step_e_feed_called = true;
+                fs::write(
+                    root.root().join("runtime/config/config.json"),
+                    json!({
+                        "consoleToken": "fixture-token",
+                        "update": {
+                            "policy": "notify",
+                            "feedUrl": "http://127.0.0.1:8888/other-feed"
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                Ok(())
+            },
+            |_tag, _automatic, _gate| {
+                handover_called_feed = true;
+                Ok(0)
+            },
+        )
+        .unwrap_err();
+        assert!(before_step_e_feed_called, "test must reach Step D->E boundary");
+        assert!(!handover_called_feed, "handover must not run after Step D->E feedUrl change");
+        assert!(err_feed.contains("update settings changed"), "{err_feed}");
     }
 }
