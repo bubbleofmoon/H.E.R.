@@ -11956,17 +11956,166 @@ pub(super) mod tests {
 
     #[test]
     fn ticket219_core_console_guards_credential_paths() {
-        let action = include_str!("config_tx.rs")
-            .split_once("pub(crate) fn settings_action(")
-            .unwrap()
-            .1
-            .split_once("/// Chat settings transaction")
-            .unwrap()
-            .0;
-        assert!(
-            action.contains("if setting_is_secret(&path) {")
-                && action.contains("!setting_is_secret(&path)"),
-            "console credential path guard is missing"
+        use crate::config_tx::{
+            commit_chat_settings, is_setting_writable, redact_setting, setting_is_secret,
+            settings_action, SETTINGS_READ_REFUSED, SETTINGS_WRITABLE,
+        };
+
+        let (root, context) = fixture_runtime("credential path guard", "fixture-console-token-219");
+        let mut cfg = context.load_config().unwrap();
+        cfg["gateway"] = json!({
+            "kind": "onebot11",
+            "accessToken": "fixture-gw-http-secret",
+            "wsAccessToken": "fixture-gw-ws-secret",
+        });
+        cfg["snowluma"] = json!({"httpUrl": "http://127.0.0.1:3000", "accessToken": "fixture-sl-secret"});
+        cfg["webSearch"] = json!({"provider": "bing", "apiKey": "fixture-search-cfg-secret"});
+        cfg["relay"] = json!({
+            "credentials": {"0": "fixture-relay-cred"},
+            "auth": {"bearer_token": "fixture-bearer-cred"},
+            "api-keys": {"1": "fixture-apikeys-cred"},
+        });
+        cfg["security"] = json!({"outboundGuard": true, "requirePasswordLocally": false});
+        context
+            .write_atomic(RuntimeArea::Config, "config.json", cfg.to_string().as_bytes())
+            .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::HARNESS_API_KEY.key,
+            &json!("fixture-harness-db-secret"),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_API_KEY.key,
+            &json!("fixture-search-db-secret"),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+
+        let secret_paths = [
+            "security",
+            "security.outboundGuard",
+            "Security.requirePasswordLocally",
+            "webSearch.apiKey",
+            " webSearch.apiKey ",
+            "harness.apiKey",
+            "console.administratorPassword",
+            "consoleToken",
+            "gateway.accessToken",
+            "gateway.wsAccessToken",
+            "snowluma.accessToken",
+            "relay.credentials",
+            "relay.credentials.0",
+            "relay.auth.bearer_token",
+            "relay.api-keys.1",
+            "upstreams.private_key",
+            "custom.admin_passwd",
+            "custom.client-secret",
+            "custom.secrets",
+            "custom.tokens",
+            "custom.keys",
+            "custom.apikeys",
+            "custom.credential",
+        ];
+        let config_before = std::fs::read(root.0.join("config/config.json")).unwrap();
+        let cfg = context.load_config_document().unwrap();
+        let sentinel_secrets = [
+            "fixture-console-token-219",
+            "fixture-gw-http-secret",
+            "fixture-gw-ws-secret",
+            "fixture-sl-secret",
+            "fixture-search-cfg-secret",
+            "fixture-relay-cred",
+            "fixture-bearer-cred",
+            "fixture-apikeys-cred",
+            "fixture-harness-db-secret",
+            "fixture-search-db-secret",
+        ];
+
+        for path in secret_paths {
+            let trimmed = path.trim();
+            assert!(setting_is_secret(trimmed), "{trimmed} must be classified as secret");
+            assert!(!is_setting_writable(trimmed), "{trimmed} must not be writable");
+
+            let get_err = settings_action("settings-get", &json!({"settingKey": path}), &cfg, &context)
+                .unwrap_err();
+            assert_eq!(get_err.0, 403, "settings-get must refuse {path}");
+            assert_eq!(get_err.1, SETTINGS_READ_REFUSED, "settings-get error for {path}");
+            for secret in sentinel_secrets {
+                assert!(!get_err.1.contains(secret), "settings-get leaked secret for {path}");
+            }
+
+            let set_err = settings_action(
+                "settings-set",
+                &json!({"settingKey": path, "value": "fixture-replacement-secret"}),
+                &cfg,
+                &context,
+            )
+            .unwrap_err();
+            assert_eq!(set_err.0, 403, "settings-set must refuse {path}");
+            for secret in sentinel_secrets {
+                assert!(!set_err.1.contains(secret), "settings-set leaked secret for {path}");
+            }
+
+            let tx_err = commit_chat_settings(
+                "settings-set",
+                &json!({"settingKey": path, "value": "fixture-replacement-secret"}),
+                &cfg,
+                &context,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(tx_err.status, 403, "commit_chat_settings must refuse {path}");
+            for secret in sentinel_secrets {
+                assert!(
+                    !tx_err.message.contains(secret),
+                    "commit_chat_settings leaked secret for {path}"
+                );
+            }
+        }
+
+        assert_eq!(
+            std::fs::read(root.0.join("config/config.json")).unwrap(),
+            config_before,
+            "refused secret writes must leave config.json unchanged"
+        );
+
+        let all = settings_action("settings-get", &json!({}), &cfg, &context).unwrap();
+        let all_json = all.to_string();
+        for secret in sentinel_secrets {
+            assert!(!all_json.contains(secret), "settings-get listing exposed secret");
+        }
+        for key in ["webSearch.apiKey", "harness.apiKey", "console.administratorPassword", "security.outboundGuard", "consoleToken"] {
+            assert!(all["settings"].get(key).is_none(), "settings-get listing included {key}");
+            assert!(
+                !all["writable"].as_array().unwrap().iter().any(|w| w.as_str() == Some(key)),
+                "settings-get writable list included {key}"
+            );
+        }
+        for writable in SETTINGS_WRITABLE {
+            assert!(!setting_is_secret(writable), "{writable} must not match secret rule");
+            assert!(all["settings"].get(writable).is_some(), "missing writable {writable}");
+        }
+
+        let redacted = redact_setting(
+            "socialV2.send",
+            json!({
+                "burstEnabled": true,
+                "apiKey": "fixture-send-key",
+                "nested": {"auth_token": "fixture-nested-token", "keep": 1}
+            }),
+        );
+        assert_eq!(
+            redacted,
+            json!({
+                "burstEnabled": true,
+                "apiKey": "(已隐藏)",
+                "nested": {"auth_token": "(已隐藏)", "keep": 1}
+            })
         );
     }
 

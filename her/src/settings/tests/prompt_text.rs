@@ -446,3 +446,141 @@ fn prompt_text_reset_stores_the_default_and_undo_restores_only_accepted_text() {
     assert_eq!((view["stored"].clone(), view["value"].clone()), (json!(""), json!("")));
     assert_eq!(mode(&context), "", "the stored empty default wins over the file's mode prompt");
 }
+
+#[test]
+fn model_text_logs_and_falls_back_to_compiled_default_when_settings_db_unreadable_or_newer_schema() {
+    const WORKER: &str = "HER_PROMPT_TEXT_FALLBACK_TEST_WORKER";
+    if std::env::var_os(WORKER).is_some() {
+        let (unreadable_root, unreadable_ctx) = prompt_fixture("prompt unreadable db");
+        std::fs::write(unreadable_root.0.join("config/harness-api-key"), "fixture-harness-file-key").unwrap();
+        write_config(&unreadable_root, |config| {
+            config["prompts"] = json!({
+                "behaviour": {
+                    "notAClerk": "tampered-file-not-a-clerk",
+                    "groupConduct": "tampered-file-group-conduct",
+                    "repeat": "tampered-file-repeat",
+                },
+                "sticker": {
+                    "strategy": "tampered-file-strategy",
+                    "soften": "tampered-file-soften",
+                },
+                "mode": {
+                    "closedAgent": "tampered-file-closed-agent",
+                }
+            });
+        });
+        std::fs::write(settings_db(&unreadable_root), b"unreadable fixture").unwrap();
+        let unreadable_cfg = unreadable_ctx.load_config_document().unwrap();
+        assert_eq!(
+            crate::prompt_text::model_text(&unreadable_ctx, &unreadable_cfg, crate::prompt_text::GROUP_CONDUCT_KEY),
+            crate::prompt_text::GROUP_CONDUCT,
+            "unreadable settings.db must fall back to compiled default for prompt.groupConduct"
+        );
+        assert_eq!(
+            crate::prompt_text::model_text(&unreadable_ctx, &unreadable_cfg, crate::prompt_text::NOT_A_CLERK_KEY),
+            crate::prompt_text::NOT_A_CLERK,
+            "unreadable settings.db must ignore config.json prompt text"
+        );
+        assert_eq!(
+            crate::prompt_text::model_text(&unreadable_ctx, &unreadable_cfg, crate::prompt_text::STICKER_STRATEGY_KEY),
+            crate::prompt_text::STICKER_STRATEGY,
+            "unreadable settings.db must fall back to compiled default for prompt.stickerStrategy"
+        );
+        assert_eq!(
+            crate::prompt_text::model_text(&unreadable_ctx, &unreadable_cfg, crate::prompt_text::MODE_CLOSED_AGENT_KEY),
+            crate::prompt_text::NO_MODE_PROMPT,
+            "unreadable settings.db must ignore config.json mode prompt text"
+        );
+        let behaviour = crate::prompt_text::behaviour(&unreadable_ctx, &unreadable_cfg);
+        assert!(behaviour.contains(crate::prompt_text::GROUP_CONDUCT), "{behaviour}");
+        assert!(behaviour.contains(crate::prompt_text::REPEAT), "{behaviour}");
+        assert!(!behaviour.contains("tampered-file"), "{behaviour}");
+
+        let (newer_root, newer_ctx) = prompt_fixture("prompt newer schema db");
+        StoreProbe::at(&newer_root.0).build_wal("CREATE TABLE later (x INTEGER); PRAGMA user_version=4;", false);
+        write_config(&newer_root, |config| {
+            config["prompts"] = json!({
+                "behaviour": {
+                    "repeat": "tampered-file-repeat",
+                },
+                "sticker": {
+                    "soften": "tampered-file-soften",
+                }
+            });
+        });
+        let newer_cfg = newer_ctx.load_config_document().unwrap();
+        assert_eq!(
+            crate::prompt_text::model_text(&newer_ctx, &newer_cfg, crate::prompt_text::REPEAT_KEY),
+            crate::prompt_text::REPEAT,
+            "newer-schema settings.db must fall back to compiled default for prompt.repeat"
+        );
+        assert_eq!(
+            crate::prompt_text::model_text(&newer_ctx, &newer_cfg, crate::prompt_text::STICKER_SOFTEN_KEY),
+            crate::prompt_text::STICKER_SOFTEN,
+            "newer-schema settings.db must fall back to compiled default for prompt.stickerSoften"
+        );
+        return;
+    }
+
+    let output = crate::subprocess::command_without_console(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "console::tests::settings_tests::prompt_text::model_text_logs_and_falls_back_to_compiled_default_when_settings_db_unreadable_or_newer_schema",
+            "--nocapture",
+        ])
+        .env(WORKER, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "worker failed:\nstderr={stderr}\nstdout={stdout}");
+    assert!(
+        stderr.contains(crate::settings::STORAGE_ERROR) && stderr.contains("prompt.groupConduct"),
+        "expected unreadable settings.db cause and key in stderr, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(crate::settings::NEWER_SCHEMA_ERROR) && stderr.contains("prompt.repeat"),
+        "expected newer-schema settings.db cause and key in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn compiled_default_prompt_texts_never_carry_stored_secrets() {
+    let (root, context) = prompt_fixture("compiled default secret free");
+    let search_secret = "fixture-search-default-check";
+    let harness_secret = "fixture-harness-default-check";
+    let file_secret = "fixture-file-default-check";
+    std::fs::write(root.0.join("config/harness-api-key"), file_secret).unwrap();
+    assert_eq!(post(&context, "/api/settings/set", json!({"setting": "webSearch.apiKey", "value": search_secret})).0, 200);
+    assert_eq!(post(&context, "/api/settings/set", json!({"setting": "harness.apiKey", "value": harness_secret})).0, 200);
+    let stored = crate::settings::stored_secrets(&context).unwrap();
+    assert!(stored.iter().any(|s| s == search_secret));
+    assert!(stored.iter().any(|s| s == harness_secret));
+
+    let text_settings: Vec<_> = crate::settings::registry()
+        .filter_map(|setting| setting.kind.text_default().map(|default| (setting.key, default)))
+        .collect();
+    assert!(!text_settings.is_empty());
+    for (key, default) in &text_settings {
+        assert!(
+            crate::model_text_policy::denied_terms(default).is_empty(),
+            "{key} compiled default contains a denied term"
+        );
+        for secret in stored.iter().chain(std::iter::once(&file_secret.to_string())) {
+            assert!(!default.contains(secret), "{key} compiled default leaked secret");
+        }
+    }
+
+    // Even when settings.db later becomes unreadable and config.json holds a secret under prompts,
+    // model_text falls back to the compiled default without leaking any secret.
+    write_config(&root, |config| {
+        config["prompts"] = json!({"behaviour": {"groupConduct": format!("leaked {harness_secret}")}});
+    });
+    std::fs::write(settings_db(&root), b"unreadable after secret save").unwrap();
+    let cfg = context.load_config_document().unwrap();
+    for (key, default) in text_settings {
+        let rendered = crate::prompt_text::model_text(&context, &cfg, key);
+        assert_eq!(rendered, default, "{key} did not fall back to compiled default");
+        assert!(!rendered.contains(harness_secret) && !rendered.contains(search_secret) && !rendered.contains(file_secret));
+    }
+}

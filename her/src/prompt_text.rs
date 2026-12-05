@@ -6,6 +6,8 @@
 //! default.
 
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 pub(crate) const NOT_A_CLERK_KEY: &str = "prompt.notAClerk";
 pub(crate) const PROACTIVE_KEY: &str = "prompt.proactive";
@@ -66,7 +68,48 @@ pub(crate) fn text(cfg: &Value, key: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+/// Leaf lock recording the last secret-read failure logged per prompt setting key. Never held across I/O or other locks.
+fn secret_read_errors() -> &'static Mutex<HashMap<&'static str, String>> {
+    static ERRORS: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
+    ERRORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn clear_secret_read_error(key: &'static str) {
+    let mut errors = secret_read_errors()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    errors.remove(key);
+}
+
+fn report_secret_read_error(key: &'static str, error: &str) {
+    let should_log = {
+        let mut errors = secret_read_errors()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if errors.get(key).is_some_and(|prev| prev == error) {
+            false
+        } else {
+            errors.insert(key, error.to_owned());
+            true
+        }
+    };
+    if should_log {
+        crate::safe_eprintln!(
+            "[prompt_text] {key}: stored secrets unavailable ({error}); using compiled default"
+        );
+    }
+}
+
+fn visible_text(text: &str, credentials: &[String]) -> Option<String> {
+    credentials
+        .iter()
+        .all(|secret| secret.is_empty() || !text.contains(secret))
+        .then(|| text.to_owned())
+}
+
 /// Deliver validated prompt settings with the normal audit/default fallback and credential check.
+/// When stored secrets cannot be read (e.g. unreadable or newer-schema `settings.db`), logs the
+/// cause and falls back directly to the compiled default without trusting `config.json` or audit rows.
 pub(crate) fn model_text(context: &crate::runtime::RuntimeContext, cfg: &Value, key: &str) -> String {
     let Some(setting) = crate::settings::find(key) else {
         return String::new();
@@ -74,17 +117,27 @@ pub(crate) fn model_text(context: &crate::runtime::RuntimeContext, cfg: &Value, 
     let Some(default) = setting.kind.text_default() else {
         return String::new();
     };
-    let Ok(mut credentials) = crate::settings::stored_secrets(context) else { return String::new() };
-    credentials.extend(crate::settings::harness_credential(context));
-    let visible = |text: &str| {
-        credentials.iter().all(|key| !text.contains(key)).then(|| text.to_owned())
+    let mut credentials = match crate::settings::stored_secrets(context) {
+        Ok(credentials) => {
+            clear_secret_read_error(setting.key);
+            credentials
+        }
+        Err(error) => {
+            report_secret_read_error(setting.key, &error);
+            let mut file_credentials = Vec::new();
+            file_credentials.extend(crate::settings::harness_credential(context));
+            return visible_text(default, &file_credentials).unwrap_or_default();
+        }
     };
-    visible(&text(cfg, key))
+    credentials.extend(crate::settings::harness_credential(context));
+    visible_text(&text(cfg, key), &credentials)
         .or_else(|| {
-            crate::settings::last_good_text(context, key, |candidate| visible(candidate).is_some())
-                .and_then(|candidate| visible(&candidate))
+            crate::settings::last_good_text(context, key, |candidate| {
+                visible_text(candidate, &credentials).is_some()
+            })
+            .and_then(|candidate| visible_text(&candidate, &credentials))
         })
-        .or_else(|| visible(default))
+        .or_else(|| visible_text(default, &credentials))
         .unwrap_or_default()
 }
 
