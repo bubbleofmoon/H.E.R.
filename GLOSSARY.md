@@ -176,6 +176,10 @@ _Avoid_: tool, plugin, skill
 Real QQ conversations, de-identified and kept only on the owner's machines, used to judge whether a change makes HER more human-like.
 _Avoid_: dataset, benchmark
 
+**Shadow run (影子回放)**:
+A local, send-free replay of past real QQ turns against a read-only copy of production state on the Windows host, used to verify memory migration, scope isolation and recall before rollout; unlike an `Eval set`, it uses raw local history and never leaves the machine.
+_Avoid_: dry run, replay eval, staging run
+
 **Playbook (策略手册)**:
 The non-code text surface that shapes HER's behaviour around a frozen model (`Persona`, `Mode prompt`, `Skill`s and `Checking digest` prompts), never Rust code or bridge-enforced `Rule set` red lines.
 _Avoid_: text harness, agent harness, prompt bundle
