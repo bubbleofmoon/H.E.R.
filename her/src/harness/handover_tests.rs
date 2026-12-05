@@ -742,3 +742,26 @@ async fn seam2_compaction_and_idle_rotation_record_dated_events() {
         events[0].sources
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn harness_large_context_window_still_checkpoints_before_max_tokens_per_step() {
+    let rig = rig(
+        "cap-by-max-tokens",
+        json!({
+            "model": "fake-chat",
+            "contextTokens": {"fake-chat": 1_000_000},
+            "maxTokens": 160_000,
+            "maxSteps": 8,
+        }),
+        |_| Ok("摘要：已按单步预算触发检查点。".to_string()),
+    )
+    .await;
+    // turn_window = min(1_000_000, 160_000 / 8) = 20_000; turn_limit = 16_400; turn_recent = 3_000.
+    // 11 rounds (~1,764 tokens each) exceed 16_400, forcing a budget checkpoint despite 1M contextTokens.
+    rig.seed(1..=11, long_prompt, json!({}));
+    let body = rig.turn("cap-12", "现在回复", answer("好的", 12)).await;
+    let checkpoints = rig.events("checkpoint");
+    assert_eq!(checkpoints.len(), 1, "expected budget checkpoint: {checkpoints:?}");
+    assert_eq!(checkpoints[0]["purpose"], "budget");
+    assert!(request_tokens(&body) <= 16_400, "{}", request_tokens(&body));
+}

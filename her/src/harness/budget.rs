@@ -1,5 +1,5 @@
 //! The history budget of a harness request (#6): what a request is estimated to cost in tokens (`estimate`), the share
-//! of its route's context window it may fill (`limit`) and the oldest whole rounds left out so it fits (`fit`). A round
+//! of its route's context window it may fill (`turn_limit`) and the oldest whole rounds left out so it fits (`fit`). A round
 //! is one completed turn's replayed facts (or the replayed summary), so a tool call always leaves together with its
 //! result; the system instruction and the current turn (the owner's latest message and every call and result of the
 //! turn) are never left out. `fit` also previews oversized tool results (#175) and turns a replayed call to a tool the
@@ -46,15 +46,45 @@ pub(crate) fn share(cfg: &Value) -> f64 {
         .unwrap_or(DEFAULT_HISTORY_SHARE)
 }
 
+fn limit_for_window(cfg: &Value, window: u64) -> u64 {
+    window * (share(cfg) * 1_000.0).round() as u64 / 1_000
+}
+
+fn recent_for_window(window: u64) -> u64 {
+    window * RECENT_PERMILLE / 1_000
+}
+
 /// The most estimated tokens one request on route `route` may deliver: its window times the share, the share rounded
 /// to thousandths, in whole tokens rounded down.
+#[cfg(test)]
 pub(crate) fn limit(cfg: &Value, route: &str) -> u64 {
-    window(cfg, route) * (share(cfg) * 1_000.0).round() as u64 / 1_000
+    limit_for_window(cfg, window(cfg, route))
 }
 
 /// The estimated tokens a budget checkpoint keeps verbatim on route `route`: `RECENT_PERMILLE` of its window.
+#[cfg(test)]
 pub(crate) fn recent(cfg: &Value, route: &str) -> u64 {
-    window(cfg, route) * RECENT_PERMILLE / 1_000
+    recent_for_window(window(cfg, route))
+}
+
+/// Effective context window for one turn: the route's context window capped by the per-step
+/// share of the turn's `maxTokens` budget (`maxTokens / maxSteps`), so multi-step turns
+/// checkpoint before cumulative spend can exceed `harness.maxTokens`.
+pub(crate) fn turn_window(cfg: &Value, route: &str, limits: Limits) -> u64 {
+    let route_window = window(cfg, route);
+    let steps = limits.max_steps.max(1) as u64;
+    let per_step = (u64::from(limits.max_tokens) / steps).max(1);
+    route_window.min(per_step)
+}
+
+/// Effective history budget for one request in a turn (`turn_window * historyShare`).
+pub(crate) fn turn_limit(cfg: &Value, route: &str, limits: Limits) -> u64 {
+    limit_for_window(cfg, turn_window(cfg, route, limits))
+}
+
+/// Verbatim history kept by a budget checkpoint in a turn (`RECENT_PERMILLE` of `turn_window`).
+pub(crate) fn turn_recent(cfg: &Value, route: &str, limits: Limits) -> u64 {
+    recent_for_window(turn_window(cfg, route, limits))
 }
 
 /// The estimated tokens of `text`: four ASCII characters count one, rounded up, and every other character counts one.
@@ -372,5 +402,20 @@ mod tests {
         assert_eq!(rewritten[4].role, ChatRole::Tool);
         let none = off_menu_as_text(vec![ChatMessage::assistant(vec![ContentPart::ToolCall(still)])], &HashSet::new());
         assert!(none[0].content.tool_calls().is_empty(), "an empty menu leaves no call");
+    }
+
+    #[test]
+    fn harness_turn_window_caps_large_context_window_by_per_step_token_budget() {
+        let equal = json!({"harness":{"contextTokens":{"r":1_000_000},"maxTokens":1_000_000,"maxSteps":8}});
+        let equal_limits = Limits::from_config(&equal);
+        assert_eq!(turn_window(&equal, "r", equal_limits), 125_000);
+        assert_eq!(turn_limit(&equal, "r", equal_limits), 102_500);
+        assert_eq!(turn_recent(&equal, "r", equal_limits), 18_750);
+
+        let smaller_route = json!({"harness":{"contextTokens":{"r":40_000}}});
+        let default_limits = Limits::from_config(&smaller_route);
+        assert_eq!(turn_window(&smaller_route, "r", default_limits), 40_000);
+        assert_eq!(turn_limit(&smaller_route, "r", default_limits), 32_800);
+        assert_eq!(turn_recent(&smaller_route, "r", default_limits), 6_000);
     }
 }

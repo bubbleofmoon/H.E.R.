@@ -68,11 +68,11 @@ pub(crate) const HARNESS_MAX_STEPS: Setting = Setting {
 pub(crate) const HARNESS_MAX_TOKENS: Setting = Setting {
     key: "harness.maxTokens",
     pointer: "/harness/maxTokens",
-    kind: &Integer { min: 1, max: 1_000_000, default: Some(32_768), file: FileRule::Clamp },
+    kind: &Integer { min: 1, max: CONTEXT_TOKENS_MAX as i64, default: Some(512_000), file: FileRule::Clamp },
     applies: "live",
     group: "model and cost",
     label: "Token budget per turn",
-    hint: "The tokens one harness turn may use across all its model requests; read when each turn starts.",
+    hint: "The total tokens one harness turn may spend across all its model requests (1 to 10 million; effective per-request history also caps at maxTokens / maxSteps so multi-step turns checkpoint before hitting this limit). Read when each turn starts.",
     chat: false,
     secret: false,
 };

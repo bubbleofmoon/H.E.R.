@@ -303,6 +303,39 @@ fn release_stale_target(context: &RuntimeContext, key: &str, target: &AlertTarge
     note(context, key, Outcome::Skipped, reason);
 }
 
+/// Persist the gap notice delivery outcome (`sent` on `Ok`, `pending` on `NotCommitted`, untouched
+/// `unknown` on `Unknown` to prevent duplicate alerts). Retries transient SQLite busy errors up to
+/// 3 times on this synchronous alert worker thread so confirmed sends aren't left unmarked.
+fn save_gap_notice_outcome(
+    context: &RuntimeContext,
+    gap_ids: &[i64],
+    outcome: &Result<(), crate::onebot::SendError>,
+) -> Result<(), String> {
+    if matches!(outcome, Err(crate::onebot::SendError::Unknown(_))) {
+        return Ok(());
+    }
+    let mut attempt = 0;
+    loop {
+        let saved = crate::inbound::Journal::open(context).and_then(|j| match outcome {
+            Ok(()) => j.mark_gaps_notified(gap_ids, crate::parity_clock::now_ms()),
+            Err(crate::onebot::SendError::NotCommitted(_)) => j.release_gap_notice(gap_ids, true),
+            Err(crate::onebot::SendError::Unknown(_)) => Ok(()),
+        });
+        match saved {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < 3
+                    && (err.contains("database is locked")
+                        || err.contains("database table is locked")) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn deliver_private_with(
     job: PrivateJob,
     build_onebot: impl FnOnce(&Value) -> Result<crate::onebot::OneBot, String>,
@@ -382,14 +415,7 @@ fn deliver_private_with(
     match &target {
         AlertTarget::Plain => {}
         AlertTarget::Gaps(gap_ids) if !gap_ids.is_empty() => {
-            let saved = crate::inbound::Journal::open(&context).and_then(|j| match &outcome {
-                Ok(()) => j.mark_gaps_notified(gap_ids, crate::parity_clock::now_ms()),
-                Err(crate::onebot::SendError::NotCommitted(_)) => {
-                    j.release_gap_notice(gap_ids, true)
-                }
-                Err(crate::onebot::SendError::Unknown(_)) => Ok(()),
-            });
-            if let Err(error) = saved {
+            if let Err(error) = save_gap_notice_outcome(&context, gap_ids, &outcome) {
                 note(
                     &context,
                     &key,

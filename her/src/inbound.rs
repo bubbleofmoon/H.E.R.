@@ -509,7 +509,7 @@ impl Journal {
     /// 不会重新放入唤醒，避免整轮重提交。
     pub fn recover_interrupted(&self, now: i64) -> Result<Vec<String>, String> {
         // Reserve before reading so SQLite can wait for a competing writer.
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
+        let tx = self.immediate_tx()?;
         let keys = {
             let mut stmt = tx
                 .prepare("SELECT event_key FROM inbound_events WHERE stage = 'processing' ORDER BY seq")
@@ -800,7 +800,9 @@ impl Journal {
             .execute(
                 "UPDATE inbound_gaps
                  SET status = ?1, reason = ?2, detail = ?3, recovered = recovered + ?4, updated_ms = ?5,
-                     attempts = ?7, next_retry_ms = ?8
+                     attempts = ?7, next_retry_ms = ?8,
+                     notified_ms = CASE WHEN ?1 = 'recovered' AND recovered + ?4 = 0 AND notified_ms = 0 AND notice_state = 'pending' THEN ?5 ELSE notified_ms END,
+                     notice_state = CASE WHEN ?1 = 'recovered' AND recovered + ?4 = 0 AND notified_ms = 0 AND notice_state = 'pending' THEN 'sent' ELSE notice_state END
                  WHERE id = ?6",
                 params![status.as_str(), reason, detail, recovered_add, now, id, attempts,
                     if reason == "private-history-unverified" { 0 } else { now + gap_backoff_ms(attempts) }],
@@ -850,9 +852,16 @@ impl Journal {
     }
 
     /// Windows eligible for notice: a history result exists and no queued,
-    /// unknown or confirmed send already represents the window.
+    /// unknown or confirmed send already represents the window. Zero-missed
+    /// recovered group windows (`recovered = 0`) are settled silently.
     pub fn unnotified_gaps(&self) -> Result<Vec<Gap>, String> {
-        self.read_gaps("WHERE status IN ('unknown', 'unrecovered', 'recovered') AND notified_ms = 0 AND notice_state = 'pending'")
+        self.read_gaps("WHERE (status IN ('unknown', 'unrecovered') OR (status = 'recovered' AND recovered > 0)) AND notified_ms = 0 AND notice_state = 'pending'")
+    }
+
+    /// Start an immediate SQLite write transaction so `PRAGMA busy_timeout` waits on competing writers.
+    fn immediate_tx(&self) -> Result<rusqlite::Transaction<'_>, String> {
+        rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)
     }
 
     /// Called once by the exclusive live owner at startup, before any notice worker.
@@ -874,7 +883,7 @@ impl Journal {
 
     fn transition_gap_notice(&self, ids: &[i64], from: &str, to: &str) -> Result<bool, String> {
         if ids.is_empty() { return Ok(false); }
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let tx = self.immediate_tx()?;
         for id in ids {
             let changed = tx.execute("UPDATE inbound_gaps SET notice_state = ?1 WHERE id = ?2 AND notice_state = ?3 AND notified_ms = 0", params![to, id, from]).map_err(db_err)?;
             if changed != 1 { return Ok(false); } // rollback the entire claim
@@ -890,7 +899,7 @@ impl Journal {
 
     /// Record confirmed delivery atomically for every represented window.
     pub fn mark_gaps_notified(&self, ids: &[i64], now: i64) -> Result<(), String> {
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let tx = self.immediate_tx()?;
         for id in ids {
             tx
                 .execute("UPDATE inbound_gaps SET notified_ms = ?1, notice_state = 'sent' WHERE id = ?2 AND notified_ms = 0", params![now, id])
@@ -902,7 +911,7 @@ impl Journal {
 
     /// 按文件头部的保留策略清理，返回 (删除的事件行数, 清空的原始报文数, 删除的缺口行数)。
     pub fn prune(&self, now: i64) -> Result<(usize, usize, usize), String> {
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let tx = self.immediate_tx()?;
         let blanked = tx
             .execute(
                 "UPDATE inbound_events SET raw = '', transcript = NULL
@@ -1902,6 +1911,39 @@ mod tests {
         assert_eq!((shown["conversation"].clone(), shown["fromMs"].clone(), shown["toMs"].clone()), (json!("private:7"), json!(90), json!(400)));
         assert_eq!(shown["notifiedMs"], json!(0));
         assert_eq!(unresolved.iter().find(|g| g["id"] == json!(private)).unwrap()["notifiedMs"], json!(120));
+    }
+
+    #[test]
+    fn zero_missed_recovered_gap_is_settled_silently_and_immediate_tx_waits_for_writer() {
+        let dir = TempDb::new("quiet-recovered");
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        let quiet = journal.open_gap("group:10", 10, 20, 20).unwrap();
+        journal.set_gap_result(quiet, GapStatus::Recovered, "covered", "", 0, 30).unwrap();
+        assert!(journal.unnotified_gaps().unwrap().is_empty(), "zero-missed recovered gap must stay silent");
+        let quiet_row = journal.gaps().unwrap().into_iter().find(|g| g.id == quiet).unwrap();
+        assert_eq!((quiet_row.notified_ms, quiet_row.notice_state.as_str()), (30, "sent"));
+
+        let loud = journal.open_gap("group:11", 10, 20, 20).unwrap();
+        journal.set_gap_result(loud, GapStatus::Recovered, "covered", "", 2, 40).unwrap();
+        let pending_ids: Vec<i64> = journal.unnotified_gaps().unwrap().iter().map(|g| g.id).collect();
+        assert_eq!(pending_ids, vec![loud]);
+
+        // Hold an immediate lock briefly in another thread to confirm mark_gaps_notified waits cleanly.
+        let path = dir.db();
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+        let blocker = std::thread::spawn(move || {
+            let other = Journal::open_at(&path).unwrap();
+            let tx = other.immediate_tx().unwrap();
+            tx.execute("UPDATE inbound_gaps SET detail = 'held' WHERE id = ?1", [loud]).unwrap();
+            tx_ready.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            tx.commit().unwrap();
+        });
+        rx_ready.recv().unwrap();
+        journal.mark_gaps_notified(&[loud], 50).unwrap();
+        blocker.join().unwrap();
+        let loud_row = journal.gaps().unwrap().into_iter().find(|g| g.id == loud).unwrap();
+        assert_eq!((loud_row.notified_ms, loud_row.notice_state.as_str()), (50, "sent"));
     }
 
     #[test]
