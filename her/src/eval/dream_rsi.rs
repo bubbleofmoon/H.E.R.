@@ -2,7 +2,7 @@
 //! Reads `config.json`, `settings.db`, `social-v2.json`, `inbound.db`, and `memory.db`
 //! strictly read-only without mutating the source runtime root or generating counterfactual chats.
 
-use super::{read_optional_json_at, validate_eval_root};
+use super::{load_effective_config_readonly, read_optional_json_at, validate_eval_root};
 use crate::memory::open_sqlite_read_only;
 use crate::reply_timing::{first_typing_delay, sample_quiet_window_ms, QuietWindow, TimingRandom};
 use crate::live_bridge::{decide, plain_text, wake_cfg_of, Event, Triggers};
@@ -105,36 +105,6 @@ struct ReplayEvent {
 struct TimingSample {
     text: String,
     urgent: bool,
-}
-
-fn load_effective_config_readonly(root: &Path) -> Result<Value, String> {
-    let mut doc = read_optional_json_at(root, "config", "config.json")?.unwrap_or_else(|| json!({}));
-    if !doc.is_object() {
-        return Err("config.json must be a JSON object".to_string());
-    }
-    if let Some(conn) = open_sqlite_read_only(root, "data", "settings.db")? {
-        if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") {
-            let mut pairs = Vec::new();
-            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            {
-                for row in rows.flatten() {
-                    let Some(setting) = crate::settings::find(&row.0).filter(|s| !s.secret) else {
-                        continue;
-                    };
-                    if let Some(val) = serde_json::from_str::<Value>(&row.1).ok().and_then(|v| {
-                        setting.normalize(&v).or_else(|| {
-                            (v.is_null() && setting.default_value().is_null())
-                                .then_some(Value::Null)
-                        })
-                    }) {
-                        pairs.push((setting, val));
-                    }
-                }
-            }
-            crate::settings::overlay_values(&mut doc, &pairs);
-        }
-    }
-    Ok(doc)
 }
 
 fn load_replay_events(root: &Path, social: &Value, cfg: &Value) -> Result<Vec<ReplayEvent>, String> {

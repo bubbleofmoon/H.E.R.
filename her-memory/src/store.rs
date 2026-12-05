@@ -1373,6 +1373,28 @@ impl Admin<'_> {
             load_card_detail(conn, updated_card)
         })
     }
+
+    /// Read-only list of `(owner_id, scope, content)` for non-archived, non-superseded rows.
+    pub fn list_memory_contents(
+        &self,
+        scope_filter: Option<&str>,
+    ) -> rusqlite::Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.owner_id, m.scope, m.content
+             FROM memory m
+             LEFT JOIN memory_provenance p ON p.memory_id = m.id
+             WHERE m.archived = 0 AND p.superseded_by IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let item: (String, String, String) = row?;
+            if scope_filter.is_none_or(|s| item.1 == s) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn read_card_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ImpressionCard> {
