@@ -705,30 +705,54 @@ fn call_prepared_inner(name: &str, args: &Value, context: &RuntimeContext, recor
     format_memory_tool_outcome(name, args, recorded, call_tool_with_source(name, args, context))
 }
 
-/// stdio JSON-RPC loop bound to an explicit runtime context. Requests run concurrently (a long
-/// `qq_wait_for_messages` must not hold up another session's tool calls); responses are written whole.
-pub fn serve(context: &RuntimeContext) -> std::io::Result<()> {
+fn serve_handlers(context: &RuntimeContext, key: &str) -> (ToolDiscovery, ToolDispatch) {
     use std::sync::Arc;
     let discovery_context = context.clone();
-    let key = std::env::var("QQ_SESSION_KEY").unwrap_or_default();
+    let list_key = key.to_string();
     let tools: ToolDiscovery = Arc::new(move || {
         let Ok(cfg) = discovery_context.load_config_document() else {
             return Vec::new();
         };
         let mode = crate::social_state::mode_checked(&discovery_context).ok();
-        let key = key.trim();
+        let key = list_key.trim();
         discovered_tools_for_runtime(Some(&discovery_context), &cfg, mode, (!key.is_empty()).then_some(key))
     });
-    let context = context.clone();
+    let dispatch_context = context.clone();
+    let call_key = key.to_string();
     let dispatch: ToolDispatch = Arc::new(move |name, arguments| {
-        let registered = tool_list(&served_config(&context));
-        let tools = registered["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
-        call_registered(name, arguments, tools, &context)
+        let mode = crate::social_state::mode_checked(&dispatch_context).ok();
+        let key = call_key.trim();
+        let current_tools = match dispatch_context.load_config_document() {
+            Ok(cfg) => discovered_tools_for_runtime(
+                Some(&dispatch_context),
+                &cfg,
+                mode,
+                (!key.is_empty()).then_some(key),
+            ),
+            // Unbound memory/settings calls report structured config errors from `memory_actions`,
+            // while `qq_*` tools remain blocked when config cannot be loaded.
+            Err(_) if mode.is_some() && key.is_empty() => memory_tools()
+                .get("tools")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        call_registered(name, arguments, &current_tools, &dispatch_context)
     });
+    (tools, dispatch)
+}
+
+/// stdio JSON-RPC loop bound to an explicit runtime context. Requests run concurrently (a long
+/// `qq_wait_for_messages` must not hold up another session's tool calls); responses are written whole.
+pub fn serve(context: &RuntimeContext) -> std::io::Result<()> {
+    let key = std::env::var("QQ_SESSION_KEY").unwrap_or_default();
+    let (tools, dispatch) = serve_handlers(context, &key);
     serve_stdio(SERVER_NAME, tools, dispatch)
 }
 
 /// The config document the served tool list and call schemas are built from, from the loader (`{}` when it cannot be read).
+#[cfg(test)]
 pub(crate) fn served_config(context: &RuntimeContext) -> Value {
     context.load_config_document().unwrap_or_else(|_| json!({}))
 }
@@ -879,5 +903,41 @@ mod tests {
         );
         let context = RuntimeContext::from_root(&fixture.0).unwrap();
         assert!(!token_ok(&context, "group:1", ""));
+    }
+
+    #[test]
+    fn s4_l1_mcp_serve_dispatch_enforces_discovered_tools_parity() {
+        let fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("her-mcp-s4-l1-")),
+            &json!({
+                "consoleToken": "fixture-mcp-token",
+                "allow": { "groups": [101], "private": [] }
+            }),
+            &json!({"dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
+        );
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+
+        // Case 1: Denied session key hides qq_status from tools/list and must refuse tools/call.
+        let (tools, dispatch) = serve_handlers(&context, "group:999");
+        assert!(tools().is_empty(), "denied session key must advertise no tools");
+        let denied = dispatch("qq_status", Some(&json!({})));
+        assert_eq!(denied["isError"], json!(true), "{denied}");
+        let msg = denied["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("Tool qq_status not found"),
+            "dispatch must reject qq_status when unadvertised for denied session: {denied}"
+        );
+
+        // Case 2: Corrupt mode.json hides all tools from tools/list and must refuse tools/call.
+        std::fs::write(fixture.0.join("data/mode.json"), b"{corrupt").unwrap();
+        let (tools, dispatch) = serve_handlers(&context, "");
+        assert!(tools().is_empty(), "corrupt mode.json must advertise no tools");
+        let corrupt = dispatch("qq_status", Some(&json!({})));
+        assert_eq!(corrupt["isError"], json!(true), "{corrupt}");
+        let msg = corrupt["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("Tool qq_status not found"),
+            "dispatch must reject qq_status when mode.json is corrupt: {corrupt}"
+        );
     }
 }

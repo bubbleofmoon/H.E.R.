@@ -934,6 +934,7 @@ pub(crate) enum ChangePasswordError {
     Input,
     NotSet,
     WrongCurrent,
+    Throttled { retry_after_ms: i64, consecutive_failures: i64 },
     Revoked,
     Busy,
     Unavailable,
@@ -979,52 +980,104 @@ pub(crate) fn auth_first_run_browser(
     })
 }
 
-pub(crate) fn auth_login(
+fn acquire_change_password_gates(
     context: &RuntimeContext,
-    port: u16,
-    password: &str,
-) -> Result<IssuedSession, LoginError> {
-    use storage::{LoginChallenge, LoginOutcome};
+    authority: &ConsoleAuthority,
+) -> Result<(fs::File, Option<crate::conversation_state::Gate>), ChangePasswordError> {
+    let credential = credential_mutation_gate(context).map_err(|_| ChangePasswordError::Busy)?;
+    let config = crate::social_state::acquire_config_gate(context).map_err(|err| {
+        if matches!(err, crate::social_state::SocialError::Unauthorized(_)) {
+            ChangePasswordError::Revoked
+        } else {
+            ChangePasswordError::Unavailable
+        }
+    })?;
+    let cfg = context
+        .load_config()
+        .map_err(|_| ChangePasswordError::Unavailable)?;
+    authority.recheck(context, &cfg).map_err(|(code, _)| {
+        if code == 401 {
+            ChangePasswordError::Revoked
+        } else {
+            ChangePasswordError::Unavailable
+        }
+    })?;
+    Ok((credential, config))
+}
 
-    validate_password_maximum(password).map_err(|_| LoginError::Input)?;
+fn load_throttled_password_hash(
+    context: &RuntimeContext,
+    authority: Option<&ConsoleAuthority>,
+) -> Result<AdministratorPasswordHash, ChangePasswordError> {
+    use storage::LoginChallenge;
     let mut attempted_clamp = false;
-    let hash = loop {
-        match storage::load_login_challenge(context, true).map_err(|_| LoginError::Unavailable)? {
-            LoginChallenge::NotSet => return Err(LoginError::NotSet),
+    loop {
+        match storage::load_login_challenge(context, true)
+            .map_err(|_| ChangePasswordError::Unavailable)?
+        {
+            LoginChallenge::NotSet => return Err(ChangePasswordError::NotSet),
             LoginChallenge::Throttled {
                 retry_after_ms,
                 consecutive_failures,
                 needs_clamp,
             } => {
                 if !needs_clamp || attempted_clamp {
-                    return Err(LoginError::Throttled {
+                    return Err(ChangePasswordError::Throttled {
                         retry_after_ms,
                         consecutive_failures,
                     });
                 }
                 attempted_clamp = true;
-                let _credential = credential_mutation_gate(context).map_err(|_| LoginError::Busy)?;
-                let unauth = unauthenticated_context(context);
-                let _config = crate::social_state::acquire_config_gate(&unauth)
-                    .map_err(|_| LoginError::Unavailable)?;
-                let (failures, wait_ms) = storage::clamp_throttle_deadline(&unauth)
-                    .map_err(|(code, _)| {
-                        if code == 409 {
-                            LoginError::NotSet
-                        } else {
-                            LoginError::Unavailable
-                        }
-                    })?;
+                let clamped = if let Some(auth) = authority {
+                    let (_cred, _cfg) = acquire_change_password_gates(context, auth)?;
+                    storage::clamp_throttle_deadline(context)
+                } else {
+                    let _cred =
+                        credential_mutation_gate(context).map_err(|_| ChangePasswordError::Busy)?;
+                    let unauth = unauthenticated_context(context);
+                    let _cfg = crate::social_state::acquire_config_gate(&unauth)
+                        .map_err(|_| ChangePasswordError::Unavailable)?;
+                    storage::clamp_throttle_deadline(&unauth)
+                };
+                let (failures, wait_ms) = clamped.map_err(|(code, _)| {
+                    if code == 409 {
+                        ChangePasswordError::NotSet
+                    } else {
+                        ChangePasswordError::Unavailable
+                    }
+                })?;
                 if wait_ms > 0 {
-                    return Err(LoginError::Throttled {
+                    return Err(ChangePasswordError::Throttled {
                         retry_after_ms: wait_ms,
                         consecutive_failures: failures,
                     });
                 }
             }
-            LoginChallenge::Ready { hash } => break hash,
+            LoginChallenge::Ready { hash } => return Ok(hash),
         }
-    };
+    }
+}
+
+pub(crate) fn auth_login(
+    context: &RuntimeContext,
+    port: u16,
+    password: &str,
+) -> Result<IssuedSession, LoginError> {
+    use storage::LoginOutcome;
+
+    validate_password_maximum(password).map_err(|_| LoginError::Input)?;
+    let hash = load_throttled_password_hash(context, None).map_err(|err| match err {
+        ChangePasswordError::NotSet => LoginError::NotSet,
+        ChangePasswordError::Throttled {
+            retry_after_ms,
+            consecutive_failures,
+        } => LoginError::Throttled {
+            retry_after_ms,
+            consecutive_failures,
+        },
+        ChangePasswordError::Busy => LoginError::Busy,
+        _ => LoginError::Unavailable,
+    })?;
     let matched = hash.verify(password).map_err(|err| {
         if err == PasswordError::Input {
             LoginError::Input
@@ -1119,33 +1172,31 @@ pub(crate) fn auth_change_password(
 ) -> Result<Option<IssuedSession>, ChangePasswordError> {
     validate_password_maximum(current_password).map_err(|_| ChangePasswordError::Input)?;
     validate_new_password(new_password).map_err(|_| ChangePasswordError::Input)?;
-    let storage::LoginChallenge::Ready { hash } =
-        storage::load_login_challenge(context, false)
-            .map_err(|_| ChangePasswordError::Unavailable)?
-    else {
-        return Err(ChangePasswordError::NotSet);
-    };
-    if !hash
+    let hash = load_throttled_password_hash(context, Some(authority))?;
+    let matched = hash
         .verify(current_password)
-        .map_err(|_| ChangePasswordError::Unavailable)?
-    {
+        .map_err(|_| ChangePasswordError::Unavailable)?;
+    if !matched {
+        let (_credential, _config) = acquire_change_password_gates(context, authority)?;
+        let failure = storage::record_login_failure(context).map_err(|(code, _)| {
+            if code == 409 {
+                ChangePasswordError::NotSet
+            } else {
+                ChangePasswordError::Unavailable
+            }
+        })?;
+        if failure.throttled_before {
+            return Err(ChangePasswordError::Throttled {
+                retry_after_ms: failure.retry_after_ms,
+                consecutive_failures: failure.consecutive_failures,
+            });
+        }
         return Err(ChangePasswordError::WrongCurrent);
     }
     let new_hash = AdministratorPasswordHash::derive(new_password)
         .map_err(|_| ChangePasswordError::Unavailable)?;
 
-    let _credential = credential_mutation_gate(context).map_err(|_| ChangePasswordError::Busy)?;
-    let _config = crate::social_state::acquire_config_gate(context).map_err(|err| {
-        if matches!(err, crate::social_state::SocialError::Unauthorized(_)) {
-            ChangePasswordError::Revoked
-        } else {
-            ChangePasswordError::Unavailable
-        }
-    })?;
-    let cfg = context.load_config().map_err(|_| ChangePasswordError::Unavailable)?;
-    authority.recheck(context, &cfg).map_err(|(code, _)| {
-        if code == 401 { ChangePasswordError::Revoked } else { ChangePasswordError::Unavailable }
-    })?;
+    let (_credential, _config) = acquire_change_password_gates(context, authority)?;
     let origin = canonical_origin(port);
     let rotate = if matches!(authority, ConsoleAuthority::Browser { .. }) {
         let digest = current_token_digest(context).map_err(|_| ChangePasswordError::Unavailable)?;
