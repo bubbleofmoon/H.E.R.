@@ -7797,10 +7797,16 @@ fn json_tx_result(
         }
         Err(error) => {
             caller.record_config_diff(error.config_diff);
+            let mut body = json!({ "ok": false, "error": error.message });
+            if let Some(committed) = error.committed {
+                if !committed.is_empty() {
+                    body["committed"] = Value::Object(*committed);
+                }
+            }
             (
                 error.status,
                 "application/json; charset=utf-8".to_string(),
-                json!({ "ok": false, "error": error.message }).to_string(),
+                body.to_string(),
             )
         }
     }

@@ -60,3 +60,156 @@ fn digest_schedule_refresh_applies_live_times_without_eating_due_slots() {
     assert!(scheduler.tick(due).iter().any(|run| run.task == TaskId::MemoryDigest && run.slot == due));
     assert!(scheduler.tick(due).is_empty());
 }
+
+#[test]
+fn three_way_schedule_collision_is_repaired_atomically_without_409() {
+    let (root, context) = settings_fixture("three way schedule repair");
+    // Seed a 3-way collision in settings.db (04:00 digest, 04:00 backup, 0 checkMinute).
+    assert_eq!(schedule_setting(&context, "memory.digest.time", json!("06:00")).0, 200);
+    let probe = StoreProbe::at(&root.0);
+    probe.set_value("memory.digest.time", "\"04:00\"");
+    probe.insert_value("backup.time", "\"04:00\"");
+    probe.insert_value("memory.digest.checkMinute", "0");
+
+    // Single-key set and reset are deadlocked with 409 because the other two keys still collide.
+    assert_eq!(schedule_setting(&context, "memory.digest.time", json!("03:00")).0, 409);
+    assert_eq!(schedule_setting(&context, "backup.time", json!("05:00")).0, 409);
+    assert_eq!(schedule_setting(&context, "memory.digest.checkMinute", json!(21)).0, 409);
+    assert_eq!(post(&context, "/api/settings/reset", json!({"setting":"memory.digest.time"})).0, 409);
+
+    let (status, body) = post(
+        &context,
+        "/api/settings/schedule",
+        json!({
+            "settings": {
+                "memory.digest.time": "03:00",
+                "backup.time": "04:00",
+                "memory.digest.checkMinute": 21
+            }
+        }),
+    );
+    assert_eq!(status, 200, "atomic schedule repair must succeed without 409: {body}");
+    assert_eq!(setting_view(&context, "memory.digest.time")["stored"], "03:00");
+    assert_eq!(setting_view(&context, "backup.time")["stored"], "04:00");
+    assert_eq!(setting_view(&context, "memory.digest.checkMinute")["stored"], 21);
+    let cfg = context.load_config().unwrap();
+    assert_eq!(cfg["memory"]["digest"]["time"], "03:00");
+    assert_eq!(cfg["backup"]["time"], "04:00");
+    assert_eq!(cfg["memory"]["digest"]["checkMinute"], 21);
+
+    // Invalid combined target still returns 409 and writes nothing.
+    let before = probe.audit_count();
+    let (status, err_body) = post(
+        &context,
+        "/api/settings/schedule",
+        json!({
+            "settings": {
+                "memory.digest.time": "04:15",
+                "backup.time": "04:00",
+                "memory.digest.checkMinute": 10
+            }
+        }),
+    );
+    assert_eq!(status, 409, "colliding repair must refuse: {err_body}");
+    assert_eq!(probe.audit_count(), before);
+
+    // Non-schedule keys and empty payloads are rejected with 400.
+    assert_eq!(post(&context, "/api/settings/schedule", json!({"settings": {}})).0, 400);
+    assert_eq!(
+        post(&context, "/api/settings/schedule", json!({"settings": {QUIET_KEY: 4000}})).0,
+        400
+    );
+    assert_eq!(
+        agent_request(
+            &context,
+            "POST",
+            "/api/settings/schedule",
+            Some(&json!({"settings": {"backup.time": "05:00"}})),
+            "fixture-agent-token",
+        )
+        .0,
+        403
+    );
+
+    // A 3-way collision seeded only in config.json (no settings.db yet) is repaired atomically on first write.
+    let (root2, ctx2) = settings_fixture("three way config only");
+    write_config(&root2, |cfg| {
+        cfg["memory"]["digest"] = json!({"time": "04:00", "checkMinute": 0});
+        cfg["backup"] = json!({"time": "04:00"});
+    });
+    let (status, body) = post(
+        &ctx2,
+        "/api/settings/schedule",
+        json!({"settings": {"memory.digest.time": "03:00", "memory.digest.checkMinute": 21}}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(stored_config(&root2)["memory"]["digest"]["time"], "03:00");
+    assert_eq!(stored_config(&root2)["memory"]["digest"]["checkMinute"], 21);
+    assert_eq!(stored_config(&root2)["backup"]["time"], "04:00");
+}
+
+#[test]
+fn backup_settings_post_surfaces_committed_backup_time_when_config_write_fails() {
+    let (root, context) = settings_fixture("backup post mirror fail");
+    let config_path = root.0.join("config/config.json");
+    let original_bytes = std::fs::read(&config_path).unwrap();
+
+    crate::settings::FAIL_WRITE_BACK.with(|fail| fail.set(true));
+    let hook_path = config_path.clone();
+    crate::runtime::AUTHORITY_WRITE_TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            if hook_path.is_file() {
+                std::fs::remove_file(&hook_path).unwrap();
+                std::fs::create_dir(&hook_path).unwrap();
+            }
+        }));
+    });
+    let (status, body) = post(
+        &context,
+        "/api/backups/settings",
+        json!({"time": "05:00", "keepDays": 12}),
+    );
+    crate::runtime::AUTHORITY_WRITE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+    crate::settings::FAIL_WRITE_BACK.with(|fail| fail.set(false));
+    if config_path.is_dir() {
+        std::fs::remove_dir(&config_path).unwrap();
+        std::fs::write(&config_path, &original_bytes).unwrap();
+    }
+
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(
+        body["committed"]["backup.time"], "05:00",
+        "503 reply must surface committed backup.time: {body}"
+    );
+    assert!(
+        body["error"].as_str().is_some_and(|e| e.contains("backup.time") && e.contains("05:00")),
+        "503 error message must mention committed backup.time: {body}"
+    );
+    assert_eq!(setting_view(&context, "backup.time")["stored"], "05:00");
+}
+
+#[test]
+fn scheduler_set_zone_and_set_schedule_keep_strict_greater_than_boundary() {
+    use crate::tasks::{Schedule, Scheduler, TaskId};
+    use jiff::tz::TimeZone;
+    let tz_utc = TimeZone::UTC;
+    let tz_ny = TimeZone::get("America/New_York").unwrap();
+    // 06:00:00.000Z in UTC is 01:00:00 EST in America/New_York on 2026-01-05.
+    let exact_utc = "2026-01-05T06:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond();
+    let mut scheduler = Scheduler::new(|def| def.id == TaskId::Backup, tz_utc.clone(), 0);
+    // Changing schedule to 06:00 at exact 06:00:00.000Z uses strict `stamp > after`, moving to next day.
+    scheduler.set_schedule(TaskId::Backup, Schedule::Daily { hour: 6, minute: 0 }, exact_utc);
+    assert_eq!(
+        scheduler.next_run(TaskId::Backup),
+        Some("2026-01-06T06:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond()),
+        "changed schedule drops a slot at or before now"
+    );
+    // Changing zone at exact 01:00 EST (= 06:00Z) to NY for a 01:00 daily schedule also moves strictly after now.
+    scheduler.set_schedule(TaskId::Backup, Schedule::Daily { hour: 1, minute: 0 }, 0);
+    scheduler.set_zone(tz_ny, exact_utc);
+    assert_eq!(
+        scheduler.next_run(TaskId::Backup),
+        Some("2026-01-06T06:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond()),
+        "changed zone drops a slot at or before now"
+    );
+}

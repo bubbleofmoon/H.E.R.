@@ -369,7 +369,8 @@ fn monitor_task_notices(
         _ => return Err(format!("unexpected backup schedule for {name}")),
     };
     let zone = crate::local_time::configured_zone(config);
-    let signature = format!("\"{time}\":{on}:{zone:?}");
+    let zone_name = crate::local_time::stable_zone_name(&zone);
+    let signature = format!("\"{time}\":{on}:{zone_name}");
     let state_file = format!("{name}-notices.json");
     update_notices(context, &state_file, |state| {
         // The first observation and every time/enabled change start now: neither older
@@ -3238,6 +3239,40 @@ mod tests {
 
         super::monitor_notices(&context, &config, store, first_slot + 180_000).unwrap();
         assert_eq!(claimed_notices(&fixture), expected, "and only once");
+    }
+
+    #[test]
+    fn backup_notice_signature_uses_stable_iana_name_instead_of_debug() {
+        let fixture = Fixture::new("notice-signature-iana");
+        let config_path = fixture.0.join("config/config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["backup"] = json!({"time":"04:00"});
+        config["tasks"]["backup"] = json!({"enabled":true});
+        config["time"] = json!({"zone":"America/New_York"});
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let context = fixture.context();
+        let config = context.load_config().unwrap();
+        let api = crate::supervisor::task_api(&context, &config).unwrap();
+        let store = api.dispatcher.store();
+        let now = "2026-01-05T10:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond();
+
+        super::monitor_notices(&context, &config, store, now).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(
+            &fs::read(fixture.0.join("data/backup-notices.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            state["schedule"],
+            json!("\"04:00\":true:America/New_York"),
+            "notice signature must use stable IANA name, not Debug output: {state}"
+        );
+        assert_eq!(
+            crate::local_time::stable_zone_name(&jiff::tz::TimeZone::unknown()),
+            "UTC"
+        );
+        let fixed = jiff::tz::Offset::from_hours(8).unwrap().to_time_zone();
+        assert_eq!(crate::local_time::stable_zone_name(&fixed), "UTC+08");
     }
 
     #[test]

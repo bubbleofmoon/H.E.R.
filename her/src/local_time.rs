@@ -3,15 +3,41 @@
 use jiff::{tz::{Offset, TimeZone}, Timestamp, Zoned};
 use serde_json::Value;
 
+/// Resolves a host time zone, falling back to UTC when unknown.
+pub(crate) fn fallback_zone(host: TimeZone) -> TimeZone {
+    if host.is_unknown() { TimeZone::UTC } else { host }
+}
+
+/// The system time zone with a UTC fallback when unknown.
+pub(crate) fn system_zone_or_utc() -> TimeZone {
+    fallback_zone(TimeZone::system())
+}
+
+/// Stable, deterministic identifier for a time zone (IANA name when known, else fixed/transition offset signature).
+pub(crate) fn stable_zone_name(zone: &TimeZone) -> String {
+    if let Some(name) = zone.iana_name() {
+        return name.to_string();
+    }
+    if zone.is_unknown() {
+        return "UTC".to_string();
+    }
+    if let Ok(offset) = zone.to_fixed_offset() {
+        return format!("UTC{offset}");
+    }
+    let epoch = Timestamp::UNIX_EPOCH;
+    let offset = zone.to_offset(epoch);
+    match zone.following(epoch).next() {
+        Some(next) => format!("UTC{offset}@{}->{}", next.timestamp().as_second(), next.offset()),
+        None => format!("UTC{offset}"),
+    }
+}
+
 /// An explicit zone comes from the registry; host mode follows the operating system (including TZ).
 pub(crate) fn configured_zone(config: &Value) -> TimeZone {
     crate::settings::TIME_ZONE.text(config)
         .filter(|name| name != "host")
         .and_then(|name| TimeZone::get(&name).ok())
-        .unwrap_or_else(|| {
-            let host = TimeZone::system();
-            if host.is_unknown() { TimeZone::UTC } else { host }
-        })
+        .unwrap_or_else(system_zone_or_utc)
 }
 
 /// Formatting only: clamp externally supplied instants outside the civil calendar's representable range.
