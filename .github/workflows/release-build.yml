@@ -1,0 +1,147 @@
+name: release-build
+# Clean Windows release binary build on a green main commit; never signs or publishes releases.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag in vX.Y.Z form'
+        required: true
+        type: string
+      commit_sha:
+        description: 'Full 40-char main commit SHA with green checks.yml'
+        required: true
+        type: string
+      dry_run:
+        description: 'Non-publishable dry-run build (skips checks.yml and placeholder checks)'
+        required: false
+        default: false
+        type: boolean
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: release-build-${{ inputs.tag }}-${{ inputs.commit_sha }}
+  cancel-in-progress: false
+jobs:
+  build:
+    name: release-build (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: C:/
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
+      PUBLIC_TREE: C:/her-ci
+      CARGO_TARGET_DIR: C:/her-ci-target
+      STAGE_DIR: C:/her-ci-stage
+      HER_REQUIRE_UI_DIST: '1'
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_SHA: ${{ inputs.commit_sha }}
+      RELEASE_DRY_RUN: ${{ inputs.dry_run }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Use long-form Windows temporary directory
+        run: |
+          mkdir -p "${PUBLIC_TREE}-temp" "$STAGE_DIR"
+          echo "TEMP=${PUBLIC_TREE}-temp" >> "$GITHUB_ENV"
+          echo "TMP=${PUBLIC_TREE}-temp" >> "$GITHUB_ENV"
+      - name: Fetch exact main commit
+        run: |
+          if ! printf '%s' "$RELEASE_SHA" | grep -Eq '^[0-9a-fA-F]{40}$'; then
+            echo "::error::commit_sha must be a 40-char hex SHA"
+            exit 1
+          fi
+          git init "$PUBLIC_TREE"
+          git -C "$PUBLIC_TREE" remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git -C "$PUBLIC_TREE" fetch --no-tags origin main
+          if ! git -C "$PUBLIC_TREE" merge-base --is-ancestor "$RELEASE_SHA" FETCH_HEAD; then
+            echo "::error::commit_sha $RELEASE_SHA is not on origin/main"
+            exit 1
+          fi
+          git -C "$PUBLIC_TREE" checkout --detach "$RELEASE_SHA"
+          SHORT_SHA="${RELEASE_SHA:0:8}"
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+      - name: Validate release metadata and green checks.yml
+        run: |
+          cd "$PUBLIC_TREE"
+          DRY_FLAG=""
+          if [ "$RELEASE_DRY_RUN" = "true" ]; then
+            DRY_FLAG="--dry-run"
+          fi
+          python -I scripts/ci/verify-release-build.py validate-source --repo "$PUBLIC_TREE" --tag "$RELEASE_TAG" $DRY_FLAG
+          if [ "$RELEASE_DRY_RUN" = "true" ]; then
+            echo "CHECKS_URL=dry-run-skipped" >> "$GITHUB_ENV"
+          else
+            CHECKS_URL=$(python -I scripts/ci/verify-release-build.py verify-checks --repo-slug "$GITHUB_REPOSITORY" --sha "$RELEASE_SHA" --url-only)
+            echo "CHECKS_URL=$CHECKS_URL" >> "$GITHUB_ENV"
+          fi
+      - name: Toolchains
+        run: |
+          python "$PUBLIC_TREE/scripts/ci/install-node.py" "$RUNNER_TEMP/her-node"
+          echo "$RUNNER_TEMP/her-node/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/her-node" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/her-node/bin:$RUNNER_TEMP/her-node:$PATH"
+          node --version
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          python --version
+      - name: Build console UI (her-ui)
+        run: |
+          cd "$PUBLIC_TREE/her-ui"
+          npm ci
+          npm run build
+          test -s "$PUBLIC_TREE/her-ui/dist/index.html"
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.PUBLIC_TREE }}/her -> ../../her-ci-target
+          key: release-build-windows-2022
+          cache-on-failure: false
+      - name: Build release binaries
+        run: |
+          cd "$PUBLIC_TREE/her"
+          cargo build --release --locked --bins
+          for bin in her.exe her-cli.exe herupdate.exe; do
+            cp "$CARGO_TARGET_DIR/release/$bin" "$STAGE_DIR/$bin"
+          done
+      - name: Sanity check built binaries and write build manifest
+        run: |
+          LAYOUT_PROBE="$RUNNER_TEMP/layout-probe"
+          mkdir -p "$LAYOUT_PROBE"
+          "$STAGE_DIR/her-cli.exe" install-root layout --install-root "$LAYOUT_PROBE" >/dev/null
+          "$STAGE_DIR/her.exe" install-root layout --install-root "$LAYOUT_PROBE" >/dev/null
+          set +e
+          UPDATER_OUT=$("$STAGE_DIR/herupdate.exe" --help 2>&1)
+          UPDATER_CODE=$?
+          set -e
+          if [ "$UPDATER_CODE" -ne 2 ] || ! printf '%s' "$UPDATER_OUT" | grep -q '\[herupdate\] usage:'; then
+            echo "::error::herupdate.exe --help check failed (exit $UPDATER_CODE): $UPDATER_OUT"
+            exit 1
+          fi
+          DRY_FLAG=""
+          if [ "$RELEASE_DRY_RUN" = "true" ]; then
+            DRY_FLAG="--dry-run"
+          fi
+          python -I "$PUBLIC_TREE/scripts/ci/verify-release-build.py" write-manifest \
+            --out "$STAGE_DIR/build-manifest.json" \
+            --repo "$PUBLIC_TREE" \
+            --tag "$RELEASE_TAG" \
+            --sha "$RELEASE_SHA" \
+            --checks-url "$CHECKS_URL" \
+            --bin-dir "$STAGE_DIR" \
+            $DRY_FLAG
+      - name: Upload unsigned release build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: her-release-${{ inputs.tag }}-${{ env.SHORT_SHA }}
+          path: |
+            ${{ env.STAGE_DIR }}/her.exe
+            ${{ env.STAGE_DIR }}/her-cli.exe
+            ${{ env.STAGE_DIR }}/herupdate.exe
+            ${{ env.STAGE_DIR }}/build-manifest.json
+          retention-days: 7
+          if-no-files-found: error

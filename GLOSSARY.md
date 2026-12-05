@@ -71,6 +71,18 @@ The most recent release that passed the health check after becoming current; the
 **Trial (试运行)**:
 A new release running beside the current one, before it is made current, so its health can be judged.
 
+**Release manifest (发布清单)**:
+The signed `SHA256SUMS` file and its detached `SHA256SUMS.minisig` signature that bind a release tag, trust generation, active signing public keys, and the three bridge images.
+_Avoid_: signed release list, checksum bundle, four assets
+
+**Trust generation (信任代次)**:
+The monotonic integer inside a release manifest identifying the active pair of offline signing public keys; it stays unchanged while the key pair stays the same and increases only when a key is rotated.
+_Avoid_: key version, epoch, sequence number
+
+**Release go-ahead (发布批准)**:
+The owner's recorded approval in the vault for a specific staged release tag, commit, manifest hash, and smoke-check record; publishing refuses without a matching record.
+_Avoid_: sign-off, release ticket
+
 **Update policy (更新策略)**:
 The administrator's setting for bridge releases: off, notify (ask before installing) or auto. Dependencies always need approval.
 
