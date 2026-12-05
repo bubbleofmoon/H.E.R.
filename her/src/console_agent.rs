@@ -314,6 +314,7 @@ fn send_poke_inner(
     })();
     match outcome {
         Ok(()) => {
+            crate::group_mute::note_send_confirmed(context, &storage_key);
             let poke_text = if kind == "group" { format!("[拍一拍] 轻拍了 {target}") } else { "[拍一拍] 轻拍了你".to_string() };
             let recent_limit = crate::config::social_v2(cfg).context.recent_limit;
             let target_id = if target.is_empty() { id_s.to_string() } else { target.clone() };
@@ -764,10 +765,21 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
         if flavor == SendFlavor::Message {
             out["delays"] = json!(delays);
         }
-        if crate::group_mute::active(context, key).is_some() {
+        if crate::group_mute::active(context, key).is_some()
+            || report.first_error.as_deref().is_some_and(crate::onebot::is_mute_refusal)
+        {
             if let Err((_, text)) = mute_send_denial(context, cfg, key, token) {
+                out["muted"] = json!(true);
                 let earlier = out["error"].as_str().unwrap_or("").to_string();
-                out["error"] = json!(if sent == 0 { text } else { format!("{earlier}；{text}") });
+                out["error"] = json!(if sent == 0 {
+                    text
+                } else if report.stop.as_ref().is_some_and(|(s, _)| *s == 403)
+                    && (earlier.contains("muted until") || earlier.contains("muted end unknown"))
+                {
+                    earlier
+                } else {
+                    format!("{earlier}；{text}")
+                });
             }
         }
         return Ok((500, out));

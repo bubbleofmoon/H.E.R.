@@ -262,6 +262,9 @@ impl<'a> Recorded<'a> {
             Ok(data) => {
                 let id = message_id(data.get("message_id"));
                 let record_error = self.confirmed(idx, id, false).err();
+                if let Some(key) = &self.key {
+                    crate::group_mute::note_send_confirmed(self.context, key);
+                }
                 Settled {
                     state: ItemState::Confirmed {
                         message_id: id,
@@ -297,6 +300,9 @@ impl<'a> Recorded<'a> {
                         Some((found, recorded)) => {
                             if record_error.is_none() {
                                 record_error = recorded.err();
+                            }
+                            if let Some(key) = &self.key {
+                                crate::group_mute::note_send_confirmed(self.context, key);
                             }
                             ItemState::Confirmed {
                                 message_id: Some(found),
