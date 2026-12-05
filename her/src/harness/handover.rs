@@ -2,7 +2,7 @@
 //! (`docs/agents/prompts-modes.md` "Harness idle rotation") and the budget checkpoint of a session whose history no longer
 //! fits its route (`budget`). Both write a checkpoint (`Store::checkpoint`): a summary of the older rounds, asked of the
 //! digest's model port, and the newest whole rounds kept verbatim (within `HANDOVER_TOKENS` for a rotation, within
-//! `budget::recent` for a budget checkpoint). Later admissions replay the newest checkpoint's summary and only the rounds
+//! `budget::turn_recent` for a budget checkpoint). Later admissions replay the newest checkpoint's summary and only the rounds
 //! after it; canonical facts are never rewritten. The system instruction is never summarised and the current turn is
 //! never covered. A summary is made only of the model-view copy of the facts and is refused when it names a #142
 //! denied term the chat it summarises does not name.
@@ -62,7 +62,7 @@ impl Purpose {
 /// checkpoint. First the idle check: the session's last turn ended at `history.idle_from`, and once
 /// `rotation::due_at` for its last answered request (`store::last_call`) has passed, the session rotates. Then the
 /// budget check on the turn's start route: when the replayed history and the turn's first request are estimated over
-/// `budget::limit`, a budget checkpoint keeps `budget::recent` verbatim. With `harness.summaries` false, or after the
+/// `budget::turn_limit`, a budget checkpoint keeps `budget::turn_recent` verbatim. With `harness.summaries` false, or after the
 /// rotation's summary failed in this turn, a budget checkpoint keeps the earlier summary and leaves out the older
 /// rounds without a new one; a rotation without summaries does the same.
 #[allow(clippy::too_many_arguments)]
@@ -104,7 +104,7 @@ pub(super) async fn prepare(
             summarise &= summarised;
         }
     }
-    if size(&history, &current, request) > budget::limit(&cfg, &route) {
+    if size(&history, &current, request) > budget::turn_limit(&cfg, &route, request.limits) {
         checkpoint(
             context,
             store,
@@ -112,7 +112,7 @@ pub(super) async fn prepare(
             &cfg,
             &mut history,
             Purpose::Budget,
-            budget::recent(&cfg, &route),
+            budget::turn_recent(&cfg, &route, request.limits),
             summarise,
             memory_store,
             cancelled,
