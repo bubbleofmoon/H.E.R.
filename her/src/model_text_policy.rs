@@ -211,6 +211,7 @@ enum SplitRunKind {
     Han,
 }
 
+#[derive(Clone, Copy)]
 enum SplitPiece {
     Latin { start: usize, end: usize, single_letter: bool },
     Han { start: usize, end: usize },
@@ -251,27 +252,172 @@ struct MatchText {
     text: String,
     source_spans: Option<Vec<Range<usize>>>,
     format_edges: Vec<usize>,
-    unit_ids: Option<Vec<u32>>,
+    same_unit_bits: Option<Vec<u64>>,
+    prev_unit_id: u32,
+    #[cfg(test)]
+    tracked_bytes: usize,
 }
 
-impl MatchText {
-    fn new(capacity: usize, track_spans: bool, track_units: bool) -> Self {
+#[cfg(test)]
+mod peak_meter {
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct State {
+        active: bool,
+        current: usize,
+        peak: usize,
+    }
+
+    thread_local! {
+        static METER: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(super) fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        METER.with(|m| {
+            let mut s = m.borrow_mut();
+            *s = State { active: true, current: 0, peak: 0 };
+        });
+        let out = f();
+        let peak = METER.with(|m| {
+            let mut s = m.borrow_mut();
+            let peak = s.peak;
+            s.active = false;
+            peak
+        });
+        (out, peak)
+    }
+
+    pub(super) fn alloc(bytes: usize) {
+        METER.with(|m| {
+            let mut s = m.borrow_mut();
+            if s.active {
+                s.current = s.current.saturating_add(bytes);
+                s.peak = s.peak.max(s.current);
+            }
+        });
+    }
+
+    pub(super) fn free(bytes: usize) {
+        METER.with(|m| {
+            let mut s = m.borrow_mut();
+            if s.active {
+                s.current = s.current.saturating_sub(bytes);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+impl Drop for MatchText {
+    fn drop(&mut self) {
+        peak_meter::free(self.tracked_bytes);
+    }
+}
+
+struct PieceStream<'a> {
+    match_text: &'a MatchText,
+    pos: usize,
+    edge_idx: usize,
+    buf: [Option<SplitPiece>; 3],
+    len: usize,
+}
+
+impl<'a> PieceStream<'a> {
+    fn new(match_text: &'a MatchText) -> Self {
         Self {
-            text: String::with_capacity(capacity),
-            source_spans: track_spans.then(|| Vec::with_capacity(capacity)),
-            format_edges: Vec::new(),
-            unit_ids: track_units.then(|| Vec::with_capacity(capacity)),
+            match_text,
+            pos: 0,
+            edge_idx: 0,
+            buf: [None, None, None],
+            len: 0,
         }
     }
 
+    fn fill(&mut self, want: usize) {
+        while self.len < want {
+            let Some(piece) = self.match_text.next_piece(&mut self.pos, &mut self.edge_idx) else {
+                break;
+            };
+            self.buf[self.len] = Some(piece);
+            self.len += 1;
+        }
+    }
+
+    fn peek(&mut self, idx: usize) -> Option<SplitPiece> {
+        self.fill(idx + 1);
+        if idx < self.len { self.buf[idx] } else { None }
+    }
+
+    fn advance(&mut self, count: usize) {
+        for _ in 0..count {
+            if self.len == 0 {
+                break;
+            }
+            self.buf[0] = self.buf[1];
+            self.buf[1] = self.buf[2];
+            self.buf[2] = None;
+            self.len -= 1;
+        }
+    }
+}
+
+impl MatchText {
+    fn new(capacity: usize, track_spans: bool, _track_units: bool) -> Self {
+        let m = Self {
+            text: String::with_capacity(capacity),
+            source_spans: track_spans.then(|| Vec::with_capacity(capacity)),
+            format_edges: Vec::new(),
+            same_unit_bits: None,
+            prev_unit_id: 0,
+            #[cfg(test)]
+            tracked_bytes: 0,
+        };
+        #[cfg(test)]
+        let mut m = m;
+        #[cfg(test)]
+        m.sync_meter();
+        m
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        self.text.capacity()
+            + self.source_spans.as_ref().map_or(0, |v| v.capacity() * std::mem::size_of::<Range<usize>>())
+            + self.format_edges.capacity() * std::mem::size_of::<usize>()
+            + self.same_unit_bits.as_ref().map_or(0, |v| v.capacity() * std::mem::size_of::<u64>())
+    }
+
+    #[cfg(test)]
+    fn sync_meter(&mut self) {
+        let now = self.heap_bytes();
+        if now > self.tracked_bytes {
+            peak_meter::alloc(now - self.tracked_bytes);
+        } else if now < self.tracked_bytes {
+            peak_meter::free(self.tracked_bytes - now);
+        }
+        self.tracked_bytes = now;
+    }
+
     fn push(&mut self, c: char, source: &Range<usize>, unit_id: u32) {
+        let pos = self.text.len();
         let len = c.len_utf8();
         self.text.push(c);
         if let Some(spans) = &mut self.source_spans {
             spans.extend(std::iter::repeat_n(source.clone(), len));
         }
-        if let Some(units) = &mut self.unit_ids {
-            units.extend(std::iter::repeat_n(unit_id, len));
+        if unit_id != 0 {
+            if unit_id == self.prev_unit_id {
+                let need_words = (pos + len).div_ceil(64);
+                let bits = self.same_unit_bits.get_or_insert_with(|| vec![0u64; need_words]);
+                if bits.len() < need_words {
+                    bits.resize(need_words, 0);
+                }
+                for byte_idx in pos..pos + len {
+                    bits[byte_idx / 64] |= 1u64 << (byte_idx % 64);
+                }
+            }
+            self.prev_unit_id = unit_id;
         }
     }
 
@@ -280,9 +426,6 @@ impl MatchText {
         self.text.push_str(&src.text[start..end]);
         if let (Some(dst_spans), Some(src_spans)) = (&mut self.source_spans, &src.source_spans) {
             dst_spans.extend_from_slice(&src_spans[start..end]);
-        }
-        if let (Some(dst_units), Some(src_units)) = (&mut self.unit_ids, &src.unit_ids) {
-            dst_units.extend_from_slice(&src_units[start..end]);
         }
         let lo = src.format_edges.partition_point(|&e| e < start);
         let hi = src.format_edges.partition_point(|&e| e < end);
@@ -306,104 +449,122 @@ impl MatchText {
         self.format_edges.get(idx).is_some_and(|&e| e < end)
     }
 
-    fn split_pieces(&self) -> Vec<SplitPiece> {
-        let mut pieces = Vec::new();
-        let mut pos = 0;
-        while let Some(ch) = self.text[pos..].chars().next() {
-            if ch.is_ascii_alphanumeric() {
-                let mut end = pos + ch.len_utf8();
-                while let Some(next) = self.text[end..].chars().next() {
-                    if !next.is_ascii_alphanumeric() || self.format_edges.binary_search(&end).is_ok() {
-                        break;
-                    }
-                    end += next.len_utf8();
-                }
-                let all_alpha = self.text[pos..end].chars().all(|c| c.is_ascii_alphabetic());
-                let single_unit = self.unit_ids.as_ref().map_or(end - pos == 1, |units| {
-                    units[pos..end].iter().all(|&id| id == units[pos])
-                });
-                pieces.push(SplitPiece::Latin {
-                    start: pos,
-                    end,
-                    single_letter: all_alpha && single_unit,
-                });
-                pos = end;
-            } else if is_han(ch) {
-                let end = pos + ch.len_utf8();
-                pieces.push(SplitPiece::Han { start: pos, end });
-                pos = end;
-            } else if is_latin_split_separator(ch) {
-                let mut end = pos + ch.len_utf8();
-                let mut han_ok = is_han_split_separator(ch);
-                while let Some(next) = self.text[end..].chars().next() {
-                    if !is_latin_split_separator(next) {
-                        break;
-                    }
-                    han_ok &= is_han_split_separator(next);
-                    end += next.len_utf8();
-                }
-                pieces.push(SplitPiece::Sep { start: pos, end, han_ok });
-                pos = end;
-            } else {
-                let end = pos + ch.len_utf8();
-                pieces.push(SplitPiece::Other { start: pos, end });
-                pos = end;
-            }
+    fn is_single_unit_run(&self, start: usize, end: usize) -> bool {
+        if end - start <= 1 {
+            return true;
         }
-        pieces
-    }
-
-    fn collapse_run(
-        &self,
-        pieces: &[SplitPiece],
-        index: &mut usize,
-        kind: SplitRunKind,
-        out: &mut MatchText,
-    ) -> bool {
-        let Some((first_s, first_e)) = pieces[*index].token_bounds(kind) else {
+        let Some(bits) = &self.same_unit_bits else {
             return false;
         };
-        if *index + 2 >= pieces.len()
-            || pieces[*index + 1].sep_bounds(kind).is_none()
-            || pieces[*index + 2].token_bounds(kind).is_none()
-        {
-            return false;
-        }
-        out.push_slice_from(self, first_s, first_e, false);
-        while *index + 2 < pieces.len() {
-            let (Some((sep_s, sep_e)), Some((next_s, next_e))) = (
-                pieces[*index + 1].sep_bounds(kind),
-                pieces[*index + 2].token_bounds(kind),
-            ) else {
-                break;
+        (start + 1..end).all(|b| bits.get(b / 64).is_some_and(|word| (word >> (b % 64)) & 1 != 0))
+    }
+
+    fn next_piece(&self, pos: &mut usize, edge_idx: &mut usize) -> Option<SplitPiece> {
+        let ch = self.text[*pos..].chars().next()?;
+        if ch.is_ascii_alphanumeric() {
+            let mut end = *pos + ch.len_utf8();
+            while let Some(next) = self.text[end..].chars().next() {
+                while self.format_edges.get(*edge_idx).is_some_and(|&e| e < end) {
+                    *edge_idx += 1;
+                }
+                if !next.is_ascii_alphanumeric() || self.format_edges.get(*edge_idx) == Some(&end) {
+                    break;
+                }
+                end += next.len_utf8();
+            }
+            let all_alpha = self.text[*pos..end].chars().all(|c| c.is_ascii_alphabetic());
+            let single_unit = self.is_single_unit_run(*pos, end);
+            let piece = SplitPiece::Latin {
+                start: *pos,
+                end,
+                single_letter: all_alpha && single_unit,
             };
-            let sep_edge = self.has_format_edge_in(sep_s, sep_e);
-            out.push_slice_from(self, next_s, next_e, sep_edge);
-            *index += 2;
+            *pos = end;
+            Some(piece)
+        } else if is_han(ch) {
+            let end = *pos + ch.len_utf8();
+            let piece = SplitPiece::Han { start: *pos, end };
+            *pos = end;
+            Some(piece)
+        } else if is_latin_split_separator(ch) {
+            let mut end = *pos + ch.len_utf8();
+            let mut han_ok = is_han_split_separator(ch);
+            while let Some(next) = self.text[end..].chars().next() {
+                if !is_latin_split_separator(next) {
+                    break;
+                }
+                han_ok &= is_han_split_separator(next);
+                end += next.len_utf8();
+            }
+            let piece = SplitPiece::Sep { start: *pos, end, han_ok };
+            *pos = end;
+            Some(piece)
+        } else {
+            let end = *pos + ch.len_utf8();
+            let piece = SplitPiece::Other { start: *pos, end };
+            *pos = end;
+            Some(piece)
         }
-        *index += 1;
-        true
     }
 
     /// Collapse runs of >= 2 standalone single-letter Latin tokens separated by `is_latin_split_separator`,
     /// and `is_han_split_separator` runs between Han characters, preserving `source_spans` and `format_edges`.
     fn collapse_splits(&self) -> Option<Self> {
-        let pieces = self.split_pieces();
-        let mut out = MatchText::new(self.text.len(), self.source_spans.is_some(), false);
-        let mut changed = false;
-        let mut i = 0;
-        while i < pieces.len() {
-            if self.collapse_run(&pieces, &mut i, SplitRunKind::Latin, &mut out)
-                || self.collapse_run(&pieces, &mut i, SplitRunKind::Han, &mut out)
+        let mut stream = PieceStream::new(self);
+        let mut out: Option<MatchText> = None;
+
+        while let Some(p0) = stream.peek(0) {
+            let kind = if p0.token_bounds(SplitRunKind::Latin).is_some()
+                && stream.peek(1).and_then(|p| p.sep_bounds(SplitRunKind::Latin)).is_some()
+                && stream.peek(2).and_then(|p| p.token_bounds(SplitRunKind::Latin)).is_some()
             {
-                changed = true;
+                Some(SplitRunKind::Latin)
+            } else if p0.token_bounds(SplitRunKind::Han).is_some()
+                && stream.peek(1).and_then(|p| p.sep_bounds(SplitRunKind::Han)).is_some()
+                && stream.peek(2).and_then(|p| p.token_bounds(SplitRunKind::Han)).is_some()
+            {
+                Some(SplitRunKind::Han)
             } else {
-                let (start, end) = pieces[i].bounds();
-                out.push_slice_from(self, start, end, false);
-                i += 1;
+                None
+            };
+
+            if let Some(kind) = kind {
+                let Some((first_s, first_e)) = p0.token_bounds(kind) else {
+                    stream.advance(1);
+                    continue;
+                };
+                let out_ref = out.get_or_insert_with(|| {
+                    let mut m = MatchText::new(self.text.len(), self.source_spans.is_some(), false);
+                    if first_s > 0 {
+                        m.push_slice_from(self, 0, first_s, false);
+                    }
+                    m
+                });
+                out_ref.push_slice_from(self, first_s, first_e, false);
+                stream.advance(1);
+                while let (Some(sep), Some(tok)) = (stream.peek(0), stream.peek(1)) {
+                    let (Some((sep_s, sep_e)), Some((next_s, next_e))) =
+                        (sep.sep_bounds(kind), tok.token_bounds(kind))
+                    else {
+                        break;
+                    };
+                    let sep_edge = self.has_format_edge_in(sep_s, sep_e);
+                    out_ref.push_slice_from(self, next_s, next_e, sep_edge);
+                    stream.advance(2);
+                }
+            } else {
+                if let Some(out_ref) = &mut out {
+                    let (start, end) = p0.bounds();
+                    out_ref.push_slice_from(self, start, end, false);
+                }
+                stream.advance(1);
             }
         }
-        changed.then_some(out)
+        #[cfg(test)]
+        if let Some(out_ref) = &mut out {
+            out_ref.sync_meter();
+        }
+        out
     }
 
     fn matches(
@@ -433,125 +594,270 @@ impl MatchText {
     }
 }
 
-fn build_match_texts(text: &str, mode: Mode, track_spans: bool) -> (Option<MatchText>, MatchText) {
+fn next_unit(next_unit_id: &mut u32) -> u32 {
+    let uid = *next_unit_id;
+    *next_unit_id = next_unit_id.wrapping_add(1).max(1);
+    uid
+}
+
+fn ascii_lower_skeleton() -> &'static Vec<String> {
+    static TABLE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut buf = [0u8; 4];
+        (0u8..128)
+            .map(|b| {
+                let l = (b as char).to_ascii_lowercase();
+                let s = l.encode_utf8(&mut buf);
+                unicode_security::skeleton(s).collect()
+            })
+            .collect()
+    })
+}
+
+fn ascii_skeleton_lower() -> &'static Vec<String> {
+    static TABLE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut buf = [0u8; 4];
+        (0u8..128)
+            .map(|b| {
+                let c = b as char;
+                let s = c.encode_utf8(&mut buf);
+                unicode_security::skeleton(s).flat_map(char::to_lowercase).collect()
+            })
+            .collect()
+    })
+}
+
+fn build_lower_match_text(text: &str, mode: Mode, track_spans: bool) -> (MatchText, bool) {
     let track_units = mode != Mode::Written;
-    let mut upper = matches!(mode, Mode::Nfkc | Mode::Written)
-        .then(|| MatchText::new(text.len(), track_spans, track_units));
     let mut lower = MatchText::new(text.len(), track_spans, track_units);
+    let mut needs_upper_for_ai = false;
     let mut format_run = false;
     let mut next_unit_id: u32 = 1;
     let mut buf = [0u8; 4];
+    let lower_skel_ascii = (mode == Mode::LowerSkeleton).then(ascii_lower_skeleton);
+    let skel_lower_ascii = (mode == Mode::Skeleton).then(ascii_skeleton_lower);
 
     for (start, c) in text.char_indices() {
         let source = start..start + c.len_utf8();
-        if mode == Mode::Written {
-            if let Some(upper) = &mut upper {
-                upper.push(c, &source, 0);
-            }
-            for l in c.to_lowercase() {
-                lower.push(l, &source, 0);
-            }
-            continue;
-        }
         if is_invisible_format(c) {
             format_run = true;
             continue;
         }
         if std::mem::take(&mut format_run) {
-            if let Some(upper) = &mut upper {
-                upper.format_edges.push(upper.text.len());
-            }
             lower.format_edges.push(lower.text.len());
         }
         match mode {
+            Mode::Written => {
+                if c.is_ascii() {
+                    lower.push(c.to_ascii_lowercase(), &source, 0);
+                } else {
+                    for l in c.to_lowercase() {
+                        lower.push(l, &source, 0);
+                    }
+                }
+            }
             Mode::Nfkc => {
-                for nc in c.nfkc() {
-                    let uid = next_unit_id;
-                    next_unit_id = next_unit_id.wrapping_add(1);
-                    if let Some(upper) = &mut upper {
-                        for u in nc.to_uppercase() {
-                            upper.push(u, &source, uid);
+                if c.is_ascii() {
+                    let uid = next_unit(&mut next_unit_id);
+                    lower.push(c.to_ascii_lowercase(), &source, uid);
+                } else {
+                    for nc in c.nfkc() {
+                        let uid = next_unit(&mut next_unit_id);
+                        if !nc.is_ascii()
+                            && (nc.to_uppercase().any(|u| u.is_ascii_alphabetic())
+                                || nc.to_lowercase().any(|l| l.is_ascii_alphabetic()))
+                        {
+                            needs_upper_for_ai = true;
                         }
-                    }
-                    for l in nc.to_lowercase() {
-                        lower.push(l, &source, uid);
-                    }
-                }
-            }
-            Mode::LowerSkeleton => {
-                for nc in c.nfkc() {
-                    for l in nc.to_lowercase() {
-                        let uid = next_unit_id;
-                        next_unit_id = next_unit_id.wrapping_add(1);
-                        let s = l.encode_utf8(&mut buf);
-                        for sc in unicode_security::skeleton(s) {
-                            lower.push(sc, &source, uid);
-                        }
-                    }
-                }
-            }
-            Mode::Skeleton => {
-                for nc in c.nfkc() {
-                    let uid = next_unit_id;
-                    next_unit_id = next_unit_id.wrapping_add(1);
-                    let s = nc.encode_utf8(&mut buf);
-                    for sc in unicode_security::skeleton(s) {
-                        for l in sc.to_lowercase() {
+                        for l in nc.to_lowercase() {
                             lower.push(l, &source, uid);
                         }
                     }
                 }
             }
-            Mode::Written => unreachable!(),
+            Mode::LowerSkeleton => {
+                if let (true, Some(table)) = (c.is_ascii(), lower_skel_ascii) {
+                    let uid = next_unit(&mut next_unit_id);
+                    for sc in table[c as usize].chars() {
+                        lower.push(sc, &source, uid);
+                    }
+                } else {
+                    for nc in c.nfkc() {
+                        for l in nc.to_lowercase() {
+                            let uid = next_unit(&mut next_unit_id);
+                            let s = l.encode_utf8(&mut buf);
+                            for sc in unicode_security::skeleton(s) {
+                                lower.push(sc, &source, uid);
+                            }
+                        }
+                    }
+                }
+            }
+            Mode::Skeleton => {
+                if let (true, Some(table)) = (c.is_ascii(), skel_lower_ascii) {
+                    let uid = next_unit(&mut next_unit_id);
+                    for sc in table[c as usize].chars() {
+                        lower.push(sc, &source, uid);
+                    }
+                } else {
+                    for nc in c.nfkc() {
+                        let uid = next_unit(&mut next_unit_id);
+                        let s = nc.encode_utf8(&mut buf);
+                        for sc in unicode_security::skeleton(s) {
+                            for l in sc.to_lowercase() {
+                                lower.push(l, &source, uid);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    (upper, lower)
+    #[cfg(test)]
+    lower.sync_meter();
+    (lower, needs_upper_for_ai)
+}
+
+fn build_nfkc_upper_match_text(text: &str, track_spans: bool) -> MatchText {
+    let mut upper = MatchText::new(text.len(), track_spans, true);
+    let mut format_run = false;
+    let mut next_unit_id: u32 = 1;
+
+    for (start, c) in text.char_indices() {
+        let source = start..start + c.len_utf8();
+        if is_invisible_format(c) {
+            format_run = true;
+            continue;
+        }
+        if std::mem::take(&mut format_run) {
+            upper.format_edges.push(upper.text.len());
+        }
+        if c.is_ascii() {
+            let uid = next_unit(&mut next_unit_id);
+            upper.push(c.to_ascii_uppercase(), &source, uid);
+        } else {
+            for nc in c.nfkc() {
+                let uid = next_unit(&mut next_unit_id);
+                for u in nc.to_uppercase() {
+                    upper.push(u, &source, uid);
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    upper.sync_meter();
+    upper
+}
+
+/// Scan `text` as written (ignoring invisible format characters while treating format runs as word-boundary edges)
+/// for literal `"AI"` without allocating a copy of the whole input.
+fn visit_written_ai(text: &str, visit: &mut impl FnMut(&'static str, Range<usize>) -> bool) {
+    if !text.contains('A') || !text.contains('I') {
+        return;
+    }
+    for (a_start, _) in text.match_indices('A') {
+        let mut left_edge = false;
+        let mut left_char = None;
+        for c in text[..a_start].chars().rev() {
+            if is_invisible_format(c) {
+                left_edge = true;
+            } else {
+                left_char = Some(c);
+                break;
+            }
+        }
+        if left_char.is_some_and(|c| c.is_ascii_alphabetic()) && !left_edge {
+            continue;
+        }
+        let mut after = text[a_start + 1..].char_indices();
+        let i_end = loop {
+            match after.next() {
+                Some((rel, 'I')) => break Some(a_start + 1 + rel + 1),
+                Some((_, c)) if is_invisible_format(c) => continue,
+                _ => break None,
+            }
+        };
+        let Some(i_end) = i_end else {
+            continue;
+        };
+        let mut right_edge = false;
+        let mut right_char = None;
+        for c in text[i_end..].chars() {
+            if is_invisible_format(c) {
+                right_edge = true;
+            } else {
+                right_char = Some(c);
+                break;
+            }
+        }
+        if right_char.is_some_and(|c| c.is_ascii_alphabetic()) && !right_edge {
+            continue;
+        }
+        if visit("AI", a_start..i_end) {
+            break;
+        }
+    }
 }
 
 fn visit_denied_terms(
     text: &str,
-    track_spans: bool,
+    _track_spans: bool,
     include_ai_phrases: bool,
     mut visit: impl FnMut(&'static str, Range<usize>) -> bool,
 ) {
+    let track_spans = _track_spans;
     let phrases: &[&str] = if include_ai_phrases {
         &DENIED_PHRASES
     } else {
         &DENIED_PROVIDER_PHRASES
     };
     for mode in [Mode::Nfkc, Mode::LowerSkeleton, Mode::Skeleton, Mode::Written] {
-        let (upper, lower) = build_match_texts(text, mode, track_spans);
-        let check = |upper: Option<&MatchText>, lower: &MatchText, visit: &mut _| {
-            for word in DENIED_WORDS {
-                lower.matches(word, word, Some(|c| c.is_ascii_alphanumeric()), visit);
+        let (lower, needs_upper_for_ai) = build_lower_match_text(text, mode, track_spans);
+        let upper = (mode == Mode::Nfkc && include_ai_phrases && needs_upper_for_ai)
+            .then(|| build_nfkc_upper_match_text(text, track_spans));
+
+        let check_pass = |upper: Option<&MatchText>, lower: Option<&MatchText>, visit: &mut _| {
+            if let Some(lower) = lower {
+                for word in DENIED_WORDS {
+                    lower.matches(word, word, Some(|c| c.is_ascii_alphanumeric()), visit);
+                }
             }
             if include_ai_phrases {
                 match mode {
-                    Mode::Nfkc | Mode::Written => {
+                    Mode::Nfkc => {
                         if let Some(upper) = upper {
                             upper.matches("AI", "AI", Some(|c| c.is_ascii_alphabetic()), visit);
+                        } else if !needs_upper_for_ai {
+                            if let Some(lower) = lower {
+                                lower.matches("ai", "AI", Some(|c| c.is_ascii_alphabetic()), visit);
+                            }
                         }
                     }
+                    Mode::Written => visit_written_ai(text, visit),
                     Mode::LowerSkeleton => {
-                        lower.matches("ai", "AI", Some(|c| c.is_ascii_alphabetic()), visit);
+                        if let Some(lower) = lower {
+                            lower.matches("ai", "AI", Some(|c| c.is_ascii_alphabetic()), visit);
+                        }
                     }
                     Mode::Skeleton => {}
                 }
             }
-            for phrase in phrases {
-                lower.matches(phrase, phrase, None, visit);
+            if let Some(lower) = lower {
+                for phrase in phrases {
+                    lower.matches(phrase, phrase, None, visit);
+                }
             }
         };
-        check(upper.as_ref(), &lower, &mut visit);
+
+        check_pass(upper.as_ref(), Some(&lower), &mut visit);
         if mode != Mode::Written {
             let collapsed_upper = upper.as_ref().and_then(MatchText::collapse_splits);
+            drop(upper);
             let collapsed_lower = lower.collapse_splits();
+            drop(lower);
             if collapsed_upper.is_some() || collapsed_lower.is_some() {
-                check(
-                    collapsed_upper.as_ref().or(upper.as_ref()),
-                    collapsed_lower.as_ref().unwrap_or(&lower),
-                    &mut visit,
-                );
+                check_pass(collapsed_upper.as_ref(), collapsed_lower.as_ref(), &mut visit);
             }
         }
     }
@@ -684,5 +990,51 @@ mod tests {
             "【已隐藏】",
             "d.e.e.p.s.e.e.k"
         ));
+    }
+
+    #[test]
+    fn t260_denied_term_policy_catches_zero_width_splits_next_to_compatibility_folded_chars() {
+        assert_eq!(denied_terms("ｘD\u{200b}SH"), vec!["dsh".to_string()]);
+        assert_eq!(denied_terms("ｘd\u{200b}sh"), vec!["dsh".to_string()]);
+        assert_eq!(denied_terms("D\u{200b}SHｘ"), vec!["dsh".to_string()]);
+        assert_eq!(denied_terms("ﬀA\u{200b}I"), vec!["AI".to_string()]);
+        assert_eq!(denied_terms("A\u{200b}Iﬀ"), vec!["AI".to_string()]);
+        assert_eq!(denied_terms("ｘA\u{200b}I"), vec!["AI".to_string()]);
+        assert_eq!(denied_terms("ß\u{200b}AI"), vec!["AI".to_string()]);
+        assert_eq!(denied_terms("ßA\u{200b}I"), vec!["AI".to_string()]);
+        assert_eq!(super::denied_provider_terms("ｘD\u{200b}SH"), vec!["dsh".to_string()]);
+        assert!(super::replacement_adds_denied_term("ｘ", "1", "【已隐藏】", "D\u{200b}SH"));
+        for clean in ["ｘD\u{200b}SHy", "ﬀA\u{200b}Iy", "x\u{200b}DSHy", "ßA\u{200b}Iy"] {
+            assert!(denied_terms(clean).is_empty(), "{clean:?}: {:?}", denied_terms(clean));
+        }
+    }
+
+    #[test]
+    fn t260_denied_term_policy_16_mib_boundary_bounds_peak_allocation() {
+        const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
+        for (label, unit) in [("lower-split", "a "), ("mixed-split", "A b ")] {
+            let mut clean = unit.repeat(SIXTEEN_MIB / unit.len());
+            assert_eq!(clean.len(), SIXTEEN_MIB);
+
+            let (clean_terms, clean_peak) = super::peak_meter::measure(|| denied_terms(&clean));
+            assert!(clean_terms.is_empty(), "clean 16 MiB ({label}) must stay clean: {clean_terms:?}");
+            assert!(
+                clean_peak <= SIXTEEN_MIB * 3,
+                "peak MatchText buffer allocation on 16 MiB ({label}) was {clean_peak} bytes (limit {} bytes)",
+                SIXTEEN_MIB * 3
+            );
+
+            let tail = " d\u{200b}sh";
+            clean.truncate(SIXTEEN_MIB - tail.len());
+            clean.push_str(tail);
+            assert_eq!(clean.len(), SIXTEEN_MIB);
+            let (dirty_terms, dirty_peak) = super::peak_meter::measure(|| denied_terms(&clean));
+            assert_eq!(dirty_terms, vec!["dsh".to_string()], "{label}");
+            assert!(
+                dirty_peak <= SIXTEEN_MIB * 3,
+                "peak MatchText buffer allocation on 16 MiB dirty ({label}) was {dirty_peak} bytes (limit {} bytes)",
+                SIXTEEN_MIB * 3
+            );
+        }
     }
 }

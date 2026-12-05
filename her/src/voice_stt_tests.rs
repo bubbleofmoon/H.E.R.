@@ -497,16 +497,16 @@ fn helper_failures_are_classified_and_bounded_by_the_deadline() {
     let fetcher = FakeFetcher::new();
     fetcher.insert(url, silk(10));
     let slow_transport = Arc::new(MemoryTransport::new(vec![Step::Stream(ScriptedStreamConfig {
-        write_plan: vec![Ok(4); 8],
+        write_plan: vec![Ok(4); 25],
         read_plan: VecDeque::new(),
         delay_per_read: Duration::ZERO,
         delay_per_write: Duration::from_millis(100),
     })]));
     let helper = HttpTranscriber::with_transport("http://127.0.0.1:9000", slow_transport).unwrap();
-    let limits = Limits { max_bytes: 64 << 20, max_seconds: 60 };
+    let limits = Limits { max_bytes: 1 << 20, max_seconds: 60 };
     let vt = VoiceTranscriber::new(context.clone(), journal);
     let permit = vt.claim_running().expect("the slot is free");
-    let deadline = Instant::now() + Duration::from_millis(600);
+    let deadline = Instant::now() + Duration::from_millis(1500);
     let slow = {
         let _permit = permit;
         transcribe_record(&context, &*fetcher, url, limits, &helper, deadline)
@@ -1390,4 +1390,145 @@ async fn for_message_bounds_cache_write_within_timeout_plus_grace_and_returns_tr
         .await
         .expect("Journal background task must drop its handle before directory removal");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn t260_concurrent_ok_and_empty_settle_overlapping_outage_notice_never_drop_recovery_notice() {
+    type DownHook = Box<dyn FnOnce() + Send>;
+    struct HookedNotifier {
+        admit_down: bool,
+        told: Mutex<Vec<(String, String)>>,
+        on_down: Mutex<Option<DownHook>>,
+    }
+    impl OutageNotifier for HookedNotifier {
+        fn notify(&self, _context: &RuntimeContext, _cfg: &Value, text: &str, key: &str) -> bool {
+            let admitted = if key == DOWN_KEY { self.admit_down } else { true };
+            if admitted {
+                self.told.lock().unwrap().push((key.to_string(), text.to_string()));
+            }
+            if key == DOWN_KEY {
+                if let Some(hook) = self.on_down.lock().unwrap().take() {
+                    std::thread::spawn(hook).join().unwrap();
+                }
+            }
+            admitted
+        }
+    }
+
+    for (label_suffix, overlap_outcome) in [("ok", Ok(())), ("empty", Err(Failure::Empty))] {
+        let (root, context, journal) = runtime(&format!("t260-overlap-{label_suffix}"), Value::Null);
+        let cfg = json!({});
+        let notifier = Arc::new(HookedNotifier {
+            admit_down: true,
+            told: Mutex::new(Vec::new()),
+            on_down: Mutex::new(None),
+        });
+        let vt = Arc::new(
+            VoiceTranscriber::new(context.clone(), journal)
+                .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>),
+        );
+        let vt_overlap = Arc::clone(&vt);
+        let cfg_overlap = cfg.clone();
+        *notifier.on_down.lock().unwrap() = Some(Box::new(move || {
+            vt_overlap.settle_outcome(&cfg_overlap, overlap_outcome);
+        }));
+
+        vt.settle_outcome(&cfg, Err(Failure::Unreachable));
+        let told = notifier.told.lock().unwrap().clone();
+        let recovered = records(&context, "voice-transcription-recovered");
+        drop(vt);
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            told.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec![DOWN_KEY, UP_KEY],
+            "overlapping {label_suffix} settle during outage notice must still send recovery notice: {told:?}"
+        );
+        assert_eq!(recovered.len(), 1);
+    }
+
+    // When the outage notice was refused (rate-limited), an overlapping Ok must NOT send recovery.
+    let (root, context, journal) = runtime("t260-overlap-refused", Value::Null);
+    let cfg = json!({});
+    let notifier = Arc::new(HookedNotifier {
+        admit_down: false,
+        told: Mutex::new(Vec::new()),
+        on_down: Mutex::new(None),
+    });
+    let vt = Arc::new(
+        VoiceTranscriber::new(context.clone(), journal)
+            .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>),
+    );
+    let vt_overlap = Arc::clone(&vt);
+    let cfg_overlap = cfg.clone();
+    *notifier.on_down.lock().unwrap() = Some(Box::new(move || {
+        vt_overlap.settle_outcome(&cfg_overlap, Ok(()));
+    }));
+    vt.settle_outcome(&cfg, Err(Failure::Unreachable));
+    let told = notifier.told.lock().unwrap().clone();
+    drop(vt);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(told.is_empty(), "refused outage notice must not trigger recovery: {told:?}");
+
+    // NotConfigured in for_message must honor cooldown on immediate subsequent messages.
+    let (root, context, journal) = runtime("t260-not-configured-cool", json!({"conversations": ["group:777099"]}));
+    let cfg = context.load_config().unwrap();
+    let url = "https://voice.fixture.test/t260-not-configured";
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(4));
+    let notifier = FakeNotifier::new();
+    let vt = VoiceTranscriber::new(context.clone(), journal)
+        .with_fetcher(fetcher)
+        .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>);
+    let first = vt.for_message(&cfg, "group:777099", "group:777099|message:1", &record_message(url)).await;
+    let second = vt.for_message(&cfg, "group:777099", "group:777099|message:2", &record_message(url)).await;
+    let stt_records = records(&context, "voice-transcription");
+    drop(vt);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!((first, second), (None, None));
+    assert_eq!(stt_records.len(), 2);
+    assert_eq!(stt_records[0]["outcome"], "failed");
+    assert_eq!(stt_records[1]["outcome"], "skipped");
+    assert_eq!(stt_records[1]["reason"], Failure::Cooling.reason());
+
+    // Async `for_message` failure overlapping an `Ok` settlement during `notify(DOWN_KEY)` still emits recovery.
+    let (root, context, journal) = runtime(
+        "t260-for-message-overlap",
+        json!({"conversations": ["group:777098"], "helper": "http://127.0.0.1:9000"}),
+    );
+    let cfg = context.load_config().unwrap();
+    let url = "https://voice.fixture.test/t260-for-message-overlap";
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url, silk(4));
+    let notifier = Arc::new(HookedNotifier {
+        admit_down: true,
+        told: Mutex::new(Vec::new()),
+        on_down: Mutex::new(None),
+    });
+    let vt = Arc::new(
+        VoiceTranscriber::new(context.clone(), journal)
+            .with_fetcher(fetcher)
+            .with_transcriber(Arc::new(FakeTranscriber {
+                answer: Mutex::new(Err(Failure::Unreachable)),
+                calls: AtomicUsize::new(0),
+            }))
+            .with_notifier(Arc::clone(&notifier) as Arc<dyn OutageNotifier>),
+    );
+    let vt_overlap = Arc::clone(&vt);
+    let cfg_overlap = cfg.clone();
+    *notifier.on_down.lock().unwrap() = Some(Box::new(move || {
+        vt_overlap.settle_outcome(&cfg_overlap, Ok(()));
+    }));
+    let got = vt
+        .for_message(&cfg, "group:777098", "group:777098|message:1", &record_message(url))
+        .await;
+    let told = notifier.told.lock().unwrap().clone();
+    drop(vt);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(got, None);
+    assert_eq!(
+        told.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        vec![DOWN_KEY, UP_KEY],
+        "for_message overlapping Ok settle must not drop recovery notice: {told:?}"
+    );
 }
