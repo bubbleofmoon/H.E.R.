@@ -597,8 +597,13 @@ fn legacy_search(reader: &Reader<'_>, query: &str, limit: usize) -> rusqlite::Re
     )
 }
 
-#[cfg(test)]
-fn legacy_fts_search(reader: &Reader<'_>, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
+/// Pre-Recall all-terms FTS5 search without pinned/recent fallback padding.
+/// Used by offline benchmark comparisons (`calibration` / `shadow`).
+pub fn legacy_fts_search(
+    reader: &Reader<'_>,
+    query: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<Hit>> {
     search_with_options(
         reader.conn,
         &reader.key,
