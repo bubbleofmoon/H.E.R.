@@ -19,12 +19,12 @@ use std::{sync::Arc, time::Duration};
 #[cfg(test)]
 mod walk_tests;
 
-/// The output cap of one digest request.
-pub(crate) const DIGEST_MAX_TOKENS: u32 = 2048;
-/// The output cap of one persona suggestion checker request.
-pub(crate) const PERSONA_CHECKER_MAX_TOKENS: u32 = 1024;
-/// The output cap of one offline playbook evaluation/proposal request.
-pub(crate) const PLAYBOOK_OFFLINE_MAX_TOKENS: u32 = 1536;
+/// The output cap of one digest/summary request (route `maxOutputTokens` clamps below this).
+pub(crate) const DIGEST_MAX_TOKENS: u32 = routes::MAX_OUTPUT_TOKENS;
+/// The output cap of one persona suggestion checker request (route `maxOutputTokens` clamps below this).
+pub(crate) const PERSONA_CHECKER_MAX_TOKENS: u32 = routes::MAX_OUTPUT_TOKENS;
+/// The output cap of one offline playbook evaluation/proposal request (route `maxOutputTokens` clamps below this).
+pub(crate) const PLAYBOOK_OFFLINE_MAX_TOKENS: u32 = routes::MAX_OUTPUT_TOKENS;
 
 /// A fixed failure class (`quota`, `timeout`, `backend`, `network`, `refusal`, `empty-response`,
 /// `unconfigured`, ...); never provider text.
@@ -1455,5 +1455,84 @@ mod tests {
             *asked.lock().unwrap(),
             vec!["model-a", "model-b", "model-b", "model-a", "model-b"]
         );
+    }
+
+    #[test]
+    fn one_shot_jobs_use_route_max_output_tokens_above_legacy_caps() {
+        let cfg = json!({
+            "harness": {
+                "routes": [{
+                    "id": "reasoning-high",
+                    "model": "fake-chat",
+                    "reasoningEffort": "high",
+                    "maxOutputTokens": 393_216
+                }]
+            }
+        });
+        for name in [
+            "digest_model",
+            "digest_summarise_async",
+            "slang_complete",
+            "persona_checker_complete",
+            "playbook_offline_complete",
+        ] {
+            let (url, request) = relay("[]");
+            let (_root, context) = capture::runtime(&format!("route-max-{name}"), &url);
+            let timeout = Duration::from_secs(5);
+            match name {
+                "digest_model" => {
+                    let model = digest_model(&context, &cfg).unwrap();
+                    assert_eq!(model.complete("sys", "digest"), Ok("[]".to_string()));
+                }
+                "digest_summarise_async" => {
+                    let ctx_owned = context.clone();
+                    let cfg_owned = cfg.clone();
+                    let out = routes::block_on_shared(async move {
+                        let mut cancel = Cancellation::none();
+                        digest_summarise_async(
+                            &ctx_owned,
+                            &cfg_owned,
+                            "group:1",
+                            usage::DIGEST,
+                            "sys",
+                            "digest-async",
+                            timeout,
+                            &mut cancel,
+                        )
+                        .await
+                    })
+                    .unwrap();
+                    assert_eq!(out, Ok("[]".to_string()));
+                }
+                "slang_complete" => {
+                    assert_eq!(
+                        slang_complete(&context, &cfg, "group:1", "slang", timeout).unwrap(),
+                        "[]"
+                    );
+                }
+                "persona_checker_complete" => {
+                    let (out, model_id, local) =
+                        persona_checker_complete(&context, &cfg, "sys", "checker", timeout)
+                            .unwrap();
+                    assert_eq!((out.as_str(), model_id.as_str(), local), ("[]", "fake-chat", false));
+                }
+                "playbook_offline_complete" => {
+                    let out = playbook_offline_complete(
+                        &context,
+                        &cfg,
+                        crate::playbook::InputOrigin::SyntheticFixture,
+                        "sys",
+                        "playbook",
+                        timeout,
+                    )
+                    .unwrap();
+                    assert_eq!(out.text, "[]");
+                }
+                _ => unreachable!(),
+            }
+            let body = request.join().unwrap();
+            assert_eq!(body["max_tokens"], 393_216, "{name}: {body}");
+            assert_eq!(body["reasoning_effort"], "high", "{name}: {body}");
+        }
     }
 }

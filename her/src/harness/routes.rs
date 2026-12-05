@@ -32,7 +32,7 @@ pub(crate) const ROUTE_ID_MAX_CHARS: usize = 64;
 /// The output-token cap of one request on a route that sets none.
 pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
 /// The highest output-token cap a route may set.
-pub(crate) const MAX_OUTPUT_TOKENS: u32 = 32_768;
+pub(crate) const MAX_OUTPUT_TOKENS: u32 = 524_288;
 /// Failovers one conversation may make until one of its turns completes.
 pub(crate) const RETRY_CAP: usize = 2;
 /// Retries on the same route of an empty answer to one unchanged request.
@@ -1675,18 +1675,18 @@ mod tests {
             (routes(vec![json!({"id": "a", "model": "m", "reasoningEffort": "turbo"})]), "harness route 1 is invalid (reasoningEffort)"),
             (routes(vec![json!({"id": "a", "model": "m", "reasoningEffort": 3})]), "harness route 1 is invalid (reasoningEffort)"),
             (routes(vec![json!({"id": "a", "model": "m", "maxOutputTokens": 0})]), "harness route 1 is invalid (maxOutputTokens)"),
-            (routes(vec![json!({"id": "a", "model": "m", "maxOutputTokens": 32769})]), "harness route 1 is invalid (maxOutputTokens)"),
+            (routes(vec![json!({"id": "a", "model": "m", "maxOutputTokens": 524_289})]), "harness route 1 is invalid (maxOutputTokens)"),
             (routes(vec![json!({"id": "a", "model": "m", "maxOutputTokens": 1.5})]), "harness route 1 is invalid (maxOutputTokens)"),
             (routes(vec![json!({"id": "a", "model": "m", "retry429": "yes"})]), "harness route 1 is invalid (retry429)"),
         ] {
             assert_eq!(chain(&cfg), Err(expected.to_string()), "{cfg}");
         }
         let edges = routes(vec![
-            json!({"id": "x".repeat(64), "model": "m", "maxOutputTokens": 32768}),
+            json!({"id": "x".repeat(64), "model": "m", "maxOutputTokens": 524_288}),
             json!({"id": "A.b_c-9", "model": "n", "maxOutputTokens": 1, "reasoningEffort": "none"}),
         ]);
         let accepted = chain(&edges).unwrap();
-        assert_eq!((accepted[0].max_output_tokens, accepted[1].max_output_tokens), (32768, 1));
+        assert_eq!((accepted[0].max_output_tokens, accepted[1].max_output_tokens), (524_288, 1));
         assert_eq!(accepted[1].effort.as_deref(), Some("none"));
     }
 
