@@ -220,17 +220,27 @@ fn report_rollout_scope(context: &runtime::RuntimeContext, cfg: &Value) -> Vec<S
 /// #186: the saved inbound events replayed at a (re)connect, split by the configuration read for that connection:
 /// admitted conversations replay, the other events are settled. Without a readable configuration nothing is decided
 /// and every event stays saved for the next connection.
-fn split_replayable(
+fn replay_admitted(mode: crate::config::Mode, cfg: &Value, key: &str) -> bool {
+    match mode {
+        crate::config::Mode::Reserved2 => social_state::inbound_admitted(cfg, key),
+        crate::config::Mode::Chat | crate::config::Mode::ClosedAgent => {
+            crate::chat::allowed_in_mode(cfg, mode, key)
+        }
+    }
+}
+
+fn split_replayable_in_mode(
+    mode: Option<crate::config::Mode>,
     cfg: Option<&Value>,
     items: Vec<inbound::Replayable>,
 ) -> (Vec<inbound::Replayable>, Vec<String>) {
-    let Some(cfg) = cfg else {
+    let (Some(mode), Some(cfg)) = (mode, cfg) else {
         return (Vec::new(), Vec::new());
     };
     let mut replay = Vec::new();
     let mut settle = Vec::new();
     for item in items {
-        if social_state::inbound_admitted(cfg, &item.conversation) {
+        if replay_admitted(mode, cfg, &item.conversation) {
             replay.push(item);
         } else {
             settle.push(item.event_key);
@@ -279,32 +289,195 @@ fn held_conversation(ev: &Event) -> Option<String> {
     }
 }
 
-/// #192 (F3): remember a saved event (its journal key) for replay once the configuration reads again. False when
-/// `HELD_LIMIT` events are already held: that one stays saved for the next connection's replay.
-fn hold(held: &mut Vec<String>, event_key: String) -> bool {
-    if held.contains(&event_key) {
-        return true;
-    }
-    if held.len() >= HELD_LIMIT {
-        return false;
-    }
-    held.push(event_key);
-    true
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldOutcome {
+    Held,
+    Overflowed,
 }
 
-/// #192 (F3): the held events among the saved ones, in saved order, split by the configuration that reads again:
-/// admitted conversations replay, the others are settled.
-fn take_held(
+#[derive(Debug)]
+struct QueuedReplay {
+    seq: Option<i64>,
+    item: inbound::Replayable,
+}
+
+/// Bounded in-memory hold and overflow tracker for unreadable-config ingress (#192, #198).
+///
+/// Up to `limit` event keys are kept in `held`. Once `limit` is reached (or a conversation has
+/// already overflowed), further events for that conversation stay in `inbound.db` and mark the
+/// conversation in `overflow_convs` (capped at `limit`, falling back to `overflow_all`) so newer
+/// frames never overtake older overflowed events while replay catches up in `seq` order.
+struct HoldState {
+    limit: usize,
+    held: Vec<String>,
+    overflow_convs: std::collections::HashSet<String>,
+    overflow_all: bool,
+    overflow_cursor_seq: Option<i64>,
+}
+
+impl HoldState {
+    fn new() -> Self {
+        Self::with_limit(HELD_LIMIT)
+    }
+
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            limit,
+            held: Vec::new(),
+            overflow_convs: std::collections::HashSet::new(),
+            overflow_all: false,
+            overflow_cursor_seq: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.held.clear();
+        self.overflow_convs.clear();
+        self.overflow_all = false;
+        self.overflow_cursor_seq = None;
+    }
+
+    fn has_overflow(&self) -> bool {
+        self.overflow_all || !self.overflow_convs.is_empty()
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.held.is_empty() || self.has_overflow()
+    }
+
+    fn overflows(&self, conv: &str) -> bool {
+        self.overflow_all || (!conv.is_empty() && self.overflow_convs.contains(conv))
+    }
+
+    fn blocks_ingress(&self, conv: &str) -> bool {
+        !self.held.is_empty() || self.overflows(conv)
+    }
+
+    fn mark_overflow(&mut self, conv: &str) {
+        if self.overflow_all {
+            return;
+        }
+        if conv.is_empty() || self.overflow_convs.len() >= self.limit {
+            self.overflow_all = true;
+            return;
+        }
+        self.overflow_convs.insert(conv.to_string());
+    }
+
+    fn rewind_cursor_before(&mut self, seq: i64) {
+        let before = seq.saturating_sub(1);
+        self.overflow_cursor_seq = Some(self.overflow_cursor_seq.map_or(before, |c| c.min(before)));
+    }
+
+    fn record_hold(
+        &mut self,
+        conv: &str,
+        event_key: String,
+        replay_seq: Option<i64>,
+    ) -> HoldOutcome {
+        if self.held.contains(&event_key) {
+            return HoldOutcome::Held;
+        }
+        if !self.overflows(conv) && self.held.len() < self.limit {
+            self.held.push(event_key);
+            return HoldOutcome::Held;
+        }
+        self.mark_overflow(conv);
+        if let Some(seq) = replay_seq {
+            self.rewind_cursor_before(seq);
+        }
+        HoldOutcome::Overflowed
+    }
+
+    fn hold_reconnect_saved(&mut self, saved: &[(i64, inbound::Replayable)]) {
+        self.clear();
+        for (_, item) in saved {
+            self.record_hold(&item.conversation, item.event_key.clone(), None);
+        }
+    }
+
+    fn drain_next_batch(
+        &mut self,
+        mode: crate::config::Mode,
+        cfg: &Value,
+        live_groups: &[String],
+        saved: Vec<(i64, inbound::Replayable)>,
+    ) -> (Vec<QueuedReplay>, Vec<String>) {
+        if !self.held.is_empty() {
+            let keys = std::mem::take(&mut self.held);
+            let key_set: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+            let mut matched = Vec::new();
+            let mut held_max_seq: Option<i64> = None;
+            for (seq, item) in saved {
+                if key_set.contains(item.event_key.as_str()) {
+                    held_max_seq = Some(held_max_seq.map_or(seq, |m| m.max(seq)));
+                    matched.push((seq, item));
+                }
+            }
+            if self.has_overflow() {
+                let next_cursor = held_max_seq.unwrap_or(0);
+                self.overflow_cursor_seq = Some(
+                    self.overflow_cursor_seq
+                        .map_or(next_cursor, |c| c.max(next_cursor)),
+                );
+            }
+            return split_seq_batch(mode, cfg, matched);
+        }
+        if self.has_overflow() {
+            let cursor = self.overflow_cursor_seq.unwrap_or(0);
+            let chunk: Vec<(i64, inbound::Replayable)> = saved
+                .into_iter()
+                .filter(|(seq, item)| {
+                    *seq > cursor
+                        && self.overflows(&item.conversation)
+                        && mode_serves(mode, live_groups, &item.conversation)
+                })
+                .take(self.limit)
+                .collect();
+            if chunk.is_empty() {
+                self.overflow_convs.clear();
+                self.overflow_all = false;
+                self.overflow_cursor_seq = None;
+                return (Vec::new(), Vec::new());
+            }
+            let max_seq = chunk.last().map(|(s, _)| *s).unwrap_or(cursor);
+            self.overflow_cursor_seq = Some(max_seq);
+            return split_seq_batch(mode, cfg, chunk);
+        }
+        (Vec::new(), Vec::new())
+    }
+}
+
+fn split_seq_batch(
+    mode: crate::config::Mode,
     cfg: &Value,
-    held: &[String],
-    saved: Vec<inbound::Replayable>,
-) -> (Vec<inbound::Replayable>, Vec<String>) {
-    let held: std::collections::HashSet<&str> = held.iter().map(String::as_str).collect();
-    let items = saved
-        .into_iter()
-        .filter(|item| held.contains(item.event_key.as_str()))
-        .collect();
-    split_replayable(Some(cfg), items)
+    items: Vec<(i64, inbound::Replayable)>,
+) -> (Vec<QueuedReplay>, Vec<String>) {
+    let mut replay = Vec::new();
+    let mut settle = Vec::new();
+    for (seq, item) in items {
+        if replay_admitted(mode, cfg, &item.conversation) {
+            replay.push(QueuedReplay {
+                seq: Some(seq),
+                item,
+            });
+        } else {
+            settle.push(item.event_key);
+        }
+    }
+    (replay, settle)
+}
+
+fn mode_serves(mode: crate::config::Mode, live_groups: &[String], key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    match mode {
+        crate::config::Mode::Reserved2 => reserved2_serves(live_groups, key),
+        crate::config::Mode::Chat | crate::config::Mode::ClosedAgent => {
+            live_groups.is_empty() || reserved2_serves(live_groups, key)
+        }
+    }
 }
 
 /// #192 (F3): what the ingress loop does with one event. `readable`: the configuration read for it succeeded; `holds`:
@@ -354,10 +527,34 @@ fn connect_mute_refresh(
     http_base: &str,
     http_token: &str,
     self_id: i64,
-) {
-    let (Ok(now_cfg), Ok(mode)) = (context.load_config(), social_state::mode_checked(context)) else {
-        return;
+    warned: &mut bool,
+) -> bool {
+    let now_cfg = match context.load_config() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            if !*warned {
+                println!(
+                    "[mute] ⚠️ 读取配置失败（{error}），连接禁言刷新未完成，待配置恢复后重试"
+                );
+                *warned = true;
+            }
+            return false;
+        }
     };
+    let mode = match social_state::mode_checked(context) {
+        Ok(mode) => mode,
+        Err(error) => {
+            if !*warned {
+                println!(
+                    "[mute] ⚠️ 模式不可用（{}），连接禁言刷新未完成，待恢复后重试",
+                    error.message()
+                );
+                *warned = true;
+            }
+            return false;
+        }
+    };
+    *warned = false;
     match crate::chat::admitted_group_ids_or_all(&now_cfg, mode) {
         Some(ids) => {
             let groups: Vec<(i64, Option<i64>)> = ids.into_iter().map(|g| (g, None)).collect();
@@ -376,6 +573,53 @@ fn connect_mute_refresh(
                 http_token.to_string(),
                 self_id,
             );
+        }
+    }
+    true
+}
+
+const PENDING_MUTE_LIMIT: usize = 1_024;
+
+enum PendingMuteEvent {
+    WholeGroup {
+        gid: i64,
+        operator: Option<i64>,
+    },
+    SelfBan {
+        gid: i64,
+        sub_type: String,
+        duration: Option<Value>,
+        operator: Option<i64>,
+        at_ms: i64,
+    },
+}
+
+fn push_pending_mute(queue: &mut std::collections::VecDeque<PendingMuteEvent>, item: PendingMuteEvent) {
+    if queue.len() >= PENDING_MUTE_LIMIT {
+        queue.pop_front();
+        println!("[mute] ⚠️ 挂起禁言通知达到上限（{PENDING_MUTE_LIMIT}），丢弃最早一条");
+    }
+    queue.push_back(item);
+}
+
+fn fetch_admitted_group_cards(
+    now_cfg: &Value,
+    http_ob: &onebot::OneBot,
+    self_id: i64,
+    self_cards: &mut HashMap<i64, String>,
+) {
+    let admitted = social_state::admitted_ids(now_cfg, "group");
+    for g in &admitted {
+        if let Ok(gid) = g.parse::<i64>() {
+            match fetch_group_card(http_ob, gid, self_id) {
+                Some(card) => {
+                    println!("[her] 群 {gid} 的群名片：{card}");
+                    self_cards.insert(gid, card);
+                }
+                None => {
+                    println!("[her] 群 {gid} 无群名片（或查询失败）");
+                }
+            }
         }
     }
 }
@@ -1142,10 +1386,12 @@ pub(crate) async fn run(
         social_state::admitted_ids(&cfg_raw, "group"),
         social_state::admitted_ids(&cfg_raw, "private"),
     );
-    // #192 (F3): saved events held while the configuration cannot be read (journal keys, arrival order), kept across
-    // reconnects, and the refusals not recorded yet.
-    let mut held: Vec<String> = Vec::new();
+    // #192 (F3) / #198: saved events held while the configuration cannot be read (plus bounded overflow tracking
+    // and pending mute events), kept across reconnects, and the refusals not recorded yet.
+    let mut hold_state = HoldState::new();
     let mut refusals = UnreadableRefusals::default();
+    let mut pending_mute_events: std::collections::VecDeque<PendingMuteEvent> =
+        std::collections::VecDeque::new();
     let heartbeat_name = "rust-heartbeat-live.json";
     publish_live_heartbeat(runtime_context, heartbeat_name, &initial_startup.0, false);
     let (gateway_tx, mut gateway_rx) = tokio::sync::watch::channel(false);
@@ -1338,24 +1584,30 @@ pub(crate) async fn run(
         }
         let mut seen = inbound::SeenTracker::default();
         let mut mute_refresh_armed = false;
+        let mut group_cards_pending = false;
+        let mut unreadable_mute_warned = false;
+        let mut unreadable_card_warned = false;
         let mut last_mute_recheck = std::time::Instant::now();
         let mut last_prune = std::time::Instant::now();
-        let mut replay_queue: std::collections::VecDeque<inbound::Replayable> =
+        let mut replay_queue: std::collections::VecDeque<QueuedReplay> =
             std::collections::VecDeque::new();
         let replay_cfg = runtime_context.load_config();
         if let Err(error) = &replay_cfg {
             println!("[her] ❌ 读取配置失败，已保存的入站事件留待下次连接重放：{error}");
         }
-        let saved = journal.replayable().await?;
+        let saved = journal.replayable_with_seq().await?;
         if replay_cfg.is_err() {
-            for item in &saved {
-                hold(&mut held, item.event_key.clone());
-            }
+            hold_state.hold_reconnect_saved(&saved);
         } else {
-            held.clear();
+            hold_state.clear();
         }
-        let (replay, settle) = split_replayable(replay_cfg.as_ref().ok(), saved);
-        replay_queue.extend(replay);
+        let replay_mode = social_state::mode_checked(runtime_context).ok();
+        let (replay, settle) = split_replayable_in_mode(
+            replay_mode,
+            replay_cfg.as_ref().ok(),
+            saved.into_iter().map(|(_, item)| item).collect(),
+        );
+        replay_queue.extend(replay.into_iter().map(|item| QueuedReplay { seq: None, item }));
         if !settle.is_empty() {
             journal.mark_handled(settle, now_ms() as i64).await?;
         }
@@ -1436,69 +1688,179 @@ pub(crate) async fn run(
                     }
                 });
             }
-            replay_queue.extend(turn_recovery::take_resumable());
-            if !held.is_empty() || refusals.count > 0 {
+            replay_queue.extend(
+                turn_recovery::take_resumable()
+                    .into_iter()
+                    .map(|item| QueuedReplay { seq: None, item }),
+            );
+            let needs_recovery = hold_state.has_pending()
+                || refusals.count > 0
+                || !pending_mute_events.is_empty()
+                || group_mute::has_deferred_notice_retry(runtime_context)
+                || (self_id > 0
+                    && (!mute_refresh_armed
+                        || group_cards_pending
+                        || group_mute::needs_connect_discovery_retry(runtime_context, false)));
+            if needs_recovery {
                 if let Ok(now_cfg) = runtime_context.load_config() {
+                    unreadable_mute_warned = false;
+                    unreadable_card_warned = false;
+                    if !pending_mute_events.is_empty() && self_id > 0 {
+                        let drained: Vec<_> = pending_mute_events.drain(..).collect();
+                        for pending in drained {
+                            match pending {
+                                PendingMuteEvent::WholeGroup { gid, operator } => {
+                                    let key = format!("group:{gid}");
+                                    if mute_group_admitted(runtime_context, &now_cfg, &key) {
+                                        let context = runtime_context.clone();
+                                        let key_copy = key.clone();
+                                        if let Err(error) = tokio::task::spawn_blocking(move || {
+                                            group_mute::note_whole_group_notice(&context, &key_copy);
+                                        })
+                                        .await
+                                        {
+                                            println!("[mute] {key} 全员禁言通知的重试线程失败：{error}");
+                                        }
+                                        group_mute::spawn_refresh(
+                                            runtime_context.clone(),
+                                            http_base.clone(),
+                                            http_token.clone(),
+                                            self_id,
+                                            vec![(gid, operator)],
+                                        );
+                                    }
+                                }
+                                PendingMuteEvent::SelfBan {
+                                    gid,
+                                    sub_type,
+                                    duration,
+                                    operator,
+                                    at_ms,
+                                } => {
+                                    let key = format!("group:{gid}");
+                                    if mute_group_admitted(runtime_context, &now_cfg, &key) {
+                                        let context = runtime_context.clone();
+                                        let cfg_copy = now_cfg.clone();
+                                        let key_copy = key.clone();
+                                        if let Err(error) = tokio::task::spawn_blocking(move || {
+                                            group_mute::on_self_notice_at(
+                                                &context,
+                                                &cfg_copy,
+                                                &key_copy,
+                                                &sub_type,
+                                                duration.as_ref(),
+                                                operator,
+                                                at_ms,
+                                            );
+                                        })
+                                        .await
+                                        {
+                                            println!("[mute] {key} 禁言通知的重试线程失败：{error}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    group_mute::flush_pending_notices(runtime_context, &now_cfg);
+                    if self_id > 0
+                        && (!mute_refresh_armed
+                            || group_mute::needs_connect_discovery_retry(runtime_context, true))
+                    {
+                        mute_refresh_armed = connect_mute_refresh(
+                            runtime_context,
+                            &http_base,
+                            &http_token,
+                            self_id,
+                            &mut unreadable_mute_warned,
+                        );
+                    }
+                    if self_id > 0 && group_cards_pending {
+                        fetch_admitted_group_cards(&now_cfg, &http_ob, self_id, &mut self_cards);
+                        group_cards_pending = false;
+                    }
                     if let Some(count) = refusals.flush(std::time::Instant::now()) {
                         record_unreadable_refusals(runtime_context, count);
                     }
-                    let keys = std::mem::take(&mut held);
-                    if !keys.is_empty() {
-                        let (replay, settle) =
-                            take_held(&now_cfg, &keys, journal.replayable().await?);
+                    while replay_queue.is_empty() && hold_state.has_pending() {
+                        let Ok(mode) = social_state::mode_checked(runtime_context) else {
+                            break;
+                        };
+                        let had_held = !hold_state.held.is_empty();
+                        let (replay, settle) = hold_state.drain_next_batch(
+                            mode,
+                            &now_cfg,
+                            &live_groups,
+                            journal.replayable_with_seq().await?,
+                        );
                         if !settle.is_empty() {
                             journal.mark_handled(settle, now_ms() as i64).await?;
                         }
-                        println!(
-                            "[her] the configuration reads again: replaying {} held inbound events",
-                            replay.len()
-                        );
-                        for item in replay.into_iter().rev() {
-                            replay_queue.push_front(item);
+                        if !replay.is_empty() {
+                            println!(
+                                "[her] the configuration reads again: replaying {} held inbound events",
+                                replay.len()
+                            );
+                            for item in replay.into_iter().rev() {
+                                replay_queue.push_front(item);
+                            }
+                            break;
+                        }
+                        if !had_held && !hold_state.has_pending() {
+                            break;
                         }
                     }
                 }
             }
-            let (text, replayed) = if let Some(item) = replay_queue.pop_front() {
-                (item.raw, true)
-            } else {
-                let msg = tokio::select! {
-                    m = stream.next() => match m {
-                        Some(m) => m,
-                        None => break,
-                    },
-                    _ = simulation.stt_ready() => {
-                        simulation.tick(&self_nick, self_id).await?;
-                        continue;
-                    }
-                    _ = ticker.tick() => {
-                        if self_id > 0 && last_mute_recheck.elapsed() >= group_mute::RECHECK_EVERY {
-                            last_mute_recheck = std::time::Instant::now();
-                            let groups: Vec<(i64, Option<i64>)> = group_mute::unknown_end_groups(runtime_context, parity_clock::now_ms())
-                                .into_iter()
-                                .map(|g| (g, None))
-                                .collect();
-                            group_mute::spawn_refresh(runtime_context.clone(), http_base.clone(), http_token.clone(), self_id, groups);
+            let (text, replayed, replayed_event_key, replayed_seq) =
+                if let Some(queued) = replay_queue.pop_front() {
+                    (
+                        queued.item.raw,
+                        true,
+                        Some(queued.item.event_key),
+                        queued.seq,
+                    )
+                } else {
+                    let msg = tokio::select! {
+                        m = stream.next() => match m {
+                            Some(m) => m,
+                            None => break,
+                        },
+                        _ = simulation.stt_ready() => {
+                            simulation.tick(&self_nick, self_id).await?;
+                            continue;
                         }
-                        simulation.tick(&self_nick, self_id).await?;
-                        continue;
-                    }
+                        _ = ticker.tick() => {
+                            if self_id > 0 && last_mute_recheck.elapsed() >= group_mute::RECHECK_EVERY {
+                                last_mute_recheck = std::time::Instant::now();
+                                if let Ok(now_cfg) = runtime_context.load_config() {
+                                    group_mute::flush_pending_notices(runtime_context, &now_cfg);
+                                }
+                                let groups: Vec<(i64, Option<i64>)> = group_mute::unknown_end_groups(runtime_context, parity_clock::now_ms())
+                                    .into_iter()
+                                    .map(|g| (g, None))
+                                    .collect();
+                                group_mute::spawn_refresh(runtime_context.clone(), http_base.clone(), http_token.clone(), self_id, groups);
+                            }
+                            simulation.tick(&self_nick, self_id).await?;
+                            continue;
+                        }
+                    };
+                    let msg = match msg {
+                        Ok(m) => m,
+                        Err(e) => {
+                            println!("[her] WS 断开：{e}；准备重连");
+                            break;
+                        }
+                    };
+                    let text = match msg {
+                        Message::Text(t) => t.to_string(),
+                        Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+                        Message::Close(_) => break,
+                        _ => continue,
+                    };
+                    (text, false, None, None)
                 };
-                let msg = match msg {
-                    Ok(m) => m,
-                    Err(e) => {
-                        println!("[her] WS 断开：{e}；准备重连");
-                        break;
-                    }
-                };
-                let text = match msg {
-                    Message::Text(t) => t.to_string(),
-                    Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
-                    Message::Close(_) => break,
-                    _ => continue,
-                };
-                (text, false)
-            };
             // Unpaired UTF-16 surrogate escapes (\uD800-\uDFFF) cannot be represented in UTF-8 `String`;
             // replace them with U+FFFD and log rather than dropping the frame.
             let (ev, text) = match crate::aux_text::parse_json_replacing_lone_surrogates::<Event>(&text)
@@ -1512,27 +1874,42 @@ pub(crate) async fn run(
                     // #46: QQ's whole-group mute notice has user_id 0, which `Event` refuses.
                     if !replayed && self_id > 0 {
                         if let Some((gid, operator)) = group_mute::whole_group_notice(&text) {
-                            if runtime_context.load_config().is_ok_and(|now_cfg| {
-                                mute_group_admitted(runtime_context, &now_cfg, &format!("group:{gid}"))
-                            }) {
-                                let (context, key) =
-                                    (runtime_context.clone(), format!("group:{gid}"));
-                                if let Err(error) = tokio::task::spawn_blocking(move || {
-                                    group_mute::note_whole_group_notice(&context, &key)
-                                })
-                                .await
-                                {
+                            match runtime_context.load_config() {
+                                Ok(now_cfg) => {
+                                    if mute_group_admitted(
+                                        runtime_context,
+                                        &now_cfg,
+                                        &format!("group:{gid}"),
+                                    ) {
+                                        let (context, key) =
+                                            (runtime_context.clone(), format!("group:{gid}"));
+                                        if let Err(error) = tokio::task::spawn_blocking(move || {
+                                            group_mute::note_whole_group_notice(&context, &key)
+                                        })
+                                        .await
+                                        {
+                                            println!(
+                                                "[mute] group:{gid} 全员禁言通知的处理线程失败：{error}"
+                                            );
+                                        }
+                                        group_mute::spawn_refresh(
+                                            runtime_context.clone(),
+                                            http_base.clone(),
+                                            http_token.clone(),
+                                            self_id,
+                                            vec![(gid, operator)],
+                                        );
+                                    }
+                                }
+                                Err(error) => {
                                     println!(
-                                        "[mute] group:{gid} 全员禁言通知的处理线程失败：{error}"
+                                        "[mute] ⚠️ 读取配置失败（{error}），group:{gid} 全员禁言通知已暂存，待配置恢复后重试"
+                                    );
+                                    push_pending_mute(
+                                        &mut pending_mute_events,
+                                        PendingMuteEvent::WholeGroup { gid, operator },
                                     );
                                 }
-                                group_mute::spawn_refresh(
-                                    runtime_context.clone(),
-                                    http_base.clone(),
-                                    http_token.clone(),
-                                    self_id,
-                                    vec![(gid, operator)],
-                                );
                             }
                         }
                     }
@@ -1557,8 +1934,13 @@ pub(crate) async fn run(
                     ev.self_id.unwrap_or(0)
                 };
                 if me > 0 {
-                    mute_refresh_armed = true;
-                    connect_mute_refresh(runtime_context, &http_base, &http_token, me);
+                    mute_refresh_armed = connect_mute_refresh(
+                        runtime_context,
+                        &http_base,
+                        &http_token,
+                        me,
+                        &mut unreadable_mute_warned,
+                    );
                 }
             }
 
@@ -1605,20 +1987,23 @@ pub(crate) async fn run(
                                 || onebot::GatewayKind::from_config(&cfg_raw).is_onebot11())
                                 && self_id != 0
                             {
-                                let admitted = runtime_context
-                                    .load_config()
-                                    .map(|now_cfg| social_state::admitted_ids(&now_cfg, "group"))
-                                    .unwrap_or_default();
-                                for g in &admitted {
-                                    if let Ok(gid) = g.parse::<i64>() {
-                                        match fetch_group_card(&http_ob, gid, self_id) {
-                                            Some(card) => {
-                                                println!("[her] 群 {gid} 的群名片：{card}");
-                                                self_cards.insert(gid, card);
-                                            }
-                                            None => {
-                                                println!("[her] 群 {gid} 无群名片（或查询失败）")
-                                            }
+                                match runtime_context.load_config() {
+                                    Ok(now_cfg) => {
+                                        fetch_admitted_group_cards(
+                                            &now_cfg,
+                                            &http_ob,
+                                            self_id,
+                                            &mut self_cards,
+                                        );
+                                        group_cards_pending = false;
+                                    }
+                                    Err(error) => {
+                                        group_cards_pending = true;
+                                        if !unreadable_card_warned {
+                                            println!(
+                                                "[her] ⚠️ 读取配置失败（{error}），群名片拉取已延后，待配置恢复后重试"
+                                            );
+                                            unreadable_card_warned = true;
                                         }
                                     }
                                 }
@@ -1683,38 +2068,57 @@ pub(crate) async fn run(
                     ev.self_id.unwrap_or(0)
                 };
                 if let (false, Some(gid)) = (replayed, ev.group_id) {
-                    if me > 0
-                        && ev.user_id == Some(me)
-                        && runtime_context.load_config().is_ok_and(|now_cfg| {
-                            mute_group_admitted(runtime_context, &now_cfg, &format!("group:{gid}"))
-                        })
-                    {
+                    if me > 0 && ev.user_id == Some(me) {
                         let operator = ev
                             .operator_id
                             .as_ref()
                             .and_then(protocol_integer)
                             .filter(|id| *id > 0);
-                        let (context, sub_type, duration, key) = (
-                            runtime_context.clone(),
-                            ev.sub_type.clone(),
-                            ev.duration.clone(),
-                            format!("group:{gid}"),
-                        );
-                        let log_key = format!("group:{gid}");
-                        if let Err(error) = tokio::task::spawn_blocking(move || {
-                            let cfg = context.load_config().unwrap_or_else(|_| json!({}));
-                            group_mute::on_self_notice(
-                                &context,
-                                &cfg,
-                                &key,
-                                &sub_type,
-                                duration.as_ref(),
-                                operator,
-                            );
-                        })
-                        .await
-                        {
-                            println!("[mute] {log_key} 禁言通知的处理线程失败：{error}");
+                        match runtime_context.load_config() {
+                            Ok(now_cfg) => {
+                                if mute_group_admitted(
+                                    runtime_context,
+                                    &now_cfg,
+                                    &format!("group:{gid}"),
+                                ) {
+                                    let (context, sub_type, duration, key) = (
+                                        runtime_context.clone(),
+                                        ev.sub_type.clone(),
+                                        ev.duration.clone(),
+                                        format!("group:{gid}"),
+                                    );
+                                    let log_key = key.clone();
+                                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                                        group_mute::on_self_notice(
+                                            &context,
+                                            &now_cfg,
+                                            &key,
+                                            &sub_type,
+                                            duration.as_ref(),
+                                            operator,
+                                        );
+                                    })
+                                    .await
+                                    {
+                                        println!("[mute] {log_key} 禁言通知的处理线程失败：{error}");
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                println!(
+                                    "[mute] ⚠️ 读取配置失败（{error}），group:{gid} 禁言通知已暂存，待配置恢复后处理"
+                                );
+                                push_pending_mute(
+                                    &mut pending_mute_events,
+                                    PendingMuteEvent::SelfBan {
+                                        gid,
+                                        sub_type: ev.sub_type.clone(),
+                                        duration: ev.duration.clone(),
+                                        operator,
+                                        at_ms: parity_clock::now_ms(),
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -1731,21 +2135,32 @@ pub(crate) async fn run(
                     || (is_message
                         && ev.sender.as_ref().and_then(|s| s.user_id) == Some(self_id)))
             {
+                if let Some(ek) = replayed_event_key {
+                    journal.mark_handled(vec![ek], now_ms() as i64).await?;
+                }
                 continue;
             }
 
-            // #192 (F3): read config once here; while unreadable, reserved2 holds served events in order.
+            // #192 (F3) / #198: read config once here; while unreadable, reserved2, chat, and closed-agent hold
+            // served events in order, and overflowed conversations block newer frames until replay catches up.
             let event_cfg = {
                 let read = runtime_context.load_config();
-                let reserved2_now = is_reserved2_mode(runtime_context);
+                let mode_res = social_state::mode_checked(runtime_context);
                 let key = held_conversation(&ev).unwrap_or_default();
-                let served = reserved2_serves(&live_groups, &key);
-                let refusable =
-                    !key.is_empty() && !reserved2_now && (live_groups.is_empty() || served);
+                let holds = match mode_res {
+                    Ok(crate::config::Mode::Reserved2) => reserved2_serves(&live_groups, &key),
+                    Ok(mode @ (crate::config::Mode::Chat | crate::config::Mode::ClosedAgent)) => {
+                        is_message && mode_serves(mode, &live_groups, &key)
+                    }
+                    Err(_) => false,
+                };
+                let refusable = !key.is_empty()
+                    && mode_res.is_err()
+                    && (live_groups.is_empty() || reserved2_serves(&live_groups, &key));
                 match ingress_for(
                     read.is_ok(),
-                    reserved2_now && served,
-                    !held.is_empty(),
+                    holds,
+                    hold_state.blocks_ingress(&key),
                     refusable,
                 ) {
                     Ingress::Handle => read.ok(),
@@ -1767,12 +2182,17 @@ pub(crate) async fn run(
                                 .await?
                                 == inbound::Receipt::New;
                         if saved {
-                            if !hold(&mut held, inbound_key) {
-                                println!("[her] ⚠️ {key} event saved; {HELD_LIMIT} are held already, so it replays at the next connection");
-                            } else if let Err(error) = &read {
-                                println!("[her] ⚠️ configuration unreadable ({error}): {key} event saved and held until it reads again");
-                            } else {
-                                println!("[her] {key} event saved and held behind the events held earlier");
+                            match hold_state.record_hold(&key, inbound_key, replayed_seq) {
+                                HoldOutcome::Overflowed => {
+                                    println!("[her] ⚠️ {key} event saved; {HELD_LIMIT} are held already, so overflow catch-up keeps arrival order");
+                                }
+                                HoldOutcome::Held if read.is_err() => {
+                                    let error = read.err().unwrap_or_default();
+                                    println!("[her] ⚠️ configuration unreadable ({error}): {key} event saved and held until it reads again");
+                                }
+                                HoldOutcome::Held => {
+                                    println!("[her] {key} event saved and held behind the events held earlier");
+                                }
                             }
                         }
                         continue;
@@ -1785,7 +2205,12 @@ pub(crate) async fn run(
                         }
                         continue;
                     }
-                    Ingress::Skip => continue,
+                    Ingress::Skip => {
+                        if let Some(ek) = replayed_event_key {
+                            journal.mark_handled(vec![ek], now_ms() as i64).await?;
+                        }
+                        continue;
+                    }
                 }
             };
 
@@ -1925,6 +2350,9 @@ pub(crate) async fn run(
                 };
                 if current_mode != crate::config::Mode::Reserved2 {
                     if !is_message {
+                        if let Some(ek) = replayed_event_key {
+                            journal.mark_handled(vec![ek], now_ms() as i64).await?;
+                        }
                         continue;
                     }
                     let (kind, id) = if ev.message_type == "private" {
@@ -1936,20 +2364,29 @@ pub(crate) async fn run(
                     let own = ev.user_id == Some(me)
                         || ev.sender.as_ref().and_then(|s| s.user_id) == Some(me);
                     let key = format!("{kind}:{id}");
-                    if id == 0
-                        || own
-                        || !(live_groups.is_empty() || live_groups.iter().any(|g| g == &key))
-                    {
+                    if id == 0 || own {
+                        if let Some(ek) = replayed_event_key {
+                            journal.mark_handled(vec![ek], now_ms() as i64).await?;
+                        }
                         continue;
                     }
-                    let chat_cfg = match runtime_context.load_config() {
-                        Ok(chat_cfg) => chat_cfg,
-                        Err(error) => {
-                            println!("[her] ❌ chat 读取配置失败：{error}");
-                            continue;
-                        }
+                    if !(live_groups.is_empty() || live_groups.iter().any(|g| g == &key)) {
+                        continue;
+                    }
+                    let chat_cfg = match event_cfg {
+                        Some(chat_cfg) => chat_cfg,
+                        None => match runtime_context.load_config() {
+                            Ok(chat_cfg) => chat_cfg,
+                            Err(error) => {
+                                println!("[her] ❌ chat 读取配置失败：{error}");
+                                continue;
+                            }
+                        },
                     };
                     if !chat::allowed_in_mode(&chat_cfg, current_mode, &key) {
+                        if let Some(ek) = replayed_event_key {
+                            journal.mark_handled(vec![ek], now_ms() as i64).await?;
+                        }
                         continue;
                     }
                     let inbound_key = inbound::event_key(
@@ -2386,6 +2823,37 @@ mod tests {
         }
     }
 
+    fn split_replayable(
+        cfg: Option<&Value>,
+        items: Vec<inbound::Replayable>,
+    ) -> (Vec<inbound::Replayable>, Vec<String>) {
+        split_replayable_in_mode(Some(crate::config::Mode::Reserved2), cfg, items)
+    }
+
+    fn hold(held: &mut Vec<String>, event_key: String) -> bool {
+        if held.contains(&event_key) {
+            return true;
+        }
+        if held.len() >= HELD_LIMIT {
+            return false;
+        }
+        held.push(event_key);
+        true
+    }
+
+    fn take_held(
+        cfg: &Value,
+        held: &[String],
+        saved: Vec<inbound::Replayable>,
+    ) -> (Vec<inbound::Replayable>, Vec<String>) {
+        let held: std::collections::HashSet<&str> = held.iter().map(String::as_str).collect();
+        let items = saved
+            .into_iter()
+            .filter(|item| held.contains(item.event_key.as_str()))
+            .collect();
+        split_replayable(Some(cfg), items)
+    }
+
     fn isolated_runtime_fixture(tag: &str) -> std::path::PathBuf {
         let root = crate::install_root::development_root(std::env::temp_dir().join(format!(
             "her ticket04 live fixture 中文 {tag} {} {}",
@@ -2592,6 +3060,240 @@ mod tests {
             "one past the limit waits for the next connection"
         );
         assert_eq!(held.len(), HELD_LIMIT);
+    }
+
+    #[test]
+    fn t198_overflow_beyond_held_limit_prevents_overtaking() {
+        let mut hold_state = HoldState::with_limit(2);
+        assert_eq!(
+            hold_state.record_hold("group:420042", "group:420042|message:1".into(), None),
+            HoldOutcome::Held
+        );
+        assert_eq!(
+            hold_state.record_hold("group:420042", "group:420042|message:2".into(), None),
+            HoldOutcome::Held
+        );
+        // Past the limit, event 3 overflows and marks group:420042 as overflowed.
+        assert_eq!(
+            hold_state.record_hold("group:420042", "group:420042|message:3".into(), None),
+            HoldOutcome::Overflowed
+        );
+
+        let cfg = json!({"allow": {"groups": [420042, 420043]}});
+        let saved = vec![
+            (
+                1,
+                inbound::Replayable {
+                    event_key: "group:420042|message:1".into(),
+                    conversation: "group:420042".into(),
+                    raw: "{}".into(),
+                },
+            ),
+            (
+                2,
+                inbound::Replayable {
+                    event_key: "group:420042|message:2".into(),
+                    conversation: "group:420042".into(),
+                    raw: "{}".into(),
+                },
+            ),
+            (
+                3,
+                inbound::Replayable {
+                    event_key: "group:420042|message:3".into(),
+                    conversation: "group:420042".into(),
+                    raw: "{}".into(),
+                },
+            ),
+        ];
+        let live_groups = vec!["group:420042".to_string(), "group:420043".to_string()];
+        // First drain empties `held` (1 and 2), while 3 is still overflowed.
+        let (batch1, settle1) = hold_state.drain_next_batch(
+            crate::config::Mode::Reserved2,
+            &cfg,
+            &live_groups,
+            saved.clone(),
+        );
+        assert!(settle1.is_empty());
+        assert_eq!(
+            batch1.iter().map(|q| q.item.event_key.as_str()).collect::<Vec<_>>(),
+            ["group:420042|message:1", "group:420042|message:2"]
+        );
+        // Newer event for group:420042 must STILL be held behind overflowed event 3.
+        assert_eq!(
+            ingress_for(true, true, hold_state.blocks_ingress("group:420042"), false),
+            Ingress::Hold,
+            "overflowed conversation must not let newer events overtake older overflowed events"
+        );
+        // Un-overflowed conversation is not blocked once `held` is empty.
+        assert_eq!(
+            ingress_for(true, true, hold_state.blocks_ingress("group:420043"), false),
+            Ingress::Handle
+        );
+        // Second drain replays overflowed event 3.
+        let (batch2, settle2) = hold_state.drain_next_batch(
+            crate::config::Mode::Reserved2,
+            &cfg,
+            &live_groups,
+            saved.clone(),
+        );
+        assert!(settle2.is_empty());
+        assert_eq!(
+            batch2.iter().map(|q| q.item.event_key.as_str()).collect::<Vec<_>>(),
+            ["group:420042|message:3"]
+        );
+        // Final drain sees no more overflowed rows in journal and clears the block.
+        let (batch3, _) = hold_state.drain_next_batch(
+            crate::config::Mode::Reserved2,
+            &cfg,
+            &live_groups,
+            vec![],
+        );
+        assert!(batch3.is_empty());
+        assert!(!hold_state.blocks_ingress("group:420042"));
+        assert_eq!(
+            ingress_for(true, true, hold_state.blocks_ingress("group:420042"), false),
+            Ingress::Handle
+        );
+    }
+
+    #[test]
+    fn t198_hold_state_catches_up_overflow_in_arrival_order_with_journal() {
+        let root = isolated_runtime_fixture("t198-hold-journal");
+        let context = runtime::RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::Journal::open(&context).unwrap();
+        let cfg = json!({"allow": {"groups": [420042]}});
+        let live_groups = vec!["group:420042".to_string()];
+        let mut hold_state = HoldState::with_limit(2);
+
+        for n in 1..=4 {
+            let key = format!("group:420042|message:{n}");
+            assert_eq!(
+                journal
+                    .record_received(&key, "group:420042", &format!("{{\"n\":{n}}}"), n)
+                    .unwrap(),
+                inbound::Receipt::New
+            );
+            let outcome = hold_state.record_hold("group:420042", key, None);
+            assert_eq!(
+                outcome,
+                if n <= 2 { HoldOutcome::Held } else { HoldOutcome::Overflowed }
+            );
+        }
+
+        // Batch 1 drains held events 1 and 2; mark them handled as workers finish.
+        let (b1, _) = hold_state.drain_next_batch(
+            crate::config::Mode::Reserved2,
+            &cfg,
+            &live_groups,
+            journal.replayable_with_seq().unwrap(),
+        );
+        assert_eq!(
+            b1.iter().map(|q| q.item.event_key.as_str()).collect::<Vec<_>>(),
+            ["group:420042|message:1", "group:420042|message:2"]
+        );
+        // Simulate event 3 re-entering Hold if config flapped unreadable during replay.
+        assert_eq!(
+            hold_state.record_hold("group:420042", "group:420042|message:3".into(), Some(3)),
+            HoldOutcome::Overflowed
+        );
+        journal
+            .mark_handled(
+                &b1.into_iter().map(|q| q.item.event_key).collect::<Vec<_>>(),
+                10,
+            )
+            .unwrap();
+
+        // Batch 2 replays 3 and 4 in strict seq order.
+        let (b2, _) = hold_state.drain_next_batch(
+            crate::config::Mode::Reserved2,
+            &cfg,
+            &live_groups,
+            journal.replayable_with_seq().unwrap(),
+        );
+        assert_eq!(
+            b2.iter().map(|q| q.item.event_key.as_str()).collect::<Vec<_>>(),
+            ["group:420042|message:3", "group:420042|message:4"]
+        );
+        journal
+            .mark_handled(
+                &b2.into_iter().map(|q| q.item.event_key).collect::<Vec<_>>(),
+                20,
+            )
+            .unwrap();
+
+        let (b3, _) = hold_state.drain_next_batch(
+            crate::config::Mode::Reserved2,
+            &cfg,
+            &live_groups,
+            journal.replayable_with_seq().unwrap(),
+        );
+        assert!(b3.is_empty());
+        assert!(!hold_state.has_pending());
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn t198_chat_and_closed_agent_replay_and_hold_on_unreadable_config() {
+        let item = |conversation: &str, id: &str| inbound::Replayable {
+            event_key: format!("{conversation}|message:{id}"),
+            conversation: conversation.to_string(),
+            raw: "{}".to_string(),
+        };
+        let items = vec![
+            item("group:420042", "1"),
+            item("group:420043", "2"),
+            item("private:8808", "3"),
+            item("private:9999", "4"),
+        ];
+        // Chat mode with allowAllWhenEmpty: true admits non-denied groups/privates, unlike reserved2.
+        let chat_cfg = json!({
+            "ownerQQ": 8808,
+            "allow": {"groups": [], "private": []},
+            "deny": {"groups": [420043]},
+            "allowAllWhenEmpty": true
+        });
+        let (replay_chat, settle_chat) =
+            split_replayable_in_mode(Some(crate::config::Mode::Chat), Some(&chat_cfg), items.clone());
+        assert_eq!(
+            replay_chat.iter().map(|r| r.conversation.as_str()).collect::<Vec<_>>(),
+            ["group:420042", "private:8808", "private:9999"]
+        );
+        assert_eq!(settle_chat, ["group:420043|message:2"]);
+
+        // Closed-agent admits only ownerQQ's private conversation, even when allow.private is empty.
+        let (replay_ca, settle_ca) = split_replayable_in_mode(
+            Some(crate::config::Mode::ClosedAgent),
+            Some(&chat_cfg),
+            items.clone(),
+        );
+        assert_eq!(
+            replay_ca.iter().map(|r| r.conversation.as_str()).collect::<Vec<_>>(),
+            ["private:8808"]
+        );
+        assert_eq!(
+            settle_ca,
+            [
+                "group:420042|message:1",
+                "group:420043|message:2",
+                "private:9999|message:4",
+            ]
+        );
+
+        // Reserved2 never uses allowAllWhenEmpty.
+        let (replay_r2, settle_r2) = split_replayable_in_mode(
+            Some(crate::config::Mode::Reserved2),
+            Some(&chat_cfg),
+            items,
+        );
+        assert!(replay_r2.is_empty());
+        assert_eq!(settle_r2.len(), 4);
+
+        // Mode serves check for chat/closed-agent holds message frames when config is unreadable.
+        assert!(mode_serves(crate::config::Mode::Chat, &["group:420042".into()], "group:420042"));
+        assert!(mode_serves(crate::config::Mode::ClosedAgent, &[], "private:8808"));
+        assert!(!mode_serves(crate::config::Mode::Reserved2, &[], "group:420042"));
     }
 
     #[test]

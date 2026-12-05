@@ -156,8 +156,8 @@ impl SharedJournal {
         self.run(move |j| j.recover_interrupted(now)).await
     }
 
-    pub async fn replayable(&self) -> Result<Vec<Replayable>, String> {
-        self.run(|j| j.replayable()).await
+    pub async fn replayable_with_seq(&self) -> Result<Vec<(i64, Replayable)>, String> {
+        self.run(|j| j.replayable_with_seq()).await
     }
 
     pub async fn set_voice_transcript(&self, event_key: String, transcript: String) -> Result<(), String> {
@@ -486,20 +486,29 @@ impl Journal {
 
     /// 仍需重放的实时事件（`received`），按保存顺序。
     pub fn replayable(&self) -> Result<Vec<Replayable>, String> {
+        self.replayable_with_seq()
+            .map(|rows| rows.into_iter().map(|(_, item)| item).collect())
+    }
+
+    /// 仍需重放的实时事件及库内严格递增序号（`received`），按保存顺序。
+    pub fn replayable_with_seq(&self) -> Result<Vec<(i64, Replayable)>, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT event_key, conversation, raw FROM inbound_events
+                "SELECT seq, event_key, conversation, raw FROM inbound_events
                  WHERE stage = 'received' AND origin = 'live' ORDER BY seq",
             )
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |row| {
-                Ok(Replayable {
-                    event_key: row.get(0)?,
-                    conversation: row.get(1)?,
-                    raw: row.get(2)?,
-                })
+                Ok((
+                    row.get(0)?,
+                    Replayable {
+                        event_key: row.get(1)?,
+                        conversation: row.get(2)?,
+                        raw: row.get(3)?,
+                    },
+                ))
             })
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)

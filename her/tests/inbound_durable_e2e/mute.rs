@@ -575,3 +575,85 @@ fn t113_armed_wake_cancels_on_poke_first_refusal() {
         "no wake was dispatched after poke taught mute: {wakes}"
     );
 }
+
+#[test]
+fn t198_unreadable_config_retries_connect_refresh_mute_notices_and_group_cards() {
+    let root = TempRoot::new("t198-unreadable-mute-card");
+    let until_s = now_seconds() + 600;
+    let harness = start_mute(
+        root.path(),
+        vec![
+            // First connection starts cleanly, then breaks config.json before disconnecting so the
+            // reconnect hits unreadable config on connect_mute_refresh, group cards, whole-group
+            // notice, and self-ban notice.
+            vec![
+                Step::Frame(heartbeat_frame()),
+                Step::AwaitRequests {
+                    path: "/get_group_info",
+                    count: 1,
+                },
+                Step::BreakConfig,
+                Step::Drop,
+            ],
+            vec![
+                Step::AllShut(-1),
+                Step::ShutUp(until_s),
+                // Login echo and heartbeat arrive while config.json is unreadable:
+                // connect_mute_refresh must NOT arm, group cards must defer, and mute notices must queue.
+                Step::Frame(json!({
+                    "echo": "login",
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {"user_id": SELF_ID, "nickname": "小鲸鱼"}
+                })),
+                Step::Frame(heartbeat_frame()),
+                Step::Frame(ban_frame(0, "ban", 0)),
+                Step::Frame(ban_frame(SELF_ID, "ban", 600)),
+                Step::AwaitLog("连接禁言刷新未完成"),
+                Step::AwaitLog("群名片拉取已延后"),
+                Step::AwaitLog("禁言通知已暂存"),
+                // Restore config.json on the same connection: connect refresh, cards, and notices retry.
+                Step::RestoreConfig,
+                Step::AwaitMute(|entry| {
+                    entry["wholeGroup"] == json!(true)
+                        && entry["personalUntil"].as_i64().unwrap_or(0) > 0
+                }),
+                Step::Wait(60_000),
+            ],
+        ],
+        FakeGateway {
+            shut_up_timestamp: Some(0),
+            group_all_shut: Some(0),
+            group_card: Some("小鲸鱼群名片"),
+            ..FakeGateway::default()
+        },
+    );
+
+    assert!(
+        wait_for(Duration::from_secs(40), || {
+            let entry = mute_entry(root.path());
+            entry["wholeGroup"] == json!(true) && entry["personalUntil"].as_i64().unwrap_or(0) > 0
+        }),
+        "mute state was not recovered after config.json became readable again: {}",
+        mute_entry(root.path())
+    );
+    assert!(
+        wait_for(Duration::from_secs(40), || {
+            fs::read_to_string(root.path().join("candidate-out.log"))
+                .unwrap_or_default()
+                .contains("群 420042 的群名片：小鲸鱼群名片")
+        }),
+        "group card fetch did not retry after config.json became readable again:\n{}",
+        fs::read_to_string(root.path().join("candidate-out.log")).unwrap_or_default()
+    );
+    assert!(
+        wait_for(Duration::from_secs(40), || !owner_texts(&harness, "禁言")
+            .is_empty()),
+        "owner mute notice was not delivered after config.json became readable again"
+    );
+    let log = fs::read_to_string(root.path().join("candidate-out.log")).unwrap_or_default();
+    assert!(
+        log.contains("连接禁言刷新未完成") && log.contains("群名片拉取已延后"),
+        "expected visible unreadable-config mute/card logs:\n{log}"
+    );
+}
