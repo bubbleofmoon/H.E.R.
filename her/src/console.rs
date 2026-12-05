@@ -9446,6 +9446,7 @@ fn selected_startup_config(context: &RuntimeContext) -> Result<Option<Value>, St
 }
 
 fn initialize_console(context: &RuntimeContext, cfg: &Value) {
+    crate::backup::sweep_stale_scratch(context, cfg);
     access::harden_selected_state_dir(context);
     // Before the start stamp of config.json is noted: the write-back may change the file.
     finish_settings_write_back(context);

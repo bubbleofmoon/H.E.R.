@@ -858,7 +858,10 @@ fn prune(
     Ok(())
 }
 
-struct Scratch(PathBuf);
+const SCRATCH_PREFIX: &str = ".her-backup-";
+const SCRATCH_LOCK: &str = ".scratch.lock";
+
+struct Scratch(PathBuf, Option<File>);
 impl Scratch {
     fn new(parent: &Path) -> Result<Self, String> {
         let mut random = [0u8; 16];
@@ -867,21 +870,154 @@ impl Scratch {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
-        let dir = parent.join(format!(".her-backup-{name}"));
+        let dir = parent.join(format!("{SCRATCH_PREFIX}{name}"));
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
         builder.create(&dir).map_err(|e| format!("backup staging unavailable: {}", e.kind()))?;
-        let scratch = Self(dir);
+        let mut scratch = Self(dir, None);
         crate::guarded_fs::restrict_path(&scratch.0, crate::guarded_fs::AclPolicy::OwnerOnly)
             .map_err(|_| "backup staging permissions unavailable".to_string())?;
+        let lock_path = scratch.0.join(SCRATCH_LOCK);
+        let lock_file = crate::guarded_file::open_gate(&lock_path, crate::guarded_file::Gate::Create)
+            .map_err(|_| "backup staging lock unavailable".to_string())?;
+        lock_file
+            .try_lock()
+            .map_err(|_| "backup staging lock unavailable".to_string())?;
+        scratch.1 = Some(lock_file);
         Ok(scratch)
     }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        self.1.take();
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn scratch_is_idle(dir: &Path) -> bool {
+    let lock_path = dir.join(SCRATCH_LOCK);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if !meta.is_file() || crate::guarded_file::is_link(&meta) {
+                return false;
+            }
+            let Ok(file) = crate::guarded_file::open_gate(&lock_path, crate::guarded_file::Gate::Existing) else {
+                return false;
+            };
+            if crate::guarded_file::file_link_count(&file).ok() != Some(1) {
+                return false;
+            }
+            file.try_lock().is_ok()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn remove_plain_dir_all(dir: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if crate::guarded_file::is_link(&meta) || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "backup scratch entry is redirected or not a directory",
+        ));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let child_meta = fs::symlink_metadata(&path)?;
+        if crate::guarded_file::is_link(&child_meta) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "backup scratch contains a link",
+            ));
+        }
+        if child_meta.is_dir() {
+            remove_plain_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    fs::remove_dir(dir)
+}
+
+fn is_network_destination(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(prefix))
+                if matches!(
+                    prefix.kind(),
+                    std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)
+                )
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Remove orphaned `.her-backup-*` scratch directories inside `destination` using plain-directory
+/// and link checks without touching live holders, unrelated entries, or missing destinations.
+pub(crate) fn sweep_stale_scratch_in(destination: &Path) -> usize {
+    if !matches!(inspect_destination(destination, false), Ok(true)) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(destination) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(SCRATCH_PREFIX) else {
+            continue;
+        };
+        if suffix.is_empty() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || crate::guarded_file::is_link(&meta) {
+            continue;
+        }
+        if !scratch_is_idle(&path) {
+            continue;
+        }
+        if remove_plain_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Sweep orphaned `.her-backup-*` scratch directories across this runtime's memory-backup and
+/// full-backup destinations without creating missing directories or contacting network shares.
+pub(crate) fn sweep_stale_scratch(context: &RuntimeContext, cfg: &serde_json::Value) -> usize {
+    let mut destinations = Vec::new();
+    if let Ok(memory_dest) = memory_destination(context) {
+        destinations.push(memory_dest);
+    }
+    if let Ok(settings) = Settings::from_config_resolved(context.runtime_root(), cfg) {
+        if !is_network_destination(&settings.destination)
+            && !destinations.iter().any(|existing| existing == &settings.destination)
+        {
+            destinations.push(settings.destination);
+        }
+    }
+    let mut removed = 0usize;
+    for destination in destinations {
+        removed += sweep_stale_scratch_in(&destination);
+    }
+    removed
 }
 
 pub fn run(
@@ -990,6 +1126,7 @@ fn create_memory_snapshot_with(
     check()?;
     let destination = memory_destination(context)?;
     ensure_destination(&destination)?;
+    let _ = sweep_stale_scratch_in(&destination);
     let scratch = Scratch::new(&destination)?;
     let database = scratch.0.join("memory.db");
     let source = crate::memory::open_read_only_for_runtime(context)?;
@@ -1080,6 +1217,7 @@ fn restore_test(context: &RuntimeContext, check: Check<'_>) -> Result<PathBuf, S
     if !inspect_destination(&destination, false)? {
         return Err("no local memory backup to restore".into());
     }
+    let _ = sweep_stale_scratch_in(&destination);
     let _lock = DestinationLock::acquire(&destination, check)?;
     let archive = archive_files(&destination, check)?
         .into_iter()
@@ -1523,6 +1661,7 @@ fn create_snapshot(
     let settings = Settings::from_config_resolved(root, &raw)?;
     let destination = settings.destination;
     ensure_destination(&destination)?;
+    let _ = sweep_stale_scratch_in(&destination);
     let scratch = Scratch::new(&destination)?;
     let inventory = runtime_inventory(context, scope, check)?;
     online_snapshot(
@@ -3494,5 +3633,150 @@ mod tests {
         fs::hard_link(&wal_victim, &wal_path).unwrap();
         let err_wal = super::evolution_db_path(&fixture_wal.context()).unwrap_err();
         assert_eq!(err_wal, "selected evolution database is unavailable");
+    }
+
+    #[test]
+    fn stale_scratch_dirs_are_swept_in_memory_and_full_backup_destinations() {
+        let fixture = Fixture::new("sweep-stale-scratch");
+        let outside = Fixture::new("sweep-outside");
+        let sentinel = outside.0.join("sentinel.txt");
+        fs::write(&sentinel, b"outside-must-remain").unwrap();
+
+        let context = fixture.context();
+        Connection::open(fixture.0.join("data/memory.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE memory(content TEXT); INSERT INTO memory VALUES('ok');")
+            .unwrap();
+
+        let full_dest = fixture.0.join("custom-backups");
+        let memory_dest = fixture.0.join("backups/memory");
+        fs::create_dir_all(&full_dest).unwrap();
+        fs::create_dir_all(&memory_dest).unwrap();
+
+        let config_path = fixture.0.join("config/config.json");
+        let mut config = context.load_config().unwrap();
+        config["backup"]["dir"] = json!("custom-backups");
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        let stale_full = full_dest.join(".her-backup-deadbeefdeadbeefdeadbeefdeadbeef");
+        let stale_mem = memory_dest.join(".her-backup-cafebabecafebabecafebabecafebabe");
+        for dir in [&stale_full, &stale_mem] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("memory.db"), b"abandoned-copy").unwrap();
+        }
+
+        let unrelated_file = full_dest.join(".her-backup-not-a-dir");
+        fs::write(&unrelated_file, b"keep-file").unwrap();
+        let unrelated_dir = memory_dest.join("other-dir");
+        fs::create_dir_all(&unrelated_dir).unwrap();
+        fs::write(unrelated_dir.join("keep.txt"), b"keep-dir-file").unwrap();
+
+        let linked_scratch = full_dest.join(".her-backup-link");
+        #[cfg(windows)]
+        let link_created = crate::subprocess::command_without_console("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(linked_scratch.to_str().unwrap().replace('/', "\\"))
+            .arg(outside.0.to_str().unwrap().replace('/', "\\"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&outside.0, &linked_scratch).is_ok();
+
+        let full_archive = super::create(&context, &|| Ok(())).unwrap();
+        assert!(full_archive.is_file());
+        let mem_run = run_scheduled(
+            &fixture,
+            TaskId::MemoryBackup,
+            timestamp("2026-02-01T04:00:00Z"),
+        );
+        assert_eq!(mem_run.state, RunState::Succeeded, "{mem_run:?}");
+
+        assert!(!stale_full.exists(), "stale full-backup scratch dir must be swept");
+        assert!(!stale_mem.exists(), "stale memory-backup scratch dir must be swept");
+        assert_eq!(fs::read(&unrelated_file).unwrap(), b"keep-file");
+        assert_eq!(fs::read(unrelated_dir.join("keep.txt")).unwrap(), b"keep-dir-file");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"outside-must-remain");
+        if link_created {
+            assert!(fs::symlink_metadata(&linked_scratch).is_ok(), "link itself must not be swept");
+            #[cfg(windows)]
+            let _ = fs::remove_dir(&linked_scratch);
+            #[cfg(unix)]
+            let _ = fs::remove_file(&linked_scratch);
+        }
+    }
+
+    #[test]
+    fn sweep_stale_scratch_preserves_live_holders_inner_links_and_empty_or_unc_destinations() {
+        let fixture = Fixture::new("sweep-guards");
+        let context = fixture.context();
+
+        // 1. Missing destinations remain uncreated (no-op on empty/unconfigured runtimes).
+        let cfg = context.load_config().unwrap();
+        assert_eq!(super::sweep_stale_scratch(&context, &cfg), 0);
+        assert!(!fixture.0.join("backups").exists());
+
+        // 2. Empty existing destinations stay completely empty (no .her-backup.lock created).
+        let full_dest = fixture.0.join("backups");
+        let mem_dest = fixture.0.join("backups/memory");
+        fs::create_dir_all(&mem_dest).unwrap();
+        assert_eq!(super::sweep_stale_scratch(&context, &cfg), 0);
+        assert_eq!(fs::read_dir(&full_dest).unwrap().count(), 1); // only `memory`
+        assert_eq!(fs::read_dir(&mem_dest).unwrap().count(), 0);
+
+        // 3. Active Scratch holder (.scratch.lock held) is preserved while stale sibling is swept.
+        let active = super::Scratch::new(&full_dest).unwrap();
+        let active_dir = active.0.clone();
+        fs::write(active_dir.join("in-progress.db"), b"live").unwrap();
+
+        let stale = full_dest.join(".her-backup-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("abandoned.db"), b"dead").unwrap();
+        let unlocked = crate::guarded_file::open_gate(
+            &stale.join(super::SCRATCH_LOCK),
+            crate::guarded_file::Gate::Create,
+        )
+        .unwrap();
+        drop(unlocked);
+
+        // 4. Inner symlink/junction inside a scratch-named directory must refuse removal.
+        let outside = Fixture::new("sweep-inner-outside");
+        let sentinel = outside.0.join("sentinel.txt");
+        fs::write(&sentinel, b"must-stay").unwrap();
+        let poisoned = mem_dest.join(".her-backup-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        fs::create_dir_all(&poisoned).unwrap();
+        let inner_link = poisoned.join("nested-link");
+        #[cfg(windows)]
+        let inner_created = crate::subprocess::command_without_console("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(inner_link.to_str().unwrap().replace('/', "\\"))
+            .arg(outside.0.to_str().unwrap().replace('/', "\\"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let inner_created = std::os::unix::fs::symlink(&outside.0, &inner_link).is_ok();
+
+        let swept = super::sweep_stale_scratch(&context, &cfg);
+        assert_eq!(swept, 1, "only the unlocked plain stale scratch dir should be swept");
+        assert!(!stale.exists());
+        assert!(active_dir.is_dir(), "live Scratch holder must not be swept");
+        assert_eq!(fs::read(active_dir.join("in-progress.db")).unwrap(), b"live");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"must-stay");
+        if inner_created {
+            assert!(poisoned.is_dir(), "scratch dir containing a link must be left untouched");
+            #[cfg(windows)]
+            let _ = fs::remove_dir(&inner_link);
+            #[cfg(unix)]
+            let _ = fs::remove_file(&inner_link);
+            let _ = fs::remove_dir(&poisoned);
+        }
+        drop(active);
+        assert!(!active_dir.exists(), "Scratch::drop must clean up after lock release");
+
+        // 5. UNC destinations are skipped by startup sweep without contacting the share.
+        #[cfg(windows)]
+        {
+            let unc_cfg = json!({"consoleToken":"backup-fixture","backup":{"dir":r"\\backup-fixture.invalid\share\HER backups"}});
+            assert_eq!(super::sweep_stale_scratch(&context, &unc_cfg), 0);
+        }
     }
 }
