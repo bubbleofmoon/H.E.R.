@@ -1205,8 +1205,10 @@ impl RuntimeContext {
         let text = self
             .read_text(RuntimeArea::Config, "config.json")
             .map_err(ConfigReadError::Unavailable)?;
-        serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|_| ConfigReadError::Invalid)
+        let document: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|_| ConfigReadError::Invalid)?;
+        crate::settings::warn_legacy_sticker_enabled(&document);
+        Ok(document)
     }
 
     /// Applies the stored settings in `data/settings.db` over the parsed `config.json` (`settings::overlay`).
