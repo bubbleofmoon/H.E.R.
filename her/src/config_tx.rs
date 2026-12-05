@@ -1560,7 +1560,21 @@ fn read_setting_path(cfg: &Value, path: &str) -> Option<Value> {
     }
 }
 
+fn validate_writable_setting(path: &str, value: &Value) -> Result<i64, String> {
+    let (min, max) = match path {
+        "socialV2.context.wakeMaxChars" => (500_i64, 20_000_i64),
+        "socialV2.context.wakeRecentLimit" => (0_i64, 20_i64),
+        "role.maxInjectChars" => (1_000_i64, 20_000_i64),
+        _ => return Err(format!("{path} 不支持修改")),
+    };
+    value
+        .as_i64()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("{path} 必须是 {min} 到 {max} 的整数"))
+}
+
 fn write_setting_path(context: &RuntimeContext, path: &str, value: &Value) -> Result<(), String> {
+    let validated = json!(validate_writable_setting(path, value)?);
     let mut file = read_raw_for_edit(context, ConfigBase::RawObject)
         .map_err(|_| "selected runtime config is unavailable".to_string())?;
     if !file.is_object() {
@@ -1571,7 +1585,7 @@ fn write_setting_path(context: &RuntimeContext, path: &str, value: &Value) -> Re
     for (i, k) in parts.iter().enumerate() {
         if i == parts.len() - 1 {
             if let Some(obj) = node.as_object_mut() {
-                obj.insert(k.to_string(), value.clone());
+                obj.insert(k.to_string(), validated.clone());
             }
             break;
         }
