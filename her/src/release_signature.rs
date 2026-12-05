@@ -6,14 +6,10 @@ pub(crate) const MAX_SIGNATURE_BYTES: usize = 4096;
 pub(crate) const MAX_CHECKSUM_BYTES: usize = 1024 * 1024;
 pub(crate) const REFUSED: &str = "release checksum signature missing, invalid or untrusted";
 
-// REPLACE BEFORE v0.1.0 with the owner's offline primary and backup public keys.
-// These are disposable public keys. Their private halves were discarded without storage.
 #[cfg(any(test, not(feature = "release-test-keys")))]
-const PLACEHOLDER_PRIMARY_REPLACE_BEFORE_V0_1_0: &str =
-    "RWQTa6tD0NjcOeAbnrC3D+Fu0ltOpen4f3UOvSCEAiwIy1ZfuYa2Ym4q";
+const PRODUCTION_PRIMARY: &str = include_str!("../release-signing/primary.pub");
 #[cfg(any(test, not(feature = "release-test-keys")))]
-const PLACEHOLDER_BACKUP_REPLACE_BEFORE_V0_1_0: &str =
-    "RWRnmVNxc6T1QsBywSaaJswThYLVAV/CI+DKOuBYNT46Iuvoiutjl5wX";
+const PRODUCTION_BACKUP: &str = include_str!("../release-signing/backup.pub");
 
 #[cfg(all(feature = "release-test-keys", not(debug_assertions)))]
 compile_error!("release-test-keys is restricted to debug fixture builds; never ship test keys");
@@ -24,10 +20,7 @@ const PINNED: [&str; 2] = [
     include_str!("../tests/fixtures/release-signing/backup.pub"),
 ];
 #[cfg(not(any(test, feature = "release-test-keys")))]
-const PINNED: [&str; 2] = [
-    PLACEHOLDER_PRIMARY_REPLACE_BEFORE_V0_1_0,
-    PLACEHOLDER_BACKUP_REPLACE_BEFORE_V0_1_0,
-];
+const PINNED: [&str; 2] = [PRODUCTION_PRIMARY, PRODUCTION_BACKUP];
 
 /// Authenticate the exact received bytes before parsing or trusting any checksum.
 #[cfg(test)]
@@ -183,21 +176,48 @@ mod tests {
     }
 
     #[test]
-    fn fixture_signatures_never_authorize_production_placeholders() {
+    fn fixture_signatures_never_authorize_production_keys() {
         let sums = b"checksum bytes";
         for key in ["primary", "backup", "rotated", "unknown"] {
             assert_eq!(
                 verify_with_keys(
                     sums,
                     &signing::sign(sums, key),
-                    &[
-                        PLACEHOLDER_PRIMARY_REPLACE_BEFORE_V0_1_0,
-                        PLACEHOLDER_BACKUP_REPLACE_BEFORE_V0_1_0,
-                    ]
+                    &[PRODUCTION_PRIMARY, PRODUCTION_BACKUP]
                 ),
                 Err(REFUSED.into())
             );
         }
+    }
+
+    #[test]
+    fn production_signing_metadata_is_valid_and_distinct() {
+        let primary = PRODUCTION_PRIMARY.trim();
+        let backup = PRODUCTION_BACKUP.trim();
+        assert_ne!(primary, backup);
+        PublicKey::from_base64(primary).expect("production primary key must decode");
+        PublicKey::from_base64(backup).expect("production backup key must decode");
+
+        let retired = [
+            "RWQTa6tD0NjcOeAbnrC3D+Fu0ltOpen4f3UOvSCEAiwIy1ZfuYa2Ym4q",
+            "RWRnmVNxc6T1QsBywSaaJswThYLVAV/CI+DKOuBYNT46Iuvoiutjl5wX",
+        ];
+        let synthetic = [
+            include_str!("../tests/fixtures/release-signing/primary.pub").trim(),
+            include_str!("../tests/fixtures/release-signing/backup.pub").trim(),
+            include_str!("../tests/fixtures/release-signing/rotated.pub").trim(),
+            include_str!("../tests/fixtures/release-signing/unknown.pub").trim(),
+        ];
+        for key in [primary, backup] {
+            assert!(!retired.contains(&key));
+            assert!(!synthetic.contains(&key));
+        }
+
+        let generation: u64 = include_str!("../release-signing/trust-generation.txt")
+            .trim()
+            .parse()
+            .expect("trust-generation.txt must be a positive integer");
+        assert!(generation >= 1);
     }
 
     #[test]

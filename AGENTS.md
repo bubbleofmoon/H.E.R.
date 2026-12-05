@@ -61,6 +61,7 @@ Keep files used by the Rust runtime, build, tests, CI or agent workflow; memory 
 - `docs/agents/media-transport.md`: Media and voice delivery.
 - `docs/agents/dependency-recovery.md`: Dependency recovery, relay health and alerts.
 - `docs/agents/lifecycle-tasks.md`: Supervisor lifecycle, health check, jobs and backups.
+- `docs/agents/release-pipeline.md`: Release build, offline signing, verification and publish flow.
 - `docs/agents/domain.md`: Glossary and ADR conventions.
 - `docs/release-smoke.md`: Release window and tray checks.
 - `CONTRIBUTING.md`: Setup, repository hooks, the public scan and license notices.
