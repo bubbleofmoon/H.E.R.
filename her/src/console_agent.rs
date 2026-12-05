@@ -547,6 +547,12 @@ fn approved_group_pre_send_guard(
 ) -> Result<(), (u16, String)> {
     if !authorized()
         || !approved_group_allowed(cfg, key, message)
+        || crate::pipeline::configured_outbound_violation(
+            cfg,
+            message,
+            &crate::pipeline::outbound_secrets(context, cfg),
+        )
+        .is_some()
         || silent_blocks_send(context, cfg, key)?
     {
         return Err((403, "approved group send refused".into()));
@@ -811,6 +817,7 @@ pub(super) fn execute_send(context: &RuntimeContext, cfg: &Value, call: &SendCal
 
 /// Validate the text parts and the final bubbles before running any send.
 pub(super) fn prepare_text_batch(
+    context: &RuntimeContext,
     cfg: &Value,
     messages: Vec<String>,
     what: &str,
@@ -835,8 +842,9 @@ pub(super) fn prepare_text_batch(
     if messages.len() > max_msgs {
         return Err((400, format!("最多发送 {max_msgs} 条")));
     }
+    let secrets = crate::pipeline::outbound_secrets(context, cfg);
     for message in &messages {
-        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, message, &[]) {
+        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, message, &secrets) {
             crate::safe_println!("[console] {what} 被哨兵拦下：{why}");
             return Err((403, "内容触及敏感词限制，已拦截该次发送".to_string()));
         }
@@ -885,7 +893,7 @@ fn burst_inner(context: &RuntimeContext, cfg: &Value, headers: &HashMap<String, 
     if silent_blocks_send(context, cfg, &key)? {
         return Err((403, "当前处于静默状态，暂停对外发送".to_string()));
     }
-    let messages = prepare_text_batch(cfg, messages, "send-burst")?;
+    let messages = prepare_text_batch(context, cfg, messages, "send-burst")?;
     let storage_key = canonical_v2_key(&key).ok_or((400, format!("无效的会话 key：{key}")))?;
     let call = SendCall {
         key: &storage_key,
@@ -1002,7 +1010,8 @@ fn direct_inner(context: &RuntimeContext, cfg: &Value, path: &str, body: &str) -
     if message.encode_utf16().count() as i64 > max_chars {
         return Err((400, format!("单条文本长度上限为 {max_chars} 字")));
     }
-    if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, &message, &[]) {
+    let secrets = crate::pipeline::outbound_secrets(context, cfg);
+    if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, &message, &secrets) {
         crate::safe_println!("[console] send 被哨兵拦下：{why}");
         return Err((403, "内容触及敏感词限制，已拦截该次发送".to_string()));
     }
@@ -1504,5 +1513,59 @@ mod tests {
         assert_eq!(parse_key("group:-1"), None);
         assert_eq!(parse_key("friend:1"), None);
         assert_eq!(parse_key("group:"), None);
+    }
+
+    #[test]
+    fn s4_m1_prepare_text_batch_and_direct_send_block_raw_secrets() {
+        let console_secret = "synthetic-console-secret-xyz987";
+        let onebot_secret = "synthetic-onebot-secret-abc654";
+        let model_val = "fixture-model-val-321";
+        let agent_secret = "synthetic-agent-secret-token-777";
+        let fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(crate::turn_ledger::mint_id("rbridge-s4-m1-")),
+            &json!({
+                "consoleToken": console_secret,
+                "allow": { "groups": [], "private": [7001] },
+                "snowluma": { "httpUrl": "http://127.0.0.1:1", "accessToken": onebot_secret },
+                "socialV2": { "tools": { "sendMessage": true, "sendPrivate": true } }
+            }),
+            &json!({"dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
+        );
+        std::fs::write(fixture.0.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(
+            fixture.0.join("data/social-v2.json"),
+            json!({"conversations":{"private:7001":{"agentToken": agent_secret}}}).to_string(),
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&fixture.0).unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::HARNESS_API_KEY.key,
+            &json!(model_val),
+            "test",
+            "test",
+        )
+        .unwrap();
+        let cfg = context.load_config().unwrap();
+
+        for secret in [console_secret, onebot_secret, model_val, agent_secret] {
+            let err = prepare_text_batch(
+                &context,
+                &cfg,
+                vec![format!("raw {secret} here")],
+                "send-message",
+            )
+            .expect_err("prepare_text_batch must block raw secret literal");
+            assert_eq!(err.0, 403, "expected 403 for {secret}: {err:?}");
+
+            let direct = direct_inner(
+                &context,
+                &cfg,
+                "/api/send/private",
+                &json!({"userId": "7001", "token": agent_secret, "message": format!("leak {secret}")}).to_string(),
+            )
+            .expect_err("direct_inner must block raw secret literal");
+            assert_eq!(direct.0, 403, "expected 403 for direct_inner {secret}: {direct:?}");
+        }
     }
 }

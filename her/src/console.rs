@@ -296,11 +296,15 @@ pub(crate) struct Request {
 
 const ROLE_POST_MAX_BODY_BYTES: usize = 1_000_000;
 const BOUNDED_POST_MAX_BODY_BYTES: usize = ROLE_POST_MAX_BODY_BYTES;
+const GLOBAL_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const BODY_TOO_LARGE_ERROR: &str = "请求体过大（超过 1MB）";
+const GLOBAL_BODY_TOO_LARGE_ERROR: &str = "请求体过大";
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestReadError {
     Invalid,
+    PayloadTooLarge,
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
@@ -346,13 +350,43 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
+    read_request_with_timeouts(
+        stream,
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
+    )
+}
+
+fn apply_read_deadline(
+    stream: &TcpStream,
+    per_read: std::time::Duration,
+    deadline: std::time::Instant,
+) -> Result<(), RequestReadError> {
+    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+        return Err(RequestReadError::Invalid);
+    };
+    if remaining.is_zero() {
+        return Err(RequestReadError::Invalid);
+    }
+    let slice = per_read
+        .min(remaining)
+        .max(std::time::Duration::from_millis(1));
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .map_err(|_| RequestReadError::Invalid)?;
+        .set_read_timeout(Some(slice))
+        .map_err(|_| RequestReadError::Invalid)
+}
+
+fn read_request_with_timeouts(
+    stream: &mut TcpStream,
+    per_read: std::time::Duration,
+    total_deadline: std::time::Duration,
+) -> Result<Request, RequestReadError> {
+    let deadline = std::time::Instant::now() + total_deadline;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     // 先读到头部结束
     loop {
+        apply_read_deadline(stream, per_read, deadline)?;
         let n = stream
             .read(&mut chunk)
             .map_err(|_| RequestReadError::Invalid)?;
@@ -364,6 +398,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
             break;
         }
         if buf.len() > 1 << 20 {
+            return Err(RequestReadError::Invalid);
+        }
+        if std::time::Instant::now() >= deadline {
             return Err(RequestReadError::Invalid);
         }
     }
@@ -391,13 +428,17 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
     };
 
     let bounded_json_post = front::is_bounded_json_request(&method, &path);
+    let max_body_bytes = if bounded_json_post {
+        BOUNDED_POST_MAX_BODY_BYTES
+    } else {
+        GLOBAL_MAX_BODY_BYTES
+    };
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut duplicate_framing_header = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
-            if bounded_json_post
-                && matches!(key.as_str(), "content-length" | "transfer-encoding")
+            if matches!(key.as_str(), "content-length" | "transfer-encoding")
                 && headers.contains_key(&key)
             {
                 duplicate_framing_header = true;
@@ -416,88 +457,101 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
         }
     }
 
-    if bounded_json_post && duplicate_framing_header {
+    if duplicate_framing_header {
         return Err(RequestReadError::Invalid);
     }
 
     let declared_length = headers.get("content-length");
     let transfer_encoding = headers.get("transfer-encoding");
-    if bounded_json_post && declared_length.is_some() && transfer_encoding.is_some() {
+    if declared_length.is_some() && transfer_encoding.is_some() {
         return Err(RequestReadError::Invalid);
     }
 
-    if bounded_json_post {
-        if let Some(encoding) = transfer_encoding {
-            // The local console supports exactly one bounded HTTP/1.1 chunked coding on these
-            // JSON POSTs. Other transfer codings are rejected rather than being misread as an
-            // empty body or passed through to a handler.
-            if !encoding.eq_ignore_ascii_case("chunked") {
-                return Err(RequestReadError::Invalid);
-            }
-            let initial_body = &buf[head_end + 4..];
-            return match read_chunked_request_body(
-                stream,
-                initial_body,
-                BOUNDED_POST_MAX_BODY_BYTES,
-            )? {
-                ChunkedRequestBody::Complete(body_bytes) => {
-                    let body = decode_request_body(&path, &body_bytes)?;
-                    Ok(Request {
-                        method, path, query: parse_query(&raw_query), headers, body,
-                        body_too_large: false,
-                    })
-                },
-                ChunkedRequestBody::TooLarge => Ok(Request {
+    if let Some(encoding) = transfer_encoding {
+        // The local console supports exactly one bounded HTTP/1.1 chunked coding.
+        // Other transfer codings are rejected rather than being misread as an
+        // empty body or passed through to a handler.
+        if !encoding.eq_ignore_ascii_case("chunked") {
+            return Err(RequestReadError::Invalid);
+        }
+        let initial_body = &buf[head_end + 4..];
+        return match read_chunked_request_body_with_deadline(
+            stream,
+            initial_body,
+            max_body_bytes,
+            per_read,
+            deadline,
+        )? {
+            ChunkedRequestBody::Complete(body_bytes) => {
+                let body = decode_request_body(&path, &body_bytes)?;
+                Ok(Request {
                     method,
                     path,
                     query: parse_query(&raw_query),
                     headers,
-                    body: String::new(),
-                    body_too_large: true,
-                }),
-            };
-        }
+                    body,
+                    body_too_large: false,
+                })
+            }
+            ChunkedRequestBody::TooLarge => {
+                if bounded_json_post {
+                    Ok(Request {
+                        method,
+                        path,
+                        query: parse_query(&raw_query),
+                        headers,
+                        body: String::new(),
+                        body_too_large: true,
+                    })
+                } else {
+                    Err(RequestReadError::PayloadTooLarge)
+                }
+            }
+        };
     }
 
-    let want = if bounded_json_post {
-        if let Some(value) = declared_length {
-            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(RequestReadError::Invalid);
-            }
-            if decimal_exceeds_limit(value, BOUNDED_POST_MAX_BODY_BYTES) {
-                return Ok(Request {
+    let want = if let Some(value) = declared_length {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(RequestReadError::Invalid);
+        }
+        if decimal_exceeds_limit(value, max_body_bytes) {
+            return if bounded_json_post {
+                Ok(Request {
                     method,
                     path,
                     query: parse_query(&raw_query),
                     headers,
                     body: String::new(),
                     body_too_large: true,
-                });
-            }
-            value.parse::<usize>().map_err(|_| RequestReadError::Invalid)?
-        } else {
-            0
+                })
+            } else {
+                Err(RequestReadError::PayloadTooLarge)
+            };
         }
+        value.parse::<usize>().map_err(|_| RequestReadError::Invalid)?
     } else {
-        declared_length
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0)
+        0
     };
-    if bounded_json_post && want > BOUNDED_POST_MAX_BODY_BYTES {
-        return Ok(Request {
-            method,
-            path,
-            query: parse_query(&raw_query),
-            headers,
-            body: String::new(),
-            body_too_large: true,
-        });
+    if want > max_body_bytes {
+        return if bounded_json_post {
+            Ok(Request {
+                method,
+                path,
+                query: parse_query(&raw_query),
+                headers,
+                body: String::new(),
+                body_too_large: true,
+            })
+        } else {
+            Err(RequestReadError::PayloadTooLarge)
+        };
     }
 
     let initial_body = &buf[head_end + 4..];
     let initial_len = initial_body.len().min(want);
     let mut body_bytes = initial_body[..initial_len].to_vec();
     while body_bytes.len() < want {
+        apply_read_deadline(stream, per_read, deadline)?;
         let n = stream
             .read(&mut chunk)
             .map_err(|_| RequestReadError::Invalid)?;
@@ -506,6 +560,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, RequestReadError> {
         }
         let remaining = want - body_bytes.len();
         body_bytes.extend_from_slice(&chunk[..n.min(remaining)]);
+        if body_bytes.len() < want && std::time::Instant::now() >= deadline {
+            return Err(RequestReadError::Invalid);
+        }
     }
     if path == "/api/memory/acl" && body_bytes.len() != want {
         return Err(RequestReadError::Invalid);
@@ -533,14 +590,23 @@ struct RequestBodyReader<'a> {
     stream: &'a mut TcpStream,
     buffered: Vec<u8>,
     position: usize,
+    per_read: std::time::Duration,
+    deadline: std::time::Instant,
 }
 
 impl<'a> RequestBodyReader<'a> {
-    fn new(stream: &'a mut TcpStream, initial: &[u8]) -> Self {
+    fn new(
+        stream: &'a mut TcpStream,
+        initial: &[u8],
+        per_read: std::time::Duration,
+        deadline: std::time::Instant,
+    ) -> Self {
         Self {
             stream,
             buffered: initial.to_vec(),
             position: 0,
+            per_read,
+            deadline,
         }
     }
 
@@ -549,6 +615,7 @@ impl<'a> RequestBodyReader<'a> {
             self.buffered.drain(..self.position);
             self.position = 0;
         }
+        apply_read_deadline(self.stream, self.per_read, self.deadline)?;
         let mut chunk = [0u8; 4096];
         let count = self
             .stream
@@ -573,6 +640,22 @@ impl<'a> RequestBodyReader<'a> {
                 .copy_from_slice(&self.buffered[self.position..self.position + count]);
             self.position += count;
             written += count;
+        }
+        Ok(())
+    }
+
+    fn read_exact_into(&mut self, dest: &mut Vec<u8>, len: usize) -> Result<(), RequestReadError> {
+        const STEP: usize = 64 * 1024;
+        let mut remaining = len;
+        while remaining > 0 {
+            if self.position == self.buffered.len() {
+                self.fill()?;
+            }
+            let available = self.buffered.len() - self.position;
+            let take = available.min(remaining).min(STEP);
+            dest.extend_from_slice(&self.buffered[self.position..self.position + take]);
+            self.position += take;
+            remaining -= take;
         }
         Ok(())
     }
@@ -607,17 +690,34 @@ impl<'a> RequestBodyReader<'a> {
     }
 }
 
+#[cfg(test)]
 fn read_chunked_request_body(
     stream: &mut TcpStream,
     initial: &[u8],
     max_body_bytes: usize,
+) -> Result<ChunkedRequestBody, RequestReadError> {
+    read_chunked_request_body_with_deadline(
+        stream,
+        initial,
+        max_body_bytes,
+        std::time::Duration::from_secs(10),
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
+}
+
+fn read_chunked_request_body_with_deadline(
+    stream: &mut TcpStream,
+    initial: &[u8],
+    max_body_bytes: usize,
+    per_read: std::time::Duration,
+    deadline: std::time::Instant,
 ) -> Result<ChunkedRequestBody, RequestReadError> {
     const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
     const MAX_TRAILER_BYTES: usize = 16 * 1024;
     const MAX_CHUNK_COUNT: usize = 65_536;
     const MAX_CHUNK_FRAMING_BYTES: usize = 512 * 1024;
 
-    let mut reader = RequestBodyReader::new(stream, initial);
+    let mut reader = RequestBodyReader::new(stream, initial, per_read, deadline);
     let mut body = Vec::new();
     let mut chunk_count = 0usize;
     let mut framing_bytes = 0usize;
@@ -684,9 +784,7 @@ fn read_chunked_request_body(
         if chunk_count > MAX_CHUNK_COUNT {
             return Err(RequestReadError::Invalid);
         }
-        let start = body.len();
-        body.resize(start + chunk_size, 0);
-        reader.read_exact(&mut body[start..])?;
+        reader.read_exact_into(&mut body, chunk_size)?;
         let mut delimiter = [0u8; 2];
         reader.read_exact(&mut delimiter)?;
         if delimiter != *b"\r\n" {
@@ -6620,8 +6718,9 @@ fn resume_send_batch(
     send_guard(context, cfg, key, &epoch)?;
     let candidates: Vec<String> = resend.iter().map(|idx| batch.messages[*idx].clone()).collect();
     if candidates.iter().any(|m| m.is_empty()) { return Err((400, "归一化后恢复批次包含空消息".into())); }
+    let secrets = crate::pipeline::outbound_secrets(context, cfg);
     for message in &candidates {
-        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, message, &[]) {
+        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, message, &secrets) {
             crate::safe_println!("[console] send-resume 被哨兵拦下：{why}");
             return Err((403, "内容触及敏感词限制，已拦截该次发送".into()));
         }
@@ -6786,7 +6885,7 @@ fn send_message_inner(
             ));
         }
     }
-    let messages = agent::prepare_text_batch(cfg, messages, "send-message")?;
+    let messages = agent::prepare_text_batch(context, cfg, messages, "send-message")?;
     let storage_key = canonical_v2_key(&key).ok_or((400, format!("无效的会话 key：{key}")))?;
     let call = agent::SendCall {
         key: &storage_key,
@@ -7022,6 +7121,7 @@ pub(crate) fn say_voice_fallback_text(
     req: &crate::voice_delivery::TextFallbackRequest<'_>,
 ) -> (u16, Value) {
     let messages = match agent::prepare_text_batch(
+        context,
         cfg,
         vec![req.canonical_text.to_string()],
         "say-voice-fallback",
@@ -9085,6 +9185,17 @@ fn handle_conn_with_migration(
 ) {
     let req = match read_request(&mut stream) {
         Ok(req) => req,
+        Err(RequestReadError::PayloadTooLarge) => {
+            respond(
+                &mut stream,
+                front::ConsoleResponse::from((
+                    413,
+                    "application/json; charset=utf-8".to_string(),
+                    json!({ "ok": false, "error": GLOBAL_BODY_TOO_LARGE_ERROR }).to_string(),
+                )),
+            );
+            return;
+        }
         Err(RequestReadError::Invalid) => return,
     };
     let port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -9434,21 +9545,88 @@ pub fn serve(
         context.clone(),
         PENDING_REVOCATION_MAINTENANCE_EVERY,
     );
+    let active_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
-                let cfg = cfg.clone();
-                let context = context.clone();
-                let startup = startup.clone();
-                let migration = migration.clone();
-                std::thread::spawn(move || {
-                    handle_conn_with_migration(s, cfg, context, startup, Some(migration))
-                });
+                dispatch_accepted_stream(
+                    s,
+                    cfg.clone(),
+                    context.clone(),
+                    startup.clone(),
+                    migration.clone(),
+                    &active_conns,
+                    MAX_CONCURRENT_CONNECTIONS,
+                );
             }
             Err(e) => crate::safe_println!("[console] 接受连接失败：{e}"),
         }
     }
     Ok(())
+}
+
+struct ActiveConnGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl ActiveConnGuard {
+    fn try_acquire(
+        counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+    ) -> Option<Self> {
+        let mut current = counter.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter.clone())),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn reject_saturated_connection(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+    respond(
+        &mut stream,
+        front::ConsoleResponse::from((
+            503,
+            "application/json; charset=utf-8".to_string(),
+            json!({ "ok": false, "error": "服务器连接数已达上限，请稍后再试" }).to_string(),
+        )),
+    );
+}
+
+fn dispatch_accepted_stream(
+    s: TcpStream,
+    cfg: Value,
+    context: RuntimeContext,
+    startup: std::sync::Arc<std::sync::Mutex<bool>>,
+    migration: std::sync::Arc<std::sync::Mutex<Option<crate::memory::MigrationHandle>>>,
+    active_conns: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    max_conns: usize,
+) {
+    let Some(guard) = ActiveConnGuard::try_acquire(active_conns, max_conns) else {
+        reject_saturated_connection(s);
+        return;
+    };
+    if let Err(err) = std::thread::Builder::new().spawn(move || {
+        let _guard = guard;
+        handle_conn_with_migration(s, cfg, context, startup, Some(migration));
+    }) {
+        crate::safe_println!("[console] 无法创建连接处理线程：{err}");
+    }
 }
 
 fn selected_startup_config(context: &RuntimeContext) -> Result<Option<Value>, String> {
@@ -22789,6 +22967,245 @@ pub(super) mod tests {
             .filter(|r| r.path == "/send_group_msg")
             .collect();
         assert_eq!(sent_msgs.len(), 2);
+    }
+
+    #[test]
+    fn s4_m1_resume_send_batch_blocks_raw_secrets() {
+        let secret = "synthetic-resume-console-secret-888";
+        let (root, _initial_context) = fixture_runtime("s4-m1-resume-secret", secret);
+        let key = "private:7001";
+        let token = "fixture-resume-secret-agent";
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let onebot_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        drop(listener);
+        let mut cfg: Value =
+            serde_json::from_slice(&std::fs::read(root.0.join("config/config.json")).unwrap())
+                .unwrap();
+        cfg["allow"] = json!({"groups": [], "private": ["7001"]});
+        cfg["socialV2"] = json!({"tools": {"sendMessage": true}});
+        cfg["snowluma"] = json!({"httpUrl": onebot_url, "accessToken": "fixture-onebot-tok"});
+        std::fs::write(
+            root.0.join("config/config.json"),
+            serde_json::to_vec_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("data/social-v2.json"),
+            json!({"conversations": { (key): {"agentToken": token} }}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("dependencies.json"),
+            json!({"dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1", "onebot": onebot_url})
+                .to_string(),
+        )
+        .unwrap();
+        let context = RuntimeContext::from_root(&root.0).unwrap();
+        let epoch = crate::send_outbox::token_epoch(token);
+        let recorded = crate::recorded_send::Recorded::begin(
+            &context,
+            now_ms,
+            now_ms(),
+            json!({
+                "key": key,
+                "epoch": epoch,
+                "messages": [format!("leak {secret}")],
+                "delays": [0],
+                "replyTo": Value::Null,
+                "atUser": Value::Null,
+                "turnScope": Value::Null
+            }),
+        )
+        .unwrap();
+        let batch_id = recorded.batch_id().to_string();
+        drop(recorded);
+        let cfg = context.load_config().unwrap();
+        let ob = onebot_for_runtime(&context, &cfg).unwrap();
+        let err = resume_send_batch(&context, &cfg, &ob, key, "private", "7001", token, &batch_id)
+            .expect_err("resume_send_batch must block raw secret literal");
+        assert_eq!(err.0, 403, "expected 403 blocking raw secret: {err:?}");
+    }
+
+    #[test]
+    fn s3_m1_unbounded_routes_reject_conflicting_framing_and_oversized_body() {
+        fn send_raw_and_read(raw: &[u8]) -> Result<Request, RequestReadError> {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = raw.to_vec();
+            let writer = std::thread::spawn(move || {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.write_all(&payload).unwrap();
+                let _ = client.shutdown(std::net::Shutdown::Write);
+            });
+            let (mut stream, _) = listener.accept().unwrap();
+            let res = read_request(&mut stream);
+            writer.join().unwrap();
+            res
+        }
+
+        for bad in [
+            b"POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
+            b"POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+            b"POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n".as_slice(),
+            b"POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n".as_slice(),
+        ] {
+            assert!(
+                matches!(send_raw_and_read(bad), Err(RequestReadError::Invalid)),
+                "unbounded route must reject invalid framing: {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        let oversized_cl = format!(
+            "POST /api/socialV2/forward-media HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            GLOBAL_MAX_BODY_BYTES + 1
+        );
+        assert!(
+            matches!(
+                send_raw_and_read(oversized_cl.as_bytes()),
+                Err(RequestReadError::PayloadTooLarge)
+            ),
+            "oversized Content-Length on BodyLimit::None route must be rejected before routing"
+        );
+
+        let oversized_chunk = format!(
+            "POST /api/socialV2/config HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            GLOBAL_MAX_BODY_BYTES + 1
+        );
+        assert!(
+            matches!(
+                send_raw_and_read(oversized_chunk.as_bytes()),
+                Err(RequestReadError::PayloadTooLarge)
+            ),
+            "oversized chunked body on BodyLimit::None route must be rejected"
+        );
+    }
+
+    #[test]
+    fn s3_l1_read_request_enforces_cumulative_slowloris_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let header = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            for byte in header.chunks(1) {
+                if client.write_all(byte).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        let result = read_request_with_timeouts(
+            &mut stream,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(120),
+        );
+        let _ = writer.join();
+        assert!(
+            matches!(result, Err(RequestReadError::Invalid)),
+            "slowloris byte-trickle exceeding total deadline must fail even when per-read timeout is higher"
+        );
+    }
+
+    #[test]
+    fn s3_l1_serve_caps_concurrent_connections_with_503() {
+        let (_root, context) = fixture_runtime("s3-l1-conn-cap", "fixture-conn-cap-token");
+        let cfg = context.load_config().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active_srv = active.clone();
+        let startup = std::sync::Arc::new(std::sync::Mutex::new(true));
+        let migration = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = stop.clone();
+
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        dispatch_accepted_stream(
+                            s,
+                            cfg.clone(),
+                            context.clone(),
+                            startup.clone(),
+                            migration.clone(),
+                            &active_srv,
+                            2,
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let held1 = TcpStream::connect(addr).unwrap();
+        let held2 = TcpStream::connect(addr).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while active.load(std::sync::atomic::Ordering::Acquire) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let mut third = TcpStream::connect(addr).unwrap();
+        third.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        third.write_all(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        let _ = std::io::Read::read_to_string(&mut third, &mut resp);
+        drop(held1);
+        drop(held2);
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = server.join();
+        assert!(
+            resp.starts_with("HTTP/1.1 503 "),
+            "saturated server must return 503 instead of spawning unbounded threads: {resp:?}"
+        );
+    }
+
+    #[test]
+    fn s2_l1_auth_change_password_throttles_repeated_wrong_current_passwords() {
+        let (_root, context) = fixture_runtime("s2-l1-change-pw-throttle", BROWSER_FIXTURE_TOKEN);
+        let pw = "初始正确密码-123";
+        crate::console_auth::first_run(&context, BROWSER_FIXTURE_TOKEN, pw, "administrator").unwrap();
+        let cookie = cookie_pair(&browser_reply(
+            &context,
+            &post_browser_auth("/api/auth/login", None, json!({"password": pw})),
+        ));
+
+        for attempt in 1..=5 {
+            let reply = browser_reply(
+                &context,
+                &post_browser_auth(
+                    "/api/auth/change-password",
+                    Some(&cookie),
+                    json!({"currentPassword": "wrong-current-password", "newPassword": "新密码-987654"}),
+                ),
+            );
+            assert_eq!(
+                reply.status, 401,
+                "attempt {attempt} wrong currentPassword should return 401: {}",
+                reply.body
+            );
+        }
+
+        let throttled = browser_reply(
+            &context,
+            &post_browser_auth(
+                "/api/auth/change-password",
+                Some(&cookie),
+                json!({"currentPassword": pw, "newPassword": "新密码-987654"}),
+            ),
+        );
+        assert_eq!(
+            throttled.status, 429,
+            "6th change-password attempt after 5 failures must be throttled with 429: {}",
+            throttled.body
+        );
     }
 
     mod memory_ticket17_tests { include!("memory_ticket17_tests.rs"); }

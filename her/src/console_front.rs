@@ -1108,10 +1108,14 @@ pub(crate) fn memory_agent_call(req: &Request) -> bool {
 }
 
 pub(super) fn presented_console_token(req: &Request) -> Option<&str> {
-    req.query
-        .get("token")
-        .or_else(|| req.headers.get("x-console-token"))
-        .map(String::as_str)
+    if req.method == "GET" {
+        req.query
+            .get("token")
+            .or_else(|| req.headers.get("x-console-token"))
+            .map(String::as_str)
+    } else {
+        req.headers.get("x-console-token").map(String::as_str)
+    }
 }
 
 pub(super) fn token_supplied(req: &Request, expected: &str) -> bool {
@@ -1858,6 +1862,21 @@ fn auth_change_password_route(
             err(400, "管理员密码至少需要 8 个字符，且不能超过 1024 个字符")
         }
         Err(ChangePasswordError::WrongCurrent) => err(401, "当前密码错误"),
+        Err(ChangePasswordError::Throttled {
+            retry_after_ms,
+            consecutive_failures,
+        }) => ConsoleResponse::from((
+            429,
+            "application/json; charset=utf-8".to_string(),
+            json!({
+                "ok": false,
+                "error": "尝试次数过多，请稍后再试",
+                "consecutiveFailures": consecutive_failures,
+                "retryAfterMs": retry_after_ms,
+                "retryAfterSeconds": auth_retry_seconds(retry_after_ms),
+            })
+            .to_string(),
+        )),
         Err(ChangePasswordError::Revoked) => err(401, "console credential was revoked"),
         Err(ChangePasswordError::NotSet) => err(409, "尚未设置管理员密码"),
         Err(ChangePasswordError::Busy | ChangePasswordError::Unavailable) => {
@@ -3590,5 +3609,37 @@ mod tests {
                 "agent request must be denied with 403 on {method} {path}: {denial:?}"
             );
         }
+    }
+
+    #[test]
+    fn s2_l2_post_rejects_query_string_console_token() {
+        let (_root, context) = super::super::tests::fixture_runtime(
+            "s2-l2-post-query-token",
+            "fixture-front-token",
+        );
+        let cfg = context.load_config().unwrap();
+        let port = 3999;
+
+        let mut get_req = Request {
+            method: "GET".to_string(),
+            path: "/api/status".to_string(),
+            query: HashMap::from([("token".to_string(), "fixture-front-token".to_string())]),
+            headers: HashMap::from([("host".to_string(), format!("127.0.0.1:{port}"))]),
+            body: String::new(),
+            body_too_large: false,
+        };
+        let get_res = handle_http_request(None, &get_req, &cfg, &context, port);
+        assert_eq!(get_res.status, 200, "GET ?token= remains accepted: {}", get_res.body);
+
+        get_req.method = "POST".to_string();
+        get_req.path = "/api/socialV2/config".to_string();
+        get_req.headers.insert("content-type".to_string(), "application/json".to_string());
+        get_req.body = json!({}).to_string();
+        let post_res = handle_http_request(None, &get_req, &cfg, &context, port);
+        assert_eq!(
+            post_res.status, 401,
+            "state-changing POST must not authenticate via ?token= query string: {}",
+            post_res.body
+        );
     }
 }

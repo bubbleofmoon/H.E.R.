@@ -1528,7 +1528,8 @@ impl Hub {
             let deferred = still_valid && outcome.is_deferred();
             if still_valid && !held && !is_ok && !model_error {
                 if let Some(message) = outcome.error_message() {
-                    let shown = if crate::pipeline::configured_outbound_violation(&cfg, message, &[]).is_some() {
+                    let secrets = crate::pipeline::outbound_secrets(&self.context, &cfg);
+                    let shown = if crate::pipeline::configured_outbound_violation(&cfg, message, &secrets).is_some() {
                         "（涉及敏感内容，已遮蔽）".to_string()
                     } else {
                         crate::activity::slice(message, 500)
