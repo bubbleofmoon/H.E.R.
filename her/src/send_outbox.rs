@@ -183,25 +183,36 @@ impl Batch {
 
 pub(crate) const PERSONA_FAILURE_SEND: &str = "persona-failure";
 
-/// A terminal line must not collide with an earlier reply or an unresolved delivery.
+/// A terminal line must not collide with an earlier reply or an unresolved delivery in the active turn.
 pub(crate) fn blocks_persona_failure(records: &[Value], key: &str, epochs: &[String], began: i64) -> bool {
+    if epochs.is_empty() {
+        return false;
+    }
     let mut batches = std::collections::HashMap::<&str, Vec<&Value>>::new();
     for record in records {
-        if record["k"] == "intent" && record["key"] == key {
-            if !matches!(record["purpose"].as_str(), Some("ack" | PERSONA_FAILURE_SEND))
+        if record["k"] == "intent" {
+            if record["key"] == key
                 && record["epoch"].as_str().is_some_and(|epoch| epochs.iter().any(|e| e == epoch))
                 && record["t"].as_i64().is_some_and(|at| at >= began)
             {
-                return true;
+                if !matches!(record["purpose"].as_str(), Some("ack" | PERSONA_FAILURE_SEND)) {
+                    return true;
+                }
+                let Some(id) = record["batch"].as_str() else { return true };
+                batches.entry(id).or_default().push(record);
             }
-            let Some(id) = record["batch"].as_str() else { return true };
-            batches.entry(id).or_default().push(record);
-        } else if let Some(events) = record["batch"].as_str().and_then(|id| batches.get_mut(id)) {
-            events.push(record);
+        } else if !batches.is_empty() {
+            if let Some(events) = record["batch"].as_str().and_then(|id| batches.get_mut(id)) {
+                events.push(record);
+            }
         }
     }
     batches.into_iter().any(|(id, events)| {
-        fold_matching_batch(events, id).is_none_or(|batch| batch.items.iter().any(ItemState::needs_verification))
+        fold_matching_batch(events, id).is_none_or(|batch| {
+            batch.items.iter().any(ItemState::needs_verification)
+                || (batch.purpose == PERSONA_FAILURE_SEND
+                    && batch.items.iter().any(|s| matches!(s, ItemState::Confirmed { .. })))
+        })
     })
 }
 
@@ -556,5 +567,64 @@ mod tests {
         assert!(append_record(&context, &intent("b1", "group:1", &["a"])).is_err());
         assert!(!root.join("data/history").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn t327_blocks_persona_failure_scopes_to_active_turn_and_ignores_historical_missing_batch() {
+        let records = vec![
+            // Historical intent from an earlier epoch lacking `batch`.
+            json!({ "k": "intent", "key": "group:1", "epoch": "old-ep", "messages": ["legacy"], "t": 100 }),
+            // Historical intent from the same epoch (e.g. reused chat token) before `began` lacking `batch`.
+            json!({ "k": "intent", "key": "group:1", "epoch": "cur-ep", "messages": ["legacy-same-ep"], "t": 900 }),
+            // Historical unresolved intent from an earlier epoch.
+            intent("b-old-unk", "group:1", &["old-reply"]),
+            json!({ "batch": "b-old-unk", "k": "attempt", "idx": 0, "t": 1001 }),
+            // Another conversation's active reply in the same epoch.
+            json!({ "batch": "b-other", "k": "intent", "key": "group:2", "epoch": "cur-ep", "messages": ["other"], "t": 2000 }),
+            // Current turn confirmed ack does not block.
+            json!({ "batch": "b-ack", "k": "intent", "key": "group:1", "epoch": "cur-ep", "purpose": "ack", "messages": ["..."], "t": 2000 }),
+            json!({ "batch": "b-ack", "k": "attempt", "idx": 0, "t": 2001 }),
+            json!({ "batch": "b-ack", "k": "confirmed", "idx": 0, "messageId": 10, "t": 2002 }),
+            // Current turn pending persona-failure intent (written by Recorded::begin before in-loop guard).
+            json!({ "batch": "b-pf", "k": "intent", "key": "group:1", "epoch": "cur-ep", "purpose": PERSONA_FAILURE_SEND, "messages": ["sorry"], "t": 2005 }),
+        ];
+        let epochs = vec!["cur-ep".to_string()];
+        assert!(
+            !blocks_persona_failure(&records, "group:1", &epochs, 2000),
+            "historical intents lacking batch or from prior turns must not block active turn"
+        );
+
+        // Active-turn reply blocks (including across mid-turn rotated epoch).
+        let mut with_reply = records.clone();
+        with_reply.push(json!({ "batch": "b-reply", "k": "intent", "key": "group:1", "epoch": "cur-ep-1", "messages": ["hi"], "t": 2010 }));
+        assert!(
+            blocks_persona_failure(&with_reply, "group:1", &["cur-ep-1".into(), "cur-ep".into()], 2000),
+            "active-turn reply in rotated epoch must block"
+        );
+
+        // Active-turn unresolved ack blocks.
+        let mut with_unk_ack = records.clone();
+        with_unk_ack.push(json!({ "batch": "b-ack-2", "k": "intent", "key": "group:1", "epoch": "cur-ep", "purpose": "ack", "messages": ["..."], "t": 2010 }));
+        with_unk_ack.push(json!({ "batch": "b-ack-2", "k": "attempt", "idx": 0, "t": 2011 }));
+        assert!(
+            blocks_persona_failure(&with_unk_ack, "group:1", &epochs, 2000),
+            "active-turn unresolved ack must block"
+        );
+
+        // Active-turn intent lacking batch still fails closed.
+        let mut with_active_missing_batch = records.clone();
+        with_active_missing_batch.push(json!({ "k": "intent", "key": "group:1", "epoch": "cur-ep", "purpose": "ack", "messages": ["..."], "t": 2010 }));
+        assert!(
+            blocks_persona_failure(&with_active_missing_batch, "group:1", &epochs, 2000),
+            "active-turn malformed intent lacking batch must still block"
+        );
+
+        // Active-turn confirmed persona-failure blocks a duplicate persona-failure send.
+        let mut with_confirmed_pf = records;
+        with_confirmed_pf.push(json!({ "batch": "b-pf", "k": "confirmed", "idx": 0, "messageId": 77, "t": 2006 }));
+        assert!(
+            blocks_persona_failure(&with_confirmed_pf, "group:1", &epochs, 2000),
+            "active-turn confirmed persona-failure must block duplicate"
+        );
     }
 }
