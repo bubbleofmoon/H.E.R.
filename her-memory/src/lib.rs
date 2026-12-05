@@ -552,6 +552,12 @@ fn search(
 
 /// 同 `search`；`count_hits=false` 只读（唤醒提示词渲染用），不改 `hits` / `last_used_at`；
 /// 内容真正送达后由 `record_hits` 按送达的 id 计数。
+#[derive(Clone, Copy)]
+struct SearchOptions {
+    count_hits: bool,
+    allow_fallback: bool,
+}
+
 fn search_with(
     conn: &Connection,
     reader_key: &str,
@@ -560,6 +566,61 @@ fn search_with(
     kinds: &[String],
     limit: usize,
     count_hits: bool,
+) -> rusqlite::Result<Vec<Hit>> {
+    search_with_options(
+        conn,
+        reader_key,
+        is_owner,
+        query,
+        kinds,
+        limit,
+        SearchOptions {
+            count_hits,
+            allow_fallback: true,
+        },
+    )
+}
+
+#[cfg(test)]
+fn legacy_search(reader: &Reader<'_>, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
+    search_with_options(
+        reader.conn,
+        &reader.key,
+        reader.is_owner,
+        query,
+        &[],
+        limit,
+        SearchOptions {
+            count_hits: false,
+            allow_fallback: true,
+        },
+    )
+}
+
+#[cfg(test)]
+fn legacy_fts_search(reader: &Reader<'_>, query: &str, limit: usize) -> rusqlite::Result<Vec<Hit>> {
+    search_with_options(
+        reader.conn,
+        &reader.key,
+        reader.is_owner,
+        query,
+        &[],
+        limit,
+        SearchOptions {
+            count_hits: false,
+            allow_fallback: false,
+        },
+    )
+}
+
+fn search_with_options(
+    conn: &Connection,
+    reader_key: &str,
+    is_owner: bool,
+    query: &str,
+    kinds: &[String],
+    limit: usize,
+    options: SearchOptions,
 ) -> rusqlite::Result<Vec<Hit>> {
     let (where_sql, args) = visibility_filter(conn, reader_key, is_owner, kinds)?;
 
@@ -604,7 +665,7 @@ fn search_with(
         }
     }
 
-    if rows.is_empty() {
+    if rows.is_empty() && options.allow_fallback {
         let sql = format!(
             "SELECT m.id, m.owner_id, m.scope, m.kind, m.subject, m.content, 0 AS rank,
                     m.pinned, m.importance, m.hits, m.created_at,
@@ -651,7 +712,7 @@ fn search_with(
     scored.truncate(limit);
 
     // 命中计数（与 JS 一致：只对最终 top N 自增）
-    if count_hits {
+    if options.count_hits {
         record_hits(conn, &scored.iter().map(|h| h.id).collect::<Vec<_>>())?;
     }
     Ok(scored)
