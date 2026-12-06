@@ -169,6 +169,9 @@ export const walks = {
       await usable(page.getByText('需管理员在 QQ 私聊确认/答复').first());
       await usable(page.getByText('Fixture group approval approve').first());
     },
+    'quota-backoff': async ({ page }) => {
+      await usable(page.getByText(/配额正常|配额退避中/).first());
+    },
   },
 
   conversations: {

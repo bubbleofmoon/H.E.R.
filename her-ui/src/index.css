@@ -291,3 +291,38 @@ textarea:focus-visible {
     outline-color: Mark !important;
   }
 }
+
+.quota-backoff-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.quota-backoff-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.875rem;
+  font-size: var(--text-micro);
+  color: var(--ds-fg-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-backoff-pools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin-top: 0.125rem;
+}
+
+.quota-backoff-pool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--ds-border-warn);
+  background-color: var(--ds-surface);
+  padding: 0.125rem 0.375rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: var(--text-micro);
+  color: var(--ds-fg);
+}

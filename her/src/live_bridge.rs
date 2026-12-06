@@ -971,6 +971,7 @@ pub(crate) fn wake_cfg_of(cfg_raw: &Value) -> wake::WakeCfg {
         proactive_quiet_start_hour: timing::PROACTIVE_QUIET_START.integer(cfg_raw).clamp(0, 23) as u8,
         proactive_quiet_end_hour: timing::PROACTIVE_QUIET_END.integer(cfg_raw).clamp(0, 23) as u8,
         proactive_max_self_msgs_per_hour: timing::PROACTIVE_MAX_SELF_MSGS_PER_HOUR.integer(cfg_raw).max(0) as usize,
+        quota_backoff_sleep_multiplier: timing::QUOTA_BACKOFF_SLEEP_MULTIPLIER.probability(cfg_raw),
         ..wake::WakeCfg::default()
     }
 }

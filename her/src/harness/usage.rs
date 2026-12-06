@@ -8,8 +8,12 @@ use crate::run_record::{Component, Outcome, Trigger};
 use crate::runtime::RuntimeContext;
 use genai::chat::Usage;
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// The `engine` and the `provider` of every sample written here.
 pub(crate) const ENGINE: &str = "harness";
@@ -25,6 +29,9 @@ pub(crate) const SLANG: &str = "slang";
 pub(crate) const PERSONA_CHECKER: &str = "persona_checker";
 /// The `job` of offline playbook evaluation samples.
 pub(crate) const PLAYBOOK_OFFLINE: &str = "playbook_offline";
+/// The `job` of decision-route samples (`harness::decision`).
+#[allow(dead_code)]
+pub(crate) const DECISION: &str = "decision";
 /// The ledger key the digest's samples are filed under.
 pub(crate) const DIGEST_KEY: &str = "internal:digest";
 /// The ledger key the persona suggestion checker's samples are filed under.
@@ -238,6 +245,213 @@ pub(crate) fn reconcile_startup(context: &RuntimeContext) -> Result<usize, Strin
         crate::ledger::LedgerStorage::advance_reconcile_seq(context, max_seq)?;
     }
     Ok(missing.len())
+}
+
+const MAX_DAILY_CACHE_RUNTIMES: usize = 16;
+
+struct DailyUsageCacheEntry {
+    zone: String,
+    day: jiff::civil::Date,
+    offset: u64,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    seen: HashMap<(String, i64, i64, i64), (i64, u64)>,
+    total_tokens: u64,
+}
+
+#[derive(Default)]
+struct DailyUsageCache {
+    entries: HashMap<PathBuf, DailyUsageCacheEntry>,
+    order: VecDeque<PathBuf>,
+}
+
+impl DailyUsageCache {
+    fn touch(&mut self, path: &PathBuf) {
+        self.order.retain(|p| p != path);
+        self.order.push_back(path.clone());
+        while self.order.len() > MAX_DAILY_CACHE_RUNTIMES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+}
+
+fn daily_usage_cache() -> &'static Mutex<DailyUsageCache> {
+    static CACHE: OnceLock<Mutex<DailyUsageCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(DailyUsageCache::default()))
+}
+
+fn ingest_daily_line(
+    line: &str,
+    zone: &jiff::tz::TimeZone,
+    day: jiff::civil::Date,
+    seen: &mut HashMap<(String, i64, i64, i64), (i64, u64)>,
+    total_tokens: &mut u64,
+) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+        return;
+    };
+    if record.get("k").and_then(Value::as_str) != Some("turn") {
+        return;
+    }
+    let Some(t) = record.get("t").and_then(Value::as_i64) else {
+        return;
+    };
+    if crate::local_time::at(t, zone).date() != day {
+        return;
+    }
+    let Some(sid) = record
+        .get("sid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let Some(turn) = record.get("turn").and_then(Value::as_i64) else {
+        return;
+    };
+    let Some(step) = record.get("step").and_then(Value::as_i64) else {
+        return;
+    };
+    if record.get("b").is_none_or(Value::is_null) {
+        return;
+    }
+    let retry = record.get("retry").and_then(Value::as_i64).unwrap_or(0);
+    let seq = record.get("seq").and_then(Value::as_i64).unwrap_or(-1);
+    let tokens = crate::pricing::normalize_usage(record.get("b"))
+        .total()
+        .round()
+        .max(0.0) as u64;
+    let key = (sid.to_string(), turn, step, retry);
+    match seen.get_mut(&key) {
+        Some((prev_seq, prev_tokens)) => {
+            if seq > *prev_seq {
+                *total_tokens = total_tokens
+                    .saturating_sub(*prev_tokens)
+                    .saturating_add(tokens);
+                *prev_seq = seq;
+                *prev_tokens = tokens;
+            }
+        }
+        None => {
+            *total_tokens = total_tokens.saturating_add(tokens);
+            seen.insert(key, (seq, tokens));
+        }
+    }
+}
+
+/// Aggregates total tokens (`cacheMiss + cacheHit + cacheWrite + output`) from
+/// `data/token-usage-rust.jsonl` for the active `time.zone` calendar day containing `now_ms`,
+/// including `job: "decision"` and deduplicating repeated `(sid, turn, step, retry)` places.
+pub(crate) fn daily_tokens_for_day(context: &RuntimeContext, cfg: &Value, now_ms: i64) -> u64 {
+    let zone = crate::local_time::configured_zone(cfg);
+    let zone_name = crate::local_time::stable_zone_name(&zone);
+    let day = crate::local_time::at(now_ms, &zone).date();
+
+    let Ok(rust_path) = context.resolve_path(
+        crate::runtime::RuntimeArea::Data,
+        "token-usage-rust.jsonl",
+        crate::runtime::PathIntent::ReadFile,
+    ) else {
+        return 0;
+    };
+    let path = match std::fs::metadata(&rust_path) {
+        Ok(meta) if meta.len() > 0 => rust_path,
+        _ => match context.resolve_path(
+            crate::runtime::RuntimeArea::Data,
+            "token-usage-rust.jsonl.compact",
+            crate::runtime::PathIntent::ReadFile,
+        ) {
+            Ok(sidecar) if std::fs::metadata(&sidecar).is_ok_and(|m| m.len() > 0) => sidecar,
+            _ => {
+                let mut cache = daily_usage_cache()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                cache.entries.remove(&rust_path);
+                return 0;
+            }
+        },
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return 0;
+    };
+    let file_len = meta.len();
+    let modified = meta.modified().ok();
+
+    let (start_offset, mut seen, mut total_tokens) = {
+        let mut cache = daily_usage_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = cache.entries.get(&path) {
+            if entry.zone == zone_name && entry.day == day {
+                if entry.file_len == file_len && entry.modified == modified {
+                    let out = entry.total_tokens;
+                    cache.touch(&path);
+                    return out;
+                }
+                if file_len > entry.file_len && entry.offset <= file_len {
+                    (entry.offset, entry.seen.clone(), entry.total_tokens)
+                } else {
+                    (0, HashMap::new(), 0)
+                }
+            } else {
+                (0, HashMap::new(), 0)
+            }
+        } else {
+            (0, HashMap::new(), 0)
+        }
+    };
+
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return 0;
+    };
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return 0;
+    }
+    let mut reader = BufReader::new(file);
+    let mut current_offset = start_offset;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let Ok(read_bytes) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if read_bytes == 0 {
+            break;
+        }
+        let has_newline = buf.ends_with(b"\n");
+        if let Ok(line) = std::str::from_utf8(&buf) {
+            ingest_daily_line(line, &zone, day, &mut seen, &mut total_tokens);
+        }
+        if has_newline {
+            current_offset = current_offset.saturating_add(read_bytes as u64);
+        } else {
+            break;
+        }
+    }
+
+    let mut cache = daily_usage_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    cache.entries.insert(
+        path.clone(),
+        DailyUsageCacheEntry {
+            zone: zone_name,
+            day,
+            offset: current_offset,
+            file_len,
+            modified,
+            seen,
+            total_tokens,
+        },
+    );
+    cache.touch(&path);
+    total_tokens
 }
 
 #[cfg(test)]
@@ -766,5 +980,41 @@ mod tests {
         crate::ledger::LedgerStorage::reset(&fixture.context).unwrap();
         assert_eq!(reconcile_startup(&fixture.context).unwrap(), 0);
         assert_eq!(fixture.rows().len(), 0);
+    }
+
+    #[test]
+    fn harness_usage_daily_tokens_aggregates_zone_day_including_decision_and_truncation() {
+        let mut fixture = Fixture::new("daily-tokens", json!({"model": "m1"}), 1);
+        fixture.cfg["time"] = json!({"zone": "Asia/Shanghai"});
+        // 2026-12-06 10:00:00+08:00 = 2026-12-06 02:00:00Z
+        let today_ms = "2026-12-06T02:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        // 2026-12-05 23:30:00+08:00 = 2026-12-05 15:30:00Z (yesterday in Shanghai, even if 15:30Z)
+        let yesterday_ms = "2026-12-05T15:30:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+
+        let r_yesterday = row(&place("group:1", 1, 0, 0), "a", "m1", TURN, Some(&usage(json!({"prompt_tokens": 500, "completion_tokens": 100}))), yesterday_ms);
+        let r_turn = row(&place("group:1", 2, 0, 0), "a", "m1", TURN, Some(&usage(json!({"prompt_tokens": 80, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 10}}))), today_ms);
+        let r_turn_dup = row(&place("group:1", 2, 0, 0), "a", "m1", TURN, Some(&usage(json!({"prompt_tokens": 80, "completion_tokens": 20}))), today_ms + 1);
+        let r_decision = row(&place("group:1", 3, 0, 0), "d", "m1", DECISION, Some(&usage(json!({"prompt_tokens": 30, "completion_tokens": 12}))), today_ms + 2);
+        let r_null = row(&place("group:1", 4, 0, 0), "a", "m1", TURN, None, today_ms + 3);
+
+        for rec in [&r_yesterday, &r_turn, &r_turn_dup, &r_decision, &r_null] {
+            crate::ledger::append_record_for_runtime(&fixture.context, rec).unwrap();
+        }
+        assert_eq!(daily_tokens_for_day(&fixture.context, &fixture.cfg, today_ms + 10), 142);
+
+        // Incremental append adds to cached tail without re-reading earlier records.
+        let r_more = row(&place("group:2", 5, 0, 0), "a", "m1", DIGEST, Some(&usage(json!({"prompt_tokens": 25, "completion_tokens": 5}))), today_ms + 20);
+        crate::ledger::append_record_for_runtime(&fixture.context, &r_more).unwrap();
+        assert_eq!(daily_tokens_for_day(&fixture.context, &fixture.cfg, today_ms + 30), 172);
+
+        // Ledger reset truncates file -> resets cache to 0.
+        crate::ledger::LedgerStorage::reset(&fixture.context).unwrap();
+        assert_eq!(daily_tokens_for_day(&fixture.context, &fixture.cfg, today_ms + 40), 0);
     }
 }
