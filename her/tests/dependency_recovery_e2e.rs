@@ -947,11 +947,15 @@ fn t570_snowluma_split_credentials_interrupted_before_config_mirror_recovers_on_
     )
     .expect("parse config.json after phase 1");
     assert_eq!(
-        cfg_after_p1.pointer("/snowluma/accessToken").and_then(|v| v.as_str()),
+        cfg_after_p1
+            .pointer("/snowluma/accessToken")
+            .and_then(|v| v.as_str()),
         Some(STALE_HTTP_TOKEN)
     );
     assert_eq!(
-        cfg_after_p1.pointer("/snowluma/wsAccessToken").and_then(|v| v.as_str()),
+        cfg_after_p1
+            .pointer("/snowluma/wsAccessToken")
+            .and_then(|v| v.as_str()),
         Some(STALE_WS_TOKEN)
     );
 
@@ -963,9 +967,14 @@ fn t570_snowluma_split_credentials_interrupted_before_config_mirror_recovers_on_
         ("snowluma.wsAccessToken", HEALED_WS_TOKEN),
     ] {
         let stored_token: String = conn
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
             .expect("settings.db must hold snowluma token");
-        assert_eq!(serde_json::from_str::<String>(&stored_token).expect("json token"), expected);
+        assert_eq!(
+            serde_json::from_str::<String>(&stored_token).expect("json token"),
+            expected
+        );
 
         let audit_rows: Vec<(String, Option<String>, Option<String>)> = {
             let mut stmt = conn
@@ -976,13 +985,31 @@ fn t570_snowluma_split_credentials_interrupted_before_config_mirror_recovers_on_
                 .collect::<Result<Vec<_>, _>>()
                 .expect("collect audit")
         };
-        assert!(!audit_rows.is_empty(), "settings_audit must record {key} change");
+        assert!(
+            !audit_rows.is_empty(),
+            "settings_audit must record {key} change"
+        );
         for (_, old_v, new_v) in &audit_rows {
-            let combined = format!("{} {}", old_v.as_deref().unwrap_or(""), new_v.as_deref().unwrap_or(""));
-            for secret in [STALE_HTTP_TOKEN, STALE_WS_TOKEN, HEALED_HTTP_TOKEN, HEALED_WS_TOKEN] {
-                assert!(!combined.contains(secret), "settings_audit leaked {secret}: {combined}");
+            let combined = format!(
+                "{} {}",
+                old_v.as_deref().unwrap_or(""),
+                new_v.as_deref().unwrap_or("")
+            );
+            for secret in [
+                STALE_HTTP_TOKEN,
+                STALE_WS_TOKEN,
+                HEALED_HTTP_TOKEN,
+                HEALED_WS_TOKEN,
+            ] {
+                assert!(
+                    !combined.contains(secret),
+                    "settings_audit leaked {secret}: {combined}"
+                );
             }
-            assert!(new_v.as_deref().unwrap_or("").contains("已隐藏"), "audit must use (已隐藏): {new_v:?}");
+            assert!(
+                new_v.as_deref().unwrap_or("").contains("已隐藏"),
+                "audit must use (已隐藏): {new_v:?}"
+            );
         }
     }
     let scrubbed_hashes: String = conn
@@ -999,8 +1026,16 @@ fn t570_snowluma_split_credentials_interrupted_before_config_mirror_recovers_on_
     );
     drop(conn);
 
-    for secret in [STALE_HTTP_TOKEN, STALE_WS_TOKEN, HEALED_HTTP_TOKEN, HEALED_WS_TOKEN] {
-        assert!(!stdout1.contains(secret) && !stderr1.contains(secret), "phase 1 output leaked {secret}");
+    for secret in [
+        STALE_HTTP_TOKEN,
+        STALE_WS_TOKEN,
+        HEALED_HTTP_TOKEN,
+        HEALED_WS_TOKEN,
+    ] {
+        assert!(
+            !stdout1.contains(secret) && !stderr1.contains(secret),
+            "phase 1 output leaked {secret}"
+        );
     }
 
     let p1_record_bytes = std::fs::read(root.join("data").join("run-record.jsonl"))
@@ -1027,7 +1062,10 @@ fn t570_snowluma_split_credentials_interrupted_before_config_mirror_recovers_on_
     let deadline2 = Instant::now() + Duration::from_secs(20);
     while phase2_ws_ok.load(Ordering::SeqCst) == 0 || phase2_http_ok.load(Ordering::SeqCst) == 0 {
         if let Some(st) = child2.try_wait().expect("try_wait phase 2") {
-            panic!("phase 2 exited early before WS+HTTP verified: {:?}", st.code());
+            panic!(
+                "phase 2 exited early before WS+HTTP verified: {:?}",
+                st.code()
+            );
         }
         if Instant::now() >= deadline2 {
             let _ = child2.kill();
@@ -1060,7 +1098,10 @@ fn t570_snowluma_split_credentials_interrupted_before_config_mirror_recovers_on_
         .cloned()
         .collect();
     assert!(!p2_ws.is_empty(), "phase 2 must make WS dial");
-    assert!(p2_ws.iter().all(|a| a.accepted), "phase 2 WS must dial with healed WS token and zero 401s: {p2_ws:?}");
+    assert!(
+        p2_ws.iter().all(|a| a.accepted),
+        "phase 2 WS must dial with healed WS token and zero 401s: {p2_ws:?}"
+    );
     assert_eq!(p2_ws[0].auth, format!("Bearer {HEALED_WS_TOKEN}"));
 
     let p2_http: Vec<_> = http_attempts
@@ -1072,11 +1113,15 @@ fn t570_snowluma_split_credentials_interrupted_before_config_mirror_recovers_on_
         .collect();
     assert!(!p2_http.is_empty(), "phase 2 must make HTTP calls");
     assert!(
-        p2_http.iter().all(|a| a.accepted && a.auth == format!("Bearer {HEALED_HTTP_TOKEN}")),
+        p2_http
+            .iter()
+            .all(|a| a.accepted && a.auth == format!("Bearer {HEALED_HTTP_TOKEN}")),
         "phase 2 HTTP must use healed HTTP token with zero 401s: {p2_http:?}"
     );
     assert!(
-        p2_http.iter().any(|a| a.path.contains("get_group_member_info")),
+        p2_http
+            .iter()
+            .any(|a| a.path.contains("get_group_member_info")),
         "expected HTTP get_group_member_info after login: {p2_http:?}"
     );
 
@@ -1084,36 +1129,64 @@ fn t570_snowluma_split_credentials_interrupted_before_config_mirror_recovers_on_
         &std::fs::read_to_string(&cfg_path).expect("read config.json after phase 2"),
     )
     .expect("parse config.json after phase 2");
-    assert_eq!(cfg_after_p2.pointer("/snowluma/accessToken").and_then(|v| v.as_str()), Some(HEALED_HTTP_TOKEN));
-    assert_eq!(cfg_after_p2.pointer("/snowluma/wsAccessToken").and_then(|v| v.as_str()), Some(HEALED_WS_TOKEN));
+    assert_eq!(
+        cfg_after_p2
+            .pointer("/snowluma/accessToken")
+            .and_then(|v| v.as_str()),
+        Some(HEALED_HTTP_TOKEN)
+    );
+    assert_eq!(
+        cfg_after_p2
+            .pointer("/snowluma/wsAccessToken")
+            .and_then(|v| v.as_str()),
+        Some(HEALED_WS_TOKEN)
+    );
 
-    let record_all = std::fs::read_to_string(root.join("data").join("run-record.jsonl")).unwrap_or_default();
-    let record_p2 = if p1_record_bytes <= record_all.len() { &record_all[p1_record_bytes..] } else { "" };
+    let record_all =
+        std::fs::read_to_string(root.join("data").join("run-record.jsonl")).unwrap_or_default();
+    let record_p2 = if p1_record_bytes <= record_all.len() {
+        &record_all[p1_record_bytes..]
+    } else {
+        ""
+    };
     assert!(
-        !record_p2.contains("\"event\":\"token-heal\"") && !record_p2.contains("\"event\": \"token-heal\""),
+        !record_p2.contains("\"event\":\"token-heal\"")
+            && !record_p2.contains("\"event\": \"token-heal\""),
         "phase 2 must not trigger token-heal churn after restart reconciliation: {record_p2}"
     );
-    for secret in [STALE_HTTP_TOKEN, STALE_WS_TOKEN, HEALED_HTTP_TOKEN, HEALED_WS_TOKEN] {
-        assert!(!record_all.contains(secret), "run-record.jsonl leaked {secret}");
-        assert!(!stdout2.contains(secret) && !stderr2.contains(secret), "phase 2 output leaked {secret}");
+    for secret in [
+        STALE_HTTP_TOKEN,
+        STALE_WS_TOKEN,
+        HEALED_HTTP_TOKEN,
+        HEALED_WS_TOKEN,
+    ] {
+        assert!(
+            !record_all.contains(secret),
+            "run-record.jsonl leaked {secret}"
+        );
+        assert!(
+            !stdout2.contains(secret) && !stderr2.contains(secret),
+            "phase 2 output leaked {secret}"
+        );
     }
 
     // Phase 3: verify console settings / history / model-view / status surfaces hide all tokens.
-    let (console_child, console_port) = crate::support::ports::start_console(Duration::from_secs(10), |port| {
-        let mut cmd = Command::new(&candidate);
-        cmd.current_dir(&root)
-            .args([
-                "--console-serve",
-                "--console-port",
-                &port.to_string(),
-                "--runtime-root",
-                root.to_str().expect("root utf8"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        crate::support::hide_window(&mut cmd);
-        cmd.spawn().expect("spawn console")
-    });
+    let (console_child, console_port) =
+        crate::support::ports::start_console(Duration::from_secs(10), |port| {
+            let mut cmd = Command::new(&candidate);
+            cmd.current_dir(&root)
+                .args([
+                    "--console-serve",
+                    "--console-port",
+                    &port.to_string(),
+                    "--runtime-root",
+                    root.to_str().expect("root utf8"),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            crate::support::hide_window(&mut cmd);
+            cmd.spawn().expect("spawn console")
+        });
     let _console_guard = crate::support::ports::OwnedChild(console_child);
 
     let fetch_console = |path: &str, agent_token: Option<&str>| -> (u16, String) {
@@ -1124,12 +1197,26 @@ fn t570_snowluma_split_credentials_interrupted_before_config_mirror_recovers_on_
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{console_port}\r\nX-Console-Token: {CONSOLE_TOKEN}\r\n{agent_hdr}Connection: close\r\n\r\n"
         );
         let mut stream = TcpStream::connect(("127.0.0.1", console_port)).expect("connect console");
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        stream.write_all(req.as_bytes()).expect("write console request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(req.as_bytes())
+            .expect("write console request");
         let mut raw = String::new();
-        stream.read_to_string(&mut raw).expect("read console response");
+        stream
+            .read_to_string(&mut raw)
+            .expect("read console response");
         let (head, body) = raw.split_once("\r\n\r\n").expect("http response split");
-        let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
         (status, body.to_string())
     };
 
@@ -1139,11 +1226,19 @@ fn t570_snowluma_split_credentials_interrupted_before_config_mirror_recovers_on_
         ("/api/settings/models", None),
         ("/api/status", None),
         ("/api/recovery-record", None),
-        ("/api/socialV2/prompt?key=group:420042", Some("agent-tok-split-570")),
+        (
+            "/api/socialV2/prompt?key=group:420042",
+            Some("agent-tok-split-570"),
+        ),
     ] {
         let (status, body) = fetch_console(path, agent);
         assert_eq!(status, 200, "{path} failed: {body}");
-        for secret in [STALE_HTTP_TOKEN, STALE_WS_TOKEN, HEALED_HTTP_TOKEN, HEALED_WS_TOKEN] {
+        for secret in [
+            STALE_HTTP_TOKEN,
+            STALE_WS_TOKEN,
+            HEALED_HTTP_TOKEN,
+            HEALED_WS_TOKEN,
+        ] {
             assert!(!body.contains(secret), "{path} leaked {secret}: {body}");
         }
         if path == "/api/settings/history" {

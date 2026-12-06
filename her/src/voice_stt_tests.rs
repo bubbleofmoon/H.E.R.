@@ -2034,6 +2034,26 @@ async fn voice_stt_cache_miss_persistent_busy_uses_one_total_deadline_and_allows
     );
     let store_logs = records(&context, "voice-transcript-store");
     assert_eq!(store_logs.len(), 1, "must record one voice-transcript-store failure");
+    assert_eq!(
+        journal
+            .cached_voice_transcript_record_with_budget(
+                event_key.to_string(),
+                crate::parity_clock::now_ms(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap(),
+        None,
+        "persistent busy timeout must not leave a partial cache write"
+    );
+    assert_eq!(
+        journal
+            .voice_transcript_record_with_budget(event_key.to_string(), Duration::from_secs(1))
+            .await
+            .unwrap(),
+        None,
+        "persistent busy timeout must not leave an event write"
+    );
 
     drop(vt);
     let closed = journal.run(|j| Ok(j.drop_notify())).await.unwrap();
@@ -2229,7 +2249,7 @@ async fn voice_stt_partial_store_errors_are_reported_and_preserve_usable_transcr
         "cache-hit mirror error must not be swallowed"
     );
 
-    // 2. Cache-miss where cache write succeeds and inbound_events mirror fails: keeps cache copy AND logs error.
+    // 2. Cache-miss where inbound_events update fails: rolls back BOTH cache and event atomically AND logs error.
     let miss_key = "group:777053|message:miss-err";
     journal
         .record_received(
@@ -2250,18 +2270,28 @@ async fn voice_stt_partial_store_errors_are_reported_and_preserve_usable_transcr
     assert_eq!(
         records(&context, "voice-transcript-store").len(),
         2,
-        "cache-miss set_voice_transcript_record error must not be swallowed"
+        "cache-miss store error must not be swallowed"
     );
-    let cached_partial = journal
-        .cached_voice_transcript_record_with_budget(
-            miss_key.to_string(),
-            crate::parity_clock::now_ms(),
-            Duration::from_secs(1),
-        )
-        .await
-        .unwrap()
-        .expect("partial cache write must remain readable after event mirror error");
-    assert_eq!(cached_partial.transcript, "缺失触发仍缓存");
+    assert_eq!(
+        journal
+            .cached_voice_transcript_record_with_budget(
+                miss_key.to_string(),
+                crate::parity_clock::now_ms(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap(),
+        None,
+        "failed inbound_events update must roll back voice_transcript_cache atomically"
+    );
+    assert_eq!(
+        journal
+            .voice_transcript_record_with_budget(miss_key.to_string(), Duration::from_secs(1))
+            .await
+            .unwrap(),
+        None,
+        "failed inbound_events update must leave inbound_events unchanged"
+    );
 
     // 3. Cache-hit fallback to inbound_events when voice_transcript_cache table errors (DROP TABLE).
     let event_only_key = "group:777053|message:event-only";
@@ -2306,7 +2336,7 @@ async fn voice_stt_partial_store_errors_are_reported_and_preserve_usable_transcr
         })
     );
 
-    // 4. Cache-miss when voice_transcript_cache is missing: returns transcript, mirrors to inbound_events, and logs error once.
+    // 4. Cache-miss when voice_transcript_cache is missing: returns transcript, rolls back transaction (no partial event write), and logs error once.
     let miss_cache_err_key = "group:777053|message:miss-cache-err";
     journal
         .record_received(
@@ -2329,17 +2359,170 @@ async fn voice_stt_partial_store_errors_are_reported_and_preserve_usable_transcr
         3,
         "cache-miss cache error must record voice-transcript-store once"
     );
-    let event_partial = journal
-        .voice_transcript_record_with_budget(
-            miss_cache_err_key.to_string(),
-            Duration::from_secs(1),
+    assert_eq!(
+        journal
+            .voice_transcript_record_with_budget(
+                miss_cache_err_key.to_string(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap(),
+        None,
+        "failed cache table write must roll back atomic transaction without partial inbound_events write"
+    );
+
+    drop(vt);
+    let closed = journal.run(|j| Ok(j.drop_notify())).await.unwrap();
+    journal.drain().await;
+    drop(journal);
+    tokio::time::timeout(Duration::from_secs(5), closed.notified())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn voice_stt_fresh_result_digest_durability_and_missing_event_preservation() {
+    let (root, context, journal) = runtime(
+        "stt-digest-durability",
+        json!({
+            "enabled": true,
+            "emotionEnabled": true,
+            "helper": "http://127.0.0.1:9000",
+            "timeoutMs": 3000
+        }),
+    );
+    let event_key = "group:777054|message:digest-1";
+    let raw_event = json!({
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 777054,
+        "user_id": 5002,
+        "self_id": 9001,
+        "message_id": "digest-1",
+        "message": [{"type": "record", "data": {"url": "https://voice.fixture.test/digest-1"}}],
+        "sender": {"card": "乙"}
+    });
+    journal
+        .record_received(
+            event_key.to_string(),
+            "group:777054".to_string(),
+            raw_event.to_string(),
+            100,
         )
         .await
-        .unwrap()
-        .expect("partial inbound_events mirror must persist when cache table fails");
-    assert_eq!(event_partial.transcript, "缓存缺表仍写事件");
-    assert_eq!(event_partial.emotion.as_deref(), Some("SURPRISED"));
-    assert_eq!(event_partial.events, vec!["Applause"]);
+        .unwrap();
+
+    let url1 = "https://voice.fixture.test/digest-1";
+    let url2 = "https://voice.fixture.test/missing-ev";
+    let fetcher = FakeFetcher::new();
+    fetcher.insert(url1, silk(3));
+    fetcher.insert(url2, silk(3));
+    let transport = Arc::new(MemoryTransport::new(vec![
+        Step::Stream(ScriptedStreamConfig::reply_bytes(ok_reply(
+            r#"{"text":"摘要持久化","emotion":"HAPPY","events":["Laughter"]}"#,
+        ))),
+        Step::Stream(ScriptedStreamConfig::reply_bytes(ok_reply(
+            r#"{"text":"无事件仍缓存"}"#,
+        ))),
+    ]));
+    let vt = VoiceTranscriber::new(context.clone(), journal.clone())
+        .with_fetcher(fetcher)
+        .with_transport(Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>);
+    let cfg_on = context.load_config().unwrap();
+
+    let got = vt
+        .for_message(&cfg_on, "group:777054", event_key, &record_message(url1))
+        .await;
+    assert_eq!(
+        got.as_deref(),
+        Some("[语音转文字（语气：开心，含笑声）] 摘要持久化")
+    );
+    assert!(records(&context, "voice-transcript-store").is_empty());
+
+    // Mark event handled and evict voice_transcript_cache so digest relies solely on durable inbound_events metadata.
+    journal
+        .mark_handled(vec![event_key.to_string()], 200)
+        .await
+        .unwrap();
+    {
+        let db = rusqlite::Connection::open(root.join("data/inbound.db")).unwrap();
+        db.execute("DELETE FROM voice_transcript_cache", []).unwrap();
+    }
+    std::fs::write(root.join("data/mode.json"), r#"{"mode":"chat"}"#).unwrap();
+
+    struct CaptureDigestModel(Mutex<Vec<String>>);
+    impl crate::harness::one_shot::OneShot for CaptureDigestModel {
+        fn complete(
+            &self,
+            _system: &str,
+            input: &str,
+        ) -> Result<String, crate::harness::one_shot::ModelError> {
+            self.0.lock().unwrap().push(input.to_string());
+            Ok("[]".to_string())
+        }
+    }
+    let model = CaptureDigestModel(Mutex::new(Vec::new()));
+    let store = crate::memory::open_store(&context, &cfg_on).unwrap();
+    let cancel = AtomicBool::new(false);
+    let digest_outcome = crate::digest::Digest::new(&context, &cfg_on, &model, &store)
+        .run_conversation(
+            "group:777054",
+            &crate::digest::Limits {
+                min_messages: 1,
+                min_interval_ms: 0,
+            },
+            &cancel,
+        )
+        .expect("inbound digest must succeed from durable inbound_events");
+    assert_eq!(
+        digest_outcome,
+        crate::digest::Outcome::Written {
+            through: 1,
+            memories: 0
+        }
+    );
+    {
+        let captured_inputs = model.0.lock().unwrap();
+        assert_eq!(captured_inputs.len(), 1);
+        assert!(
+            captured_inputs[0].contains("#1 乙：[语音转文字（语气：开心，含笑声）] 摘要持久化"),
+            "inbound digest must render durable transcript and cues: {}",
+            captured_inputs[0]
+        );
+    }
+    drop(store);
+
+    let stored_rows = journal
+        .run(|j| j.conversation_events_with_voice("group:777054", 0, 10))
+        .await
+        .unwrap();
+    let stored_voice = stored_rows[0]
+        .4
+        .as_ref()
+        .expect("inbound_events must retain durable voice metadata");
+    let mut cfg_off = cfg_on.clone();
+    cfg_off["voiceTranscription"]["emotionEnabled"] = json!(false);
+    assert_eq!(
+        format_stored_transcript(&cfg_off, stored_voice),
+        "[语音转文字] 摘要持久化"
+    );
+
+    // Legitimately missing inbound_events row still writes voice_transcript_cache cleanly and hits cache on replay.
+    let missing_event_key = "group:777054|message:no-row";
+    let first_missing = vt
+        .for_message(&cfg_on, "group:777054", missing_event_key, &record_message(url2))
+        .await;
+    let second_missing = vt
+        .for_message(&cfg_on, "group:777054", missing_event_key, &record_message(url2))
+        .await;
+    assert_eq!(first_missing.as_deref(), Some("[语音转文字] 无事件仍缓存"));
+    assert_eq!(second_missing, first_missing);
+    assert_eq!(transport.connect_count(), 2, "replay for missing-event key must hit cache");
+    assert!(
+        records(&context, "voice-transcript-store").is_empty(),
+        "missing inbound_events row must not record a store error"
+    );
 
     drop(vt);
     let closed = journal.run(|j| Ok(j.drop_notify())).await.unwrap();

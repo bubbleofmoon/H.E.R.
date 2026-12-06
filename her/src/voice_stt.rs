@@ -1085,21 +1085,10 @@ impl VoiceCore {
                 let key = inbound_key.to_string();
                 let stored = transcript_to_stored(record);
                 let now = crate::parity_clock::now_ms();
-                let cache_res = self
-                    .journal
-                    .cache_voice_transcript_record_with_budget(
-                        key.clone(),
-                        stored.clone(),
-                        now,
-                        cache_budget,
-                    )
-                    .await;
-                let remaining = overall_deadline.saturating_duration_since(Instant::now());
-                let event_res = self
-                    .journal
-                    .set_voice_transcript_record_with_budget(key, stored, remaining)
-                    .await;
-                cache_res.is_ok() && event_res.is_ok()
+                self.journal
+                    .store_voice_transcript_record_with_budget(key, stored, now, cache_budget)
+                    .await
+                    .is_ok()
             };
             if !cache_stored {
                 self.record_store_failure(

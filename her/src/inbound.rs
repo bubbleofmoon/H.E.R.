@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -245,6 +245,23 @@ pub fn event_key(conversation: &str, post_type: &str, message_id: Option<&str>, 
     }
 }
 
+const ATTEMPT_PENDING: u8 = 0;
+const ATTEMPT_STARTED: u8 = 1;
+const ATTEMPT_CANCELLED: u8 = 2;
+
+struct CancelBeforeStartOnDrop(Arc<AtomicU8>);
+
+impl Drop for CancelBeforeStartOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.compare_exchange(
+            ATTEMPT_PENDING,
+            ATTEMPT_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
 struct SharedInner {
     journal: Mutex<Journal>,
     in_flight: AtomicUsize,
@@ -363,8 +380,16 @@ impl SharedJournal {
             let inner = Arc::clone(&self.0);
             let op_attempt = Arc::clone(&op);
             let in_flight = InFlightGuard::enter(&self.0);
+            let attempt_state = Arc::new(AtomicU8::new(ATTEMPT_PENDING));
+            let blocking_state = Arc::clone(&attempt_state);
+            let cancel_on_drop = CancelBeforeStartOnDrop(Arc::clone(&attempt_state));
             let blocking = tokio::task::spawn_blocking(move || {
                 let _in_flight = in_flight;
+                if blocking_state.load(Ordering::Acquire) == ATTEMPT_CANCELLED {
+                    return Err(JournalError::Busy(
+                        "入站数据库错误：database is locked".to_string(),
+                    ));
+                }
                 let guard = inner
                     .journal
                     .lock()
@@ -377,16 +402,50 @@ impl SharedJournal {
                 }
                 let attempt_cap = remaining.min(ATTEMPT_BUSY_CAP);
                 let _reset = BusyTimeoutReset::new(&guard, attempt_cap)?;
+                if blocking_state
+                    .compare_exchange(
+                        ATTEMPT_PENDING,
+                        ATTEMPT_STARTED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    return Err(JournalError::Busy(
+                        "入站数据库错误：database is locked".to_string(),
+                    ));
+                }
                 op_attempt(&guard)
             });
-            let outcome = match tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                blocking,
-            )
-            .await
-            {
-                Ok(joined) => joined.map_err(|e| format!("入站数据库任务失败：{e}"))?,
-                Err(_) => return Err("入站数据库错误：database is locked".to_string()),
+            tokio::pin!(blocking);
+            let deadline_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            tokio::pin!(deadline_sleep);
+            let outcome = tokio::select! {
+                biased;
+                joined = &mut blocking => {
+                    drop(cancel_on_drop);
+                    joined.map_err(|e| format!("入站数据库任务失败：{e}"))?
+                }
+                _ = &mut deadline_sleep => {
+                    let already_started = attempt_state
+                        .compare_exchange(
+                            ATTEMPT_PENDING,
+                            ATTEMPT_CANCELLED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err();
+                    if already_started {
+                        // Operation already started under the journal lock; await its true
+                        // result so a commit crossing the deadline never reports locked.
+                        let joined = (&mut blocking).await;
+                        drop(cancel_on_drop);
+                        joined.map_err(|e| format!("入站数据库任务失败：{e}"))?
+                    } else {
+                        drop(cancel_on_drop);
+                        return Err("入站数据库错误：database is locked".to_string());
+                    }
+                }
             };
 
             match outcome {
@@ -543,6 +602,7 @@ impl SharedJournal {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn cache_voice_transcript_record_with_budget(
         &self,
         cache_key: String,
@@ -553,6 +613,25 @@ impl SharedJournal {
         self.run_retryable_with_budget(total_budget, move |j| {
             j.cache_voice_transcript_record_inner(
                 &cache_key,
+                &record.transcript,
+                record.emotion.as_deref(),
+                &record.events,
+                now,
+            )
+        })
+        .await
+    }
+
+    pub(crate) async fn store_voice_transcript_record_with_budget(
+        &self,
+        key: String,
+        record: StoredVoiceTranscript,
+        now: i64,
+        total_budget: Duration,
+    ) -> Result<(), String> {
+        self.run_retryable_with_budget(total_budget, move |j| {
+            j.store_voice_transcript_record_inner(
+                &key,
                 &record.transcript,
                 record.emotion.as_deref(),
                 &record.events,
@@ -1209,6 +1288,45 @@ impl Journal {
             .map_err(JournalError::into_string)
     }
 
+    fn write_voice_transcript_event_tx(
+        tx: &rusqlite::Transaction<'_>,
+        event_key: &str,
+        transcript: &str,
+        clean_emotion: Option<&str>,
+        clean_events: Option<&str>,
+    ) -> Result<(), JournalError> {
+        tx.execute(
+            "UPDATE inbound_events SET transcript = ?1, emotion = ?2, events = ?3 WHERE event_key = ?4",
+            params![transcript, clean_emotion, clean_events, event_key],
+        )
+        .map_err(JournalError::from_sqlite)?;
+        Ok(())
+    }
+
+    fn write_voice_transcript_cache_tx(
+        tx: &rusqlite::Transaction<'_>,
+        cache_key: &str,
+        transcript: &str,
+        clean_emotion: Option<&str>,
+        clean_events: Option<&str>,
+        now: i64,
+    ) -> Result<(), JournalError> {
+        tx.execute(
+            "INSERT OR REPLACE INTO voice_transcript_cache (cache_key, transcript, updated_ms, emotion, events)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![cache_key, transcript, now, clean_emotion, clean_events],
+        )
+        .map_err(JournalError::from_sqlite)?;
+        tx.execute(
+            "DELETE FROM voice_transcript_cache WHERE seq IN (
+               SELECT seq FROM voice_transcript_cache
+               ORDER BY updated_ms DESC, seq DESC LIMIT -1 OFFSET ?1)",
+            params![VOICE_CACHE_MAX_ROWS as i64],
+        )
+        .map_err(JournalError::from_sqlite)?;
+        Ok(())
+    }
+
     fn set_voice_transcript_record_inner(
         &self,
         event_key: &str,
@@ -1219,11 +1337,43 @@ impl Journal {
         let clean_emotion = sanitize_voice_emotion(emotion);
         let clean_events = serialize_voice_events(events);
         let tx = self.immediate_tx_inner()?;
-        tx.execute(
-            "UPDATE inbound_events SET transcript = ?1, emotion = ?2, events = ?3 WHERE event_key = ?4",
-            params![transcript, clean_emotion, clean_events, event_key],
-        )
-        .map_err(JournalError::from_sqlite)?;
+        Self::write_voice_transcript_event_tx(
+            &tx,
+            event_key,
+            transcript,
+            clean_emotion.as_deref(),
+            clean_events.as_deref(),
+        )?;
+        tx.commit().map_err(JournalError::from_sqlite)?;
+        Ok(())
+    }
+
+    fn store_voice_transcript_record_inner(
+        &self,
+        key: &str,
+        transcript: &str,
+        emotion: Option<&str>,
+        events: &[String],
+        now: i64,
+    ) -> Result<(), JournalError> {
+        let clean_emotion = sanitize_voice_emotion(emotion);
+        let clean_events = serialize_voice_events(events);
+        let tx = self.immediate_tx_inner()?;
+        Self::write_voice_transcript_cache_tx(
+            &tx,
+            key,
+            transcript,
+            clean_emotion.as_deref(),
+            clean_events.as_deref(),
+            now,
+        )?;
+        Self::write_voice_transcript_event_tx(
+            &tx,
+            key,
+            transcript,
+            clean_emotion.as_deref(),
+            clean_events.as_deref(),
+        )?;
         tx.commit().map_err(JournalError::from_sqlite)?;
         Ok(())
     }
@@ -1286,6 +1436,7 @@ impl Journal {
             .map_err(JournalError::into_string)
     }
 
+    #[cfg(test)]
     fn cache_voice_transcript_record_inner(
         &self,
         cache_key: &str,
@@ -1297,19 +1448,14 @@ impl Journal {
         let clean_emotion = sanitize_voice_emotion(emotion);
         let clean_events = serialize_voice_events(events);
         let tx = self.immediate_tx_inner()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO voice_transcript_cache (cache_key, transcript, updated_ms, emotion, events)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![cache_key, transcript, now, clean_emotion, clean_events],
-        )
-        .map_err(JournalError::from_sqlite)?;
-        tx.execute(
-            "DELETE FROM voice_transcript_cache WHERE seq IN (
-               SELECT seq FROM voice_transcript_cache
-               ORDER BY updated_ms DESC, seq DESC LIMIT -1 OFFSET ?1)",
-            params![VOICE_CACHE_MAX_ROWS as i64],
-        )
-        .map_err(JournalError::from_sqlite)?;
+        Self::write_voice_transcript_cache_tx(
+            &tx,
+            cache_key,
+            transcript,
+            clean_emotion.as_deref(),
+            clean_events.as_deref(),
+            now,
+        )?;
         tx.commit().map_err(JournalError::from_sqlite)?;
         Ok(())
     }
@@ -3347,6 +3493,240 @@ mod tests {
             !executed.load(Ordering::Acquire),
             "op must not run after budget deadline expired while waiting for mutex"
         );
+
+        let closed = shared.run(|j| Ok(j.drop_notify())).await.unwrap();
+        shared.drain().await;
+        drop(shared);
+        tokio::time::timeout(Duration::from_secs(5), closed.notified()).await.unwrap();
+        fs::remove_dir_all(&dir.0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn t570_shared_journal_commit_crossing_deadline_awaits_started_result_and_preserves_receipt() {
+        let dir = TempDb::new("t570-commit-crossing-deadline");
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        let shared = SharedJournal::new(journal);
+
+        let key = event_key("group:1", "message", Some("570-cross-commit"), "");
+        let key_for_op = key.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+        let sj = shared.clone();
+        let mut task = tokio::spawn(async move {
+            sj.run_retryable_with_budget(Duration::from_millis(60), move |j| {
+                let tx = j.immediate_tx_inner()?;
+                let changed = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO inbound_events
+                           (event_key, conversation, origin, stage, received_ms, updated_ms, raw)
+                         VALUES (?1, 'group:1', 'live', 'received', 100, 100, 'raw-cross')",
+                        params![key_for_op],
+                    )
+                    .map_err(JournalError::from_sqlite)?;
+                assert_eq!(changed, 1);
+                if let Some(tx_sig) = started_tx.lock().unwrap().take() {
+                    let _ = tx_sig.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                tx.commit().map_err(JournalError::from_sqlite)?;
+                Ok(Receipt::New)
+            })
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("operation must acquire lock and start before deadline")
+            .unwrap();
+
+        // Cross the 60ms budget while the started transaction has not committed yet:
+        // run_retryable_with_budget must keep awaiting the started task rather than
+        // returning a false "database is locked" error.
+        let early = tokio::time::timeout(Duration::from_millis(120), &mut task).await;
+        assert!(
+            early.is_err(),
+            "already-started operation must not return locked while commit crosses deadline"
+        );
+
+        let _ = release_tx.send(());
+        let receipt = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("started commit must resolve once released")
+            .unwrap()
+            .expect("started commit crossing deadline must return Receipt::New");
+        assert_eq!(receipt, Receipt::New);
+
+        assert_eq!(
+            shared.run(move |j| j.stage_of(&key)).await.unwrap().as_deref(),
+            Some("received")
+        );
+        assert_eq!(shared.run(|j| j.duplicates()).await.unwrap(), 0);
+
+        // An already-started operation that crosses the deadline and returns Busy must fail
+        // with the Busy error without retrying past the deadline.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_op = Arc::clone(&calls);
+        let (busy_started_tx, busy_started_rx) = tokio::sync::oneshot::channel();
+        let (busy_release_tx, busy_release_rx) = std::sync::mpsc::channel();
+        let busy_started_tx = Arc::new(Mutex::new(Some(busy_started_tx)));
+        let busy_release_rx = Arc::new(Mutex::new(Some(busy_release_rx)));
+
+        let sj = shared.clone();
+        let mut busy_task = tokio::spawn(async move {
+            sj.run_retryable_with_budget(Duration::from_millis(60), move |_j| -> Result<(), JournalError> {
+                calls_for_op.fetch_add(1, Ordering::AcqRel);
+                if let Some(tx_sig) = busy_started_tx.lock().unwrap().take() {
+                    let _ = tx_sig.send(());
+                }
+                if let Some(rx) = busy_release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                Err(JournalError::Busy("入站数据库错误：database is locked".to_string()))
+            })
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), busy_started_rx)
+            .await
+            .expect("busy operation must start")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), &mut busy_task)
+                .await
+                .is_err(),
+            "must await started operation across deadline"
+        );
+        let _ = busy_release_tx.send(());
+        let busy_err = tokio::time::timeout(Duration::from_secs(2), busy_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("started op returning Busy after deadline must fail");
+        assert!(busy_err.contains("database is locked"), "{busy_err}");
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "Busy after deadline must not trigger another retry attempt"
+        );
+
+        let closed = shared.run(|j| Ok(j.drop_notify())).await.unwrap();
+        shared.drain().await;
+        drop(shared);
+        tokio::time::timeout(Duration::from_secs(5), closed.notified()).await.unwrap();
+        fs::remove_dir_all(&dir.0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn t570_store_voice_transcript_record_is_atomic_and_allows_missing_event() {
+        let dir = TempDb::new("t570-atomic-voice-store");
+        let journal = Journal::open_at(&dir.db()).unwrap();
+        let present_key = event_key("group:1", "message", Some("present"), "");
+        let rollback_key = event_key("group:1", "message", Some("rollback"), "");
+        let missing_key = event_key("group:1", "message", Some("missing"), "");
+        journal
+            .record_received(&present_key, "group:1", "raw-1", 100)
+            .unwrap();
+        journal
+            .record_received(&rollback_key, "group:1", "raw-2", 200)
+            .unwrap();
+        let shared = SharedJournal::new(journal);
+
+        // 1. Both cache and matching inbound_events row persist atomically.
+        shared
+            .store_voice_transcript_record_with_budget(
+                present_key.clone(),
+                StoredVoiceTranscript {
+                    transcript: "原子写入".to_string(),
+                    emotion: Some("HAPPY".to_string()),
+                    events: vec!["Laughter".to_string()],
+                },
+                300,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        let cached = shared
+            .cached_voice_transcript_record_with_budget(present_key.clone(), 300, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .expect("cache row must exist");
+        assert_eq!(cached.transcript, "原子写入");
+        let ev = shared
+            .voice_transcript_record_with_budget(present_key.clone(), Duration::from_secs(1))
+            .await
+            .unwrap()
+            .expect("event row must exist");
+        assert_eq!(ev, cached);
+
+        // 2. Failing inbound_events update rolls back BOTH cache and event tables.
+        {
+            let db = Connection::open(dir.db()).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER fail_voice_event_update
+                 BEFORE UPDATE OF transcript ON inbound_events
+                 WHEN NEW.event_key LIKE '%|message:rollback'
+                 BEGIN
+                   SELECT RAISE(ABORT, 'simulated event update failure');
+                 END;",
+            )
+            .unwrap();
+        }
+        let err = shared
+            .store_voice_transcript_record_with_budget(
+                rollback_key.clone(),
+                StoredVoiceTranscript {
+                    transcript: "应当回滚".to_string(),
+                    emotion: Some("SAD".to_string()),
+                    events: vec!["Cry".to_string()],
+                },
+                400,
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("trigger failure must fail combined transaction");
+        assert!(err.contains("simulated event update failure"), "{err}");
+        assert_eq!(
+            shared
+                .cached_voice_transcript_record_with_budget(rollback_key.clone(), 400, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            None,
+            "failed event update must roll back voice_transcript_cache write"
+        );
+        assert_eq!(
+            shared
+                .voice_transcript_record_with_budget(rollback_key, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            None,
+            "failed event update must leave inbound_events unchanged"
+        );
+
+        // 3. Legitimately missing inbound_events row still writes cache cleanly without error.
+        shared
+            .store_voice_transcript_record_with_budget(
+                missing_key.clone(),
+                StoredVoiceTranscript {
+                    transcript: "无事件仅缓存".to_string(),
+                    emotion: None,
+                    events: Vec::new(),
+                },
+                500,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        let cached_missing = shared
+            .cached_voice_transcript_record_with_budget(missing_key, 500, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .expect("missing event row must still allow cache persistence");
+        assert_eq!(cached_missing.transcript, "无事件仅缓存");
 
         let closed = shared.run(|j| Ok(j.drop_notify())).await.unwrap();
         shared.drain().await;
