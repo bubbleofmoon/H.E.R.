@@ -1065,20 +1065,20 @@ fn call_tool_inner(name: &str, args: &Value, context: &RuntimeContext, filter_re
             if !filter_reads {
                 return say_voice_direct(args, context);
             }
+            let mut body = json!({
+                "key": key,
+                "text": arg_str(args, "text"),
+                "verify": args.get("verify") != Some(&Value::Bool(false)),
+                "readback": args.get("readback") == Some(&Value::Bool(true)),
+                "token": token,
+            });
+            if let Some(emo) = args.get("emotion").and_then(Value::as_str) {
+                body["emotion"] = json!(emo);
+            }
             result(
                 &api,
                 with_token(
-                    ApiCall::post(
-                        "/api/socialV2/say-voice",
-                        json!({
-                            "key": key,
-                            "text": arg_str(args, "text"),
-                            "verify": args.get("verify") != Some(&Value::Bool(false)),
-                            "readback": args.get("readback") == Some(&Value::Bool(true)),
-                            "token": token,
-                        }),
-                    )
-                    .timeout(300_000),
+                    ApiCall::post("/api/socialV2/say-voice", body).timeout(300_000),
                 ),
                 "语音合成发送失败：",
             )
@@ -1158,6 +1158,7 @@ fn say_voice_direct(args: &Value, context: &RuntimeContext) -> ToolOutcome {
         key: arg_str(args, "key"),
         token: arg_str(args, "token"),
         text: arg_str(args, "text"),
+        emotion: args.get("emotion").and_then(Value::as_str),
         verify: Some(args.get("verify") != Some(&Value::Bool(false))),
         readback: args.get("readback") == Some(&Value::Bool(true)),
     };

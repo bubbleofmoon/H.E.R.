@@ -1831,3 +1831,79 @@ fn card_notes_require_verbatim_grounding_respect_facts_and_supersede_stale_infer
         "grounded card.note must supersede stale Inference memory"
     );
 }
+
+#[test]
+fn digest_renders_voice_emotion_cues_from_live_setting_across_msg_and_inbound() {
+    let (root, context) = fixture(Some("chat"), CFG(), "http://127.0.0.1:1");
+    let voice_event = json!({
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 77,
+        "self_id": 1000,
+        "user_id": 5002,
+        "message": [{"type": "record", "data": {"url": "https://example.com/v1.silk"}}],
+        "sender": {"card": "乙"}
+    });
+    journal_message(&context, "group:77", 1, voice_event);
+    crate::inbound::Journal::open(&context)
+        .unwrap()
+        .set_voice_transcript_record(
+            "group:77|message:1",
+            "太棒啦",
+            Some("HAPPY"),
+            &["Laughter".to_string()],
+        )
+        .unwrap();
+
+    let cfg_on = json!({"consoleToken":"digest-unit","ownerQQ":9001,"voiceTranscription":{"emotionEnabled":true}});
+    let cfg_off = json!({"consoleToken":"digest-unit","ownerQQ":9001,"voiceTranscription":{"emotionEnabled":false}});
+
+    let batch_on = evidence::read(&context, &cfg_on, "group:77", "inbound", crate::memory::DigestCursor::default(), 4000, 1)
+        .unwrap()
+        .unwrap();
+    assert!(
+        batch_on.input.contains("#1 乙：[语音转文字（语气：开心，含笑声）] 太棒啦"),
+        "inbound digest must format live cues when emotionEnabled=true: {}",
+        batch_on.input
+    );
+
+    let batch_off = evidence::read(&context, &cfg_off, "group:77", "inbound", crate::memory::DigestCursor::default(), 4000, 1)
+        .unwrap()
+        .unwrap();
+    assert!(
+        batch_off.input.contains("#1 乙：[语音转文字] 太棒啦"),
+        "inbound digest must omit cues when emotionEnabled=false: {}",
+        batch_off.input
+    );
+
+    // Reserved2 `msg` space with stored `voiceTranscript` metadata also toggles live.
+    social(
+        &root,
+        "group:77",
+        json!([{
+            "seq": 1,
+            "sender": "乙",
+            "userId": "5002",
+            "isSelf": false,
+            "text": "[语音转文字（语气：开心，含笑声）] 太棒啦",
+            "plain": "[语音转文字（语气：开心，含笑声）] 太棒啦",
+            "voiceTranscript": {"text": "太棒啦", "emotion": "HAPPY", "events": ["Laughter"]}
+        }]),
+    );
+    let msg_off = evidence::read(&context, &cfg_off, "group:77", "msg", crate::memory::DigestCursor::default(), 4000, 1)
+        .unwrap()
+        .unwrap();
+    assert!(
+        msg_off.input.contains("#1 乙：[语音转文字] 太棒啦"),
+        "msg digest must drop cues when emotionEnabled=false: {}",
+        msg_off.input
+    );
+    let msg_on = evidence::read(&context, &cfg_on, "group:77", "msg", crate::memory::DigestCursor::default(), 4000, 1)
+        .unwrap()
+        .unwrap();
+    assert!(
+        msg_on.input.contains("#1 乙：[语音转文字（语气：开心，含笑声）] 太棒啦"),
+        "msg digest must restore cues when emotionEnabled=true: {}",
+        msg_on.input
+    );
+}

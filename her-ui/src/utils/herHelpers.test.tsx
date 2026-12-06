@@ -53,6 +53,7 @@ describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', 
 
     for (const key of [
       'voiceTranscription.enabled',
+      'voiceTranscription.emotionEnabled',
       'voiceTranscription.helper',
       'voiceTranscription.maxBytes',
       'voiceTranscription.maxSeconds',
@@ -65,6 +66,7 @@ describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', 
       'socialV2.voice.tts.promptText',
       'socialV2.voice.tts.promptLang',
       'socialV2.voice.tts.textLang',
+      'socialV2.voice.tts.emotionRefs',
     ]) {
       const localized = localizeSettingItem(makeSetting({ key, label: 'EN', hint: 'EN hint', kind: { type: 'switch' } }));
       expect(localized.label).not.toBe('EN');
@@ -173,6 +175,18 @@ describe('parseSettingDraftForSave & settingValuesEqual & isSettingDraftDirty', 
     expect(isSettingDraftDirty(routeTokens, '{"primary": 128000}')).toBe(true);
     expect(() => isSettingDraftDirty(routeTokens, '{"primary":')).not.toThrow();
     expect(isSettingDraftDirty(routeTokens, '{"primary":')).toBe(true);
+
+    const emotionRefs = makeSetting({
+      key: 'socialV2.voice.tts.emotionRefs',
+      kind: { type: 'emotion refs' },
+      value: { happy: { refAudioPath: 'happy.wav', promptText: '开心' } },
+    });
+    expect(isSettingDraftDirty(emotionRefs, '{"happy": {"promptText": "开心", "refAudioPath": "happy.wav"}}')).toBe(false);
+    expect(isSettingDraftDirty(emotionRefs, '{"happy": {"refAudioPath": "happy.wav", "promptText": "更开心"}}')).toBe(true);
+    expect(parseSettingDraftForSave(emotionRefs, '{"happy": {"refAudioPath": "happy.wav", "promptText": "开心"}}')).toEqual({
+      happy: { refAudioPath: 'happy.wav', promptText: '开心' },
+    });
+    expect(() => parseSettingDraftForSave(emotionRefs, '[]')).toThrow();
   });
 });
 

@@ -1,6 +1,6 @@
 //! Loopback HTTP/1.1 server and CLI configuration for `her-voice`.
 
-use crate::engine::{EngineError, SttEngine};
+use crate::engine::{EngineError, SttEngine, TranscribeResult};
 use crate::silk;
 use serde::Serialize;
 use std::fmt;
@@ -363,23 +363,50 @@ fn accept_loop(
 #[derive(Serialize)]
 struct TranscribeOk<'a> {
     text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emotion: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    events: &'a Vec<String>,
 }
 
-fn bounded_text_json(text: &str) -> Vec<u8> {
-    if let Ok(full) = serde_json::to_vec(&TranscribeOk { text }) {
+fn bounded_transcribe_json(result: &TranscribeResult) -> Vec<u8> {
+    let text = result.text.as_str();
+    let emotion = result.emotion.as_deref();
+    let events = &result.events;
+    if let Ok(full) = serde_json::to_vec(&TranscribeOk {
+        text,
+        emotion,
+        events,
+    }) {
         if full.len() <= REPLY_MAX_BYTES {
             return full;
         }
     }
     let indices: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
+    let empty_events = Vec::new();
+    let (use_emotion, use_events) = match serde_json::to_vec(&TranscribeOk {
+        text: "",
+        emotion,
+        events,
+    }) {
+        Ok(base) if base.len() <= REPLY_MAX_BYTES => (emotion, events),
+        _ => (None, &empty_events),
+    };
     let mut lo = 0usize;
     let mut hi = indices.len();
-    let mut best = br#"{"text":""}"#.to_vec();
+    let mut best = serde_json::to_vec(&TranscribeOk {
+        text: "",
+        emotion: use_emotion,
+        events: use_events,
+    })
+    .unwrap_or_else(|_| br#"{"text":""}"#.to_vec());
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         let byte_end = indices.get(mid).copied().unwrap_or(text.len());
         if let Ok(encoded) = serde_json::to_vec(&TranscribeOk {
             text: &text[..byte_end],
+            emotion: use_emotion,
+            events: use_events,
         }) {
             if encoded.len() <= REPLY_MAX_BYTES {
                 best = encoded;
@@ -687,9 +714,9 @@ fn handle_connection(
                 }
             };
 
-            match engine.transcribe(&pcm) {
-                Ok(text) => {
-                    let json = bounded_text_json(&text);
+            match engine.transcribe_structured(&pcm) {
+                Ok(result) => {
+                    let json = bounded_transcribe_json(&result);
                     let _ = write_json_response(&mut stream, 200, "OK", &json);
                 }
                 Err(EngineError::NotReady) => {

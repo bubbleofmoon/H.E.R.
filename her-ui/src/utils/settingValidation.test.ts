@@ -377,6 +377,50 @@ describe('validateSettingDraft', () => {
       expect(ttsErr).toContain('本地服务地址');
       expect(ttsErr).not.toContain('转写');
     });
+
+    it('validates emotion refs map keys, promptText, promptLang, and path confinement', () => {
+      const item = makeSetting({
+        key: 'socialV2.voice.tts.emotionRefs',
+        kind: {
+          type: 'emotion refs',
+          emotions: ['neutral', 'happy', 'sad', 'angry', 'gentle', 'playful'],
+          promptLangs: ['zh', 'en', 'ja', 'yue', 'ko'],
+        },
+        default: {},
+      });
+      expect(
+        validateSettingDraft(
+          item,
+          JSON.stringify({
+            happy: { refAudioPath: 'happy.wav', promptText: '太好啦', promptLang: 'zh' },
+          }),
+        ),
+      ).toBeNull();
+      expect(
+        validateSettingDraft(
+          item,
+          JSON.stringify({ excited: { refAudioPath: 'a.wav', promptText: 'hi' } }),
+        ),
+      ).toContain('不支持的情绪键');
+      expect(
+        validateSettingDraft(
+          item,
+          JSON.stringify({ happy: { refAudioPath: '../a.wav', promptText: 'hi' } }),
+        ),
+      ).toContain('相对路径');
+      expect(
+        validateSettingDraft(
+          item,
+          JSON.stringify({ happy: { refAudioPath: 'ftp://host/a.wav', promptText: 'hi' } }),
+        ),
+      ).toContain('相对路径');
+      expect(
+        validateSettingDraft(
+          item,
+          JSON.stringify({ happy: { refAudioPath: 'a.wav', promptText: '   ' } }),
+        ),
+      ).toContain('promptText');
+    });
   });
 });
 

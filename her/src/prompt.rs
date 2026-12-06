@@ -291,6 +291,29 @@ fn sticker_context_from_list(list: &[Value], max: usize, view: &Value) -> String
 }
 
 
+pub(crate) fn voice_tts_line_with_runtime(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+) -> String {
+    if !crate::settings::VOICE_ENABLED.switch(cfg)
+        || !crate::settings::tool_enabled(cfg, "sendVoice")
+        || !crate::voice_tts::is_opted_in(context, cfg, key)
+    {
+        return String::new();
+    }
+    let emotion_keys = crate::voice_delivery::configured_tts_emotion_keys(context, cfg);
+    if emotion_keys.is_empty() {
+        "【本地语音合成】本会话已启用 qq_say_voice；仅在需要像真人开口说话时偶尔使用，勿连续刷屏（当前未配置情绪参考槽位，将使用默认音色）。\n\n"
+            .to_string()
+    } else {
+        format!(
+            "【本地语音合成】本会话已启用 qq_say_voice；仅在需要像真人开口说话时偶尔使用，勿连续刷屏。可用情绪参数 emotion：{list}（可选，未传或未配置时自动回退默认音色）。\n\n",
+            list = emotion_keys.join("、")
+        )
+    }
+}
+
 /// Reply timing belongs to the send path, independently of model instructions.
 pub(crate) fn reply_line(_cfg: &Value, _st: &Value) -> String {
     "【回复节奏】需要说话时请直接发起发送工具，桥接层会自动处理随机停顿与输入耗时，且阅读与构思时间也算在内，首句回复无需提前等待。若发送返回 reviseRequired=true，请先看 newMessages，再酌情修改或补发未发内容，已经发出的气泡不要重发。确需等对方续言时再使用等待工具，睡前观察另算。\n\n".to_string()
@@ -418,10 +441,7 @@ fn recent_block_from_messages(recent: &[Value], view: &Value) -> String {
                 .and_then(|sender| sender.as_str())
                 .unwrap_or("?")
         };
-        let raw = message
-            .get("text")
-            .and_then(|text| text.as_str())
-            .unwrap_or("");
+        let raw = crate::voice_stt::render_message_text(view, message);
         let who = if is_self { who.to_owned() } else { crate::model_view::strip_from_model_text(who, view) };
         let clipped: String = raw.chars().take(120).collect();
         let flattened = clipped.replace(['\r', '\n'], " ");
@@ -1126,11 +1146,12 @@ fn status_line(conv: &Conversation, view: &Value) -> String {
     });
     if let Some(m) = last_other {
         let sender = m.get("sender").and_then(|s| s.as_str()).unwrap_or("未知");
-        let text = m
-            .get("text")
-            .or_else(|| m.get("plain"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("");
+        let rendered_text = crate::voice_stt::render_message_text(view, m);
+        let text = if rendered_text.is_empty() {
+            m.get("plain").and_then(|t| t.as_str()).unwrap_or("")
+        } else {
+            rendered_text.as_str()
+        };
         let sender = crate::model_view::strip_from_model_text(sender, view);
         let head: String = text.chars().take(30).collect();
         let clipped = crate::model_view::strip_from_model_text(&head, view);
@@ -1410,6 +1431,7 @@ fn build_inner_with_refs(
     }
     out.push_str(&crate::prompt_text::behaviour(context, &cfg));
     out.push_str(&sticker_line_with_runtime(context, &cfg));
+    out.push_str(&voice_tts_line_with_runtime(context, &cfg, key));
     out.push_str(&recommendation_line(&cfg, "send", "发送节奏"));
     out.push_str(&reply_line(&cfg, &st));
     out.push_str(&status_line(&conv, &cfg));
@@ -1685,6 +1707,48 @@ mod tests {
         assert!(!p.contains("【积极性】"));
         assert!(p.contains("【此刻状态】"));
         assert!(p.contains("【当前唤醒】"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn voice_tts_line_exposes_only_configured_emotion_keys_when_tts_enabled() {
+        let (root, context) = runtime_fixture("tts prompt guidance");
+        let disabled = serde_json::json!({
+            "socialV2": {
+                "voice": {
+                    "enabled": true,
+                    "tts": {
+                        "enabled": false,
+                        "emotionRefs": {
+                            "happy": {"refAudioPath": "secret/happy.wav", "promptText": "绝对不要泄露路径"}
+                        }
+                    }
+                },
+                "tools": {"sendVoice": true}
+            }
+        });
+        assert_eq!(voice_tts_line_with_runtime(&context, &disabled, "group:1"), "");
+
+        let enabled = serde_json::json!({
+            "socialV2": {
+                "voice": {
+                    "enabled": true,
+                    "tts": {
+                        "enabled": true,
+                        "emotionRefs": {
+                            "sad": {"refAudioPath": "nested/sad.wav", "promptText": "私密提示词"},
+                            "happy": {"refAudioPath": "happy.wav", "promptText": "开心提示词"}
+                        }
+                    }
+                },
+                "tools": {"sendVoice": true}
+            }
+        });
+        let line = voice_tts_line_with_runtime(&context, &enabled, "group:1");
+        assert!(line.contains("qq_say_voice"), "{line}");
+        assert!(line.contains("happy") && line.contains("sad"), "{line}");
+        assert!(!line.contains("happy.wav") && !line.contains("nested/sad.wav"), "must never expose paths: {line}");
+        assert!(!line.contains("私密提示词") && !line.contains("开心提示词"), "must never expose promptText: {line}");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -1194,8 +1194,17 @@ impl Hub {
         let mut plain = segments_to_text(&inb.message, &mut res, false);
         // The activity log keeps `[语音]` and never logs member transcripts or audio.
         let activity_text = text.clone();
-        if let Some(label) = self.voice_stt.for_message(cfg, &key, inbound_key, &inb.message).await {
-            let _ = self.journal.set_voice_transcript(inbound_key.to_string(), label.clone()).await;
+        if let Some(record) = self.voice_stt.for_message_detailed(cfg, &key, inbound_key, &inb.message).await {
+            let _ = self
+                .journal
+                .set_voice_transcript_record(
+                    inbound_key.to_string(),
+                    record.text.clone(),
+                    record.cues.emotion.clone(),
+                    record.cues.events.clone(),
+                )
+                .await;
+            let label = crate::voice_stt::format_transcript(cfg, &record);
             text = crate::voice_stt::apply(&text, &label);
             plain = crate::voice_stt::apply(&plain, &label);
         }

@@ -787,12 +787,15 @@ impl Hub {
         // immediately, while uncached records are stored as `[语音]` and transcribed off the ingress hub. The
         // transcript goes to the stored message (read by model turns and digest); the activity log (`preview`) keeps `[语音]`.
         let activity_text = rendered_text.clone();
-        let (immediate_label, stt_pending) =
-            match self.voice_stt.preflight(&cfg, &key, &inbound_key, &ev.message).await {
-                crate::voice_stt::Preflight::NotApplicable => (None, false),
-                crate::voice_stt::Preflight::Cached(label) => (Some(label), false),
-                crate::voice_stt::Preflight::Pending => (None, true),
+        let (immediate_record, stt_pending) =
+            match self.voice_stt.preflight_detailed(&cfg, &key, &inbound_key, &ev.message).await {
+                crate::voice_stt::PreflightDetailed::NotApplicable => (None, false),
+                crate::voice_stt::PreflightDetailed::Cached(record) => (Some(record), false),
+                crate::voice_stt::PreflightDetailed::Pending => (None, true),
             };
+        let immediate_label = immediate_record
+            .as_ref()
+            .map(|record| crate::voice_stt::format_transcript(&cfg, record));
         let (rendered_text, plain, body) = match immediate_label {
             Some(label) => {
                 let plain = crate::voice_stt::apply(&plain, &label);
@@ -867,6 +870,9 @@ impl Hub {
             message["fullText"] = json!(full_text);
             message["textChars"] = json!(chars);
             message["textTruncated"] = json!(true);
+        }
+        if let Some(ref record) = immediate_record {
+            message["voiceTranscript"] = crate::voice_stt::transcript_record_to_json(record);
         }
         let seq =
             social_state::record_reserved2_incoming(&self.context, &cfg, &key, &inbound_key, message)?;
@@ -1146,13 +1152,13 @@ impl Hub {
     }
 
     async fn drain_stt(&mut self, cfg: &Value, now: i64) -> Result<(), String> {
-        let mut completed: Vec<(InboundContext, String, Option<String>)> = Vec::new();
-        for done in self.voice_stt.drain_settled() {
+        let mut completed: Vec<(InboundContext, String, Option<crate::voice_stt::TranscriptRecord>, Option<String>)> = Vec::new();
+        for (done, record) in self.voice_stt.drain_settled_detailed() {
             let mut remove_hold = false;
             if let Some(hold) = self.stt_holds.get_mut(&done.key) {
                 if hold.token == done.token {
                     if let Some(item) = hold.pending.remove(&done.id) {
-                        completed.push((item, done.token, done.label));
+                        completed.push((item, done.token, record, done.label));
                     }
                     remove_hold = hold.pending.is_empty();
                 }
@@ -1161,8 +1167,8 @@ impl Hub {
                 self.stt_holds.remove(&done.key);
             }
         }
-        for (item, expected_token, label) in completed {
-            self.settle_stt_item(cfg, item, &expected_token, label, now).await?;
+        for (item, expected_token, record, label) in completed {
+            self.settle_stt_item(cfg, item, &expected_token, record, label, now).await?;
         }
         Ok(())
     }
@@ -1172,7 +1178,8 @@ impl Hub {
         cfg: &Value,
         mut item: InboundContext,
         expected_token: &str,
-        label: Option<String>,
+        record: Option<crate::voice_stt::TranscriptRecord>,
+        fallback_label: Option<String>,
         now: i64,
     ) -> Result<(), String> {
         let (mut state, in_turn) = self.observe_turn_epoch(&item.key)?;
@@ -1192,11 +1199,27 @@ impl Hub {
                 .await?;
             return Ok(());
         }
+        let label = record
+            .as_ref()
+            .map(|r| crate::voice_stt::format_transcript(cfg, r))
+            .or(fallback_label);
         if let Some(ref label) = label {
-            let _ = self
-                .journal
-                .set_voice_transcript(item.inbound_key.clone(), label.clone())
-                .await;
+            if let Some(ref rec) = record {
+                let _ = self
+                    .journal
+                    .set_voice_transcript_record(
+                        item.inbound_key.clone(),
+                        rec.text.clone(),
+                        rec.cues.emotion.clone(),
+                        rec.cues.events.clone(),
+                    )
+                    .await;
+            } else {
+                let _ = self
+                    .journal
+                    .set_voice_transcript(item.inbound_key.clone(), label.clone())
+                    .await;
+            }
             let candidate_plain = crate::voice_stt::apply(&item.plain, label);
             let names_self_now = crate::names_self(
                 &item.ev,
@@ -1208,7 +1231,7 @@ impl Hub {
             if let Some(hook) = self.stt_settle_before_patch_hook.take() {
                 hook();
             }
-            let patched = social_state::patch_reserved2_incoming_transcript(
+            let patched = social_state::patch_reserved2_incoming_transcript_with_record(
                 &self.context,
                 cfg,
                 &item.key,
@@ -1217,6 +1240,7 @@ impl Hub {
                 Some(expected_token),
                 Some(&item.plain),
                 label,
+                record.as_ref(),
                 names_self_now,
             )?;
             state = self.state()?;

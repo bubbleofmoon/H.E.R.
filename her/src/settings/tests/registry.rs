@@ -199,3 +199,149 @@ fn gateway_kind_setting_sets_resets_overlays_and_refuses_invalid() {
         "{set_res}"
     );
 }
+
+#[test]
+fn voice_tts_emotion_refs_setting_validates_keys_prompt_and_confinement() {
+    let setting = crate::settings::find("socialV2.voice.tts.emotionRefs")
+        .expect("socialV2.voice.tts.emotionRefs must be registered");
+    assert_eq!(setting.group, "voice");
+    assert_eq!(setting.applies, "live");
+    assert!(!setting.chat);
+    assert!(!setting.secret);
+    assert_eq!(setting.pointer, "/socialV2/voice/tts/emotionRefs");
+    assert_eq!(setting.default_value(), json!({}));
+
+    let (root, context) = settings_fixture("voice tts emotionRefs");
+    std::fs::create_dir_all(root.0.join("resources")).unwrap();
+    std::fs::write(root.0.join("resources/happy.wav"), b"RIFF0000WAVE").unwrap();
+    let outside_dir = root.0.parent().unwrap().join(format!(
+        "outside-emotion-refs-{}",
+        crate::turn_ledger::mint_id("")
+    ));
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("escape.wav"), b"RIFF0000WAVE").unwrap();
+    let linked_dir = root.0.join("resources/linked");
+    #[cfg(unix)]
+    let link_created = std::os::unix::fs::symlink(&outside_dir, &linked_dir).is_ok();
+    #[cfg(windows)]
+    let link_created = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&linked_dir)
+        .arg(&outside_dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    if link_created {
+        // Hand-edited config.json (before any settings.db override) with a symlink/junction slot
+        // is sanitized on load_config() and never exposed by configured_tts_emotion_keys() or prompt guidance.
+        let config_file = root.0.join("config/config.json");
+        let original_cfg_bytes = std::fs::read(&config_file).unwrap();
+        let mut raw_cfg: serde_json::Value = serde_json::from_slice(&original_cfg_bytes).unwrap();
+        raw_cfg["socialV2"]["voice"]["enabled"] = json!(true);
+        raw_cfg["socialV2"]["voice"]["tts"]["enabled"] = json!(true);
+        raw_cfg["socialV2"]["tools"]["sendVoice"] = json!(true);
+        raw_cfg["socialV2"]["voice"]["tts"]["emotionRefs"] = json!({
+            "happy": {"refAudioPath": "linked/escape.wav", "promptText": "hi"},
+            "gentle": {"refAudioPath": "sub/gentle.wav", "promptText": "慢慢说"}
+        });
+        std::fs::write(&config_file, serde_json::to_string_pretty(&raw_cfg).unwrap()).unwrap();
+        let loaded = context.load_config().unwrap();
+        let loaded_refs = loaded.pointer("/socialV2/voice/tts/emotionRefs").unwrap();
+        assert!(
+            loaded_refs.get("happy").is_none() && loaded_refs.get("gentle").is_some(),
+            "load_config must strip symlink/junction emotionRefs slot while preserving confined slots: {loaded_refs}"
+        );
+        assert_eq!(
+            crate::voice_delivery::configured_tts_emotion_keys(&context, &raw_cfg),
+            vec!["gentle".to_string()]
+        );
+        let guidance = crate::prompt::voice_tts_line_with_runtime(&context, &raw_cfg, "group:1");
+        assert!(
+            !guidance.contains("happy") && guidance.contains("gentle"),
+            "prompt guidance must never advertise symlinked emotion slot: {guidance}"
+        );
+        std::fs::write(&config_file, original_cfg_bytes).unwrap();
+    }
+
+    let valid = json!({
+        "happy": {
+            "refAudioPath": "happy.wav",
+            "promptText": "哈哈，太好啦！",
+            "promptLang": "zh"
+        },
+        "gentle": {
+            "refAudioPath": "sub/gentle.wav",
+            "promptText": "慢慢说，我在听呢"
+        }
+    });
+    let (status, body) = admin_request(
+        &context,
+        "POST",
+        "/api/settings/set",
+        Some(&json!({"setting": "socialV2.voice.tts.emotionRefs", "value": valid})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let overlaid = context.load_config().unwrap();
+    assert_eq!(
+        overlaid.pointer("/socialV2/voice/tts/emotionRefs/happy/refAudioPath"),
+        Some(&json!("happy.wav"))
+    );
+    assert_eq!(
+        overlaid.pointer("/socialV2/voice/tts/emotionRefs/gentle/promptText"),
+        Some(&json!("慢慢说，我在听呢"))
+    );
+
+    if link_created {
+        let (st, resp) = admin_request(
+            &context,
+            "POST",
+            "/api/settings/set",
+            Some(&json!({
+                "setting": "socialV2.voice.tts.emotionRefs",
+                "value": {"happy": {"refAudioPath": "linked/escape.wav", "promptText": "hi"}}
+            })),
+        );
+        assert_eq!(st, 400, "symlink/junction refAudioPath must be rejected: {resp}");
+    }
+    let _ = std::fs::remove_dir(&linked_dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+
+    for bad in [
+        json!({"excited": {"refAudioPath": "happy.wav", "promptText": "hi"}}),
+        json!({"HAPPY": {"refAudioPath": "happy.wav", "promptText": "hi"}}),
+        json!({"happy": {"refAudioPath": "happy.wav", "promptText": "   "}}),
+        json!({"happy": {"refAudioPath": "happy.wav", "promptText": "hi", "promptLang": "fr"}}),
+        json!({"happy": {"refAudioPath": "happy.wav", "promptText": "hi", "extra": 1}}),
+        json!({"happy": {"refAudioPath": "../outside.wav", "promptText": "hi"}}),
+        json!({"happy": {"refAudioPath": "C:\\outside\\happy.wav", "promptText": "hi"}}),
+        json!({"happy": {"refAudioPath": "\\\\server\\share\\happy.wav", "promptText": "hi"}}),
+        json!({"happy": {"refAudioPath": "/etc/passwd", "promptText": "hi"}}),
+        json!({"happy": {"refAudioPath": "http://127.0.0.1/happy.wav", "promptText": "hi"}}),
+        json!({"happy": {"refAudioPath": "~/happy.wav", "promptText": "hi"}}),
+    ] {
+        let (st, resp) = admin_request(
+            &context,
+            "POST",
+            "/api/settings/set",
+            Some(&json!({"setting": "socialV2.voice.tts.emotionRefs", "value": bad})),
+        );
+        assert_eq!(st, 400, "bad emotionRefs must be rejected: {bad} -> {resp}");
+        assert_eq!(
+            setting.read(&json!({"socialV2": {"voice": {"tts": {"emotionRefs": bad}}}})),
+            json!({}),
+            "bad config.json emotionRefs must fail validation on read: {bad}"
+        );
+    }
+
+    let (status, body) = admin_request(
+        &context,
+        "POST",
+        "/api/settings/reset",
+        Some(&json!({"setting": "socialV2.voice.tts.emotionRefs"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        context.load_config().unwrap().pointer("/socialV2/voice/tts/emotionRefs"),
+        Some(&json!({}))
+    );
+}

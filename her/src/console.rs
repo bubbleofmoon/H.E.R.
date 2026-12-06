@@ -1345,6 +1345,7 @@ fn handle_unread_from_state_with_auth(
     };
     let mut st = conv.to_value();
     agent::attach_receipts_conv(context, key, &conv, &mut st);
+    let messages = render_agent_voice_messages(context, None, is_agent, messages);
     Ok(json!({
         "ok": true,
         "key": key,
@@ -1567,12 +1568,32 @@ fn handle_recent_from_state_with_auth(
     };
     let mut st = conv.to_value();
     agent::attach_receipts_conv(context, key, &conv, &mut st);
+    let messages = render_agent_voice_messages(context, None, is_agent, messages);
     Ok(json!({
         "ok": true,
         "key": key,
         "messages": messages,
         "readThroughSeq": read_through_seq(&st),
     }))
+}
+
+fn render_agent_voice_messages(
+    context: &RuntimeContext,
+    fallback_cfg: Option<&Value>,
+    is_agent: bool,
+    messages: Vec<Value>,
+) -> Vec<Value> {
+    if !is_agent || !messages.iter().any(|m| m.get("voiceTranscript").is_some()) {
+        return messages;
+    }
+    let loaded = context.load_config().ok();
+    let Some(active_cfg) = loaded.as_ref().or(fallback_cfg) else {
+        return messages;
+    };
+    messages
+        .into_iter()
+        .map(|m| crate::voice_stt::render_message_with_cfg(active_cfg, &m).into_owned())
+        .collect()
 }
 
 fn recent_slice_bounds(len: usize, limit: f64, offset: f64) -> (usize, usize) {
@@ -3404,7 +3425,11 @@ pub(super) fn handle_wait_post(
     // reply 模式无论有没有「新到的」都要把基线之后的消息交出去（那是还没被回复的上下文）；
     // messages 模式只有真的等到了才算。
     let arrived = arrived && !pending.is_empty();
-    let new_messages = if reply_wait || arrived { pending } else { Vec::new() };
+    let new_messages = if reply_wait || arrived {
+        render_agent_voice_messages(context, Some(cfg), is_agent, pending)
+    } else {
+        Vec::new()
+    };
     let for_you = new_messages.iter().any(|m| m["forYou"] == true);
 
     let read_through = agent::through_of_conv(context, &key, &entry_conv);

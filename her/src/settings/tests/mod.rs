@@ -33,6 +33,7 @@ const SETTINGS_SOURCES: &[(&str, &str)] = &[
     ("settings/kinds/bounded_number.rs", include_str!("../kinds/bounded_number.rs")),
     ("settings/kinds/choice.rs", include_str!("../kinds/choice.rs")),
     ("settings/kinds/daily_time.rs", include_str!("../kinds/daily_time.rs")),
+    ("settings/kinds/emotion_refs.rs", include_str!("../kinds/emotion_refs.rs")),
     ("settings/kinds/id_list.rs", include_str!("../kinds/id_list.rs")),
     ("settings/kinds/integer.rs", include_str!("../kinds/integer.rs")),
     ("settings/kinds/loopback_origin.rs", include_str!("../kinds/loopback_origin.rs")),

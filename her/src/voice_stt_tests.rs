@@ -1606,3 +1606,254 @@ fn stale_episode_down_notify_does_not_mark_next_episode_told() {
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(told, vec![DOWN_KEY, DOWN_KEY, UP_KEY]);
 }
+
+#[tokio::test]
+async fn m6_voice_emotion_metadata_formats_live_across_cache_hits_and_replays() {
+    let (root, context, journal) = runtime(
+        "m6-voice-emotion-live",
+        json!({
+            "enabled": true,
+            "emotionEnabled": true,
+            "helper": "http://127.0.0.1:9000",
+            "timeoutMs": 5000
+        }),
+    );
+
+    // Setting is registered, defaults to true, and is live/non-chat.
+    let setting = crate::settings::find(crate::settings::VOICE_STT_EMOTION_ENABLED.key)
+        .expect("voiceTranscription.emotionEnabled must be registered");
+    assert_eq!(setting.group, "voice");
+    assert_eq!(setting.applies, "live");
+    assert!(!setting.chat);
+    assert_eq!(setting.default_value(), json!(true));
+
+    let transport = Arc::new(MemoryTransport::new(vec![Step::Stream(
+        ScriptedStreamConfig::reply_bytes(ok_reply(
+            r#"{"text":"今天超开心","emotion":"HAPPY","events":["Laughter","INJECTED_EVENT"]}"#,
+        )),
+    )]));
+    let msg = record_message("https://example.com/v-emo.silk");
+    let event_key = "group:777040|message:emo-1";
+    journal
+        .record_received(
+            event_key.to_string(),
+            "group:777040".to_string(),
+            json!({
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 777040,
+                "user_id": 5001,
+                "self_id": 9001,
+                "message_id": "emo-1",
+                "message": [{"type": "record", "data": {"url": "https://example.com/v-emo.silk"}}]
+            })
+            .to_string(),
+            crate::parity_clock::now_ms(),
+        )
+        .await
+        .unwrap();
+
+    let fetcher = FakeFetcher::new();
+    fetcher.insert("https://example.com/v-emo.silk", silk(2));
+    let vt = VoiceTranscriber::new(context.clone(), journal.clone())
+        .with_fetcher(fetcher)
+        .with_transport(Arc::clone(&transport) as Arc<dyn crate::loopback_http::Transport>);
+
+    let cfg_on = context.load_config().unwrap();
+    let first = vt
+        .for_message(&cfg_on, "group:777040", event_key, &msg)
+        .await
+        .expect("first transcription succeeds");
+    assert_eq!(first, "[语音转文字（语气：开心，含笑声）] 今天超开心");
+    assert_eq!(transport.written_bytes().len(), 1);
+
+    // Plain transcript + allowlisted cues persisted separately in inbound.db (no baked prefix, no INJECTED_EVENT).
+    let rec = journal
+        .run(|j| j.voice_transcript_record("group:777040|message:emo-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        rec.as_ref().map(|r| r.transcript.as_str()),
+        Some("今天超开心")
+    );
+
+    // Toggle voiceTranscription.emotionEnabled -> false via settings API: cache hit immediately drops cues!
+    let (status, body) = crate::console::admin_request(
+        &context,
+        "POST",
+        "/api/settings/set",
+        Some(&json!({"setting": "voiceTranscription.emotionEnabled", "value": false})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let cfg_off = context.load_config().unwrap();
+    let cache_off = vt
+        .for_message(&cfg_off, "group:777040", event_key, &msg)
+        .await
+        .expect("cache hit must succeed");
+    assert_eq!(cache_off, "[语音转文字] 今天超开心");
+    assert_eq!(transport.written_bytes().len(), 1, "cache hit makes 0 HTTP calls");
+
+    // Toggle back to true and evict voice_transcript_cache: replay from inbound_events restores cues!
+    let (status, _) = crate::console::admin_request(
+        &context,
+        "POST",
+        "/api/settings/set",
+        Some(&json!({"setting": "voiceTranscription.emotionEnabled", "value": true})),
+    );
+    assert_eq!(status, 200);
+    let cfg_on_again = context.load_config().unwrap();
+    let detailed = vt
+        .for_message_detailed(&cfg_on_again, "group:777040", event_key, &msg)
+        .await
+        .unwrap();
+    journal
+        .run(move |j| {
+            j.set_voice_transcript_record(
+                event_key,
+                &detailed.text,
+                detailed.cues.emotion.as_deref(),
+                &detailed.cues.events,
+            )
+        })
+        .await
+        .unwrap();
+    // Evict cache directly so next lookup replays from inbound_events.
+    {
+        let db = rusqlite::Connection::open(root.join("data/inbound.db")).unwrap();
+        db.execute("DELETE FROM voice_transcript_cache", []).unwrap();
+    }
+    let replay_on = vt
+        .for_message(&cfg_on_again, "group:777040", event_key, &msg)
+        .await
+        .unwrap();
+    assert_eq!(replay_on, "[语音转文字（语气：开心，含笑声）] 今天超开心");
+    let replay_off = vt
+        .for_message(&cfg_off, "group:777040", event_key, &msg)
+        .await
+        .unwrap();
+    assert_eq!(replay_off, "[语音转文字] 今天超开心");
+    assert_eq!(transport.written_bytes().len(), 1, "replay makes 0 HTTP calls");
+
+    // Truncated stored preview fields (`text`/`plain` cut at 200 UTF-16 units) also follow live emotionEnabled.
+    let long_transcript = "今天真开心呀".repeat(60);
+    let record = TranscriptRecord {
+        text: long_transcript.clone(),
+        cues: TranscriptCues {
+            emotion: Some("HAPPY".into()),
+            events: vec!["Laughter".into()],
+        },
+    };
+    let initial = format_transcript(&cfg_on_again, &record);
+    let (stored_text, stored_plain, stored_tail) = crate::inbound_text::stored_texts(&initial, &initial);
+    let truncated_msg = json!({
+        "text": stored_text,
+        "plain": stored_plain,
+        "tail": stored_tail,
+        "fullText": initial,
+        "textTruncated": true,
+        "voiceTranscript": transcript_record_to_json(&record),
+    });
+    let rendered_off = render_message_with_cfg(&cfg_off, &truncated_msg);
+    assert!(
+        rendered_off["text"].as_str().unwrap().starts_with("[语音转文字] 今天真开心呀"),
+        "truncated text must drop cue hint when emotionEnabled=false: {rendered_off}"
+    );
+    assert!(
+        rendered_off["plain"].as_str().unwrap().starts_with("[语音转文字] 今天真开心呀"),
+        "truncated plain must drop cue hint when emotionEnabled=false: {rendered_off}"
+    );
+    assert!(
+        rendered_off["fullText"].as_str().unwrap().starts_with("[语音转文字] 今天真开心呀"),
+        "fullText must drop cue hint when emotionEnabled=false: {rendered_off}"
+    );
+    assert_eq!(
+        render_message_text(&cfg_off, &truncated_msg),
+        format!("[语音转文字] {long_transcript}")
+    );
+    let rendered_back_on = render_message_with_cfg(&cfg_on_again, rendered_off.as_ref());
+    assert!(
+        rendered_back_on["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[语音转文字（语气：开心，含笑声）] 今天真开心呀"),
+        "truncated text must restore cue hint when emotionEnabled=true: {rendered_back_on}"
+    );
+
+    // Truncated preview cut right in the middle of the hint (`（语气：开…`) also drops hints when emotionEnabled=false.
+    let prefixed_record = TranscriptRecord {
+        text: "你好世界再说长一点点".to_string(),
+        cues: TranscriptCues {
+            emotion: Some("HAPPY".into()),
+            events: vec!["Laughter".into()],
+        },
+    };
+    let quoted_prefix = format!(
+        "[回复 小明: {}] {}",
+        "a".repeat(180),
+        format_transcript(&cfg_on_again, &prefixed_record)
+    );
+    let (mid_cut_text, _, _) = crate::inbound_text::stored_texts(&quoted_prefix, &quoted_prefix);
+    assert!(
+        mid_cut_text.contains("[语音转文字（") && !mid_cut_text.contains("）] "),
+        "fixture preview should cut mid-hint: {mid_cut_text}"
+    );
+    let mid_cut_msg = json!({
+        "text": mid_cut_text,
+        "plain": mid_cut_text,
+        "fullText": quoted_prefix,
+        "textTruncated": true,
+        "voiceTranscript": transcript_record_to_json(&prefixed_record),
+    });
+    let mid_off = render_message_with_cfg(&cfg_off, &mid_cut_msg);
+    let mid_off_text = mid_off["text"].as_str().unwrap();
+    assert!(
+        mid_off_text.contains("[语音转文字]") && !mid_off_text.contains("语气："),
+        "mid-hint truncated preview must drop cue hint when emotionEnabled=false: {mid_off_text}"
+    );
+    let mid_off_plain = mid_off["plain"].as_str().unwrap();
+    assert!(
+        mid_off_plain.contains("[语音转文字]") && !mid_off_plain.contains("语气："),
+        "mid-hint truncated plain without fullText anchor must drop cue hint when emotionEnabled=false: {mid_off_plain}"
+    );
+
+    // Truncated preview cut right at the closing `）]` (immediately before separator space) also drops hints.
+    let close_boundary = format!(
+        "[回复 小明: {}] {}",
+        "a".repeat(172),
+        format_transcript(&cfg_on_again, &prefixed_record)
+    );
+    let (close_cut_text, _, _) =
+        crate::inbound_text::stored_texts(&close_boundary, &close_boundary);
+    assert!(
+        close_cut_text.ends_with("）]"),
+        "fixture preview should cut immediately at closing bracket before space: {close_cut_text}"
+    );
+    let close_cut_msg = json!({
+        "text": close_cut_text,
+        "plain": close_cut_text,
+        "textTruncated": true,
+        "voiceTranscript": transcript_record_to_json(&prefixed_record),
+    });
+    let close_off = render_message_with_cfg(&cfg_off, &close_cut_msg);
+    let close_off_text = close_off["text"].as_str().unwrap();
+    let close_off_plain = close_off["plain"].as_str().unwrap();
+    assert!(
+        close_off_text.contains("[语音转文字]") && !close_off_text.contains("语气："),
+        "closing-bracket truncated text must drop cue hint when emotionEnabled=false: {close_off_text}"
+    );
+    assert!(
+        close_off_plain.contains("[语音转文字]") && !close_off_plain.contains("语气："),
+        "closing-bracket truncated plain must drop cue hint when emotionEnabled=false: {close_off_plain}"
+    );
+
+    drop(vt);
+    let closed = journal
+        .run(|j| Ok(j.drop_notify()))
+        .await
+        .unwrap();
+    drop(journal);
+    tokio::time::timeout(std::time::Duration::from_secs(5), closed.notified())
+        .await
+        .expect("Journal background task must drop its handle before directory removal");
+    std::fs::remove_dir_all(root).unwrap();
+}

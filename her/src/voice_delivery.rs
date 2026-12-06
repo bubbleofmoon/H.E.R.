@@ -14,9 +14,9 @@ use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
 use crate::send_outbox::{token_epoch, ItemState};
 use crate::settings::{
     tool_enabled, VOICE_AUTO_READBACK, VOICE_ENABLED, VOICE_MAX_BYTES, VOICE_MAX_HOUR,
-    VOICE_MAX_MINUTE, VOICE_MAX_SECONDS, VOICE_TTS_ENDPOINT, VOICE_TTS_MAX_CHARS,
-    VOICE_TTS_PROMPT_LANG, VOICE_TTS_PROMPT_TEXT, VOICE_TTS_REF_AUDIO, VOICE_TTS_TEXT_LANG,
-    VOICE_TTS_TIMEOUT_MS,
+    VOICE_MAX_MINUTE, VOICE_MAX_SECONDS, VOICE_TTS_EMOTION_REFS, VOICE_TTS_ENDPOINT,
+    VOICE_TTS_MAX_CHARS, VOICE_TTS_PROMPT_LANG, VOICE_TTS_PROMPT_TEXT, VOICE_TTS_REF_AUDIO,
+    VOICE_TTS_TEXT_LANG, VOICE_TTS_TIMEOUT_MS,
 };
 use crate::social_state::{
     access_allowed, canonical_key, is_js_trim_char, js_number_coercion, js_string, mode_checked,
@@ -100,6 +100,7 @@ pub(crate) struct SayVoiceRequest<'a> {
     pub key: &'a str,
     pub token: &'a str,
     pub text: &'a str,
+    pub emotion: Option<&'a str>,
     pub verify: Option<bool>,
     pub readback: bool,
 }
@@ -644,6 +645,9 @@ fn resolve_for_operator(lib: &Library, input: &str) -> Result<(PathBuf, String),
 
 fn has_link_component(base: &Path, rel: &str) -> bool {
     let mut cur = base.to_path_buf();
+    if std::fs::symlink_metadata(&cur).is_ok_and(|meta| crate::guarded_file::is_link(&meta)) {
+        return true;
+    }
     for part in rel.replace('\\', "/").split('/').filter(|s| !s.is_empty()) {
         cur.push(part);
         if std::fs::symlink_metadata(&cur)
@@ -655,37 +659,178 @@ fn has_link_component(base: &Path, rel: &str) -> bool {
     false
 }
 
+fn check_tts_ref_path_confinement(
+    lib: Option<&Library>,
+    context: &RuntimeContext,
+    raw_ref: &str,
+) -> Result<(), TtsFailure> {
+    let raw = raw_ref.trim();
+    if raw.is_empty() {
+        return Err(TtsFailure::RefAudioMissing);
+    }
+    if !crate::settings::is_confined_ref_path_syntax(raw) {
+        return Err(TtsFailure::RefAudioInvalid);
+    }
+    let rel = raw.replace('\\', "/");
+    let rel = rel.trim_start_matches('/');
+    if has_link_component(context.resources_dir(), rel)
+        || lib.is_some_and(|l| has_link_component(&l.root, rel) || has_link_component(&l.cwd, rel))
+    {
+        return Err(TtsFailure::RefAudioInvalid);
+    }
+    if let Some(lib) = lib {
+        let candidate = lib.root.join(rel);
+        if std::fs::symlink_metadata(&candidate).is_ok()
+            && lib.join_existing(context, raw).is_none()
+        {
+            return Err(TtsFailure::RefAudioInvalid);
+        }
+    }
+    let res_candidate = context.resources_dir().join(rel);
+    if std::fs::symlink_metadata(&res_candidate).is_ok()
+        && context
+            .resolve_path(RuntimeArea::Resources, rel, PathIntent::ReadFile)
+            .is_err()
+    {
+        return Err(TtsFailure::RefAudioInvalid);
+    }
+    Ok(())
+}
+
+fn confined_emotion_entries<'a>(
+    context: &RuntimeContext,
+    cfg: &Value,
+    refs: &'a serde_json::Map<String, Value>,
+) -> Vec<(&'a String, &'a Value)> {
+    let vc = voice_cfg(cfg);
+    let lib = open_library(context, &vc).ok();
+    refs.iter()
+        .filter(|(emotion, entry)| {
+            if !crate::settings::is_valid_tts_emotion(emotion) {
+                return false;
+            }
+            let ref_raw = entry
+                .get("refAudioPath")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            check_tts_ref_path_confinement(lib.as_ref(), context, ref_raw).is_ok()
+        })
+        .collect()
+}
+
+/// Drops `socialV2.voice.tts.emotionRefs` entries whose `refAudioPath` links outside
+/// `socialV2.voice.dir` / `resources/` when loading config from disk.
+pub(crate) fn sanitize_loaded_emotion_refs(context: &RuntimeContext, config: &mut Value) {
+    let refs = VOICE_TTS_EMOTION_REFS.read(config);
+    let Some(map) = refs.as_object() else {
+        return;
+    };
+    if map.is_empty() {
+        return;
+    }
+    let kept: serde_json::Map<String, Value> = confined_emotion_entries(context, config, map)
+        .into_iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if kept.len() != map.len() {
+        if let Some(slot) = config.pointer_mut("/socialV2/voice/tts/emotionRefs") {
+            *slot = Value::Object(kept);
+        }
+    }
+}
+
+/// Sorted list of configured TTS emotion slot keys whose refs stay confined on disk
+/// (keys only, never filesystem paths or prompt texts).
+pub(crate) fn configured_tts_emotion_keys(context: &RuntimeContext, cfg: &Value) -> Vec<String> {
+    let refs = VOICE_TTS_EMOTION_REFS.read(cfg);
+    let mut keys: Vec<String> = refs
+        .as_object()
+        .map(|map| {
+            confined_emotion_entries(context, cfg, map)
+                .into_iter()
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+fn resolve_tts_emotion_params(
+    cfg: &Value,
+    emotion: Option<&str>,
+) -> Result<(String, String, String), (u16, String)> {
+    let default_ref = VOICE_TTS_REF_AUDIO.text(cfg).unwrap_or_default();
+    let default_prompt_text = VOICE_TTS_PROMPT_TEXT.text(cfg).unwrap_or_default();
+    let default_prompt_lang = VOICE_TTS_PROMPT_LANG
+        .text(cfg)
+        .unwrap_or_else(|| "zh".to_string());
+    let Some(emo) = emotion else {
+        return Ok((default_ref, default_prompt_text, default_prompt_lang));
+    };
+    if !crate::settings::is_valid_tts_emotion(emo) {
+        return Err((400, "不支持的语音情绪参数".to_string()));
+    }
+    let refs = VOICE_TTS_EMOTION_REFS.read(cfg);
+    if let Some(entry) = refs.get(emo).and_then(Value::as_object) {
+        let ref_path = entry
+            .get("refAudioPath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let prompt_text = entry
+            .get("promptText")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let prompt_lang = entry
+            .get("promptLang")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or(default_prompt_lang);
+        return Ok((ref_path, prompt_text, prompt_lang));
+    }
+    Ok((default_ref, default_prompt_text, default_prompt_lang))
+}
+
+/// Validates path confinement (including on-disk symlinks/junctions) for every entry in
+/// `socialV2.voice.tts.emotionRefs` at settings write time.
+pub(crate) fn validate_emotion_refs_paths(
+    context: &RuntimeContext,
+    document: &Value,
+    refs_val: &Value,
+) -> Result<(), (u16, String)> {
+    let Some(map) = refs_val.as_object() else {
+        return Ok(());
+    };
+    if map.is_empty() {
+        return Ok(());
+    }
+    let vc = voice_cfg(document);
+    let lib = open_library(context, &vc).ok();
+    for (emotion, entry) in map {
+        let ref_raw = entry
+            .get("refAudioPath")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        check_tts_ref_path_confinement(lib.as_ref(), context, ref_raw).map_err(|_| {
+            (
+                400,
+                format!("socialV2.voice.tts.emotionRefs.{emotion}.refAudioPath escapes or links outside socialV2.voice.dir / resources"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Resolves `socialV2.voice.tts.refAudioPath` strictly inside the selected voice library or `resources/`.
 fn resolve_tts_ref_audio(
     lib: Option<&Library>,
     context: &RuntimeContext,
     raw_ref: &str,
 ) -> Result<String, TtsFailure> {
+    check_tts_ref_path_confinement(lib, context, raw_ref)?;
     let raw = raw_ref.trim();
-    if raw.is_empty() {
-        return Err(TtsFailure::RefAudioMissing);
-    }
-    let lower = raw.to_lowercase();
-    if lower.starts_with("base64://")
-        || lower.starts_with("data:")
-        || lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("file://")
-        || raw.starts_with('~')
-        || Path::new(raw).has_root()
-        || raw.contains('\0')
-        || raw.replace('\\', "/").split('/').any(|part| part == "..")
-        || Path::new(raw).components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::Prefix(_)
-                    | std::path::Component::RootDir
-                    | std::path::Component::ParentDir
-            )
-        })
-    {
-        return Err(TtsFailure::RefAudioInvalid);
-    }
     if let Some(lib) = lib {
         if let Some(path) = lib.join_existing(context, raw) {
             return voice::plain_path(&path).map_err(|_| TtsFailure::RefAudioInvalid);
@@ -695,11 +840,6 @@ fn resolve_tts_ref_audio(
     let rel = rel.trim_start_matches('/');
     if let Ok(path) = context.resolve_path(RuntimeArea::Resources, rel, PathIntent::ReadFile) {
         return voice::plain_path(&path).map_err(|_| TtsFailure::RefAudioInvalid);
-    }
-    if has_link_component(context.resources_dir(), rel)
-        || lib.is_some_and(|l| has_link_component(&l.root, rel) || has_link_component(&l.cwd, rel))
-    {
-        return Err(TtsFailure::RefAudioInvalid);
     }
     Err(TtsFailure::RefAudioMissing)
 }
@@ -812,13 +952,18 @@ pub(crate) fn prompt_summary(context: &RuntimeContext, cfg: &Value) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    json!({
+    let mut summary = json!({
         "enabled": true,
         "total": names.len(),
         "names": names.iter().take(12).collect::<Vec<_>>(),
         "maxSeconds": voice::json_number(vc.max_seconds),
         "hint": "请先调用曲库列表接口挑选合规文件名，再交给发语音工具传入对应条目名播发",
-    })
+    });
+    let emotion_keys = configured_tts_emotion_keys(context, cfg);
+    if !emotion_keys.is_empty() {
+        summary["ttsEmotionKeys"] = json!(emotion_keys);
+    }
+    summary
 }
 
 // ----- sending & outbox settlement -------------------------------------------------------------------------
@@ -1599,6 +1744,10 @@ pub(crate) fn say_voice(
     if canonical_text.is_empty() {
         return SayVoiceOutcome::err(400, "发送内容不能为空");
     }
+    let (ref_raw, prompt_text, prompt_lang) = match resolve_tts_emotion_params(cfg, req.emotion) {
+        Ok(params) => params,
+        Err((status, error)) => return SayVoiceOutcome::err(status, error),
+    };
     if should_audit_key(context, cfg, &admitted.storage_key) {
         let secrets = crate::pipeline::outbound_secrets(context, cfg);
         if let Some(why) =
@@ -1635,7 +1784,6 @@ pub(crate) fn say_voice(
     }
 
     let lib = open_library(context, &admitted.vc).ok();
-    let ref_raw = VOICE_TTS_REF_AUDIO.text(cfg).unwrap_or_default();
     let ref_audio_path = match resolve_tts_ref_audio(lib.as_ref(), context, &ref_raw) {
         Ok(path) => path,
         Err(failure) => {
@@ -1678,10 +1826,8 @@ pub(crate) fn say_voice(
             .text(cfg)
             .unwrap_or_else(|| "auto".to_string()),
         ref_audio_path,
-        prompt_text: VOICE_TTS_PROMPT_TEXT.text(cfg).unwrap_or_default(),
-        prompt_lang: VOICE_TTS_PROMPT_LANG
-            .text(cfg)
-            .unwrap_or_else(|| "zh".to_string()),
+        prompt_text,
+        prompt_lang,
     };
     let timeout_ms = VOICE_TTS_TIMEOUT_MS.integer(cfg) as u64;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -2113,6 +2259,7 @@ mod tests {
             key,
             token,
             text,
+            emotion: None,
             verify: Some(false),
             readback: false,
         }
