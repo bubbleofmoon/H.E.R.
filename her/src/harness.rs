@@ -313,6 +313,7 @@ enum ModelFailure {
     RateLimited {
         reason: String,
         wait: Option<Duration>,
+        quota_signal: Option<crate::quota_backoff::QuotaSignal>,
     },
     /// A response that ended on a stop no answer may use (a content filter, or a stop other than completion or a
     /// tool call). Its usage is charged before the miss is decided, so a failover asks the next route for what is left.
@@ -320,12 +321,18 @@ enum ModelFailure {
         reason: String,
         end: Box<StreamEnd>,
     },
-    Terminal(String),
+    Terminal {
+        reason: String,
+        quota_signal: Option<crate::quota_backoff::QuotaSignal>,
+    },
 }
 
 impl From<String> for ModelFailure {
     fn from(reason: String) -> Self {
-        Self::Terminal(reason)
+        Self::Terminal {
+            reason,
+            quota_signal: None,
+        }
     }
 }
 
@@ -1048,6 +1055,7 @@ fn missed_step(
         request_bytes,
         message_refs,
         observe_health: true,
+        quota_signal: None,
     }
 }
 
@@ -1535,9 +1543,10 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
+                        quota_signal: None,
                     };
                 }
-                Err(ModelFailure::RateLimited { reason, wait }) => {
+                Err(ModelFailure::RateLimited { reason, wait, quota_signal }) => {
                     return routes::StepResult::Missed {
                         miss: routes::Miss::RateLimited { wait },
                         summary: reason,
@@ -1546,11 +1555,16 @@ impl<'turn> routes::RouteStep for TurnStep<'turn> {
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
+                        quota_signal,
                     };
                 }
-                Err(ModelFailure::Terminal(reason)) => {
+                Err(ModelFailure::Terminal { reason, quota_signal }) => {
                     let class = crate::model_failure::Failure::classify("", &reason).class;
-                    return missed_step(class, reason, &kept, None, 0, request_bytes);
+                    let mut step = missed_step(class, reason, &kept, None, 0, request_bytes);
+                    if let routes::StepResult::Missed { quota_signal: ref mut slot, .. } = step {
+                        *slot = quota_signal;
+                    }
+                    return step;
                 }
             };
             let response_usage = Some(end.captured_usage.clone());
@@ -1726,9 +1740,10 @@ async fn model_step(
         options = options.with_reasoning_effort(effort);
     }
     if routes::ensure_endpoint_allowed(route.target.endpoint.base_url()).is_err() {
-        return Err(ModelFailure::Terminal(
-            crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR").summary(),
-        ));
+        return Err(ModelFailure::Terminal {
+            reason: crate::model_failure::Failure::new("network", "MODEL_CONNECTION_ERROR").summary(),
+            quota_signal: None,
+        });
     }
     // SDK errors may contain provider payloads or URLs. Never format them into HER diagnostics.
     let mut response = client
@@ -1795,11 +1810,11 @@ async fn model_step(
 }
 
 fn model_error(error: genai::Error, credentials: &[String]) -> ModelFailure {
-    let (miss, reason) = routes::classify_genai_error(&error, credentials);
+    let (miss, reason, quota_signal) = routes::classify_genai_error_with_quota(&error, credentials);
     match miss {
         routes::Miss::Dropped => ModelFailure::Dropped(reason),
-        routes::Miss::RateLimited { wait } => ModelFailure::RateLimited { reason, wait },
-        routes::Miss::Empty | routes::Miss::Failed { .. } => ModelFailure::Terminal(reason),
+        routes::Miss::RateLimited { wait } => ModelFailure::RateLimited { reason, wait, quota_signal },
+        routes::Miss::Empty | routes::Miss::Failed { .. } => ModelFailure::Terminal { reason, quota_signal },
     }
 }
 

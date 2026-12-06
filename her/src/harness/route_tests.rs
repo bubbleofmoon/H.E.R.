@@ -1312,3 +1312,127 @@ async fn chain_executor_offloads_route_health_observe_on_current_thread_runtime(
         ticker_ticks.load(std::sync::atomic::Ordering::SeqCst)
     );
 }
+
+#[tokio::test]
+async fn quota_backoff_triggers_on_429_burst_retry_after_and_resets_only_answering_pool() {
+    let rig = rig(
+        "qb-burst-failover",
+        json!({
+            "routes": [
+                { "id": "r1", "model": "openai/gpt-4o", "retry429": true },
+                { "id": "r2", "model": "anthropic/claude-3-5-sonnet", "retry429": true }
+            ]
+        }),
+        None,
+    )
+    .await;
+    let route = ModelRoute::for_conversation(&rig.context, &rig.cfg, "private:8808").unwrap();
+    let pool_a = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+    let pool_b = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+    assert_ne!(pool_a, pool_b);
+
+    let server = serve(
+        rig.model.clone(),
+        vec![
+            status(429, ""),
+            status(429, "Retry-After: 90\r\n"),
+            text("ok-from-b"),
+            text("ok-from-a"),
+        ],
+    );
+
+    let answer = rig.admit("qb-burst-1").wait().await.unwrap();
+    assert_eq!(answer, "ok-from-b");
+    let now_ms = crate::parity_clock::now_ms() as i64;
+    let backed_a = crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_a, now_ms)
+        .expect("429 burst on r1 must back off pool_a");
+    assert_eq!(backed_a.hits, 1);
+    assert!(
+        backed_a.remaining_ms >= 500_000,
+        "baseMs (600s) floors 90s Retry-After: {:?}",
+        backed_a
+    );
+    assert!(
+        crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_b, now_ms).is_none(),
+        "r2 healthy answer must keep pool_b clear"
+    );
+
+    // Next turn where pool_a answers directly clears pool_a's backoff.
+    let mut turn2_route = ModelRoute::for_specs(
+        &rig.context,
+        vec![route.routes[0].spec.clone()],
+        route.configured.clone(),
+    )
+    .unwrap();
+    let _ = &mut turn2_route;
+    let answer2 = Harness::open(&rig.context)
+        .unwrap()
+        .admit(TurnRequest {
+            id: "qb-burst-2".into(),
+            conversation: "private:8808".into(),
+            generation: rig.generation.clone(),
+            prompt: "reply".into(),
+            media: Vec::new(),
+            profile: "closed-agent".into(),
+            route: turn2_route,
+            deadline: Duration::from_secs(10),
+            tools: Tools::capture(
+                &rig.context,
+                &rig.cfg,
+                crate::config::Mode::ClosedAgent,
+                "private:8808",
+                &rig.generation,
+            )
+            .unwrap(),
+            limits: rig.limits(),
+        })
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(answer2, "ok-from-a");
+    assert!(
+        crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_a, now_ms).is_none(),
+        "healthy completion on pool_a must clear pool_a's backoff"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn quota_backoff_triggers_on_ratelimit_zero_and_quota_class_failures() {
+    let rig = rig(
+        "qb-headers-and-quota",
+        json!({
+            "routes": [
+                { "id": "r1", "model": "openai/gpt-4o", "retry429": false },
+                { "id": "r2", "model": "anthropic/claude-3-5-sonnet", "retry429": true }
+            ]
+        }),
+        None,
+    )
+    .await;
+    let route = ModelRoute::for_conversation(&rig.context, &rig.cfg, "private:8808").unwrap();
+    let pool_a = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[0].spec);
+    let pool_b = crate::quota_backoff::route_pool_key(&route.endpoint, &route.routes[1].spec);
+
+    let server = serve(
+        rig.model.clone(),
+        vec![
+            status(503, "x-ratelimit-remaining: 0\r\nRetry-After: 75\r\n"),
+            status_with_code(402, "", Some("insufficient_quota")),
+        ],
+    );
+
+    let res = rig.admit("qb-headers-1").wait().await;
+    assert!(res.is_err());
+    let now_ms = crate::parity_clock::now_ms() as i64;
+    assert!(
+        crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_a, now_ms).is_some(),
+        "x-ratelimit-remaining: 0 must back off pool_a"
+    );
+    assert!(
+        crate::quota_backoff::is_backed_off(&rig.context, &rig.cfg, &pool_b, now_ms).is_some(),
+        "route_health quota class failure must back off pool_b"
+    );
+    server.await.unwrap();
+}

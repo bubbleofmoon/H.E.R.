@@ -56,6 +56,15 @@ pub fn is_directed_reason(reason: &str) -> bool {
     )
 }
 
+/// Opportunistic wakes (`probability`, `proactiveCheck`, `anyMessage`, `timeout`, `replyCheck`) are
+/// paused during `Quota backoff` while directed wakes and owner private chat remain untouched.
+pub fn is_opportunistic_reason(reason: &str) -> bool {
+    matches!(
+        reason.split(':').next().unwrap_or(""),
+        "probability" | "proactiveCheck" | "anyMessage" | "timeout" | "replyCheck"
+    )
+}
+
 /// Wake reasons not tied to an unread message (timers or bootstrap triggers).
 /// Deferred copies cannot be revalidated solely by unread seq lookup.
 pub fn is_timer_reason(reason: &str) -> bool {
@@ -155,6 +164,10 @@ pub struct WakeCfg {
     /// Directed wake rate limits (per minute / per hour, 0 = unlimited).
     pub directed_max_wake_per_minute: i64,
     pub directed_max_wake_per_hour: i64,
+    /// Per-conversation runtime flag set when active model pool(s) are backed off or daily cap is exceeded.
+    pub quota_backoff_throttled: bool,
+    /// Stretch multiplier applied to `schedule_proactive` intervals while `quota_backoff_throttled` is true.
+    pub quota_backoff_sleep_multiplier: f64,
 }
 
 impl WakeCfg {
@@ -182,6 +195,8 @@ impl WakeCfg {
             max_wake_per_hour: 12,
             directed_max_wake_per_minute: 4,
             directed_max_wake_per_hour: 60,
+            quota_backoff_throttled: false,
+            quota_backoff_sleep_multiplier: 3.0,
         }
     }
 }
@@ -392,6 +407,9 @@ impl WakeScheduler {
         if self.paused {
             return Outcome::Skipped("已暂停");
         }
+        if self.cfg.quota_backoff_throttled && is_opportunistic_reason(reason) {
+            return Outcome::Skipped("配额退避中");
+        }
 
         // Upgrade pending wake in place if a higher-priority reason arrives within the batch window.
         if self.pending_wake_at.is_some() {
@@ -559,6 +577,10 @@ impl WakeScheduler {
         };
         let delay = until - now;
         if delay <= 0 {
+            if self.cfg.quota_backoff_throttled {
+                self.sleep_at = Some(now + 30_000);
+                return Outcome::Armed;
+            }
             return Outcome::FireNow("timeout".to_string());
         }
         // Cap each sleep timer slice and recompute remaining duration on wakeup to survive clock jumps.
@@ -600,10 +622,16 @@ impl WakeScheduler {
             return Outcome::AlreadyArmed;
         }
         let scale = neediness_interval_scale(self.cfg.proactive_neediness);
+        let stretch = if self.cfg.quota_backoff_throttled {
+            let m = self.cfg.quota_backoff_sleep_multiplier;
+            if m.is_finite() && m >= 1.0 { m } else { 1.0 }
+        } else {
+            1.0
+        };
         let base_min = self.cfg.proactive_min_ms.max(60_000) as f64;
         let base_max = self.cfg.proactive_max_ms.max(self.cfg.proactive_min_ms.max(60_000)) as f64;
-        let min = (base_min * scale).round().max(15_000.0) as i64;
-        let max = (base_max * scale).round().max(min as f64) as i64;
+        let min = (base_min * scale * stretch).round().max(15_000.0) as i64;
+        let max = (base_max * scale * stretch).round().max(min as f64) as i64;
         let span = (max - min) as f64;
         let delay = (min as f64 + rand01.clamp(0.0, 1.0) * span).floor() as i64;
         self.proactive_at = Some(now + delay);
@@ -620,6 +648,9 @@ impl WakeScheduler {
         _pending_thoughts: usize,
         self_msgs_last_hour: usize,
     ) -> bool {
+        if self.cfg.quota_backoff_throttled {
+            return false;
+        }
         if !self.cfg.proactive_enabled
             || self.paused
             || self.cfg.proactive_neediness == 0
@@ -755,6 +786,8 @@ impl WakeScheduler {
                 {
                     if until > now {
                         self.setup_sleep_timer(now);
+                    } else if self.cfg.quota_backoff_throttled {
+                        self.sleep_at = Some(now + 30_000);
                     } else {
                         out.push("timeout".to_string());
                     }
@@ -770,7 +803,11 @@ impl WakeScheduler {
                 let already_replied =
                     self.last_ai_reply_at > 0 && self.last_ai_reply_at >= self.last_incoming_at;
                 if !already_replied && self.unanswered_reach_outs < PROACTIVE_UNANSWERED_CAP {
-                    out.push("replyCheck".to_string());
+                    if self.cfg.quota_backoff_throttled {
+                        self.reply_check_at = Some(now + 30_000);
+                    } else {
+                        out.push("replyCheck".to_string());
+                    }
                 }
             }
         }
@@ -788,6 +825,9 @@ impl WakeScheduler {
     }
 
     pub fn admit_wake(&mut self, reason: String, now: i64) -> Option<String> {
+        if self.cfg.quota_backoff_throttled && is_opportunistic_reason(&reason) {
+            return None;
+        }
         if let Some(wait_ms) = self.rate_limit_wait(&reason, now) {
             if self.pending_wake_reason.as_ref().is_none_or(|old| wake_priority(&reason) > wake_priority(old)) {
                 self.pending_wake_reason = Some(reason);
@@ -2325,5 +2365,80 @@ mod tests {
         );
         let shanghai = jiff::tz::TimeZone::get("Asia/Shanghai").unwrap();
         assert_eq!(WakeCfg::default_for_host_zone(shanghai.clone()).zone, shanghai);
+    }
+
+    #[test]
+    fn quota_backoff_stretches_proactive_sleep_and_pauses_opportunistic_while_keeping_directed() {
+        let mut s = sched();
+        s.cfg.enabled = true;
+        s.cfg.proactive_enabled = true;
+        s.cfg.proactive_min_ms = 60_000;
+        s.cfg.proactive_max_ms = 120_000;
+        s.cfg.proactive_idle_ms = 0;
+        s.cfg.proactive_probability = 1.0;
+        s.cfg.proactive_neediness = 1;
+        s.cfg.proactive_quiet_start_hour = 0;
+        s.cfg.proactive_quiet_end_hour = 0;
+        s.cfg.quota_backoff_sleep_multiplier = 3.0;
+        let now = 1_000_000_000;
+
+        // Baseline unthrottled interval: 60_000 ms
+        s.cfg.quota_backoff_throttled = false;
+        assert_eq!(s.schedule_proactive(now, 0.0), Outcome::Armed);
+        assert_eq!(s.proactive_at, Some(now + 60_000));
+        assert!(s.proactive_should_fire(now + 60_000, 0.0, 0, 0));
+
+        // While throttled: schedule_proactive stretches by 3.0x (180_000 ms) and firing is paused.
+        s.proactive_at = None;
+        s.cfg.quota_backoff_throttled = true;
+        assert_eq!(s.schedule_proactive(now, 0.0), Outcome::Armed);
+        assert_eq!(s.proactive_at, Some(now + 180_000));
+        assert!(!s.proactive_should_fire(now + 180_000, 0.0, 0, 0));
+
+        // All 5 opportunistic wake reasons are paused while throttled.
+        for opp in ["probability", "proactiveCheck", "anyMessage", "timeout", "replyCheck"] {
+            assert!(
+                matches!(s.schedule_wake(opp, now), Outcome::Skipped(_)),
+                "{opp} must be paused during quota backoff"
+            );
+            assert!(
+                s.admit_wake(opp.to_string(), now).is_none(),
+                "{opp} must not be admitted during quota backoff"
+            );
+        }
+
+        // Finite sleep timeout & replyCheck timers do not fire while throttled.
+        s.wc.infinite = false;
+        s.wc.sleep_until = Some("1970-01-01T00:00:01Z".into());
+        s.sleep_at = Some(now);
+        s.reply_check_at = Some(now);
+        s.last_incoming_at = now - 1_000;
+        s.last_ai_reply_at = 0;
+        assert!(s.fire_due(now).is_empty(), "timeout and replyCheck must stay paused while throttled");
+
+        // All directed wakes remain untouched even while throttled.
+        for directed in [
+            "private",
+            "atMention",
+            "question",
+            "poke",
+            "nameMention",
+            "keyword:hi",
+            "speaker:owner",
+            "admin",
+            "reminder:r1",
+            "bootstrap",
+        ] {
+            s.pending_wake_at = None;
+            s.pending_wake_reason = None;
+            s.directed_wake_times.clear();
+            assert_eq!(
+                s.schedule_wake(directed, now),
+                Outcome::Armed,
+                "{directed} must stay untouched during quota backoff"
+            );
+            let due = s.pending_wake_at.unwrap();
+            assert_eq!(s.fire_due(due), vec![directed.to_string()]);
+        }
     }
 }

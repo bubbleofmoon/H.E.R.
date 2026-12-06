@@ -1,6 +1,6 @@
 {
   "inventory": {
-    "overview": 4,
+    "overview": 5,
     "conversations": 17,
     "persona": 20,
     "memory": 34,
@@ -51,6 +51,17 @@
       ],
       "readOnlySources": [
         "overview.pending"
+      ]
+    },
+    "quota-backoff-status": {
+      "label": "配额退避状态",
+      "area": "overview",
+      "section": "runtime",
+      "sources": [
+        "overview.quota-backoff"
+      ],
+      "readOnlySources": [
+        "overview.quota-backoff"
       ]
     },
     "sessions-view": {

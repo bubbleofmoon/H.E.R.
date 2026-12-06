@@ -7960,6 +7960,8 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
         if !runtime.is_null() {
             payload["runtime"] = runtime;
         }
+        payload["quotaBackoff"] =
+            crate::quota_backoff::status_json(context, cfg, crate::parity_clock::now_ms() as i64);
         return (
             200,
             "application/json; charset=utf-8".to_string(),
@@ -8235,6 +8237,11 @@ fn route_with_caller(caller: &mut front::VerifiedCaller, req: &Request) -> (u16,
                             json!({ "ok": false, "error": message }).to_string(),
                         );
                     }
+                    payload["quotaBackoff"] = crate::quota_backoff::status_json(
+                        context,
+                        cfg,
+                        crate::parity_clock::now_ms() as i64,
+                    );
                     payload
                 }
                 Err(_) => {
@@ -18931,6 +18938,75 @@ pub(super) mod tests {
         assert_eq!(v["ownerQQ"], 7001);
         assert_eq!(v["allowGroups"][0], "7002");
         assert_eq!(v["socialV2Paused"], false);
+    }
+
+    #[test]
+    fn quota_backoff_status_on_health_and_status_routes_with_zero_secrets() {
+        let (root, context) = fixture_runtime("status-qb", "fixture-status-qb-tok");
+        let cfg_path = root.0.join("config/config.json");
+        let mut c: Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+        c["time"] = json!({ "zone": "Asia/Shanghai" });
+        c["socialV2"] = json!({
+            "quotaBackoff": {
+                "baseMs": 60_000,
+                "maxMs": 300_000,
+                "dailyTokensCap": 100,
+                "sleepMultiplier": 3.0
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(root.0.join("config/harness-api-key"), "secret-harness-key-m2").unwrap();
+        let c = context.load_config().unwrap();
+        let now_ms = crate::parity_clock::now_ms() as i64;
+        let pool_key = crate::quota_backoff::resolve_pool_key("http://127.0.0.1:18080/v1/", "openai/gpt-4o");
+        crate::quota_backoff::record_quota_signal(
+            &context,
+            &c,
+            &pool_key,
+            crate::quota_backoff::QuotaSignal { reason: "429", retry_after_ms: None },
+            now_ms,
+        )
+        .unwrap();
+        let rec = crate::harness::usage::row(
+            &crate::harness::usage::Place { key: "group:100".into(), turn: 1, step: 0, retry: 0 },
+            "r1",
+            "openai/gpt-4o",
+            crate::harness::usage::DECISION,
+            Some(&genai::chat::Usage {
+                prompt_tokens: Some(80),
+                completion_tokens: Some(40),
+                ..Default::default()
+            }),
+            now_ms,
+        );
+        crate::ledger::append_record_for_runtime(&context, &rec).unwrap();
+
+        let (h_status, _, h_body) = route_test(&req("GET", "/api/health", None), &c, &context);
+        assert_eq!(h_status, 200);
+        assert!(!h_body.contains("secret-harness-key-m2"));
+        assert!(!h_body.contains("fixture-status-qb-tok"));
+        let hv: Value = serde_json::from_str(&h_body).unwrap();
+        let h_qb = &hv["quotaBackoff"];
+        assert_eq!(h_qb["active"], json!(true), "health must expose quotaBackoff: {hv}");
+        assert_eq!(h_qb["dailyCapExceeded"], json!(true));
+        assert_eq!(h_qb["dailyTokensToday"], json!(120));
+        assert_eq!(h_qb["dailyTokensCap"], json!(100));
+        assert_eq!(h_qb["sleepMultiplier"], json!(3.0));
+        assert!(h_qb["untilMs"].as_i64().is_some());
+        assert!(h_qb["remainingSecs"].as_u64().is_some_and(|s| s >= 1));
+        assert_eq!(h_qb["pools"].as_array().map(Vec::len), Some(1));
+        assert_eq!(h_qb["pools"][0]["poolKey"], json!(pool_key));
+
+        let token = context.effective_console_token(&c);
+        let (s_status, _, s_body) = route_test(&req("GET", "/api/status", Some(&token)), &c, &context);
+        assert_eq!(s_status, 200);
+        assert!(!s_body.contains("secret-harness-key-m2"));
+        let sv: Value = serde_json::from_str(&s_body).unwrap();
+        assert_eq!(sv["quotaBackoff"]["active"], json!(true), "status must expose quotaBackoff: {sv}");
+        assert_eq!(sv["quotaBackoff"]["dailyCapExceeded"], json!(true));
+        assert_eq!(sv["quotaBackoff"]["dailyTokensToday"], json!(120));
+        assert_eq!(sv["quotaBackoff"]["dailyTokensCap"], json!(100));
+        assert_eq!(sv["quotaBackoff"]["pools"].as_array().map(Vec::len), Some(1));
     }
 
     #[test]

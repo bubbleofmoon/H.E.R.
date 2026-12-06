@@ -464,6 +464,12 @@ impl Hub {
     fn wake_cfg_for_conv(&self, cfg: &Value, key: &str) -> crate::wake::WakeCfg {
         let mut out = crate::wake_cfg_of(cfg);
         out.proactive_neediness = crate::persona::active_neediness(&self.context, cfg, key);
+        out.quota_backoff_throttled = crate::quota_backoff::is_conversation_throttled(
+            &self.context,
+            cfg,
+            key,
+            crate::parity_clock::now_ms() as i64,
+        );
         out
     }
 
@@ -1074,6 +1080,46 @@ impl Hub {
                 format!("speaker:{}", inbound.owner_qq)
             };
         }
+        if wake
+            && crate::wake::is_opportunistic_reason(&reason)
+            && crate::quota_backoff::is_conversation_throttled(&self.context, cfg, &inbound.key, now)
+        {
+            if inbound.at_self {
+                reason = "atMention".into();
+            } else if owner_message {
+                reason = format!("speaker:{}", inbound.owner_qq);
+            } else {
+                let mut tr_directed = tr.clone();
+                tr_directed.any_message = false;
+                tr_directed.probability = 0.0;
+                let (dir_wake, dir_reason) = crate::decide(
+                    &inbound.ev,
+                    &inbound.body,
+                    inbound.at_self || inbound.quote_self,
+                    &inbound.nick,
+                    &inbound.cards,
+                    &tr_directed,
+                    crate::question::directed(
+                        &inbound.ev,
+                        &inbound.body,
+                        inbound.quote_self,
+                        conv,
+                        cfg,
+                        now,
+                    ),
+                );
+                if dir_wake && crate::wake::is_directed_reason(&dir_reason) {
+                    reason = dir_reason;
+                }
+            }
+        }
+        let throttled_opportunistic = wake
+            && crate::wake::is_opportunistic_reason(&reason)
+            && crate::quota_backoff::is_conversation_throttled(&self.context, cfg, &inbound.key, now);
+        if throttled_opportunistic {
+            wake = false;
+            reason = "quota-backoff".into();
+        }
         self.ensure_driver(cfg, &inbound.key, conv, now);
         self.record(
             "logs/rbridge-live.jsonl",
@@ -1086,6 +1132,12 @@ impl Hub {
                 .entry(inbound.key.clone())
                 .or_default()
                 .push((inbound.seq, inbound.inbound_key.clone()));
+            self.awaiting
+                .entry(inbound.key.clone())
+                .or_default()
+                .push(inbound.inbound_key.clone());
+        } else if throttled_opportunistic {
+            // Keep unread event safely pending in inbound.db (`received`), never dropped.
             self.awaiting
                 .entry(inbound.key.clone())
                 .or_default()
@@ -1410,6 +1462,7 @@ impl Hub {
             now,
         );
         let ctx_ref = &self.context;
+        let throttle_checker = crate::quota_backoff::ThrottleChecker::load(ctx_ref, &cfg, now);
         for (key, d) in self.drivers.iter_mut() {
             let conv = &state["conversations"][key];
             // Recovery may restore a consumed lease after this driver was initialized. This is
@@ -1424,6 +1477,7 @@ impl Hub {
             }
             let mut next_cfg = crate::wake_cfg_of(&cfg);
             next_cfg.proactive_neediness = crate::persona::active_neediness(ctx_ref, &cfg, key);
+            next_cfg.quota_backoff_throttled = throttle_checker.is_throttled(ctx_ref, &cfg, key, now);
             if self.active.contains_key(key) {
                 next_cfg.turn_hard_cap_ms = d.sched.cfg.turn_hard_cap_ms;
                 next_cfg.turn_ceiling_ms = d.sched.cfg.turn_ceiling_ms;
@@ -1440,8 +1494,21 @@ impl Hub {
                 || d.sched.cfg.proactive_min_ms != next_cfg.proactive_min_ms
                 || d.sched.cfg.proactive_max_ms != next_cfg.proactive_max_ms
                 || d.sched.cfg.proactive_neediness != next_cfg.proactive_neediness
+                || d.sched.cfg.quota_backoff_throttled != next_cfg.quota_backoff_throttled
+                || (next_cfg.quota_backoff_throttled
+                    && (d.sched.cfg.quota_backoff_sleep_multiplier - next_cfg.quota_backoff_sleep_multiplier).abs()
+                        > f64::EPSILON)
             {
                 d.sched.proactive_at = None;
+            }
+            if next_cfg.quota_backoff_throttled
+                && d.sched
+                    .pending_wake_reason
+                    .as_deref()
+                    .is_some_and(crate::wake::is_opportunistic_reason)
+            {
+                d.sched.pending_wake_at = None;
+                d.sched.pending_wake_reason = None;
             }
             d.sched.cfg = next_cfg;
             d.sched.reach_out_eligible =
@@ -1771,6 +1838,24 @@ impl Hub {
                 // #46: no wake while muted; its messages stay unread for the first wake after the mute.
                 println!("{key} [reserved2] 该群当前依然处在管理员禁言期间之内，所以这次唤醒调度已自动跳过（触发原因为 {reason}）");
                 self.timeout_deadlines.remove(&key);
+                continue;
+            }
+            if crate::wake::is_opportunistic_reason(&reason)
+                && crate::quota_backoff::is_conversation_throttled(&self.context, &cfg, &key, now)
+            {
+                if reason == "timeout" {
+                    if let Some(d) = self.drivers.get_mut(&key) {
+                        d.sched.sleep_at = Some(now + 30_000);
+                    }
+                } else if reason == "replyCheck" {
+                    if let Some(d) = self.drivers.get_mut(&key) {
+                        d.sched.reply_check_at = Some(now + 30_000);
+                    }
+                }
+                self.record(
+                    "logs/rbridge-live.jsonl",
+                    &json!({"ts":now,"key":key,"shouldWake":false,"reason":"quota-backoff","skippedReason":reason,"shadow":false}),
+                )?;
                 continue;
             }
             let expected_sleep = (reason == "timeout")
@@ -7719,6 +7804,205 @@ mod tests {
                 (false, "no-trigger".to_string()),
                 (true, "keyword:共享名".to_string()),
             ]
+        );
+
+        for active in hub.active.values() {
+            active.task.abort();
+        }
+        drop(hub);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn quota_backoff_pauses_opportunistic_wakes_preserves_inbound_pending_and_keeps_directed_and_owner_active() {
+        let root = crate::install_root::development_root(
+            std::env::temp_dir().join(format!("her-15-r2-backoff-{}", crate::turn_ledger::mint_id(""))),
+        );
+        for dir in ["config", "data/logs", "resources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = json!({
+            "ownerQQ": 8808,
+            "consoleToken": "synthetic-m2-r2-token",
+            "allow": { "groups": [420042], "private": [8808] },
+            "harness": {
+                "routes": [{ "id": "r1", "model": "openai/gpt-4o" }]
+            },
+            "socialV2": {
+                "proactive": {
+                    "enabled": true,
+                    "checkIntervalMinMs": 60_000,
+                    "checkIntervalMaxMs": 60_000,
+                    "idleThresholdMs": 0,
+                    "probability": 1.0,
+                    "quietStartHour": 0,
+                    "quietEndHour": 0
+                },
+                "wake": { "maxWakePerMinute": 30, "maxWakePerHour": 100 },
+                "quotaBackoff": { "baseMs": 600_000, "maxMs": 7_200_000, "sleepMultiplier": 3.0 }
+            }
+        });
+        std::fs::write(root.join("config/config.json"), cfg.to_string()).unwrap();
+        std::fs::write(root.join("config/harness-api-key"), "synthetic-m2-key").unwrap();
+        std::fs::write(root.join("data/mode.json"), r#"{"mode":"reserved2"}"#).unwrap();
+        std::fs::write(
+            root.join("dependencies.json"),
+            r#"{"model":"http://127.0.0.1:18080","onebot":"http://127.0.0.1:1"}"#,
+        )
+        .unwrap();
+        let state = json!({
+            "conversations": {
+                "group:420042": {
+                    "agentToken": "tok-grp-420042",
+                    "bootstrapSent": true,
+                    "recentMessages": [{ "userId": "1001", "sender": "群友甲", "text": "hi", "isSelf": false, "time": 1 }],
+                    "wakeConfig": {
+                        "mode": "diving",
+                        "infinite": true,
+                        "confirmedAt": 1,
+                        "triggers": { "atMention": true, "anyMessage": true, "probability": 1.0 }
+                    }
+                },
+                "private:8808": {
+                    "agentToken": "tok-owner-8808",
+                    "bootstrapSent": true,
+                    "wakeConfig": {
+                        "mode": "active",
+                        "infinite": true,
+                        "confirmedAt": 1,
+                        "triggers": { "atMention": true }
+                    }
+                }
+            }
+        });
+        std::fs::write(root.join("data/social-v2.json"), state.to_string()).unwrap();
+
+        let context = RuntimeContext::from_root(&root).unwrap();
+        let journal = inbound::SharedJournal::new(inbound::Journal::open(&context).unwrap());
+        let mut hub = Hub::new(&context, journal, vec!["group:420042".into(), "private:8808".into()]);
+
+        // Put openai pool into backoff.
+        let now_ms = crate::parity_clock::now_ms() as i64;
+        let pool_key = crate::quota_backoff::resolve_pool_key("http://127.0.0.1:18080/v1/", "openai/gpt-4o");
+        crate::quota_backoff::record_quota_signal(
+            &context,
+            &cfg,
+            &pool_key,
+            crate::quota_backoff::QuotaSignal { reason: "429", retry_after_ms: None },
+            now_ms,
+        )
+        .unwrap();
+
+        // Sync hub state: group driver must be throttled and stretch proactive interval 3x, owner private untouched.
+        hub.tick("bot", 9001).await.unwrap();
+        assert!(hub.drivers["group:420042"].sched.cfg.quota_backoff_throttled);
+        assert!(!hub.drivers["private:8808"].sched.cfg.quota_backoff_throttled);
+        let proactive_at = hub.drivers["group:420042"]
+            .sched
+            .proactive_at
+            .expect("stretched proactive timer armed");
+        assert!(
+            proactive_at >= now_ms + 170_000,
+            "proactive sleep must stretch by 3.0x (>=180s): proactive_at={proactive_at} now={now_ms}"
+        );
+
+        // Ordinary group message (anyMessage) is paused AND stays pending in inbound.db (never dropped).
+        let grp_frame = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 1001,
+            "message_id": 51001,
+            "message": [{"type": "text", "data": {"text": "大家好"}}]
+        });
+        let grp_ev: crate::Event = serde_json::from_value(grp_frame.clone()).unwrap();
+        hub.handle(&grp_ev, &grp_frame.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            hub.drivers["group:420042"].sched.pending_wake_reason,
+            None,
+            "opportunistic anyMessage wake must be paused during quota backoff"
+        );
+        assert!(
+            !hub.ready.iter().any(|(k, _)| k == "group:420042"),
+            "no opportunistic wake may be queued into hub.ready during quota backoff: {:?}",
+            hub.ready
+        );
+        let pending = hub.journal.replayable_with_seq().await.unwrap();
+        assert!(
+            pending.iter().any(|(_, r)| r.event_key.contains("51001")),
+            "unread opportunistic event in inbound.db must remain safely pending, never dropped: {pending:?}"
+        );
+
+        // Directed @mention in group:420042 still fires immediately into hub.ready.
+        let at_frame = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 1001,
+            "message_id": 51002,
+            "message": [
+                {"type": "at", "data": {"qq": "9001"}},
+                {"type": "text", "data": {"text": " 帮我看下"}}
+            ]
+        });
+        let at_ev: crate::Event = serde_json::from_value(at_frame.clone()).unwrap();
+        hub.handle(&at_ev, &at_frame.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert!(
+            hub.ready
+                .iter()
+                .any(|(k, r)| k == "group:420042" && r == "atMention"),
+            "directed atMention wake must stay untouched during quota backoff: {:?}",
+            hub.ready
+        );
+
+        // Owner private chat also stays untouched (fires immediately into hub.ready).
+        let owner_frame = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 8808,
+            "message_id": 51003,
+            "message": [{"type": "text", "data": {"text": "在吗"}}]
+        });
+        let owner_ev: crate::Event = serde_json::from_value(owner_frame.clone()).unwrap();
+        hub.handle(&owner_ev, &owner_frame.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert!(
+            hub.ready
+                .iter()
+                .any(|(k, r)| k == "private:8808" && r == "private"),
+            "owner private chat must stay untouched during quota backoff: {:?}",
+            hub.ready
+        );
+
+        // Clear pool backoff -> opportunistic wakes resume.
+        crate::quota_backoff::record_healthy_completion(&context, &pool_key);
+        hub.ready.clear();
+        hub.tick("bot", 9001).await.unwrap();
+        assert!(!hub.drivers["group:420042"].sched.cfg.quota_backoff_throttled);
+        let grp_frame2 = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 420042,
+            "user_id": 1001,
+            "message_id": 51004,
+            "message": [{"type": "text", "data": {"text": "恢复了吗"}}]
+        });
+        let grp_ev2: crate::Event = serde_json::from_value(grp_frame2.clone()).unwrap();
+        hub.drivers.get_mut("group:420042").unwrap().sched.pending_wake_at = None;
+        hub.drivers.get_mut("group:420042").unwrap().sched.pending_wake_reason = None;
+        hub.drivers.get_mut("group:420042").unwrap().sched.pending_wake_key_at = None;
+        hub.handle(&grp_ev2, &grp_frame2.to_string(), false, 9001, "bot", &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            hub.drivers["group:420042"].sched.pending_wake_reason.as_deref(),
+            Some("anyMessage"),
+            "opportunistic wakes must resume once quota backoff clears"
         );
 
         for active in hub.active.values() {

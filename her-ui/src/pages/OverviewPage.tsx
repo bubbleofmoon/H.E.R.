@@ -310,13 +310,47 @@ export const OverviewPage: React.FC = () => {
         </Callout>
       )}
 
+      {status?.quotaBackoff?.active && (
+        <Callout tone="warn" role="alert" compact className="quota-backoff-banner">
+          <div>
+            配额退避中：已暂停机会型唤醒与主动搭话，指向性唤醒和管理员私聊不受影响。
+          </div>
+          <div className="quota-backoff-meta">
+            {status.quotaBackoff.remainingSecs > 0 && (
+              <span>剩余退避 {status.quotaBackoff.remainingSecs}s</span>
+            )}
+            {status.quotaBackoff.dailyCapExceeded && (
+              <span>
+                今日用量已达软上限 {status.quotaBackoff.dailyTokensToday} /{' '}
+                {status.quotaBackoff.dailyTokensCap}
+              </span>
+            )}
+            <span>主动检查间隔倍率 {status.quotaBackoff.sleepMultiplier}x</span>
+          </div>
+          {status.quotaBackoff.pools.length > 0 && (
+            <div className="quota-backoff-pools">
+              {status.quotaBackoff.pools.map((pool) => (
+                <span key={pool.poolKey} className="quota-backoff-pool-chip">
+                  {pool.poolKey} · {pool.remainingSecs}s ({pool.reason}, #{pool.hits})
+                </span>
+              ))}
+            </div>
+          )}
+        </Callout>
+      )}
+
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Card className="p-3.5">
           <div className="text-micro font-medium text-fg-muted">桥接与网关</div>
-          <div className="mt-1.5 flex items-center gap-2">
+          <div className="mt-1.5 flex flex-wrap items-center gap-2">
             <Badge tone={status?.snowluma?.connected ? 'success' : 'warn'}>
               {status?.snowluma?.connected ? 'QQ 网关已连接' : 'QQ 网关未知/断开'}
             </Badge>
+            {status?.quotaBackoff && (
+              <Badge tone={status.quotaBackoff.active ? 'warn' : 'neutral'}>
+                {status.quotaBackoff.active ? '配额退避中' : '配额正常'}
+              </Badge>
+            )}
           </div>
           <div className="mt-2 truncate text-micro text-fg-secondary">
             {status?.snowluma?.hint ||

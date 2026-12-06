@@ -1000,6 +1000,7 @@ mod tests {
             effort: None,
             max_output_tokens: 321,
             retry_429: false,
+            pool: None,
         };
         let model = RouteWalk::single_route(
             &context,
@@ -1039,6 +1040,7 @@ mod tests {
             effort: Some("high".into()),
             max_output_tokens: 321,
             retry_429: false,
+            pool: None,
         };
         let model = RouteWalk::single_route(
             &context,
@@ -1062,6 +1064,7 @@ mod tests {
                 effort: Some("medium".into()),
                 max_output_tokens: 4096,
                 retry_429: true,
+                pool: None,
             }],
             chain: false,
         };
@@ -1090,6 +1093,7 @@ mod tests {
             effort: None,
             max_output_tokens: 321,
             retry_429: false,
+            pool: None,
         };
         let model = RouteWalk::single_route(
             &context,
@@ -1183,6 +1187,7 @@ mod tests {
             effort: None,
             max_output_tokens: 321,
             retry_429: false,
+            pool: None,
         };
         assert!(
             RouteWalk::single_route(
@@ -1202,6 +1207,7 @@ mod tests {
             effort: None,
             max_output_tokens: 321,
             retry_429: false,
+            pool: None,
         };
         let model = RouteWalk::single_route(
             &context,

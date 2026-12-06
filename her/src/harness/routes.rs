@@ -56,6 +56,8 @@ pub(crate) struct RouteSpec {
     pub max_output_tokens: u32,
     /// `retry429`: a first 429 on a request is retried on this route.
     pub retry_429: bool,
+    /// Optional explicit quota pool name; overrides model/provider prefix in `quota_backoff::route_pool_key`.
+    pub pool: Option<String>,
 }
 
 impl RouteSpec {
@@ -68,29 +70,46 @@ impl RouteSpec {
             effort: None,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             retry_429: true,
+            pool: None,
         }
     }
 
     /// The settings store's spelling of a route, with defaults materialized and only the fields the reader uses.
     pub(crate) fn setting_value(&self) -> Value {
-        serde_json::json!({
+        let mut out = serde_json::json!({
             "id": self.id,
             "model": self.model,
             "reasoningEffort": self.effort,
             "maxOutputTokens": self.max_output_tokens,
             "retry429": self.retry_429,
-        })
+        });
+        if let Some(pool) = &self.pool {
+            out["pool"] = Value::String(pool.clone());
+        }
+        out
     }
 
     fn signature(&self) -> String {
-        format!(
-            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
-            self.id,
-            self.model,
-            self.effort.as_deref().unwrap_or(""),
-            self.max_output_tokens,
-            self.retry_429
-        )
+        if let Some(pool) = &self.pool {
+            format!(
+                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                self.id,
+                self.model,
+                self.effort.as_deref().unwrap_or(""),
+                self.max_output_tokens,
+                self.retry_429,
+                pool
+            )
+        } else {
+            format!(
+                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                self.id,
+                self.model,
+                self.effort.as_deref().unwrap_or(""),
+                self.max_output_tokens,
+                self.retry_429
+            )
+        }
     }
 }
 
@@ -162,12 +181,24 @@ fn route_spec(entry: &Value) -> Result<RouteSpec, &'static str> {
         None | Some(Value::Null) => true,
         Some(value) => value.as_bool().ok_or("retry429")?,
     };
+    let pool = match entry.get("pool") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| (1..=ROUTE_ID_MAX_CHARS).contains(&s.len()) && !s.chars().any(char::is_control))
+                .ok_or("pool")?
+                .to_string(),
+        ),
+    };
     Ok(RouteSpec {
         id: id.to_string(),
         model,
         effort,
         max_output_tokens,
         retry_429,
+        pool,
     })
 }
 
@@ -804,17 +835,25 @@ pub(crate) fn select_start(
     route.start = with_memory(&scope_of(context), |memory| memory.start(&key, len, Instant::now()));
 }
 
-/// The wait a 429 response asks for (`retry_after`), through the streaming wrapper.
-pub(crate) fn rate_limit_wait(error: &genai::Error) -> Option<Duration> {
+/// The wait a failed response asks for (`retry_after`) and whether `x-ratelimit-remaining: 0` is present,
+/// through the streaming wrapper.
+pub(crate) fn quota_headers(error: &genai::Error) -> (Option<Duration>, bool) {
     if let genai::Error::WebStream { error: inner, .. } = error {
         if let Some(error) = inner.downcast_ref::<genai::Error>() {
-            return rate_limit_wait(error);
+            return quota_headers(error);
         }
     }
-    let headers = error.headers()?;
+    let Some(headers) = error.headers() else {
+        return (None, false);
+    };
     let milliseconds = headers.get("retry-after-ms").and_then(|value| value.to_str().ok());
     let seconds = headers.get("retry-after").and_then(|value| value.to_str().ok());
-    retry_after(milliseconds, seconds)
+    let wait = retry_after(milliseconds, seconds);
+    let ratelimit_zero = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|raw| raw.trim() == "0");
+    (wait, ratelimit_zero)
 }
 
 /// Fixed-vocabulary failure of a provider error; never carries the provider's text.
@@ -853,22 +892,55 @@ pub(crate) fn model_failure(error: &genai::Error) -> crate::model_failure::Failu
     Failure::new("network", "MODEL_CONNECTION_ERROR")
 }
 
-/// Classifies a `genai::Error` into a `Miss` and its redacted content-free summary (`Failure::summary`).
-pub(crate) fn classify_genai_error(error: &genai::Error, credentials: &[String]) -> (Miss, String) {
+/// Classifies a `genai::Error` into a `Miss`, its redacted content-free summary, and any quota-backoff signal.
+pub(crate) fn classify_genai_error_with_quota(
+    error: &genai::Error,
+    credentials: &[String],
+) -> (Miss, String, Option<crate::quota_backoff::QuotaSignal>) {
     let failure = model_failure(error);
     let summary = redact_credentials(&failure.summary(), credentials);
-    if failure.class == "quota" && failure.code == "429" {
-        return (Miss::RateLimited { wait: rate_limit_wait(error) }, summary);
+    let (wait, ratelimit_zero) = quota_headers(error);
+    let retry_after_ms = wait.map(|d| d.as_millis().min(i64::MAX as u128) as i64);
+    if (failure.class == "quota" && failure.code == "429") || ratelimit_zero {
+        let reason = if ratelimit_zero {
+            "x-ratelimit-remaining:0"
+        } else if wait.is_some() {
+            "retry-after"
+        } else {
+            "429"
+        };
+        return (
+            Miss::RateLimited { wait },
+            summary,
+            Some(crate::quota_backoff::QuotaSignal {
+                reason,
+                retry_after_ms,
+            }),
+        );
     }
-    match error {
+    let quota_signal = if failure.class == "quota" {
+        Some(crate::quota_backoff::QuotaSignal {
+            reason: if wait.is_some() { "retry-after" } else { "quota" },
+            retry_after_ms,
+        })
+    } else if wait.is_some() {
+        Some(crate::quota_backoff::QuotaSignal {
+            reason: "retry-after",
+            retry_after_ms,
+        })
+    } else {
+        None
+    };
+    let miss = match error {
         genai::Error::WebStream { error: inner, .. }
             if inner.downcast_ref::<genai::Error>().is_none()
                 && inner.downcast_ref::<genai::webc::StreamTimeout>().is_none() =>
         {
-            (Miss::Dropped, summary)
+            Miss::Dropped
         }
-        _ => (Miss::Failed { class: failure.class }, summary),
-    }
+        _ => Miss::Failed { class: failure.class },
+    };
+    (miss, summary, quota_signal)
 }
 
 /// One route request that failed over or ended its turn, as the pipeline reports it.
@@ -1001,6 +1073,7 @@ pub(crate) enum StepResult<T> {
         request_bytes: usize,
         message_refs: Vec<Value>,
         observe_health: bool,
+        quota_signal: Option<crate::quota_backoff::QuotaSignal>,
     },
     /// Non-route abort (cancellation, authority revocation, storage/config failure).
     Abort {
@@ -1091,6 +1164,7 @@ impl RouteStep for OneShotStep {
                     request_bytes,
                     message_refs: Vec::new(),
                     observe_health: false,
+                    quota_signal: None,
                 };
             }
             let client = if self.loopback_only {
@@ -1109,6 +1183,7 @@ impl RouteStep for OneShotStep {
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
+                        quota_signal: None,
                     };
                 }
             };
@@ -1124,6 +1199,7 @@ impl RouteStep for OneShotStep {
                     request_bytes,
                     message_refs: Vec::new(),
                     observe_health: true,
+                    quota_signal: None,
                 };
             }
             let mut options = ChatOptions::default().with_max_tokens(ctx.max_tokens);
@@ -1142,10 +1218,12 @@ impl RouteStep for OneShotStep {
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: !cut,
+                        quota_signal: None,
                     };
                 }
                 Ok(Err(error)) => {
-                    let (miss, summary) = classify_genai_error(&error, ctx.credentials);
+                    let (miss, summary, quota_signal) =
+                        classify_genai_error_with_quota(&error, ctx.credentials);
                     return StepResult::Missed {
                         miss,
                         summary,
@@ -1154,6 +1232,7 @@ impl RouteStep for OneShotStep {
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
+                        quota_signal,
                     };
                 }
                 Ok(Ok(response)) => response,
@@ -1174,6 +1253,7 @@ impl RouteStep for OneShotStep {
                     request_bytes,
                     message_refs: Vec::new(),
                     observe_health: true,
+                    quota_signal: None,
                 };
             }
             if !matches!(
@@ -1188,6 +1268,7 @@ impl RouteStep for OneShotStep {
                     request_bytes,
                     message_refs: Vec::new(),
                     observe_health: true,
+                    quota_signal: None,
                 };
             }
             let text = redact_credentials(
@@ -1212,6 +1293,7 @@ impl RouteStep for OneShotStep {
                         request_bytes,
                         message_refs: Vec::new(),
                         observe_health: true,
+                        quota_signal: None,
                     };
                 }
             };
@@ -1293,6 +1375,7 @@ pub(crate) struct ChainExecutor {
     dispatched: bool,
     sent: bool,
     route_chain_exhausted: bool,
+    quota_recorded_for_route: bool,
     spent_tokens: u32,
     usage_turn: i64,
 }
@@ -1320,6 +1403,7 @@ impl ChainExecutor {
             dispatched: false,
             sent: false,
             route_chain_exhausted: false,
+            quota_recorded_for_route: false,
             spent_tokens: 0,
             usage_turn: usage::next_number(),
         }
@@ -1398,6 +1482,42 @@ impl ChainExecutor {
         let route = self.cfg.route.clone();
         let context = self.cfg.context.clone();
         let _ = tokio::task::spawn_blocking(move || route.observe(&context, route_idx, seen)).await;
+    }
+
+    async fn observe_quota_signal(
+        &self,
+        route_idx: usize,
+        signal: crate::quota_backoff::QuotaSignal,
+    ) {
+        let Some(route) = self.cfg.route.routes.get(route_idx) else {
+            return;
+        };
+        let pool_key = crate::quota_backoff::route_pool_key(&self.cfg.route.endpoint, &route.spec);
+        let context = self.cfg.context.clone();
+        let now_ms = crate::parity_clock::now_ms() as i64;
+        let _ = tokio::task::spawn_blocking(move || {
+            let cfg = context.load_config().unwrap_or(Value::Null);
+            let _ = crate::quota_backoff::record_quota_signal(
+                &context,
+                &cfg,
+                &pool_key,
+                signal,
+                now_ms,
+            );
+        })
+        .await;
+    }
+
+    async fn observe_quota_answered(&self, route_idx: usize) {
+        let Some(route) = self.cfg.route.routes.get(route_idx) else {
+            return;
+        };
+        let pool_key = crate::quota_backoff::route_pool_key(&self.cfg.route.endpoint, &route.spec);
+        let context = self.cfg.context.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::quota_backoff::record_healthy_completion(&context, &pool_key);
+        })
+        .await;
     }
 
     async fn record_route_miss<S: RouteStep>(
@@ -1483,7 +1603,9 @@ impl ChainExecutor {
                         return Err(ChainError::Cancelled);
                     }
                     self.step += 1;
+                    self.quota_recorded_for_route = false;
                     self.observe_health(self.route_idx, Seen::Answered).await;
+                    self.observe_quota_answered(self.route_idx).await;
                     if self.cfg.complete_on_answer {
                         self.mark_completed();
                     }
@@ -1500,6 +1622,7 @@ impl ChainExecutor {
                     request_bytes,
                     message_refs,
                     observe_health,
+                    quota_signal,
                 } => {
                     if let Some(usage) = response_usage {
                         self.record_usage(route, usage.as_ref(), attempt_id.as_deref());
@@ -1538,10 +1661,28 @@ impl ChainExecutor {
                     let next = decide(&miss, &situation);
                     let class = miss.class();
                     let event_tag = if self.cfg.track_steps { summary.as_str() } else { class };
+                    let effective_quota_signal = quota_signal.or_else(|| match &miss {
+                        Miss::RateLimited { wait } => Some(crate::quota_backoff::QuotaSignal {
+                            reason: if wait.is_some() { "retry-after" } else { "429" },
+                            retry_after_ms: wait
+                                .map(|d| d.as_millis().min(i64::MAX as u128) as i64),
+                        }),
+                        Miss::Failed { class: "quota" } => Some(crate::quota_backoff::QuotaSignal {
+                            reason: "quota",
+                            retry_after_ms: None,
+                        }),
+                        _ => None,
+                    });
                     match next {
                         Next::Fail => {
                             if cancel.is_cancelled() {
                                 return Err(ChainError::Cancelled);
+                            }
+                            if !self.quota_recorded_for_route {
+                                if let Some(sig) = effective_quota_signal {
+                                    self.observe_quota_signal(self.route_idx, sig).await;
+                                    self.quota_recorded_for_route = true;
+                                }
                             }
                             let unsafe_miss = self.dispatched
                                 && (matches!(miss, Miss::Dropped) || matches!(class, "timeout" | "network"));
@@ -1584,6 +1725,12 @@ impl ChainExecutor {
                                 return Err(ChainError::Aborted(self.cfg.deadline_error.to_string()));
                             }
                             adapter.on_miss_transition(next)?;
+                            if !self.quota_recorded_for_route {
+                                if let Some(sig) = effective_quota_signal {
+                                    self.observe_quota_signal(self.route_idx, sig).await;
+                                }
+                            }
+                            self.quota_recorded_for_route = false;
                             let next_idx = self.route_idx + 1;
                             let action = format!("next route {}", self.cfg.route.routes[next_idx].id);
                             self.record_route_miss(
@@ -1626,6 +1773,12 @@ impl ChainExecutor {
                                 return Err(ChainError::Aborted(self.cfg.deadline_error.to_string()));
                             }
                             adapter.on_miss_transition(next)?;
+                            if !self.quota_recorded_for_route {
+                                if let Some(sig) = effective_quota_signal.filter(|s| s.reason == "x-ratelimit-remaining:0") {
+                                    self.observe_quota_signal(self.route_idx, sig).await;
+                                    self.quota_recorded_for_route = true;
+                                }
+                            }
                             let action = format!("retrying the same route after {} ms", wait.as_millis());
                             self.record_event(route, event_tag, request_bytes, "route-retry", Outcome::Ok, &action);
                             match miss {
@@ -1671,6 +1824,7 @@ mod tests {
             effort: None,
             max_output_tokens: 4096,
             retry_429: true,
+            pool: None,
         };
         assert_eq!(chain(&json!({"harness": {"model": " m1 "}})), Ok(vec![implicit.clone()]));
         assert_eq!(chain(&json!({"harness": {"model": "m1", "routes": null}})), Ok(vec![implicit]));
@@ -1693,6 +1847,7 @@ mod tests {
                     effort: Some("high".into()),
                     max_output_tokens: 1000,
                     retry_429: false,
+                    pool: None,
                 },
                 RouteSpec {
                     id: "sonnet".into(),
@@ -1700,6 +1855,7 @@ mod tests {
                     effort: None,
                     max_output_tokens: 4096,
                     retry_429: true,
+                    pool: None,
                 },
             ])
         );
@@ -2145,6 +2301,7 @@ mod tests {
                         request_bytes: 128,
                         message_refs: Vec::new(),
                         observe_health,
+                        quota_signal: None,
                     },
                 }
             })
@@ -2521,6 +2678,7 @@ mod tests {
                         request_bytes: 64,
                         message_refs: Vec::new(),
                         observe_health: true,
+                        quota_signal: None,
                     }
                 })
             }
@@ -2578,6 +2736,7 @@ mod tests {
                         request_bytes: 64,
                         message_refs: Vec::new(),
                         observe_health: true,
+                        quota_signal: None,
                     }
                 })
             }
