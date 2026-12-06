@@ -473,6 +473,7 @@ mod tests {
         root: std::path::PathBuf,
         context: RuntimeContext,
         cfg: Value,
+        _limiter: crate::admin_alert::LimiterResetGuard,
     }
 
     impl Drop for Fixture {
@@ -499,7 +500,12 @@ mod tests {
             )
             .unwrap();
             let context = RuntimeContext::from_root(&root).unwrap();
-            Self { root, context, cfg }
+            Self {
+                root,
+                context,
+                cfg,
+                _limiter: crate::admin_alert::LimiterResetGuard::new(),
+            }
         }
 
         fn stored(&self) -> State {

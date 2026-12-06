@@ -627,7 +627,10 @@ mod tests {
     const NOW: i64 = 1_000_000_000;
 
     /// Removes the temporary runtime root when the test ends, including on an assertion failure.
-    struct TempRoot(std::path::PathBuf);
+    struct TempRoot(
+        std::path::PathBuf,
+        crate::admin_alert::LimiterResetGuard,
+    );
 
     impl Drop for TempRoot {
         fn drop(&mut self) {
@@ -650,7 +653,7 @@ mod tests {
         fs::write(root.join("dependencies.json"), r#"{"dsh":"http://127.0.0.1:1","model":"http://127.0.0.1:1","onebot":"http://127.0.0.1:1"}"#).unwrap();
         fs::write(root.join("data/social-v2.json"), r#"{"conversations":{}}"#).unwrap();
         let context = RuntimeContext::from_root(&root).unwrap();
-        (TempRoot(root), context)
+        (TempRoot(root, crate::admin_alert::LimiterResetGuard::new()), context)
     }
 
     /// The parsed `group-mutes.json`, or `Null` when it is missing or invalid.

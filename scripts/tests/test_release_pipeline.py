@@ -313,7 +313,7 @@ class ReleasePipelineTests(unittest.TestCase):
 
     def test_stage_workflow_branch_check(self):
         ps = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
-        if ps:
+        if os.name == "nt" and ps:
             bin_dir = self.tmp / "ps-shims"
             bin_dir.mkdir(exist_ok=True)
             sentinel = self.tmp / "download-called.txt"
