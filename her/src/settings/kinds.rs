@@ -4,6 +4,7 @@
 mod bounded_number;
 mod choice;
 mod daily_time;
+mod emotion_refs;
 mod id_list;
 mod integer;
 mod loopback_origin;
@@ -27,6 +28,7 @@ pub(crate) use bounded_number::BoundedNumber;
 #[allow(unused_imports)]
 pub(crate) use choice::Choice;
 pub(crate) use daily_time::{daily_parts, DailyTime};
+pub(crate) use emotion_refs::{is_confined_ref_path_syntax, is_valid_tts_emotion, EmotionRefsMap};
 pub(crate) use id_list::IdList;
 pub(crate) use integer::{FileRule, Integer};
 pub(crate) use loopback_origin::LoopbackOrigin;

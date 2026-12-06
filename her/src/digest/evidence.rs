@@ -68,7 +68,7 @@ pub(super) fn conversations(context: &RuntimeContext) -> Result<Vec<String>, Str
 pub(super) fn read(context: &RuntimeContext, cfg: &Value, key: &str, space: &str, cursor: DigestCursor, max_chars: usize, need: usize)
     -> Result<Option<Batch>, String> {
     let view = crate::model_view::with_blacklist(context, cfg);
-    if space == "msg" { social(context, key, cursor, max_chars, &view) } else { journal(context, cfg, key, cursor, max_chars, need, &view) }
+    if space == "msg" { social(context, cfg, key, cursor, max_chars, &view) } else { journal(context, cfg, key, cursor, max_chars, need, &view) }
 }
 
 /// HER's commands, decided on the plain text without a quoted reply, as the bridge decides them:
@@ -209,10 +209,7 @@ pub(super) fn lookup_message_text(
         .iter()
         .find(|m| m["seq"].as_i64() == Some(seq) && m["isSelf"] != true)
     {
-        let text = found["fullText"]
-            .as_str()
-            .or_else(|| found["text"].as_str())
-            .unwrap_or("")
+        let text = crate::voice_stt::render_message_text(cfg, found)
             .trim()
             .to_string();
         return Ok(MessageLookup::Found(text));
@@ -223,14 +220,14 @@ pub(super) fn lookup_message_text(
     let owner = crate::config::owner_id(cfg)
         .map(|id| id.as_str().to_string())
         .unwrap_or_default();
-    if let Some((row_seq, stage, _, raw)) = journal
-        .conversation_events(key, seq - 1, 1)?
+    if let Some((row_seq, stage, _, raw, voice)) = journal
+        .conversation_events_with_voice(key, seq - 1, 1)?
         .into_iter()
         .next()
     {
         if row_seq == seq && (stage == "handled" || stage == "backfilled") {
             if let Some((_person, _speaker, text, _rendered)) =
-                journal_rendered(raw.as_str(), &owner, seq, &Value::Null)
+                journal_rendered(raw.as_str(), &owner, seq, &Value::Null, voice.as_ref(), cfg)
             {
                 return Ok(MessageLookup::Found(text));
             }
@@ -251,7 +248,7 @@ pub(super) fn lookup_message_text(
     }
 }
 
-fn social(context: &RuntimeContext, key: &str, cursor: DigestCursor, max_chars: usize, view: &Value) -> Result<Option<Batch>, String> {
+fn social(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCursor, max_chars: usize, view: &Value) -> Result<Option<Batch>, String> {
     let state = context.read_social_state()?;
     let messages = state["conversations"][key]["recentMessages"].as_array().cloned().unwrap_or_default();
     let max_seq = messages.iter().filter_map(|m| m["seq"].as_i64()).max().unwrap_or(0);
@@ -264,9 +261,10 @@ fn social(context: &RuntimeContext, key: &str, cursor: DigestCursor, max_chars: 
         let seq = m["seq"].as_i64();
         if !own && seq.is_none() { return None; }
         let owner = m["isOwner"] == true;
-        let text = m["fullText"].as_str().or_else(|| m["text"].as_str()).unwrap_or("").trim().to_string();
+        let text = crate::voice_stt::render_message_text(cfg, m).trim().to_string();
         // The bridge decides commands on the plain text, which leaves out a quoted reply.
-        let plain = m["plain"].as_str().unwrap_or(text.as_str());
+        let plain_rendered = crate::voice_stt::render_message_with_cfg(cfg, m);
+        let plain = plain_rendered["plain"].as_str().unwrap_or(text.as_str());
         let speaker = if own { "我" } else if owner { "管理员" } else {
             m["sender"].as_str().filter(|s| !s.is_empty() && *s != "私聊").or_else(|| m["userId"].as_str()).unwrap_or("对方")
         };
@@ -317,7 +315,14 @@ fn social(context: &RuntimeContext, key: &str, cursor: DigestCursor, max_chars: 
     Ok(Some(Batch { input: out.text, first, through, messages: count, pending, replies: (cursor.replies_ms, cursor.replies_seq), from: (cursor.replies_ms, cursor.replies_seq), evidence_messages }))
 }
 
-fn journal_rendered(raw: &str, owner: &str, seq: i64, view: &Value) -> Option<(String, String, String, String)> {
+fn journal_rendered(
+    raw: &str,
+    owner: &str,
+    seq: i64,
+    view: &Value,
+    voice: Option<&crate::inbound::StoredVoiceTranscript>,
+    cfg: &Value,
+) -> Option<(String, String, String, String)> {
     let event: Value = serde_json::from_str(raw).ok()?;
     if event["post_type"] != "message" {
         return None; // includes `message_sent` echoes of HER's own notices
@@ -331,10 +336,15 @@ fn journal_rendered(raw: &str, owner: &str, seq: i64, view: &Value) -> Option<(S
     }
     let user = user.to_string();
     let rendered = crate::inbound_text::render_inbound(&event["message"], self_id, &mut crate::inbound_text::NoLookups);
-    let (text, plain) = (rendered.text.trim().to_string(), rendered.plain.trim());
+    let (mut text, mut plain) = (rendered.text.trim().to_string(), rendered.plain.trim().to_string());
+    if let Some(stored) = voice {
+        let label = crate::voice_stt::format_stored_transcript(cfg, stored);
+        text = crate::voice_stt::apply(&text, &label);
+        plain = crate::voice_stt::apply(&plain, &label);
+    }
     let is_owner = !owner.is_empty() && user == owner;
     // Commands are decided on the plain rendering without the quoted reply, as the bridge decides them.
-    if text.is_empty() || is_command(plain, is_owner) {
+    if text.is_empty() || is_command(&plain, is_owner) {
         return None;
     }
     let speaker = if is_owner { "管理员".to_string() } else {
@@ -352,33 +362,33 @@ fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCurso
     // A recreated journal restarts its sequence below the cursor: read it from the start.
     let after = if journal.last_seq(key)? < cursor.through { 0 } else { cursor.through };
     let owner = crate::config::owner_id(cfg).map(|id| id.as_str().to_string()).unwrap_or_default();
-    let entry_of = |seq: i64, stage: &str, raw: &str| {
-        if stage == "handled" || stage == "backfilled" { journal_rendered(raw, &owner, seq, view) } else { None }
+    let entry_of = |seq: i64, stage: &str, raw: &str, voice: Option<&crate::inbound::StoredVoiceTranscript>| {
+        if stage == "handled" || stage == "backfilled" { journal_rendered(raw, &owner, seq, view, voice, cfg) } else { None }
     };
     // One row more than a read consumes shows whether the read reached the end.
-    let rows = journal.conversation_events(key, after, ROWS + 1)?;
+    let rows = journal.conversation_events_with_voice(key, after, ROWS + 1)?;
     // Nothing new, or the oldest new row is still in flight: the next run reads it, and HER's replies wait with it.
-    let Some((lead_seq, lead_stage, first_at, lead_raw)) = rows.first() else { return Ok(None) };
+    let Some((lead_seq, lead_stage, first_at, lead_raw, lead_voice)) = rows.first() else { return Ok(None) };
     if in_flight(lead_stage.as_str()) { return Ok(None); }
     // HER's replies after their own position (creation ms, then event sequence); a conversation's first
     // digest starts at its first row.
     let start = if cursor.replies_ms > 0 { (cursor.replies_ms, cursor.replies_seq) } else { (*first_at - 1, i64::MAX) };
     let mut replies = crate::harness::store::assistant_texts(context, key, start)?.into_iter().peekable();
-    let mut lead = entry_of(*lead_seq, lead_stage.as_str(), lead_raw.as_str());
+    let mut lead = entry_of(*lead_seq, lead_stage.as_str(), lead_raw.as_str(), lead_voice.as_ref());
     let mut out = Lines::new(key, max_chars);
     out.hold_for(lead.as_ref().map(|(_, _, _, f)| f.as_str()));
     let (mut first, mut through, mut messages, mut pending, mut progress) = (0, 0, 0usize, 0usize, start);
     let mut evidence_messages = Vec::new();
     // A reply that does not fit ends HER's replies for this input, so their progress has no gap.
     let (mut replies_open, mut stopped, mut paged) = (true, false, false);
-    for (i, (seq, stage, received_ms, raw)) in rows.iter().enumerate() {
+    for (i, (seq, stage, received_ms, raw, voice)) in rows.iter().enumerate() {
         let (seq, received_ms, stage) = (*seq, *received_ms, stage.as_str());
         if i == ROWS || in_flight(stage) {
             stopped = true; // beyond this read, or still in flight: the next run reads it
             paged = i == ROWS;
             break;
         }
-        let rendered = if i == 0 { lead.take() } else { entry_of(seq, stage, raw.as_str()) };
+        let rendered = if i == 0 { lead.take() } else { entry_of(seq, stage, raw.as_str(), voice.as_ref()) };
         // HER's replies that came before this row.
         while replies_open && !out.full() && replies.peek().is_some_and(|(at, _, _)| *at < received_ms) {
             let (at, id, text) = replies.next().expect("peeked reply");
@@ -416,10 +426,10 @@ fn journal(context: &RuntimeContext, cfg: &Value, key: &str, cursor: DigestCurso
     if paged {
         let mut last = rows[ROWS - 1].0;
         'pages: while pending < need {
-            let page = journal.conversation_events(key, last, ROWS)?;
-            for (seq, stage, _, raw) in &page {
+            let page = journal.conversation_events_with_voice(key, last, ROWS)?;
+            for (seq, stage, _, raw, voice) in &page {
                 if in_flight(stage.as_str()) { break 'pages; }
-                pending += usize::from(entry_of(*seq, stage.as_str(), raw.as_str()).is_some());
+                pending += usize::from(entry_of(*seq, stage.as_str(), raw.as_str(), voice.as_ref()).is_some());
                 if pending >= need { break 'pages; }
                 last = *seq;
             }

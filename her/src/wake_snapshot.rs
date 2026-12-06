@@ -404,7 +404,8 @@ pub(crate) fn build_wake_snapshot_conv(
     let add = |field: &str, message: &Value, packet: &mut Value| {
         let previous = packet["readThroughSeq"].clone();
         if let Some(arr) = packet.get_mut(field).and_then(Value::as_array_mut) {
-            arr.push(crate::model_view::compact_model_message(message));
+            let rendered = crate::voice_stt::render_message_with_cfg(cfg, message);
+            arr.push(crate::model_view::compact_model_message(rendered.as_ref()));
         }
         let msg_count = packet_array_len(packet, "messages");
         packet["includedUnreadCount"] = json!(msg_count);

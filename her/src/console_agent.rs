@@ -1825,6 +1825,8 @@ fn message_detail_inner(
     let preview_of = |m: &Value| js_slice_200(&m.get("text").filter(|v| truthy_json(v)).or_else(|| m.get("plain")).map(social_policy_js_string).unwrap_or_default());
     let local_full = |m: &Value| m.get("fullText").and_then(Value::as_str).map(str::to_string);
     let local_info = |m: &Value, message_id_value: Value| {
+        let rendered = crate::voice_stt::render_message_with_cfg(cfg, m);
+        let m = rendered.as_ref();
         json!({
             "sender": m.get("sender").filter(|v| truthy_json(v)).map(social_policy_js_string).unwrap_or_default(),
             "text": local_full(m).unwrap_or_else(|| preview_of(m)),

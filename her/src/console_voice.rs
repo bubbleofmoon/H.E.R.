@@ -185,6 +185,16 @@ pub(super) fn ai_say_voice(
         .unwrap_or_default();
     let key = first_member(&b, &["key", "target"]);
     let text = js_member(&b, "text");
+    let emotion = match b.get("emotion") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return (
+                400,
+                json!({ "ok": false, "error": "emotion 必须是字符串" }),
+            );
+        }
+    };
     let outcome = voice_delivery::say_voice(
         context,
         cfg,
@@ -192,6 +202,7 @@ pub(super) fn ai_say_voice(
             key: &key,
             token: &token,
             text: &text,
+            emotion,
             verify: b.get("verify").and_then(Value::as_bool),
             readback: b.get("readback") == Some(&json!(true)),
         },

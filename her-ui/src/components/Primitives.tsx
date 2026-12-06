@@ -314,6 +314,7 @@ export const SettingField: React.FC<{
         </div>
       ) : kind.type === 'text' ||
         kind.type === 'route list' ||
+        kind.type === 'emotion refs' ||
         (kind.type === 'string' && kind.singleLine === false) ? (
         <Textarea
           id={inputId}
@@ -323,7 +324,7 @@ export const SettingField: React.FC<{
           invalid={isInvalid}
           aria-describedby={validationError ? errorId : undefined}
           value={
-            kind.type === 'route list'
+            kind.type === 'route list' || kind.type === 'emotion refs'
               ? draftValue === undefined && setting.redacted
                 ? ''
                 : typeof effective === 'string'
@@ -343,7 +344,9 @@ export const SettingField: React.FC<{
               ? '当前值已脱敏，输入完整 JSON 数组以整体替换（不可包含 [REDACTED]）'
               : kind.type === 'route list'
                 ? '[{"id": "primary", "model": "..."}]'
-                : ''
+                : kind.type === 'emotion refs'
+                  ? '{"happy": {"refAudioPath": "happy.wav", "promptText": "...", "promptLang": "zh"}}'
+                  : ''
           }
         />
       ) : kind.type === 'ordered list' ? (

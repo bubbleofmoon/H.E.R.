@@ -13,7 +13,7 @@ pub(crate) use conversation::{
 
 use super::{
     find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD,
-    HARNESS_API_BASE_URL, HARNESS_API_KEY, HARNESS_ROUTES, OWNER, WEB_SEARCH_API_KEY,
+    HARNESS_API_BASE_URL, HARNESS_API_KEY, HARNESS_ROUTES, OWNER, VOICE_TTS_EMOTION_REFS, WEB_SEARCH_API_KEY,
     WEB_SEARCH_API_KEYS_DEEPSEEK, WEB_SEARCH_API_KEYS_TAVILY,
 };
 use super::registry::{ALLOW_GROUPS, ALLOW_PRIVATE, ROLLOUT_GROUPS};
@@ -2638,6 +2638,21 @@ fn rollout_can_seed(conn: &Connection, document: &Value, found: &Value) -> Resul
 
 /// Validate the proposal after the in-transaction seed, before writing or mirroring any change.
 /// A file without a usable rollout list has no launch target. A change of rollout checks both kinds.
+fn validate_voice_emotion_refs_change<'a>(
+    context: &RuntimeContext,
+    document: &Value,
+    changes: impl IntoIterator<Item = (&'static Setting, Option<&'a Value>)>,
+) -> Result<(), (u16, String)> {
+    for (setting, value) in changes {
+        if setting.key == VOICE_TTS_EMOTION_REFS.key {
+            if let Some(val) = value {
+                crate::voice_delivery::validate_emotion_refs_paths(context, document, val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_rollout_change<'a>(
     conn: &Connection,
     document: &Value,
@@ -3403,6 +3418,7 @@ fn store(
             }
         }
         validate_rollout_change(conn, document, [(setting, Some(&value))])?;
+        validate_voice_emotion_refs_change(context, document, [(setting, Some(&value))])?;
         let mut old = old;
         if setting.key == HARNESS_API_BASE_URL.key
             && scrub_old_endpoint_before_write(conn, &mut old, harness_key.as_deref(), actor)?
@@ -3584,6 +3600,7 @@ pub(crate) fn undo(
         }
         let restored_text = restored.as_ref().map(Value::to_string);
         validate_rollout_change(conn, document, [(setting, restored.as_ref())])?;
+        validate_voice_emotion_refs_change(context, document, [(setting, restored.as_ref())])?;
         record_change(conn, setting, current, restored_text.as_deref(), actor, "undo")?;
         validate_timing(conn, document, &[setting.key], restored.is_none().then_some(setting))?;
         if restored.is_none() {
@@ -3887,6 +3904,7 @@ fn store_batch(
     let harness_key = harness_credential(context);
     let (applied, mirror_error) = write_store_scrubbable(context, false, &written, false, None, |conn, document| {
         validate_rollout_change(conn, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
+        validate_voice_emotion_refs_change(context, document, changes.iter().map(|(setting, value)| (*setting, Some(value))))?;
         let mut scrubbed = false;
         let mut applied = Vec::with_capacity(changes.len());
         for (setting, value) in changes {

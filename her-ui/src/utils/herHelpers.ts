@@ -73,6 +73,10 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
     label: '全局入站语音转文字（voiceTranscription.enabled）',
     hint: '默认对所有未单独覆盖的 reserved2、chat 和 closed-agent 会话启用本地入站 QQ 语音转文字（默认关闭）。',
   },
+  'voiceTranscription.emotionEnabled': {
+    label: '入站语音情绪与事件提示（voiceTranscription.emotionEnabled）',
+    hint: '启用入站语音转文字时，在模型读取消息时附带检测到的说话人语气与笑声等音频事件提示（默认开启，即时生效）。',
+  },
   'voiceTranscription.helper': {
     label: '本地语音转写服务地址（voiceTranscription.helper）',
     hint: '本地语音转写助手的回环 HTTP 来源（http://<回环 IP>:<端口>，不含路径与参数）；留空或重置时回退至 dependencies.json 中的 voice 地址。',
@@ -120,6 +124,10 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
   'socialV2.voice.tts.textLang': {
     label: '合成文本目标语种（socialV2.voice.tts.textLang）',
     hint: '待合成语音正文的目标语言代码（auto / zh / en / ja / yue / ko，默认 auto）。',
+  },
+  'socialV2.voice.tts.emotionRefs': {
+    label: '情绪参考音频映射（socialV2.voice.tts.emotionRefs）',
+    hint: '按情绪（neutral / happy / sad / angry / gentle / playful）映射参考音频 { refAudioPath, promptText, promptLang? }；路径须位于语音库或 resources 目录内。',
   },
 };
 
@@ -204,7 +212,7 @@ export function parseSettingDraftForSave(item: SettingItemView | undefined, rawV
       .map((s) => s.trim())
       .filter(Boolean);
   }
-  if (item.kind.type === 'route tokens') {
+  if (item.kind.type === 'route tokens' || item.kind.type === 'emotion refs') {
     let resolved: unknown = rawValue;
     if (typeof rawValue === 'string') {
       const text = rawValue.trim();
@@ -214,11 +222,19 @@ export function parseSettingDraftForSave(item: SettingItemView | undefined, rawV
       try {
         resolved = JSON.parse(text);
       } catch {
-        throw new Error('上下文窗口配置必须是合法的 JSON 对象 {...}');
+        throw new Error(
+          item.kind.type === 'emotion refs'
+            ? '情绪参考映射必须是合法的 JSON 对象 {...}'
+            : '上下文窗口配置必须是合法的 JSON 对象 {...}',
+        );
       }
     }
     if (!resolved || typeof resolved !== 'object' || Array.isArray(resolved)) {
-      throw new Error('上下文窗口配置必须是路由 ID 到整数的 JSON 对象 {...}');
+      throw new Error(
+        item.kind.type === 'emotion refs'
+          ? '情绪参考映射必须是情绪名到参考对象的 JSON 对象 {...}'
+          : '上下文窗口配置必须是路由 ID 到整数的 JSON 对象 {...}',
+      );
     }
     return resolved;
   }
@@ -239,7 +255,7 @@ export function isSettingDraftDirty(item: SettingItemView, draftValue: unknown):
   if (item.redacted && item.kind.type === 'route list') {
     return typeof draftValue === 'string' ? draftValue.trim().length > 0 : true;
   }
-  if (item.kind.type === 'route tokens') {
+  if (item.kind.type === 'route tokens' || item.kind.type === 'emotion refs') {
     try {
       return !settingValuesEqual(parseSettingDraftForSave(item, draftValue), item.value);
     } catch {

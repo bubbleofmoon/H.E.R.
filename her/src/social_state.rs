@@ -1629,6 +1629,7 @@ pub(crate) fn record_reserved2_incoming(
 
 /// Patch an already-recorded reserved2 voice message (`seq` + `inboundKey`) with its transcript
 /// label in `recentMessages` and `unread` under `social-v2.lock`, without touching `qq-activity.log`.
+#[cfg(test)]
 pub(crate) fn patch_reserved2_incoming_transcript(
     context: &RuntimeContext,
     cfg: &Value,
@@ -1640,7 +1641,35 @@ pub(crate) fn patch_reserved2_incoming_transcript(
     transcript_label: &str,
     set_for_you_name: bool,
 ) -> Result<bool, SocialError> {
+    patch_reserved2_incoming_transcript_with_record(
+        context,
+        cfg,
+        key,
+        seq,
+        inbound_key,
+        expected_token,
+        untruncated_plain,
+        transcript_label,
+        None,
+        set_for_you_name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_reserved2_incoming_transcript_with_record(
+    context: &RuntimeContext,
+    cfg: &Value,
+    key: &str,
+    seq: i64,
+    inbound_key: &str,
+    expected_token: Option<&str>,
+    untruncated_plain: Option<&str>,
+    transcript_label: &str,
+    voice_record: Option<&crate::voice_stt::TranscriptRecord>,
+    set_for_you_name: bool,
+) -> Result<bool, SocialError> {
     let cap = crate::inbound_text::full_text_cap(cfg);
+    let voice_meta = voice_record.map(crate::voice_stt::transcript_record_to_json);
     let patched = ConversationState::for_runtime(context)
         .update_existing(key, |conv| {
             if expected_token.is_some_and(|tok| conv.token().unwrap_or("") != tok) {
@@ -1683,6 +1712,9 @@ pub(crate) fn patch_reserved2_incoming_transcript(
                         m["plain"] = json!(stored_plain);
                         m["tail"] = json!(stored_tail);
                         m["voiceTranscribed"] = json!(true);
+                        if let Some(meta) = &voice_meta {
+                            m["voiceTranscript"] = meta.clone();
+                        }
                         let full_chars = if let Some((full_text, chars)) = full {
                             m["fullText"] = json!(full_text);
                             m["textChars"] = json!(chars);
@@ -1739,6 +1771,9 @@ pub(crate) fn patch_reserved2_incoming_transcript(
                         u.set_field("plain", json!(stored_plain));
                         u.set_field("tail", json!(stored_tail));
                         u.set_field("voiceTranscribed", json!(true));
+                        if let Some(meta) = &voice_meta {
+                            u.set_field("voiceTranscript", meta.clone());
+                        }
                         if let Some(chars) = full_chars {
                             u.set_field("textChars", json!(chars));
                             u.set_field("textTruncated", json!(true));

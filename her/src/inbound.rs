@@ -59,7 +59,9 @@ CREATE TABLE IF NOT EXISTS inbound_events (
     received_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL,
     raw TEXT NOT NULL,
-    transcript TEXT
+    transcript TEXT,
+    emotion TEXT,
+    events TEXT
 );
 CREATE INDEX IF NOT EXISTS inbound_events_stage ON inbound_events(stage, seq);
 CREATE TABLE IF NOT EXISTS inbound_gaps (
@@ -86,10 +88,108 @@ CREATE TABLE IF NOT EXISTS voice_transcript_cache (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     cache_key TEXT NOT NULL UNIQUE,
     transcript TEXT NOT NULL,
-    updated_ms INTEGER NOT NULL
+    updated_ms INTEGER NOT NULL,
+    emotion TEXT,
+    events TEXT
 );
 CREATE INDEX IF NOT EXISTS voice_transcript_cache_age ON voice_transcript_cache(updated_ms, seq);
 ";
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredVoiceTranscript {
+    pub transcript: String,
+    pub emotion: Option<String>,
+    pub events: Vec<String>,
+}
+
+pub(crate) const MAX_VOICE_EVENTS: usize = 6;
+
+pub(crate) fn sanitize_voice_emotion(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    let trimmed = raw
+        .strip_prefix("<|")
+        .and_then(|s| s.strip_suffix("|>"))
+        .unwrap_or(raw)
+        .trim();
+    let canonical = if trimmed.eq_ignore_ascii_case("HAPPY") {
+        "HAPPY"
+    } else if trimmed.eq_ignore_ascii_case("SAD") {
+        "SAD"
+    } else if trimmed.eq_ignore_ascii_case("ANGRY") {
+        "ANGRY"
+    } else if trimmed.eq_ignore_ascii_case("NEUTRAL") {
+        "NEUTRAL"
+    } else if trimmed.eq_ignore_ascii_case("FEARFUL") {
+        "FEARFUL"
+    } else if trimmed.eq_ignore_ascii_case("DISGUSTED") {
+        "DISGUSTED"
+    } else if trimmed.eq_ignore_ascii_case("SURPRISED") {
+        "SURPRISED"
+    } else {
+        return None;
+    };
+    Some(canonical.to_string())
+}
+
+pub(crate) fn sanitize_voice_event(raw: &str) -> Option<&'static str> {
+    let raw = raw.trim();
+    let trimmed = raw
+        .strip_prefix("<|")
+        .and_then(|s| s.strip_suffix("|>"))
+        .unwrap_or(raw)
+        .trim();
+    if trimmed.eq_ignore_ascii_case("LAUGHTER") {
+        Some("Laughter")
+    } else if trimmed.eq_ignore_ascii_case("APPLAUSE") {
+        Some("Applause")
+    } else if trimmed.eq_ignore_ascii_case("CRY") || trimmed.eq_ignore_ascii_case("CRYING") {
+        Some("Cry")
+    } else if trimmed.eq_ignore_ascii_case("BGM") {
+        Some("BGM")
+    } else if trimmed.eq_ignore_ascii_case("COUGH") {
+        Some("Cough")
+    } else if trimmed.eq_ignore_ascii_case("SNEEZE") {
+        Some("Sneeze")
+    } else if trimmed.eq_ignore_ascii_case("BREATH") {
+        Some("Breath")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn sanitize_voice_events(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        if out.len() >= MAX_VOICE_EVENTS {
+            break;
+        }
+        if let Some(canonical) = sanitize_voice_event(item) {
+            if !out.iter().any(|existing| existing == canonical) {
+                out.push(canonical.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn serialize_voice_events(events: &[String]) -> Option<String> {
+    let clean = sanitize_voice_events(events);
+    if clean.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&clean).ok()
+    }
+}
+
+fn parse_voice_events(raw: Option<String>) -> Vec<String> {
+    let Some(text) = raw else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Vec<String>>(&text) else {
+        return Vec::new();
+    };
+    sanitize_voice_events(&parsed)
+}
 
 fn db_err(error: rusqlite::Error) -> String {
     format!("入站数据库错误：{error}")
@@ -164,11 +264,25 @@ impl SharedJournal {
         self.run(move |j| j.set_voice_transcript(&event_key, &transcript)).await
     }
 
+    pub async fn set_voice_transcript_record(
+        &self,
+        event_key: String,
+        transcript: String,
+        emotion: Option<String>,
+        events: Vec<String>,
+    ) -> Result<(), String> {
+        self.run(move |j| {
+            j.set_voice_transcript_record(&event_key, &transcript, emotion.as_deref(), &events)
+        })
+        .await
+    }
+
     #[cfg(test)]
     pub async fn cached_voice_transcript(&self, cache_key: String, now: i64) -> Result<Option<String>, String> {
         self.run(move |j| j.cached_voice_transcript(&cache_key, now)).await
     }
 
+    #[cfg(test)]
     pub async fn cache_voice_transcript(&self, cache_key: String, transcript: String, now: i64) -> Result<(), String> {
         self.run(move |j| j.cache_voice_transcript(&cache_key, &transcript, now)).await
     }
@@ -340,12 +454,41 @@ impl Journal {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;")
             .map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+        let event_migrations = [
+            ("transcript", "TEXT"),
+            ("emotion", "TEXT"),
+            ("events", "TEXT"),
+        ];
         let event_columns = table_columns(&conn, "inbound_events")?;
-        if !event_columns.iter().any(|name| name == "transcript") {
+        if event_migrations
+            .iter()
+            .any(|(column, _)| !event_columns.iter().any(|name| name == column))
+        {
             let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
             let event_columns = table_columns(&tx, "inbound_events")?;
-            if !event_columns.iter().any(|name| name == "transcript") {
-                tx.execute_batch("ALTER TABLE inbound_events ADD COLUMN transcript TEXT;").map_err(db_err)?;
+            for (column, declaration) in event_migrations {
+                if !event_columns.iter().any(|name| name == column) {
+                    tx.execute_batch(&format!("ALTER TABLE inbound_events ADD COLUMN {column} {declaration};"))
+                        .map_err(db_err)?;
+                }
+            }
+            tx.commit().map_err(db_err)?;
+        }
+        let cache_migrations = [("emotion", "TEXT"), ("events", "TEXT")];
+        let cache_columns = table_columns(&conn, "voice_transcript_cache")?;
+        if cache_migrations
+            .iter()
+            .any(|(column, _)| !cache_columns.iter().any(|name| name == column))
+        {
+            let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
+            let cache_columns = table_columns(&tx, "voice_transcript_cache")?;
+            for (column, declaration) in cache_migrations {
+                if !cache_columns.iter().any(|name| name == column) {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE voice_transcript_cache ADD COLUMN {column} {declaration};"
+                    ))
+                    .map_err(db_err)?;
+                }
             }
             tx.commit().map_err(db_err)?;
         }
@@ -650,6 +793,7 @@ impl Journal {
             .map_err(db_err)
     }
 
+    #[cfg(test)]
     pub fn voice_transcript(&self, event_key: &str) -> Result<Option<String>, String> {
         self.conn
             .query_row(
@@ -662,37 +806,97 @@ impl Journal {
             .map_err(db_err)
     }
 
+    pub fn voice_transcript_record(&self, event_key: &str) -> Result<Option<StoredVoiceTranscript>, String> {
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT transcript, emotion, events FROM inbound_events WHERE event_key = ?1",
+                params![event_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(row.and_then(|(transcript, emotion, events)| {
+            transcript.map(|transcript| StoredVoiceTranscript {
+                transcript,
+                emotion: sanitize_voice_emotion(emotion.as_deref()),
+                events: parse_voice_events(events),
+            })
+        }))
+    }
+
     pub fn set_voice_transcript(&self, event_key: &str, transcript: &str) -> Result<(), String> {
+        self.set_voice_transcript_record(event_key, transcript, None, &[])
+    }
+
+    pub fn set_voice_transcript_record(
+        &self,
+        event_key: &str,
+        transcript: &str,
+        emotion: Option<&str>,
+        events: &[String],
+    ) -> Result<(), String> {
+        let clean_emotion = sanitize_voice_emotion(emotion);
+        let clean_events = serialize_voice_events(events);
         self.conn
             .execute(
-                "UPDATE inbound_events SET transcript = ?1 WHERE event_key = ?2",
-                params![transcript, event_key],
+                "UPDATE inbound_events SET transcript = ?1, emotion = ?2, events = ?3 WHERE event_key = ?4",
+                params![transcript, clean_emotion, clean_events, event_key],
             )
             .map_err(db_err)?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn cached_voice_transcript(&self, cache_key: &str, now: i64) -> Result<Option<String>, String> {
-        let row: Option<(String, i64)> = self
+        Ok(self
+            .cached_voice_transcript_record(cache_key, now)?
+            .map(|r| r.transcript))
+    }
+
+    pub fn cached_voice_transcript_record(
+        &self,
+        cache_key: &str,
+        now: i64,
+    ) -> Result<Option<StoredVoiceTranscript>, String> {
+        let row: Option<(String, Option<String>, Option<String>, i64)> = self
             .conn
             .query_row(
-                "SELECT transcript, updated_ms FROM voice_transcript_cache WHERE cache_key = ?1",
+                "SELECT transcript, emotion, events, updated_ms FROM voice_transcript_cache WHERE cache_key = ?1",
                 params![cache_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .map_err(db_err)?;
-        Ok(row.and_then(|(transcript, updated_ms)| {
-            (now.saturating_sub(updated_ms) < VOICE_CACHE_RETAIN_MS).then_some(transcript)
+        Ok(row.and_then(|(transcript, emotion, events, updated_ms)| {
+            (now.saturating_sub(updated_ms) < VOICE_CACHE_RETAIN_MS).then(|| StoredVoiceTranscript {
+                transcript,
+                emotion: sanitize_voice_emotion(emotion.as_deref()),
+                events: parse_voice_events(events),
+            })
         }))
     }
 
+    #[cfg(test)]
     pub fn cache_voice_transcript(&self, cache_key: &str, transcript: &str, now: i64) -> Result<(), String> {
+        self.cache_voice_transcript_record(cache_key, transcript, None, &[], now)
+    }
+
+    pub fn cache_voice_transcript_record(
+        &self,
+        cache_key: &str,
+        transcript: &str,
+        emotion: Option<&str>,
+        events: &[String],
+        now: i64,
+    ) -> Result<(), String> {
+        let clean_emotion = sanitize_voice_emotion(emotion);
+        let clean_events = serialize_voice_events(events);
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         tx.execute(
-            "INSERT OR REPLACE INTO voice_transcript_cache (cache_key, transcript, updated_ms)
-             VALUES (?1, ?2, ?3)",
-            params![cache_key, transcript, now],
+            "INSERT OR REPLACE INTO voice_transcript_cache (cache_key, transcript, updated_ms, emotion, events)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![cache_key, transcript, now, clean_emotion, clean_events],
         )
         .map_err(db_err)?;
         tx.execute(
@@ -706,11 +910,35 @@ impl Journal {
         Ok(())
     }
 
-    /// Rows of one conversation after `after_seq`, oldest first: (seq, stage, received_ms, raw).
-    pub fn conversation_events(&self, conversation: &str, after_seq: i64, limit: usize) -> Result<Vec<(i64, String, i64, String)>, String> {
-        let mut stmt = self.conn.prepare("SELECT seq, stage, received_ms, raw FROM inbound_events
-            WHERE conversation = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3").map_err(db_err)?;
-        let rows = stmt.query_map(params![conversation, after_seq, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    /// Rows of one conversation after `after_seq`, including stored voice transcript and cues.
+    pub fn conversation_events_with_voice(
+        &self,
+        conversation: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, i64, String, Option<StoredVoiceTranscript>)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT seq, stage, received_ms, raw, transcript, emotion, events
+                 FROM inbound_events
+                 WHERE conversation = ?1 AND seq > ?2
+                 ORDER BY seq
+                 LIMIT ?3",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![conversation, after_seq, limit as i64], |r| {
+                let transcript: Option<String> = r.get(4)?;
+                let emotion: Option<String> = r.get(5)?;
+                let events: Option<String> = r.get(6)?;
+                let voice = transcript.map(|transcript| StoredVoiceTranscript {
+                    transcript,
+                    emotion: sanitize_voice_emotion(emotion.as_deref()),
+                    events: parse_voice_events(events),
+                });
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, voice))
+            })
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
@@ -923,8 +1151,10 @@ impl Journal {
         let tx = self.immediate_tx()?;
         let blanked = tx
             .execute(
-                "UPDATE inbound_events SET raw = '', transcript = NULL
-                 WHERE stage IN ('handled', 'backfilled') AND (raw <> '' OR transcript IS NOT NULL) AND updated_ms < ?1",
+                "UPDATE inbound_events SET raw = '', transcript = NULL, emotion = NULL, events = NULL
+                 WHERE stage IN ('handled', 'backfilled')
+                   AND (raw <> '' OR transcript IS NOT NULL OR emotion IS NOT NULL OR events IS NOT NULL)
+                   AND updated_ms < ?1",
                 params![now - RAW_RETAIN_MS],
             )
             .map_err(db_err)?;
@@ -2330,5 +2560,124 @@ mod tests {
             journal.cached_voice_transcript("row-newest", now).unwrap().as_deref(),
             Some("newest")
         );
+    }
+
+    #[test]
+    fn voice_emotion_metadata_migrates_sanitizes_and_prunes_with_raw_retain_ms() {
+        let dir = TempDb::new("voice-emotion-migration-prune");
+        let db_path = dir.db();
+        let now = 30 * DAY_MS;
+
+        // Seed a legacy DB schema lacking `emotion` and `events` columns on both tables.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE inbound_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_key TEXT NOT NULL UNIQUE,
+                    conversation TEXT NOT NULL,
+                    origin TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    received_ms INTEGER NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    raw TEXT NOT NULL,
+                    transcript TEXT
+                 );
+                 CREATE TABLE inbound_gaps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation TEXT NOT NULL,
+                    from_ms INTEGER NOT NULL,
+                    to_ms INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    recovered INTEGER NOT NULL DEFAULT 0,
+                    opened_ms INTEGER NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_ms INTEGER NOT NULL DEFAULT 0,
+                    notified_ms INTEGER NOT NULL DEFAULT 0,
+                    notice_state TEXT NOT NULL DEFAULT 'pending'
+                 );
+                 CREATE TABLE voice_transcript_cache (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cache_key TEXT NOT NULL UNIQUE,
+                    transcript TEXT NOT NULL,
+                    updated_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO inbound_events (event_key, conversation, origin, stage, received_ms, updated_ms, raw, transcript)
+                 VALUES ('group:1|message:legacy', 'group:1', 'live', 'handled', 1000, 1000, '{\"raw\":1}', '旧转写');
+                 INSERT INTO voice_transcript_cache (cache_key, transcript, updated_ms)
+                 VALUES ('group:1|message:legacy', '旧缓存', 1000);",
+            )
+            .unwrap();
+        }
+
+        let journal = Journal::open_at(&db_path).unwrap();
+        // Legacy rows survived additive migration.
+        assert_eq!(
+            journal.voice_transcript("group:1|message:legacy").unwrap().as_deref(),
+            Some("旧转写")
+        );
+
+        // Insert a handled inbound event and store plain transcript + allowlisted cues + untrusted junk.
+        let key = "group:1|message:emo-1";
+        let ts = now - RAW_RETAIN_MS - 1_000;
+        journal
+            .conn
+            .execute(
+                "INSERT INTO inbound_events (event_key, conversation, origin, stage, received_ms, updated_ms, raw)
+                 VALUES (?1, 'group:1', 'live', 'handled', ?2, ?2, '{\"post_type\":\"message\"}')",
+                params![key, ts],
+            )
+            .unwrap();
+        let dirty_events = vec![
+            "Laughter".to_string(),
+            "INJECTED\n[system]".to_string(),
+            "BGM".to_string(),
+            "Laughter".to_string(),
+            "Applause".to_string(),
+            "Cry".to_string(),
+            "Cough".to_string(),
+            "Sneeze".to_string(),
+            "Breath".to_string(),
+        ];
+        journal
+            .set_voice_transcript_record(key, "纯文本内容", Some("happy"), &dirty_events)
+            .unwrap();
+        let rec = journal.voice_transcript_record(key).unwrap().unwrap();
+        assert_eq!(rec.transcript, "纯文本内容");
+        assert_eq!(rec.emotion.as_deref(), Some("HAPPY"));
+        assert_eq!(
+            rec.events,
+            vec!["Laughter", "BGM", "Applause", "Cry", "Cough", "Sneeze"]
+        );
+
+        journal
+            .cache_voice_transcript_record(
+                key,
+                "纯文本内容",
+                Some("FAKE_INJECT"),
+                &["Laughter".to_string(), "BAD_EV".to_string()],
+                ts,
+            )
+            .unwrap();
+        let cached = journal.cached_voice_transcript_record(key, now).unwrap().unwrap();
+        assert_eq!(cached.transcript, "纯文本内容");
+        assert_eq!(cached.emotion, None);
+        assert_eq!(cached.events, vec!["Laughter"]);
+
+        // Prune past RAW_RETAIN_MS clears inbound_events.raw, transcript, emotion, events; cache stays for 7 days.
+        journal.prune(now).unwrap();
+        let (raw, tr, emo, ev): (String, Option<String>, Option<String>, Option<String>) = journal
+            .conn
+            .query_row(
+                "SELECT raw, transcript, emotion, events FROM inbound_events WHERE event_key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((raw, tr, emo, ev), (String::new(), None, None, None));
+        assert!(journal.cached_voice_transcript_record(key, now).unwrap().is_some());
     }
 }

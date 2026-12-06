@@ -532,3 +532,73 @@ fn binary_refuses_non_loopback_listen_at_startup() {
         .expect("run her-voice");
     assert!(!out.status.success());
 }
+
+#[test]
+fn transcribe_endpoint_parses_sensevoice_emotion_and_events_backward_compatibly() {
+    let engine = Arc::new(FakeEngine::new("<|zh|><|HAPPY|><|Laughter|>今天心情真好"));
+    let config = ServerConfig {
+        max_seconds: 60,
+        max_bytes: 65_536,
+        ..ServerConfig::default()
+    };
+    let (handle, _logs) = start_test_server(config, engine.clone());
+
+    let silk = encode_silk_v3(&sine_pcm(24_000, 120), 24_000);
+    let post = || {
+        let mut req = format!(
+            "POST /v1/transcribe HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            silk.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&silk);
+        send_raw_http(handle.addr(), &req)
+    };
+
+    let happy = post();
+    assert_eq!(happy.status, 200);
+    let j = happy.json();
+    assert_eq!(j["text"], "今天心情真好");
+    assert_eq!(j["emotion"], "HAPPY");
+    assert_eq!(j["events"], serde_json::json!(["Laughter"]));
+
+    engine.set_reply(Ok("<|zh|><|NEUTRAL|><|Speech|>普通说话".to_string()));
+    let neutral = post();
+    assert_eq!(neutral.status, 200);
+    let j = neutral.json();
+    assert_eq!(j["text"], "普通说话");
+    assert_eq!(j["emotion"], "NEUTRAL");
+    assert!(j.get("events").is_none(), "Speech-only omits events: {j}");
+
+    engine.set_reply(Ok(
+        "<|en|><|ANGRY|><|Applause|><|BGM|><|INJECTED_TAG|>wait <|en|><|ANGRY|><|Laughter|>what"
+            .to_string(),
+    ));
+    let multi = post();
+    assert_eq!(multi.status, 200);
+    let j = multi.json();
+    assert_eq!(j["text"], "wait what");
+    assert_eq!(j["emotion"], "ANGRY");
+    assert_eq!(
+        j["events"],
+        serde_json::json!(["Applause", "BGM", "Laughter"])
+    );
+
+    engine.set_reply(Ok("纯文本无标签".to_string()));
+    let plain = post();
+    assert_eq!(plain.status, 200);
+    let j = plain.json();
+    assert_eq!(j["text"], "纯文本无标签");
+    assert!(j.get("emotion").is_none(), "plain text omits emotion: {j}");
+    assert!(j.get("events").is_none(), "plain text omits events: {j}");
+
+    engine.set_reply(Ok(format!("<|zh|><|SAD|><|Cry|>{}", "泪".repeat(20_000))));
+    let capped = post();
+    assert_eq!(capped.status, 200);
+    assert!(capped.body.len() <= REPLY_MAX_BYTES);
+    let j = capped.json();
+    assert_eq!(j["emotion"], "SAD");
+    assert_eq!(j["events"], serde_json::json!(["Cry"]));
+    assert!(!j["text"].as_str().unwrap().is_empty());
+
+    handle.shutdown();
+}

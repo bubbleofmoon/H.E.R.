@@ -598,6 +598,95 @@ function validateRouteTokens(item: SettingItemView, draftValue: unknown): string
   return null;
 }
 
+const DEFAULT_TTS_EMOTIONS = ['neutral', 'happy', 'sad', 'angry', 'gentle', 'playful'];
+const DEFAULT_TTS_PROMPT_LANGS = ['zh', 'en', 'ja', 'yue', 'ko'];
+
+function isConfinedRefPathSyntax(rawRef: string): boolean {
+  const raw = rawRef.trim();
+  if (!raw || hasControlChar(raw, false)) return false;
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('://') ||
+    /^[a-z][a-z0-9+.-]*:/.test(lower) ||
+    raw.startsWith('~') ||
+    raw.startsWith('/') ||
+    raw.startsWith('\\') ||
+    raw.includes('\0')
+  ) {
+    return false;
+  }
+  const parts = raw.replace(/\\/g, '/').split('/');
+  return !parts.some((p) => p === '..');
+}
+
+function validateEmotionRefs(item: SettingItemView, draftValue: unknown): string | null {
+  let resolved: unknown = draftValue;
+  if (typeof draftValue === 'string') {
+    const trimmed = draftValue.trim();
+    if (!trimmed) {
+      return '请输入合法的 JSON 对象（如 {}）';
+    }
+    try {
+      resolved = JSON.parse(trimmed);
+    } catch {
+      return '必须是合法的 JSON 对象 {...}';
+    }
+  }
+  if (!resolved || typeof resolved !== 'object' || Array.isArray(resolved)) {
+    return '必须是情绪名到参考配置对象的 JSON 对象 {...}';
+  }
+  const allowedEmotions = Array.isArray(item.kind.emotions)
+    ? item.kind.emotions
+    : DEFAULT_TTS_EMOTIONS;
+  const allowedLangs = Array.isArray(item.kind.promptLangs)
+    ? item.kind.promptLangs
+    : DEFAULT_TTS_PROMPT_LANGS;
+  const maxPathChars = typeof item.kind.maxPathChars === 'number' ? item.kind.maxPathChars : 512;
+  const maxPromptChars =
+    typeof item.kind.maxPromptChars === 'number' ? item.kind.maxPromptChars : 1000;
+
+  for (const [emotion, entry] of Object.entries(resolved as Record<string, unknown>)) {
+    if (!allowedEmotions.includes(emotion)) {
+      return `不支持的情绪键“${emotion}”（仅支持 ${allowedEmotions.join(' / ')}）`;
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return `情绪“${emotion}”的值必须是 JSON 对象`;
+    }
+    const obj = entry as Record<string, unknown>;
+    for (const key of Object.keys(obj)) {
+      if (key !== 'refAudioPath' && key !== 'promptText' && key !== 'promptLang') {
+        return `情绪“${emotion}”包含不支持的字段“${key}”`;
+      }
+    }
+    if (typeof obj.refAudioPath !== 'string' || !obj.refAudioPath.trim()) {
+      return `情绪“${emotion}”缺少非空 refAudioPath`;
+    }
+    if (unicodeScalarLength(obj.refAudioPath.trim()) > maxPathChars) {
+      return `情绪“${emotion}”的 refAudioPath 不能超过 ${maxPathChars} 个字符`;
+    }
+    if (!isConfinedRefPathSyntax(obj.refAudioPath)) {
+      return `情绪“${emotion}”的 refAudioPath 必须是语音库或 resources 内的相对路径`;
+    }
+    if (typeof obj.promptText !== 'string' || !obj.promptText.trim()) {
+      return `情绪“${emotion}”缺少非空 promptText`;
+    }
+    if (
+      hasControlChar(obj.promptText, true) ||
+      unicodeScalarLength(obj.promptText) > maxPromptChars
+    ) {
+      return `情绪“${emotion}”的 promptText 须不超过 ${maxPromptChars} 字符且不含非法控制字符`;
+    }
+    if (
+      obj.promptLang !== undefined &&
+      obj.promptLang !== null &&
+      (typeof obj.promptLang !== 'string' || !allowedLangs.includes(obj.promptLang))
+    ) {
+      return `情绪“${emotion}”的 promptLang 必须是 ${allowedLangs.join(' / ')} 之一`;
+    }
+  }
+  return null;
+}
+
 function validateStringDraft(
   draftValue: unknown,
   opts: { allowNewlineAndTab: boolean; maxChars?: number },
@@ -719,6 +808,8 @@ export function validateSettingDraft(item: SettingItemView, draftValue: unknown)
       return validateOrderedList(item, draftValue);
     case 'route tokens':
       return validateRouteTokens(item, draftValue);
+    case 'emotion refs':
+      return validateEmotionRefs(item, draftValue);
     default:
       return null;
   }

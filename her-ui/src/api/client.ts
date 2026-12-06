@@ -61,6 +61,10 @@ export interface SettingItemView {
     minBytes?: number;
     maxBytes?: number;
     options?: string[];
+    emotions?: string[];
+    promptLangs?: string[];
+    maxPathChars?: number;
+    maxPromptChars?: number;
   };
 }
 
