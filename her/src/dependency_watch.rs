@@ -754,14 +754,20 @@ mod tests {
         let id = journal.open_gap("private:1", 0, 1000, 1).unwrap();
         journal.set_gap_result(id, crate::inbound::GapStatus::Unrecovered, "private-history-unverified", "d", 0, 1).unwrap();
         drop(journal);
+        let _limiter = crate::admin_alert::LimiterResetGuard::new();
+        crate::admin_alert::flush_outbox_for_test();
         report_unresolved_gaps(&context, &json!({"ownerQQ":127}), "uncertain-first-attempt");
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         loop {
-            let failed = std::fs::read_to_string(root.join("data/run-record.jsonl")).unwrap_or_default()
+            let records = std::fs::read_to_string(root.join("data/run-record.jsonl")).unwrap_or_default();
+            let failed = records
                 .lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .any(|row| row["event"] == "owner-alert-uncertain-first-attempt" && row["outcome"] == "failed");
             if failed { break; }
-            assert!(std::time::Instant::now() < deadline, "notice worker did not record its failed outcome");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "notice worker did not record its failed outcome; run-record={records}"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         let requests = gateway.requests.lock().unwrap().clone();

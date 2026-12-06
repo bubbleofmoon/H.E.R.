@@ -1295,6 +1295,7 @@ mod tests {
 
         // Restore config.json and flush deferred notices.
         fs::write(root.0.join("config/config.json"), saved_cfg.to_string()).unwrap();
+        crate::admin_alert::flush_outbox_for_test();
         flush_pending_notices(&ctx, &saved_cfg);
         let deadline = Instant::now() + Duration::from_secs(5);
         while received.lock().unwrap().is_empty() && Instant::now() < deadline {
