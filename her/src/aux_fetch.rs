@@ -10,8 +10,9 @@ pub(crate) use crate::guarded_fetch::{
     Flow, Head, TransferError, TransferRequest as Transfer,
 };
 use crate::guarded_fetch::{
-    FnResolver, FnTransfer, TextFetchOptions, fetch_text_with as guarded_fetch_text_with,
-    post_json_with as guarded_post_json_with, resolve_public_addresses_with,
+    BudgetMode, FnResolver, FnTransfer, TextFetchOptions,
+    fetch_text_with as guarded_fetch_text_with, post_json_with as guarded_post_json_with,
+    resolve_public_addresses_with,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -62,15 +63,36 @@ fn fetch_headers() -> Vec<(String, String)> {
     ]
 }
 
-fn text_options(max_chars: usize) -> TextFetchOptions {
+fn text_options(max_chars: usize, budget: BudgetMode, min_remaining: Duration) -> TextFetchOptions {
     TextFetchOptions {
         max_chars,
         headers: fetch_headers(),
-        hop_timeout: REQUEST_TIMEOUT,
-        attempt_cap: ATTEMPT_TIMEOUT,
+        budget,
+        min_remaining,
         max_addresses: MAX_ADDRESS_ATTEMPTS,
         max_redirects: MAX_REDIRECTS,
     }
+}
+
+fn fetch_text_with_options(
+    raw_url: &str,
+    options: &TextFetchOptions,
+    resolver: &Resolver,
+    transfer_fn: &TransferFn,
+) -> Result<Value, String> {
+    let dns = FnResolver(|host: &str, _port: u16| resolver(host));
+    let xfer = FnTransfer(
+        |req: &Transfer,
+         on_head: &mut dyn FnMut(&Head) -> Flow,
+         on_body: &mut dyn FnMut(&[u8]) -> Flow| transfer_fn(req, on_head, on_body),
+    );
+    let outcome = guarded_fetch_text_with(raw_url, options, &dns, &xfer)?;
+    Ok(json!({
+        "url": outcome.url,
+        "statusCode": outcome.status,
+        "truncated": outcome.truncated,
+        "body": outcome.body,
+    }))
 }
 
 /// JS `safeFetch(url, maxChars)`: the page text (first `max_chars` characters) with status and
@@ -81,19 +103,42 @@ pub(crate) fn fetch_text_with(
     resolver: &Resolver,
     transfer_fn: &TransferFn,
 ) -> Result<Value, String> {
-    let dns = FnResolver(|host: &str, _port: u16| resolver(host));
-    let xfer = FnTransfer(
-        |req: &Transfer,
-         on_head: &mut dyn FnMut(&Head) -> Flow,
-         on_body: &mut dyn FnMut(&[u8]) -> Flow| transfer_fn(req, on_head, on_body),
-    );
-    let outcome = guarded_fetch_text_with(raw_url, &text_options(max_chars), &dns, &xfer)?;
-    Ok(json!({
-        "url": outcome.url,
-        "statusCode": outcome.status,
-        "truncated": outcome.truncated,
-        "body": outcome.body,
-    }))
+    fetch_text_with_options(
+        raw_url,
+        &text_options(
+            max_chars,
+            BudgetMode::PerHop {
+                hop_timeout: REQUEST_TIMEOUT,
+                attempt_cap: Some(ATTEMPT_TIMEOUT),
+            },
+            Duration::from_millis(250),
+        ),
+        resolver,
+        transfer_fn,
+    )
+}
+
+/// Guarded text fetch enforcing a single shared `total_budget` across DNS, redirect hops, and address attempts.
+pub(crate) fn fetch_text_with_budget(
+    raw_url: &str,
+    max_chars: usize,
+    total_budget: Duration,
+    resolver: &Resolver,
+    transfer_fn: &TransferFn,
+) -> Result<Value, String> {
+    fetch_text_with_options(
+        raw_url,
+        &text_options(
+            max_chars,
+            BudgetMode::Total {
+                total_timeout: total_budget,
+                attempt_cap: Some(ATTEMPT_TIMEOUT),
+            },
+            Duration::ZERO,
+        ),
+        resolver,
+        transfer_fn,
+    )
 }
 
 pub(crate) fn fetch_text(raw_url: &str, max_chars: usize) -> Result<Value, String> {

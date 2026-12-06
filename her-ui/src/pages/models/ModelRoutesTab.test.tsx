@@ -45,6 +45,15 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
                 isSet: false,
                 kind: { type: 'password' },
               },
+              {
+                key: 'webSearch.apiKeys.tavily',
+                label: 'Tavily 检索密钥池',
+                hint: '密钥池',
+                group: 'endpoint credentials',
+                applies: 'live',
+                isSet: false,
+                kind: { type: 'password list', minItems: 1, maxItems: 32, minBytes: 8, maxBytes: 4096 },
+              },
             ],
           };
         } else if (url === '/api/settings/models') {
@@ -82,6 +91,7 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
     });
 
     const secretInput = await screen.findByLabelText('对话模型接口 API 密钥（harness.apiKey）');
+    expect(screen.queryByText('webSearch.apiKeys.tavily')).toBeNull();
     expect(secretInput.tagName).toBe('INPUT');
     expect(secretInput.id).toBeTruthy();
 
@@ -147,6 +157,15 @@ describe('ModelRoutesTab secret setting labels and inline validation', () => {
                 applies: 'live',
                 isSet: false,
                 kind: { type: 'password' },
+              },
+              {
+                key: 'webSearch.apiKeys.tavily',
+                label: 'Tavily 检索密钥池',
+                hint: '密钥池',
+                group: 'endpoint credentials',
+                applies: 'live',
+                isSet: false,
+                kind: { type: 'password list', minItems: 1, maxItems: 32, minBytes: 8, maxBytes: 4096 },
               },
             ],
           };

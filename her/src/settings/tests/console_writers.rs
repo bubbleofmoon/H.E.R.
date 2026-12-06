@@ -574,6 +574,7 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         // #154: an id list and a switch.
         json!([1]),
         json!([{"id": "first", "model": "probe-model"}]),
+        json!(["tavily", "bing"]),
         json!(false),
         json!(true),
         // #218, #26, #193: choices.

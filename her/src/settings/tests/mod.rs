@@ -38,6 +38,7 @@ const SETTINGS_SOURCES: &[(&str, &str)] = &[
     ("settings/kinds/loopback_origin.rs", include_str!("../kinds/loopback_origin.rs")),
     ("settings/kinds/model_endpoint.rs", include_str!("../kinds/model_endpoint.rs")),
     ("settings/kinds/model_id.rs", include_str!("../kinds/model_id.rs")),
+    ("settings/kinds/ordered_list.rs", include_str!("../kinds/ordered_list.rs")),
     ("settings/kinds/owner_id.rs", include_str!("../kinds/owner_id.rs")),
     ("settings/kinds/plain_string.rs", include_str!("../kinds/plain_string.rs")),
     ("settings/kinds/rollout_list.rs", include_str!("../kinds/rollout_list.rs")),

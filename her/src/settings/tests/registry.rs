@@ -199,3 +199,144 @@ fn gateway_kind_setting_sets_resets_overlays_and_refuses_invalid() {
         "{set_res}"
     );
 }
+
+#[test]
+fn web_search_provider_order_ordered_list_validates_and_resets() {
+    let (_root, context) = settings_fixture("web search provider order");
+    let setting = crate::settings::find("webSearch.providerOrder")
+        .expect("webSearch.providerOrder must be registered");
+    assert_eq!(setting.default_value(), json!(["deepseek", "bing"]));
+    assert_eq!(setting.kind.view()["type"], json!("ordered list"));
+    assert_eq!(
+        setting.kind.view()["options"],
+        json!(["deepseek", "tavily", "bing"])
+    );
+
+    let (status, body) = admin_request(
+        &context,
+        "POST",
+        "/api/settings/set",
+        Some(&json!({"setting": "webSearch.providerOrder", "value": ["tavily", "deepseek", "bing"]})),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        context.load_config().unwrap()["webSearch"]["providerOrder"],
+        json!(["tavily", "deepseek", "bing"])
+    );
+
+    for invalid in [
+        json!([]),
+        json!(["deepseek", "deepseek"]),
+        json!(["unknown"]),
+        json!("deepseek"),
+    ] {
+        let (status, body) = admin_request(
+            &context,
+            "POST",
+            "/api/settings/set",
+            Some(&json!({"setting": "webSearch.providerOrder", "value": invalid})),
+        );
+        assert_eq!(status, 400, "invalid providerOrder {invalid}: {body}");
+    }
+
+    let (status, body) = admin_request(
+        &context,
+        "POST",
+        "/api/settings/reset",
+        Some(&json!({"setting": "webSearch.providerOrder"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        context.load_config().unwrap()["webSearch"]["providerOrder"],
+        json!(["deepseek", "bing"])
+    );
+}
+
+#[test]
+fn web_search_api_key_pools_bind_mask_collect_outbound_and_refuse_undo() {
+    let (_root, context) = settings_fixture("web search api key pools");
+    for key in ["webSearch.apiKeys.deepseek", "webSearch.apiKeys.tavily"] {
+        let setting = crate::settings::find(key).unwrap_or_else(|| panic!("{key} must exist"));
+        assert!(setting.secret && !setting.chat, "{key} must be secret and non-chat");
+        assert!(crate::config_tx::setting_is_secret(key), "{key} must match setting_is_secret");
+    }
+
+    let ds_keys = ["sk-pool-ds-alpha-1111", "sk-pool-ds-beta-2222"];
+    let tv_keys = ["tvly-pool-alpha-1111", "tvly-pool-beta-2222"];
+    for (key, pool) in [
+        ("webSearch.apiKeys.deepseek", json!(ds_keys)),
+        ("webSearch.apiKeys.tavily", json!(tv_keys)),
+    ] {
+        let (status, reply) = admin_request(
+            &context,
+            "POST",
+            "/api/settings/set",
+            Some(&json!({"setting": key, "value": pool})),
+        );
+        assert_eq!(status, 200, "{key}: {reply}");
+        assert_eq!(reply["isSet"], json!(true), "{key}: {reply}");
+        assert!(reply.get("value").is_none(), "{key} leaked value: {reply}");
+    }
+
+    let (status, view_body) = admin_request(&context, "GET", "/api/settings", None);
+    assert_eq!(status, 200, "{view_body}");
+    for key in ["webSearch.apiKeys.deepseek", "webSearch.apiKeys.tavily"] {
+        let entry = view_body["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["key"] == key)
+            .unwrap();
+        assert_eq!(entry["isSet"], json!(true), "{entry}");
+        assert!(
+            ["value", "stored", "default"].iter().all(|f| entry.get(f).is_none()),
+            "secret entry exposed value field: {entry}"
+        );
+    }
+    let view_text = view_body.to_string();
+    for secret in ds_keys.iter().chain(tv_keys.iter()) {
+        assert!(!view_text.contains(secret), "settings view leaked {secret}");
+    }
+
+    let (status, hist) = admin_request(
+        &context,
+        "GET",
+        "/api/settings/history?setting=webSearch.apiKeys.tavily",
+        None,
+    );
+    assert_eq!(status, 200, "{hist}");
+    let entries = hist["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["old"], json!("(hidden)"));
+    assert_eq!(entries[0]["new"], json!("(hidden)"));
+    let (undo_status, _) = admin_request(
+        &context,
+        "POST",
+        "/api/settings/undo",
+        Some(&json!({"entry": entries[0]["entry"]})),
+    );
+    assert_eq!(undo_status, 409, "secret pool undo must be refused");
+
+    let cfg = context.load_config().unwrap();
+    let stored = crate::settings::stored_secrets(&context).unwrap();
+    let collected = crate::model_view::collect_secrets(&context, &cfg);
+    let outbound = crate::pipeline::outbound_secrets(&context, &cfg);
+    for secret in ds_keys.iter().chain(tv_keys.iter()) {
+        assert!(stored.contains(&(*secret).to_string()), "stored_secrets missing {secret}");
+        assert!(collected.contains(&(*secret).to_string()), "collect_secrets missing {secret}");
+        assert!(outbound.contains(&(*secret).to_string()), "outbound_secrets missing {secret}");
+        assert!(
+            crate::pipeline::configured_outbound_violation(&cfg, &format!("leaked {secret}"), &outbound).is_some(),
+            "outbound_violation failed to block {secret}"
+        );
+    }
+
+    let (status, reset_reply) = admin_request(
+        &context,
+        "POST",
+        "/api/settings/reset",
+        Some(&json!({"setting": "webSearch.apiKeys.tavily"})),
+    );
+    assert_eq!(status, 200, "{reset_reply}");
+    assert_eq!(reset_reply["isSet"], json!(false));
+}

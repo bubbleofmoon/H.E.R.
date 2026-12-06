@@ -6,8 +6,8 @@
     "memory": 34,
     "rules": 3,
     "behavior": 11,
-    "models": 11,
-    "settings": 4,
+    "models": 12,
+    "settings": 5,
     "schedule": 12,
     "system": 16,
     "security": 11,
@@ -1016,6 +1016,14 @@
         "settings.reset"
       ]
     },
+    "websearch-key-pool": {
+      "label": "编辑网页检索密钥池",
+      "area": "settings",
+      "section": "registry",
+      "sources": [
+        "settings.key-pool"
+      ]
+    },
     "conversation-settings-list": {
       "label": "查看会话设置覆盖",
       "area": "conversations",
@@ -1068,6 +1076,14 @@
       "section": "model-routing",
       "sources": [
         "models.reset"
+      ]
+    },
+    "websearch-provider-order": {
+      "label": "配置网页检索通道优先级",
+      "area": "models",
+      "section": "model-routing",
+      "sources": [
+        "models.provider-order"
       ]
     },
     "password-change": {

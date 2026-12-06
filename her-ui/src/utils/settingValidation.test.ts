@@ -378,6 +378,38 @@ describe('validateSettingDraft', () => {
       expect(ttsErr).not.toContain('转写');
     });
   });
+
+  describe('ordered list and password list', () => {
+    const orderedItem = makeSetting({
+      key: 'webSearch.providerOrder',
+      kind: { type: 'ordered list', options: ['deepseek', 'tavily', 'bing'], minItems: 1, maxItems: 3 },
+      default: ['deepseek', 'bing'],
+    });
+    const poolItem = makeSetting({
+      key: 'webSearch.apiKeys.tavily',
+      kind: { type: 'password list', minItems: 1, maxItems: 32, minBytes: 8, maxBytes: 4096 },
+      default: null,
+    });
+
+    it('validates ordered list items, uniqueness, and non-empty bounds', () => {
+      expect(validateSettingDraft(orderedItem, ['tavily', 'deepseek', 'bing'])).toBeNull();
+      expect(validateSettingDraft(orderedItem, ['bing'])).toBeNull();
+      expect(validateSettingDraft(orderedItem, [])).not.toBeNull();
+      expect(validateSettingDraft(orderedItem, ['tavily', 'tavily'])).not.toBeNull();
+      expect(validateSettingDraft(orderedItem, ['unknown'])).not.toBeNull();
+      expect(validateSettingDraft(orderedItem, 'tavily')).not.toBeNull();
+    });
+
+    it('validates password list keys, uniqueness, byte bounds, and rejects hidden placeholders', () => {
+      expect(validateSettingDraft(poolItem, [])).toBeNull();
+      expect(validateSettingDraft(poolItem, ['tvly-valid-key-1111', 'tvly-valid-key-2222'])).toBeNull();
+      expect(validateSettingDraft(poolItem, [''])).not.toBeNull();
+      expect(validateSettingDraft(poolItem, ['short'])).not.toBeNull();
+      expect(validateSettingDraft(poolItem, ['(hidden)'])).not.toBeNull();
+      expect(validateSettingDraft(poolItem, ['(已隐藏)'])).not.toBeNull();
+      expect(validateSettingDraft(poolItem, ['tvly-same-1111', 'tvly-same-1111'])).not.toBeNull();
+    });
+  });
 });
 
 describe('validateAddConversationId', () => {
@@ -399,6 +431,11 @@ describe('formatSettingDefaultPreview', () => {
     expect(
       formatSettingDefaultPreview(
         makeSetting({ key: 'harness.apiKey', kind: { type: 'password' }, default: 'secret-val' }),
+      ),
+    ).toBeNull();
+    expect(
+      formatSettingDefaultPreview(
+        makeSetting({ key: 'webSearch.apiKeys.tavily', kind: { type: 'password list' }, default: ['sk-secret'] }),
       ),
     ).toBeNull();
     expect(

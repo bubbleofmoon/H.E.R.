@@ -222,12 +222,27 @@ fn refusing_transfer(
 }
 
 /// The web search errors the model reads when the primary search answers 401: with the primary
-/// provider selected, then in auto mode (Bing is refused too).
+/// provider selected, then in auto mode (Bing is refused too). Each sub-case uses its own key so
+/// the first 401's per-key cooldown does not pre-empt the second sub-case's 401 check.
 fn search_errors(context: &RuntimeContext) -> (String, String) {
     let net = crate::aux_search::Network { resolver: &public_resolver, transfer: &refusing_transfer };
-    let config = |provider: &str| json!({"webSearch": {"provider": provider, "apiKey": "fixture-search-value-142", "baseURL": "https://search.example.test/v1"}});
-    let primary = crate::aux_search::web_search("weather 142 primary", &config("deepseek"), context, &net).unwrap_err();
-    let auto = crate::aux_search::web_search("weather 142 auto", &config("auto"), context, &net).unwrap_err();
+    let config = |provider: &str, key: &str| {
+        json!({"webSearch": {"provider": provider, "apiKey": key, "baseURL": "https://search.example.test/v1"}})
+    };
+    let primary = crate::aux_search::web_search(
+        "weather 142 primary",
+        &config("deepseek", "fixture-search-value-142-primary"),
+        context,
+        &net,
+    )
+    .unwrap_err();
+    let auto = crate::aux_search::web_search(
+        "weather 142 auto",
+        &config("auto", "fixture-search-value-142-auto"),
+        context,
+        &net,
+    )
+    .unwrap_err();
     (primary, auto)
 }
 

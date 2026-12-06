@@ -49,9 +49,21 @@ const SETTING_ZH_OVERRIDES: Record<string, { label: string; hint: string }> = {
     label: '网页检索辅助模型',
     hint: '用于执行网页联网搜索或摘要的指定模型 ID（留空时沿用默认配置）。',
   },
+  'webSearch.providerOrder': {
+    label: '网页检索通道优先级（webSearch.providerOrder）',
+    hint: '按顺序依次尝试的网页检索通道（支持 deepseek、tavily、bing，至少保留 1 项且不可重复）；每次搜索实时读取。',
+  },
   'webSearch.apiKey': {
-    label: '网页检索 API 密钥',
-    hint: '外部网页搜索服务的鉴权密钥（8–4096 字节可打印 ASCII，不含空格）；仅显示已设置状态，不回显原文。',
+    label: '网页检索 API 密钥（旧版兜底）',
+    hint: '旧版单一 DeepSeek 检索密钥兜底（8–4096 字节可打印 ASCII，不含空格）；仅显示已设置状态，不回显原文。',
+  },
+  'webSearch.apiKeys.deepseek': {
+    label: 'DeepSeek 检索密钥池（webSearch.apiKeys.deepseek）',
+    hint: '与当前 DeepSeek 检索端点绑定的有序 API 密钥池（最多 32 个），遇到 429/401/403 自动轮换并冷却；仅显示已设置数量，不回显原文。',
+  },
+  'webSearch.apiKeys.tavily': {
+    label: 'Tavily 检索密钥池（webSearch.apiKeys.tavily）',
+    hint: '与 Tavily 检索端点绑定的有序 API 密钥池（最多 32 个），遇到 429/401/403 自动轮换并冷却；仅显示已设置数量，不回显原文。',
   },
   'harness.apiKey': {
     label: '对话模型接口 API 密钥（harness.apiKey）',
@@ -210,11 +222,20 @@ export function parseSettingDraftForSave(item: SettingItemView | undefined, rawV
     }
     return resolved;
   }
+  if (item.kind.type === 'ordered list' && Array.isArray(rawValue)) {
+    return rawValue;
+  }
+  if (item.kind.type === 'password list' && Array.isArray(rawValue)) {
+    return rawValue;
+  }
   return rawValue;
 }
 
 export function isSettingDraftDirty(item: SettingItemView, draftValue: unknown): boolean {
   if (draftValue === undefined) return false;
+  if (item.kind.type === 'password list') {
+    return Array.isArray(draftValue) && draftValue.length > 0;
+  }
   if (item.redacted && item.kind.type === 'route list') {
     return typeof draftValue === 'string' ? draftValue.trim().length > 0 : true;
   }

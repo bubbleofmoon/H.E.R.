@@ -931,8 +931,8 @@ pub(crate) struct FetchOptions {
 pub(crate) struct TextFetchOptions {
     pub max_chars: usize,
     pub headers: Vec<(String, String)>,
-    pub hop_timeout: Duration,
-    pub attempt_cap: Duration,
+    pub budget: BudgetMode,
+    pub min_remaining: Duration,
     pub max_addresses: usize,
     pub max_redirects: usize,
 }
@@ -1161,23 +1161,47 @@ pub(crate) fn fetch_text_with(
         Redirect(u16, String),
     }
 
-    let mut current = validate_fetch_url_with(raw_url, resolver)?;
+    let overall_start = Instant::now();
+    let mut current_raw = raw_url.to_string();
     for hop in 0..=options.max_redirects {
+        let hop_deadline = match options.budget {
+            BudgetMode::Total { total_timeout, .. } => {
+                if total_timeout
+                    .saturating_sub(overall_start.elapsed())
+                    .is_zero()
+                {
+                    return Err("请求超出时限".to_string());
+                }
+                overall_start + total_timeout
+            }
+            BudgetMode::PerHop { hop_timeout, .. } => Instant::now() + hop_timeout,
+        };
+        let current = validate_fetch_url_with(&current_raw, resolver)?;
         let host = bare_host(&current.url);
-        let hop_deadline = Instant::now() + options.hop_timeout;
         let attempts = current.addresses.len().min(options.max_addresses);
         let mut last_error: Option<String> = None;
         let mut outcome: Option<Result<HopOutcome, String>> = None;
 
         for pin in current.addresses.iter().take(attempts) {
             let remaining = hop_deadline.saturating_duration_since(Instant::now());
-            if remaining <= Duration::from_millis(250) {
+            if remaining.is_zero() || remaining <= options.min_remaining {
+                if last_error.is_none() && matches!(options.budget, BudgetMode::Total { .. }) {
+                    last_error = Some("请求超出时限".to_string());
+                }
                 break;
             }
-            let budget = if current.addresses.len() == 1 {
-                options.hop_timeout
-            } else {
-                options.attempt_cap.min(remaining)
+            let budget = match options.budget {
+                BudgetMode::PerHop {
+                    hop_timeout,
+                    attempt_cap,
+                } => match attempt_cap {
+                    Some(cap) if current.addresses.len() > 1 => remaining.min(cap),
+                    _ => hop_timeout,
+                },
+                BudgetMode::Total { attempt_cap, .. } => match attempt_cap {
+                    Some(cap) if current.addresses.len() > 1 => remaining.min(cap),
+                    _ => remaining,
+                },
             };
             let req = TransferRequest {
                 url: &current.url,
@@ -1241,7 +1265,7 @@ pub(crate) fn fetch_text_with(
                     .url
                     .join(&location)
                     .map_err(|_| "URL 无效".to_string())?;
-                current = validate_fetch_url_with(next.as_str(), resolver)?;
+                current_raw = next.as_str().to_string();
             }
             Some(Err(err)) => return Err(err),
             None => return Err(format_attempts_error(last_error, &host, attempts)),

@@ -466,6 +466,9 @@ function validatePassword(draftValue: unknown): string | null {
   if (typeof draftValue !== 'string') {
     return '密钥必须是字符串';
   }
+  if (draftValue === '(hidden)' || draftValue === '(已隐藏)') {
+    return '不能提交脱敏占位符，请输入真实密钥';
+  }
   const bytes = utf8ByteLength(draftValue);
   if (bytes < PASSWORD_MIN_BYTES || bytes > PASSWORD_MAX_BYTES) {
     return `密钥长度需在 ${PASSWORD_MIN_BYTES} 到 ${PASSWORD_MAX_BYTES} 字节之间`;
@@ -475,6 +478,67 @@ function validatePassword(draftValue: unknown): string | null {
     if (code < 0x21 || code > 0x7e) {
       return '密钥只能包含可打印 ASCII 字符且不能包含空格或空白符';
     }
+  }
+  return null;
+}
+
+function validatePasswordList(item: SettingItemView, draftValue: unknown): string | null {
+  if (draftValue === null || draftValue === undefined) {
+    return null;
+  }
+  if (!Array.isArray(draftValue)) {
+    return '密钥池必须是密钥数组';
+  }
+  if (draftValue.length === 0) {
+    return null;
+  }
+  const maxItems = typeof item.kind.maxItems === 'number' ? item.kind.maxItems : 32;
+  if (draftValue.length > maxItems) {
+    return `密钥池最多包含 ${maxItems} 个密钥`;
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < draftValue.length; i += 1) {
+    const entry = draftValue[i];
+    if (typeof entry !== 'string' || entry === '') {
+      return `第 ${i + 1} 个密钥不能为空，且须为 ${PASSWORD_MIN_BYTES}–${PASSWORD_MAX_BYTES} 字节可打印 ASCII`;
+    }
+    const err = validatePassword(entry);
+    if (err) {
+      return `第 ${i + 1} 个密钥无效：${err}`;
+    }
+    if (seen.has(entry)) {
+      return `第 ${i + 1} 个密钥与前面重复`;
+    }
+    seen.add(entry);
+  }
+  return null;
+}
+
+function validateOrderedList(item: SettingItemView, draftValue: unknown): string | null {
+  if (!Array.isArray(draftValue)) {
+    return '有序列表必须是数组';
+  }
+  const minItems = typeof item.kind.minItems === 'number' ? item.kind.minItems : 1;
+  const options = Array.isArray(item.kind.options) ? item.kind.options : [];
+  const maxItems =
+    typeof item.kind.maxItems === 'number'
+      ? item.kind.maxItems
+      : options.length > 0
+        ? options.length
+        : 32;
+  if (draftValue.length < minItems || draftValue.length > maxItems) {
+    return `至少保留 ${minItems} 项，最多 ${maxItems} 项`;
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < draftValue.length; i += 1) {
+    const entry = draftValue[i];
+    if (typeof entry !== 'string' || (options.length > 0 && !options.includes(entry))) {
+      return `包含无效选项“${String(entry)}”`;
+    }
+    if (seen.has(entry)) {
+      return `选项“${entry}”不能重复`;
+    }
+    seen.add(entry);
   }
   return null;
 }
@@ -649,6 +713,10 @@ export function validateSettingDraft(item: SettingItemView, draftValue: unknown)
       return null;
     case 'password':
       return validatePassword(draftValue);
+    case 'password list':
+      return validatePasswordList(item, draftValue);
+    case 'ordered list':
+      return validateOrderedList(item, draftValue);
     case 'route tokens':
       return validateRouteTokens(item, draftValue);
     default:
@@ -681,7 +749,7 @@ function truncatePreview(text: string, maxLen = 48): string {
 }
 
 export function formatSettingDefaultPreview(item: SettingItemView): string | null {
-  if (item.kind.type === 'password' || item.redacted === true) {
+  if (item.kind.type === 'password' || item.kind.type === 'password list' || item.redacted === true) {
     return null;
   }
   if (item.default === undefined) {

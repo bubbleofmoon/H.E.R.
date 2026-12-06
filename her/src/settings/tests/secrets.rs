@@ -34,7 +34,16 @@ fn ticket219_core_registry_and_chat() {
         .filter(|setting| setting.secret)
         .map(|setting| setting.key)
         .collect();
-    assert_eq!(registered, [SEARCH, "harness.apiKey", "console.administratorPassword"]);
+    assert_eq!(
+        registered,
+        [
+            SEARCH,
+            "webSearch.apiKeys.deepseek",
+            "webSearch.apiKeys.tavily",
+            "harness.apiKey",
+            "console.administratorPassword",
+        ]
+    );
     assert!(
         crate::settings::registry().all(|setting| !setting.secret || !setting.chat),
         "a credential cannot be chat-visible",

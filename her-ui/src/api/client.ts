@@ -41,6 +41,7 @@ export interface SettingItemView {
   confirm?: boolean;
   managedBy?: string;
   isSet?: boolean;
+  keyCount?: number;
   boundElsewhere?: boolean;
   source?: 'settings' | 'file' | null;
   fallback?: { source?: string; value?: unknown };
@@ -57,6 +58,8 @@ export interface SettingItemView {
     singleLine?: boolean;
     minItems?: number;
     maxItems?: number;
+    minBytes?: number;
+    maxBytes?: number;
     options?: string[];
   };
 }

@@ -54,7 +54,10 @@ pub(crate) use kinds::{daily_parts, SettingKind};
 #[cfg(test)]
 pub(crate) use probe::{AuditRow, StoreProbe};
 pub(crate) use registry::{reply, send, wake as wake_timing};
-pub(crate) use registry::{ADMINISTRATOR_PASSWORD, HARNESS_API_KEY, WEB_SEARCH_API_KEY};
+pub(crate) use registry::{
+    ADMINISTRATOR_PASSWORD, HARNESS_API_KEY, WEB_SEARCH_API_KEY, WEB_SEARCH_API_KEYS_DEEPSEEK,
+    WEB_SEARCH_API_KEYS_TAVILY,
+};
 pub(crate) use registry::{REMINDER_CONVERSATION_CAP, REMINDER_HORIZON, REMINDER_REPEAT_FLOOR, REMINDER_TOTAL_CAP};
 pub(crate) use registry::{
     daily, material_item_limit, BACKUP_CLOCK, BACKUP_TIME, DIGEST_CHECK_MINUTE, DIGEST_CHECK_PHASE, DIGEST_CLOCK, DIGEST_TIME, TIME_ZONE,
@@ -75,7 +78,8 @@ pub(crate) use registry::{
     CONVERSATION_ROUTE, DIGEST_MODEL, DIGEST_TIMEOUT_SECS, HARNESS_API_BASE_URL,
     HARNESS_CONTEXT_TOKENS, HARNESS_FIRST_ROUTE, HARNESS_HISTORY_SHARE, HARNESS_MAX_STEPS,
     HARNESS_MAX_TOKENS, HARNESS_MODEL, INTERCEPT_NOTIFY, HARNESS_ROUTES, HARNESS_SUMMARIES,
-    OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, WEB_SEARCH_MODEL, tool_enabled,
+    OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, WEB_SEARCH_MODEL, WEB_SEARCH_PROVIDER_ORDER,
+    tool_enabled,
     RULE_ADMIT_AI, RULE_CRISIS, RULE_CRISIS_ALERT, RULE_ENCOURAGE_OTHER_RELATIONSHIPS,
     RULE_NO_ACT_AS_OWNER, RULE_NO_GROUP_ADMIN, RULE_NO_GROUP_REWRITE_OWNER_OR_PERSONA,
     RULE_NO_LEAKS, RULE_PUSH_BACK,
@@ -112,7 +116,8 @@ pub(crate) use store::{
     restore_gate, route_redaction_material,
     schema_version_checked, scrub_archived_config_endpoint,
     scrub_restored_settings_db,
-    secret_revision, secret_value, security_restore, store_mark, store_path, store_schema_version,
+    secret_revision, secret_value, secret_values, security_restore, store_mark, store_path,
+    store_schema_version,
     stored_secrets, stored_setting_row, stored_setting_row_checked, undo, view, write_back,
     Applied, Change, InspectError, ModelEndpointSource, StoreInspection,
     StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS,

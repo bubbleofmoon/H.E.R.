@@ -14,6 +14,7 @@ pub(crate) use conversation::{
 use super::{
     find, find_conversation, registry, Setting, ADMINISTRATOR_PASSWORD,
     HARNESS_API_BASE_URL, HARNESS_API_KEY, HARNESS_ROUTES, OWNER, WEB_SEARCH_API_KEY,
+    WEB_SEARCH_API_KEYS_DEEPSEEK, WEB_SEARCH_API_KEYS_TAVILY,
 };
 use super::registry::{ALLOW_GROUPS, ALLOW_PRIVATE, ROLLOUT_GROUPS};
 use crate::guarded_fs::file_link_count;
@@ -803,10 +804,22 @@ fn read_secrets(context: &RuntimeContext) -> Result<Vec<(&'static str, String, S
     })
 }
 
+const ENDPOINT_SECRETS: [&Setting; 4] = [
+    &WEB_SEARCH_API_KEY,
+    &WEB_SEARCH_API_KEYS_DEEPSEEK,
+    &WEB_SEARCH_API_KEYS_TAVILY,
+    &HARNESS_API_KEY,
+];
+
+fn is_pool_secret(setting: &Setting) -> bool {
+    setting.key == WEB_SEARCH_API_KEYS_DEEPSEEK.key
+        || setting.key == WEB_SEARCH_API_KEYS_TAVILY.key
+}
+
 fn secret_row_checked(
     conn: &Connection,
     setting: &Setting,
-) -> Result<Option<(String, String)>, InspectError> {
+) -> Result<Option<(String, Vec<String>)>, InspectError> {
     let Some((text, _)) = stored_row_sqlite(conn, setting.key).map_err(InspectError::from_sqlite)?
     else {
         return Ok(None);
@@ -814,21 +827,32 @@ fn secret_row_checked(
     if text == "null" {
         return Ok(None);
     }
-    let (endpoint, credential): (String, String) =
-        serde_json::from_str(&text).map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
-    if endpoint.is_empty() || setting.normalize(&json!(credential)).is_none() {
-        return Err(InspectError::Fatal(STORAGE_ERROR.to_string()));
+    if is_pool_secret(setting) {
+        let (endpoint, credentials): (String, Vec<String>) = serde_json::from_str(&text)
+            .map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
+        if endpoint.is_empty() || setting.normalize(&json!(credentials)).is_none() {
+            return Err(InspectError::Fatal(STORAGE_ERROR.to_string()));
+        }
+        Ok(Some((endpoint, credentials)))
+    } else {
+        let (endpoint, credential): (String, String) = serde_json::from_str(&text)
+            .map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
+        if endpoint.is_empty() || setting.normalize(&json!(credential)).is_none() {
+            return Err(InspectError::Fatal(STORAGE_ERROR.to_string()));
+        }
+        Ok(Some((endpoint, vec![credential])))
     }
-    Ok(Some((endpoint, credential)))
 }
 
 fn secrets_in_checked(
     conn: &Connection,
 ) -> Result<Vec<(&'static str, String, String)>, InspectError> {
     let mut secrets = Vec::new();
-    for setting in [&WEB_SEARCH_API_KEY, &HARNESS_API_KEY] {
-        if let Some((endpoint, credential)) = secret_row_checked(conn, setting)? {
-            secrets.push((setting.key, endpoint, credential));
+    for setting in ENDPOINT_SECRETS {
+        if let Some((endpoint, credentials)) = secret_row_checked(conn, setting)? {
+            for credential in credentials {
+                secrets.push((setting.key, endpoint.clone(), credential));
+            }
         }
     }
     Ok(secrets)
@@ -838,22 +862,24 @@ fn secrets_in(conn: &Connection) -> Result<Vec<(&'static str, String, String)>, 
     secrets_in_checked(conn).map_err(InspectError::into_message)
 }
 
-pub(crate) fn secret_value(
+pub(crate) fn secret_values(
     context: &RuntimeContext,
     setting: &Setting,
     endpoint: &str,
-) -> Result<Option<String>, String> {
-    if setting.key != WEB_SEARCH_API_KEY.key && setting.key != HARNESS_API_KEY.key {
-        return Ok(None);
+) -> Result<Vec<String>, String> {
+    if !ENDPOINT_SECRETS.iter().any(|candidate| candidate.key == setting.key) {
+        return Ok(Vec::new());
     }
-    let is_model = setting.key != WEB_SEARCH_API_KEY.key;
+    let is_model = setting.key == HARNESS_API_KEY.key;
     let target = if is_model {
         crate::runtime::canonical_model_endpoint(endpoint)
     } else {
         endpoint.to_string()
     };
     read_store(context, |conn| {
-        let Some(conn) = conn else { return Ok(None) };
+        let Some(conn) = conn else {
+            return Ok(Vec::new());
+        };
         Ok(secret_row_checked(conn, setting)?
             .filter(|(bound, _)| {
                 if is_model {
@@ -862,14 +888,28 @@ pub(crate) fn secret_value(
                     bound == &target
                 }
             })
-            .map(|(_, credential)| credential))
+            .map(|(_, credentials)| credentials)
+            .unwrap_or_default())
     })
+}
+
+pub(crate) fn secret_value(
+    context: &RuntimeContext,
+    setting: &Setting,
+    endpoint: &str,
+) -> Result<Option<String>, String> {
+    Ok(secret_values(context, setting, endpoint)?.into_iter().next())
 }
 
 pub(crate) fn has_endpoint_credentials(conn: &Connection) -> Result<bool, String> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE key IN (?1, ?2) AND value <> 'null')",
-        params![WEB_SEARCH_API_KEY.key, HARNESS_API_KEY.key],
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key IN (?1, ?2, ?3, ?4) AND value <> 'null')",
+        params![
+            WEB_SEARCH_API_KEY.key,
+            WEB_SEARCH_API_KEYS_DEEPSEEK.key,
+            WEB_SEARCH_API_KEYS_TAVILY.key,
+            HARNESS_API_KEY.key,
+        ],
         |row| row.get(0),
     )
     .map_err(|_| STORAGE_ERROR.to_string())
@@ -3220,32 +3260,45 @@ fn store(
     let harness_key = harness_credential(context);
     let (applied, mirror_error) = write_store_scrubbable(context, false, &[setting.key], false, None, |conn, document| {
         let old = stored_row(conn, setting.key)?;
-        let raw_secret = setting
-            .secret
-            .then(|| value.as_str().filter(|s| !s.is_empty()).map(str::to_string))
-            .flatten();
-        let previous_secret = if setting.secret {
-            old.as_ref().and_then(|(old_text, _)| {
-                serde_json::from_str::<Value>(old_text).ok().and_then(|parsed| match parsed {
-                    Value::Array(items) => items
-                        .get(1)
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                    Value::String(s) if !s.is_empty() => Some(s),
-                    _ => None,
-                })
-            })
+        let raw_secrets: Vec<String> = if setting.secret {
+            match &value {
+                Value::String(s) if !s.is_empty() => vec![s.clone()],
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            }
         } else {
-            None
+            Vec::new()
+        };
+        let previous_secrets: Vec<String> = if setting.secret {
+            old.as_ref()
+                .and_then(|(old_text, _)| serde_json::from_str::<Value>(old_text).ok())
+                .map(|parsed| match parsed {
+                    Value::Array(items) => match items.get(1) {
+                        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+                        Some(Value::Array(pool)) => pool
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                        _ => Vec::new(),
+                    },
+                    Value::String(s) if !s.is_empty() => vec![s],
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let mut secrets_to_scrub: Vec<String> = Vec::new();
-        for candidate in [raw_secret.as_deref(), previous_secret.as_deref()]
-            .into_iter()
-            .flatten()
-        {
+        for candidate in raw_secrets.iter().chain(previous_secrets.iter()) {
             if !secrets_to_scrub.iter().any(|s| s == candidate) {
-                secrets_to_scrub.push(candidate.to_string());
+                secrets_to_scrub.push(candidate.clone());
             }
         }
         let mut scrubbed_before = false;
@@ -3280,7 +3333,7 @@ fn store(
                 Some(document),
                 context.dependency_url("model"),
                 harness_key.clone(),
-                raw_secret.as_deref(),
+                raw_secrets.first().map(String::as_str),
             ) {
                 Ok(snapshot) => Some(snapshot),
                 Err(error) => {
@@ -3305,8 +3358,12 @@ fn store(
         }
         // The configuration gate keeps the endpoint stable until the store commits.
         let text = if setting.secret && !value.is_null() {
-            let Some(endpoint) = (if setting.key == WEB_SEARCH_API_KEY.key {
+            let Some(endpoint) = (if setting.key == WEB_SEARCH_API_KEY.key
+                || setting.key == WEB_SEARCH_API_KEYS_DEEPSEEK.key
+            {
                 crate::aux_search::settings_endpoint(document)
+            } else if setting.key == WEB_SEARCH_API_KEYS_TAVILY.key {
+                crate::aux_search::tavily_settings_endpoint(document)
             } else {
                 snapshot.and_then(|s| s.effective_endpoint)
             }) else {
@@ -3315,7 +3372,7 @@ fn store(
                     scrubbed_before,
                 );
             };
-            if let Some(secret) = raw_secret.as_deref() {
+            for secret in &raw_secrets {
                 if endpoint_text_matches_secret(&endpoint, secret) {
                     return fail_preserving_scrub(
                         (400, "credential endpoint contains the secret".to_string()),
@@ -3333,11 +3390,12 @@ fn store(
         let value = if setting.secret { json!(!value.is_null()) } else { value };
         if let Some((old_text, revision)) = &old {
             if *old_text == text {
-                let scrubbed_after = if let Some(secret) = raw_secret.as_deref() {
-                    scrub_leaked_endpoint_for_secret(conn, secret, actor)?
-                } else {
-                    false
-                };
+                let mut scrubbed_after = false;
+                for secret in &raw_secrets {
+                    if scrub_leaked_endpoint_for_secret(conn, secret, actor)? {
+                        scrubbed_after = true;
+                    }
+                }
                 return Ok((
                     Ok(Applied { value, revision: *revision, changed: false, mirror_error: None }),
                     scrubbed_before || scrubbed_after,
@@ -3353,11 +3411,12 @@ fn store(
         }
         sync_unseeded_routes_marker(conn, setting, old.as_ref(), Some(&text), document, actor)?;
         let revision = record_change(conn, setting, old, Some(&text), actor, source)?;
-        let scrubbed_after = if let Some(secret) = raw_secret.as_deref() {
-            scrub_leaked_endpoint_for_secret(conn, secret, actor)?
-        } else {
-            false
-        };
+        let mut scrubbed_after = false;
+        for secret in &raw_secrets {
+            if scrub_leaked_endpoint_for_secret(conn, secret, actor)? {
+                scrubbed_after = true;
+            }
+        }
         validate_timing(conn, document, &[setting.key], None)?;
         Ok((
             Ok(Applied { value, revision, changed: true, mirror_error: None }),
@@ -3365,6 +3424,14 @@ fn store(
         ))
     })?;
     let applied = applied?;
+    if applied.changed {
+        if setting.key == WEB_SEARCH_API_KEY.key || setting.key == WEB_SEARCH_API_KEYS_DEEPSEEK.key
+        {
+            crate::aux_search::clear_provider_cooldowns(context, "deepseek");
+        } else if setting.key == WEB_SEARCH_API_KEYS_TAVILY.key {
+            crate::aux_search::clear_provider_cooldowns(context, "tavily");
+        }
+    }
     Ok(Applied { mirror_error, ..applied })
 }
 
@@ -4014,6 +4081,7 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
     complete_timing(&mut document);
     let effective_owner = context.normalized_config(&document).ok().map(|effective| OWNER.read(&effective));
     let search_endpoint = crate::aux_search::settings_endpoint(&document);
+    let tavily_endpoint = crate::aux_search::tavily_settings_endpoint(&document);
     let known_secrets = endpoint_snapshot
         .as_ref()
         .map(|snap| snap.all_secrets.clone())
@@ -4056,12 +4124,23 @@ pub(crate) fn view(context: &RuntimeContext) -> Result<Value, (u16, String)> {
                         entry["source"] = Value::Null;
                     }
                 } else {
-                    let matching = secrets.iter().any(|(key, bound, _)| {
-                        *key == setting.key && search_endpoint.as_deref() == Some(bound.as_str())
-                    });
-                    let bound_elsewhere =
-                        !matching && secrets.iter().any(|(key, _, _)| *key == setting.key);
-                    entry["isSet"] = json!(matching);
+                    let expected_endpoint = if setting.key == WEB_SEARCH_API_KEYS_TAVILY.key {
+                        tavily_endpoint.as_deref()
+                    } else {
+                        search_endpoint.as_deref()
+                    };
+                    let matching_count = secrets
+                        .iter()
+                        .filter(|(key, bound, _)| {
+                            *key == setting.key && expected_endpoint == Some(bound.as_str())
+                        })
+                        .count();
+                    let bound_elsewhere = matching_count == 0
+                        && secrets.iter().any(|(key, _, _)| *key == setting.key);
+                    entry["isSet"] = json!(matching_count > 0);
+                    if is_pool_secret(setting) {
+                        entry["keyCount"] = json!(matching_count);
+                    }
                     if bound_elsewhere {
                         entry["boundElsewhere"] = json!(true);
                     }
