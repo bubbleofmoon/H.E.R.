@@ -10,7 +10,9 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use crate::aux_fetch;
-use crate::aux_search::{self, Network};
+use crate::aux_search;
+#[cfg(test)]
+use crate::aux_search::Network;
 use crate::aux_text::{js_truthy, sanitize_query};
 use crate::mcp::{prepare_call, serve_stdio, ToolDispatch};
 use crate::runtime::RuntimeContext;
@@ -135,19 +137,31 @@ fn format_search_outcome(
     }
 }
 
-fn web_search_tool_with(query: &str, context: &RuntimeContext, net: &Network) -> Value {
+fn run_web_search_tool(
+    query: &str,
+    context: &RuntimeContext,
+    run: impl FnOnce(&str, &Value) -> Result<Value, String>,
+) -> Value {
     let clean = sanitize_query(query);
     if clean.is_empty() {
         return outcome("未提供有效搜索词，请求已拒绝。".to_string(), true);
     }
     let cfg = read_config(context);
-    let result = aux_search::web_search(&clean, &cfg, context, net);
+    let result = run(&clean, &cfg);
     format_search_outcome(context, &cfg, result)
 }
 
+#[cfg(test)]
+fn web_search_tool_with(query: &str, context: &RuntimeContext, net: &Network) -> Value {
+    run_web_search_tool(query, context, |clean, cfg| {
+        aux_search::web_search(clean, cfg, context, net)
+    })
+}
+
 fn web_search_tool(query: &str, context: &RuntimeContext) -> Value {
-    let net = Network { resolver: &aux_fetch::system_resolver, transfer: &aux_fetch::curl_transfer };
-    web_search_tool_with(query, context, &net)
+    run_web_search_tool(query, context, |clean, cfg| {
+        aux_search::web_search_system(clean, cfg, context)
+    })
 }
 
 fn web_fetch_tool(url: &str) -> Value {

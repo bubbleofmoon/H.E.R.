@@ -938,3 +938,56 @@ fn settings_backup_source_retries_missing_shm_and_bounds_read_busy_timeout() {
         .unwrap();
     assert_eq!(stored, "1000");
 }
+
+#[test]
+fn settings_read_store_until_caps_busy_timeout_and_skips_expired_deadline() {
+    let (root, context) = settings_fixture("read_store_until deadline");
+    let (status, body) = set_quiet(&context, json!(1000));
+    assert_eq!(status, 200, "{body}");
+
+    let mut invoked = false;
+    let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+    let expired_err = crate::settings::read_store_until(&context, expired, |_| {
+        invoked = true;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(expired_err, crate::settings::STORAGE_ERROR);
+    assert!(!invoked, "expired deadline must not open SQLite or invoke read closure");
+
+    let short_timeout: i64 = crate::settings::read_store_until(
+        &context,
+        std::time::Instant::now() + std::time::Duration::from_millis(25),
+        |conn| {
+            let conn = conn.expect("ready settings store");
+            conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                .map_err(crate::settings::InspectError::from_sqlite)
+        },
+    )
+    .unwrap();
+    assert!(
+        short_timeout > 0 && short_timeout <= 25,
+        "read_store_until must cap PRAGMA busy_timeout to remaining budget: {short_timeout}"
+    );
+
+    // Missing SHM with non-empty WAL forces transient retries bounded by the short deadline
+    // rather than a full 5s WAL_SWITCH_WAIT.
+    let shm = root.0.join("data/settings.db-shm");
+    let _ = std::fs::remove_file(&shm);
+    let wal = root.0.join("data/settings.db-wal");
+    std::fs::write(&wal, vec![0u8; 4096]).unwrap();
+    let started = std::time::Instant::now();
+    let contended = crate::settings::read_store_until(
+        &context,
+        std::time::Instant::now() + std::time::Duration::from_millis(45),
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    let elapsed = started.elapsed();
+    let _ = std::fs::remove_file(&wal);
+    assert_eq!(contended, crate::settings::STORAGE_ERROR);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "contended read_store_until exceeded short deadline: {elapsed:?}"
+    );
+}

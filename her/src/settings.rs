@@ -101,8 +101,9 @@ pub(crate) use registry::{
 };
 #[cfg(test)]
 pub(crate) use store::{
-    create_store, FAIL_AFTER_CLEAR, FAIL_BEFORE_AUDIT, FAIL_MIGRATION, FAIL_SECOND_WAL_TRUNCATE,
-    FAIL_UNDO_LOOK, FAIL_WRITE_BACK, NEWER_SCHEMA_ERROR, PANIC_BEFORE_COMMIT, WAL_SWITCH_BUSY,
+    create_store, read_store_until, secret_value, FAIL_AFTER_CLEAR, FAIL_BEFORE_AUDIT,
+    FAIL_MIGRATION, FAIL_SECOND_WAL_TRUNCATE, FAIL_UNDO_LOOK, FAIL_WRITE_BACK, NEWER_SCHEMA_ERROR,
+    PANIC_BEFORE_COMMIT, WAL_SWITCH_BUSY,
 };
 pub(crate) use store::{
     apply, apply_changes, apply_checked_endpoint, apply_conversation, apply_schedule,
@@ -116,16 +117,17 @@ pub(crate) use store::{
     inspect_store, keep_file_members, keep_registry_values, last_good_text, migrate_store_v2,
     mirror_into, models_snapshot, open_store_for_write, ordinary_registry_pointers, overlay,
     overlay_checked, overlay_values, persist_snowluma_settings, place_changes, preview, read_archive_scrubbed_hashes,
-    read_archive_secrets, read_archive_values, read_store, record_setting_change,
+    read_archive_secrets, read_archive_values, read_store, read_store_snapshot_until,
+    record_setting_change,
     redact_route_array_with_hashes, registry_free, registry_free_for, reset, reset_conversation, resolve_config, resolve_live_batch, resolve_model_endpoint_and_key,
     restore_gate, route_redaction_material,
     schema_version_checked, scrub_archived_config_endpoint,
     scrub_restored_settings_db,
-    secret_revision, secret_value, secret_values, security_restore, snowluma_overrides, store_mark,
+    secret_row_with_revision_checked, security_restore, snowluma_overrides, store_mark,
     store_path, store_schema_version,
     stored_secrets, stored_setting_row, stored_setting_row_checked, undo, view, write_back,
     Applied, Change, InspectError, ModelEndpointSource, StoreInspection,
-    StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS,
+    StoredEndpointOverride, CONVERSATION_ERROR, STORAGE_ERROR, STORE_SIDECARS, WAL_SWITCH_WAIT,
 };
 
 /// #154: a request's `confirm` member: missing is false, a boolean is itself, anything else is 400.

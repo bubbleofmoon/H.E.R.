@@ -93,78 +93,143 @@ pub fn load_search_config(config: &Value) -> SearchConfig {
 
 // ----- credentials ----------------------------------------------------------------------------------------------------
 
-enum StoredDeepSeekPool {
+enum StoredDeepSeekKeys {
     Match(Vec<String>),
     EndpointMismatch,
     Unset,
 }
 
-fn read_stored_deepseek_pool(
-    context: &RuntimeContext,
-    base_url: &str,
-) -> Result<StoredDeepSeekPool, SearchError> {
-    let target_endpoint = secret_endpoint(base_url);
-    crate::settings::read_store(context, |conn| {
-        let Some(conn) = conn else {
-            return Ok(StoredDeepSeekPool::Unset);
-        };
-        let Some((text, _)) = crate::settings::stored_setting_row_checked(
-            conn,
-            crate::settings::WEB_SEARCH_API_KEYS_DEEPSEEK.key,
-        )?
-        else {
-            return Ok(StoredDeepSeekPool::Unset);
-        };
-        if text == "null" {
-            return Ok(StoredDeepSeekPool::Unset);
-        }
-        let (bound, credentials): (String, Vec<String>) = serde_json::from_str(&text)
-            .map_err(|_| {
-                crate::settings::InspectError::Fatal(
-                    crate::settings::STORAGE_ERROR.to_string(),
-                )
-            })?;
-        if bound.is_empty()
-            || crate::settings::WEB_SEARCH_API_KEYS_DEEPSEEK
-                .normalize(&json!(credentials))
-                .is_none()
-        {
-            return Err(crate::settings::InspectError::Fatal(
-                crate::settings::STORAGE_ERROR.to_string(),
-            ));
-        }
-        Ok(if target_endpoint.as_deref() == Some(bound.as_str()) {
-            StoredDeepSeekPool::Match(credentials)
-        } else {
-            StoredDeepSeekPool::EndpointMismatch
-        })
-    })
-    .map_err(|_| SearchError::new("STORE_ERROR", "主搜索凭据存储不可用"))
+#[derive(Clone, Debug)]
+struct SearchSecretEntry {
+    revision: Option<i64>,
+    value: Result<Option<(String, Vec<String>)>, String>,
 }
 
-fn resolve_deepseek_keys(
+impl SearchSecretEntry {
+    fn absent() -> Self {
+        Self { revision: None, value: Ok(None) }
+    }
+
+    fn unavailable(error: &str) -> Self {
+        Self { revision: None, value: Err(error.to_string()) }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SearchSecretsSnapshot {
+    store_error: Option<String>,
+    legacy_deepseek: SearchSecretEntry,
+    deepseek_pool: SearchSecretEntry,
+    tavily_pool: SearchSecretEntry,
+}
+
+impl SearchSecretsSnapshot {
+    fn absent() -> Self {
+        Self {
+            store_error: None,
+            legacy_deepseek: SearchSecretEntry::absent(),
+            deepseek_pool: SearchSecretEntry::absent(),
+            tavily_pool: SearchSecretEntry::absent(),
+        }
+    }
+
+    fn unavailable(error: &str) -> Self {
+        Self {
+            store_error: Some(error.to_string()),
+            legacy_deepseek: SearchSecretEntry::unavailable(error),
+            deepseek_pool: SearchSecretEntry::unavailable(error),
+            tavily_pool: SearchSecretEntry::unavailable(error),
+        }
+    }
+
+    fn cache_revisions(&self) -> (Option<i64>, Option<i64>, Option<i64>) {
+        (
+            self.legacy_deepseek.revision,
+            self.deepseek_pool.revision,
+            self.tavily_pool.revision,
+        )
+    }
+
+    fn provider_revision(&self, provider: &str) -> (Option<i64>, Option<i64>) {
+        match provider {
+            "deepseek" => (self.deepseek_pool.revision, self.legacy_deepseek.revision),
+            "tavily" => (self.tavily_pool.revision, None),
+            _ => (None, None),
+        }
+    }
+}
+
+fn read_search_secrets_snapshot(
     context: &RuntimeContext,
+    deadline: Instant,
+    clock: &dyn aux_fetch::Clock,
+) -> SearchSecretsSnapshot {
+    let remaining = deadline.saturating_duration_since(clock.now());
+    if remaining.is_zero() {
+        return SearchSecretsSnapshot::unavailable(crate::settings::STORAGE_ERROR);
+    }
+    let read_deadline = Instant::now() + remaining.min(crate::settings::WAL_SWITCH_WAIT);
+    let read_entry = |conn: &rusqlite::Connection, setting: &crate::settings::Setting| {
+        match crate::settings::secret_row_with_revision_checked(conn, setting)? {
+            Some((revision, value)) => Ok(SearchSecretEntry {
+                revision: Some(revision),
+                value,
+            }),
+            None => Ok(SearchSecretEntry::absent()),
+        }
+    };
+    match crate::settings::read_store_snapshot_until(context, read_deadline, |conn| {
+        let Some(conn) = conn else {
+            return Ok(SearchSecretsSnapshot::absent());
+        };
+        Ok(SearchSecretsSnapshot {
+            store_error: None,
+            legacy_deepseek: read_entry(conn, &crate::settings::WEB_SEARCH_API_KEY)?,
+            deepseek_pool: read_entry(conn, &crate::settings::WEB_SEARCH_API_KEYS_DEEPSEEK)?,
+            tavily_pool: read_entry(conn, &crate::settings::WEB_SEARCH_API_KEYS_TAVILY)?,
+        })
+    }) {
+        Ok(snapshot) => snapshot,
+        Err(error) => SearchSecretsSnapshot::unavailable(&error),
+    }
+}
+
+fn read_stored_deepseek_keys_from_snapshot(
+    snapshot: &SearchSecretsSnapshot,
+    base_url: &str,
+) -> Result<StoredDeepSeekKeys, SearchError> {
+    if snapshot.store_error.is_some() {
+        return Err(SearchError::new("STORE_ERROR", "主搜索凭据存储不可用"));
+    }
+    let target_endpoint = secret_endpoint(base_url);
+    for entry in [&snapshot.deepseek_pool, &snapshot.legacy_deepseek] {
+        let row = entry
+            .value
+            .as_ref()
+            .map_err(|_| SearchError::new("STORE_ERROR", "主搜索凭据存储不可用"))?;
+        if let Some((bound, credentials)) = row {
+            return Ok(if target_endpoint.as_deref() == Some(bound.as_str()) {
+                StoredDeepSeekKeys::Match(credentials.clone())
+            } else {
+                StoredDeepSeekKeys::EndpointMismatch
+            });
+        }
+    }
+    Ok(StoredDeepSeekKeys::Unset)
+}
+
+fn resolve_deepseek_keys_from_snapshot(
+    snapshot: &SearchSecretsSnapshot,
     config: &SearchConfig,
     base_url: &str,
     env: impl FnOnce(&str) -> Option<String>,
 ) -> Result<Vec<String>, SearchError> {
-    match read_stored_deepseek_pool(context, base_url)? {
-        StoredDeepSeekPool::Match(pool) => return Ok(pool),
-        // Explicit endpoint mismatch in the credential pool must fail closed instead of
-        // falling through to a literal legacy key or environment key for another endpoint.
-        StoredDeepSeekPool::EndpointMismatch => return Ok(Vec::new()),
-        StoredDeepSeekPool::Unset => {}
-    }
-    if let Some(endpoint) = secret_endpoint(base_url) {
-        let legacy = crate::settings::secret_value(
-            context,
-            &crate::settings::WEB_SEARCH_API_KEY,
-            &endpoint,
-        )
-        .map_err(|_| SearchError::new("STORE_ERROR", "主搜索凭据存储不可用"))?;
-        if let Some(key) = legacy {
-            return Ok(vec![key]);
-        }
+    match read_stored_deepseek_keys_from_snapshot(snapshot, base_url)? {
+        StoredDeepSeekKeys::Match(keys) => return Ok(keys),
+        // Explicit endpoint mismatch in either the key pool or singleton key must fail closed
+        // instead of falling through to a literal legacy key or environment key for another endpoint.
+        StoredDeepSeekKeys::EndpointMismatch => return Ok(Vec::new()),
+        StoredDeepSeekKeys::Unset => {}
     }
     let literal = js_trim(&config.api_key);
     if !literal.is_empty() {
@@ -177,19 +242,41 @@ fn resolve_deepseek_keys(
         .collect())
 }
 
-fn resolve_tavily_keys(
+#[cfg(test)]
+fn resolve_deepseek_keys(
     context: &RuntimeContext,
+    config: &SearchConfig,
+    base_url: &str,
+    env: impl FnOnce(&str) -> Option<String>,
+) -> Result<Vec<String>, SearchError> {
+    let snapshot = read_search_secrets_snapshot(
+        context,
+        Instant::now() + crate::settings::WAL_SWITCH_WAIT,
+        &aux_fetch::SystemClock,
+    );
+    resolve_deepseek_keys_from_snapshot(&snapshot, config, base_url, env)
+}
+
+fn resolve_tavily_keys_from_snapshot(
+    snapshot: &SearchSecretsSnapshot,
     base_url: &str,
 ) -> Result<Vec<String>, SearchError> {
-    if let Some(endpoint) = secret_endpoint(base_url) {
-        return crate::settings::secret_values(
-            context,
-            &crate::settings::WEB_SEARCH_API_KEYS_TAVILY,
-            &endpoint,
-        )
-        .map_err(|_| SearchError::new("STORE_ERROR", "主搜索凭据存储不可用"));
+    let Some(endpoint) = secret_endpoint(base_url) else {
+        return Ok(Vec::new());
+    };
+    if snapshot.store_error.is_some() {
+        return Err(SearchError::new("STORE_ERROR", "主搜索凭据存储不可用"));
     }
-    Ok(Vec::new())
+    let row = snapshot
+        .tavily_pool
+        .value
+        .as_ref()
+        .map_err(|_| SearchError::new("STORE_ERROR", "主搜索凭据存储不可用"))?;
+    Ok(row
+        .as_ref()
+        .filter(|(bound, _)| bound == &endpoint)
+        .map(|(_, credentials)| credentials.clone())
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -439,7 +526,8 @@ pub fn map_tavily_response(response: &Value, max_results: usize) -> Result<Vec<V
 
 // ----- providers ------------------------------------------------------------------------------------------------------
 
-/// Everything the providers need from the outside world; production values come from `Network::system()`.
+/// Everything the providers need from the outside world; production values come from `web_search_system`.
+#[cfg(test)]
 pub struct Network<'a> {
     pub resolver: &'a aux_fetch::Resolver<'a>,
     pub transfer: &'a TransferFn<'a>,
@@ -519,18 +607,14 @@ fn key_digest(key: &str) -> String {
     hex
 }
 
+#[cfg(test)]
 fn provider_revision(context: &RuntimeContext, provider: &str) -> (Option<i64>, Option<i64>) {
-    match provider {
-        "deepseek" => (
-            crate::settings::secret_revision(context, &crate::settings::WEB_SEARCH_API_KEYS_DEEPSEEK),
-            crate::settings::secret_revision(context, &crate::settings::WEB_SEARCH_API_KEY),
-        ),
-        "tavily" => (
-            crate::settings::secret_revision(context, &crate::settings::WEB_SEARCH_API_KEYS_TAVILY),
-            None,
-        ),
-        _ => (None, None),
-    }
+    read_search_secrets_snapshot(
+        context,
+        Instant::now() + crate::settings::WAL_SWITCH_WAIT,
+        &aux_fetch::SystemClock,
+    )
+    .provider_revision(provider)
 }
 
 pub(crate) fn clear_provider_cooldowns(context: &RuntimeContext, provider: &str) {
@@ -620,6 +704,7 @@ fn execute_keyed_rotation(
     provider: &str,
     endpoint: &str,
     keys: Vec<String>,
+    revision: (Option<i64>, Option<i64>),
     deadline: Instant,
     clock: &dyn aux_fetch::Clock,
     mut attempt: impl FnMut(&str, Instant) -> AttemptOutcome,
@@ -627,7 +712,6 @@ fn execute_keyed_rotation(
     if deadline.saturating_duration_since(clock.now()).is_zero() {
         return Err(SearchError::new("", "搜索请求超时".to_string()));
     }
-    let revision = provider_revision(context, provider);
     let available = active_pool_keys(context, provider, endpoint, keys, revision)?;
     let mut last_error: Option<SearchError> = None;
     for (idx, key) in available.into_iter().take(MAX_KEYS_PER_CALL).enumerate() {
@@ -672,17 +756,31 @@ fn extract_error_detail(text: &str, keys: &[String]) -> String {
 fn validate_search_endpoint(
     base_url: &str,
     field_name: &str,
-    net: &Network,
-) -> Result<(Url, Vec<IpAddr>), String> {
-    let url = Url::parse(js_trim(base_url)).map_err(|_| format!("{field_name} 无效"))?;
+    resolver: &dyn aux_fetch::DnsResolver,
+    deadline: Instant,
+    clock: &dyn aux_fetch::Clock,
+) -> Result<(Url, Vec<IpAddr>), SearchError> {
+    let plain = |message: String| SearchError::new("", message);
+    let url = Url::parse(js_trim(base_url)).map_err(|_| plain(format!("{field_name} 无效")))?;
     if url.scheme() != "https" {
-        return Err("搜索接口地址必须使用加密 HTTPS 协议，防止凭证在网络明文裸奔".to_string());
+        return Err(plain(
+            "搜索接口地址必须使用加密 HTTPS 协议，防止凭证在网络明文裸奔".to_string(),
+        ));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(format!("{field_name} 不能包含凭据"));
+        return Err(plain(format!("{field_name} 不能包含凭据")));
+    }
+    let remaining = deadline.saturating_duration_since(clock.now());
+    if remaining.is_zero() {
+        return Err(plain("搜索请求超时".to_string()));
     }
     let host = url.host_str().unwrap_or("").to_string();
-    let addresses = aux_fetch::resolve_safe_addresses_with(&host, net.resolver)?;
+    let addresses =
+        aux_fetch::resolve_public_addresses_within(&host, 0, resolver, Some(remaining))
+            .map_err(plain)?;
+    if deadline.saturating_duration_since(clock.now()).is_zero() {
+        return Err(plain("搜索请求超时".to_string()));
+    }
     Ok((url, addresses))
 }
 
@@ -690,20 +788,33 @@ fn deepseek_search(
     query: &str,
     config: &SearchConfig,
     context: &RuntimeContext,
-    net: &Network,
+    secrets: &SearchSecretsSnapshot,
+    resolver: &dyn aux_fetch::DnsResolver,
+    transfer: &TransferFn,
     deadline: Instant,
     clock: &dyn aux_fetch::Clock,
 ) -> Result<Vec<Value>, SearchError> {
-    deepseek_search_with_env(query, config, context, net, deadline, clock, |name| {
-        std::env::var(name).ok()
-    })
+    deepseek_search_with_env(
+        query,
+        config,
+        context,
+        secrets,
+        resolver,
+        transfer,
+        deadline,
+        clock,
+        |name| std::env::var(name).ok(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deepseek_search_with_env(
     query: &str,
     config: &SearchConfig,
     context: &RuntimeContext,
-    net: &Network,
+    secrets: &SearchSecretsSnapshot,
+    resolver: &dyn aux_fetch::DnsResolver,
+    transfer: &TransferFn,
     deadline: Instant,
     clock: &dyn aux_fetch::Clock,
     env: impl FnOnce(&str) -> Option<String>,
@@ -712,7 +823,7 @@ fn deepseek_search_with_env(
         return Err(SearchError::new("", "搜索请求超时".to_string()));
     }
     let base_url = search_base_url(config);
-    let keys = resolve_deepseek_keys(context, config, &base_url, env)?;
+    let keys = resolve_deepseek_keys_from_snapshot(secrets, config, &base_url, env)?;
     if deadline.saturating_duration_since(clock.now()).is_zero() {
         return Err(SearchError::new("", "搜索请求超时".to_string()));
     }
@@ -720,10 +831,8 @@ fn deepseek_search_with_env(
         return Err(SearchError::new("NO_KEY", "没有可用的主搜索 API key"));
     }
     let plain = |message: String| SearchError::new("", message);
-    let (url, addresses) = validate_search_endpoint(&base_url, "webSearch.baseURL", net).map_err(plain)?;
-    if deadline.saturating_duration_since(clock.now()).is_zero() {
-        return Err(SearchError::new("", "搜索请求超时".to_string()));
-    }
+    let (url, addresses) =
+        validate_search_endpoint(&base_url, "webSearch.baseURL", resolver, deadline, clock)?;
     let endpoint = Url::parse(&format!("{}/messages", url.as_str().trim_end_matches('/')))
         .map_err(|_| plain("webSearch.baseURL 无效".to_string()))?;
     let endpoint_key = secret_endpoint(&base_url).unwrap_or_else(|| base_url.clone());
@@ -740,6 +849,7 @@ fn deepseek_search_with_env(
         "deepseek",
         &endpoint_key,
         keys,
+        secrets.provider_revision("deepseek"),
         deadline,
         clock,
         |key, deadline| {
@@ -758,7 +868,7 @@ fn deepseek_search_with_env(
                 &body,
                 deadline,
                 MAX_RESPONSE_BYTES,
-                net.transfer,
+                transfer,
                 clock,
             ) {
                 Ok(res) => res,
@@ -799,7 +909,9 @@ fn tavily_search(
     query: &str,
     config: &SearchConfig,
     context: &RuntimeContext,
-    net: &Network,
+    secrets: &SearchSecretsSnapshot,
+    resolver: &dyn aux_fetch::DnsResolver,
+    transfer: &TransferFn,
     deadline: Instant,
     clock: &dyn aux_fetch::Clock,
 ) -> Result<Vec<Value>, SearchError> {
@@ -807,7 +919,7 @@ fn tavily_search(
         return Err(SearchError::new("", "搜索请求超时".to_string()));
     }
     let base_url = tavily_base_url(config);
-    let keys = resolve_tavily_keys(context, &base_url)?;
+    let keys = resolve_tavily_keys_from_snapshot(secrets, &base_url)?;
     if deadline.saturating_duration_since(clock.now()).is_zero() {
         return Err(SearchError::new("", "搜索请求超时".to_string()));
     }
@@ -816,10 +928,7 @@ fn tavily_search(
     }
     let plain = |message: String| SearchError::new("", message);
     let (url, addresses) =
-        validate_search_endpoint(&base_url, "webSearch.tavilyBaseURL", net).map_err(plain)?;
-    if deadline.saturating_duration_since(clock.now()).is_zero() {
-        return Err(SearchError::new("", "搜索请求超时".to_string()));
-    }
+        validate_search_endpoint(&base_url, "webSearch.tavilyBaseURL", resolver, deadline, clock)?;
     let endpoint = Url::parse(&format!("{}/search", url.as_str().trim_end_matches('/')))
         .map_err(|_| plain("webSearch.tavilyBaseURL 无效".to_string()))?;
     let endpoint_key = secret_endpoint(&base_url).unwrap_or_else(|| base_url.clone());
@@ -835,6 +944,7 @@ fn tavily_search(
         "tavily",
         &endpoint_key,
         keys,
+        secrets.provider_revision("tavily"),
         deadline,
         clock,
         |key, deadline| {
@@ -851,7 +961,7 @@ fn tavily_search(
                 &body,
                 deadline,
                 MAX_RESPONSE_BYTES,
-                net.transfer,
+                transfer,
                 clock,
             ) {
                 Ok(res) => res,
@@ -920,7 +1030,8 @@ fn bing_url(extra: &[(&str, &str)], query: &str, count: i64) -> String {
 fn bing_search(
     query: &str,
     config: &SearchConfig,
-    net: &Network,
+    resolver: &dyn aux_fetch::DnsResolver,
+    transfer: &TransferFn,
     deadline: Instant,
     clock: &dyn aux_fetch::Clock,
 ) -> Result<Vec<Value>, String> {
@@ -928,12 +1039,12 @@ fn bing_search(
     if deadline.saturating_duration_since(clock.now()).is_zero() {
         return Err("搜索请求超时".to_string());
     }
-    if let Ok(res) = aux_fetch::fetch_text_with_deadline(
+    if let Ok(res) = aux_fetch::fetch_text_with_deadline_dns(
         &bing_url(&[("format", "rss")], query, config.max_results),
         512_000,
         deadline,
-        net.resolver,
-        net.transfer,
+        resolver,
+        transfer,
         clock,
     ) {
         let status = res["statusCode"].as_u64().unwrap_or(0);
@@ -947,12 +1058,12 @@ fn bing_search(
     if deadline.saturating_duration_since(clock.now()).is_zero() {
         return Err("搜索请求超时".to_string());
     }
-    let res = aux_fetch::fetch_text_with_deadline(
+    let res = aux_fetch::fetch_text_with_deadline_dns(
         &bing_url(&[], query, config.max_results),
         512_000,
         deadline,
-        net.resolver,
-        net.transfer,
+        resolver,
+        transfer,
         clock,
     )?;
     let status = res["statusCode"].as_u64().unwrap_or(0);
@@ -991,12 +1102,42 @@ fn format_slot_failure(slot_label: &str, error: &SearchError) -> String {
 
 /// JS `webSearch(query)`: configurable provider order, key pools with bounded rotation/cooldowns,
 /// empty-result note, five-minute cache.
+#[cfg(test)]
 pub fn web_search(query: &str, config_value: &Value, context: &RuntimeContext, net: &Network) -> Result<Value, String> {
+    let started = Instant::now();
     let config = load_search_config(config_value);
-    let budget = Duration::from_millis(config.timeout_ms as u64);
-    web_search_with_budget(query, config, context, net, budget)
+    let call_deadline = started + Duration::from_millis(config.timeout_ms as u64);
+    let dns = crate::guarded_fetch::FnResolver(|host: &str, _| (net.resolver)(host));
+    web_search_with_deadline_inner(
+        query,
+        config,
+        context,
+        &dns,
+        net.transfer,
+        call_deadline,
+        &aux_fetch::SystemClock,
+        read_search_secrets_snapshot,
+    )
 }
 
+/// Production `web_search` entrypoint using `SystemDnsResolver` bounded by the shared call deadline.
+pub fn web_search_system(query: &str, config_value: &Value, context: &RuntimeContext) -> Result<Value, String> {
+    let started = Instant::now();
+    let config = load_search_config(config_value);
+    let call_deadline = started + Duration::from_millis(config.timeout_ms as u64);
+    web_search_with_deadline_inner(
+        query,
+        config,
+        context,
+        &aux_fetch::SystemDnsResolver,
+        &aux_fetch::curl_transfer,
+        call_deadline,
+        &aux_fetch::SystemClock,
+        read_search_secrets_snapshot,
+    )
+}
+
+#[cfg(test)]
 fn web_search_with_budget(
     query: &str,
     config: SearchConfig,
@@ -1014,6 +1155,7 @@ fn web_search_with_budget(
     )
 }
 
+#[cfg(test)]
 fn web_search_with_budget_and_clock(
     query: &str,
     config: SearchConfig,
@@ -1022,19 +1164,52 @@ fn web_search_with_budget_and_clock(
     call_budget: Duration,
     clock: &dyn aux_fetch::Clock,
 ) -> Result<Value, String> {
+    let call_deadline = clock.now() + call_budget;
+    let dns = crate::guarded_fetch::FnResolver(|host: &str, _| (net.resolver)(host));
+    web_search_with_deadline_inner(
+        query,
+        config,
+        context,
+        &dns,
+        net.transfer,
+        call_deadline,
+        clock,
+        read_search_secrets_snapshot,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn web_search_with_deadline_inner(
+    query: &str,
+    config: SearchConfig,
+    context: &RuntimeContext,
+    resolver: &dyn aux_fetch::DnsResolver,
+    transfer: &TransferFn,
+    call_deadline: Instant,
+    clock: &dyn aux_fetch::Clock,
+    read_secrets: impl FnOnce(&RuntimeContext, Instant, &dyn aux_fetch::Clock) -> SearchSecretsSnapshot,
+) -> Result<Value, String> {
     let q = js_trim(query);
     if q.is_empty() {
         return Err("查询词为空".to_string());
     }
+    if call_deadline.saturating_duration_since(clock.now()).is_zero() {
+        return Err("搜索请求超时".to_string());
+    }
     let wanted = config.provider.clone();
+    let secrets = read_secrets(context, call_deadline, clock);
+    if call_deadline.saturating_duration_since(clock.now()).is_zero() {
+        return Err("搜索请求超时".to_string());
+    }
+    let (rev_legacy, rev_deepseek, rev_tavily) = secrets.cache_revisions();
     let cache_key = json!([
         answer_key(&wanted, q, &config),
         context.runtime_root().as_os_str().to_string_lossy(),
         secret_endpoint(&search_base_url(&config)),
         secret_endpoint(&tavily_base_url(&config)),
-        crate::settings::secret_revision(context, &crate::settings::WEB_SEARCH_API_KEY),
-        crate::settings::secret_revision(context, &crate::settings::WEB_SEARCH_API_KEYS_DEEPSEEK),
-        crate::settings::secret_revision(context, &crate::settings::WEB_SEARCH_API_KEYS_TAVILY),
+        rev_legacy,
+        rev_deepseek,
+        rev_tavily,
     ]).to_string();
     let cache = CACHE.get_or_init(|| Mutex::new((Vec::new(), HashMap::new())));
     if let Some((at, value)) = cache.lock().ok().and_then(|c| c.1.get(&cache_key).cloned()) {
@@ -1049,7 +1224,6 @@ fn web_search_with_budget_and_clock(
         _ => config.provider_order.iter().map(String::as_str).collect(),
     };
     let single = sequence.len() == 1;
-    let call_deadline = clock.now() + call_budget;
     let mut prior_failures: Vec<(&'static str, String)> = Vec::new();
     let mut succeeded: Option<Value> = None;
     for (idx, provider_id) in sequence.iter().enumerate() {
@@ -1068,9 +1242,9 @@ fn web_search_with_budget_and_clock(
             "fallback"
         };
         let attempt = match *provider_id {
-            "deepseek" => deepseek_search(q, &config, context, net, call_deadline, clock),
-            "tavily" => tavily_search(q, &config, context, net, call_deadline, clock),
-            "bing" => bing_search(q, &config, net, call_deadline, clock).map_err(|bing_error| {
+            "deepseek" => deepseek_search(q, &config, context, &secrets, resolver, transfer, call_deadline, clock),
+            "tavily" => tavily_search(q, &config, context, &secrets, resolver, transfer, call_deadline, clock),
+            "bing" => bing_search(q, &config, resolver, transfer, call_deadline, clock).map_err(|bing_error| {
                 if prior_failures.is_empty() {
                     eprintln!("aux search: bing failed: {bing_error}");
                     SearchError::new("BING_ERROR", "Bing 搜索失败")
@@ -1769,6 +1943,7 @@ mod tests {
                 "tvly-b-two-2222".to_string(),
                 "tvly-b-three-3333".to_string(),
             ],
+            provider_revision(&context, "tavily"),
             Instant::now() + Duration::from_millis(40),
             &aux_fetch::SystemClock,
             |_, _| {
@@ -1915,6 +2090,154 @@ mod tests {
             })
             .unwrap(),
             ["sk-env-valid-1111"]
+        );
+    }
+
+    #[test]
+    fn m4_singleton_endpoint_mismatch_prevents_literal_and_env_fallthrough_without_pool() {
+        let (_root, context) = m4_fixture("singleton-mismatch-no-literal");
+        // Store ONLY the singleton WEB_SEARCH_API_KEY at endpoint A (default DeepSeek URL);
+        // WEB_SEARCH_API_KEYS_DEEPSEEK multi-key pool remains unset.
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_API_KEY.key,
+            &json!("sk-singleton-bound-a-1111"),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+
+        // 1) At matching endpoint A, fake transfer runs using the stored singleton key.
+        let seen_keys = std::cell::RefCell::new(Vec::new());
+        let ok_transfer: &TransferFn<'_> = &|req, on_head, on_body| {
+            let x_key = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-api-key"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            seen_keys.borrow_mut().push((req.url.to_string(), x_key));
+            let head = crate::aux_fetch::Head { status: 200, location: None };
+            let _ = on_head(&head);
+            let body = json!({
+                "content": [{
+                    "type": "web_search_tool_result",
+                    "content": [{"type": "web_search_result", "title": "Singleton A", "url": "https://ds.example.org/a"}]
+                }]
+            })
+            .to_string();
+            let _ = on_body(body.as_bytes());
+            Ok((head, true))
+        };
+        let net_a = Network {
+            resolver: &m4_public_dns,
+            transfer: ok_transfer,
+        };
+        let cfg_a = json!({
+            "webSearch": {
+                "provider": "deepseek",
+                "apiKey": "sk-raw-config-literal-9999"
+            }
+        });
+        let res_a = web_search("singleton match A", &cfg_a, &context, &net_a).unwrap();
+        assert_eq!(res_a["results"][0]["title"], "Singleton A");
+        assert_eq!(
+            seen_keys.borrow().as_slice(),
+            [(
+                "https://api.deepseek.com/anthropic/v1/messages".to_string(),
+                "sk-singleton-bound-a-1111".to_string()
+            )]
+        );
+
+        // 2) At rebound endpoint B with a raw config literal AND env key, bound singleton at A
+        //    must fail closed and NEVER call fake transfer or fall through to literal/env.
+        let transfer_calls = std::cell::Cell::new(0usize);
+        let never_transfer: &TransferFn<'_> = &|_, _, _| {
+            transfer_calls.set(transfer_calls.get() + 1);
+            unreachable!("singleton endpoint mismatch must refuse before HTTP transfer")
+        };
+        let net_b = Network {
+            resolver: &m4_public_dns,
+            transfer: never_transfer,
+        };
+        let cfg_b = json!({
+            "webSearch": {
+                "provider": "deepseek",
+                "baseURL": "https://search.example.test/v1",
+                "apiKey": "sk-raw-config-literal-9999"
+            }
+        });
+        let err = web_search("singleton mismatch B", &cfg_b, &context, &net_b).unwrap_err();
+        assert_eq!(err, "没有可用的主搜索 API key");
+        assert_eq!(transfer_calls.get(), 0);
+
+        let rebound_cfg = load_search_config(&cfg_b);
+        let keys_b = resolve_deepseek_keys(
+            &context,
+            &rebound_cfg,
+            "https://search.example.test/v1",
+            |_| Some("sk-env-secret-1111".to_string()),
+        )
+        .unwrap();
+        assert!(
+            keys_b.is_empty(),
+            "expected no keys on singleton endpoint mismatch: {keys_b:?}"
+        );
+
+        // 3) Resetting the stored singleton restores unbound legacy literal and explicit env fallback.
+        crate::settings::reset(
+            &context,
+            crate::settings::WEB_SEARCH_API_KEY.key,
+            "administrator",
+        )
+        .unwrap();
+        let legacy_seen = std::cell::RefCell::new(Vec::new());
+        let legacy_transfer: &TransferFn<'_> = &|req, on_head, on_body| {
+            let x_key = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-api-key"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            legacy_seen.borrow_mut().push((req.url.to_string(), x_key));
+            let head = crate::aux_fetch::Head { status: 200, location: None };
+            let _ = on_head(&head);
+            let body = json!({
+                "content": [{
+                    "type": "web_search_tool_result",
+                    "content": [{"type": "web_search_result", "title": "Unbound Literal", "url": "https://ds.example.org/lit"}]
+                }]
+            })
+            .to_string();
+            let _ = on_body(body.as_bytes());
+            Ok((head, true))
+        };
+        let net_legacy = Network {
+            resolver: &m4_public_dns,
+            transfer: legacy_transfer,
+        };
+        let res_lit = web_search("unbound literal B", &cfg_b, &context, &net_legacy).unwrap();
+        assert_eq!(res_lit["results"][0]["title"], "Unbound Literal");
+        assert_eq!(
+            legacy_seen.borrow().as_slice(),
+            [(
+                "https://search.example.test/v1/messages".to_string(),
+                "sk-raw-config-literal-9999".to_string()
+            )]
+        );
+        let env_cfg = load_search_config(&json!({
+            "webSearch": {
+                "baseURL": "https://search.example.test/v1",
+                "apiKeyEnv": "HER_TEST_SINGLETON_RESET_ENV"
+            }
+        }));
+        assert_eq!(
+            resolve_deepseek_keys(&context, &env_cfg, "https://search.example.test/v1", |name| {
+                assert_eq!(name, "HER_TEST_SINGLETON_RESET_ENV");
+                Some("sk-env-after-reset-1111".to_string())
+            })
+            .unwrap(),
+            ["sk-env-after-reset-1111"]
         );
     }
 
@@ -2203,7 +2526,8 @@ mod tests {
             bing_search(
                 "bing zero direct",
                 &bing_only,
-                &net_never,
+                &crate::guarded_fetch::FnResolver(|host: &str, _| m4_public_dns(host)),
+                never_transfer,
                 Instant::now(),
                 &aux_fetch::SystemClock
             )
@@ -2423,19 +2747,18 @@ mod tests {
             let _ = on_body(body.as_bytes());
             Ok((head, true))
         };
-        let ds_net = Network {
-            resolver: &|host| {
-                clock3.advance(Duration::from_millis(200));
-                m4_public_dns(host)
-            },
-            transfer: ds_transfer,
-        };
+        let ds_resolver = crate::guarded_fetch::FnResolver(|host: &str, _| {
+            clock3.advance(Duration::from_millis(200));
+            m4_public_dns(host)
+        });
         let deadline3 = clock3.now() + Duration::from_millis(1000);
         let ok = deepseek_search_with_env(
             "setup partial",
             &ds_cfg,
             &context3,
-            &ds_net,
+            &SearchSecretsSnapshot::absent(),
+            &ds_resolver,
+            ds_transfer,
             deadline3,
             &clock3,
             |_| {
@@ -2450,18 +2773,16 @@ mod tests {
         // If credential setup consumes the entire deadline, neither DNS nor transfer runs.
         let clock4 = DeterministicClock::new();
         let deadline4 = clock4.now() + Duration::from_millis(500);
-        let never_dns = |_host: &str| -> Result<Vec<IpAddr>, String> {
+        let never_dns = crate::guarded_fetch::FnResolver(|_host: &str, _| -> Result<Vec<IpAddr>, String> {
             panic!("DNS must not run once setup expires the deadline");
-        };
-        let never_net = Network {
-            resolver: &never_dns,
-            transfer: never_transfer,
-        };
+        });
         let setup_timeout = deepseek_search_with_env(
             "setup expired",
             &ds_cfg,
             &context3,
-            &never_net,
+            &SearchSecretsSnapshot::absent(),
+            &never_dns,
+            never_transfer,
             deadline4,
             &clock4,
             |_| {
@@ -2512,5 +2833,453 @@ mod tests {
         .unwrap_err();
         assert_eq!(bing_err, "Bing 搜索失败");
         assert_eq!(bing_transfers.borrow().len(), 1);
+    }
+
+    #[test]
+    fn m4_call_deadline_starts_before_revision_reads_and_bounds_dns_for_all_providers_and_redirects() {
+        let (_root, context) = m4_fixture("deadline-before-rev-and-dns");
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_API_KEYS_TAVILY.key,
+            &json!(["tvly-rev-dns-1111"]),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_API_KEYS_DEEPSEEK.key,
+            &json!(["sk-rev-dns-1111"]),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_PROVIDER_ORDER.key,
+            &json!(["tavily", "deepseek", "bing"]),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        let search_cfg = load_search_config(&context.load_config().unwrap());
+
+        // 1) Revision/cache setup consuming 250ms of a 2000ms budget shrinks DNS wait AND transfer
+        //    budget across Tavily -> DeepSeek -> Bing RSS -> Bing RSS redirect -> Bing HTML -> Bing HTML redirect.
+        let clock = DeterministicClock::new();
+        let dns_waits = std::cell::RefCell::new(Vec::new());
+        let xfer_budgets = std::cell::RefCell::new(Vec::new());
+        let resolver = crate::aux_fetch::FnBoundedResolver(|host: &str, _port: u16, max_wait: Duration| {
+            dns_waits.borrow_mut().push((host.to_string(), max_wait));
+            clock.advance(Duration::from_millis(100));
+            m4_public_dns(host)
+        });
+        let transfer: &TransferFn<'_> = &|req, on_head, on_body| {
+            let url = req.url.to_string();
+            xfer_budgets.borrow_mut().push((url.clone(), req.budget));
+            clock.advance(Duration::from_millis(150));
+            if url.contains("tavily") {
+                let head = crate::aux_fetch::Head { status: 429, location: None };
+                let _ = on_head(&head);
+                let _ = on_body(br#"{"detail":"rate limited"}"#);
+                return Ok((head, true));
+            }
+            if url.contains("deepseek") {
+                let head = crate::aux_fetch::Head { status: 503, location: None };
+                let _ = on_head(&head);
+                let _ = on_body(br#"{"error":{"message":"unavailable"}}"#);
+                return Ok((head, true));
+            }
+            if url.contains("format=rss") {
+                let head = crate::aux_fetch::Head {
+                    status: 302,
+                    location: Some("https://cn.bing.com/search?q=rss+hop+1".to_string()),
+                };
+                let _ = on_head(&head);
+                return Ok((head, false));
+            }
+            if url.contains("rss+hop+1") {
+                let head = crate::aux_fetch::Head { status: 200, location: None };
+                let _ = on_head(&head);
+                let _ = on_body(b"<rss><channel></channel></rss>");
+                return Ok((head, true));
+            }
+            if url.contains("html+hop+1") {
+                let head = crate::aux_fetch::Head { status: 200, location: None };
+                let _ = on_head(&head);
+                let html = r#"<ul><li class="b_algo"><h2><a href="https://example.org/final-hit">Final Hit</a></h2><p>Done</p></li></ul>"#;
+                let _ = on_body(html.as_bytes());
+                return Ok((head, true));
+            }
+            let head = crate::aux_fetch::Head {
+                status: 302,
+                location: Some("https://cn.bing.com/search?q=html+hop+1".to_string()),
+            };
+            let _ = on_head(&head);
+            Ok((head, false))
+        };
+        let deadline = clock.now() + Duration::from_millis(2000);
+        let res = web_search_with_deadline_inner(
+            "bounded dns chain",
+            search_cfg.clone(),
+            &context,
+            &resolver,
+            transfer,
+            deadline,
+            &clock,
+            |ctx, dl, clk| {
+                clock.advance(Duration::from_millis(250));
+                read_search_secrets_snapshot(ctx, dl, clk)
+            },
+        )
+        .unwrap();
+        assert_eq!(res["provider"], "bing");
+        assert_eq!(res["results"][0]["url"], "https://example.org/final-hit");
+        // Budget timeline:
+        // start 2000 -> rev -250 = 1750
+        // Tavily DNS: 1750 (-100) -> Tavily xfer: 1650 (-150) = 1500
+        // DeepSeek DNS: 1500 (-100) -> DeepSeek xfer: 1400 (-150) = 1250
+        // Bing RSS hop 0 DNS: 1250 (-100) -> xfer: 1150 (-150) = 1000
+        // Bing RSS hop 1 DNS: 1000 (-100) -> xfer: 900 (-150) = 750
+        // Bing HTML hop 0 DNS: 750 (-100) -> xfer: 650 (-150) = 500
+        // Bing HTML hop 1 DNS: 500 (-100) -> xfer: 400
+        assert_eq!(
+            dns_waits.borrow().as_slice(),
+            [
+                ("api.tavily.com".to_string(), Duration::from_millis(1750)),
+                ("api.deepseek.com".to_string(), Duration::from_millis(1500)),
+                ("cn.bing.com".to_string(), Duration::from_millis(1250)),
+                ("cn.bing.com".to_string(), Duration::from_millis(1000)),
+                ("cn.bing.com".to_string(), Duration::from_millis(750)),
+                ("cn.bing.com".to_string(), Duration::from_millis(500)),
+            ]
+        );
+        assert_eq!(
+            xfer_budgets.borrow().iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            [
+                Duration::from_millis(1650),
+                Duration::from_millis(1400),
+                Duration::from_millis(1150),
+                Duration::from_millis(900),
+                Duration::from_millis(650),
+                Duration::from_millis(400),
+            ]
+        );
+
+        // 2) If config revision reading itself exhausts the call deadline, neither DNS nor transfer runs.
+        let clock_rev = DeterministicClock::new();
+        let never_dns = crate::aux_fetch::FnBoundedResolver(
+            |_: &str, _: u16, _: Duration| -> Result<Vec<IpAddr>, String> {
+                panic!("DNS must not run once revision read expires call deadline")
+            },
+        );
+        let never_transfer: &TransferFn<'_> = &|_, _, _| {
+            panic!("transfer must not run once revision read expires call deadline")
+        };
+        let rev_deadline = clock_rev.now() + Duration::from_millis(300);
+        let rev_err = web_search_with_deadline_inner(
+            "rev exhaust",
+            search_cfg.clone(),
+            &context,
+            &never_dns,
+            never_transfer,
+            rev_deadline,
+            &clock_rev,
+            |ctx, dl, clk| {
+                clock_rev.advance(Duration::from_millis(300));
+                read_search_secrets_snapshot(ctx, dl, clk)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(rev_err, "搜索请求超时");
+
+        // 3) Late resolver on DeepSeek (returns Ok(ip) after advancing clock past deadline) never starts transfer.
+        let ds_only = load_search_config(&json!({"webSearch": {"provider": "deepseek"}}));
+        let clock_ds = DeterministicClock::new();
+        let ds_late_dns = crate::aux_fetch::FnBoundedResolver(|host: &str, _, max_wait: Duration| {
+            assert_eq!(max_wait, Duration::from_millis(400));
+            clock_ds.advance(Duration::from_millis(400));
+            m4_public_dns(host)
+        });
+        let ds_err = web_search_with_deadline_inner(
+            "ds late resolver",
+            ds_only,
+            &context,
+            &ds_late_dns,
+            never_transfer,
+            clock_ds.now() + Duration::from_millis(400),
+            &clock_ds,
+            read_search_secrets_snapshot,
+        )
+        .unwrap_err();
+        assert_eq!(ds_err, "主搜索暂时不可用");
+
+        // 4) Late resolver on Bing HTML redirect hop 1 never starts redirect transfer.
+        let bing_only = load_search_config(&json!({"webSearch": {"provider": "bing"}}));
+        let clock_bing = DeterministicClock::new();
+        let bing_dns_step = std::cell::Cell::new(0usize);
+        let bing_late_redir_dns =
+            crate::aux_fetch::FnBoundedResolver(|host: &str, _, max_wait: Duration| {
+                let step = bing_dns_step.get();
+                bing_dns_step.set(step + 1);
+                match step {
+                    0 => {
+                        assert_eq!(max_wait, Duration::from_millis(900));
+                        clock_bing.advance(Duration::from_millis(100));
+                    }
+                    1 => {
+                        assert_eq!(max_wait, Duration::from_millis(650));
+                        clock_bing.advance(Duration::from_millis(100));
+                    }
+                    2 => {
+                        assert_eq!(max_wait, Duration::from_millis(400));
+                        clock_bing.advance(Duration::from_millis(400));
+                    }
+                    _ => panic!("unexpected extra DNS hop {step}"),
+                }
+                m4_public_dns(host)
+            });
+        let bing_seen = std::cell::RefCell::new(Vec::new());
+        let bing_redir_xfer: &TransferFn<'_> = &|req, on_head, on_body| {
+            let url = req.url.to_string();
+            bing_seen.borrow_mut().push(url.clone());
+            clock_bing.advance(Duration::from_millis(150));
+            if url.contains("format=rss") {
+                let head = crate::aux_fetch::Head { status: 200, location: None };
+                let _ = on_head(&head);
+                let _ = on_body(b"<rss><channel></channel></rss>");
+                return Ok((head, true));
+            }
+            if url.contains("should+not+run") {
+                panic!("redirect transfer must not start after late resolver expires deadline");
+            }
+            let head = crate::aux_fetch::Head {
+                status: 302,
+                location: Some("https://cn.bing.com/search?q=should+not+run".to_string()),
+            };
+            let _ = on_head(&head);
+            Ok((head, false))
+        };
+        let bing_err = web_search_with_deadline_inner(
+            "bing html late redirect resolver",
+            bing_only,
+            &context,
+            &bing_late_redir_dns,
+            bing_redir_xfer,
+            clock_bing.now() + Duration::from_millis(900),
+            &clock_bing,
+            read_search_secrets_snapshot,
+        )
+        .unwrap_err();
+        assert_eq!(bing_err, "Bing 搜索失败");
+        assert_eq!(bing_seen.borrow().len(), 2, "expected RSS + HTML hop 0 only: {:?}", bing_seen.borrow());
+    }
+
+    #[test]
+    fn m4_sqlite_contention_shares_single_call_deadline_and_one_snapshot() {
+        let (root, context) = m4_fixture("sqlite-contention");
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_API_KEYS_TAVILY.key,
+            &json!(["tvly-contention-key-1111"]),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_API_KEYS_DEEPSEEK.key,
+            &json!(["sk-contention-ds-2222"]),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        crate::settings::apply(
+            &context,
+            crate::settings::WEB_SEARCH_PROVIDER_ORDER.key,
+            &json!(["tavily", "deepseek", "bing"]),
+            "administrator",
+            "console",
+        )
+        .unwrap();
+        let search_cfg = load_search_config(&context.load_config().unwrap());
+
+        // 1) Contention exhausting a short call budget fails closed as timeout well below 5s/15s
+        //    and never invokes DNS, HTTP transfer, or Bing fallback.
+        let shm = root.0.join("data/settings.db-shm");
+        let wal = root.0.join("data/settings.db-wal");
+        let _ = std::fs::remove_file(&shm);
+        std::fs::write(&wal, vec![0u8; 4096]).unwrap();
+
+        let dns_calls = std::cell::Cell::new(0usize);
+        let xfer_calls = std::cell::Cell::new(0usize);
+        let never_dns = |_: &str| -> Result<Vec<IpAddr>, String> {
+            dns_calls.set(dns_calls.get() + 1);
+            panic!("DNS must not run when SQLite contention exhausts search deadline")
+        };
+        let never_xfer: &TransferFn<'_> = &|_, _, _| {
+            xfer_calls.set(xfer_calls.get() + 1);
+            panic!("transfer must not run when SQLite contention exhausts search deadline")
+        };
+        let net_never = Network {
+            resolver: &never_dns,
+            transfer: never_xfer,
+        };
+        let started = Instant::now();
+        let err = web_search_with_budget(
+            "contention expiry",
+            search_cfg.clone(),
+            &context,
+            &net_never,
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_file(&wal);
+        assert_eq!(err, "搜索请求超时");
+        assert_eq!(dns_calls.get(), 0);
+        assert_eq!(xfer_calls.get(), 0);
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "contended search exceeded bounded deadline: {elapsed:?}"
+        );
+
+        // 2) Real SQLITE_BUSY exclusive lock contention that clears before the budget ends:
+        //    completes within the remaining budget, masks secrets, and enforces endpoint matching.
+        let db_path = root.0.join("data/settings.db");
+        let lock_conn = rusqlite::Connection::open(&db_path).unwrap();
+        lock_conn
+            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE settings SET revision = revision WHERE key = 'nonexistent';")
+            .unwrap();
+        let seen_budgets = std::cell::RefCell::new(Vec::new());
+        let ok_xfer: &TransferFn<'_> = &|req, on_head, on_body| {
+            seen_budgets.borrow_mut().push(req.budget);
+            let head = crate::aux_fetch::Head { status: 200, location: None };
+            let _ = on_head(&head);
+            let body = json!({
+                "results": [{
+                    "title": "Contended OK tvly-contention-key-1111",
+                    "url": "https://example.org/contended"
+                }]
+            })
+            .to_string();
+            let _ = on_body(body.as_bytes());
+            Ok((head, true))
+        };
+        let net_ok = Network {
+            resolver: &m4_public_dns,
+            transfer: ok_xfer,
+        };
+        let ok = std::thread::scope(|scope| {
+            let releaser = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = lock_conn.execute_batch("ROLLBACK; PRAGMA locking_mode=NORMAL; SELECT count(*) FROM settings;");
+                drop(lock_conn);
+            });
+            let res = web_search_with_budget(
+                "contention recovers",
+                search_cfg.clone(),
+                &context,
+                &net_ok,
+                Duration::from_millis(1500),
+            );
+            releaser.join().unwrap();
+            res
+        })
+        .unwrap();
+        assert_eq!(ok["results"][0]["title"], "Contended OK [REDACTED]");
+        assert_eq!(seen_budgets.borrow().len(), 1);
+        assert!(
+            seen_budgets.borrow()[0] <= Duration::from_millis(1450),
+            "remaining transfer budget did not deduct SQLite lock wait: {:?}",
+            seen_budgets.borrow()
+        );
+
+        // Endpoint mismatch still fails closed after snapshot migration.
+        let mismatch_cfg = load_search_config(&json!({
+            "webSearch": {
+                "provider": "deepseek",
+                "baseURL": "https://mismatch.example.test/v1",
+                "apiKey": "sk-literal-must-not-bypass"
+            }
+        }));
+        let mismatch_err = web_search_with_budget(
+            "endpoint mismatch",
+            mismatch_cfg,
+            &context,
+            &net_never,
+            Duration::from_millis(1000),
+        )
+        .unwrap_err();
+        assert_eq!(mismatch_err, "没有可用的主搜索 API key");
+
+        // 3) Multi-provider fallback (Tavily 429 -> DeepSeek 503 -> Bing 200) reads SQLite once
+        //    via a single consistent snapshot, carries the remaining deadline across all hops,
+        //    and records cooldown under that snapshot's revision.
+        let clock = DeterministicClock::new();
+        let snapshot_reads = std::cell::Cell::new(0usize);
+        let dns_waits = std::cell::RefCell::new(Vec::new());
+        let bounded_dns = crate::aux_fetch::FnBoundedResolver(|host: &str, _port: u16, max_wait: Duration| {
+            dns_waits.borrow_mut().push((host.to_string(), max_wait));
+            clock.advance(Duration::from_millis(100));
+            m4_public_dns(host)
+        });
+        let multi_xfer: &TransferFn<'_> = &|req, on_head, on_body| {
+            let url = req.url.to_string();
+            clock.advance(Duration::from_millis(150));
+            if url.contains("tavily") {
+                let head = crate::aux_fetch::Head { status: 429, location: None };
+                let _ = on_head(&head);
+                let _ = on_body(br#"{"detail":"rate limited tvly-contention-key-1111"}"#);
+                return Ok((head, true));
+            }
+            if url.contains("deepseek") {
+                let head = crate::aux_fetch::Head { status: 503, location: None };
+                let _ = on_head(&head);
+                let _ = on_body(br#"{"error":{"message":"unavailable sk-contention-ds-2222"}}"#);
+                return Ok((head, true));
+            }
+            let head = crate::aux_fetch::Head { status: 200, location: None };
+            let _ = on_head(&head);
+            let _ = on_body(
+                br#"<rss><channel><item><title>Fallback Bing</title><link>https://example.org/b</link></item></channel></rss>"#,
+            );
+            Ok((head, true))
+        };
+        let multi = web_search_with_deadline_inner(
+            "single snapshot multi provider",
+            search_cfg,
+            &context,
+            &bounded_dns,
+            multi_xfer,
+            clock.now() + Duration::from_millis(2000),
+            &clock,
+            |ctx, dl, clk| {
+                snapshot_reads.set(snapshot_reads.get() + 1);
+                clock.advance(Duration::from_millis(200));
+                read_search_secrets_snapshot(ctx, dl, clk)
+            },
+        )
+        .unwrap();
+        assert_eq!(multi["provider"], "bing");
+        assert_eq!(snapshot_reads.get(), 1, "expected exactly one SQLite snapshot per search call");
+        assert_eq!(
+            dns_waits.borrow().as_slice(),
+            [
+                ("api.tavily.com".to_string(), Duration::from_millis(1800)),
+                ("api.deepseek.com".to_string(), Duration::from_millis(1550)),
+                ("cn.bing.com".to_string(), Duration::from_millis(1300)),
+            ]
+        );
+        // Tavily 429 cooldown was recorded against the snapshot's revision.
+        let net_cooldown = Network {
+            resolver: &m4_public_dns,
+            transfer: never_xfer,
+        };
+        let tavily_only = json!({"webSearch": {"provider": "tavily"}});
+        assert_eq!(
+            web_search("cooldown check", &tavily_only, &context, &net_cooldown).unwrap_err(),
+            "主搜索凭据均在冷却中"
+        );
     }
 }

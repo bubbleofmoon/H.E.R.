@@ -400,13 +400,13 @@ pub(crate) fn restore_gate(context: &RuntimeContext) -> Result<std::fs::File, St
 /// transitions up to `WAL_SWITCH_WAIT`; genuine hard-link, containment, leftover-journal, or non-database refusals
 /// fail at once.
 pub(crate) fn backup_source(context: &RuntimeContext) -> Result<Option<Connection>, String> {
-    retry_until(std::time::Instant::now() + WAL_SWITCH_WAIT, || {
-        backup_source_attempt(context)
-    })
+    let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
+    retry_until(deadline, || backup_source_attempt(context, deadline))
 }
 
 fn backup_source_attempt(
     context: &RuntimeContext,
+    deadline: std::time::Instant,
 ) -> Result<Option<Connection>, InspectError> {
     let path = resolve_store_db_checked(context)?;
     let [wal_len, shm_len, _journal_len] = check_sidecars(context)?;
@@ -430,8 +430,7 @@ fn backup_source_attempt(
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(InspectError::from_sqlite)?;
     if len > 0 {
-        conn.execute_batch(&format!("PRAGMA busy_timeout={READ_BUSY_TIMEOUT_MS};"))
-            .map_err(InspectError::from_sqlite)?;
+        set_bounded_read_busy_timeout(&conn, deadline)?;
         let _ = schema_version_checked(&conn)?;
     }
     Ok(Some(conn))
@@ -522,13 +521,20 @@ fn retry_until<T>(
     deadline: std::time::Instant,
     mut attempt: impl FnMut() -> Result<T, InspectError>,
 ) -> Result<T, String> {
+    if std::time::Instant::now() >= deadline {
+        return Err(STORAGE_ERROR.to_string());
+    }
     loop {
         match attempt() {
             Ok(value) => return Ok(value),
-            Err(InspectError::Retry(_)) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            Err(InspectError::Retry(error)) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
             }
-            Err(error) => return Err(error.into_message()),
+            Err(InspectError::Fatal(error)) => return Err(error),
         }
     }
 }
@@ -720,13 +726,32 @@ fn inspect_at(
 ) -> Result<Inspection, String> {
     retry_until(deadline, || {
         let path = resolve_store_db_checked(context)?;
-        inspect_attempt(context, &path)
+        inspect_attempt(context, &path, deadline)
     })
+}
+
+fn bounded_read_busy_timeout_ms(deadline: std::time::Instant) -> Result<u64, InspectError> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(InspectError::Retry(STORAGE_ERROR.to_string()));
+    }
+    let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    Ok(remaining_ms.min(READ_BUSY_TIMEOUT_MS))
+}
+
+fn set_bounded_read_busy_timeout(
+    conn: &Connection,
+    deadline: std::time::Instant,
+) -> Result<(), InspectError> {
+    let busy_ms = bounded_read_busy_timeout_ms(deadline)?;
+    conn.execute_batch(&format!("PRAGMA busy_timeout={busy_ms};"))
+        .map_err(InspectError::from_sqlite)
 }
 
 fn inspect_attempt(
     context: &RuntimeContext,
     path: &std::path::Path,
+    deadline: std::time::Instant,
 ) -> Result<Inspection, InspectError> {
     // SQLite opens, truncates or removes the sidecars even when it creates the database.
     let [wal_len, shm_len, journal_len] = check_sidecars(context)?;
@@ -770,10 +795,10 @@ fn inspect_attempt(
     .map_err(InspectError::from_sqlite)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(InspectError::from_sqlite)?;
-    // Keep the per-attempt SQLite busy wait short so `retry_until` can drop a stale connection,
-    // re-inspect transitioning `-wal`/`-shm` sidecars, and reopen within `WAL_SWITCH_WAIT`.
-    conn.execute_batch(&format!("PRAGMA busy_timeout={READ_BUSY_TIMEOUT_MS};"))
-        .map_err(InspectError::from_sqlite)?;
+    // Keep the per-attempt SQLite busy wait short and never past the caller's deadline so
+    // `retry_until` can drop a stale connection, re-inspect transitioning `-wal`/`-shm` sidecars,
+    // and reopen within the shared budget.
+    set_bounded_read_busy_timeout(&conn, deadline)?;
     // A journal is hot when no connection holds the store's write lock: a leftover
     // (`SQLITE_READONLY_ROLLBACK`), which this read-only connection refuses to play back. A live
     // writer's journal is retried across `WAL_SWITCH_WAIT`.
@@ -794,19 +819,40 @@ fn read_snapshot_tx<T>(
     Ok(value)
 }
 
-pub(crate) fn read_store<T>(
+pub(crate) fn read_store_until<T>(
     context: &RuntimeContext,
+    deadline: std::time::Instant,
     mut read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
 ) -> Result<T, String> {
-    let deadline = std::time::Instant::now() + WAL_SWITCH_WAIT;
     retry_until(deadline, || {
         let path = resolve_store_db_checked(context)?;
-        let conn = match inspect_attempt(context, &path)? {
+        let conn = match inspect_attempt(context, &path, deadline)? {
             Inspection::Missing | Inspection::Fresh => None,
             Inspection::Ready(conn) => Some(conn),
         };
+        if let Some(conn) = conn.as_ref() {
+            set_bounded_read_busy_timeout(conn, deadline)?;
+        }
         read(conn.as_ref())
     })
+}
+
+pub(crate) fn read_store_snapshot_until<T>(
+    context: &RuntimeContext,
+    deadline: std::time::Instant,
+    mut read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
+) -> Result<T, String> {
+    read_store_until(context, deadline, |conn| match conn {
+        None => read(None),
+        Some(conn) => read_snapshot_tx(conn, |tx| read(Some(tx))),
+    })
+}
+
+pub(crate) fn read_store<T>(
+    context: &RuntimeContext,
+    read: impl FnMut(Option<&Connection>) -> Result<T, InspectError>,
+) -> Result<T, String> {
+    read_store_until(context, std::time::Instant::now() + WAL_SWITCH_WAIT, read)
 }
 
 /// The schema version in a SQLite file's header (bytes 60-63); a file without the SQLite magic is refused.
@@ -904,6 +950,30 @@ fn is_pool_secret(setting: &Setting) -> bool {
         || setting.key == WEB_SEARCH_API_KEYS_TAVILY.key
 }
 
+fn decode_secret_row(
+    setting: &Setting,
+    text: &str,
+) -> Result<Option<(String, Vec<String>)>, InspectError> {
+    if text == "null" {
+        return Ok(None);
+    }
+    if is_pool_secret(setting) {
+        let (endpoint, credentials): (String, Vec<String>) = serde_json::from_str(text)
+            .map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
+        if endpoint.is_empty() || setting.normalize(&json!(credentials)).is_none() {
+            return Err(InspectError::Fatal(STORAGE_ERROR.to_string()));
+        }
+        Ok(Some((endpoint, credentials)))
+    } else {
+        let (endpoint, credential): (String, String) = serde_json::from_str(text)
+            .map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
+        if endpoint.is_empty() || setting.normalize(&json!(credential)).is_none() {
+            return Err(InspectError::Fatal(STORAGE_ERROR.to_string()));
+        }
+        Ok(Some((endpoint, vec![credential])))
+    }
+}
+
 fn secret_row_checked(
     conn: &Connection,
     setting: &Setting,
@@ -912,24 +982,20 @@ fn secret_row_checked(
     else {
         return Ok(None);
     };
-    if text == "null" {
+    decode_secret_row(setting, &text)
+}
+
+pub(crate) fn secret_row_with_revision_checked(
+    conn: &Connection,
+    setting: &Setting,
+) -> Result<Option<(i64, Result<Option<(String, Vec<String>)>, String>)>, InspectError> {
+    let Some((text, revision)) =
+        stored_row_sqlite(conn, setting.key).map_err(InspectError::from_sqlite)?
+    else {
         return Ok(None);
-    }
-    if is_pool_secret(setting) {
-        let (endpoint, credentials): (String, Vec<String>) = serde_json::from_str(&text)
-            .map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
-        if endpoint.is_empty() || setting.normalize(&json!(credentials)).is_none() {
-            return Err(InspectError::Fatal(STORAGE_ERROR.to_string()));
-        }
-        Ok(Some((endpoint, credentials)))
-    } else {
-        let (endpoint, credential): (String, String) = serde_json::from_str(&text)
-            .map_err(|_| InspectError::Fatal(STORAGE_ERROR.to_string()))?;
-        if endpoint.is_empty() || setting.normalize(&json!(credential)).is_none() {
-            return Err(InspectError::Fatal(STORAGE_ERROR.to_string()));
-        }
-        Ok(Some((endpoint, vec![credential])))
-    }
+    };
+    let decoded = decode_secret_row(setting, &text).map_err(InspectError::into_message);
+    Ok(Some((revision, decoded)))
 }
 
 fn secrets_in_checked(
@@ -950,6 +1016,7 @@ fn secrets_in(conn: &Connection) -> Result<Vec<(&'static str, String, String)>, 
     secrets_in_checked(conn).map_err(InspectError::into_message)
 }
 
+#[cfg(test)]
 pub(crate) fn secret_values(
     context: &RuntimeContext,
     setting: &Setting,
@@ -981,6 +1048,7 @@ pub(crate) fn secret_values(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn secret_value(
     context: &RuntimeContext,
     setting: &Setting,
@@ -1655,17 +1723,6 @@ pub(crate) fn has_stored_setting(conn: &Connection, key: &str) -> Result<bool, (
     .map_err(|_| (503, STORAGE_ERROR.to_string()))
 }
 
-/// The settings row revision partitions the per-process search cache after a credential change.
-pub(crate) fn secret_revision(context: &RuntimeContext, setting: &Setting) -> Option<i64> {
-    read_store(context, |conn| {
-        let Some(conn) = conn else { return Ok(None) };
-        stored_row_sqlite(conn, setting.key).map_err(InspectError::from_sqlite)
-    })
-    .ok()
-    .flatten()
-    .map(|(_, revision)| revision)
-}
-
 pub(crate) fn stored_secrets(context: &RuntimeContext) -> Result<Vec<String>, String> {
     let mut secrets: Vec<_> = read_secrets(context)?
         .into_iter()
@@ -1798,7 +1855,7 @@ fn report_refused_text(key: &'static str) {
 
 /// How long a writer waits for the store gate and for other connections to let go while it switches a new store to
 /// WAL (the same as `busy_timeout`).
-const WAL_SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const WAL_SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Per-attempt busy wait for read-only inspection and backup connections inside `retry_until`, so
 /// a single busy wait cannot consume the full `WAL_SWITCH_WAIT` budget before sidecars are re-checked.
 const READ_BUSY_TIMEOUT_MS: u64 = 100;

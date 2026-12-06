@@ -7,13 +7,16 @@ use serde_json::{json, Value};
 use url::Url;
 
 pub(crate) use crate::guarded_fetch::{
-    Clock, Flow, Head, SystemClock, TransferError, TransferRequest as Transfer,
+    Clock, DnsResolver, Flow, Head, SystemClock, SystemDnsResolver, TransferError,
+    TransferRequest as Transfer, resolve_public_addresses_within,
 };
+#[cfg(test)]
+pub(crate) use crate::guarded_fetch::FnBoundedResolver;
 use crate::guarded_fetch::{
     BudgetMode, FnResolver, FnTransfer, TextFetchOptions,
     fetch_text_with as guarded_fetch_text_with,
     fetch_text_with_clock as guarded_fetch_text_with_clock,
-    post_json_with_deadline as guarded_post_json_with_deadline, resolve_public_addresses_with,
+    post_json_with_deadline as guarded_post_json_with_deadline,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -27,14 +30,6 @@ pub(crate) type Resolver<'a> = dyn Fn(&str) -> Result<Vec<IpAddr>, String> + 'a;
 
 pub(crate) fn system_resolver(host: &str) -> Result<Vec<IpAddr>, String> {
     crate::guarded_fetch::system_resolve(host, 0)
-}
-
-pub(crate) fn resolve_safe_addresses_with(
-    hostname: &str,
-    resolver: &Resolver,
-) -> Result<Vec<IpAddr>, String> {
-    let adapter = FnResolver(|host: &str, _port: u16| resolver(host));
-    resolve_public_addresses_with(hostname, 0, &adapter)
 }
 
 /// The seam between the fetch logic and curl: the production transport is `curl_transfer`.
@@ -75,6 +70,30 @@ fn text_options(max_chars: usize, budget: BudgetMode, min_remaining: Duration) -
     }
 }
 
+fn fetch_text_with_dns_inner(
+    raw_url: &str,
+    options: &TextFetchOptions,
+    resolver: &dyn DnsResolver,
+    transfer_fn: &TransferFn,
+    clock: Option<&dyn Clock>,
+) -> Result<Value, String> {
+    let xfer = FnTransfer(
+        |req: &Transfer,
+         on_head: &mut dyn FnMut(&Head) -> Flow,
+         on_body: &mut dyn FnMut(&[u8]) -> Flow| transfer_fn(req, on_head, on_body),
+    );
+    let outcome = match clock {
+        Some(clock) => guarded_fetch_text_with_clock(raw_url, options, resolver, &xfer, clock)?,
+        None => guarded_fetch_text_with(raw_url, options, resolver, &xfer)?,
+    };
+    Ok(json!({
+        "url": outcome.url,
+        "statusCode": outcome.status,
+        "truncated": outcome.truncated,
+        "body": outcome.body,
+    }))
+}
+
 fn fetch_text_with_inner(
     raw_url: &str,
     options: &TextFetchOptions,
@@ -83,21 +102,7 @@ fn fetch_text_with_inner(
     clock: Option<&dyn Clock>,
 ) -> Result<Value, String> {
     let dns = FnResolver(|host: &str, _port: u16| resolver(host));
-    let xfer = FnTransfer(
-        |req: &Transfer,
-         on_head: &mut dyn FnMut(&Head) -> Flow,
-         on_body: &mut dyn FnMut(&[u8]) -> Flow| transfer_fn(req, on_head, on_body),
-    );
-    let outcome = match clock {
-        Some(clock) => guarded_fetch_text_with_clock(raw_url, options, &dns, &xfer, clock)?,
-        None => guarded_fetch_text_with(raw_url, options, &dns, &xfer)?,
-    };
-    Ok(json!({
-        "url": outcome.url,
-        "statusCode": outcome.status,
-        "truncated": outcome.truncated,
-        "body": outcome.body,
-    }))
+    fetch_text_with_dns_inner(raw_url, options, &dns, transfer_fn, clock)
 }
 
 /// JS `safeFetch(url, maxChars)`: the page text (first `max_chars` characters) with status and
@@ -124,16 +129,16 @@ pub(crate) fn fetch_text_with(
     )
 }
 
-/// Guarded text fetch enforcing a single shared absolute `deadline` across DNS, redirect hops, and address attempts.
-pub(crate) fn fetch_text_with_deadline(
+/// Guarded text fetch enforcing a single shared absolute `deadline` across bounded DNS, redirect hops, and address attempts.
+pub(crate) fn fetch_text_with_deadline_dns(
     raw_url: &str,
     max_chars: usize,
     deadline: Instant,
-    resolver: &Resolver,
+    resolver: &dyn DnsResolver,
     transfer_fn: &TransferFn,
     clock: &dyn Clock,
 ) -> Result<Value, String> {
-    fetch_text_with_inner(
+    fetch_text_with_dns_inner(
         raw_url,
         &text_options(
             max_chars,
@@ -147,6 +152,20 @@ pub(crate) fn fetch_text_with_deadline(
         transfer_fn,
         Some(clock),
     )
+}
+
+/// Guarded text fetch enforcing a single shared absolute `deadline` across DNS, redirect hops, and address attempts.
+#[cfg(test)]
+pub(crate) fn fetch_text_with_deadline(
+    raw_url: &str,
+    max_chars: usize,
+    deadline: Instant,
+    resolver: &Resolver,
+    transfer_fn: &TransferFn,
+    clock: &dyn Clock,
+) -> Result<Value, String> {
+    let dns = FnResolver(|host: &str, _port: u16| resolver(host));
+    fetch_text_with_deadline_dns(raw_url, max_chars, deadline, &dns, transfer_fn, clock)
 }
 
 pub(crate) fn fetch_text(raw_url: &str, max_chars: usize) -> Result<Value, String> {
