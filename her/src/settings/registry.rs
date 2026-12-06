@@ -40,6 +40,7 @@ pub(crate) use voice::{
     VOICE_TTS_PROMPT_TEXT, VOICE_TTS_REF_AUDIO, VOICE_TTS_TEXT_LANG, VOICE_TTS_TIMEOUT_MS,
 };
 
+pub(crate) use send::CONVERSATION_FORWARD_LONG_REPLIES;
 pub(crate) use alerts::{ALERT_HOURLY_CAP, ALERT_KEY_WINDOW, GATEWAY_KIND, GATEWAY_SILENCE_WARN};
 pub(crate) use access::{INTERCEPT_NOTIFY, OUTBOUND_GUARD, OWNER, REQUIRE_PASSWORD_LOCALLY, SECURITY_GROUP};
 pub(crate) use rules::{
@@ -107,7 +108,10 @@ pub(super) fn live_batch() -> impl Iterator<Item = &'static Setting> {
 /// Every setting kept per conversation, in the order the per-conversation page lists them. Each falls back to its
 /// global setting (`ConversationSetting::global`), which is in `registry()`.
 pub(crate) fn conversation_registry() -> impl Iterator<Item = &'static ConversationSetting> {
-    model::CONVERSATION.iter().chain(voice::CONVERSATION.iter())
+    model::CONVERSATION
+        .iter()
+        .chain(voice::CONVERSATION.iter())
+        .chain(send::CONVERSATION.iter())
 }
 
 /// The conversation-scoped setting with key `key`.

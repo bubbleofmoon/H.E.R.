@@ -5883,6 +5883,7 @@ pub(crate) fn send_approved_group(
             flavor: agent::SendFlavor::Direct,
             policy: GuardPolicy::ApprovedGroup { turn, authorized },
             resolved_quote: None,
+            can_forward: false,
         },
     )
 }
@@ -6885,8 +6886,15 @@ fn send_message_inner(
             ));
         }
     }
-    let messages = agent::prepare_text_batch(context, cfg, messages, "send-message")?;
     let storage_key = canonical_v2_key(&key).ok_or((400, format!("无效的会话 key：{key}")))?;
+    let (messages, can_forward) = agent::prepare_send_messages(
+        context,
+        cfg,
+        &storage_key,
+        messages,
+        reply_ref.is_empty() && at_user.is_none(),
+        "send-message",
+    )?;
     let call = agent::SendCall {
         key: &storage_key,
         kind,
@@ -6900,6 +6908,7 @@ fn send_message_inner(
         flavor: agent::SendFlavor::Message,
         policy: GuardPolicy::Reserved2,
         resolved_quote: None,
+        can_forward,
     };
     let (status, mut out) = agent::execute_send(context, cfg, &call)?;
     out["key"] = json!(key);
@@ -7143,6 +7152,7 @@ pub(crate) fn say_voice_fallback_text(
         flavor: agent::SendFlavor::Message,
         policy: GuardPolicy::Reserved2,
         resolved_quote: None,
+        can_forward: false,
     };
     match agent::execute_send(context, cfg, &call) {
         Ok((status, out)) => (status, out),

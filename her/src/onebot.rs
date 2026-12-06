@@ -113,6 +113,12 @@ impl Target {
             Target::Private(_) => "send_private_msg",
         }
     }
+    pub fn forward_action(&self) -> &'static str {
+        match self {
+            Target::Group(_) => "send_group_forward_msg",
+            Target::Private(_) => "send_private_forward_msg",
+        }
+    }
     /// 会话映射用的键（P5 的 state.sessions 用，目前还没接上）。
     #[allow(dead_code)]
     pub fn key(&self) -> String {
@@ -277,6 +283,11 @@ fn has_result_120(text: &str) -> bool {
 /// Whether a not-committed error came from a group-mute refusal.
 pub(crate) fn is_mute_refusal(error: &str) -> bool { error.contains(MUTE_REFUSAL) }
 
+/// Whether a `NotCommitted` failure is a definite gateway format or unsupported-action rejection
+/// (HTTP 400/404/426 or OneBot retcode 1400/1404) determined solely from numeric status/retcode.
+const FORWARD_FORMAT_REJECTION_HTTP: [u16; 3] = [400, 404, 426];
+const FORWARD_FORMAT_REJECTION_RETCODES: [i64; 2] = [1400, 1404];
+
 /// Classify a send reply that arrived in full.
 ///
 /// The frozen JS bridge treats every non-`ok`/non-zero reply as a failed send and never retries,
@@ -288,28 +299,71 @@ pub(crate) fn is_mute_refusal(error: &str) -> bool { error.contains(MUTE_REFUSAL
 ///
 /// Retcode 100 with `result=120` (muted) is also `NotCommitted`; retcode 100 without it stays `Unknown`.
 pub(crate) fn classify_send_reply(http_status: u16, raw: &str) -> Result<serde_json::Value, SendError> {
+    classify_send_reply_detail(http_status, raw).0
+}
+
+fn classify_send_reply_detail(
+    http_status: u16,
+    raw: &str,
+) -> (Result<serde_json::Value, SendError>, bool) {
     if REFUSAL_HTTP_STATUS.contains(&http_status) {
-        return Err(SendError::NotCommitted(format!("OneBot 拒绝请求：HTTP {http_status}")));
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+            let retcode = v.get("retcode").and_then(|r| r.as_i64());
+            let wording = v.get("wording").and_then(|w| w.as_str()).unwrap_or("");
+            if is_mute_reply(&v) {
+                let message = format!(
+                    "OneBot 拒绝请求：HTTP {http_status}；OneBot 网关退回并拒绝了此次发信请求，返回状态码 retcode={} {wording}{MUTE_REFUSAL}",
+                    retcode.unwrap_or(-1)
+                );
+                return (Err(SendError::NotCommitted(message)), false);
+            }
+            if let Some(code) = retcode {
+                let format_rejection = FORWARD_FORMAT_REJECTION_HTTP.contains(&http_status)
+                    && FORWARD_FORMAT_REJECTION_RETCODES.contains(&code);
+                return (
+                    Err(SendError::NotCommitted(format!(
+                        "OneBot 拒绝请求：HTTP {http_status}（retcode={code}）"
+                    ))),
+                    format_rejection,
+                );
+            }
+        }
+        return (
+            Err(SendError::NotCommitted(format!("OneBot 拒绝请求：HTTP {http_status}"))),
+            FORWARD_FORMAT_REJECTION_HTTP.contains(&http_status),
+        );
     }
     if http_status != 0 && !(200..300).contains(&http_status) {
-        return Err(SendError::Unknown(format!("OneBot 返回 HTTP {http_status}；原文 {}", crate::activity::preview_chars(raw, 200))));
+        return (
+            Err(SendError::Unknown(format!("OneBot 返回 HTTP {http_status}；原文 {}", crate::activity::preview_chars(raw, 200)))),
+            false,
+        );
     }
-    let v: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|e| SendError::Unknown(format!("响应不是 JSON：{e}；原文 {}", crate::activity::preview_chars(raw, 200))))?;
+    let v: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                Err(SendError::Unknown(format!("响应不是 JSON：{e}；原文 {}", crate::activity::preview_chars(raw, 200)))),
+                false,
+            );
+        }
+    };
     let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
     let retcode = v.get("retcode").and_then(|r| r.as_i64());
     if status == "ok" && retcode == Some(0) {
-        return Ok(v.get("data").cloned().unwrap_or(serde_json::Value::Null));
+        return (Ok(v.get("data").cloned().unwrap_or(serde_json::Value::Null)), false);
     }
     let wording = v.get("wording").and_then(|w| w.as_str()).unwrap_or("");
     let message = format!("OneBot 网关退回并拒绝了此次发信请求，返回状态码 retcode={} {wording}", retcode.unwrap_or(-1));
     if is_mute_reply(&v) {
-        return Err(SendError::NotCommitted(format!("{message}{MUTE_REFUSAL}")));
+        return (Err(SendError::NotCommitted(format!("{message}{MUTE_REFUSAL}"))), false);
     }
     if retcode.is_some_and(|code| REFUSAL_RETCODES.contains(&code)) {
-        Err(SendError::NotCommitted(message))
+        let format_rejection =
+            retcode.is_some_and(|code| FORWARD_FORMAT_REJECTION_RETCODES.contains(&code));
+        (Err(SendError::NotCommitted(message)), format_rejection)
     } else {
-        Err(SendError::Unknown(message))
+        (Err(SendError::Unknown(message)), false)
     }
 }
 
@@ -569,6 +623,15 @@ impl MemoryOneBot {
     }
 
     fn builtin_default(state: &mut MemoryOneBotState, action: &str) -> MemoryReply {
+        if matches!(action, "send_group_forward_msg" | "send_private_forward_msg") {
+            let id = state.next_message_id;
+            state.next_message_id += 1;
+            return MemoryReply::Ok(serde_json::json!({
+                "message_id": id,
+                "res_id": format!("res-{id}"),
+                "forward_id": format!("fwd-{id}"),
+            }));
+        }
         if action.starts_with("send_") {
             let id = state.next_message_id;
             state.next_message_id += 1;
@@ -1153,27 +1216,41 @@ impl OneBot {
         body: &str,
         deadlines: crate::loopback_http::Deadlines,
     ) -> Result<serde_json::Value, SendError> {
-        let reply = self
-            .post_raw(
-                path,
-                body,
-                deadlines,
-                crate::loopback_http::ResponseLimits::new(
-                    crate::loopback_http::DEFAULT_MAX_BODY_BYTES,
-                ),
-            )
-            .map_err(|err| {
+        self.post_classified_outcome_detail(path, body, deadlines).0
+    }
+
+    fn post_classified_outcome_detail(
+        &self,
+        path: &str,
+        body: &str,
+        deadlines: crate::loopback_http::Deadlines,
+    ) -> (Result<serde_json::Value, SendError>, bool) {
+        let reply = match self.post_raw(
+            path,
+            body,
+            deadlines,
+            crate::loopback_http::ResponseLimits::new(
+                crate::loopback_http::DEFAULT_MAX_BODY_BYTES,
+            ),
+        ) {
+            Ok(reply) => reply,
+            Err(err) => {
                 let message = self.send_connection_error(err.detail);
-                if err.status == crate::loopback_http::CommitStatus::Unknown {
-                    SendError::Unknown(message)
+                let out = if err.status == crate::loopback_http::CommitStatus::Unknown {
+                    Err(SendError::Unknown(message))
                 } else {
-                    SendError::NotCommitted(message)
-                }
-            })?;
-        let raw = reply
-            .body_utf8()
-            .map_err(|detail| SendError::Unknown(self.send_connection_error(detail)))?;
-        classify_send_reply(reply.status, raw)
+                    Err(SendError::NotCommitted(message))
+                };
+                return (out, false);
+            }
+        };
+        let raw = match reply.body_utf8() {
+            Ok(raw) => raw,
+            Err(detail) => {
+                return (Err(SendError::Unknown(self.send_connection_error(detail))), false);
+            }
+        };
+        classify_send_reply_detail(reply.status, raw)
     }
 
     fn post_detailed(&self, path: &str, body: &str) -> Result<String, String> {
@@ -1242,6 +1319,33 @@ impl OneBot {
     ) -> Result<serde_json::Value, SendError> {
         let payload = Self::segment_payload(target, text, reply_to, at_user);
         self.send_payload_outcome(target.action(), &payload)
+    }
+
+    pub(crate) fn forward_payload(
+        target: &Target,
+        nodes: &[serde_json::Value],
+    ) -> serde_json::Value {
+        match target {
+            Target::Group(id) => serde_json::json!({ "group_id": id, "messages": nodes }),
+            Target::Private(id) => serde_json::json!({ "user_id": id, "messages": nodes }),
+        }
+    }
+
+    pub fn send_forward_outcome(
+        &self,
+        target: &Target,
+        nodes: &[serde_json::Value],
+    ) -> (Result<serde_json::Value, SendError>, bool) {
+        let payload = Self::forward_payload(target, nodes);
+        self.post_classified_outcome_detail(
+            &format!("/{}", target.forward_action()),
+            &payload.to_string(),
+            crate::loopback_http::Deadlines::split(
+                crate::loopback_http::DEFAULT_CONNECT_TIMEOUT,
+                crate::loopback_http::DEFAULT_WRITE_TIMEOUT,
+                crate::loopback_http::DEFAULT_READ_TIMEOUT,
+            ),
+        )
     }
 
     pub(crate) fn send_payload_outcome(
@@ -2149,5 +2253,58 @@ mod tests {
         assert!(!status_reply_ok(&serde_json::json!({"status": "ok", "retcode": 1404})));
         assert!(!status_reply_ok(&serde_json::json!({"status": "failed", "retcode": 0})));
         assert!(!status_reply_ok(&serde_json::json!({"retcode": 0})));
+    }
+
+    #[test]
+    fn t169_classify_send_reply_detail_separates_format_rejection_from_wording() {
+        let (res, is_fmt) = classify_send_reply_detail(
+            200,
+            r#"{"status":"failed","retcode":1403,"wording":"HTTP 400 retcode=1400 retcode=1404"}"#,
+        );
+        assert!(matches!(res, Err(SendError::NotCommitted(_))));
+        assert!(!is_fmt, "policy refusal 1403 wording must not spoof format rejection");
+
+        let (res, is_fmt) = classify_send_reply_detail(400, "");
+        assert!(matches!(res, Err(SendError::NotCommitted(_))));
+        assert!(is_fmt);
+
+        let (res, is_fmt) = classify_send_reply_detail(403, "");
+        assert!(matches!(res, Err(SendError::NotCommitted(_))));
+        assert!(!is_fmt);
+
+        let (res, is_fmt) = classify_send_reply_detail(
+            200,
+            r#"{"status":"failed","retcode":1404,"wording":"unsupported"}"#,
+        );
+        assert!(matches!(res, Err(SendError::NotCommitted(_))));
+        assert!(is_fmt);
+
+        let (res, is_fmt) = classify_send_reply_detail(
+            200,
+            r#"{"status":"failed","retcode":100,"message":"result=120 HTTP 400"}"#,
+        );
+        assert!(matches!(res, Err(SendError::NotCommitted(_))));
+        assert!(!is_fmt);
+
+        let (res, is_fmt) = classify_send_reply_detail(
+            400,
+            r#"{"status":"failed","retcode":1403,"wording":"forbidden"}"#,
+        );
+        assert!(matches!(res, Err(SendError::NotCommitted(_))));
+        assert!(!is_fmt, "HTTP 400 with retcode=1403 policy refusal must not fall back");
+
+        let (res, is_fmt) = classify_send_reply_detail(
+            400,
+            r#"{"status":"failed","retcode":100,"message":"sendMsg failed: result=120"}"#,
+        );
+        assert!(matches!(res, Err(SendError::NotCommitted(ref msg)) if is_mute_refusal(msg)));
+        assert!(!is_fmt, "HTTP 400 with mute result=120 must preserve mute and not fall back");
+
+        let (res, is_fmt) = classify_send_reply_detail(
+            400,
+            r#"{"status":"failed","retcode":1400,"wording":"bad nodes"}"#,
+        );
+        assert!(matches!(res, Err(SendError::NotCommitted(_))));
+        assert!(is_fmt);
     }
 }

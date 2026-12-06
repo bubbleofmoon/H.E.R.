@@ -474,6 +474,217 @@ pub fn format_forward_response(data: &Value, max_messages: Option<i64>, max_char
     })
 }
 
+pub(crate) fn max_node_chars(cfg: &Value) -> usize {
+    crate::settings::send::FORWARD_MAX_NODE_CHARS
+        .integer(cfg)
+        .max(1) as usize
+}
+
+pub(crate) fn should_forward_long_reply(
+    context: &crate::runtime::RuntimeContext,
+    cfg: &Value,
+    conversation: &str,
+    canonical_text: &str,
+) -> bool {
+    if canonical_text.is_empty() {
+        return false;
+    }
+    let min_chars = crate::settings::send::FORWARD_MIN_CHARS.integer(cfg).max(1) as usize;
+    canonical_text.encode_utf16().count() > min_chars
+        && crate::settings::send::forward_long_replies_enabled(context, cfg, conversation)
+}
+
+/// Normalize and audit both the complete unsplit reply and every generated forward node.
+pub(crate) fn prepare_forward_parts(
+    cfg: &Value,
+    secrets: &[String],
+    raw_text: &str,
+    max_node_chars: usize,
+) -> Result<(String, Vec<String>), String> {
+    let canonical = crate::outbound_message::normalize(raw_text);
+    if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, raw_text, secrets) {
+        return Err(why);
+    }
+    if canonical.is_empty() {
+        return Err("归一化后没有可发送的消息".to_string());
+    }
+    let raw_parts: Vec<String> = crate::onebot::split_message(&canonical, max_node_chars.max(1))
+        .into_iter()
+        .map(|part| part.trim().to_owned())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut parts = Vec::with_capacity(raw_parts.len());
+    for part in raw_parts {
+        let normalized_part = crate::outbound_message::normalize(&part);
+        if let Some(why) = crate::pipeline::configured_outbound_violation(cfg, &part, secrets)
+            .or_else(|| {
+                crate::pipeline::configured_outbound_violation(cfg, &normalized_part, secrets)
+            })
+        {
+            return Err(why);
+        }
+        if !normalized_part.is_empty() {
+            parts.push(normalized_part);
+        }
+    }
+    if parts.is_empty() {
+        return Err("归一化后没有可发送的消息".to_string());
+    }
+    Ok((canonical, parts))
+}
+
+/// Build flat 1-level OneBot forward node segments (`{ type: "node", data: { user_id, nickname, content } }`).
+pub(crate) fn build_forward_nodes(parts: &[String], self_id: &str, nickname: &str) -> Vec<Value> {
+    let uid = self_id.trim();
+    let uid = if uid.is_empty() { "0" } else { uid };
+    let nick = nickname.trim();
+    let nick = if nick.is_empty() { "HER" } else { nick };
+    parts
+        .iter()
+        .map(|part| {
+            json!({
+                "type": "node",
+                "data": {
+                    "user_id": uid,
+                    "nickname": nick,
+                    "content": crate::outbound_message::segments(part),
+                }
+            })
+        })
+        .collect()
+}
+
+/// Resolve `(self_id, nickname)` for authored forward nodes from runtime identity, gateway login info,
+/// and the active approved persona for `key`. Fails closed if no valid `self_id` can be resolved.
+pub(crate) fn resolve_forward_author(
+    context: &crate::runtime::RuntimeContext,
+    ob: &crate::onebot::OneBot,
+    key: &str,
+) -> Result<(String, String), String> {
+    let identity = context
+        .read_optional_text(crate::runtime::RuntimeArea::Data, "identity.json")
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let mut self_id = identity
+        .as_ref()
+        .and_then(|doc| match doc.get("userId") {
+            Some(Value::String(s)) => Some(s.trim().to_string()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let mut fallback_nick = identity
+        .as_ref()
+        .and_then(|doc| doc.get("nickname").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if self_id.is_empty() {
+        if let Some(login) = ob.request("get_login_info", json!({})) {
+            if let Some(data) = login.get("data") {
+                if let Some(uid) = first_non_null_str(&[data.get("user_id")]) {
+                    let uid = uid.trim().to_string();
+                    if !uid.is_empty() {
+                        self_id = uid;
+                    }
+                }
+                if fallback_nick.is_none() {
+                    fallback_nick = data
+                        .get("nickname")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+        }
+    }
+    if self_id.is_empty() {
+        return Err("无法解析机器人自身 QQ 号（self_id），未发送合并转发".to_string());
+    }
+    let persona_nick = match crate::persona::lookup(context, key) {
+        crate::persona::PersonaLookup::Active(persona) => {
+            let trimmed = persona.name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    };
+    let nickname = persona_nick
+        .or(fallback_nick)
+        .unwrap_or_else(|| "HER".to_string());
+    Ok((self_id, nickname))
+}
+
+/// Deterministic SHA-256 digest over canonicalized node texts for uncertain forward correlation.
+pub(crate) fn forward_node_digest(parts: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update((parts.len() as u64).to_le_bytes());
+    for part in parts {
+        let canonical = crate::onebot::escape_cq(&crate::outbound_message::normalize(part));
+        hasher.update((canonical.len() as u64).to_le_bytes());
+        hasher.update(canonical.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Extract canonical node texts from a `get_forward_msg` payload when every node contains only
+/// text/face content (never voice, images, stickers, or nested forwards).
+pub(crate) fn extract_forward_node_texts(data: &Value) -> Option<Vec<String>> {
+    let raw: &[Value] = match data {
+        Value::Array(arr) => arr.as_slice(),
+        other => other.get("messages").and_then(Value::as_array)?.as_slice(),
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for node in raw {
+        let inner = node.get("data").filter(|d| d.is_object());
+        let content = node
+            .get("content")
+            .or_else(|| node.get("message"))
+            .or_else(|| inner.and_then(|d| d.get("content").or_else(|| d.get("message"))))?;
+        let text = match content {
+            Value::Array(segments) => {
+                let mut joined = String::new();
+                for seg in segments {
+                    match seg.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            let part = seg
+                                .get("data")
+                                .and_then(|d| d.get("text"))
+                                .and_then(Value::as_str)?;
+                            joined.push_str(part);
+                        }
+                        Some("face") => {
+                            let id = seg
+                                .get("data")
+                                .map(|d| crate::social_state::js_string(&d["id"]))
+                                .unwrap_or_default();
+                            if id.is_empty() {
+                                return None;
+                            }
+                            joined.push_str(&format!("[表情{id}]"));
+                        }
+                        _ => return None,
+                    }
+                }
+                crate::outbound_message::normalize(&joined)
+            }
+            Value::String(s) => crate::outbound_message::normalize(s),
+            _ => return None,
+        };
+        if text.is_empty() {
+            return None;
+        }
+        out.push(text);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +784,70 @@ mod tests {
         assert_eq!(out["total"], 3);
         assert_eq!(out["truncated"], true);
         assert_eq!(out["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn t169_prepare_forward_parts_blocks_secret_reassembled_after_face_normalization() {
+        let cfg = json!({});
+        let secrets = vec!["synthetic-secret-169".to_string()];
+        // Bare [表情] splits the secret in raw_text, AND the split boundary at max_node_chars=20
+        // separates "synthetic-" into node 1 and "secret-169" into node 2. Only full canonical
+        // unsplit auditing catches this.
+        let disguised = format!("{}synthetic-[表情]secret-169 suffix", "a".repeat(10));
+        let err = prepare_forward_parts(&cfg, &secrets, &disguised, 20)
+            .expect_err("canonical unsplit audit must catch secrets reassembled by face stripping");
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn t169_extract_forward_node_texts_rejects_media_voice_and_nested_forwards() {
+        let digest = forward_node_digest(&["hello [表情28]".to_string()]);
+        let nodes = build_forward_nodes(&["hello [表情28]".to_string()], "10001", "HER");
+        let extracted =
+            extract_forward_node_texts(&Value::Array(nodes)).expect("text+face nodes extract");
+        assert_eq!(forward_node_digest(&extracted), digest);
+
+        for forbidden_seg in [
+            json!({"type": "record", "data": {"file": "a.silk"}}),
+            json!({"type": "image", "data": {"file": "a.png"}}),
+            json!({"type": "forward", "data": {"id": "nested-1"}}),
+            json!({"type": "poke", "data": {"id": 1}}),
+        ] {
+            let bad = json!({
+                "messages": [{
+                    "content": [
+                        {"type": "text", "data": {"text": "hi"}},
+                        forbidden_seg
+                    ]
+                }]
+            });
+            assert!(
+                extract_forward_node_texts(&bad).is_none(),
+                "non-text/face segment must fail forward extraction: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn t169_resolve_forward_author_fails_closed_without_identity_or_login_info() {
+        let fixture = crate::runtime::tests::runtime_fixture(
+            std::env::temp_dir().join(format!(
+                "her-169-no-author-{}",
+                crate::turn_ledger::mint_id("")
+            )),
+            &json!({"consoleToken": "fixture-token-169-author"}),
+            &json!({"dsh": "http://127.0.0.1:1", "model": "http://127.0.0.1:1", "onebot": "http://127.0.0.1:1"}),
+        );
+        let context = crate::runtime::RuntimeContext::from_root(&fixture.0).unwrap();
+        let mem = crate::onebot::MemoryOneBot::new();
+        mem.push_reply(
+            "get_login_info",
+            crate::onebot::MemoryReply::Envelope(json!({"status": "failed", "retcode": 100})),
+        );
+        let ob = crate::onebot::OneBot::in_memory(mem);
+        let err = resolve_forward_author(&context, &ob, "private:9001").expect_err(
+            "must fail closed when neither identity.json nor get_login_info provides self_id",
+        );
+        assert!(err.contains("self_id"), "{err}");
     }
 }
