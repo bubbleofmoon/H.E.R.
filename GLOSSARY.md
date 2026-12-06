@@ -35,8 +35,12 @@ What one wake tells the agent beyond the briefing: why it woke, the new messages
 _Avoid_: wake prompt, diff
 
 **Voice transcript (语音转文字)**:
-The text a member's QQ voice message becomes on HER's own machine, shown to the agent in place of the voice label in conversations the owner opted in.
+The text a member's QQ voice message becomes on HER's own machine, shown to the agent in place of the voice label in conversations the owner opted in; it may carry a short hint of the speaker's detected vocal emotion or audio event.
 _Avoid_: speech recognition result, voice-to-text (the feature)
+
+**Forward reply (合并转发回复)**:
+A single bundled QQ forward message carrying a long reply instead of multiple separate chat bubbles, used only in permitted conversations.
+_Avoid_: long-msg image, text-to-image, bubble burst
 
 **Session generation (会话代次)**:
 The span of one agent session's history between two points where it was started, rotated or compacted; each generation begins with a full briefing.
@@ -147,6 +151,10 @@ _Avoid_: billing record, usage event
 What each route of the harness's candidate chain did on its last request: answered, failed (with the failure class) or not seen yet. The health check reports it beside its parts, and the owner is told once when every route has failed.
 _Avoid_: model health, provider status
 
+**Quota backoff (配额退避)**:
+A bounded pause on opportunistic and proactive wakes—with stretched sleep intervals—triggered by observed provider rate-limit or quota signals or an optional local usage soft cap, while directed wakes and owner private chat stay active.
+_Avoid_: global pause, rate freeze
+
 **History budget (历史预算, `harness::budget`)**:
 The share of a model route's context window one harness request may fill. Past it the oldest whole rounds of the conversation's history (a round is one completed turn) are left out or summarised; the current turn never is.
 _Avoid_: context limit, compaction
@@ -158,6 +166,10 @@ _Avoid_: compaction, autocompact, snapshot
 **One-shot job (单次模型作业, `harness::one_shot`)**:
 A harness job that asks for one answer, with no tools and no history: the digest (walking the model routes as a turn does) and slang learning (the first route only).
 _Avoid_: turn, agent run, session
+
+**Decision call (决策调用)**:
+An auxiliary structured model check used either to decide whether ambiguous group chatter calls for a wake or to score a completed interaction's effect on affinity.
+_Avoid_: side prompt, mini-turn, classifier agent
 
 **Upstream (上游)**:
 An outside project HER takes code or ideas from (such as DSH, SnowLuma, AstrBot or llama.cpp); HER keeps only what it needs and watches the project's releases for improvements to adopt.
@@ -179,6 +191,10 @@ The Rig state in which HER gives the GPUs back to the owner and falls back to cl
 **Emotion state (情绪状态)**:
 HER's live, scored mood, moved by everything she says, sees, hears and remembers, and shown in her text, voice and avatar.
 _Avoid_: mood label, sentiment
+
+**Affinity (亲密度)**:
+HER's conversation-scoped relationship warmth toward a specific person, updated from completed interactions and adjustable by the owner; distinct from HER's own `Emotion state` and narrative `Impression card`s.
+_Avoid_: per-person emotion, mood, trust score
 
 **Hand (手)**:
 A capability through which HER acts outside chat, such as a phone or a code workspace; each one is switched and limited from the console.
