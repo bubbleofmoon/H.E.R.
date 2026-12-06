@@ -267,6 +267,11 @@ const EXACT_ROUTES: &[(&str, &str, RoutePolicy)] = &[
         RoutePolicy::admin_bounded(MEMORY_CARDS_ERR),
     ),
     (
+        "POST",
+        "/api/memory/person/affinity",
+        RoutePolicy::admin_bounded(MEMORY_CARDS_ERR),
+    ),
+    (
         "GET",
         "/api/memory/migration",
         RoutePolicy::admin(MEMORY_CARDS_ERR),
@@ -1093,6 +1098,7 @@ pub(crate) fn is_admin_only_memory_card_route(path: &str) -> bool {
             | "/api/memory/person"
             | "/api/memory/person/approve"
             | "/api/memory/person/correct"
+            | "/api/memory/person/affinity"
             | "/api/memory/migration"
             | "/api/memory/migration/run"
     )
@@ -2707,8 +2713,10 @@ mod tests {
         assert!(supports_request(&context, "GET", "/api/memory/person"));
         assert!(supports_request(&context, "POST", "/api/memory/person/approve"));
         assert!(supports_request(&context, "POST", "/api/memory/person/correct"));
+        assert!(supports_request(&context, "POST", "/api/memory/person/affinity"));
         assert!(!supports_request(&context, "POST", "/api/memory/people"));
         assert!(!supports_request(&context, "GET", "/api/memory/person/approve"));
+        assert!(!supports_request(&context, "GET", "/api/memory/person/affinity"));
     }
 
     #[test]

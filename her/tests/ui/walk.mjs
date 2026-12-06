@@ -784,6 +784,52 @@ export const walks = {
       await usable(page.getByText('Fixture owner fact correction').first());
       await usable(page.getByText('管理员事实').first());
     },
+    'people-cards-affinity': async ({ page }) => {
+      await page.locator('#card-affinity-score').fill('75');
+      await click(
+        page,
+        page.getByRole('button', { name: '设置亲密度' }),
+        'POST',
+        '/api/memory/person/affinity',
+        200,
+        true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.person, '5001');
+          assert.equal(body.scope, GROUP_KEY);
+          assert.equal(body.action, 'set');
+          assert.equal(body.score, 75);
+        },
+      );
+      await usable(page.getByText('75/100 · 亲近').first());
+      await click(
+        page,
+        page.getByRole('button', { name: '锁定亲密度' }),
+        'POST',
+        '/api/memory/person/affinity',
+        200,
+        true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.action, 'pin');
+          assert.equal(body.pinned, true);
+        },
+      );
+      await usable(page.getByText('已锁定').first());
+      await click(
+        page,
+        page.getByRole('button', { name: '重置为 50' }),
+        'POST',
+        '/api/memory/person/affinity',
+        200,
+        true,
+        req => {
+          const body = req.postDataJSON();
+          assert.equal(body.action, 'reset');
+        },
+      );
+      await usable(page.getByText('50/100 · 普通').first());
+    },
   },
 
   behavior: {

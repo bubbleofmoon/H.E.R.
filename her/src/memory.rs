@@ -5,18 +5,20 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 use crate::runtime::{PathIntent, RuntimeArea, RuntimeContext};
-pub use her_memory::{
-    index_hint, search_error_message, ActiveMemoryRecord, CardEvidenceInput, DigestCardWrite,
-    DigestCursor, DigestMemorySupersession, EventSourceLink, ForgetError, Hit,
-    ImpressionCardEvidence, MemoryMigrator, MemoryStore, MigrationPhaseState, MigrationStatus,
-    NewDatedEvent, NewMemory, PersonCardDetail, StepOutcome, VerifiedMessage, VisibleCard,
-};
-#[cfg(test)]
-pub use her_memory::{list_acl_json, segment, write_memory, MemoryInput};
 #[cfg(test)]
 pub(crate) use fixture::{
     install as install_fixture_embeddings, install_loader as install_fixture_embedding_loader,
     install_open_probe,
+};
+pub use her_memory::{
+    index_hint, search_error_message, ActiveMemoryRecord, AffinityAdminAction, CardEvidenceInput,
+    DigestCardWrite, DigestCursor, DigestMemorySupersession, EventSourceLink, ForgetError, Hit,
+    ImpressionCardEvidence, MemoryMigrator, MemoryStore, MigrationPhaseState, MigrationStatus,
+    NewDatedEvent, NewMemory, PersonCardDetail, StepOutcome, VerifiedMessage, VisibleCard,
+};
+#[cfg(test)]
+pub use her_memory::{
+    list_acl_json, segment, write_memory, AffinityRejectReason, AffinityUpdateOutcome, MemoryInput,
 };
 
 struct RuntimeModelResources(RuntimeContext);
@@ -66,6 +68,16 @@ pub fn db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, String> 
         .map_err(str::to_string)
 }
 
+/// Whether `data/memory.db` exists under the selected runtime, failing closed on path or stat errors.
+pub(crate) fn db_exists_for_runtime(context: &RuntimeContext) -> Result<bool, String> {
+    let path = db_path_for_runtime(context)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect memory database: {e}")),
+    }
+}
+
 fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, String> {
     let path = db_path_for_runtime(context)?;
     // SQLite opens its own sidecars outside Rust's filesystem wrappers. Validate every
@@ -80,8 +92,35 @@ fn validated_db_path_for_runtime(context: &RuntimeContext) -> Result<PathBuf, St
                 PathIntent::WriteFile,
             )
             .map_err(|_| "selected memory database is unavailable".to_string())?;
-        if crate::guarded_file::open_no_follow_regular(&candidate, true).is_err() {
-            return Err("selected memory database is unavailable".to_string());
+        let mut attempts = 0usize;
+        loop {
+            match crate::guarded_file::open_no_follow_regular(&candidate, true) {
+                Ok(_) => break,
+                Err(err)
+                    if !suffix.is_empty()
+                        && matches!(err.raw_os_error(), Some(5 | 32))
+                        && attempts < 10 =>
+                {
+                    // On Windows, SQLite unlinking `-wal`/`-shm`/`-journal` on last-handle close
+                    // can briefly surface DELETE_PENDING (5) or SHARING_VIOLATION (32) to
+                    // concurrent readers/writers. Confirm no link was substituted, then retry.
+                    match std::fs::symlink_metadata(&candidate) {
+                        Ok(meta) if !meta.is_file() || crate::guarded_file::is_link(&meta) => {
+                            return Err("selected memory database is unavailable".to_string());
+                        }
+                        Ok(_) => {}
+                        Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                            break;
+                        }
+                        Err(_) => {
+                            return Err("selected memory database is unavailable".to_string());
+                        }
+                    }
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return Err("selected memory database is unavailable".to_string()),
+            }
         }
     }
     Ok(path)
@@ -347,8 +386,9 @@ fn run_migration_locked(
         return migration_status(context).map(|(_, status)| status);
     }
 
-    let created_backup =
-        if precheck.needs_backup || (!precheck.complete && precheck.has_rows && precheck.backup_path.is_none()) {
+    let created_backup = if precheck.needs_backup
+        || (!precheck.complete && precheck.has_rows && precheck.backup_path.is_none())
+    {
         migration_permitted(context, stop)?;
         let _restore_gate = crate::restore::writer_gate_shared(context)?;
         let check = || migration_permitted(context, stop);
@@ -525,7 +565,11 @@ mod fixture {
 
     fn install_model(context: &RuntimeContext, model: DenseModel) -> FixtureEncoder {
         let path = context.runtime_root().to_owned();
-        assert!(RUNNERS.lock().unwrap().insert(path.clone(), model).is_none());
+        assert!(RUNNERS
+            .lock()
+            .unwrap()
+            .insert(path.clone(), model)
+            .is_none());
         FixtureEncoder(path)
     }
 
@@ -544,33 +588,70 @@ mod tests {
         if std::env::var_os(PROBE).is_some() {
             let (_root, context) = isolated_fixture();
             let conn = open_ready_for_runtime(&context).unwrap();
-            write_memory(&conn, &MemoryInput {
-                owner_type: "session", owner_id: "group:101", scope: "group", kind: "fact",
-                subject: Some("retained-topic"), content: "private-query-token-path", tags: None,
-                source: "fixture", importance: 0.5,
-            }).unwrap();
+            write_memory(
+                &conn,
+                &MemoryInput {
+                    owner_type: "session",
+                    owner_id: "group:101",
+                    scope: "group",
+                    kind: "fact",
+                    subject: Some("retained-topic"),
+                    content: "private-query-token-path",
+                    tags: None,
+                    source: "fixture",
+                    importance: 0.5,
+                },
+            )
+            .unwrap();
             conn.execute_batch("CREATE TRIGGER fail_hits BEFORE UPDATE OF hits ON memory BEGIN SELECT RAISE(FAIL, 'private-query-token-path'); END;").unwrap();
             drop(conn);
             // Rendering never updates `hits`, so the refused update surfaces when the delivery is counted.
-            let block = crate::prompt::recall_block_with_runtime(&context,
+            let block = crate::prompt::recall_block_with_runtime(
+                &context,
                 &serde_json::json!({"memory":{"enabled":true}}),
-                &serde_json::json!({"unread":[{"text":"private-query-token-path"}]}), "group:101");
-            assert!(block.contains("retained-topic"), "keep the available index hint: {block}");
+                &serde_json::json!({"unread":[{"text":"private-query-token-path"}]}),
+                "group:101",
+            );
+            assert!(
+                block.contains("retained-topic"),
+                "keep the available index hint: {block}"
+            );
             crate::prompt::record_recall_hits(&context, &[1]);
             return;
         }
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        #[cfg(windows)] {
+        #[cfg(windows)]
+        {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        let output = command.args(["--exact", "memory::tests::fts_dot_recall_logs_failure_without_payload_and_keeps_index_hint", "--nocapture"])
-            .env(PROBE, "1").output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        let output = command
+            .args([
+                "--exact",
+                "memory::tests::fts_dot_recall_logs_failure_without_payload_and_keeps_index_hint",
+                "--nocapture",
+            ])
+            .env(PROBE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
         let diagnostic = String::from_utf8_lossy(&output.stderr);
-        assert!(diagnostic.contains("memory recall hit count failed"), "missing diagnostic: {diagnostic}");
-        assert!(!diagnostic.contains("private-query-token-path"), "payload leaked: {diagnostic}");
-        assert!(!diagnostic.contains("ticket03-memory-fixture"), "path leaked: {diagnostic}");
+        assert!(
+            diagnostic.contains("memory recall hit count failed"),
+            "missing diagnostic: {diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("private-query-token-path"),
+            "payload leaked: {diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("ticket03-memory-fixture"),
+            "path leaked: {diagnostic}"
+        );
     }
 
     #[test]
@@ -658,15 +739,28 @@ mod tests {
 
     fn rows(conn: &Connection) -> Vec<String> {
         let mut out = Vec::new();
-        for sql in ["SELECT * FROM memory", "SELECT * FROM memory_acl", "SELECT * FROM memory_audit",
-                    "SELECT * FROM team", "SELECT * FROM team_member", "SELECT * FROM role_group",
-                    "SELECT * FROM role_group_session", "SELECT rowid, seg FROM memory_fts"] {
+        for sql in [
+            "SELECT * FROM memory",
+            "SELECT * FROM memory_acl",
+            "SELECT * FROM memory_audit",
+            "SELECT * FROM team",
+            "SELECT * FROM team_member",
+            "SELECT * FROM role_group",
+            "SELECT * FROM role_group_session",
+            "SELECT rowid, seg FROM memory_fts",
+        ] {
             let mut stmt = conn.prepare(&format!("{sql} ORDER BY rowid")).unwrap();
             let columns = stmt.column_count();
-            let mapped = stmt.query_map([], |r| (0..columns)
-                .map(|i| r.get::<_, rusqlite::types::Value>(i))
-                .collect::<rusqlite::Result<Vec<_>>>()).unwrap();
-            for row in mapped { out.push(format!("{sql}: {:?}", row.unwrap())); }
+            let mapped = stmt
+                .query_map([], |r| {
+                    (0..columns)
+                        .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap();
+            for row in mapped {
+                out.push(format!("{sql}: {:?}", row.unwrap()));
+            }
         }
         out
     }
@@ -675,19 +769,39 @@ mod tests {
     fn schema_version_stamps_unversioned_database_without_changing_rows() {
         let (root, context) = isolated_fixture();
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
-        conn.execute_batch(include_str!("../../her-memory/spec/memory-schema.sql")).unwrap();
-        write_memory(&conn, &MemoryInput {
-            owner_type: "session", owner_id: "group:55", scope: "group", kind: "fact",
-            subject: Some("topic"), content: "versioned marker", tags: None, source: "fixture", importance: 0.5,
-        }).unwrap();
+        conn.execute_batch(include_str!("../../her-memory/spec/memory-schema.sql"))
+            .unwrap();
+        write_memory(
+            &conn,
+            &MemoryInput {
+                owner_type: "session",
+                owner_id: "group:55",
+                scope: "group",
+                kind: "fact",
+                subject: Some("topic"),
+                content: "versioned marker",
+                tags: None,
+                source: "fixture",
+                importance: 0.5,
+            },
+        )
+        .unwrap();
         conn.execute_batch("INSERT INTO memory_acl(reader_type,reader_id,read_type,read_id,level,created_at) VALUES('session','group:56','session','group:55','read',1);
             INSERT INTO team_member(team_id,member_type,member_id) VALUES('t','session','group:55');
             INSERT INTO memory_audit(at,actor,action,memory_id,detail) VALUES(1,'fixture','write',1,NULL);").unwrap();
         let before = rows(&conn);
         drop(conn);
         let conn = open_ready_for_runtime(&context).unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), her_memory::SCHEMA_VERSION);
-        assert_eq!(rows(&conn), before, "migration to version 1 must not change rows");
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            her_memory::SCHEMA_VERSION
+        );
+        assert_eq!(
+            rows(&conn),
+            before,
+            "migration to version 1 must not change rows"
+        );
     }
 
     #[test]
@@ -695,17 +809,28 @@ mod tests {
         let (root, context) = isolated_fixture();
         drop(open_ready_for_runtime(&context).unwrap());
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
-        conn.execute_batch("DROP TABLE role_group_session;").unwrap();
+        conn.execute_batch("DROP TABLE role_group_session;")
+            .unwrap();
         drop(conn);
         let conn = open_ready_for_runtime(&context).unwrap();
-        assert!(conn.prepare("SELECT * FROM role_group_session").is_err(),
-                "a version 1 open must not rerun the unversioned completion");
+        assert!(
+            conn.prepare("SELECT * FROM role_group_session").is_err(),
+            "a version 1 open must not rerun the unversioned completion"
+        );
         let newer = her_memory::SCHEMA_VERSION + 1;
-        conn.execute_batch(&format!("PRAGMA user_version={newer};")).unwrap();
+        conn.execute_batch(&format!("PRAGMA user_version={newer};"))
+            .unwrap();
         drop(conn);
-        assert_eq!(open_ready_for_runtime(&context).err().as_deref(), Some("unsupported memory database version"));
+        assert_eq!(
+            open_ready_for_runtime(&context).err().as_deref(),
+            Some("unsupported memory database version")
+        );
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), newer);
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            newer
+        );
     }
 
     #[test]
@@ -716,10 +841,15 @@ mod tests {
         conn.execute_batch("DROP TABLE IF EXISTS dated_events; DROP TABLE IF EXISTS impression_card_evidence; DROP TABLE IF EXISTS impression_card_versions; DROP TABLE IF EXISTS impression_cards; DROP TABLE IF EXISTS digest_token_usage; DROP TABLE memory_embedding_cache; DROP TRIGGER memory_embedding_delete; DROP TRIGGER memory_embedding_update; DROP TABLE memory_provenance; DROP TRIGGER remove_memory_provenance; DROP TABLE digest_cursor; PRAGMA user_version=1;").unwrap();
         drop(conn);
         let conn = open_ready_for_runtime(&context).unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), her_memory::SCHEMA_VERSION);
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            her_memory::SCHEMA_VERSION
+        );
         conn.prepare("SELECT conversation, space, through_seq, updated_at, replies_ms, replies_seq, failed_at FROM digest_cursor").unwrap();
         conn.prepare("SELECT memory_id, message_id, attributed_to, author_id, message_at, message_seq, superseded_by FROM memory_provenance").unwrap();
-        conn.prepare("SELECT memory_id, model, embedding FROM memory_embedding_cache").unwrap();
+        conn.prepare("SELECT memory_id, model, embedding FROM memory_embedding_cache")
+            .unwrap();
     }
 
     #[test]
@@ -728,18 +858,38 @@ mod tests {
         drop(open_ready_for_runtime(&context).unwrap());
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
         conn.execute_batch("DROP TABLE IF EXISTS dated_events; DROP TABLE IF EXISTS impression_card_evidence; DROP TABLE IF EXISTS impression_card_versions; DROP TABLE IF EXISTS impression_cards; DROP TABLE IF EXISTS digest_token_usage; DROP TABLE memory_embedding_cache; DROP TRIGGER memory_embedding_delete; DROP TRIGGER memory_embedding_update; DROP TABLE memory_provenance; DROP TRIGGER remove_memory_provenance; DROP TABLE digest_cursor; PRAGMA user_version=1; PRAGMA wal_autocheckpoint=0;").unwrap();
-        write_memory(&conn, &MemoryInput {
-            owner_type: "session", owner_id: "group:55", scope: "group", kind: "fact",
-            subject: Some("topic"), content: "version one marker", tags: None, source: "fixture", importance: 0.5,
-        }).unwrap();
+        write_memory(
+            &conn,
+            &MemoryInput {
+                owner_type: "session",
+                owner_id: "group:55",
+                scope: "group",
+                kind: "fact",
+                subject: Some("topic"),
+                content: "version one marker",
+                tags: None,
+                source: "fixture",
+                importance: 0.5,
+            },
+        )
+        .unwrap();
         conn.execute_batch("INSERT INTO memory_acl(reader_type,reader_id,read_type,read_id,level,created_at) VALUES('session','group:56','session','group:55','read',1);
             INSERT INTO team_member(team_id,member_type,member_id) VALUES('t','session','group:55');
             INSERT INTO memory_audit(at,actor,action,memory_id,detail) VALUES(1,'fixture','write',1,NULL);").unwrap();
         let before = rows(&conn);
         // The version 1 writer stays open with its rows still in the WAL, as a crashed older bridge leaves them.
         let migrated = open_ready_for_runtime(&context).unwrap();
-        assert_eq!(migrated.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), her_memory::SCHEMA_VERSION);
-        assert_eq!(rows(&migrated), before, "migration to version 2 must not change rows");
+        assert_eq!(
+            migrated
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            her_memory::SCHEMA_VERSION
+        );
+        assert_eq!(
+            rows(&migrated),
+            before,
+            "migration to version 2 must not change rows"
+        );
         migrated.prepare("SELECT conversation, space, through_seq, updated_at, replies_ms, replies_seq, failed_at FROM digest_cursor").unwrap();
         drop((migrated, conn));
     }
@@ -749,35 +899,78 @@ mod tests {
         let (root, context) = isolated_fixture();
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
         let newer = her_memory::SCHEMA_VERSION + 1;
-        conn.execute_batch(&format!("PRAGMA journal_mode=DELETE; PRAGMA user_version={newer};")).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode=DELETE; PRAGMA user_version={newer};"
+        ))
+        .unwrap();
         drop(conn);
-        assert_eq!(open_ready_for_runtime(&context).err().as_deref(), Some("unsupported memory database version"));
+        assert_eq!(
+            open_ready_for_runtime(&context).err().as_deref(),
+            Some("unsupported memory database version")
+        );
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
-        assert_eq!(conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "delete",
-                   "a refused newer database must keep its journal mode");
+        assert_eq!(
+            conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "delete",
+            "a refused newer database must keep its journal mode"
+        );
     }
 
     #[test]
     fn schema_version_migrates_unversioned_database_missing_fts_with_rows_grants_and_audit() {
         let (root, context) = isolated_fixture();
         let conn = Connection::open(root.0.join("data/memory.db")).unwrap();
-        conn.execute_batch(include_str!("../../her-memory/spec/memory-schema.sql")).unwrap();
-        write_memory(&conn, &MemoryInput {
-            owner_type: "session", owner_id: "group:55", scope: "group", kind: "fact",
-            subject: Some("topic"), content: "fts marker", tags: None, source: "fixture", importance: 0.5,
-        }).unwrap();
+        conn.execute_batch(include_str!("../../her-memory/spec/memory-schema.sql"))
+            .unwrap();
+        write_memory(
+            &conn,
+            &MemoryInput {
+                owner_type: "session",
+                owner_id: "group:55",
+                scope: "group",
+                kind: "fact",
+                subject: Some("topic"),
+                content: "fts marker",
+                tags: None,
+                source: "fixture",
+                importance: 0.5,
+            },
+        )
+        .unwrap();
         conn.execute_batch("INSERT INTO memory_acl(reader_type,reader_id,read_type,read_id,level,created_at) VALUES('session','group:56','session','group:55','read',1);
             INSERT INTO team_member(team_id,member_type,member_id) VALUES('t','session','group:55');
             INSERT INTO memory_audit(at,actor,action,memory_id,detail) VALUES(1,'fixture','write',1,NULL);").unwrap();
-        let before: Vec<String> = rows(&conn).into_iter().filter(|r| !r.starts_with("SELECT rowid, seg FROM memory_fts")).collect();
+        let before: Vec<String> = rows(&conn)
+            .into_iter()
+            .filter(|r| !r.starts_with("SELECT rowid, seg FROM memory_fts"))
+            .collect();
         conn.execute_batch("DROP TABLE memory_fts;").unwrap();
         drop(conn);
         let conn = open_ready_for_runtime(&context).unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), her_memory::SCHEMA_VERSION);
-        let after: Vec<String> = rows(&conn).into_iter().filter(|r| !r.starts_with("SELECT rowid, seg FROM memory_fts")).collect();
-        assert_eq!(after, before, "migration must keep rows, grants and audit unchanged");
-        assert_eq!(conn.query_row("SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'marker'", [], |r| r.get::<_, i64>(0)).unwrap(), 1,
-                   "missing FTS must be repopulated from the rows");
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            her_memory::SCHEMA_VERSION
+        );
+        let after: Vec<String> = rows(&conn)
+            .into_iter()
+            .filter(|r| !r.starts_with("SELECT rowid, seg FROM memory_fts"))
+            .collect();
+        assert_eq!(
+            after, before,
+            "migration must keep rows, grants and audit unchanged"
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'marker'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1,
+            "missing FTS must be repopulated from the rows"
+        );
     }
 
     struct FixtureRoot(PathBuf);
@@ -886,7 +1079,8 @@ mod tests {
         let (root_wal, context_wal) = isolated_fixture();
         {
             let conn = Connection::open(root_wal.0.join("data/memory.db")).unwrap();
-            conn.execute("CREATE TABLE memory(content TEXT)", []).unwrap();
+            conn.execute("CREATE TABLE memory(content TEXT)", [])
+                .unwrap();
         }
         let wal_victim = root_wal.0.join("wal-victim.bin");
         std::fs::write(&wal_victim, b"sidecar-victim").unwrap();

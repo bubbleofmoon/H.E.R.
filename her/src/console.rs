@@ -18777,6 +18777,149 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn seam4_memory_person_affinity_routes_enforce_admin_bounds_and_version_conflicts() {
+        let (_root, context) = fixture_runtime("seam4 person affinity", TOKEN);
+        let cfg = context.load_config().unwrap();
+        let store = crate::memory::open_store(&context, &cfg).unwrap();
+        store
+            .for_reader("group:7002")
+            .save_card_version(&crate::memory::DigestCardWrite {
+                person_id: "5001",
+                scope: "group:7002",
+                summary: "喜欢喝乌龙茶",
+                provenance: "inference",
+                pending: false,
+                source_run: Some("digest:1"),
+                evidence: &[crate::memory::CardEvidenceInput {
+                    conversation: "group:7002".into(),
+                    scope: "group".into(),
+                    message_seq: Some(3),
+                    quote: "今天泡了冷泡乌龙茶".into(),
+                    owner_fact: false,
+                }],
+                superseded_evidence_ids: &[],
+                clear_active: false,
+            })
+            .unwrap();
+        drop(store);
+
+        // Agent token and unauthenticated callers must be rejected on POST /api/memory/person/affinity.
+        let (agent_status, _) = agent_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({"person": "5001", "scope": "group:7002", "action": "set", "score": 70})),
+            "agent-tok",
+        );
+        assert_eq!(agent_status, 403, "agent credential must not mutate affinity");
+        let unauth_req = Request {
+            method: "POST".into(),
+            path: "/api/memory/person/affinity".into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: json!({"person": "5001", "scope": "group:7002", "action": "set", "score": 70})
+                .to_string(),
+            body_too_large: false,
+        };
+        assert_eq!(route_test(&unauth_req, &cfg, &context).0, 401);
+
+        // GET /api/memory/people and GET /api/memory/person include default neutral affinity.
+        let (status, list) = admin_request(&context, "GET", "/api/memory/people", None);
+        assert_eq!(status, 200, "{list}");
+        assert_eq!(list["people"][0]["affinity"]["score"], 50);
+        assert_eq!(list["people"][0]["affinity"]["band"], "普通");
+        assert_eq!(list["people"][0]["affinity"]["pinned"], false);
+        assert_eq!(list["people"][0]["affinity"]["version"], 0);
+
+        let (status, detail) = admin_request(
+            &context,
+            "GET",
+            "/api/memory/person?person=5001&scope=group:7002",
+            None,
+        );
+        assert_eq!(status, 200, "{detail}");
+        assert_eq!(detail["affinity"]["score"], 50);
+        assert_eq!(detail["affinity"]["band"], "普通");
+
+        // Invalid score bounds return 400.
+        let (bad_status, _) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({"person": "5001", "scope": "group:7002", "action": "set", "score": 101})),
+        );
+        assert_eq!(bad_status, 400);
+
+        // Set score to 76 (亲近) with expectedVersion: 0 -> version 1.
+        let (status, set_res) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({
+                "person": "5001",
+                "scope": "group:7002",
+                "action": "set",
+                "score": 76,
+                "expectedVersion": 0
+            })),
+        );
+        assert_eq!(status, 200, "{set_res}");
+        assert_eq!(set_res["affinity"]["score"], 76);
+        assert_eq!(set_res["affinity"]["band"], "亲近");
+        assert_eq!(set_res["affinity"]["version"], 1);
+        assert!(set_res["affinity"].get("reason").is_none());
+
+        // Stale expectedVersion returns 409 conflict.
+        let (conflict_status, _) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({
+                "person": "5001",
+                "scope": "group:7002",
+                "action": "set",
+                "score": 82,
+                "expectedVersion": 0
+            })),
+        );
+        assert_eq!(conflict_status, 409);
+
+        // Pin true -> version 2, then reset to 50 -> version 3 (preserving pin).
+        let (status, pin_res) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({
+                "person": "5001",
+                "scope": "group:7002",
+                "action": "pin",
+                "pinned": true,
+                "expectedVersion": 1
+            })),
+        );
+        assert_eq!(status, 200, "{pin_res}");
+        assert_eq!(pin_res["affinity"]["pinned"], true);
+        assert_eq!(pin_res["affinity"]["version"], 2);
+
+        let (status, reset_res) = admin_request(
+            &context,
+            "POST",
+            "/api/memory/person/affinity",
+            Some(&json!({
+                "person": "5001",
+                "scope": "group:7002",
+                "action": "reset",
+                "expectedVersion": 2
+            })),
+        );
+        assert_eq!(status, 200, "{reset_res}");
+        assert_eq!(reset_res["affinity"]["score"], 50);
+        assert_eq!(reset_res["affinity"]["band"], "普通");
+        assert_eq!(reset_res["affinity"]["pinned"], true);
+        assert_eq!(reset_res["affinity"]["version"], 3);
+    }
+
+    #[test]
     fn key_in_allowlist_handles_number_and_string_ids() {
         // 线上 allow.groups 是数字、allow.private 是字符串，两种都得认。
         let c = json!({

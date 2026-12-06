@@ -282,7 +282,11 @@ impl PartialEq for MemberImpression {
 }
 
 impl MemberImpression {
-    pub(crate) fn new(traits: Vec<String>, interaction_count: i64, last_seen_at: Option<i64>) -> Self {
+    pub(crate) fn new(
+        traits: Vec<String>,
+        interaction_count: i64,
+        last_seen_at: Option<i64>,
+    ) -> Self {
         Self {
             traits,
             interaction_count,
@@ -325,7 +329,10 @@ impl MemberImpression {
             "traits".to_string(),
             Value::Array(self.traits.iter().cloned().map(Value::String).collect()),
         );
-        out.insert("interactionCount".to_string(), json!(self.interaction_count));
+        out.insert(
+            "interactionCount".to_string(),
+            json!(self.interaction_count),
+        );
         if let Some(last_seen_at) = self.last_seen_at {
             out.insert("lastSeenAt".to_string(), json!(last_seen_at));
         }
@@ -411,10 +418,7 @@ impl WakeTriggersRecord {
     }
 
     pub(crate) fn keywords_raw(&self) -> Value {
-        self.fields
-            .get("keywords")
-            .cloned()
-            .unwrap_or(Value::Null)
+        self.fields.get("keywords").cloned().unwrap_or(Value::Null)
     }
 
     pub(crate) fn set_keywords_raw(&mut self, value: Value) {
@@ -437,10 +441,7 @@ impl WakeTriggersRecord {
     }
 
     pub(crate) fn drop_names_raw(&self) -> Value {
-        self.fields
-            .get("dropNames")
-            .cloned()
-            .unwrap_or(Value::Null)
+        self.fields.get("dropNames").cloned().unwrap_or(Value::Null)
     }
 
     pub(crate) fn set_drop_names_raw(&mut self, value: Value) {
@@ -528,9 +529,7 @@ impl WakeConfigRecord {
     }
 
     pub(crate) fn sleep_until_is_null(&self) -> bool {
-        self.fields
-            .get("sleepUntil")
-            .is_none_or(Value::is_null)
+        self.fields.get("sleepUntil").is_none_or(Value::is_null)
     }
 
     pub(crate) fn sleep_until_is_string(&self) -> bool {
@@ -616,10 +615,7 @@ impl WakeConfigRecord {
     }
 
     pub(crate) fn wake_count_raw(&self) -> Value {
-        self.fields
-            .get("wakeCount")
-            .cloned()
-            .unwrap_or(Value::Null)
+        self.fields.get("wakeCount").cloned().unwrap_or(Value::Null)
     }
 
     pub(crate) fn set_wake_count(&mut self, count: i64) {
@@ -646,7 +642,8 @@ impl WakeConfigRecord {
     }
 
     pub(crate) fn set_no_action_count(&mut self, count: u64) {
-        self.fields.insert("noActionCount".to_string(), json!(count));
+        self.fields
+            .insert("noActionCount".to_string(), json!(count));
     }
 
     pub(crate) fn confirmed_at(&self) -> Option<i64> {
@@ -682,8 +679,7 @@ impl WakeConfigRecord {
     }
 
     pub(crate) fn set_custom_keywords_for(&mut self, value: Value) {
-        self.fields
-            .insert("customKeywordsFor".to_string(), value);
+        self.fields.insert("customKeywordsFor".to_string(), value);
     }
 
     pub(crate) fn is_sleeping(&self) -> bool {
@@ -865,10 +861,7 @@ impl WakeLifecycleState {
     }
 
     pub(crate) fn bootstrap_sent(&self) -> bool {
-        self.fields
-            .get(BOOTSTRAP_SENT)
-            .and_then(Value::as_bool)
-            == Some(true)
+        self.fields.get(BOOTSTRAP_SENT).and_then(Value::as_bool) == Some(true)
     }
 
     pub(crate) fn set_bootstrap_sent(&mut self, sent: bool) {
@@ -989,10 +982,7 @@ impl WakeLifecycleState {
     }
 
     pub(crate) fn reach_out_pending(&self) -> bool {
-        self.fields
-            .get(REACH_OUT_PENDING)
-            .and_then(Value::as_bool)
-            == Some(true)
+        self.fields.get(REACH_OUT_PENDING).and_then(Value::as_bool) == Some(true)
     }
 
     pub(crate) fn set_reach_out_pending(&mut self, pending: bool) {
@@ -1182,7 +1172,8 @@ impl Conversation {
 
     pub(crate) fn wake_config_mut(&mut self) -> &mut WakeConfigRecord {
         self.wake_config_dirty = true;
-        self.wake_config.get_or_insert_with(WakeConfigRecord::default)
+        self.wake_config
+            .get_or_insert_with(WakeConfigRecord::default)
     }
 
     pub(crate) fn wake_config_value(&self) -> Value {
@@ -1392,7 +1383,11 @@ impl Conversation {
     }
 
     #[cfg(test)]
-    pub(crate) fn try_set_field(&mut self, name: impl Into<String>, value: Value) -> Result<(), Failure> {
+    pub(crate) fn try_set_field(
+        &mut self,
+        name: impl Into<String>,
+        value: Value,
+    ) -> Result<(), Failure> {
         let name = name.into();
         if is_reserved_typed_field(&name) {
             return Err((
@@ -1546,11 +1541,7 @@ impl SocialDocument {
         }
     }
 
-    pub(crate) fn replace_all_with_reset(
-        &mut self,
-        kept: Map<String, Value>,
-        reset_epoch: String,
-    ) {
+    pub(crate) fn replace_all_with_reset(&mut self, kept: Map<String, Value>, reset_epoch: String) {
         self.paused_raw = None;
         self.reset_epoch_raw = Some(Value::String(reset_epoch));
         self.conversations = kept;
@@ -1653,7 +1644,16 @@ impl<'a> ConversationState<'a> {
         &self,
         f: impl FnOnce(&mut SocialDocument) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        let _gate = acquire(self.context)?;
+        let gate = acquire(self.context)?;
+        self.update_document_locked(&gate, f)
+    }
+
+    /// Update the whole `social-v2.json` document under a social gate already held by the caller.
+    pub(crate) fn update_document_locked<T>(
+        &self,
+        _gate: &Gate,
+        f: impl FnOnce(&mut SocialDocument) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let value = read_console_document(self.context)?;
         let mut doc = SocialDocument::from_value(value)?;
         let result = f(&mut doc)?;
@@ -1805,10 +1805,7 @@ pub(crate) fn read_console_document(context: &RuntimeContext) -> Result<Value, F
 }
 
 pub(crate) fn strip_receipts(state: &mut Value) {
-    if let Some(conversations) = state
-        .get_mut(CONVERSATIONS)
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(conversations) = state.get_mut(CONVERSATIONS).and_then(Value::as_object_mut) {
         strip_receipts_in_map(conversations);
     }
 }
@@ -1838,6 +1835,13 @@ impl std::fmt::Debug for Gate {
 thread_local! {
     static ON_GATE_CONTENTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn on_gate_contention(notify: impl FnOnce() + 'static) {
+    ON_GATE_CONTENTION.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(notify));
+    });
 }
 
 /// Acquire `locks/social-v2.lock` with bounded retry. If `context.console_authority` is present,
@@ -2075,7 +2079,11 @@ mod tests {
         let conv = state.read("group:1").unwrap().unwrap();
         assert_eq!(conv.token(), Some("tok-1"));
         assert_eq!(conv.generation(), Some(token_epoch("tok-1")));
-        assert_eq!(conv.unread_count(), 2, "non-object unread entries are skipped tolerantly");
+        assert_eq!(
+            conv.unread_count(),
+            2,
+            "non-object unread entries are skipped tolerantly"
+        );
         assert_eq!(conv.unread()[0].safe_seq(), Some(1));
         assert_eq!(conv.unread()[1].safe_seq(), None);
         assert_eq!(conv.unread()[1].raw_i64_seq(), Some(unsafe_seq));
@@ -2311,7 +2319,9 @@ mod tests {
   "resetEpoch": 7,
   "topLast": "z"
 }"#;
-        let path = context.resolve_path(RuntimeArea::Data, FILE, PathIntent::WriteFile).unwrap();
+        let path = context
+            .resolve_path(RuntimeArea::Data, FILE, PathIntent::WriteFile)
+            .unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, raw_json).unwrap();
 
@@ -2333,10 +2343,21 @@ mod tests {
             .unwrap();
 
         let written: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        let top_keys: Vec<&str> = written.as_object().unwrap().keys().map(String::as_str).collect();
+        let top_keys: Vec<&str> = written
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert_eq!(
             top_keys,
-            vec!["topFirst", "paused", "conversations", "resetEpoch", "topLast"]
+            vec![
+                "topFirst",
+                "paused",
+                "conversations",
+                "resetEpoch",
+                "topLast"
+            ]
         );
         let conv_obj = written["conversations"]["group:order"].as_object().unwrap();
         let conv_keys: Vec<&str> = conv_obj.keys().map(String::as_str).collect();
@@ -2452,7 +2473,11 @@ mod tests {
             "lastExtra": 42
         });
         let mut conv = Conversation::from_value(&raw).unwrap();
-        assert_eq!(conv.to_value(), raw, "unmodified parse must round-trip identically");
+        assert_eq!(
+            conv.to_value(),
+            raw,
+            "unmodified parse must round-trip identically"
+        );
         assert_eq!(conv.wake_lifecycle().engaged_at(), 100);
         assert_eq!(conv.wake_lifecycle().wake_times(), vec![10, 20]);
         assert_eq!(conv.wake_lifecycle().directed_wake_times(), vec![30]);
@@ -2469,10 +2494,16 @@ mod tests {
         assert_eq!(serialized["lastExtra"], json!(42));
         assert_eq!(serialized["wakeConfig"]["customLead"], json!(9));
         assert_eq!(serialized["wakeConfig"]["customTrail"], json!(true));
-        assert_eq!(serialized["wakeConfig"]["triggers"]["customTrig"], json!("keep-trig"));
+        assert_eq!(
+            serialized["wakeConfig"]["triggers"]["customTrig"],
+            json!("keep-trig")
+        );
         assert_eq!(serialized["wakeConfig"]["noActionCount"], json!(0));
         assert_eq!(serialized["wakeConfig"]["sleepRetired"], json!(true));
-        assert!(serialized.get("preSleepWaitObservedAt").is_none(), "omitted fields must not be synthesized");
+        assert!(
+            serialized.get("preSleepWaitObservedAt").is_none(),
+            "omitted fields must not be synthesized"
+        );
     }
 
     #[test]
@@ -2503,7 +2534,11 @@ mod tests {
         assert!(cleared.get("lastReachOutTarget").is_none());
         assert!(cleared.get("reachOutPending").is_none());
 
-        for reserved in ["unansweredReachOuts", "lastReachOutTarget", "reachOutPending"] {
+        for reserved in [
+            "unansweredReachOuts",
+            "lastReachOutTarget",
+            "reachOutPending",
+        ] {
             assert!(
                 conv.try_set_field(reserved, json!(99)).is_err(),
                 "{reserved} must be guarded against untyped try_set_field"
