@@ -222,25 +222,78 @@ fn note(context: &RuntimeContext, key: &str, outcome: Outcome, reason: &str) {
 /// thread (or a gateway connection) per message.
 struct Outbox<T> {
     tx: std::sync::mpsc::SyncSender<T>,
+    #[cfg(test)]
+    pending: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
+}
+
+#[cfg(test)]
+struct PendingDecrement(std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>);
+
+#[cfg(test)]
+impl Drop for PendingDecrement {
+    fn drop(&mut self) {
+        let mut count = self.0 .0.lock().unwrap_or_else(|p| p.into_inner());
+        *count = count.saturating_sub(1);
+        self.0 .1.notify_all();
+    }
 }
 
 impl<T: Send + 'static> Outbox<T> {
     fn start(capacity: usize, deliver: impl Fn(T) + Send + 'static) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<T>(capacity);
+        #[cfg(test)]
+        let pending = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        #[cfg(test)]
+        let worker_pending = pending.clone();
         std::thread::Builder::new()
             .name("admin-alert".to_string())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
+                    #[cfg(test)]
+                    let _dec = PendingDecrement(worker_pending.clone());
                     deliver(job);
                 }
             })
             .expect("the alert worker thread starts");
-        Self { tx }
+        Self {
+            tx,
+            #[cfg(test)]
+            pending,
+        }
     }
 
     /// `false` when the queue is full (the alert is dropped, never queued without bound).
     fn submit(&self, job: T) -> bool {
-        self.tx.try_send(job).is_ok()
+        #[cfg(test)]
+        {
+            let mut count = self.pending.0.lock().unwrap_or_else(|p| p.into_inner());
+            *count += 1;
+        }
+        let ok = self.tx.try_send(job).is_ok();
+        #[cfg(test)]
+        if !ok {
+            let mut count = self.pending.0.lock().unwrap_or_else(|p| p.into_inner());
+            *count = count.saturating_sub(1);
+            self.pending.1.notify_all();
+        }
+        ok
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.pending.0.lock().unwrap_or_else(|p| p.into_inner());
+        while *guard > 0 {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next, _) = self
+                .pending
+                .1
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            guard = next;
+        }
     }
 }
 
@@ -446,6 +499,15 @@ fn deliver_private_with(
     }
 }
 
+static OUTBOX: OnceLock<Outbox<PrivateJob>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn flush_outbox_for_test() {
+    if let Some(outbox) = OUTBOX.get() {
+        outbox.wait_idle(std::time::Duration::from_secs(30));
+    }
+}
+
 fn send_private_job(
     context: &RuntimeContext,
     owner: i64,
@@ -453,7 +515,6 @@ fn send_private_job(
     key: String,
     target: AlertTarget,
 ) -> bool {
-    static OUTBOX: OnceLock<Outbox<PrivateJob>> = OnceLock::new();
     let outbox = OUTBOX.get_or_init(|| Outbox::start(32, |job| { deliver_private(job); }));
     let accepted = outbox.submit(PrivateJob {
         context: context.clone(),
