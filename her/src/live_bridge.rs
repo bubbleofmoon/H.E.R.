@@ -109,6 +109,8 @@ pub(crate) struct Event {
     #[serde(default)]
     pub(crate) status: Option<Value>,
     #[serde(default)]
+    pub(crate) retcode: Option<i64>,
+    #[serde(default)]
     pub(crate) echo: Option<Value>,
     #[serde(default)]
     pub(crate) data: Option<Value>,
@@ -975,20 +977,33 @@ pub(crate) fn wake_cfg_of(cfg_raw: &Value) -> wake::WakeCfg {
     }
 }
 
+enum SingleInstance {
+    Acquired(lifecycle::OwnerGuard),
+    Held,
+    Unknown(String),
+}
+
 /// The OS-held owner gate, not the age or contents of a lock file, decides ownership.
-fn acquire_single_instance(context: &runtime::RuntimeContext) -> Option<lifecycle::OwnerGuard> {
+fn acquire_single_instance_outcome(context: &runtime::RuntimeContext) -> SingleInstance {
     let relative = "logs/rbridge-live.lock";
-    let path = context
-        .resolve_path(
-            runtime::RuntimeArea::Data,
-            relative,
-            runtime::PathIntent::WriteFile,
-        )
-        .map_err(|e| println!("[her] owner path unavailable: {e}"))
-        .ok()?;
-    let identity = lifecycle::current_identity()
-        .map_err(|e| println!("[her] identity unavailable: {e}"))
-        .ok()?;
+    let path = match context.resolve_path(
+        runtime::RuntimeArea::Data,
+        relative,
+        runtime::PathIntent::WriteFile,
+    ) {
+        Ok(path) => path,
+        Err(e) => {
+            println!("[her] owner path unavailable: {e}");
+            return SingleInstance::Unknown(e.to_string());
+        }
+    };
+    let identity = match lifecycle::current_identity() {
+        Ok(identity) => identity,
+        Err(e) => {
+            println!("[her] identity unavailable: {e}");
+            return SingleInstance::Unknown(e);
+        }
+    };
     let groups = {
         let args: Vec<String> = std::env::args().collect();
         Some(parse_live_groups(
@@ -1003,13 +1018,25 @@ fn acquire_single_instance(context: &runtime::RuntimeContext) -> Option<lifecycl
         identity,
         groups,
         now_ms() as i64,
-        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(1500),
     ) {
-        lifecycle::Acquire::Acquired(owner) => Some(owner),
-        other => {
+        lifecycle::Acquire::Acquired(owner) => SingleInstance::Acquired(owner),
+        other @ lifecycle::Acquire::Held { .. } => {
             println!("[her] owner unavailable: {other:?}");
-            None
+            SingleInstance::Held
         }
+        lifecycle::Acquire::Unknown(reason) => {
+            println!("[her] owner gate error: {reason}");
+            SingleInstance::Unknown(reason)
+        }
+    }
+}
+
+#[cfg(test)]
+fn acquire_single_instance(context: &runtime::RuntimeContext) -> Option<lifecycle::OwnerGuard> {
+    match acquire_single_instance_outcome(context) {
+        SingleInstance::Acquired(owner) => Some(owner),
+        SingleInstance::Held | SingleInstance::Unknown(_) => None,
     }
 }
 
@@ -1258,16 +1285,30 @@ pub(crate) async fn run(
             std::process::exit(3);
         }
     }
-    let Some(mut lock) = acquire_single_instance(runtime_context) else {
-        recovery_log::record(
-            runtime_context,
-            run_record::Trigger::Startup,
-            run_record::Component::Process,
-            "single-instance",
-            run_record::Outcome::Skipped,
-            "another bridge process owns this runtime; this one exits",
-        );
-        return Ok(());
+    let lock = match acquire_single_instance_outcome(runtime_context) {
+        SingleInstance::Acquired(lock) => lock,
+        SingleInstance::Held => {
+            recovery_log::record(
+                runtime_context,
+                run_record::Trigger::Startup,
+                run_record::Component::Process,
+                "single-instance",
+                run_record::Outcome::Skipped,
+                "another bridge process owns this runtime; this one exits",
+            );
+            return Ok(());
+        }
+        SingleInstance::Unknown(reason) => {
+            recovery_log::record(
+                runtime_context,
+                run_record::Trigger::Startup,
+                run_record::Component::Process,
+                "single-instance",
+                run_record::Outcome::Unknown,
+                &reason,
+            );
+            return Err(reason.into());
+        }
     };
     session_map::verify_cutover(runtime_context)?;
     let mut ws = runtime_context
@@ -1298,9 +1339,17 @@ pub(crate) async fn run(
     // The marker is diagnostic; only the held OS gate decides ownership.
     let mut lock_touched = std::time::Instant::now();
 
+    if let Err(error) = crate::config_tx::reconcile_snowluma_mirror(runtime_context) {
+        let safe_error = crate::model_view::scrub_secrets(
+            &error,
+            &crate::settings::stored_secrets(runtime_context).unwrap_or_default(),
+        );
+        crate::safe_eprintln!("[her] ⚠️ SnowLuma settings mirror reconciliation deferred: {safe_error}");
+    }
     let mut cfg_raw = runtime_context.load_config().map_err(|e| e.to_string())?;
     crate::backup::sweep_stale_scratch(runtime_context, &cfg_raw);
     gateway_health::with(|h| h.configure(&cfg_raw));
+    gateway_health::publish(runtime_context);
     let mut token = Some(onebot::ws_token_from_config(&cfg_raw)).filter(|t| !t.is_empty());
 
     println!("[her] mode: --live 已指定（是否真发消息还要看 --live-groups）");
@@ -1390,12 +1439,14 @@ pub(crate) async fn run(
     let mut refusals = UnreadableRefusals::default();
     let mut pending_mute_events: std::collections::VecDeque<PendingMuteEvent> =
         std::collections::VecDeque::new();
+    let lock = std::sync::Arc::new(std::sync::Mutex::new(lock));
     let heartbeat_name = "rust-heartbeat-live.json";
     publish_live_heartbeat(runtime_context, heartbeat_name, &initial_startup.0, false);
     let (gateway_tx, mut gateway_rx) = tokio::sync::watch::channel(false);
-    {
+    let heartbeat_task = {
         let groups = initial_startup.0.clone();
         let heartbeat_context = runtime_context.clone();
+        let hb_lock = std::sync::Arc::clone(&lock);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1407,10 +1458,13 @@ pub(crate) async fn run(
                     }
                 }
                 let connected = *gateway_rx.borrow_and_update();
+                if let Ok(mut guard) = hb_lock.lock() {
+                    let _ = guard.refresh(now_ms() as i64);
+                }
                 publish_live_heartbeat(&heartbeat_context, heartbeat_name, &groups, connected);
             }
-        });
-    }
+        })
+    };
     let mut initial_startup = Some(initial_startup);
     'reconnect: loop {
         // Isolated startup validates all selected-root state before contacting its WebSocket.
@@ -1433,7 +1487,16 @@ pub(crate) async fn run(
                 .headers_mut()
                 .insert("Authorization", format!("Bearer {t}").parse()?);
         }
-        let (mut stream, _resp) = match connect_async(request).await {
+        let connect_res = match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            connect_async(request),
+        )
+        .await
+        {
+            Ok(res) => res.map_err(|e| e.to_string()),
+            Err(_) => Err("gateway WebSocket connect timed out".to_string()),
+        };
+        let (mut stream, _resp) = match connect_res {
             Ok(x) => x,
             Err(e) => {
                 let mut wait = gateway_backoff.on_failure(dependency::jitter_unit(
@@ -1445,15 +1508,26 @@ pub(crate) async fn run(
                     wait / 1000,
                     gateway_backoff.streak()
                 );
-                gateway_health::with(|h| h.connected = false);
+                gateway_health::with(|h| h.note_disconnected());
+                gateway_health::publish(runtime_context);
                 set_gateway_connected(&gateway_tx, false);
+                let secrets = {
+                    let mut list = crate::model_view::collect_secrets(runtime_context, &cfg_raw);
+                    if let Some(tok) = token.as_ref() {
+                        if !list.contains(tok) {
+                            list.push(tok.clone());
+                        }
+                    }
+                    list
+                };
+                let safe_err = crate::model_view::scrub_secrets(&format!("gateway connection failed: {e}"), &secrets);
                 recovery_log::record(
                     runtime_context,
                     run_record::Trigger::Timer,
                     run_record::Component::Onebot,
                     "connect-failed",
                     run_record::Outcome::Failed,
-                    &format!("gateway connection failed: {e}"),
+                    &safe_err,
                 );
                 if gateway_backoff.should_warn() {
                     println!(
@@ -1486,7 +1560,9 @@ pub(crate) async fn run(
                     wait = 500;
                 }
                 if lock_touched.elapsed().as_secs() >= 10 {
-                    let _ = lock.refresh(now_ms() as i64);
+                    if let Ok(mut guard) = lock.lock() {
+                        let _ = guard.refresh(now_ms() as i64);
+                    }
                     lock_touched = std::time::Instant::now();
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
@@ -1494,7 +1570,8 @@ pub(crate) async fn run(
             }
         };
         println!("[her] connected");
-        gateway_health::with(|h| h.connected = true);
+        gateway_health::with(|h| h.note_connected());
+        gateway_health::publish(runtime_context);
         if gateway_backoff.streak() > 0 {
             recovery_log::record(
                 runtime_context,
@@ -1539,7 +1616,7 @@ pub(crate) async fn run(
             gap_admitted = gap_lists(runtime_context.load_config(), &gap_admitted);
             let (groups, privates) = gap_admitted.clone();
             let opened = journal
-                .run(move |j| inbound::open_reconnect_gaps(j, &groups, &privates, now_ms() as i64))
+                .open_reconnect_gaps(groups, privates, now_ms() as i64)
                 .await;
             if let Err(error) = opened {
                 println!("[her] ❌ 断线缺口记录失败：{error}");
@@ -1587,6 +1664,7 @@ pub(crate) async fn run(
         let mut unreadable_card_warned = false;
         let mut last_mute_recheck = std::time::Instant::now();
         let mut last_prune = std::time::Instant::now();
+        let mut active_prune: Option<tokio::task::JoinHandle<()>> = None;
         let mut replay_queue: std::collections::VecDeque<QueuedReplay> =
             std::collections::VecDeque::new();
         let replay_cfg = runtime_context.load_config();
@@ -1674,17 +1752,21 @@ pub(crate) async fn run(
             let tick_now = now_ms() as i64;
 
             if lock_touched.elapsed().as_secs() >= 10 {
-                let _ = lock.refresh(tick_now);
+                if let Ok(mut guard) = lock.lock() {
+                    let _ = guard.refresh(tick_now);
+                }
                 lock_touched = std::time::Instant::now();
             }
-            if last_prune.elapsed().as_secs() >= 3600 {
+            if last_prune.elapsed().as_secs() >= 3600
+                && active_prune.as_ref().is_none_or(|handle| handle.is_finished())
+            {
                 last_prune = std::time::Instant::now();
                 let pruning = journal.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = pruning.run(|j| j.prune(now_ms() as i64)).await {
+                active_prune = Some(tokio::spawn(async move {
+                    if let Err(error) = pruning.prune(now_ms() as i64).await {
                         println!("[her] ❌ 入站库保留清理失败：{error}");
                     }
-                });
+                }));
             }
             replay_queue.extend(
                 turn_recovery::take_resumable()
@@ -1916,11 +1998,13 @@ pub(crate) async fn run(
             };
             if !replayed {
                 got_traffic = true;
-                dependency_watch::note_frame(
+                if dependency_watch::note_frame(
                     &ev.post_type,
                     &ev.meta_event_type,
                     ev.status.as_ref(),
-                );
+                ) {
+                    gateway_health::publish(runtime_context);
+                }
                 if let Some(at) = seen.observe(now_ms() as i64, &ev.post_type) {
                     journal.touch_seen(at).await?;
                 }
@@ -1943,7 +2027,8 @@ pub(crate) async fn run(
             }
 
             if ev.echo.is_some() {
-                if let Some(echo) = ev.echo.as_ref().and_then(|e| e.as_str()) {
+                let echo_str = ev.echo.as_ref().and_then(|e| e.as_str());
+                if let Some(echo) = echo_str {
                     if let Some(gid) = echo.strip_prefix("card:").and_then(|s| s.parse::<i64>().ok())
                     {
                         let card = ev
@@ -1958,6 +2043,22 @@ pub(crate) async fn run(
                             self_cards.insert(gid, card);
                         }
                     }
+                }
+                if echo_str == Some("login") {
+                    let status_ok = ev
+                        .status
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s == "ok");
+                    let retcode_ok = ev.retcode.is_none_or(|r| r == 0);
+                    let valid_uid = ev
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("user_id"))
+                        .and_then(protocol_integer)
+                        .is_some_and(|id| id > 0);
+                    gateway_health::with(|h| h.note_login(status_ok && retcode_ok && valid_uid));
+                    gateway_health::publish(runtime_context);
                 }
                 if let Some(d) = &ev.data {
                     if self_nick.is_empty() {
@@ -2475,12 +2576,16 @@ pub(crate) async fn run(
                 println!("[her] ❌ 记录最后存活时刻失败：{error}");
             }
         }
+        if let Some(prune) = active_prune.take() {
+            let _ = prune.await;
+        }
+        gateway_health::with(|h| h.note_disconnected());
+        gateway_health::publish(runtime_context);
+        set_gateway_connected(&gateway_tx, false);
         if no_reconnect {
             println!("[her] --no-reconnect：不重连，直接退出");
             break 'reconnect;
         }
-        gateway_health::with(|h| h.connected = false);
-        set_gateway_connected(&gateway_tx, false);
         if got_traffic {
             gateway_backoff.on_traffic();
         }
@@ -2513,6 +2618,9 @@ pub(crate) async fn run(
         tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
     }
 
+    drop(gateway_tx);
+    let _ = heartbeat_task.await;
+    journal.drain().await;
     println!("[her] 退出（重连循环已结束）");
     Ok(())
 }

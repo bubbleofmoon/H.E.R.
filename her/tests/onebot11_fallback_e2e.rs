@@ -245,6 +245,7 @@ struct OneBot11WsServer {
     auth_headers: Arc<Mutex<Vec<Option<String>>>>,
     connections: Arc<AtomicUsize>,
     close_first: Arc<AtomicBool>,
+    reject_reconnects: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -257,11 +258,13 @@ impl OneBot11WsServer {
         let auth_headers = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicUsize::new(0));
         let close_first = Arc::new(AtomicBool::new(false));
+        let reject_reconnects = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let (auth_ref, conn_ref, close_ref, stop_ref) = (
+        let (auth_ref, conn_ref, close_ref, reject_ref, stop_ref) = (
             auth_headers.clone(),
             connections.clone(),
             close_first.clone(),
+            reject_reconnects.clone(),
             stop.clone(),
         );
         let worker = thread::spawn(move || {
@@ -278,6 +281,10 @@ impl OneBot11WsServer {
                     let Ok(Ok((socket, _))) = accept else {
                         continue;
                     };
+                    if reject_ref.load(Ordering::SeqCst) {
+                        drop(socket);
+                        continue;
+                    }
                     let idx = conn_ref.fetch_add(1, Ordering::SeqCst);
                     let auth_slot = Arc::new(Mutex::new(None::<String>));
                     let slot = auth_slot.clone();
@@ -369,6 +376,7 @@ impl OneBot11WsServer {
             auth_headers,
             connections,
             close_first,
+            reject_reconnects,
             stop,
             worker: Some(worker),
         }
@@ -403,6 +411,28 @@ fn http_get_json(port: u16, path: &str) -> (u16, Value) {
     .expect("write console request");
     let mut raw = String::new();
     stream.read_to_string(&mut raw).expect("read console reply");
+    let (head, body) = raw.split_once("\r\n\r\n").expect("http split");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("http status");
+    (status, serde_json::from_str(body).expect("json body"))
+}
+
+fn http_get_public_json(port: u16, path: &str) -> (u16, Value) {
+    let mut stream =
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(5))
+            .expect("connect console");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write public console request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read public reply");
     let (head, body) = raw.split_once("\r\n\r\n").expect("http split");
     let status = head
         .lines()
@@ -672,4 +702,131 @@ fn onebot11_fallback_adapter_e2e() {
         "onebot11 mode must not run SnowLuma token-heal: {run_record}"
     );
     assert_eq!(decoy_webui.hits(), 0, "decoy WebUI must remain untouched");
+}
+
+#[test]
+fn t570_onebot11_readiness_fails_on_disconnect_and_recovers_on_reconnect() {
+    let root = RuntimeRoot::new("t570-ob11-readiness");
+    let ob_http = OneBot11HttpServer::start(json!({
+        "status": "ok",
+        "retcode": 0,
+        "data": {"online": true}
+    }));
+    let ob_ws = OneBot11WsServer::start();
+
+    fs::write(
+        root.join("data/social-v2.json"),
+        json!({"conversations": {}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("data/mode.json"),
+        json!({"mode": "chat"}).to_string(),
+    )
+    .unwrap();
+    support::write_dependencies(&root, "http://127.0.0.1:1", &ob_http.url, Some(&ob_ws.url));
+
+    let mut config = json!({
+        "consoleToken": CONSOLE_TOKEN,
+        "consolePort": 0,
+        "ownerQQ": OWNER_QQ,
+        "allow": {"groups": [GROUP_ID], "private": []},
+        "gateway": {
+            "kind": "onebot11",
+            "accessToken": HTTP_TOKEN,
+            "wsAccessToken": WS_TOKEN
+        },
+        "tasks": disabled_tasks(),
+        "backends": {"mcpRustBridge": false},
+        "rollout": {"rustGroups": []}
+    });
+
+    let (console_child, console_port) = start_console(Duration::from_secs(15), |port| {
+        config["consolePort"] = json!(port);
+        fs::write(root.join("config/config.json"), config.to_string()).unwrap();
+        hidden_cmd(env!("CARGO_BIN_EXE_her"))
+            .args(["--console-serve", "--console-port", &port.to_string()])
+            .arg("--runtime-root")
+            .arg(root.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn console")
+    });
+    let _console = OwnedChild(console_child);
+
+    let _live = OwnedChild(
+        hidden_cmd(env!("CARGO_BIN_EXE_her"))
+            .args([
+                "--live",
+                "--live-groups",
+                &format!("group:{GROUP_ID}"),
+                "--console-port",
+                &console_port.to_string(),
+            ])
+            .arg("--runtime-root")
+            .arg(root.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn live bridge"),
+    );
+
+    // 1. Connected + logged in => /api/health & /api/status report onebot11 ready=true.
+    let mut last_health = Value::Null;
+    let mut last_status_ep = Value::Null;
+    assert!(
+        wait_until(Duration::from_secs(15), Duration::from_millis(25), || {
+            let (hc, hb) = http_get_public_json(console_port, "/api/health");
+            let (sc, sb) = http_get_json(console_port, "/api/status");
+            last_health = hb.clone();
+            last_status_ep = sb.clone();
+            hc == 200
+                && sc == 200
+                && hb["gateway"]["gatewayKind"] == "onebot11"
+                && hb["gateway"]["connected"] == true
+                && hb["gateway"]["ready"] == true
+                && sb["gateway"]["ready"] == true
+                && sb["snowluma"]["ready"] == true
+        }),
+        "initial readiness did not turn true: health={last_health} status={last_status_ep}"
+    );
+
+    // 2. Disconnect WS and temporarily reject reconnects => readiness must fail promptly.
+    ob_ws.reject_reconnects.store(true, Ordering::SeqCst);
+    ob_ws.close_first.store(true, Ordering::SeqCst);
+    assert!(
+        wait_until(Duration::from_secs(15), Duration::from_millis(25), || {
+            let (_, hb) = http_get_public_json(console_port, "/api/health");
+            let (_, sb) = http_get_json(console_port, "/api/status");
+            last_health = hb.clone();
+            last_status_ep = sb.clone();
+            hb["gateway"]["connected"] == false
+                && hb["gateway"]["ready"] == false
+                && sb["gateway"]["connected"] == false
+                && sb["gateway"]["ready"] == false
+                && sb["snowluma"]["ready"] == false
+        }),
+        "disconnected gateway did not fail readiness: health={last_health} status={last_status_ep}"
+    );
+
+    // 3. Allow reconnect => readiness recovers to true.
+    ob_ws.reject_reconnects.store(false, Ordering::SeqCst);
+    assert!(
+        wait_until(Duration::from_secs(15), Duration::from_millis(25), || {
+            let (_, hb) = http_get_public_json(console_port, "/api/health");
+            let (_, sb) = http_get_json(console_port, "/api/status");
+            last_health = hb.clone();
+            last_status_ep = sb.clone();
+            ob_ws.connections.load(Ordering::SeqCst) >= 2
+                && hb["gateway"]["connected"] == true
+                && hb["gateway"]["ready"] == true
+                && sb["gateway"]["connected"] == true
+                && sb["gateway"]["ready"] == true
+                && sb["snowluma"]["ready"] == true
+        }),
+        "reconnected gateway did not recover readiness: health={last_health} status={last_status_ep}"
+    );
 }

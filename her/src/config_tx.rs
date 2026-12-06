@@ -192,6 +192,14 @@ pub(crate) fn write_selected_config_text(
     context: &RuntimeContext,
     text: &str,
 ) -> Result<ConfigDiff, String> {
+    write_selected_config_text_with_authority(context, text, None)
+}
+
+pub(crate) fn write_selected_config_text_with_authority(
+    context: &RuntimeContext,
+    text: &str,
+    authority: Option<&crate::runtime::AuthorityGuard<'_>>,
+) -> Result<ConfigDiff, String> {
     let mut doc: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|_| "runtime config is invalid".to_string())?;
     let current = context
@@ -217,7 +225,12 @@ pub(crate) fn write_selected_config_text(
         .read_optional_text(RuntimeArea::Config, "config.json")
         .map(Option::unwrap_or_default)
         .map_err(|e| format!("cannot read config.json before the write: {e}"))?;
-    context.write_atomic(RuntimeArea::Config, "config.json", text.as_bytes())?;
+    context.write_atomic_from(
+        RuntimeArea::Config,
+        "config.json",
+        &mut text.as_bytes(),
+        authority,
+    )?;
     Ok(ConfigDiff {
         before,
         after: text.to_string(),
@@ -367,6 +380,21 @@ pub(crate) fn finish_startup_write_back(context: &RuntimeContext) {
     }
 }
 
+fn scrub_snowluma_error(
+    context: &RuntimeContext,
+    doc: &Value,
+    access_token: &str,
+    message: &str,
+) -> String {
+    let mut secrets = crate::model_view::collect_secrets(context, doc);
+    if !access_token.is_empty() && !secrets.iter().any(|s| s == access_token) {
+        secrets.push(access_token.to_string());
+    }
+    secrets.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    crate::model_view::scrub_secrets(message, &secrets)
+}
+
 pub(crate) fn persist_snowluma_endpoint(
     context: &RuntimeContext,
     access_token: &str,
@@ -374,35 +402,152 @@ pub(crate) fn persist_snowluma_endpoint(
     http_url: Option<&str>,
 ) -> Result<Vec<&'static str>, String> {
     let _gate = acquire_config_gate(context).map_err(|(_, message)| message)?;
+    let authority = context.authority_gate()?;
     let mut doc = raw_config_for_write(context).map_err(|e| e.message().to_string())?;
+    let existing_overrides = crate::settings::snowluma_overrides(context)?;
     let mut changed: Vec<&'static str> = Vec::new();
-    let snowluma = doc
-        .as_object_mut()
-        .expect("raw_config_for_write returns an object")
-        .entry("snowluma".to_string())
-        .or_insert_with(|| json!({}));
-    let Some(snowluma) = snowluma.as_object_mut() else {
-        return Err("config.json snowluma is not an object".to_string());
-    };
-    for (name, value) in [
-        ("accessToken", Some(access_token)),
-        ("wsUrl", ws_url),
-        ("httpUrl", http_url),
-    ] {
-        let Some(value) = value.filter(|v| !v.is_empty()) else {
-            continue;
+    let mut db_needs_write = false;
+    {
+        let root = doc
+            .as_object_mut()
+            .ok_or_else(|| "runtime config is invalid".to_string())?;
+        let snowluma = root
+            .entry("snowluma".to_string())
+            .or_insert_with(|| json!({}));
+        let Some(snowluma) = snowluma.as_object_mut() else {
+            return Err("config.json snowluma is not an object".to_string());
         };
-        if snowluma.get(name).and_then(Value::as_str) != Some(value) {
-            snowluma.insert(name.to_string(), json!(value));
-            changed.push(name);
+        for (name, pointer, value) in [
+            ("accessToken", "/snowluma/accessToken", Some(access_token)),
+            ("wsUrl", "/snowluma/wsUrl", ws_url),
+            ("httpUrl", "/snowluma/httpUrl", http_url),
+        ] {
+            let Some(value) = value.filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let stored = existing_overrides
+                .iter()
+                .find(|(p, _)| *p == pointer)
+                .map(|(_, v)| v.as_str());
+            if stored != Some(value) {
+                db_needs_write = true;
+            }
+            if snowluma.get(name).and_then(Value::as_str) != Some(value) {
+                snowluma.insert(name.to_string(), json!(value));
+                changed.push(name);
+            }
         }
     }
+    if !db_needs_write && changed.is_empty() {
+        return Ok(changed);
+    }
+
+    // Step 1 (Authoritative): commit healed SnowLuma credentials/endpoints into `settings.db`.
+    if db_needs_write {
+        if let Err(error) =
+            crate::settings::persist_snowluma_settings(context, access_token, ws_url, http_url)
+        {
+            return Err(scrub_snowluma_error(context, &doc, access_token, &error));
+        }
+    }
+
+    #[cfg(any(test, feature = "parity-clock"))]
+    if std::env::var("HER_TEST_FAIL_SNOWLUMA_MIRROR").as_deref() == Ok("exit") {
+        std::process::exit(87);
+    }
+
     if changed.is_empty() {
         return Ok(changed);
     }
-    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
-    let _diff = write_selected_config_text(context, &text)?;
+
+    // Step 2 (Mirror): write updated `config.json` without rolling back Step 1 on mirror failure.
+    let text = match serde_json::to_string_pretty(&doc) {
+        Ok(pretty) => format!("{pretty}\n"),
+        Err(error) => {
+            let scrubbed = scrub_snowluma_error(context, &doc, access_token, &error.to_string());
+            crate::safe_eprintln!(
+                "[snowluma] ⚠️ settings.db committed, but config.json mirror serialize failed: {scrubbed}"
+            );
+            crate::recovery_log::record(
+                context,
+                crate::run_record::Trigger::Recovery,
+                crate::run_record::Component::Snowluma,
+                "token-heal-mirror",
+                crate::run_record::Outcome::Failed,
+                &scrubbed,
+            );
+            return Ok(Vec::new());
+        }
+    };
+    if let Err(error) = write_selected_config_text_with_authority(context, &text, Some(&authority)) {
+        let scrubbed = scrub_snowluma_error(context, &doc, access_token, &error);
+        crate::safe_eprintln!(
+            "[snowluma] ⚠️ settings.db committed, but config.json mirror write failed: {scrubbed}"
+        );
+        crate::recovery_log::record(
+            context,
+            crate::run_record::Trigger::Recovery,
+            crate::run_record::Component::Snowluma,
+            "token-heal-mirror",
+            crate::run_record::Outcome::Failed,
+            &scrubbed,
+        );
+        return Ok(Vec::new());
+    }
     Ok(changed)
+}
+
+/// Reconciles `config.json` from authoritative `settings.db` SnowLuma entries on `live` startup
+/// before the first gateway dial, repairing any diverged mirror after a crash between Step 1 and Step 2.
+pub(crate) fn reconcile_snowluma_mirror(context: &RuntimeContext) -> Result<bool, String> {
+    if crate::settings::snowluma_overrides(context)?.is_empty() {
+        return Ok(false);
+    }
+    let _gate = acquire_config_gate(context).map_err(|(_, message)| message)?;
+    let authority = context.authority_gate()?;
+    let overrides = crate::settings::snowluma_overrides(context)?;
+    if overrides.is_empty() {
+        return Ok(false);
+    }
+    let mut doc = raw_config_for_write(context).map_err(|e| e.message().to_string())?;
+    if !crate::onebot::GatewayKind::from_config(&doc).is_snowluma() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    {
+        let root = doc
+            .as_object_mut()
+            .ok_or_else(|| "runtime config is invalid".to_string())?;
+        let snowluma = root
+            .entry("snowluma".to_string())
+            .or_insert_with(|| json!({}));
+        let Some(snowluma) = snowluma.as_object_mut() else {
+            return Err("config.json snowluma is not an object".to_string());
+        };
+        for (pointer, value) in &overrides {
+            let Some((_, field)) = pointer.rsplit_once('/') else {
+                continue;
+            };
+            if snowluma.get(field).and_then(Value::as_str) != Some(value.as_str()) {
+                snowluma.insert(field.to_string(), json!(value));
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let token = overrides
+        .iter()
+        .find(|(p, _)| *p == "/snowluma/accessToken")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let text = serde_json::to_string_pretty(&doc)
+        .map(|pretty| format!("{pretty}\n"))
+        .map_err(|e| scrub_snowluma_error(context, &doc, token, &e.to_string()))?;
+    write_selected_config_text_with_authority(context, &text, Some(&authority))
+        .map_err(|e| scrub_snowluma_error(context, &doc, token, &e))?;
+    Ok(true)
 }
 
 pub(crate) fn rotate_console_token(
@@ -2675,5 +2820,93 @@ mod tests {
             true,
             "wake reconciliation runs after all files are written"
         );
+    }
+
+    #[test]
+    fn t570_snowluma_endpoint_persists_authoritatively_to_settings_db_with_redacted_audit() {
+        let (_root, context) = fixture(
+            "snowluma-settings-db",
+            json!({
+                "snowluma": {
+                    "accessToken": "stale-token-570",
+                    "wsUrl": "ws://127.0.0.1:3001",
+                    "httpUrl": "http://127.0.0.1:3000"
+                }
+            }),
+        );
+        let healed_token = "healed-secret-token-570";
+        let changed = persist_snowluma_endpoint(
+            &context,
+            healed_token,
+            Some("ws://127.0.0.1:3011"),
+            Some("http://127.0.0.1:3010"),
+        )
+        .expect("persist_snowluma_endpoint succeeds");
+        assert_eq!(changed, vec!["accessToken", "wsUrl", "httpUrl"]);
+
+        let db_path = context.data_dir().join("settings.db");
+        assert!(
+            db_path.exists(),
+            "Step 1 must commit SnowLuma credentials/endpoints into settings.db"
+        );
+        let conn = rusqlite::Connection::open(&db_path).expect("open settings.db");
+        let stored_token: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='snowluma.accessToken'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("settings row for snowluma.accessToken");
+        assert_eq!(serde_json::from_str::<Value>(&stored_token).unwrap(), json!(healed_token));
+
+        let stored_ws: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='snowluma.wsUrl'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("settings row for snowluma.wsUrl");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored_ws).unwrap(),
+            json!("ws://127.0.0.1:3011")
+        );
+
+        let stored_http: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='snowluma.httpUrl'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("settings row for snowluma.httpUrl");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored_http).unwrap(),
+            json!("http://127.0.0.1:3010")
+        );
+
+        let (audit_old, audit_new): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT old_value, new_value FROM settings_audit WHERE key='snowluma.accessToken' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("audit row for snowluma.accessToken");
+        assert!(
+            audit_old.as_deref().is_none_or(|v| !v.contains(healed_token) && !v.contains("stale-token-570")),
+            "audit old_value must not leak raw token: {audit_old:?}"
+        );
+        assert_eq!(
+            audit_new.as_deref(),
+            Some("\"(已隐藏)\""),
+            "audit new_value must use (已隐藏) redaction parity"
+        );
+
+        let hashes: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='__scrubbed.knownSecretHashes'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("secret hash metadata recorded in settings.db");
+        assert!(hashes.contains(&format!("{}", healed_token.len())), "{hashes}");
     }
 }

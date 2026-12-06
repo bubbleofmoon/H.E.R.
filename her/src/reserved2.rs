@@ -1619,7 +1619,7 @@ impl Hub {
                         .or_default()
                         .extend(keys.clone());
                     self.journal
-                        .run(move |j| j.settle_events(&keys, "received", now))
+                        .settle_events(keys, "received".to_string(), now)
                         .await?;
                 }
             } else if is_ok || (model_error && !held) {
@@ -1863,7 +1863,7 @@ impl Hub {
                 Err(error) if error == social_state::WAKE_PROACTIVE_SKIPPED => {
                     if !keys.is_empty() {
                         self.awaiting.insert(key.clone(), keys.clone());
-                        if let Err(error) = self.journal.run(move |j| j.requeue_unsubmitted(&keys, now)).await {
+                        if let Err(error) = self.journal.requeue_unsubmitted(keys, now).await {
                             println!("[reserved2] {key} proactive-skip journal rollback failed: {error}");
                         }
                     }
@@ -1885,7 +1885,7 @@ impl Hub {
                     self.suspended_claims.remove(&key);
                     if !keys.is_empty() {
                         self.awaiting.insert(key.clone(), keys.clone());
-                        if let Err(error) = self.journal.run(move |j| j.requeue_unsubmitted(&keys, now)).await {
+                        if let Err(error) = self.journal.requeue_unsubmitted(keys, now).await {
                             println!("[reserved2] {key} stale timeout journal rollback failed: {error}");
                         }
                     }
@@ -1941,7 +1941,7 @@ impl Hub {
                     }
                     // A failed journal transition may have left the original entry in place.
                     if !keys.is_empty() { self.awaiting.insert(key.clone(), keys.clone()); }
-                    if let Err(error) = self.journal.run(move |j| j.requeue_unsubmitted(&keys, now)).await {
+                    if let Err(error) = self.journal.requeue_unsubmitted(keys, now).await {
                         println!("[reserved2] {key} dispatch journal rollback failed: {error}");
                     }
                     if let Some(d) = self.drivers.get_mut(&key) {

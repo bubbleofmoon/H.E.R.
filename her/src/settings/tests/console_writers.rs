@@ -624,8 +624,11 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
     // `config_tx.rs` is the sole product writer of `config.json` across social_state & console.
     let config_tx = include_str!("../../config_tx.rs");
     let config_tx_product = config_tx.split("mod tests {").next().unwrap();
+    let compact_tx: String = config_tx_product.chars().filter(|c| !c.is_whitespace()).collect();
+    let tx_config_writes = compact_tx.matches("write_atomic(RuntimeArea::Config").count()
+        + compact_tx.matches("write_atomic_from(RuntimeArea::Config").count();
     assert_eq!(
-        config_tx_product.matches("write_atomic(RuntimeArea::Config").count(),
+        tx_config_writes,
         1,
         "config_tx.rs writes config.json once"
     );
@@ -650,10 +653,15 @@ fn settings_no_console_writer_changes_an_ordinary_registry_setting_in_config_jso
         entries.len()
     );
     for (name, path) in entries {
+        if name.ends_with("_tests.rs") {
+            continue;
+        }
         let raw = std::fs::read_to_string(&path).unwrap();
         let source = raw.split("mod tests {").next().unwrap();
+        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            !source.contains("write_atomic(RuntimeArea::Config"),
+            !compact.contains("write_atomic(RuntimeArea::Config")
+                && !compact.contains("write_atomic_from(RuntimeArea::Config"),
             "{name} writes config.json itself"
         );
     }

@@ -155,7 +155,7 @@ fn dispatch_restart(context: &RuntimeContext, dispatcher: &Arc<Dispatcher>) {
     }
 }
 
-fn restart_console(context: &RuntimeContext, state: &Mutex<WatchState>, run: &mut RunHandle) -> Finish {
+fn restart_console(context: &RuntimeContext, state: &Mutex<WatchdogLeaseState>, run: &mut RunHandle) -> Finish {
     let Some(id) = run.view().request_id.clone() else { return Finish::Failed { exit_code: None, reason: "restart request id is missing".into() } };
     let result = (|| -> Result<(), String> {
         let _watch = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -273,8 +273,14 @@ fn config_secrets(cfg: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn watchdog_states() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<WatchState>>>> {
-    static STATES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<WatchState>>>>> = OnceLock::new();
+#[derive(Default)]
+struct WatchdogLeaseState {
+    watch: WatchState,
+    last_stale_at: Option<std::time::Instant>,
+}
+
+fn watchdog_states() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<WatchdogLeaseState>>>> {
+    static STATES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<WatchdogLeaseState>>>>> = OnceLock::new();
     STATES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -363,7 +369,7 @@ pub(crate) fn task_api_with_clock(
         .map_err(|e| format!("task store unavailable: {}", e.kind()))?);
     store.recover(clock.now_ms())?;
     let state = watchdog_states().lock().unwrap_or_else(|p| p.into_inner())
-        .entry(root.clone()).or_insert_with(|| Arc::new(Mutex::new(WatchState::default()))).clone();
+        .entry(root.clone()).or_insert_with(|| Arc::new(Mutex::new(WatchdogLeaseState::default()))).clone();
     let mut watchdog_context = context.clone();
     watchdog_context.console_authority = None;
     let internal = Box::new(move |def: &TaskDef, run: &mut RunHandle, cancel: &AtomicBool| {
@@ -554,10 +560,6 @@ struct RealEffects {
 }
 
 impl RealEffects {
-    fn spawn(&self, args: &[String], name: &str, ready: impl FnMut(u32) -> bool) -> Result<(), String> {
-        Self::await_child(self.launch(args, name)?, ready)
-    }
-
     fn launch(&self, args: &[String], name: &str) -> Result<std::process::Child, String> {
         let exe = std::env::current_exe().map_err(|e| format!("executable unavailable: {}", e.kind()))?;
         let out = self.context.resolve_path(RuntimeArea::Data, &format!("logs/{name}.out.log"), PathIntent::WriteFile)
@@ -659,6 +661,10 @@ impl Effects for RealEffects {
         LiveLifecycle.probe_owner(self.context.data_dir(), OwnerRole::Live, ProbeMode::Create)
     }
     fn start_live(&mut self, groups: &[String]) -> Result<(), String> {
+        let transition = LiveLifecycle.lock_desired_gate(
+            self.context.data_dir(),
+            lifecycle::DESIRED_GATE_WAIT,
+        )?;
         match desired(&self.context) {
             Effective::Act { wants, .. } if wants.live => {},
             _ => return Err("desired state no longer permits live".into()),
@@ -679,7 +685,9 @@ impl Effects for RealEffects {
         let target = watchdog::live_target_from_config(&cfg)?;
         if target.groups != groups { return Err("configured groups changed before startup".into()); }
         let root = self.context.runtime_root();
-        self.spawn(&["--runtime-root".into(), root.to_string_lossy().into_owned(), "--console-port".into(), target.console_port.to_string(), "--live".into(), "--live-groups".into(), groups.join(",")], "rbridge-live", |pid| {
+        let child = self.launch(&["--runtime-root".into(), root.to_string_lossy().into_owned(), "--console-port".into(), target.console_port.to_string(), "--live".into(), "--live-groups".into(), groups.join(",")], "rbridge-live")?;
+        drop(transition);
+        Self::await_child(child, |pid| {
             let OwnerObservation::Verified(owner) = lifecycle::verify_owner(
                 &mut LiveLifecycle,
                 self.context.data_dir(),
@@ -727,7 +735,7 @@ impl Effects for RealEffects {
     fn wait_ms(&mut self, ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
 }
 
-fn watchdog_tick(context: &RuntimeContext, state: &Mutex<WatchState>, run: &mut RunHandle) -> Finish {
+fn watchdog_tick(context: &RuntimeContext, state: &Mutex<WatchdogLeaseState>, run: &mut RunHandle) -> Finish {
     let cfg = match context.load_config().map_err(str::to_string).and_then(|cfg| {
         watchdog::live_target_from_config(&cfg).map(|_| cfg)
     }) {
@@ -768,8 +776,16 @@ fn watchdog_tick(context: &RuntimeContext, state: &Mutex<WatchState>, run: &mut 
         heartbeat,
     };
     let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
-    let decision = watchdog::decide(&observation, &state);
-    *state = decision.state.clone();
+    let prev_count = state.watch.stale_count;
+    let prev_owner = state.watch.stale_owner.clone();
+    let elapsed = state.last_stale_at.map(|at| at.elapsed());
+    let decision = watchdog::decide_with_stall_grace(&observation, &state.watch, elapsed);
+    state.watch = decision.state.clone();
+    if state.watch.stale_count == 0 {
+        state.last_stale_at = None;
+    } else if state.watch.stale_count > prev_count || state.watch.stale_owner != prev_owner {
+        state.last_stale_at = Some(std::time::Instant::now());
+    }
     let mut fx = RealEffects { context: context.clone() };
     let applied = watchdog::apply(&decision, &mut fx);
     for note in decision.notes.iter().chain(applied.notes.iter()) { run.log(crate::task_runs::LogStream::Meta, note); }
@@ -968,5 +984,35 @@ mod tests {
         // TCP connection does not establish a managed or absent console.
         let probe = console_probe(&root.context(), port);
         assert!(matches!(probe, ConsoleProbe::Unknown(_)), "live unknown listener must stay unknown: {probe:?}");
+    }
+
+    #[test]
+    fn t570_start_live_refuses_when_live_owner_lock_is_held() {
+        let fixture = Fixture::new();
+        let mut cfg: Value =
+            serde_json::from_slice(&std::fs::read(fixture.0.join("config/config.json")).unwrap())
+                .unwrap();
+        cfg["backends"] = serde_json::json!({"mcpRustBridge": true});
+        cfg["rollout"] = serde_json::json!({"rustGroups": ["group:1"]});
+        std::fs::write(fixture.0.join("config/config.json"), cfg.to_string()).unwrap();
+        let context = fixture.context();
+
+        let gate = OwnerGate::for_role(context.data_dir(), OwnerRole::Live);
+        let id = lifecycle::current_identity().unwrap();
+        let Acquire::Acquired(_guard) = gate.acquire(
+            "live",
+            id,
+            Some(vec!["group:1".into()]),
+            crate::parity_clock::now_ms(),
+            Duration::ZERO,
+        ) else {
+            panic!("acquire live owner gate");
+        };
+
+        let mut fx = RealEffects { context };
+        let err = fx
+            .start_live(&["group:1".into()])
+            .expect_err("start_live must refuse when live owner gate is held");
+        assert!(err.contains("not known free"), "{err}");
     }
 }
